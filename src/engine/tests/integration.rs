@@ -349,17 +349,12 @@ fn http_proxy_tunnels_connect() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
 
-    // The first payload travels with the CONNECT request: the handoff must
-    // keep the bytes the request parser already read.
     let request = format!(
         "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\nfirst",
         echo.port(),
         echo.port()
     );
     stream.write_all(request.as_bytes()).unwrap();
-
-    // Read the handshake response (ends at the blank line), then the
-    // echoed payload that followed it.
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while stream.read_exact(&mut byte).is_ok() {
@@ -378,7 +373,6 @@ fn http_proxy_tunnels_connect() {
         "pipelined payload must survive the handoff"
     );
 
-    // And a second round-trip proves the relay is bidirectional.
     stream.write_all(b"second").unwrap();
     let mut second = [0u8; 6];
     stream.read_exact(&mut second).unwrap();

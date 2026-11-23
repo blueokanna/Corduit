@@ -12,6 +12,7 @@
 
 use crate::engine::config::AuthenticationConfig;
 use crate::engine::error::{Error, Result};
+use courierust::courierust_http::HeaderMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -47,10 +48,24 @@ impl InboundAuth {
 
     /// Constant-time check of a username/password pair against every entry.
     pub fn check(&self, username: &str, password: &str) -> bool {
-        self.credentials.iter().any(|(user, pass)| {
-            crate::crypto::util::ct_eq(user.as_bytes(), username.as_bytes())
-                && crate::crypto::util::ct_eq(pass.as_bytes(), password.as_bytes())
-        })
+        use crate::crypto::util::ct_eq;
+        let mut matched = false;
+        for (user, pass) in self.credentials.iter() {
+            matched |= ct_eq(user.as_bytes(), username.as_bytes())
+                & ct_eq(pass.as_bytes(), password.as_bytes());
+        }
+        matched
+    }
+
+    /// Return the verified routing identity, or `None` on an anonymous inbound.
+    pub(super) fn authenticate_http(&self, headers: &HeaderMap) -> Result<Option<String>> {
+        if !self.required() {
+            return Ok(None);
+        }
+        let (user, _) = proxy_authorization_credentials(headers)
+            .filter(|(user, pass)| self.check(user, pass))
+            .ok_or_else(|| Error::protocol("Proxy authentication required"))?;
+        Ok(Some(user))
     }
 }
 
@@ -60,65 +75,16 @@ impl Default for InboundAuth {
     }
 }
 
-/// Validate a request's `Proxy-Authorization: Basic base64(user:pass)` header.
-///
-/// Returns `true` when authentication is not required, or when the presented
-/// credentials match a configured entry. The base64 payload is bounded and
-/// must decode to valid UTF-8 `user:pass`. The header map is generic so both
-/// the courierust H/1 inbound and any legacy `http`-based caller can use it.
-pub fn check_proxy_authorization<M>(headers: &M, auth: &InboundAuth) -> bool
-where
-    M: HeaderLookup,
-{
-    if !auth.required() {
-        return true;
+fn proxy_authorization_credentials(headers: &HeaderMap) -> Option<(String, String)> {
+    let value = headers.get("proxy-authorization")?.to_str().ok()?;
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
     }
-    let Some((username, password)) = proxy_authorization_credentials(headers) else {
-        return false;
-    };
-    auth.check(&username, &password)
-}
-
-/// The username a request authenticated with, for `in-user` routing.
-///
-/// `None` when no `Proxy-Authorization: Basic` header is present or it cannot
-/// be decoded. Callers that need the header to be *valid* use
-/// [`check_proxy_authorization`]; this only reports who is asking.
-pub fn proxy_authorization_user<M>(headers: &M) -> Option<String>
-where
-    M: HeaderLookup,
-{
-    proxy_authorization_credentials(headers).map(|(username, _)| username)
-}
-
-/// Decode and bound a `Proxy-Authorization: Basic` header.
-///
-/// One decoder for the two readers above: the check and the `in-user` lookup
-/// used to be separate parses of the same header, which is exactly how the two
-/// drift apart.
-fn proxy_authorization_credentials<M>(headers: &M) -> Option<(String, String)>
-where
-    M: HeaderLookup,
-{
-    let value = headers.lookup("proxy-authorization")?;
-    let encoded = value
-        .strip_prefix("Basic ")
-        .or_else(|| value.strip_prefix("basic "))?;
     let decoded = crate::crypto::codec::base64_decode(encoded.trim())?;
     let decoded = String::from_utf8(decoded).ok()?;
     let (username, password) = decoded.split_once(':')?;
     Some((username.to_string(), password.to_string()))
-}
-
-/// Look up a header value by (case-insensitive) name.
-pub trait HeaderLookup {
-    fn lookup(&self, name: &str) -> Option<&str>;
-}
-
-impl HeaderLookup for courierust::courierust_http::HeaderMap {
-    fn lookup(&self, name: &str) -> Option<&str> {
-        self.get(name).and_then(|v| v.to_str().ok())
-    }
 }
 
 /// SOCKS5 RFC 1929 username/password sub-negotiation.
@@ -210,9 +176,9 @@ mod tests {
         let checker = InboundAuth::new(None);
         let mut headers = courierust::courierust_http::HeaderMap::new();
         // No header at all is accepted when auth is not required.
-        assert!(check_proxy_authorization(&headers, &checker));
+        assert_eq!(checker.authenticate_http(&headers).unwrap(), None);
         set_header(&mut headers, "Basic dXNlcjpwYXNz");
-        assert!(check_proxy_authorization(&headers, &checker));
+        assert_eq!(checker.authenticate_http(&headers).unwrap(), None);
     }
 
     #[test]
@@ -221,20 +187,23 @@ mod tests {
         let mut headers = courierust::courierust_http::HeaderMap::new();
         let encoded = courierust::courierust_crypto::base64::encode(b"user:pass");
 
-        set_header(&mut headers, &format!("Basic {encoded}"));
-        assert!(check_proxy_authorization(&headers, &checker));
+        set_header(&mut headers, &format!("BaSiC {encoded}"));
+        assert_eq!(
+            checker.authenticate_http(&headers).unwrap().as_deref(),
+            Some("user")
+        );
 
         // Wrong password.
         let encoded = courierust::courierust_crypto::base64::encode(b"user:nope");
         set_header(&mut headers, &format!("Basic {encoded}"));
-        assert!(!check_proxy_authorization(&headers, &checker));
+        assert!(checker.authenticate_http(&headers).is_err());
 
         // Missing header / malformed scheme / bad base64 are all rejected.
         headers.clear();
-        assert!(!check_proxy_authorization(&headers, &checker));
+        assert!(checker.authenticate_http(&headers).is_err());
         set_header(&mut headers, "Bearer abc");
-        assert!(!check_proxy_authorization(&headers, &checker));
+        assert!(checker.authenticate_http(&headers).is_err());
         set_header(&mut headers, "Basic !!!");
-        assert!(!check_proxy_authorization(&headers, &checker));
+        assert!(checker.authenticate_http(&headers).is_err());
     }
 }

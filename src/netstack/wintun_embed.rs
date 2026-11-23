@@ -20,6 +20,11 @@ const WINTUN_DLL_BYTES: Option<&[u8]> = None;
 #[cfg(windows)]
 const WINTUN_DOWNLOAD_URL: &str = "https://www.wintun.net/builds/wintun-0.14.1.zip";
 
+/// SHA-256 published at https://www.wintun.net/ for the archive above.
+#[cfg(windows)]
+const WINTUN_ARCHIVE_SHA256: &str =
+    "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
+
 /// Every place a wintun.dll is looked for, most specific first.
 ///
 /// Only directories the *installer* controls are considered. The working
@@ -140,6 +145,7 @@ pub fn download_wintun_dll() -> Result<PathBuf> {
     #[cfg(target_arch = "x86")]
     let dll_name = "wintun/bin/x86/wintun.dll";
 
+    verify_wintun_archive(response.bytes())?;
     let dll_bytes = read_archived_dll(response.bytes(), dll_name)?;
     publish_dll(&dll_path, &dll_bytes)?;
 
@@ -154,15 +160,26 @@ pub fn download_wintun_dll() -> Result<PathBuf> {
 #[cfg(windows)]
 const MAX_DLL_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Read one fixed archive member; never create paths or links from ZIP metadata.
 #[cfg(windows)]
-fn read_archived_dll(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
-    use std::io::Read;
+fn verify_wintun_archive(bytes: &[u8]) -> Result<()> {
+    use crate::crypto::{codec::hex_encode, hash::Sha256};
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(NetStackError::TunError(
             "Wintun archive exceeds 8 MiB".into(),
         ));
     }
+    if hex_encode(&Sha256::digest(bytes)) != WINTUN_ARCHIVE_SHA256 {
+        return Err(NetStackError::TunError(
+            "Wintun archive SHA-256 mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Read one fixed archive member; never create paths or links from ZIP metadata.
+#[cfg(windows)]
+fn read_archived_dll(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| NetStackError::TunError(format!("Invalid Wintun archive: {e}")))?;
     let file = archive
@@ -299,6 +316,12 @@ mod tests {
             archive.write_all(b"bounded archive fixture").unwrap();
         }
         archive.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn unpinned_wintun_archive_is_rejected() {
+        assert!(verify_wintun_archive(&dll_archive(false)).is_err());
     }
 
     #[test]

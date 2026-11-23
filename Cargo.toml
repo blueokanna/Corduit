@@ -1,6 +1,6 @@
 [package]
 name = "corduit"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.95"
 license-file = "LICENSE"
@@ -130,7 +130,7 @@ tun-rs = { version = "2.8.18", default-features = false, optional = true }
 [target.'cfg(windows)'.dependencies]
 wintun-bindings = { version = "0.7", optional = true }
 tempfile = { version = "3.27", optional = true }
-zip = { version = "9.7", optional = true, default-features = false, features = [
+zip = { version = "9.8.1", optional = true, default-features = false, features = [
     "deflate-flate2-zlib-rs",
 ] }
 libc = { version = "0.2", default-features = false, optional = true }

@@ -39,9 +39,7 @@ use crate::engine::connection_tracker::{
     TrackedConnection, fill_destination_ip_in_background, global_tracker,
 };
 use crate::engine::error::{Error, Result};
-use crate::engine::inbound::auth::{
-    InboundAuth, check_proxy_authorization, proxy_authorization_user,
-};
+use crate::engine::inbound::auth::InboundAuth;
 use crate::engine::inbound::forward;
 use crate::engine::inbound::{InboundListener, bind_tcp_listener};
 use crate::engine::outbound::{OutboundManager, OutboundProxy, TargetAddr};
@@ -175,7 +173,7 @@ fn serve_connect(
         }
     };
 
-    if !check_proxy_authorization(&headers, &handler.auth) {
+    let Ok(user) = handler.auth.authenticate_http(&headers) else {
         tracing::info!("Rejecting unauthenticated CONNECT request");
         return write_head(
             &mut stream,
@@ -185,7 +183,7 @@ fn serve_connect(
                 ("content-length", "0"),
             ],
         );
-    }
+    };
     let Some((host, port)) = parse_authority(authority) else {
         tracing::warn!("Invalid CONNECT target: {authority}");
         return write_text(
@@ -202,7 +200,7 @@ fn serve_connect(
             inbound: InboundContext {
                 name: Some(handler.kind),
                 inbound_type: Some("HTTP"),
-                user: proxy_authorization_user(&headers).as_deref(),
+                user: user.as_deref(),
                 port: Some(handler.listen_port),
             },
             ..RouteRequest::default()
@@ -335,12 +333,6 @@ struct ConnectRelay {
 
 impl ConnectRelay {
     fn relay(&self, client: BoxStream) {
-        // Track first, resolve later: the connection list wants an address,
-        // but the tunnel does not need one, so the lookup runs behind the
-        // relay (see `fill_destination_ip_in_background`). Doing it here
-        // instead put a full engine-DNS lookup — a remote DoH round trip on a
-        // cold name — in front of every HTTPS connection a browser opens,
-        // because browsers `CONNECT` by name without resolving it first.
         let tracker = global_tracker();
         let tracked = tracker.track(TrackedConnection::new_with_ip(
             self.kind.to_string(),
@@ -412,7 +404,7 @@ impl HttpProxyHandler {
     }
 
     /// Forward a plain proxy request and return the origin's response.
-    fn forward(&self, req: Request<Body>) -> Result<Response<Body>> {
+    fn forward(&self, req: Request<Body>, user: Option<&str>) -> Result<Response<Body>> {
         let (host, port) = parse_http_target(&req)
             .ok_or_else(|| Error::protocol("Invalid HTTP proxy request: missing host"))?;
 
@@ -423,7 +415,7 @@ impl HttpProxyHandler {
                 inbound: InboundContext {
                     name: Some(self.kind),
                     inbound_type: Some("HTTP"),
-                    user: proxy_authorization_user(&req.headers).as_deref(),
+                    user,
                     port: Some(self.listen_port),
                 },
                 ..RouteRequest::default()
@@ -472,12 +464,12 @@ impl HttpProxyHandler {
 
 impl Handler for HttpProxyHandler {
     fn handle(&self, req: Request<Body>) -> Response<Body> {
-        if !check_proxy_authorization(&req.headers, &self.auth) {
+        let Ok(user) = self.auth.authenticate_http(&req.headers) else {
             tracing::info!("Rejecting unauthenticated HTTP request");
             return proxy_auth_required();
-        }
+        };
 
-        match self.forward(req) {
+        match self.forward(req, user.as_deref()) {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::error!("HTTP proxy error: {}", e);
