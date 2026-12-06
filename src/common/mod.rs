@@ -5,27 +5,27 @@
 //! common primitives, without forcing a heavyweight dependency on any
 //! single layer:
 //!
-//! * [`exec`] — the synchronous scheduler: a typed layer over courierust's
-//!   work-stealing [`courierust::courierust_pool::ThreadPool`]
+//! * `exec` — the synchronous scheduler: a typed layer over courierust's
+//!   work-stealing `courierust::courierust_pool::ThreadPool`
 //!   plus session admission control.
-//! * [`socket`] — blocking socket primitives: timeout-bounded connect,
+//! * `socket` — blocking socket primitives: timeout-bounded connect,
 //!   hostname resolution, one-shot UDP exchange.
-//! * [`stream`] — the canonical [`SyncStream`] trait and the bidirectional
-//!   [`stream::relay`] that backs every proxy connection.
-//! * [`timer`] — a single-threaded timer wheel whose callbacks run on the
+//! * `stream` — the canonical `SyncStream` trait and the bidirectional
+//!   `stream::relay` that backs every proxy connection.
+//! * `timer` — a single-threaded timer wheel whose callbacks run on the
 //!   pool (health checks, provider refresh).
-//! * [`cancel`] — [`CancellationToken`], the synchronous cancellation
+//! * `cancel` — `CancellationToken`, the synchronous cancellation
 //!   primitive (a shared atomic + condition variable, no futures).
 //! * [`url`] — a dependency-free, RFC 3986-subset URL parser covering
 //!   `scheme://[userinfo@]host[:port][/path][?query][#fragment]`.
-//! * [`http`] — an HTTP client built on `courierust` (replacing `hyper` +
+//! * `http` — an HTTP client built on `courierust` (replacing `hyper` +
 //!   `rustls`): GET with timeout, redirect following, optional HTTP proxy,
 //!   bounded bodies.
-//! * [`listener`] — the accept loop and connection budget shared by the
+//! * `listener` — the accept loop and connection budget shared by the
 //!   in-process servers, on top of courierust's per-connection engine.
-//! * [`roots`] — system root-certificate loading for courierust's TLS stack
+//! * `roots` — system root-certificate loading for courierust's TLS stack
 //!   (Windows cert store, Linux bundle, Android cacerts).
-//! * [`throttle`] — [`LogThrottle`], for conditions that are expected but can
+//! * `throttle` — `LogThrottle`, for conditions that are expected but can
 //!   repeat thousands of times per second.
 //!
 //! # The synchronous model
@@ -33,19 +33,19 @@
 //! Corduit has **no async runtime**. Concurrency is layered:
 //!
 //! 1. Short tasks (DNS, control plane, periodic refresh, timer callbacks)
-//!    run on courierust's work-stealing thread pool ([`exec`]).
+//!    run on courierust's work-stealing thread pool (`exec`).
 //! 2. Long-lived relays run on dedicated threads: one spawned per connection
 //!    plus the connection's own thread for the other direction
-//!    ([`stream::relay_with`]); the listener's connection budget bounds how many
+//!    (`stream::relay_with`); the listener's connection budget bounds how many
 //!    can be live.
 //! 3. One accept thread per listener serves each accepted socket on a
-//!    dedicated thread ([`listener`]).
+//!    dedicated thread (`listener`).
 //!
 //! # Safety
 //!
 //! Platform calls and hardware intrinsics are isolated in small modules:
-//! [`roots`] (reading the Windows certificate store requires calling the
-//! Win32 API directly), the socket pin in [`socket`] (binding a socket to an
+//! `roots` (reading the Windows certificate store requires calling the
+//! Win32 API directly), the socket pin in `socket` (binding a socket to an
 //! interface needs `setsockopt`, which has no safe wrapper), and the two
 //! instruction back ends inside [`crypto`](crate::crypto) (the AES rounds
 //! and the GHASH carry-less multiply — AES-NI / ARMv8 AES / PCLMULQDQ /

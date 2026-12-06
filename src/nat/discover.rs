@@ -356,45 +356,39 @@ pub fn discover(config: &DiscoverConfig) -> Result<NatProfile, NatError> {
         );
     }
 
-    // --- mapping -----------------------------------------------------------
-    //
-    // Same socket, different destinations. The external *port* is what decides
-    // this: a NAT that spreads mappings across a pool of public addresses would
-    // otherwise look address-dependent when it is not.
-    let primary_port = baseline.mapped.port();
-    let other_same_port = SocketAddr::new(other.ip(), config.server.port());
+    let mut other_same_port = other;
+    other_same_port.set_port(config.server.port());
     client.set_server(other_same_port);
-    let mut second_port = None;
-    match client.binding(ChangeRequest::default()) {
-        Ok(binding) => {
-            profile.samples.push((other_same_port, binding.mapped));
-            second_port = Some(binding.mapped.port());
+    let second = match client.binding(ChangeRequest::default()) {
+        Ok(binding) => binding.mapped,
+        Err(error) => {
+            profile.notes.push(format!(
+                "the alternate address {other_same_port} did not answer ({error}), so mapping is \
+                 only partially measured"
+            ));
+            return Ok(profile);
         }
-        Err(error) => profile.notes.push(format!(
-            "the alternate address {other_same_port} did not answer ({error}), so mapping is \
-             only partially measured"
-        )),
+    };
+    profile.samples.push((other_same_port, second));
+    if second == baseline.mapped {
+        profile.mapping = NatMapping::EndpointIndependent;
+        return Ok(profile);
     }
 
-    if let Some(second_port) = second_port {
-        client.set_server(other);
-        match client.binding(ChangeRequest::default()) {
-            Ok(binding) => {
-                profile.samples.push((other, binding.mapped));
-                let third_port = binding.mapped.port();
-                profile.mapping = if second_port == primary_port {
-                    NatMapping::EndpointIndependent
-                } else if third_port == second_port {
-                    NatMapping::AddressDependent
-                } else {
-                    NatMapping::AddressAndPortDependent
-                };
-            }
-            Err(error) => profile.notes.push(format!(
-                "the alternate address and port {other} did not answer ({error}), so mapping \
-                 stays undetermined"
-            )),
+    client.set_server(other);
+    match client.binding(ChangeRequest::default()) {
+        Ok(binding) => {
+            profile.samples.push((other, binding.mapped));
+            profile.mapping = if binding.mapped == second {
+                NatMapping::AddressDependent
+            } else {
+                NatMapping::AddressAndPortDependent
+            };
         }
+        Err(error) => profile.notes.push(format!(
+            "the alternate address and port {other} did not answer ({error}), so mapping \
+             stays undetermined"
+        )),
     }
 
     Ok(profile)
@@ -450,8 +444,6 @@ mod tests {
     fn predictions_follow_the_observed_stride_first() {
         let profile = profile_with(&[(3478, 40000), (3479, 40002)]);
         let predicted = profile.predict_external_ports(8, 4);
-        // The NAT moved by two per destination, so the first several guesses
-        // have to as well: 40004, 40006, 40008, 40010.
         assert_eq!(&predicted[..4], &[40004, 40006, 40008, 40010]);
     }
 

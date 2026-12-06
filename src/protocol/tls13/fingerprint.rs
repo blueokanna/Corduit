@@ -553,6 +553,7 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
     use courierust::courierust_fingerprint::{ja3_hash, ja3_string, ja4};
 
     fn spec<'a>(

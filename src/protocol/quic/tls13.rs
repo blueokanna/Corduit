@@ -21,13 +21,10 @@ use courierust::courierust_tls::crypto::{ed25519, hmac, rng, x25519};
 use courierust::courierust_tls::x509::{self, Certificate, RootStore, Spki};
 
 use super::error::{QuicError, Result};
-
-/// TLS 1.3 cipher suite: TLS_AES_128_GCM_SHA256.
-const SUITE_AES_128: u16 = 0x1301;
-/// TLS 1.3 cipher suite: TLS_AES_256_GCM_SHA384.
-const SUITE_AES_256: u16 = 0x1302;
-/// TLS 1.3 cipher suite: TLS_CHACHA20_POLY1305_SHA256.
-const SUITE_CHACHA: u16 = 0x1303;
+use crate::crypto::util::ct_eq;
+use crate::protocol::tls13::codec::{
+    SUITE_AES_128, SUITE_AES_256, SUITE_CHACHA, parse_server_hello, suite_hash_len,
+};
 
 /// Handshake message types (RFC 8446 §4).
 const HS_CLIENT_HELLO: u8 = 1;
@@ -55,20 +52,6 @@ const SIG_RSA_PSS_SHA384: u16 = 0x0805;
 const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
 const SIG_ED25519: u16 = 0x0807;
-
-/// The HelloRetryRequest random (RFC 8446 §4.1.3).
-const HRR_RANDOM: [u8; 32] = [
-    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
-    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
-];
-/// TLS 1.3 downgrade sentinel for TLS 1.2 (RFC 8446 §4.1.3).
-const DOWNGRADE_TLS12: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00];
-
-/// The hash length of the negotiated cipher suite (32 for SHA-256, 48 for
-/// SHA-384).
-fn suite_hash_len(suite: u16) -> usize {
-    if suite == SUITE_AES_256 { 48 } else { 32 }
-}
 
 // ---------------------------------------------------------------------------
 // QUIC transport parameters (RFC 9000 §18)
@@ -442,8 +425,11 @@ impl Tls13Client {
         body.extend_from_slice(&client_random);
         // legacy_session_id (empty)
         body.push(0x00);
-        // cipher_suites
-        body.extend_from_slice(&[0x00, 0x06, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03]);
+        let suites = [SUITE_AES_128, SUITE_AES_256, SUITE_CHACHA];
+        body.extend_from_slice(&((2 * suites.len()) as u16).to_be_bytes());
+        for suite in suites {
+            body.extend_from_slice(&suite.to_be_bytes());
+        }
         // legacy_compression_methods
         body.extend_from_slice(&[0x01, 0x00]);
         // extensions
@@ -644,67 +630,19 @@ impl Tls13Client {
         if self.suite.is_some() {
             return Err(QuicError::Protocol("duplicate ServerHello".into()));
         }
-        if body.len() < 35 {
-            return Err(QuicError::Protocol("truncated ServerHello".into()));
-        }
-        // legacy_version (2)
-        // random (32)
-        let random = &body[2..34];
-        // HelloRetryRequest?
-        if random == HRR_RANDOM {
+        let hello =
+            parse_server_hello(body).map_err(|error| QuicError::Protocol(error.to_string()))?;
+        if !hello.legacy_session_id_echo.is_empty() {
             return Err(QuicError::Protocol(
-                "HelloRetryRequest unsupported (only X25519 offered)".into(),
+                "QUIC ServerHello must echo an empty legacy session ID".into(),
             ));
         }
-        // Downgrade sentinel check.
-        if random[24..] == DOWNGRADE_TLS12 {
-            return Err(QuicError::Protocol(
-                "server signals TLS 1.2 downgrade; rejecting".into(),
-            ));
+        let shared = x25519::x25519(&self.client_priv, &hello.key_share);
+        if ct_eq(&shared, &[0; 32]) {
+            return Err(QuicError::Protocol("invalid X25519 shared secret".into()));
         }
-        // session_id (1 + data)
-        let sid_len = body[34] as usize;
-        if body.len() < 35 + sid_len + 3 {
-            return Err(QuicError::Protocol("truncated ServerHello".into()));
-        }
-        let mut pos = 35 + sid_len;
-        // cipher_suite (2)
-        let suite = u16::from_be_bytes([body[pos], body[pos + 1]]);
-        pos += 2;
-        if !matches!(suite, SUITE_AES_128 | SUITE_AES_256 | SUITE_CHACHA) {
-            return Err(QuicError::Protocol(format!(
-                "server selected unsupported cipher suite 0x{suite:04x}"
-            )));
-        }
-        // compression (1)
-        if body[pos] != 0x00 {
-            return Err(QuicError::Protocol(
-                "server selected a compression method".into(),
-            ));
-        }
-        pos += 1;
-        let exts = parse_extensions(body, &mut pos)?;
-        let key_share = exts
-            .iter()
-            .find(|(t, _)| *t == EXT_KEY_SHARE)
-            .map(|(_, d)| d.clone())
-            .ok_or_else(|| QuicError::Protocol("ServerHello missing key_share".into()))?;
-        if key_share.len() < 34 || key_share[0..2] != [0x00, 0x1d] {
-            return Err(QuicError::Protocol(
-                "ServerHello key_share is not X25519".into(),
-            ));
-        }
-        let key_len = u16::from_be_bytes([key_share[2], key_share[3]]) as usize;
-        if key_share.len() < 4 + key_len || key_len != 32 {
-            return Err(QuicError::Protocol("invalid ServerHello key_share".into()));
-        }
-        let mut server_pub = [0u8; 32];
-        server_pub.copy_from_slice(&key_share[4..4 + key_len]);
-
+        let suite = hello.suite;
         self.suite = Some(suite);
-
-        // ECDHE shared secret.
-        let shared = x25519::x25519(&self.client_priv, &server_pub);
 
         // Key schedule (RFC 8446 §7.1).
         let hash_len = suite_hash_len(suite);

@@ -148,6 +148,7 @@ fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

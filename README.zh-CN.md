@@ -126,7 +126,7 @@ Shadowsocks 2022 套件以具名错误明确拒绝，不做半实现。
 
 ## 构建
 
-**要求**：Rust 1.95（edition 2024）与 C 工具链。C 工具链用于 `zstd`（`.mrs` 规则集的后端）；`mrs` 属于默认 feature 集，所以直接 `cargo build` 就会用到它。无 C 工具链的交叉编译同样支持——见 [已知边界](#已知边界)。
+需要 Rust 1.95（edition 2024）。`.srs` 使用 `zlib-rs`，`.mrs` 使用仓库内的 Rust zstd 解码器。第三方依赖由 Cargo 按 `Cargo.lock` 从 crates.io 获取。
 
 ```bash
 cargo build --release
@@ -140,13 +140,14 @@ cargo build --release --no-default-features --features std,tls,wireguard   # 无
 | `std` | 开 | 线程化引擎层（隐含 `tls`） |
 | `tls` | 开 | 依赖 TLS 的出站所用的客户端 / 服务端层 |
 | `wireguard` | 开 | WireGuard 协议与出站 |
-| `mrs` | 开 | `.mrs` 二进制规则集；引入自带 C 源码的 `zstd` 解码器 |
 | `quic` | 关 | 仓库内 QUIC v1 传输（RFC 9000/9001/9002） |
 | `tuic`、`hysteria`、`hysteria2` | 关 | 对应出站（隐含 `quic`） |
-| `tls13` | 关 | 仓库内 TLS 1.3 客户端，可呈现浏览器形态 `ClientHello` 指纹 |
-| `reality`、`shadowtls` | 关 | REALITY 与 ShadowTLS v3（隐含 `tls13`） |
+| `tls13-core` | 关 | TLS 1.3 `ClientHello` 生成与线路编解码 |
+| `reality-core` | 关 | REALITY 线路处理（隐含 `tls13-core`） |
+| `tls13` | 关 | 同步 TLS 1.3 客户端（隐含 `std` 和 `tls13-core`） |
+| `reality`、`shadowtls` | 关 | REALITY 与 ShadowTLS v3 客户端（隐含 `tls13`） |
 
-`default-features = false` 时以 `no_std + alloc` 编译；纯线路编解码与密码学原语不依赖 OS。
+设置 `default-features = false` 即可使用 `no_std + alloc` 基础构建，其中包含 SOCKS 地址编解码、STUN 编解码与密码学原语。启用 `tls13-core` 或 `reality-core` 可使用相应的协议核心。
 
 ## 驱动引擎
 
@@ -271,7 +272,6 @@ src/
 | 流量嗅探（TLS ClientHello SNI / HTTP Host 回捞） | 未实现 | 域名来自 DNS 侧（fake-IP、redir-host）。客户端直接用 IP 连接时，域名规则无法命中；这类流量用 `ip-cidr` / `geoip` 兜底 |
 | 子规则段（`sub-rules`） | 未实现 | 用「具名 rule-provider + `rule-set` 规则」表达等价语义 |
 | `.srs` 中的客户端条件（`wifi_ssid`、`package_name` 等） | 识别并拒绝 | 整份规则集被拒绝并点名该条件；不含这些条件的规则集正常加载 |
-| 无 C 工具链的目标上的 `.mrs` | 可用 feature 关闭 | 以 `--no-default-features --features std,tls,wireguard` 构建；此时 `.mrs` 载荷会以点名缺失 feature 的错误被拒绝 |
 | `DOMAIN-KEYWORD` 匹配 | 与关键词数量线性相关 | 关键词集合保持精简，或用 `domain-regex` 表达 |
 
 ## 许可证

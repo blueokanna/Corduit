@@ -132,6 +132,7 @@ impl Adler32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     /// The canonical CRC-32 check value: `crc32("123456789")`.
     #[test]
@@ -183,8 +184,6 @@ mod tests {
         let data = vec![0xFFu8; 200_000];
         let checksum = Adler32::compute(&data);
         assert_eq!(checksum, Adler32::compute(&data), "deterministic");
-        // Recomputing the same data in one huge chunk and in small ones must
-        // agree; an overflow would show up as a difference here.
         let mut incremental = Adler32::new();
         for chunk in data.chunks(13) {
             incremental.update(chunk);

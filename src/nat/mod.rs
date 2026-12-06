@@ -34,14 +34,14 @@
 //! What *is* achievable on that row is probability: many implementations of
 //! address-and-port-dependent mapping allocate ports sequentially or with a
 //! small stride. Probing a predicted window turns an impossibility into a
-//! bounded chance, and [`discover`] measures the stride rather than assuming it.
+//! bounded chance, and `discover` measures the stride rather than assuming it.
 //!
 //! ## So what this layer's job actually is
 //!
 //! Not "defeat NAT". It is: **the user never has to know a NAT was involved.**
 //!
-//! 1. Learn the local behaviour ([`discover`]).
-//! 2. Race every transport against every candidate at once ([`punch`]).
+//! 1. Learn the local behaviour (`discover`).
+//! 2. Race every transport against every candidate at once (`punch`).
 //! 3. Whatever wins, use. If nothing wins, hand off to a relay — and keep
 //!    probing so a path that appears later is promoted without interrupting the
 //!    session.
@@ -55,7 +55,7 @@
 //!
 //! Tunnels built solely on UDP/WireGuard degrade the moment a network drops UDP
 //! — which campus and corporate networks do routinely, and which is precisely
-//! the deployment this is aimed at. The design therefore calls for [`punch`] to
+//! the deployment this is aimed at. The design therefore calls for `punch` to
 //! race **UDP hole punching and TCP simultaneous open concurrently**, taking
 //! whichever completes first.
 //!
@@ -81,8 +81,8 @@
 //!
 //! * [`stun`] — the wire format and a client. Codec is `core + alloc`; only the
 //!   client needs sockets.
-//! * [`discover`] — RFC 5780 behaviour measurement and port-stride inference.
-//! * [`punch`] — the concurrent, authenticated punch racer.
+//! * `discover` — RFC 5780 behaviour measurement and port-stride inference.
+//! * `punch` — the concurrent, authenticated punch racer.
 //!
 //! [RFC 4787]: https://www.rfc-editor.org/rfc/rfc4787
 

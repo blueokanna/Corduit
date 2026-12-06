@@ -291,6 +291,7 @@ fn inv_shift_rows(state: &mut [u8; 16]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

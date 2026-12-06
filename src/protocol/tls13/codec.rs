@@ -1,8 +1,7 @@
-//! Handshake/extension codecs and signature verification shared by the TLS
+//! TLS 1.3 handshake and extension codecs for `no_std + alloc`.
 //!
-//! Byte-level codecs only: no I/O, no buffering policy — every function is a
-//! pure transform over slices, which keeps the whole module usable from
-//! `no_std + alloc` code and from tests without sockets.
+//! The `tls13` feature also enables `CertificateVerify` signature verification
+//! through courierust's TLS API.
 
 use super::{Result, Tls13Error};
 use alloc::vec::Vec;
@@ -93,9 +92,8 @@ pub(crate) const HRR_RANDOM: [u8; 32] = [
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
 
-/// TLS 1.2 downgrade sentinel (`DOWNGRD\x00`) in `ServerHello.random`
-/// (RFC 8446 §4.1.3).
-pub(crate) const DOWNGRADE_TLS12: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00];
+/// Prefix shared by both RFC 8446 §4.1.3 downgrade sentinels.
+const DOWNGRADE_PREFIX: &[u8; 7] = b"DOWNGRD";
 
 /// TLS 1.3 cipher suite: `TLS_AES_128_GCM_SHA256`.
 pub const SUITE_AES_128: u16 = 0x1301;
@@ -221,20 +219,29 @@ pub(crate) fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
     if body.len() < 35 {
         return Err(Tls13Error::Protocol("truncated ServerHello".into()));
     }
-    let mut random = [0u8; 32];
-    random.copy_from_slice(&body[2..34]);
+    if body[..2] != [0x03, 0x03] {
+        return Err(Tls13Error::Protocol(
+            "invalid ServerHello legacy_version".into(),
+        ));
+    }
+    let random = &body[2..34];
     if random == HRR_RANDOM {
         return Err(Tls13Error::Unsupported(
             "server sent HelloRetryRequest (this client offers a single X25519 key share)".into(),
         ));
     }
-    if random[24..] == DOWNGRADE_TLS12 {
+    if &random[24..31] == DOWNGRADE_PREFIX && matches!(random[31], 0 | 1) {
         return Err(Tls13Error::Unsupported(
-            "server signals a TLS 1.2 downgrade; refusing TLS 1.2".into(),
+            "server sent a TLS downgrade sentinel".into(),
         ));
     }
 
     let sid_len = body[34] as usize;
+    if sid_len > 32 {
+        return Err(Tls13Error::Protocol(
+            "invalid ServerHello session ID length".into(),
+        ));
+    }
     if body.len() < 35 + sid_len + 3 {
         return Err(Tls13Error::Protocol("truncated ServerHello".into()));
     }
@@ -255,22 +262,37 @@ pub(crate) fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
     pos += 1;
 
     let exts = parse_extensions(body, &mut pos)?;
+    if pos != body.len() {
+        return Err(Tls13Error::Protocol("trailing bytes in ServerHello".into()));
+    }
+    match exts.iter().find(|(ty, _)| *ty == EXT_SUPPORTED_VERSIONS) {
+        Some((_, version)) if version == &[0x03, 0x04] => {}
+        _ => {
+            return Err(Tls13Error::Protocol(
+                "ServerHello must select TLS 1.3".into(),
+            ));
+        }
+    }
     let key_share = exts
         .iter()
         .find(|(t, _)| *t == EXT_KEY_SHARE)
         .map(|(_, d)| d)
         .ok_or_else(|| Tls13Error::Protocol("ServerHello missing key_share".into()))?;
-    if key_share.len() < 4 || key_share[0..2] != GROUP_X25519.to_be_bytes() {
+    if exts.len() != 2 {
+        return Err(Tls13Error::Protocol(
+            "unexpected ServerHello extension".into(),
+        ));
+    }
+    if key_share.len() != 4 + 32 || key_share[2..4] != 32u16.to_be_bytes() {
+        return Err(Tls13Error::Protocol("invalid ServerHello key_share".into()));
+    }
+    if key_share[..2] != GROUP_X25519.to_be_bytes() {
         return Err(Tls13Error::Unsupported(
             "ServerHello key_share is not X25519".into(),
         ));
     }
-    let key_len = u16::from_be_bytes([key_share[2], key_share[3]]) as usize;
-    if key_share.len() < 4 + key_len || key_len != 32 {
-        return Err(Tls13Error::Protocol("invalid ServerHello key_share".into()));
-    }
     let mut server_pub = [0u8; 32];
-    server_pub.copy_from_slice(&key_share[4..4 + 32]);
+    server_pub.copy_from_slice(&key_share[4..]);
 
     Ok(ServerHello {
         legacy_session_id_echo,
@@ -283,10 +305,15 @@ pub(crate) fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
 // CertificateVerify signature verification
 // ---------------------------------------------------------------------------
 
-use courierust::courierust_tls::crypto::hash::Digest as _;
-use courierust::courierust_tls::crypto::hash::{Sha256, Sha384};
-use courierust::courierust_tls::crypto::{ecdsa, ed25519, rsa};
-use courierust::courierust_tls::x509::Spki;
+#[cfg(feature = "tls13")]
+use courierust::courierust_tls::{
+    crypto::{
+        ecdsa, ed25519,
+        hash::{Digest as _, Sha256, Sha384},
+        rsa,
+    },
+    x509::Spki,
+};
 
 /// The content a TLS 1.3 `CertificateVerify` signs (RFC 8446 §4.4.3):
 ///
@@ -313,6 +340,7 @@ pub(crate) fn cert_verify_content(transcript_hash: &[u8], client: bool) -> Vec<u
 /// `content` must be [`cert_verify_content`]. The digest schemes hash this
 /// content themselves; ECDSA needs the scheme hash applied here, exactly as
 /// RFC 8446 §4.4.3 specifies.
+#[cfg(feature = "tls13")]
 pub(crate) fn verify_signature(spki: &Spki, scheme: u16, content: &[u8], signature: &[u8]) -> bool {
     match scheme {
         SIG_RSA_PSS_SHA256 => {
@@ -472,24 +500,37 @@ mod tests {
     }
 
     #[test]
-    fn server_hello_parses_x25519_key_share() {
+    fn server_hello_requires_tls13_and_a_complete_x25519_key_share() {
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]); // legacy_version
         body.extend_from_slice(&[0x11; 32]); // random
         body.push(0); // session id length
         body.extend_from_slice(&SUITE_AES_128.to_be_bytes());
         body.push(0); // compression
-        let mut ks = Vec::new();
-        ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
-        ks.extend_from_slice(&(32u16).to_be_bytes());
-        ks.extend_from_slice(&[0x22; 32]);
-        let exts = encode_extension(EXT_KEY_SHARE, &ks);
+        let mut key_share = Vec::new();
+        key_share.extend_from_slice(&GROUP_X25519.to_be_bytes());
+        key_share.extend_from_slice(&32u16.to_be_bytes());
+        key_share.extend_from_slice(&[0x22; 32]);
+        let mut exts = encode_extension(EXT_KEY_SHARE, &key_share);
+        let version_ext = encode_extension(EXT_SUPPORTED_VERSIONS, &[0x03, 0x04]);
+        exts.extend_from_slice(&version_ext);
+        let ext_length_pos = body.len();
         body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         body.extend_from_slice(&exts);
 
         let hello = parse_server_hello(&body).expect("valid ServerHello");
         assert_eq!(hello.suite, SUITE_AES_128);
         assert_eq!(hello.key_share, [0x22; 32]);
+
+        body.push(0);
+        assert!(parse_server_hello(&body).is_err());
+        body.pop();
+        *body.last_mut().unwrap() = 0x03;
+        assert!(parse_server_hello(&body).is_err());
+        body.truncate(body.len() - version_ext.len());
+        let key_share_ext_len = (exts.len() - version_ext.len()) as u16;
+        body[ext_length_pos..ext_length_pos + 2].copy_from_slice(&key_share_ext_len.to_be_bytes());
+        assert!(parse_server_hello(&body).is_err());
     }
 
     #[test]
@@ -508,20 +549,23 @@ mod tests {
     }
 
     #[test]
-    fn server_hello_rejects_tls12_downgrade_sentinel() {
+    fn server_hello_rejects_both_downgrade_sentinels() {
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]);
         let mut random = [0u8; 32];
-        random[24..].copy_from_slice(&DOWNGRADE_TLS12);
+        random[24..31].copy_from_slice(b"DOWNGRD");
         body.extend_from_slice(&random);
         body.push(0);
         body.extend_from_slice(&SUITE_AES_128.to_be_bytes());
         body.push(0);
         body.extend_from_slice(&[0x00, 0x00]);
-        assert!(matches!(
-            parse_server_hello(&body),
-            Err(Tls13Error::Unsupported(_))
-        ));
+        for last_byte in [0, 1] {
+            body[33] = last_byte;
+            assert!(matches!(
+                parse_server_hello(&body),
+                Err(Tls13Error::Unsupported(_))
+            ));
+        }
     }
 
     #[test]
@@ -548,6 +592,7 @@ mod tests {
     /// `core.autocrlf = true` and no attribute, git rewrites the LF inside them
     /// to CRLF on checkout, the signature no longer covers the bytes on disk,
     /// and the failure reads like broken cryptography. It is the checkout.
+    #[cfg(feature = "tls13")]
     #[test]
     fn rsa_pss_vectors_from_openssl_verify() {
         let cert = courierust::courierust_tls::x509::parse_certificate(include_bytes!(

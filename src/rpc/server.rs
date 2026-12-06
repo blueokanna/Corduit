@@ -266,8 +266,6 @@ impl http1::Handler for RpcHandler {
     /// service. The framing, the limits, the keepalive and the closing
     /// handshake are the driver's business.
     fn websocket(&self, req: &Request<Body>, peer: SocketAddr) -> Upgrade {
-        // Browsers cannot set the Authorization header on a WebSocket
-        // connection, so the token travels as `?token=...`.
         let presented = req
             .uri
             .query()
@@ -278,8 +276,7 @@ impl http1::Handler for RpcHandler {
         if !ct_eq(presented.as_bytes(), self.token.as_bytes()) {
             return Upgrade::Refuse(unauthorized("unauthorized"));
         }
-        // The same RFC 6455 policy the engine's own WebSocket inbounds run;
-        // a refusal carries its own fully-framed response.
+
         match plan(req, peer.ip(), false, &ws_config()) {
             Ok(plan) => match plan.accept_headers() {
                 Ok(headers) => Upgrade::Accept {
@@ -323,13 +320,9 @@ impl http1::Endpoint for RpcWsService {
 fn ws_config() -> WsConfig {
     WsConfig {
         enabled: true,
-        // Token in the URL is the authentication; a dashboard served from
-        // another local port presents a foreign `Origin` by design.
         origin: OriginPolicy::Any,
         trusted_proxies: Vec::new(),
         subprotocols: Vec::new(),
-        // JSON-RPC payloads are small and the peer is on loopback:
-        // `permessage-deflate` would cost CPU and buy nothing.
         compression: PmDeflatePolicy {
             enabled: false,
             ..PmDeflatePolicy::default()
@@ -342,24 +335,20 @@ fn ws_config() -> WsConfig {
 
 /// Route a single HTTP request.
 fn handle_http_request(req: Request<Body>, token: &str) -> Response<Body> {
-    // CORS preflight for browser dashboards served from another origin.
     if req.method == Method::OPTIONS {
         return cors_response(StatusCode::NO_CONTENT);
     }
 
     let path = req.uri.path().to_string();
 
-    // Unauthenticated health probe (no sensitive data).
     if req.method == Method::GET && path == "/health" {
         return json_response(StatusCode::OK, r#"{"ok":true}"#);
     }
 
-    // Only `POST /rpc` is the JSON-RPC endpoint.
     if req.method != Method::POST || path != "/rpc" {
         return json_response(StatusCode::NOT_FOUND, r#"{"code":1,"error":"not found"}"#);
     }
 
-    // Bearer-token authorization (constant-time comparison).
     let authorized = req
         .headers
         .get("authorization")
@@ -374,9 +363,6 @@ fn handle_http_request(req: Request<Body>, token: &str) -> Response<Body> {
         );
     }
 
-    // The server caps the body at `MAX_REQUEST_BODY` and answers an
-    // oversized request with `413` before the handler runs; the check below
-    // is the same bound expressed on the materialized body.
     let body = match req.body.as_bytes() {
         Some(b) if b.len() <= MAX_REQUEST_BODY => b.to_vec(),
         Some(_) => {
@@ -523,10 +509,6 @@ mod tests {
         stream.write_all(req.as_bytes()).unwrap();
 
         let mut resp = Vec::new();
-        // A request the server refuses (an oversized body) is answered and
-        // then closed, so a client still streaming may see its connection
-        // reset after the response: whatever arrived is what this helper
-        // reports.
         let _ = stream.read_to_end(&mut resp);
         let text = String::from_utf8_lossy(&resp);
         let status: u16 = text

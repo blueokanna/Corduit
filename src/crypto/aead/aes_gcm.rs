@@ -374,6 +374,7 @@ define_aes_gcm!(Aes256Gcm, 32);
 mod tests {
     use super::*;
     use crate::crypto::aead::AeadInPlace;
+    use alloc::{string::String, vec::Vec};
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

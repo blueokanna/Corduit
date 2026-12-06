@@ -108,6 +108,7 @@ impl AeadInPlace for ChaCha20Poly1305 {
 mod tests {
     use super::*;
     use crate::crypto::aead::AeadInPlace;
+    use alloc::string::String;
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

@@ -10,11 +10,11 @@
 //! |---|---|
 //! | [`address`] | SOCKS-style address encoding/decoding (`Address`, `AddressType`) |
 //! | `quic` | QUIC v1 client transport on courierust codecs (TLS 1.3-over-QUIC) — feature `quic` |
-//! | `tls13` | TLS 1.3 client with profile-shaped `ClientHello` (feature `tls13`) |
-//! | `reality` | REALITY client authentication on top of `tls13` (feature `reality`) |
-//! | [`tls`] | TLS client/server layers over courierust — feature `tls` |
-//! | [`ws`] | WebSocket (RFC 6455) transport over any `SyncStream`, client and server — feature `std` |
-//! | [`wireguard`] | WireGuard handshake & data-path primitives (curve25519, ChaCha20Poly1305) — feature `wireguard` |
+//! | `tls13` | `ClientHello` generation (`tls13-core`) and the TLS 1.3 client (`tls13`) |
+//! | `reality` | REALITY wire helpers (`reality-core`) and the client (`reality`) |
+//! | `tls` | TLS client/server layers over courierust — feature `tls` |
+//! | `ws` | WebSocket (RFC 6455) transport over any `SyncStream`, client and server — feature `std` |
+//! | `wireguard` | WireGuard handshake & data-path primitives (curve25519, ChaCha20Poly1305) — feature `wireguard` |
 //!
 //! Feature-gated modules are marked with the corresponding crate feature
 //! (`tls`, `wireguard`, `quic`, `tls13`, `reality`) or with `std`, which the
@@ -86,11 +86,11 @@ pub mod obfs;
 
 #[cfg(all(feature = "std", feature = "quic"))]
 pub mod quic;
-#[cfg(feature = "reality")]
+#[cfg(feature = "reality-core")]
 pub mod reality;
 #[cfg(all(feature = "std", feature = "tls"))]
 pub mod tls;
-#[cfg(feature = "tls13")]
+#[cfg(feature = "tls13-core")]
 pub mod tls13;
 
 #[cfg(all(feature = "std", feature = "wireguard"))]

@@ -281,32 +281,7 @@ pub fn connect<R: Read, W: Write>(
     // hash is not known until the ServerHello picks the suite.
     let mut transcript: Vec<u8> = client_hello.clone();
 
-    // --- ServerHello -----------------------------------------------------
-    let server_hello_msg = loop {
-        let (outer, payload) = read_record(&mut reader)?;
-        match outer {
-            CONTENT_CHANGE_CIPHER_SPEC => continue,
-            CONTENT_ALERT => return Err(alert_error(&payload)),
-            CONTENT_HANDSHAKE => {
-                let Some((ty, _body, used)) = read_hs_message(&payload) else {
-                    return Err(Tls13Error::Protocol(
-                        "ServerHello record does not hold a complete handshake message".into(),
-                    ));
-                };
-                if ty != HS_SERVER_HELLO {
-                    return Err(Tls13Error::Protocol(format!(
-                        "expected ServerHello (2), got handshake type {ty}"
-                    )));
-                }
-                break payload[..used].to_vec();
-            }
-            other => {
-                return Err(Tls13Error::Protocol(format!(
-                    "unexpected record type {other} before ServerHello"
-                )));
-            }
-        }
-    };
+    let server_hello_msg = read_server_hello(&mut reader)?;
     let sh = codec::parse_server_hello(&server_hello_msg[4..])?;
     if sh.legacy_session_id_echo != sent_session_id {
         return Err(Tls13Error::Protocol(
@@ -317,6 +292,9 @@ pub fn connect<R: Read, W: Write>(
 
     // Key schedule → handshake traffic keys.
     let ecdhe = x25519(&private, &sh.key_share);
+    if ct_eq(&ecdhe, &[0; 32]) {
+        return Err(Tls13Error::Protocol("invalid X25519 shared secret".into()));
+    }
     let hash = SuiteHash::for_suite(sh.suite);
     let transcript_ch_sh = hash.hash(&transcript);
     let hs = HandshakeSecrets::new(sh.suite, &ecdhe, &transcript_ch_sh);
@@ -795,6 +773,47 @@ fn write_all<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<()> {
 ///
 /// `WouldBlock`/`TimedOut` are propagated as-is: the engine's relay treats
 /// them as "nothing happened yet" and retries.
+fn read_server_hello<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+    // Handshake header, fixed fields, up to 32 session ID bytes, and the two
+    // extensions this client negotiates (supported_versions and X25519 key_share).
+    const MAX_SERVER_HELLO: usize = 4 + 2 + 32 + 1 + 32 + 2 + 1 + 2 + 6 + 40;
+    let mut pending = Vec::new();
+    loop {
+        let (outer, payload) = read_record(reader)?;
+        match outer {
+            CONTENT_CHANGE_CIPHER_SPEC => continue,
+            CONTENT_ALERT => return Err(alert_error(&payload)),
+            CONTENT_HANDSHAKE => {
+                if payload.is_empty() || pending.len() + payload.len() > MAX_SERVER_HELLO {
+                    return Err(Tls13Error::Protocol(
+                        "invalid ServerHello record length".into(),
+                    ));
+                }
+                pending.extend_from_slice(&payload);
+                if pending[0] != HS_SERVER_HELLO {
+                    return Err(Tls13Error::Protocol(format!(
+                        "expected ServerHello (2), got handshake type {}",
+                        pending[0]
+                    )));
+                }
+                if let Some((_, _, used)) = read_hs_message(&pending) {
+                    if used != pending.len() {
+                        return Err(Tls13Error::Protocol(
+                            "trailing data after ServerHello".into(),
+                        ));
+                    }
+                    return Ok(pending);
+                }
+            }
+            other => {
+                return Err(Tls13Error::Protocol(format!(
+                    "unexpected record type {other} before ServerHello"
+                )));
+            }
+        }
+    }
+}
+
 fn read_record<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
     let mut header = [0u8; 5];
     read_exact(reader, &mut header)?;
@@ -952,6 +971,16 @@ mod tests {
     const RSA_KEY: &[u8] = include_bytes!("testdata/rsa_key.der");
     const EC_CERT: &[u8] = include_bytes!("testdata/ec_cert.der");
     const EC_KEY: &[u8] = include_bytes!("testdata/ec_key.der");
+
+    #[test]
+    fn server_hello_can_span_plaintext_records() {
+        let message = codec::hs_message(HS_SERVER_HELLO, &[0; 64]);
+        let mut records = Vec::new();
+        for fragment in message.chunks(3) {
+            records.extend_from_slice(&plaintext_record(CONTENT_HANDSHAKE, fragment));
+        }
+        assert_eq!(read_server_hello(&mut records.as_slice()).unwrap(), message);
+    }
 
     fn unix_now() -> i64 {
         SystemTime::now()

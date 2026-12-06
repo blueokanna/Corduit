@@ -236,6 +236,7 @@ impl ChaCha20Legacy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

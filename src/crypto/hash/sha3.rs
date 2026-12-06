@@ -176,8 +176,6 @@ impl Digest for Sha3 {
 
     fn finalize_into(mut self, out: &mut [u8]) {
         debug_assert!(out.len() >= self.out_len);
-        // multi-rate padding: domain byte after the message, 0x80 at the last
-        // position of the block, zeros in between.
         self.buf[self.buf_len] ^= self.domain;
         for b in &mut self.buf[self.buf_len + 1..self.rate - 1] {
             *b = 0;
@@ -189,11 +187,9 @@ impl Digest for Sha3 {
         self.finished = true;
         self.buf_len = 0;
 
-        // squeeze
         let mut written = 0;
         while written < self.out_len {
             let mut bytes = [0u8; 168];
-            // Only the `rate` bytes of the state are fresh output.
             for (i, word) in self.state[..self.rate / 8].iter().enumerate() {
                 bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
             }
@@ -267,6 +263,7 @@ define_sha3!(Sha3_512, 72, 64);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

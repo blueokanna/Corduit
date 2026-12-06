@@ -6,7 +6,6 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use core::fmt;
@@ -115,32 +114,7 @@ impl Address {
     /// Encode into a plain `Vec<u8>`, returning an error for over-long
     /// domain names instead of truncating the wire length byte.
     pub fn write_to_vec(&self, buf: &mut Vec<u8>) -> Result<()> {
-        match self {
-            Self::Ipv4(ip, port) => {
-                buf.push(AddressType::IPv4 as u8);
-                buf.extend_from_slice(&ip.octets());
-                buf.extend_from_slice(&port.to_be_bytes());
-            }
-            Self::Ipv6(ip, port) => {
-                buf.push(AddressType::IPv6 as u8);
-                buf.extend_from_slice(&ip.octets());
-                buf.extend_from_slice(&port.to_be_bytes());
-            }
-            Self::Domain(domain, port) => {
-                let domain_bytes = domain.as_bytes();
-                if domain_bytes.len() > u8::MAX as usize {
-                    return Err(ProtocolError::Protocol(format!(
-                        "domain name is {} bytes, exceeding the 255-byte wire limit",
-                        domain_bytes.len()
-                    )));
-                }
-                buf.push(AddressType::Domain as u8);
-                buf.push(domain_bytes.len() as u8);
-                buf.extend_from_slice(domain_bytes);
-                buf.extend_from_slice(&port.to_be_bytes());
-            }
-        }
-        Ok(())
+        self.write_to(buf)
     }
 
     pub fn write_address_to(&self, buf: &mut Vec<u8>) -> Result<()> {
@@ -188,51 +162,6 @@ impl Address {
         Ok((addr.to_owned(), consumed))
     }
 
-    /// Read an address from a byte slice, advancing a `&[u8]` cursor.
-    fn parse_from_buf(buf: &mut &[u8]) -> Result<Self> {
-        if !buf.has_remaining() {
-            return Err(ProtocolError::BufferTooSmall);
-        }
-
-        let addr_type = AddressType::try_from(buf.get_u8())?;
-
-        match addr_type {
-            AddressType::IPv4 => {
-                if buf.remaining() < 6 {
-                    return Err(ProtocolError::BufferTooSmall);
-                }
-                let mut ip = [0u8; 4];
-                buf.copy_to_slice(&mut ip);
-                let port = buf.get_u16();
-                Ok(Self::Ipv4(Ipv4Addr::from(ip), port))
-            }
-            AddressType::IPv6 => {
-                if buf.remaining() < 18 {
-                    return Err(ProtocolError::BufferTooSmall);
-                }
-                let mut ip = [0u8; 16];
-                buf.copy_to_slice(&mut ip);
-                let port = buf.get_u16();
-                Ok(Self::Ipv6(Ipv6Addr::from(ip), port))
-            }
-            AddressType::Domain => {
-                if !buf.has_remaining() {
-                    return Err(ProtocolError::BufferTooSmall);
-                }
-                let len = buf.get_u8() as usize;
-                if buf.remaining() < len + 2 {
-                    return Err(ProtocolError::BufferTooSmall);
-                }
-                let mut domain = vec![0u8; len];
-                buf.copy_to_slice(&mut domain);
-                let domain = String::from_utf8(domain)
-                    .map_err(|_| ProtocolError::AddressParse("Invalid UTF-8 domain".into()))?;
-                let port = buf.get_u16();
-                Ok(Self::Domain(domain, port))
-            }
-        }
-    }
-
     /// Read an address from a `std::io::Read` stream (the engine's socket
     /// path). The read is bounded by the socket's read timeout.
     #[cfg(feature = "std")]
@@ -277,8 +206,7 @@ impl Address {
 
     #[inline]
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut buf: &[u8] = data;
-        Self::parse_from_buf(&mut buf)
+        Self::read_from(data).map(|(address, _)| address)
     }
 
     pub fn to_socket_addr(&self) -> Option<SocketAddr> {
@@ -515,6 +443,7 @@ mod tests {
         assert_eq!(addr.host(), "1.2.3.4");
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn test_address_reader_roundtrip() {
         let addr = Address::Domain("sync.test".to_string(), 12345);
@@ -529,13 +458,15 @@ mod tests {
     }
 
     #[test]
-    fn test_address_parse_from_slice_cursor() {
-        let addr = Address::Ipv4(Ipv4Addr::new(10, 0, 0, 2), 53);
-        let bytes = addr.to_bytes().unwrap();
-        let mut buf: &[u8] = &bytes;
-        let parsed = Address::parse_from_buf(&mut buf).unwrap();
-        assert_eq!(addr, parsed);
-        assert!(buf.is_empty());
+    fn test_address_from_bytes_leaves_trailing_payload() {
+        let addr = Address::from_domain("example.com", 53);
+        let mut buf = Vec::new();
+        addr.write_to_vec(&mut buf).unwrap();
+        buf.extend_from_slice(b"payload");
+
+        assert_eq!(Address::from_bytes(&buf).unwrap(), addr);
+        let (_, consumed) = Address::read_from(&buf).unwrap();
+        assert_eq!(&buf[consumed..], b"payload");
     }
 
     #[test]

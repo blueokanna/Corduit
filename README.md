@@ -180,11 +180,15 @@ cargo build --release --no-default-features --features std   # engine layer only
 | `wireguard` | yes | The WireGuard protocol and outbound |
 | `quic` | no | The in-tree QUIC v1 transport (RFC 9000/9001/9002) |
 | `tuic`, `hysteria`, `hysteria2` | no | The respective outbounds (imply `quic`) |
-| `tls13` | no | The in-tree TLS 1.3 client with profile-shaped `ClientHello` fingerprints |
-| `reality`, `shadowtls` | no | REALITY and ShadowTLS v3 (imply `tls13`) |
+| `tls13-core` | no | TLS 1.3 `ClientHello` generation and wire codecs |
+| `reality-core` | no | REALITY wire helpers (implies `tls13-core`) |
+| `tls13` | no | The synchronous TLS 1.3 client (implies `std` and `tls13-core`) |
+| `reality`, `shadowtls` | no | REALITY and ShadowTLS v3 clients (imply `tls13`) |
 
-With `default-features = false` the crate compiles for `no_std + alloc`; the pure wire codecs
-and the crypto primitives carry no OS dependency.
+Use `default-features = false` for `no_std + alloc`. The base build includes
+SOCKS-style address and STUN codecs and cryptographic primitives. Enable
+`tls13-core` or `reality-core` to add their portable protocol code. Cargo
+resolves third-party dependencies from crates.io using `Cargo.lock`.
 
 ## Running the engine
 

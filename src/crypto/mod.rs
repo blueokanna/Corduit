@@ -55,8 +55,6 @@
 //! * Authenticated decryption always verifies the tag before releasing any
 //!   plaintext; never unwrap a message without checking the result.
 
-// `no_std` is no longer applicable: the merged crate is a std crate.
-//
 // `unsafe` stays denied, with two audited exceptions: the hardware AES back
 // end in `stream::aes_hw` (AES-NI / ARMv8 AES) and the GHASH carry-less
 // multiply in `aead::ghash_hw` (PCLMULQDQ / PMULL), both listed with the

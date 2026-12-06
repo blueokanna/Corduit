@@ -65,6 +65,7 @@ impl<H: Digest> Hmac<H> {
 mod tests {
     use super::*;
     use crate::crypto::hash::{Md5, Sha1, Sha256, Sha512};
+    use alloc::string::String;
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

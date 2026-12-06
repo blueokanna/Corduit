@@ -414,6 +414,7 @@ impl Digest for Blake2s {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{string::String, vec::Vec};
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

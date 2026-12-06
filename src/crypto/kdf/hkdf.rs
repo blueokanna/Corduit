@@ -73,6 +73,7 @@ impl<H: Digest> Hkdf<H> {
 mod tests {
     use super::*;
     use crate::crypto::hash::{Sha1, Sha256};
+    use alloc::string::String;
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

@@ -19,23 +19,21 @@
 //!   detail most implementations get wrong: the header length field is patched
 //!   to count the attribute being computed *before* the digest is taken.
 //!
-//! ## What is not
-//!
-//! TURN allocation, ICE candidate bookkeeping, and short-term credential
-//! negotiation. The attribute set needed for those decodes fine here
-//! (`Unknown` carries the bytes verbatim), and `MESSAGE-INTEGRITY` verifies, so
-//! adding them later does not disturb this codec.
+//! The codec generates `MESSAGE-INTEGRITY` when given a key. A decoder
+//! returns that attribute as opaque bytes. Binding discovery uses unauthenticated
+//! STUN, with `FINGERPRINT` as a frame checksum.
 //!
 //! ## `no_std`
 //!
 //! The codec is `core + alloc` — no sockets, no clock, no allocator beyond
-//! the message buffers. Only [`client::StunClient`] needs the threaded layer,
+//! the message buffers. Only `client::StunClient` needs the threaded layer,
 //! and that module is gated on the `std` feature.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+use crate::crypto::checksum::Crc32;
 use crate::crypto::hash::Sha1;
 use crate::crypto::mac::Hmac;
 
@@ -58,14 +56,9 @@ pub const FINGERPRINT_LEN: usize = 8;
 /// happens to equal a valid CRC by accident cannot be mistaken for one.
 const FINGERPRINT_XOR: u32 = 0x5354_554E;
 
-/// Largest attribute payload this decoder will look at.
-///
-/// A STUN message is one datagram; anything approaching this is either a
-/// hand-crafted denial-of-service attempt or a protocol error, and either way
-/// there is nothing useful to do with it.
-const MAX_ATTRIBUTE_LEN: usize = 65_535;
-
 const METHOD_BINDING: u16 = 0x001;
+const CHANGE_IP: u32 = 0x04;
+const CHANGE_PORT: u32 = 0x02;
 
 const ATTRIBUTE_MAPPED_ADDRESS: u16 = 0x0001;
 const ATTRIBUTE_CHANGE_REQUEST: u16 = 0x0003;
@@ -83,37 +76,9 @@ const ATTRIBUTE_OTHER_ADDRESS: u16 = 0x802C;
 const FAMILY_IPV4: u8 = 0x01;
 const FAMILY_IPV6: u8 = 0x02;
 
-/// CRC-32 (IEEE 802.3), the polynomial `FINGERPRINT` is defined over.
-const fn crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut index = 0;
-    while index < 256 {
-        let mut crc = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[index] = crc;
-        index += 1;
-    }
-    table
-}
-
-static CRC32_TABLE: [u32; 256] = crc32_table();
-
 /// CRC-32 of `data`, in the form `FINGERPRINT` is defined over.
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in data {
-        let index = ((crc ^ u32::from(*byte)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[index];
-    }
-    !crc
+    Crc32::compute(data)
 }
 
 /// Why a message could not be used.
@@ -349,10 +314,10 @@ impl Attribute {
             } => {
                 let mut flags = 0u32;
                 if *change_ip {
-                    flags |= 0b10;
+                    flags |= CHANGE_IP;
                 }
                 if *change_port {
-                    flags |= 0b100;
+                    flags |= CHANGE_PORT;
                 }
                 write_attribute_header(out, attribute_type, 4);
                 out.extend_from_slice(&flags.to_be_bytes());
@@ -418,8 +383,8 @@ impl Attribute {
                 }
                 let flags = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
                 Ok(Self::ChangeRequest {
-                    change_ip: flags & 0b10 != 0,
-                    change_port: flags & 0b100 != 0,
+                    change_ip: flags & CHANGE_IP != 0,
+                    change_port: flags & CHANGE_PORT != 0,
                 })
             }
             ATTRIBUTE_RESPONSE_ORIGIN => Ok(Self::ResponseOrigin(decode_address(value, None)?)),
@@ -547,14 +512,16 @@ fn decode_address(
             if value.len() < 20 {
                 return Err(StunError::ShortAddress);
             }
-            let id = transaction_id.ok_or(StunError::ShortAddress)?;
-            let mask = xor_mask_v6(id);
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&value[4..20]);
-            for (byte, mask_byte) in octets.iter_mut().zip(mask.iter()) {
-                *byte ^= *mask_byte;
-            }
-            let port = port ^ (MAGIC_COOKIE >> 16) as u16;
+            let port = if let Some(id) = transaction_id {
+                for (byte, mask_byte) in octets.iter_mut().zip(xor_mask_v6(id)) {
+                    *byte ^= mask_byte;
+                }
+                port ^ (MAGIC_COOKIE >> 16) as u16
+            } else {
+                port
+            };
             Ok(SocketAddr::V6(SocketAddrV6::new(
                 Ipv6Addr::from(octets),
                 port,
@@ -674,23 +641,14 @@ impl Message {
 
         for attribute in &self.attributes {
             match attribute.attribute_type() {
-                // Both are computed over their own position in the message, so
-                // a caller-supplied copy could only produce a message that
-                // fails its own verification.
                 ATTRIBUTE_MESSAGE_INTEGRITY | ATTRIBUTE_FINGERPRINT => continue,
                 _ => attribute.encode(&mut out, &self.transaction_id),
             }
         }
 
         if let Some(key) = integrity_key {
-            // The tag covers everything before it, with the header already
-            // reporting the length that includes it — RFC 8489 §14.5. Patching
-            // the length after the digest is the classic way to produce a
-            // message every other implementation rejects.
             let length = out.len() - HEADER_LEN + MESSAGE_INTEGRITY_LEN;
-            let mut header = [0u8; HEADER_LEN];
-            self.write_header(&mut header, length);
-            out[0..HEADER_LEN].copy_from_slice(&header);
+            self.write_header(&mut out, length);
 
             let mut tag = [0u8; 20];
             Hmac::<Sha1>::mac_into(key, &out, &mut tag);
@@ -698,22 +656,11 @@ impl Message {
             out.extend_from_slice(&tag);
         }
 
-        {
-            let length = out.len() - HEADER_LEN + FINGERPRINT_LEN;
-            let mut header = [0u8; HEADER_LEN];
-            self.write_header(&mut header, length);
-            out[0..HEADER_LEN].copy_from_slice(&header);
-
-            let fingerprint = crc32(&out) ^ FINGERPRINT_XOR;
-            write_attribute_header(&mut out, ATTRIBUTE_FINGERPRINT, 4);
-            out.extend_from_slice(&fingerprint.to_be_bytes());
-        }
-
-        let length = out.len() - HEADER_LEN;
-        let mut header = [0u8; HEADER_LEN];
-        self.write_header(&mut header, length);
-        out[0..HEADER_LEN].copy_from_slice(&header);
-
+        let length = out.len() - HEADER_LEN + FINGERPRINT_LEN;
+        self.write_header(&mut out, length);
+        let fingerprint = crc32(&out) ^ FINGERPRINT_XOR;
+        write_attribute_header(&mut out, ATTRIBUTE_FINGERPRINT, 4);
+        out.extend_from_slice(&fingerprint.to_be_bytes());
         out
     }
 
@@ -724,16 +671,9 @@ impl Message {
     /// attribute in an unknown family, or a comprehension-required attribute
     /// this decoder does not implement.
     ///
-    /// `MESSAGE-INTEGRITY` is surfaced as an opaque attribute but not verified
-    /// here, because verification needs a credential this function is not given.
-    /// Binding discovery uses no credential, so there is nothing to check on the
-    /// path traversal depends on; TURN and ICE with long-term credentials would
-    /// call `verify_integrity` with the key instead.
+    /// `MESSAGE-INTEGRITY` is returned as an opaque attribute. Credentialed
+    /// callers must verify it before using the decoded attributes.
     pub fn decode(bytes: &[u8]) -> Result<Self, StunError> {
-        Self::decode_inner(bytes)
-    }
-
-    fn decode_inner(bytes: &[u8]) -> Result<Self, StunError> {
         if bytes.len() < HEADER_LEN {
             return Err(StunError::Truncated);
         }
@@ -744,12 +684,13 @@ impl Message {
         let (method, class) = split_type_word(word);
 
         let declared_length = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
-        let end = HEADER_LEN
-            .checked_add(declared_length)
-            .ok_or(StunError::AttributeOverflow)?;
-        if bytes.len() < end {
+        if !declared_length.is_multiple_of(4) {
+            return Err(StunError::AttributeOverflow);
+        }
+        if declared_length > bytes.len() - HEADER_LEN {
             return Err(StunError::Truncated);
         }
+        let end = HEADER_LEN + declared_length;
 
         let cookie = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         if cookie != MAGIC_COOKIE {
@@ -762,42 +703,31 @@ impl Message {
 
         let mut attributes = Vec::new();
         let mut offset = HEADER_LEN;
-        let mut fingerprint = None;
 
-        while offset + 4 <= end {
+        while offset < end {
             let attribute_type = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
             let attribute_length =
                 usize::from(u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]));
-            if attribute_length > MAX_ATTRIBUTE_LEN {
-                return Err(StunError::AttributeOverflow);
-            }
             let value_start = offset + 4;
-            let value_end = value_start
-                .checked_add(attribute_length)
-                .ok_or(StunError::AttributeOverflow)?;
-            if value_end > end {
+            if attribute_length > end - value_start {
                 return Err(StunError::AttributeOverflow);
             }
+            let next_offset = value_start + padded_len(attribute_length);
+            let value = &bytes[value_start..value_start + attribute_length];
 
-            if attribute_type == ATTRIBUTE_FINGERPRINT && attribute_length == 4 {
-                fingerprint = Some((
-                    offset,
-                    u32::from_be_bytes([
-                        bytes[value_start],
-                        bytes[value_start + 1],
-                        bytes[value_start + 2],
-                        bytes[value_start + 3],
-                    ]),
-                ));
+            if attribute_type == ATTRIBUTE_FINGERPRINT {
+                let claimed = u32::from_be_bytes(
+                    value
+                        .try_into()
+                        .map_err(|_| StunError::FingerprintMismatch)?,
+                );
+                if next_offset != end || crc32(&bytes[..offset]) ^ FINGERPRINT_XOR != claimed {
+                    return Err(StunError::FingerprintMismatch);
+                }
             }
 
-            attributes.push(Attribute::decode(
-                attribute_type,
-                &bytes[value_start..value_end],
-                &transaction_id,
-            )?);
-
-            offset = value_end + padded_len(attribute_length) - attribute_length;
+            attributes.push(Attribute::decode(attribute_type, value, &transaction_id)?);
+            offset = next_offset;
         }
 
         let message = Self {
@@ -809,15 +739,6 @@ impl Message {
             transaction_id,
             attributes,
         };
-
-        if let Some((attribute_offset, claimed)) = fingerprint {
-            let mut candidate = bytes[..attribute_offset].to_vec();
-            let length_to_fingerprint = attribute_offset - HEADER_LEN + FINGERPRINT_LEN;
-            candidate[2..4].copy_from_slice(&(length_to_fingerprint as u16).to_be_bytes());
-            if crc32(&candidate) ^ FINGERPRINT_XOR != claimed {
-                return Err(StunError::FingerprintMismatch);
-            }
-        }
 
         if message.class == MessageClass::ErrorResponse
             && let Some((code, reason)) = message.error_code()
@@ -835,7 +756,7 @@ impl Message {
 /// STUN client: the socket plus the retransmission schedule.
 #[cfg(feature = "std")]
 pub mod client {
-    use super::{Message, MessageClass, StunError, TransactionId};
+    use super::{HEADER_LEN, Message, MessageClass, Method, TransactionId};
     use crate::crypto::rng::ChaChaRng;
     use crate::nat::error::NatError;
     use core::net::SocketAddr;
@@ -949,45 +870,42 @@ pub mod client {
 
         /// Run one binding transaction.
         ///
-        /// Retransmits on the RFC 8489 schedule. A reply whose transaction id
-        /// does not match is ignored rather than treated as an error: on a
-        /// shared socket that is simply traffic belonging to someone else.
+        /// Retransmits the same request with exponential backoff. A response
+        /// must match the transaction ID and the requested source IP and port
+        /// changes.
         pub fn binding(&mut self, change: ChangeRequest) -> Result<Binding, NatError> {
             let started = Instant::now();
+            let transaction_id = TransactionId::from_rng(&mut self.rng);
+            let mut request = Message::binding_request(transaction_id);
+            if change != ChangeRequest::default() {
+                request.attributes.push(super::Attribute::ChangeRequest {
+                    change_ip: change.change_ip,
+                    change_port: change.change_port,
+                });
+            }
+            let encoded = request.encode(None);
             let mut rto = INITIAL_RTO;
             let mut last_error = None;
 
             for _ in 0..MAX_TRANSMISSIONS {
-                let remaining = self.deadline.saturating_sub(started.elapsed());
+                let sent_at = Instant::now();
+                let remaining = self
+                    .deadline
+                    .saturating_sub(sent_at.duration_since(started));
                 if remaining.is_zero() {
                     break;
                 }
 
-                let transaction_id = TransactionId::from_rng(&mut self.rng);
-                let mut request = Message::binding_request(transaction_id);
-                if change != ChangeRequest::default() {
-                    request.attributes.push(super::Attribute::ChangeRequest {
-                        change_ip: change.change_ip,
-                        change_port: change.change_port,
-                    });
-                }
-
-                let encoded = request.encode(None);
-                let sent_at = Instant::now();
                 if let Err(error) = self.socket.send_to(&encoded, self.server) {
                     last_error = Some(format!("send to {} failed: {error}", self.server));
                     continue;
                 }
 
-                let window = rto.min(remaining);
-                let _ = self
-                    .socket
-                    .set_read_timeout(Some(window.max(Duration::from_millis(1))));
-
-                if let Some(binding) = self.read_until(&transaction_id.0, sent_at) {
-                    return Ok(binding);
+                match self.read_until(&transaction_id, change, sent_at, rto.min(remaining)) {
+                    Ok(Some(binding)) => return Ok(binding),
+                    Ok(None) => {}
+                    Err(error) => last_error = Some(format!("receive failed: {error}")),
                 }
-
                 rto = (rto * 2).min(MAX_RTO);
             }
 
@@ -1004,45 +922,58 @@ pub mod client {
 
         /// Read datagrams until one answers our transaction, or the socket
         /// timeout fires.
-        fn read_until(&self, transaction_id: &[u8; 12], sent_at: Instant) -> Option<Binding> {
+        fn read_until(
+            &self,
+            transaction_id: &TransactionId,
+            change: ChangeRequest,
+            sent_at: Instant,
+            window: Duration,
+        ) -> io::Result<Option<Binding>> {
+            use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+
             let mut buffer = [0u8; READ_BUFFER_LEN];
             loop {
+                let remaining = window.saturating_sub(sent_at.elapsed());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
+                self.socket
+                    .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
                 let (length, source) = match self.socket.recv_from(&mut buffer) {
                     Ok(received) => received,
-                    Err(_) => return None,
+                    Err(error) if matches!(error.kind(), TimedOut | WouldBlock) => return Ok(None),
+                    Err(error) if error.kind() == Interrupted => continue,
+                    Err(error) => return Err(error),
                 };
 
-                let Ok(frame) = self::validate(&buffer[..length], transaction_id) else {
+                if (source.ip() != self.server.ip()) != change.change_ip
+                    || (source.port() != self.server.port()) != change.change_port
+                {
+                    continue;
+                }
+                let Some(frame) = binding_response(&buffer[..length], transaction_id) else {
                     continue;
                 };
-
-                let mapped = frame.mapped_address()?;
-                return Some(Binding {
+                let Some(mapped) = frame.mapped_address() else {
+                    continue;
+                };
+                return Ok(Some(Binding {
                     mapped,
-                    origin: frame.response_origin().or(Some(source)),
+                    origin: Some(source),
                     other: frame.other_address(),
                     rtt: sent_at.elapsed(),
-                });
+                }));
             }
         }
     }
 
-    /// Parse a datagram and require it to answer `transaction_id`.
-    fn validate(bytes: &[u8], transaction_id: &[u8; 12]) -> Result<Message, StunError> {
-        let message = Message::decode(bytes)?;
-        if message.class != MessageClass::SuccessResponse {
-            return Err(StunError::ServerError {
-                code: message.error_code().map(|(code, _)| code).unwrap_or(0),
-                reason: "not a success response".into(),
-            });
+    fn binding_response(bytes: &[u8], transaction_id: &TransactionId) -> Option<Message> {
+        if bytes.get(8..HEADER_LEN)? != transaction_id.0 {
+            return None;
         }
-        if message.transaction_id.0 != *transaction_id {
-            return Err(StunError::ServerError {
-                code: 0,
-                reason: "transaction id mismatch".into(),
-            });
-        }
-        Ok(message)
+        let message = Message::decode(bytes).ok()?;
+        (message.class == MessageClass::SuccessResponse && message.method == Method::Binding)
+            .then_some(message)
     }
 }
 
@@ -1117,6 +1048,20 @@ mod tests {
     }
 
     #[test]
+    fn malformed_attribute_sections_are_rejected() {
+        let message = Message::binding_request(transaction());
+        let mut frame = message.encode(None);
+        frame.truncate(HEADER_LEN + 1);
+        frame[2..4].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(Message::decode(&frame), Err(StunError::AttributeOverflow));
+
+        frame.truncate(HEADER_LEN);
+        frame[2..4].copy_from_slice(&4u16.to_be_bytes());
+        write_attribute_header(&mut frame, ATTRIBUTE_FINGERPRINT, 0);
+        assert_eq!(Message::decode(&frame), Err(StunError::FingerprintMismatch));
+    }
+
+    #[test]
     fn xor_mapped_address_round_trips_and_differs_from_the_clear_form() {
         let address: SocketAddr = "203.0.113.7:54321".parse().expect("valid address");
         let message = Message {
@@ -1139,6 +1084,24 @@ mod tests {
         assert_eq!(&encoded[clear_start..clear_start + 4], &[203, 0, 113, 7]);
         let xor_start = clear_start + 8 + 4;
         assert_ne!(&encoded[xor_start..xor_start + 4], &[203, 0, 113, 7]);
+    }
+
+    #[test]
+    fn clear_ipv6_address_attributes_round_trip() {
+        let address = "[2001:db8::1]:3478".parse().unwrap();
+        let message = Message {
+            class: MessageClass::SuccessResponse,
+            method: Method::Binding,
+            transaction_id: transaction(),
+            attributes: vec![
+                Attribute::MappedAddress(address),
+                Attribute::ResponseOrigin(address),
+                Attribute::OtherAddress(address),
+                Attribute::AlternateServer(address),
+            ],
+        };
+        let decoded = decode(&message.encode(None));
+        assert_eq!(&decoded.attributes[..4], &message.attributes);
     }
 
     #[test]
@@ -1178,8 +1141,10 @@ mod tests {
     }
 
     #[test]
-    fn change_request_flags_round_trip() {
-        for (change_ip, change_port) in [(true, true), (true, false), (false, true)] {
+    fn change_request_flags_match_rfc_5780() {
+        for (change_ip, change_port, wire_flags) in
+            [(true, true, 0x06), (true, false, 0x04), (false, true, 0x02)]
+        {
             let message = Message {
                 class: MessageClass::Request,
                 method: Method::Binding,
@@ -1190,6 +1155,10 @@ mod tests {
                 }],
             };
             let encoded = message.encode(None);
+            assert_eq!(
+                &encoded[HEADER_LEN + 4..HEADER_LEN + 8],
+                &[0, 0, 0, wire_flags]
+            );
             let decoded = decode(&encoded);
             assert_eq!(
                 decoded.find(ATTRIBUTE_CHANGE_REQUEST),
@@ -1307,6 +1276,52 @@ mod tests {
         write_attribute_header(&mut frame, ATTRIBUTE_SOFTWARE, 64);
         frame[2..4].copy_from_slice(&4u16.to_be_bytes());
         assert_eq!(Message::decode(&frame), Err(StunError::AttributeOverflow));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn binding_retries_until_the_requested_source_replies() {
+        use std::{net::UdpSocket, thread, time::Duration};
+
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let alternate = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let alternate_addr = alternate.local_addr().unwrap();
+        let timeout = Duration::from_secs(3);
+        server.set_read_timeout(Some(timeout)).unwrap();
+        let responder = thread::spawn(move || {
+            let mut first = [0; 128];
+            let mut retry = [0; 128];
+            let (first_len, peer) = server.recv_from(&mut first).unwrap();
+            let request = decode(&first[..first_len]);
+            let response = Message {
+                class: MessageClass::SuccessResponse,
+                method: Method::Binding,
+                transaction_id: request.transaction_id,
+                attributes: vec![Attribute::XorMappedAddress(peer)],
+            }
+            .encode(None);
+            server.send_to(&response, peer).unwrap();
+            let (retry_len, peer) = server.recv_from(&mut retry).unwrap();
+            alternate.send_to(&response, peer).unwrap();
+            assert_eq!(&first[..first_len], &retry[..retry_len]);
+        });
+
+        let mut client = client::StunClient::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            server_addr,
+            timeout,
+            [1; 32],
+        )
+        .unwrap();
+        let binding = client.binding(client::ChangeRequest {
+            change_ip: false,
+            change_port: true,
+        });
+        responder.join().unwrap();
+        let binding = binding.unwrap();
+        assert_eq!(binding.mapped, client.local_addr().unwrap());
+        assert_eq!(binding.origin, Some(alternate_addr));
     }
 
     #[test]

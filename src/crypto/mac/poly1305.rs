@@ -48,8 +48,6 @@ impl Poly1305 {
     /// bit of the 129-bit number).
     fn blocks(&mut self, m: &[u8], hibit: u32) {
         let r = self.r;
-        // 5 * r limbs, used to fold the high limbs mod 2^130-5 during the
-        // product accumulation (2^130 ≡ 5).
         let s1 = r[1].wrapping_mul(5);
         let s2 = r[2].wrapping_mul(5);
         let s3 = r[3].wrapping_mul(5);
@@ -233,6 +231,7 @@ impl Poly1305 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{string::String, vec::Vec};
 
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::new();

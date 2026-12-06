@@ -7,11 +7,11 @@
 //!
 //! * [`common`]   — shared minimal utilities (sync scheduler, sockets,
 //!   relay, timers, URL parsing, HTTP client).
-//! * [`engine`]   — the proxy engine: config, routing, inbounds/outbounds,
+//! * `engine`   — the proxy engine: config, routing, inbounds/outbounds,
 //!   proxy groups, health checks, providers and traffic accounting.
 //! * [`crypto`]   — cryptographic primitives (digests, AEAD, KDF, X25519…).
-//! * [`dns`]      — DNS resolver, cache, fake-IP and DoH/DoT servers.
-//! * [`netstack`] — userspace TCP/IP stack for TUN-based transparent proxy.
+//! * `dns`      — DNS resolver, cache, fake-IP and DoH/DoT servers.
+//! * `netstack` — userspace TCP/IP stack for TUN-based transparent proxy.
 //! * [`protocol`] — wire protocols & transports (TLS, QUIC, WireGuard…).
 //!
 //! ## The synchronous model
@@ -24,12 +24,10 @@
 //!
 //! ## `no_std`
 //!
-//! With `default-features = false` the crate compiles on `no_std + alloc`
-//! targets: the [`crypto`] primitives, [`common::url`], and the pure wire
-//! codecs in [`protocol`] (`address`, `error`) have zero OS
-//! dependencies. The threaded networking layer (engine, netstack, DNS
-//! servers, RPC, HTTP/TLS/QUIC transports) is gated behind the `std`
-//! feature.
+//! With `default-features = false`, the [`crypto`] primitives, [`common::url`],
+//! [`protocol::address`] and [`nat::stun`] codecs compile on `no_std + alloc`
+//! targets. Enable `tls13-core` or `reality-core` for their portable protocol
+//! code. The `std` feature enables the threaded networking layer.
 //!
 //! ## Cargo features
 //!
@@ -55,16 +53,16 @@
 //! (listed in the docs sidebar on docs.rs):
 //!
 //! * `minimal` — smallest real proxy: one mixed inbound + DIRECT outbound.
-//! * `typed_config` — full [`Config`](engine::Config) built in Rust, with proxy groups, rules
-//!   and hot reload via [`engine::Corduit::reload`].
-//! * `json_api` — the JSON-string facade ([`api::start_proxy_from_yaml`] and
+//! * `typed_config` — full `engine::Config` built in Rust, with proxy groups, rules
+//!   and hot reload via `engine::Corduit::reload`.
+//! * `json_api` — the JSON-string facade (`api::start_proxy_from_yaml` and
 //!   friends) with runtime status queries.
 //! * `providers` — end-to-end `rule_providers` + `proxy_providers` using
 //!   local files, a selector group with `use:`, and `rule-set` rules.
 //! * `routing_modes` — direct / rule / global mode decisions through
-//!   [`engine::routing::Router`], without binding any sockets.
+//!   `engine::routing::Router`, without binding any sockets.
 //! * `rpc_server` — the loopback JSON-RPC server: `GET /health`,
-//!   `POST /rpc` over raw TCP, and the shared [`rpc::dispatch`] table.
+//!   `POST /rpc` over raw TCP, and the shared `rpc::dispatch` table.
 //!
 //! Run any of them with `cargo run --example <name>`. Each one binds only to
 //! `127.0.0.1` on a high port (override via `CORDUIT_PORT` /

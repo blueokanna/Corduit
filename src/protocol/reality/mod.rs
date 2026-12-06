@@ -6,12 +6,14 @@
 //! forwarded to a real decoy site.
 //!
 //! This module implements the **client** in-repo, on top of
-//! [`crate::protocol::tls13`]:
+//! [`crate::protocol::tls13`]. The `reality-core` feature enables the wire
+//! helpers on `no_std + alloc`. The `reality` feature adds the client.
+//!
 //!
 //! * [`wire`] — the authenticated `legacy_session_id` and the
 //!   ephemeral-certificate proof (pure, `no_std`, unit-tested against the
 //!   inverse server operations);
-//! * [`RealityClientOptions`] — the config surface (`public-key`, `short-id`,
+//! * `RealityClientOptions` — the config surface (`public-key`, `short-id`,
 //!   `server-name`, `fingerprint`, …), validated at construction;
 //! * `connect` — a TLS 1.3 handshake whose `ClientHello` carries the sealed
 //!   session id and whose server authentication is the REALITY proof instead
@@ -36,13 +38,13 @@
 
 pub mod wire;
 
-#[cfg(feature = "std")]
+#[cfg(feature = "reality")]
 mod client;
 
-#[cfg(feature = "std")]
+#[cfg(feature = "reality")]
 pub use client::{RealityClientOptions, connect};
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use core::fmt;
 
 /// Errors produced by the REALITY layer.

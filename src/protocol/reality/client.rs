@@ -242,8 +242,6 @@ pub fn connect(
         auth_key: auth_key.clone(),
     };
 
-    // One socket, several shared handles: the TLS stream owns the reader and
-    // writer, this module keeps one for socket-wide timeouts and half-close.
     let socket = crate::common::shared_socket::SharedTcpStream::new(stream);
     let reader = socket.clone();
     let writer = socket.clone();
@@ -260,7 +258,7 @@ pub fn connect(
         fingerprint: options.fingerprint.clone(),
         now: unix_now_i64(),
         roots: None,
-        verify: false, // authentication is the REALITY proof, not a CA chain
+        verify: false,
         auth: Some(Box::new(auth)),
         hello_hook: Some(Box::new(hook)),
         compatibility_ccs: true,
@@ -272,9 +270,6 @@ pub fn connect(
         other => RealityError::Wire(other.to_string()),
     })?;
 
-    // The relay reads with a bounded timeout so its writer thread is never
-    // starved (same cadence as `protocol::tls`). The timeout is a property of
-    // the socket, so the control handle updates the stream's reads too.
     let _ = control.set_read_timeout(Some(RELAY_READ_TIMEOUT));
 
     Ok(Box::new(tls) as BoxStream)

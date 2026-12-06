@@ -386,6 +386,7 @@ impl Blake3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{string::String, vec::Vec};
 
     /// Build the official test-vector input: the repeating sequence
     /// 0,1,2,...,249,250,0,1,... of the given length.

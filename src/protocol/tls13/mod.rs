@@ -6,19 +6,20 @@
 //! data-driven**, so a connection can present the cipher/extensions/signature
 //! set of a known client (see [`fingerprint`]), and whose **server
 //! authentication is a hook** — the default x509 chain check, or REALITY's
-//! ephemeral-certificate proof ([`crate::protocol::reality`]).
+//! ephemeral-certificate proof (`protocol::reality`).
 //!
 //! ## Layout
 //!
 //! | part | `no_std` | contents |
 //! |---|---|---|
 //! | [`fingerprint`] | yes | `Fingerprint` profiles + the `ClientHello` builder |
-//! | `codec` | yes | handshake/extension codecs, `ServerHello` parsing, signature verification |
+//! | `codec` | yes | handshake/extension codecs and `ServerHello` parsing |
 //! | `key_schedule` | yes | RFC 8446 §7.1 key schedule (labeled HKDF, traffic keys) |
 //! | `record` | yes | RFC 8446 §5 TLS record protection (AEAD, inner content type) |
 //! | `client` | no | the synchronous handshake driver over `Read`/`Write` |
 //!
-//! The pure parts compile on `no_std + alloc`; only the driver needs `std`.
+//! The `tls13-core` feature enables the pure parts on `no_std + alloc`.
+//! Enable `tls13` for the synchronous client.
 //!
 //! ## What is deliberately not implemented
 //!
@@ -34,24 +35,22 @@
 //! * **Client certificates / post-handshake auth** — not offered.
 //! * **PSK resumption** — `NewSessionTicket` is parsed and ignored.
 
-// Without `std` the handshake driver is not compiled, so the codecs and the
-// key schedule it drives look unreferenced to the lint. That is expected: the
-// same items are exercised by the `std` build.
-#![cfg_attr(not(feature = "std"), allow(dead_code, unused_imports))]
-
 pub mod fingerprint;
 
+#[cfg_attr(not(feature = "tls13"), allow(dead_code))]
 pub(crate) mod codec;
+#[cfg_attr(not(feature = "tls13"), allow(dead_code))]
 pub(crate) mod key_schedule;
+#[cfg_attr(not(feature = "tls13"), allow(dead_code))]
 pub(crate) mod record;
 
-#[cfg(feature = "std")]
+#[cfg(feature = "tls13")]
 pub(crate) mod client;
 
 use alloc::string::{String, ToString};
 use core::fmt;
 
-#[cfg(feature = "std")]
+#[cfg(feature = "tls13")]
 pub use client::{
     ClientHelloDraft, ClientHelloHook, ServerAuth, Tls13ClientConfig, Tls13Stream, X509ServerAuth,
     connect,
