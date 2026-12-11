@@ -2,9 +2,7 @@ name: Rust dependency security
 
 on:
   push:
-    paths: ['Cargo.toml', 'Cargo.lock', '.github/workflows/security.yml']
   pull_request:
-    paths: ['Cargo.toml', 'Cargo.lock', '.github/workflows/security.yml']
   schedule:
     - cron: '17 2 * * *'
   workflow_dispatch:
@@ -13,6 +11,14 @@ permissions:
   contents: read
 
 jobs:
+  dependency-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check dependency and repository policy
+        run: python3 scripts/check_dependency_policy.py
+
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -23,6 +29,6 @@ jobs:
           toolchain: '1.97.0'
       - uses: Swatinem/rust-cache@v2
       - name: Install the pinned RustSec scanner
-        run: cargo +1.97.0 install cargo-audit --version 0.22.2 --locked
+        run: cargo +1.97.0 install cargo-audit --version 0.23.0 --locked
       - name: Audit every target in the committed lockfile
         run: cargo +1.97.0 audit --file Cargo.lock --deny warnings

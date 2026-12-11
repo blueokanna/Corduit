@@ -127,7 +127,7 @@ void main() {
 
 ## 二进制通道（rustbinary）
 
-`corduit_call_binary` 的参数和结果都是 **rustbinary** 编码（比 JSON 更紧凑，有 64MiB 上限 + 集合上限，拒绝尾部字节）。参数编码方式：把同一个 `{"method":...,"params":...}` 对象用 `rustbinary::serialize` 编码后传入；响应解码用 `rustbinary::deserialize`。
+`corduit_call_binary` 单独接收方法名。使用 `rustbinary::serialize` 对参数对象（`nextjson::Value`）编码，并传入其地址及长度。无参数调用可传入空指针和零长度。解码器限制请求字节数、集合大小和嵌套深度，并拒绝尾随字节。当响应 `code == 0` 时，使用 `rustbinary::deserialize` 解码；其他响应携带 UTF-8 错误文本。两类返回缓冲区均通过 `corduit_binary_free` 释放。
 
 Kotlin/Swift 若没有 rustbinary 绑定，直接用 JSON 版 `corduit_call` 即可——两边共享同一张分发表。
 

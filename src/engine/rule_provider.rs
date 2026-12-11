@@ -39,12 +39,12 @@ crate::impl_config_enum!(RuleProviderBehavior {
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct RuleProviderConfig {
     pub name: String,
-    #[serde(rename = "type")]
+    #[njson(rename = "type")]
     pub provider_type: RuleProviderType,
     pub behavior: RuleProviderBehavior,
     pub url: Option<String>,
     pub path: Option<String>,
-    #[serde(default = "default_interval")]
+    #[njson(default = "default_interval")]
     pub interval: u64,
 }
 

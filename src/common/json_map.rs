@@ -44,7 +44,7 @@ mod tests {
 
     #[derive(Debug, PartialEq, NsonSerialize, NsonDeserialize)]
     struct Fixture {
-        #[serde(default, with = "super")]
+        #[njson(default, with = "super")]
         values: HashMap<String, Vec<String>>,
     }
 

@@ -6,23 +6,23 @@ use std::collections::BTreeMap;
 
 #[derive(NsonSerialize, NsonDeserialize)]
 pub(super) struct Inbound {
-    #[serde(rename = "type")]
+    #[njson(rename = "type")]
     inbound_type: InboundType,
     tag: String,
-    #[serde(default = "default_bind_address")]
+    #[njson(default = "default_bind_address")]
     listen: String,
     port: u16,
-    #[serde(flatten)]
+    #[njson(flatten)]
     options: BTreeMap<String, Value>,
 }
 #[derive(NsonSerialize, NsonDeserialize)]
 pub(super) struct Outbound {
-    #[serde(rename = "type")]
+    #[njson(rename = "type")]
     outbound_type: OutboundType,
     tag: String,
     server: Option<String>,
     port: Option<u16>,
-    #[serde(flatten)]
+    #[njson(flatten)]
     options: BTreeMap<String, Value>,
 }
 impl From<Inbound> for InboundConfig {
@@ -49,28 +49,26 @@ impl From<Outbound> for OutboundConfig {
 }
 #[derive(NsonSerialize)]
 struct InboundRef<'a> {
-    #[serde(rename = "type")]
+    #[njson(rename = "type")]
     inbound_type: &'a InboundType,
     tag: &'a str,
     listen: &'a str,
     port: u16,
-    #[serde(flatten)]
+    #[njson(flatten)]
     options: MapRef<'a, Value>,
 }
 #[derive(NsonSerialize)]
 struct OutboundRef<'a> {
-    #[serde(rename = "type")]
+    #[njson(rename = "type")]
     outbound_type: &'a OutboundType,
     tag: &'a str,
     server: &'a Option<String>,
     port: Option<u16>,
-    #[serde(flatten)]
+    #[njson(flatten)]
     options: MapRef<'a, Value>,
 }
 impl NsonSchema for InboundConfig {
     const SCHEMA: TypeSchema = {
-        // A named constant gives the reference a static lifetime on Rust 1.78.
-        // Borrowing a struct built inside the match arm does not on that MSRV.
         const SCHEMA: nextjson::StructSchema = match Inbound::SCHEMA {
             TypeSchema::Struct(schema) => nextjson::StructSchema {
                 name: "InboundConfig",

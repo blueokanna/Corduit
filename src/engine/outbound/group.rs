@@ -606,21 +606,20 @@ impl GroupOutbound {
         }
 
         let weak = Arc::downgrade(self);
+        let cancelled = self.cancelled.clone();
+        let interval = self.probe_interval;
         let spawned = std::thread::Builder::new()
             .name(format!("group-probe-{}", self.config.tag))
             .spawn(move || {
-                if let Some(group) = weak.upgrade() {
-                    group.probe_all();
-                }
-                loop {
+                while !cancelled.is_cancelled() {
                     let Some(group) = weak.upgrade() else {
                         return;
                     };
-                    let _ = group.cancelled.wait(group.probe_interval);
-                    if group.cancelled.is_cancelled() {
+                    group.probe_all();
+                    drop(group);
+                    if cancelled.wait(interval) {
                         return;
                     }
-                    group.probe_all();
                 }
             });
 
@@ -643,6 +642,12 @@ impl GroupOutbound {
     /// automatic. Surfaced so a UI can explain a "tap does nothing" report.
     pub fn manual_override_ignored(&self) -> bool {
         !self.strategy.honours_manual_selection() && self.manual_selection().is_some()
+    }
+}
+
+impl Drop for GroupOutbound {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

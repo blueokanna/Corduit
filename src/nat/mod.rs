@@ -9,7 +9,7 @@
 //!
 //! A NAT has two independent behaviours ([RFC 4787]): how it *maps* an internal
 //! endpoint to a public one, and how it *filters* inbound packets. Difficulty
-//! follows from those two, not from the router's vendor or price.
+//! follows from those two properties.
 //!
 //! | Mapping | Filtering | Direct path | What it takes |
 //! |---|---|---|---|

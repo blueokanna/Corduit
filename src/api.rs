@@ -1,4 +1,6 @@
 use crate::engine::Config;
+use crate::engine::proxy_provider::{ProxyProviderConfig, ProxyProviderType};
+use crate::engine::rule_provider::{RuleProviderConfig, RuleProviderType};
 use crate::error::{CorduitError, Result};
 use crate::logging::BridgeLogLayer;
 use crate::types::*;
@@ -7,18 +9,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static TRACING_INITIALIZED: AtomicBool = AtomicBool::new(false);
-
-/// Bridge a `nextjson::Value` into a typed core/engine value through canonical
-/// JSON text. Both sides speak `nextjson`, so the crossing is a pure
-/// `Value` → `T` decode with no external serialization framework involved.
-fn nextjson_to_core<T>(value: &nextjson::Value) -> Result<T>
-where
-    T: for<'de> nextjson::NsonDeserialize<'de>,
-{
-    let json = nextjson::to_string(value)
-        .map_err(|e| CorduitError::Parse(format!("bridge encode failed: {e}")))?;
-    nextjson::from_str(&json).map_err(|e| CorduitError::Parse(format!("bridge decode failed: {e}")))
-}
 
 pub fn init_app() {
     if TRACING_INITIALIZED
@@ -160,21 +150,21 @@ fn with_instance_legacy<T>(
 /// only in the shape of the JSON they were handed, so the replacement itself
 /// lives here. The previous instance must stop before the new one binds the
 /// same ports, hence the pause.
-fn install_instance(core_config: crate::engine::Config) -> Result<()> {
-    {
-        let mut instance = CORDUIT_INSTANCE.write();
-        if let Some(running) = instance.as_ref() {
-            tracing::info!("Stopping the running engine before re-initialization");
-            if let Err(error) = running.stop() {
-                tracing::warn!("error while stopping the previous instance: {error}");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+fn install_instance(core_config: Config, providers: ProfileProviders) -> Result<()> {
+    let mut instance = CORDUIT_INSTANCE.write();
+    let corduit = crate::engine::Corduit::new_with_providers(
+        core_config,
+        providers.rule_providers,
+        providers.proxy_providers,
+    )?;
+    if let Some(running) = instance.as_ref() {
+        tracing::info!("Stopping the running engine before re-initialization");
+        if let Err(error) = running.stop() {
+            tracing::warn!("error while stopping the previous instance: {error}");
         }
-        *instance = None;
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
-
-    let corduit = crate::engine::Corduit::new(core_config).map_err(CorduitError::from)?;
-    *CORDUIT_INSTANCE.write() = Some(corduit);
+    *instance = Some(corduit);
     Ok(())
 }
 
@@ -182,8 +172,16 @@ fn install_instance(core_config: crate::engine::Config) -> Result<()> {
 ///
 /// The two reload entry points differ only in how they obtain a core config,
 /// so the reload itself is here.
-fn reload_with(core_config: crate::engine::Config) -> Result<()> {
-    with_instance_mut(|corduit| corduit.reload(core_config).map_err(CorduitError::from))
+fn reload_with(core_config: Config, providers: ProfileProviders) -> Result<()> {
+    with_instance_mut(|corduit| {
+        corduit
+            .reload_with_providers(
+                core_config,
+                providers.rule_providers,
+                providers.proxy_providers,
+            )
+            .map_err(CorduitError::from)
+    })
 }
 
 /// Select a proxy inside a group.
@@ -224,13 +222,10 @@ fn set_selector(group_tag: &str, proxy_tag: &str) -> Result<bool> {
 pub fn start_proxy_from_yaml(yaml_config: String) -> std::result::Result<(), String> {
     tracing::info!("Starting proxy from config JSON...");
 
-    configure_rule_providers(&yaml_config).map_err(|e| e.to_string())?;
-    configure_proxy_providers(&yaml_config).map_err(|e| e.to_string())?;
-
     let config: Config =
         nextjson::from_str(&yaml_config).map_err(|e| format!("Invalid config JSON: {e}"))?;
-
-    install_instance(config).map_err(|e| e.to_string())?;
+    let providers = parse_providers(&yaml_config).map_err(|e| e.to_string())?;
+    install_instance(config, providers).map_err(|e| e.to_string())?;
 
     // Bringing up the listeners — and the dashboard the profile asked for — is
     // the same operation as `start_corduit`, so it is the same code.
@@ -276,7 +271,8 @@ pub fn reload_config_from_yaml(yaml_config: String) -> std::result::Result<(), S
     let config: Config =
         nextjson::from_str(&yaml_config).map_err(|e| format!("Invalid config JSON: {e}"))?;
 
-    reload_with(config).map_err(|e| e.to_string())
+    let providers = parse_providers(&yaml_config).map_err(|e| e.to_string())?;
+    reload_with(config, providers).map_err(|e| e.to_string())
 }
 
 pub fn reload_config_from_file(config_path: String) -> std::result::Result<(), String> {
@@ -834,13 +830,10 @@ pub fn stop_tun_mode() -> std::result::Result<(), String> {
 pub fn initialize_corduit(config_json: String) -> Result<()> {
     tracing::info!("Initializing corduit...");
 
-    configure_rule_providers(&config_json)?;
-    configure_proxy_providers(&config_json)?;
     let config: CorduitConfig = nextjson::from_str(&config_json)
         .map_err(|e| CorduitError::Parse(format!("Invalid config JSON: {}", e)))?;
     let core_config = convert_ffi_config_to_core(config)?;
-
-    install_instance(core_config)?;
+    install_instance(core_config, parse_providers(&config_json)?)?;
 
     tracing::info!("Corduit initialized successfully");
     Ok(())
@@ -889,12 +882,10 @@ pub fn stop_corduit() -> Result<()> {
 }
 
 pub fn reload_corduit(config_json: String) -> Result<()> {
-    configure_rule_providers(&config_json)?;
-    configure_proxy_providers(&config_json)?;
     let config: CorduitConfig = nextjson::from_str(&config_json)
         .map_err(|e| CorduitError::Parse(format!("Invalid config JSON: {e}")))?;
-
-    reload_with(convert_ffi_config_to_core(config)?)
+    let core_config = convert_ffi_config_to_core(config)?;
+    reload_with(core_config, parse_providers(&config_json)?)
 }
 
 pub fn get_corduit_status() -> Result<ProxyStatus> {
@@ -983,16 +974,24 @@ pub fn get_traffic_stats() -> Result<TrafficStats> {
 }
 
 pub fn test_config(config_json: String) -> Result<bool> {
-    configure_rule_providers(&config_json)?;
-    configure_proxy_providers(&config_json)?;
     let config: CorduitConfig = nextjson::from_str(&config_json)
         .map_err(|e| CorduitError::Parse(format!("Invalid config JSON: {}", e)))?;
 
     let core_config = convert_ffi_config_to_core(config)?;
-    match crate::engine::Corduit::new(core_config) {
-        Ok(_) => Ok(true),
-        Err(_) => Ok(false),
-    }
+    let providers = parse_providers(&config_json)?;
+    Ok(
+        crate::engine::config::validator::ConfigValidator::validate_with_providers(
+            &core_config,
+            &providers.proxy_providers,
+        )
+        .is_ok()
+            && crate::engine::ProxyManager::new_with_providers(
+                core_config,
+                providers.rule_providers,
+                providers.proxy_providers,
+            )
+            .is_ok(),
+    )
 }
 
 pub fn get_connections() -> Result<Vec<ConnectionInfo>> {
@@ -1484,19 +1483,19 @@ pub fn get_build_info() -> String {
     )
 }
 
-fn configure_rule_providers(config_json: &str) -> Result<()> {
-    use crate::engine::rule_provider::{RuleProviderConfig, RuleProviderType};
+#[derive(nextjson::NsonDeserialize)]
+struct ProfileProviders {
+    #[njson(default)]
+    rule_providers: Vec<RuleProviderConfig>,
+    #[njson(default)]
+    proxy_providers: Vec<ProxyProviderConfig>,
+}
 
-    let value: nextjson::Value = nextjson::from_str(config_json)
-        .map_err(|error| CorduitError::Parse(format!("Invalid config JSON: {error}")))?;
-    let providers = value
-        .get("rule_providers")
-        .cloned()
-        .unwrap_or_else(|| nextjson::Value::Array(Vec::new()));
-    let providers: Vec<RuleProviderConfig> = nextjson_to_core(&providers)
-        .map_err(|error| CorduitError::Parse(format!("Invalid rule providers: {error}")))?;
+fn parse_providers(config_json: &str) -> Result<ProfileProviders> {
+    let providers: ProfileProviders = nextjson::from_str(config_json)
+        .map_err(|error| CorduitError::Parse(format!("Invalid provider configuration: {error}")))?;
 
-    for provider in &providers {
+    for provider in &providers.rule_providers {
         if provider.interval < 60 {
             return Err(CorduitError::Parse(format!(
                 "Rule provider '{}' interval must be at least 60 seconds",
@@ -1534,27 +1533,7 @@ fn configure_rule_providers(config_json: &str) -> Result<()> {
         }
     }
 
-    crate::engine::set_runtime_rule_providers(providers);
-    Ok(())
-}
-
-/// Parse and validate the `proxy_providers` section of a config document, then
-/// stage it for the engine via the runtime side-channel. Mirrors the rule
-/// provider handling so both provider kinds behave identically across
-/// initialize / reload / test-config.
-fn configure_proxy_providers(config_json: &str) -> Result<()> {
-    use crate::engine::proxy_provider::{ProxyProviderConfig, ProxyProviderType};
-
-    let value: nextjson::Value = nextjson::from_str(config_json)
-        .map_err(|error| CorduitError::Parse(format!("Invalid config JSON: {error}")))?;
-    let providers = value
-        .get("proxy_providers")
-        .cloned()
-        .unwrap_or_else(|| nextjson::Value::Array(Vec::new()));
-    let providers: Vec<ProxyProviderConfig> = nextjson_to_core(&providers)
-        .map_err(|error| CorduitError::Parse(format!("Invalid proxy providers: {error}")))?;
-
-    for provider in &providers {
+    for provider in &providers.proxy_providers {
         if provider.interval < 60 {
             return Err(CorduitError::Parse(format!(
                 "Proxy provider '{}' interval must be at least 60 seconds",
@@ -1592,8 +1571,7 @@ fn configure_proxy_providers(config_json: &str) -> Result<()> {
         }
     }
 
-    crate::engine::proxy_provider::set_runtime_proxy_providers(providers);
-    Ok(())
+    Ok(providers)
 }
 
 fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
@@ -4210,7 +4188,7 @@ mod config_conversion_tests {
                 "interval": 86400
             }]
         }"#;
-        assert!(configure_rule_providers(insecure).is_err());
+        assert!(parse_providers(insecure).is_err());
 
         let secure = r#"{
             "rule_providers": [{
@@ -4221,13 +4199,7 @@ mod config_conversion_tests {
                 "interval": 86400
             }]
         }"#;
-        assert!(configure_rule_providers(secure).is_ok());
-
-        // `configure_rule_providers` stages into the process-global runtime
-        // static; tests run in parallel, so leave no real provider behind for
-        // other tests (e.g. routing property tests construct routers that load
-        // staged providers from the network).
-        crate::engine::set_runtime_rule_providers(Vec::new());
+        assert!(parse_providers(secure).is_ok());
     }
 
     #[test]
@@ -4240,7 +4212,7 @@ mod config_conversion_tests {
                 "interval": 3600
             }]
         }"#;
-        assert!(configure_proxy_providers(insecure).is_err());
+        assert!(parse_providers(insecure).is_err());
 
         let secure = r#"{
             "proxy_providers": [{
@@ -4250,11 +4222,7 @@ mod config_conversion_tests {
                 "interval": 3600
             }]
         }"#;
-        assert!(configure_proxy_providers(secure).is_ok());
-
-        // Leave no staged provider in the process-global static for parallel
-        // tests.
-        crate::engine::proxy_provider::set_runtime_proxy_providers(Vec::new());
+        assert!(parse_providers(secure).is_ok());
     }
 
     #[test]
@@ -4267,7 +4235,7 @@ mod config_conversion_tests {
                 "interval": 30
             }]
         }"#;
-        assert!(configure_proxy_providers(too_fast).is_err());
+        assert!(parse_providers(too_fast).is_err());
 
         let ok = r#"{
             "proxy_providers": [{
@@ -4277,11 +4245,7 @@ mod config_conversion_tests {
                 "interval": 60
             }]
         }"#;
-        assert!(configure_proxy_providers(ok).is_ok());
-
-        // Leave no staged provider in the process-global static for parallel
-        // tests (the engine loads runtime proxy providers on `Corduit::new`).
-        crate::engine::proxy_provider::set_runtime_proxy_providers(Vec::new());
+        assert!(parse_providers(ok).is_ok());
     }
 
     #[test]
@@ -4293,7 +4257,21 @@ mod config_conversion_tests {
                 "interval": 3600
             }]
         }"#;
-        assert!(configure_proxy_providers(missing_path).is_err());
+        assert!(parse_providers(missing_path).is_err());
+    }
+
+    #[test]
+    fn provider_sections_require_arrays_and_unique_keys() {
+        for input in [
+            r#"{"rule_providers":null}"#,
+            r#"{"proxy_providers":{}}"#,
+            r#"{"rule_providers":[],"rule_providers":[]}"#,
+        ] {
+            assert!(
+                parse_providers(input).is_err(),
+                "expected an error for {input}"
+            );
+        }
     }
 
     #[test]

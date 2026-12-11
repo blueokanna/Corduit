@@ -4,7 +4,7 @@
 //! IP address — an ISO 3166-1 alpha-2 country code in a stock GeoLite2 layout,
 //! or a provider label (`GOOGLE`, `CLOUDFRONT`, …) in the customized builds
 //! profiles ship: metadata parsing, search-tree traversal and
-//! map/string/pointer decoding. No third-party parser, no serde, no `unsafe` —
+//! map/string/pointer decoding using safe Rust —
 //! every read is bounds-checked so a corrupt database can only yield `None`,
 //! never a panic or out-of-bounds access.
 //!

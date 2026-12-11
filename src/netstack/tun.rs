@@ -10,7 +10,9 @@ use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
-use tracing::{debug, error, info, warn};
+#[cfg(any(windows, target_os = "android", target_os = "ios", target_env = "ohos"))]
+use tracing::debug;
+use tracing::{error, info, warn};
 
 /// How long TUN worker threads wait between polls when idle.
 const TUN_POLL_TIMEOUT: Duration = Duration::from_millis(100);
@@ -240,9 +242,7 @@ pub struct TunDevice {
         target_os = "openbsd",
         target_os = "netbsd",
     ))]
-    unix_device: Option<tun_rs::SyncDevice>,
-    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-    vpn_file: Option<std::fs::File>,
+    unix_workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl TunDevice {
@@ -254,29 +254,11 @@ impl TunDevice {
             .parse()
             .map_err(|e| NetStackError::Parse(format!("Invalid netmask: {}", e)))?;
 
-        Ok(Self {
-            config: TunConfig {
-                name: name.to_string(),
-                address,
-                netmask,
-                ..Default::default()
-            },
-            tx: None,
-            rx: None,
-            running: Arc::new(AtomicBool::new(false)),
-            shutdown: None,
-            #[cfg(windows)]
-            windows_session: None,
-            #[cfg(any(
-                all(target_os = "linux", not(target_env = "ohos")),
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "openbsd",
-                target_os = "netbsd",
-            ))]
-            unix_device: None,
-            #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-            vpn_file: None,
+        Self::with_config(TunConfig {
+            name: name.to_string(),
+            address,
+            netmask,
+            ..Default::default()
         })
     }
 
@@ -296,9 +278,7 @@ impl TunDevice {
                 target_os = "openbsd",
                 target_os = "netbsd",
             ))]
-            unix_device: None,
-            #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-            vpn_file: None,
+            unix_workers: Vec::new(),
         })
     }
 
@@ -313,12 +293,13 @@ impl TunDevice {
         if self.is_running() {
             return Ok(());
         }
+        self.release_workers();
         info!("Starting TUN device: {}", self.config.name);
-        self.running.store(true, Ordering::Release);
+        self.running = Arc::new(AtomicBool::new(true));
 
         #[cfg(windows)]
         if let Err(error) = self.start_windows() {
-            self.running.store(false, Ordering::Release);
+            self.release_workers();
             return Err(error);
         }
 
@@ -330,25 +311,25 @@ impl TunDevice {
             target_os = "netbsd",
         ))]
         if let Err(error) = self.start_unix() {
-            self.running.store(false, Ordering::Release);
+            self.release_workers();
             return Err(error);
         }
 
         #[cfg(target_os = "android")]
         if let Err(error) = self.start_android() {
-            self.running.store(false, Ordering::Release);
+            self.release_workers();
             return Err(error);
         }
 
         #[cfg(target_os = "ios")]
         if let Err(error) = self.start_ios() {
-            self.running.store(false, Ordering::Release);
+            self.release_workers();
             return Err(error);
         }
 
         #[cfg(target_env = "ohos")]
         if let Err(error) = self.start_ohos() {
-            self.running.store(false, Ordering::Release);
+            self.release_workers();
             return Err(error);
         }
 
@@ -448,6 +429,8 @@ impl TunDevice {
                         }
                     }
                 }
+                shutdown_read.cancel();
+                running_read.store(false, Ordering::Relaxed);
                 info!("TUN read task stopped");
             })
             .map_err(NetStackError::Io)?;
@@ -468,7 +451,11 @@ impl TunDevice {
 
                     match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
                         Ok(packet) => {
-                            match session_write.allocate_send_packet(packet.len() as u16) {
+                            let Ok(len) = u16::try_from(packet.len()) else {
+                                warn!("Discarding oversized Wintun packet");
+                                continue;
+                            };
+                            match session_write.allocate_send_packet(len) {
                                 Ok(mut send_packet) => {
                                     send_packet.bytes_mut().copy_from_slice(&packet);
                                     session_write.send_packet(send_packet);
@@ -484,6 +471,7 @@ impl TunDevice {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                shutdown_write.cancel();
                 running_write.store(false, Ordering::Relaxed);
                 info!("TUN write task stopped");
             })
@@ -617,6 +605,8 @@ impl TunDevice {
             .mtu(self.config.mtu)
             .build_sync()
             .map_err(|e| NetStackError::TunError(format!("Failed to create TUN: {}", e)))?;
+        device.set_nonblocking(true).map_err(NetStackError::Io)?;
+        let device = Arc::new(device);
 
         info!(
             "TUN device created: {} with address {}/{}",
@@ -630,15 +620,11 @@ impl TunDevice {
         self.tx = Some(tx_to_tun);
         self.rx = Some(SendReceiver::new(rx_from_tun));
         self.shutdown = Some(shutdown.clone());
-        self.unix_device = Some(device);
 
-        let running = self.running.clone();
-        let fd = self.unix_device.as_ref().unwrap().as_raw_fd();
-
-        let running_read = running.clone();
+        let running_read = self.running.clone();
         let shutdown_read = shutdown.clone();
-        let read_fd = fd;
-        std::thread::Builder::new()
+        let read_device = Arc::clone(&device);
+        let reader = std::thread::Builder::new()
             .name("tun-read".into())
             .spawn(move || {
                 let mut read_buf = vec![0u8; 65535];
@@ -649,7 +635,7 @@ impl TunDevice {
                     }
 
                     let mut pfd = libc::pollfd {
-                        fd: read_fd,
+                        fd: read_device.as_raw_fd(),
                         events: libc::POLLIN,
                         revents: 0,
                     };
@@ -665,78 +651,63 @@ impl TunDevice {
                     if ret == 0 {
                         continue;
                     }
-                    if pfd.revents & libc::POLLIN != 0 {
-                        let n = unsafe {
-                            libc::read(read_fd, read_buf.as_mut_ptr().cast(), read_buf.len())
-                        };
-                        if n < 0 {
-                            let e = std::io::Error::last_os_error();
-                            if e.kind() == std::io::ErrorKind::WouldBlock
-                                || e.kind() == std::io::ErrorKind::Interrupted
-                            {
-                                continue;
+                    if pfd.revents & libc::POLLIN == 0 {
+                        error!("TUN descriptor stopped accepting reads: {}", pfd.revents);
+                        break;
+                    }
+                    match read_device.recv(&mut read_buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let packet = BytesMut::from(&read_buf[..n]);
+                            if matches!(
+                                tx_to_stack.try_send(packet),
+                                Err(mpsc::TrySendError::Disconnected(_))
+                            ) {
+                                break;
                             }
-                            error!("TUN read error: {}", e);
-                            break;
                         }
-                        if n == 0 {
-                            info!("TUN read EOF");
-                            break;
-                        }
-                        let packet = BytesMut::from(&read_buf[..n as usize]);
-                        if matches!(
-                            tx_to_stack.try_send(packet),
-                            Err(mpsc::TrySendError::Disconnected(_))
-                        ) {
-                            debug!("Stack receiver dropped");
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => {
+                            error!("TUN read error: {e}");
                             break;
                         }
                     }
                 }
 
+                shutdown_read.cancel();
                 running_read.store(false, Ordering::Relaxed);
                 info!("TUN read task stopped");
             })
             .map_err(NetStackError::Io)?;
+        self.unix_workers.push(reader);
 
-        let running_write = running.clone();
-        let shutdown_write = shutdown.clone();
-        let write_fd = fd;
-        let rx_from_stack = rx_from_stack;
-        std::thread::Builder::new()
+        let running_write = self.running.clone();
+        let writer = std::thread::Builder::new()
             .name("tun-write".into())
             .spawn(move || {
-                loop {
-                    if shutdown_write.is_cancelled() {
-                        debug!("TUN shutdown requested");
-                        break;
-                    }
-
+                while !shutdown.is_cancelled() {
                     match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
                         Ok(packet) => {
-                            let mut written = 0usize;
-                            while written < packet.len() {
-                                let n = unsafe {
-                                    libc::write(
-                                        write_fd,
-                                        packet[written..].as_ptr().cast(),
-                                        packet.len() - written,
-                                    )
-                                };
-                                if n < 0 {
-                                    let e = std::io::Error::last_os_error();
-                                    if e.kind() == std::io::ErrorKind::WouldBlock
-                                        || e.kind() == std::io::ErrorKind::Interrupted
-                                    {
+                            while !shutdown.is_cancelled() {
+                                match device.send(&packet) {
+                                    Ok(n) if n == packet.len() => break,
+                                    Ok(n) => {
+                                        error!("TUN accepted {n} of {} packet bytes", packet.len());
+                                        break;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                                         continue;
                                     }
-                                    error!("TUN write error: {}", e);
-                                    break;
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                    Err(e) => {
+                                        error!("TUN write error: {e}");
+                                        break;
+                                    }
                                 }
-                                if n == 0 {
-                                    break;
-                                }
-                                written += n as usize;
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -744,10 +715,12 @@ impl TunDevice {
                     }
                 }
 
+                shutdown.cancel();
                 running_write.store(false, Ordering::Relaxed);
                 info!("TUN write task stopped");
             })
             .map_err(NetStackError::Io)?;
+        self.unix_workers.push(writer);
 
         Ok(())
     }
@@ -759,7 +732,7 @@ impl TunDevice {
     /// ownership of the caller's fd.
     #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     fn start_from_fd(&mut self, fd: i32) -> Result<()> {
-        use std::os::unix::io::FromRawFd;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
         if fd < 0 {
             return Err(NetStackError::TunError(
@@ -769,7 +742,7 @@ impl TunDevice {
 
         info!("Starting TUN with VPN fd={}", fd);
 
-        let dup_fd = unsafe { libc::dup(fd) };
+        let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         if dup_fd < 0 {
             return Err(NetStackError::TunError(format!(
                 "Failed to duplicate VPN fd: {}",
@@ -779,8 +752,7 @@ impl TunDevice {
 
         info!("Duplicated VPN fd: {} -> {}", fd, dup_fd);
 
-        let file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
-        self.vpn_file = Some(file);
+        let device = Arc::new(unsafe { OwnedFd::from_raw_fd(dup_fd) });
 
         let (tx_to_tun, rx_from_stack) = packet_queue::channel(packet_queue::MAX_QUEUED_PACKETS);
         let (tx_to_stack, rx_from_tun) = mpsc::sync_channel::<BytesMut>(1024);
@@ -795,7 +767,7 @@ impl TunDevice {
         let write_shutdown = shutdown;
 
         let running_read = running.clone();
-        let read_fd = dup_fd;
+        let read_device = Arc::clone(&device);
         std::thread::Builder::new()
             .name("tun-fd-read".into())
             .spawn(move || {
@@ -808,7 +780,7 @@ impl TunDevice {
                     }
 
                     let mut pfd = libc::pollfd {
-                        fd: read_fd,
+                        fd: read_device.as_raw_fd(),
                         events: libc::POLLIN,
                         revents: 0,
                     };
@@ -826,7 +798,11 @@ impl TunDevice {
                     }
                     if pfd.revents & libc::POLLIN != 0 {
                         let n = unsafe {
-                            libc::read(read_fd, read_buf.as_mut_ptr().cast(), read_buf.len())
+                            libc::read(
+                                read_device.as_raw_fd(),
+                                read_buf.as_mut_ptr().cast(),
+                                read_buf.len(),
+                            )
                         };
                         if n < 0 {
                             let e = std::io::Error::last_os_error();
@@ -850,16 +826,19 @@ impl TunDevice {
                             debug!("Stack receiver dropped");
                             break;
                         }
+                    } else {
+                        error!("VPN descriptor stopped accepting reads: {}", pfd.revents);
+                        break;
                     }
                 }
 
+                read_shutdown.cancel();
                 running_read.store(false, Ordering::Relaxed);
-                info!("Android TUN read task stopped");
+                info!("VPN TUN read task stopped");
             })
             .map_err(NetStackError::Io)?;
 
         let running_write = running.clone();
-        let write_fd = dup_fd;
         let rx_from_stack = rx_from_stack;
         std::thread::Builder::new()
             .name("tun-fd-write".into())
@@ -874,29 +853,26 @@ impl TunDevice {
 
                     match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
                         Ok(packet) => {
-                            let mut written = 0usize;
-                            while written < packet.len() {
+                            while !write_shutdown.is_cancelled() {
                                 let n = unsafe {
                                     libc::write(
-                                        write_fd,
-                                        packet[written..].as_ptr().cast(),
-                                        packet.len() - written,
+                                        device.as_raw_fd(),
+                                        packet.as_ptr().cast(),
+                                        packet.len(),
                                     )
                                 };
                                 if n < 0 {
                                     let e = std::io::Error::last_os_error();
-                                    if e.kind() == std::io::ErrorKind::WouldBlock
-                                        || e.kind() == std::io::ErrorKind::Interrupted
-                                    {
+                                    if e.kind() == std::io::ErrorKind::Interrupted {
                                         continue;
                                     }
-                                    error!("TUN fd write error: {}", e);
-                                    break;
+                                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                                        error!("TUN fd write error: {e}");
+                                    }
+                                } else if n as usize != packet.len() {
+                                    error!("VPN TUN accepted {n} of {} packet bytes", packet.len());
                                 }
-                                if n == 0 {
-                                    break;
-                                }
-                                written += n as usize;
+                                break;
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -904,8 +880,9 @@ impl TunDevice {
                     }
                 }
 
+                write_shutdown.cancel();
                 running_write.store(false, Ordering::Relaxed);
-                info!("Android TUN write task stopped");
+                info!("VPN TUN write task stopped");
             })
             .map_err(NetStackError::Io)?;
 
@@ -940,11 +917,14 @@ impl TunDevice {
     }
 
     pub fn stop(&mut self) -> Result<()> {
-        if !self.is_running() {
-            return Ok(());
-        }
         info!("Stopping TUN device: {}", self.config.name);
+        self.release_workers();
+        info!("TUN device {} stopped", self.config.name);
+        Ok(())
+    }
 
+    fn release_workers(&mut self) {
+        self.running.store(false, Ordering::Release);
         if let Some(shutdown) = self.shutdown.take() {
             shutdown.cancel();
         }
@@ -956,9 +936,19 @@ impl TunDevice {
 
         self.tx = None;
         self.rx = None;
-        self.running.store(false, Ordering::Release);
-        info!("TUN device {} stopped", self.config.name);
-        Ok(())
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+        ))]
+        for worker in self.unix_workers.drain(..) {
+            if worker.join().is_err() {
+                error!("TUN worker panicked");
+            }
+        }
     }
 
     pub fn send(&self, packet: BytesMut) -> Result<()> {
@@ -1006,35 +996,7 @@ impl Drop for TunDevice {
             warn!("TUN device dropped while still running");
         }
 
-        if let Some(shutdown) = self.shutdown.take() {
-            shutdown.cancel();
-        }
-
-        #[cfg(windows)]
-        if let Some(session) = self.windows_session.take() {
-            let _ = session.shutdown();
-        }
-
-        // Dropping `unix_device` / `vpn_file` closes the underlying fds,
-        // which also unblocks any worker thread still polling on them.
-        #[cfg(any(
-            all(target_os = "linux", not(target_env = "ohos")),
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-        ))]
-        {
-            self.unix_device.take();
-        }
-        #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-        {
-            self.vpn_file.take();
-        }
-
-        self.tx = None;
-        self.rx = None;
-        self.running.store(false, Ordering::Release);
+        self.release_workers();
     }
 }
 

@@ -16,7 +16,7 @@
 //! engine synchronously on the calling thread, and no panic ever unwinds
 //! across the `extern "C"` boundary.
 
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CString, c_char};
 use std::ptr;
 
 use crate::api;
@@ -108,18 +108,24 @@ fn check_request_size(len: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// SAFETY: `ptr` must be a valid NUL-terminated string (or null).
+/// SAFETY: `ptr` must be null or point to a readable NUL-terminated C string
+/// for the lifetime of the returned borrow.
 unsafe fn read_cstr<'a>(ptr: *const c_char, limit: usize) -> Result<&'a str, String> {
-    unsafe {
-        if ptr.is_null() {
-            return Ok("");
-        }
-        let bytes = CStr::from_ptr(ptr).to_bytes();
-        if bytes.len() > limit {
-            return Err("C string exceeds the input limit".into());
-        }
-        std::str::from_utf8(bytes).map_err(|_| "C string is not valid UTF-8".into())
+    if ptr.is_null() {
+        return Ok("");
     }
+    // Read at most one byte beyond the limit to accept a terminator at the boundary.
+    #[cfg(any(unix, windows))]
+    let len = unsafe { libc::strnlen(ptr.cast(), limit + 1) };
+    #[cfg(not(any(unix, windows)))]
+    let len = (0..=limit)
+        .find(|&offset| unsafe { ptr.add(offset).read() == 0 })
+        .unwrap_or(limit + 1);
+    if len > limit {
+        return Err("C string exceeds the input limit".into());
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    std::str::from_utf8(bytes).map_err(|_| "C string is not valid UTF-8".into())
 }
 
 /// Free a string returned by [`corduit_call`].
@@ -211,14 +217,12 @@ pub unsafe extern "C" fn corduit_call(
             nextjson::from_str(raw).map_err(|e| format!("invalid JSON request: {e}"))?
         };
 
-        dispatch(method, &value)
+        let response = dispatch(method, &value)?;
+        nextjson::to_string(&response).map_err(|e| format!("response encode failed: {e}"))
     }));
 
     match result {
-        Ok(Ok(v)) => match nextjson::to_string(&v) {
-            Ok(s) => FfiResponse::ok(s),
-            Err(e) => FfiResponse::err(format!("response encode failed: {e}")),
-        },
+        Ok(Ok(s)) => FfiResponse::ok(s),
         Ok(Err(e)) => FfiResponse::err(e),
         Err(_) => FfiResponse::err(
             "internal error: request handler panicked (no unwind across the FFI boundary)".into(),
@@ -263,14 +267,12 @@ pub unsafe extern "C" fn corduit_call_binary(
                 .map_err(|e| format!("invalid binary request: {e}"))?
         };
 
-        dispatch(method, &value)
+        let response = dispatch(method, &value)?;
+        rustbinary::serialize(&response).map_err(|e| format!("response encode failed: {e}"))
     }));
 
     match result {
-        Ok(Ok(v)) => match rustbinary::serialize(&v) {
-            Ok(bytes) => FfiBinaryResponse::ok(bytes),
-            Err(e) => FfiBinaryResponse::err(format!("response encode failed: {e}")),
-        },
+        Ok(Ok(bytes)) => FfiBinaryResponse::ok(bytes),
         Ok(Err(e)) => FfiBinaryResponse::err(e),
         Err(_) => FfiBinaryResponse::err(
             "internal error: request handler panicked (no unwind across the FFI boundary)".into(),
@@ -281,6 +283,7 @@ pub unsafe extern "C" fn corduit_call_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
 
     #[test]
     fn methods_discovery_returns_valid_json_array() {
@@ -358,6 +361,17 @@ mod tests {
             unsafe { corduit_string_free(response.data) };
             assert_ne!(code, 0, "accepted malformed input: {input:?}");
         }
+    }
+
+    #[test]
+    fn c_string_scan_accepts_the_boundary_and_rejects_overlong_input() {
+        let input = c"get_version";
+        let limit = input.to_bytes().len();
+        assert_eq!(
+            unsafe { read_cstr(input.as_ptr(), limit) }.unwrap(),
+            "get_version"
+        );
+        assert!(unsafe { read_cstr(input.as_ptr(), limit - 1) }.is_err());
     }
 
     #[test]

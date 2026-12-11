@@ -35,7 +35,7 @@
 //! ```
 
 /// String-based codec for unit-variant enums whose JSON form is a plain string
-/// (e.g. `"mode": "gun"`), matching the serde-era config spelling.
+/// (e.g. `"mode": "gun"`), preserving the existing config spelling.
 ///
 /// nextjson's derived enum codec is externally tagged (`{"gun": null}`);
 /// protocol configs spell these values as strings, so the enums below get an

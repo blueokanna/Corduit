@@ -392,7 +392,7 @@ fn authorized(req: &Request<Body>, secret: &str) -> bool {
 
 /// `GET /version`.
 ///
-/// `premium` and `meta` advertise vendor extensions (provider hot-reloading,
+/// `premium` and `meta` advertise upstream extensions (provider hot-reloading,
 /// `/providers/*`, rule-set APIs). This controller implements the subset the
 /// common protocol defines, so a dashboard that trusted those flags would call
 /// routes that do not exist here. Reporting `false` makes it fall back to the
@@ -1492,11 +1492,11 @@ mod tests {
     // -- shapes ------------------------------------------------------------
 
     #[test]
-    fn version_reports_no_vendor_extensions() {
+    fn version_reports_no_upstream_extensions() {
         let server = spawn_loopback(SECRET);
         let value = json(server.addr(), "/version", Some(SECRET));
         assert!(value.get("version").and_then(|v| v.as_str()).is_some());
-        // No vendor extension is implemented, so neither flag may be set.
+        // Both extension flags are disabled in Corduit.
         assert_eq!(value.get("meta").and_then(|v| v.as_bool()), Some(false));
         assert_eq!(value.get("premium").and_then(|v| v.as_bool()), Some(false));
         server.stop();

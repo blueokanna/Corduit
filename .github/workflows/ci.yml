@@ -111,8 +111,7 @@ jobs:
           target: x86_64-linux-android
           args: --locked --workspace --all-targets --all-features
 
-      # Full-feature Android at the declared MSRV. The `.mrs` decoder is zstd,
-      # which is C, so this is the job that has the NDK for it.
+      # Full-feature Android at the declared MSRV, with the NDK toolchain.
       - name: Install Rust 1.95 (MSRV)
         uses: dtolnay/rust-toolchain@1.95.0
         with:

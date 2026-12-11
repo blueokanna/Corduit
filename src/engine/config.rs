@@ -8,23 +8,23 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize, Default)]
 pub struct Config {
     /// General settings
-    #[serde(default)]
+    #[njson(default)]
     pub general: GeneralConfig,
 
     /// DNS configuration
-    #[serde(default)]
+    #[njson(default)]
     pub dns: DnsConfig,
 
     /// Inbound configurations
-    #[serde(default)]
+    #[njson(default)]
     pub inbounds: Vec<InboundConfig>,
 
     /// Outbound configurations
-    #[serde(default)]
+    #[njson(default)]
     pub outbounds: Vec<OutboundConfig>,
 
     /// Routing rules
-    #[serde(default)]
+    #[njson(default)]
     pub rules: Vec<RuleConfig>,
 }
 
@@ -70,24 +70,24 @@ pub struct GeneralConfig {
     pub authentication: Option<Vec<AuthenticationConfig>>,
 
     /// Allow LAN access
-    #[serde(default)]
+    #[njson(default)]
     pub allow_lan: bool,
 
     /// Address an inbound falls back to when no inbound declares its own listen
     /// address.
-    #[serde(default = "default_bind_address")]
+    #[njson(default = "default_bind_address")]
     pub bind_address: String,
 
     /// Mode: Rule, Global, Direct
-    #[serde(default)]
+    #[njson(default)]
     pub mode: Mode,
 
     /// Log level
-    #[serde(default)]
+    #[njson(default)]
     pub log_level: LogLevel,
 
     /// IPv6 support
-    #[serde(default)]
+    #[njson(default)]
     pub ipv6: bool,
 
     /// Try a name's addresses concurrently instead of one after another.
@@ -95,7 +95,7 @@ pub struct GeneralConfig {
     /// A name often has several addresses and only some of them work; dialling
     /// them in order makes the client wait out every dead one. Racing them costs
     /// extra sockets and succeeds as soon as *any* address answers.
-    #[serde(default)]
+    #[njson(default)]
     pub tcp_concurrent: bool,
 
     /// External controller settings
@@ -134,22 +134,22 @@ impl Default for GeneralConfig {
 /// (a private or reserved one), or as a domain the operator already knows is a
 /// target. These are the three ways to say "do not trust this answer".
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
-#[serde(rename_all = "kebab-case")]
+#[njson(rename_all = "kebab-case")]
 pub struct FallbackFilterConfig {
     /// Treat an answer that resolves into the domestic country as suspect.
-    #[serde(default = "default_enabled_true")]
+    #[njson(default = "default_enabled_true")]
     pub geoip: bool,
 
     /// Which country the primary resolvers are assumed to sit inside.
-    #[serde(default = "default_geoip_code", alias = "geoip_code")]
+    #[njson(default = "default_geoip_code", alias = "geoip_code")]
     pub geoip_code: String,
 
     /// Networks that make an answer suspect, e.g. `127.0.0.0/8`.
-    #[serde(default)]
+    #[njson(default)]
     pub ipcidr: Vec<String>,
 
     /// Domains that always go through the fallback set.
-    #[serde(default)]
+    #[njson(default)]
     pub domain: Vec<String>,
 }
 
@@ -200,18 +200,18 @@ fn default_dns_cache_size() -> usize {
 /// rejected, because the operator has no way to tell the difference and will
 /// debug the wrong layer.
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
-#[serde(rename_all = "kebab-case")]
+#[njson(rename_all = "kebab-case")]
 pub struct DnsConfig {
     /// Enable the DNS section.
-    #[serde(default)]
+    #[njson(default)]
     pub enable: bool,
 
     /// Address the client-facing DNS server listens on.
-    #[serde(default = "default_dns_listen")]
+    #[njson(default = "default_dns_listen")]
     pub listen: String,
 
     /// Upstream resolvers, tried in order.
-    #[serde(default = "default_dns_nameservers")]
+    #[njson(default = "default_dns_nameservers")]
     pub nameservers: Vec<String>,
 
     /// Resolvers used for an answer the filter rejects; see
@@ -223,7 +223,7 @@ pub struct DnsConfig {
     /// including a proxy node that legitimately lives at a LAN address. An
     /// operator who wants that behaviour names the servers; a default must not
     /// decide it for them.
-    #[serde(default)]
+    #[njson(default)]
     pub fallback: Vec<String>,
 
     /// Resolvers used only to resolve a resolver's own hostname.
@@ -233,31 +233,31 @@ pub struct DnsConfig {
     /// the loop. When it is empty, the plain-address upstreams from
     /// `nameservers` are used; when there are none of those either, the system
     /// resolver is the last resort.
-    #[serde(default, alias = "default_nameserver")]
+    #[njson(default, alias = "default_nameserver")]
     pub default_nameserver: Vec<String>,
 
     /// Resolution mode.
-    #[serde(default, alias = "enhanced_mode")]
+    #[njson(default, alias = "enhanced_mode")]
     pub enhanced_mode: DnsMode,
 
     /// Per-suffix resolver overrides (`nameserver-policy`): keys like
     /// `+.example.com`, values are upstream server strings. Applies to the
     /// engine's own outbound server names (node domains).
-    #[serde(default, alias = "nameserver_policy")]
-    #[serde(with = "crate::common::json_map")]
+    #[njson(default, alias = "nameserver_policy")]
+    #[njson(with = "crate::common::json_map")]
     pub nameserver_policy: std::collections::HashMap<String, Vec<String>>,
 
     /// When to re-resolve through `fallback`.
-    #[serde(default, alias = "fallback_filter")]
+    #[njson(default, alias = "fallback_filter")]
     pub fallback_filter: FallbackFilterConfig,
 
     /// Address pool handed out in fake-IP mode, in CIDR form.
-    #[serde(default = "default_fake_ip_range", alias = "fake_ip_range")]
+    #[njson(default = "default_fake_ip_range", alias = "fake_ip_range")]
     pub fake_ip_range: String,
 
     /// Suffixes that must never receive a fake address, because the client
     /// needs the real one to reach them.
-    #[serde(default, alias = "fake_ip_filter")]
+    #[njson(default, alias = "fake_ip_filter")]
     pub fake_ip_filter: Vec<String>,
 
     /// TTL handed to the client for a fake address, in seconds.
@@ -266,20 +266,20 @@ pub struct DnsConfig {
     /// bounds how long a client can keep dialling an address that may no longer
     /// be mapped. Ten seconds is short on purpose: a longer TTL widens exactly
     /// that window, and nothing is gained by widening it.
-    #[serde(default = "default_fake_ip_ttl", alias = "fake_ip_ttl")]
+    #[njson(default = "default_fake_ip_ttl", alias = "fake_ip_ttl")]
     pub fake_ip_ttl: u32,
 
     /// Static host entries, answered without asking anyone.
-    #[serde(default)]
-    #[serde(with = "crate::common::json_map")]
+    #[njson(default)]
+    #[njson(with = "crate::common::json_map")]
     pub hosts: std::collections::HashMap<String, String>,
 
     /// Whether `hosts` is consulted at all.
-    #[serde(default = "default_enabled_true", alias = "use_hosts")]
+    #[njson(default = "default_enabled_true", alias = "use_hosts")]
     pub use_hosts: bool,
 
     /// Entries the resolver's forward cache may hold.
-    #[serde(default = "default_dns_cache_size", alias = "cache_size")]
+    #[njson(default = "default_dns_cache_size", alias = "cache_size")]
     pub cache_size: usize,
 }
 
@@ -364,33 +364,33 @@ impl Default for DnsConfig {
 
 /// Inbound configuration
 #[derive(Debug, Clone, NsonDeserialize)]
-#[serde(from = "wire::Inbound")]
+#[njson(from = "wire::Inbound")]
 pub struct InboundConfig {
     /// Inbound type
-    #[serde(rename = "type")]
+    #[njson(rename = "type")]
     pub inbound_type: InboundType,
 
     /// Tag for routing
     pub tag: String,
 
     /// Listening address
-    #[serde(default = "default_bind_address")]
+    #[njson(default = "default_bind_address")]
     pub listen: String,
 
     /// Listening port
     pub port: u16,
 
     /// Protocol-specific options
-    #[serde(flatten)]
+    #[njson(flatten)]
     pub options: HashMap<String, nextjson::Value>,
 }
 
 /// Outbound configuration
 #[derive(Debug, Clone, NsonDeserialize)]
-#[serde(from = "wire::Outbound")]
+#[njson(from = "wire::Outbound")]
 pub struct OutboundConfig {
     /// Outbound type
-    #[serde(rename = "type")]
+    #[njson(rename = "type")]
     pub outbound_type: OutboundType,
 
     /// Tag for routing
@@ -403,7 +403,7 @@ pub struct OutboundConfig {
     pub port: Option<u16>,
 
     /// Protocol-specific options
-    #[serde(flatten)]
+    #[njson(flatten)]
     pub options: HashMap<String, nextjson::Value>,
 }
 
@@ -411,12 +411,12 @@ pub struct OutboundConfig {
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct RuleConfig {
     /// Rule type
-    #[serde(rename = "type")]
+    #[njson(rename = "type")]
     pub rule_type: RuleType,
 
     /// Payload (match pattern). Empty for the logical combinators, whose
     /// condition lives in [`RuleConfig::rules`].
-    #[serde(default)]
+    #[njson(default)]
     pub payload: String,
 
     /// Target outbound tag
@@ -424,7 +424,7 @@ pub struct RuleConfig {
 
     /// Process name (legacy single-purpose field kept for older profiles;
     /// `process-name` rules read their pattern from `payload`)
-    #[serde(default)]
+    #[njson(default)]
     pub process_name: Option<String>,
 
     /// `no-resolve`: forbid this rule from seeing an address obtained by
@@ -435,7 +435,7 @@ pub struct RuleConfig {
     /// DNS query. With it the rule only ever compares against an address the
     /// client actually supplied, and the router skips the lookup entirely when
     /// every IP rule is marked this way.
-    #[serde(default)]
+    #[njson(default)]
     pub no_resolve: bool,
 
     /// Child rules for `and` / `or` / `not`.
@@ -445,7 +445,7 @@ pub struct RuleConfig {
     /// the compiler rejects that cycle outright. The router decodes one level
     /// at a time while compiling, so nesting depth stays unbounded while the
     /// config structure stays flat.
-    #[serde(default)]
+    #[njson(default)]
     pub rules: Vec<nextjson::Value>,
 }
 

@@ -295,7 +295,7 @@ fn path_segments(path: &str) -> Vec<&str> {
     path.split('/').filter(|s| !s.is_empty()).collect()
 }
 
-/// API server built on courierust's HTTP types — no web framework, no serde.
+/// API server built on courierust's HTTP types and NextJson codecs.
 pub struct ApiServer {
     state: ApiState,
 }

@@ -18,7 +18,9 @@
 use crate::common::stream::BoxStream;
 use crate::engine::config::{Config, OutboundConfig, OutboundType};
 use crate::engine::error::{Error, Result};
-use crate::engine::proxy_provider::{ProxyProviderManager, runtime_proxy_providers};
+use crate::engine::proxy_provider::{
+    ProxyProviderConfig, ProxyProviderManager, runtime_proxy_providers,
+};
 use parking_lot::RwLock as ParkingRwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -223,6 +225,7 @@ pub struct OutboundManager {
     /// Tags that came from proxy providers, so a background refresh can
     /// replace exactly those entries in the shared registry.
     provider_tags: parking_lot::RwLock<std::collections::HashSet<String>>,
+    provider_update: parking_lot::Mutex<()>,
 }
 
 /// The synchronous outbound contract. Every method blocks the calling
@@ -379,11 +382,18 @@ pub(crate) fn build_outbound_proxy(
 
 impl OutboundManager {
     pub fn new(config: Arc<ParkingRwLock<Config>>) -> Result<Self> {
+        Self::new_with_providers(config, runtime_proxy_providers())
+    }
+
+    pub(crate) fn new_with_providers(
+        config: Arc<ParkingRwLock<Config>>,
+        provider_configs: Vec<ProxyProviderConfig>,
+    ) -> Result<Self> {
         let proxies: ProxyRegistry = Arc::new(ParkingRwLock::new(HashMap::new()));
         let proxy_providers = Arc::new(ProxyProviderManager::new());
         let (proxy_list, provider_tags) = {
             let config_read = config.read();
-            Self::build_outbounds(&config_read, &proxies, &proxy_providers)?
+            Self::build_outbounds(&config_read, &proxies, &proxy_providers, provider_configs)?
         };
 
         Ok(Self {
@@ -392,6 +402,7 @@ impl OutboundManager {
             proxy_list: parking_lot::RwLock::new(proxy_list),
             proxy_providers,
             provider_tags: parking_lot::RwLock::new(provider_tags),
+            provider_update: parking_lot::Mutex::new(()),
         })
     }
 
@@ -410,9 +421,11 @@ impl OutboundManager {
         config: &Config,
         registry: &ProxyRegistry,
         provider_manager: &ProxyProviderManager,
+        provider_configs: Vec<ProxyProviderConfig>,
     ) -> Result<BuiltOutbounds> {
         let mut proxy_list: Vec<Arc<dyn OutboundProxy>> = Vec::new();
         let mut proxy_group_configs: Vec<OutboundConfig> = Vec::new();
+        let mut outbounds = HashMap::new();
         let mut provider_tags: std::collections::HashSet<String> = Default::default();
 
         for outbound_config in &config.outbounds {
@@ -421,13 +434,12 @@ impl OutboundManager {
             if let Some(p) = proxy {
                 let tag = p.tag().to_string();
                 proxy_list.push(p.clone());
-                registry.write().insert(tag, p);
+                outbounds.insert(tag, p);
             } else {
                 proxy_group_configs.push(outbound_config.clone());
             }
         }
 
-        let provider_configs = runtime_proxy_providers();
         for provider_config in provider_configs {
             provider_manager.add_provider(provider_config)?;
         }
@@ -435,21 +447,27 @@ impl OutboundManager {
             let tag = proxy.tag().to_string();
             provider_tags.insert(tag.clone());
             proxy_list.push(proxy.clone());
-            registry.write().insert(tag, proxy);
+            outbounds.insert(tag, proxy);
         }
 
         // Pass 3: proxy groups with access to the registry. A group's
         // `use: [provider]` option is expanded into explicit member tags
         // before construction, so the group itself never has to know that
         // providers exist: it resolves members by tag and nothing else.
+        let mut groups = Vec::with_capacity(proxy_group_configs.len());
         for mut group_config in proxy_group_configs {
             Self::expand_provider_use(&mut group_config, provider_manager)?;
             let group = Arc::new(GroupOutbound::new(group_config, registry.clone())?);
-            group.ensure_prober();
-            let proxy: Arc<dyn OutboundProxy> = group;
+            let proxy: Arc<dyn OutboundProxy> = group.clone();
             let tag = proxy.tag().to_string();
             proxy_list.push(proxy.clone());
-            registry.write().insert(tag, proxy);
+            outbounds.insert(tag, proxy);
+            groups.push(group);
+        }
+
+        *registry.write() = outbounds;
+        for group in groups {
+            group.ensure_prober();
         }
 
         Ok((proxy_list, provider_tags))
@@ -459,6 +477,7 @@ impl OutboundManager {
     /// background updater refreshed the providers. Removes tags that
     /// disappeared from the subscriptions and re-registers current nodes.
     pub fn sync_provider_proxies(&self) -> Result<()> {
+        let _update = self.provider_update.lock();
         let current: Vec<Arc<dyn OutboundProxy>> = self.proxy_providers.get_all_proxies();
         let current_tags: std::collections::HashSet<String> = current
             .iter()
@@ -574,12 +593,17 @@ impl OutboundManager {
     /// Rebuild the proxy pool from the current configuration. Removed
     /// outbounds are dropped; the registry is replaced atomically.
     pub fn reload(&self) -> Result<()> {
+        self.reload_with_providers(runtime_proxy_providers())
+    }
+
+    pub(crate) fn reload_with_providers(&self, providers: Vec<ProxyProviderConfig>) -> Result<()> {
+        let _update = self.provider_update.lock();
+        let prepared = ProxyProviderManager::new();
         let rebuilt = {
             let config = self.config.read();
-            self.proxies.write().clear();
-            self.proxy_providers.clear();
-            Self::build_outbounds(&config, &self.proxies, &self.proxy_providers)?
+            Self::build_outbounds(&config, &self.proxies, &prepared, providers)?
         };
+        self.proxy_providers.replace_from(prepared);
         *self.proxy_list.write() = rebuilt.0;
         *self.provider_tags.write() = rebuilt.1;
         tracing::info!(
@@ -638,6 +662,14 @@ impl OutboundManager {
     pub fn get_selector_proxy(&self, group_tag: &str) -> Option<String> {
         let selections = get_global_selector_selections();
         selections.read().get(group_tag).cloned()
+    }
+}
+
+impl Drop for OutboundManager {
+    fn drop(&mut self) {
+        // Groups own a registry handle. Removing the registry's group references
+        // releases that cycle when the manager is retired.
+        self.proxies.write().clear();
     }
 }
 

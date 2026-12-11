@@ -43,48 +43,48 @@ pub struct DnsConfig {
     pub nameservers: Vec<String>,
     pub fallback: Vec<String>,
     pub enhanced_mode: String,
-    #[serde(default)]
-    #[serde(with = "crate::common::json_map")]
+    #[njson(default)]
+    #[njson(with = "crate::common::json_map")]
     pub nameserver_policy: std::collections::HashMap<String, Vec<String>>,
     /// Resolvers used only to resolve a resolver's own hostname.
-    #[serde(default)]
+    #[njson(default)]
     pub default_nameserver: Vec<String>,
     /// When an answer is suspect enough to re-resolve through `fallback`.
-    #[serde(default)]
+    #[njson(default)]
     pub fallback_filter: Option<DnsFallbackFilterDto>,
     /// Fake-IP pool in CIDR form. `None` keeps the engine default rather than
     /// replacing it with an empty string.
-    #[serde(default)]
+    #[njson(default)]
     pub fake_ip_range: Option<String>,
     /// Suffixes that must never receive a fake address.
-    #[serde(default)]
+    #[njson(default)]
     pub fake_ip_filter: Vec<String>,
     /// TTL handed to the client for a fake address. `None` keeps the engine
     /// default rather than replacing it with zero.
-    #[serde(default)]
+    #[njson(default)]
     pub fake_ip_ttl: Option<u32>,
     /// Static host entries.
-    #[serde(default)]
-    #[serde(with = "crate::common::json_map")]
+    #[njson(default)]
+    #[njson(with = "crate::common::json_map")]
     pub hosts: std::collections::HashMap<String, String>,
     /// Whether `hosts` is consulted. `None` keeps the engine default.
-    #[serde(default)]
+    #[njson(default)]
     pub use_hosts: Option<bool>,
     /// Forward-cache capacity. `None` keeps the engine default.
-    #[serde(default)]
+    #[njson(default)]
     pub cache_size: Option<usize>,
 }
 
 /// `fallback-filter` for FFI.
 #[derive(Debug, Clone, Default, NsonSerialize, NsonDeserialize)]
 pub struct DnsFallbackFilterDto {
-    #[serde(default)]
+    #[njson(default)]
     pub geoip: Option<bool>,
-    #[serde(default)]
+    #[njson(default)]
     pub geoip_code: Option<String>,
-    #[serde(default)]
+    #[njson(default)]
     pub ipcidr: Vec<String>,
-    #[serde(default)]
+    #[njson(default)]
     pub domain: Vec<String>,
 }
 
@@ -113,17 +113,17 @@ pub struct OutboundConfig {
 pub struct RuleConfig {
     pub rule_type: String,
     /// Match pattern. Empty for the logical combinators.
-    #[serde(default)]
+    #[njson(default)]
     pub payload: String,
     pub outbound: String,
-    #[serde(default)]
+    #[njson(default)]
     pub process_name: Option<String>,
     /// `no-resolve` modifier, carried through to the engine unchanged.
-    #[serde(default)]
+    #[njson(default)]
     pub no_resolve: bool,
     /// Child rules for `and` / `or` / `not`, carried through as untyped values
     /// so nesting depth is not fixed by this DTO.
-    #[serde(default)]
+    #[njson(default)]
     pub rules: Vec<nextjson::Value>,
 }
 
@@ -363,26 +363,26 @@ pub struct DnsConfigDto {
     pub enhanced_mode: String,
     pub nameservers: Vec<String>,
     pub fallback: Vec<String>,
-    #[serde(default)]
-    #[serde(with = "crate::common::json_map")]
+    #[njson(default)]
+    #[njson(with = "crate::common::json_map")]
     pub nameserver_policy: std::collections::HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[njson(default)]
     pub default_nameserver: Vec<String>,
-    #[serde(default)]
+    #[njson(default)]
     pub fallback_filter: DnsFallbackFilterDto,
-    #[serde(default)]
+    #[njson(default)]
     pub fake_ip_range: String,
-    #[serde(default)]
+    #[njson(default)]
     pub fake_ip_filter: Vec<String>,
-    #[serde(default)]
+    #[njson(default)]
     pub fake_ip_ttl: u32,
     /// Number of static host entries in effect. The entries themselves are not
     /// exported: a UI only needs the count, and a hosts file can be large.
-    #[serde(default)]
+    #[njson(default)]
     pub host_count: usize,
-    #[serde(default)]
+    #[njson(default)]
     pub use_hosts: bool,
-    #[serde(default)]
+    #[njson(default)]
     pub cache_size: usize,
 }
 

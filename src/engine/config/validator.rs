@@ -1,5 +1,9 @@
 use crate::engine::config::*;
 use crate::engine::error::{Error, Result};
+use crate::engine::proxy_provider::{ProxyProviderConfig, runtime_proxy_providers};
+use std::collections::{HashMap, HashSet};
+
+const MAX_GROUP_DEPTH: usize = 32;
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -7,23 +11,24 @@ pub struct ConfigValidator;
 impl ConfigValidator {
     /// Validate the entire configuration
     pub fn validate(config: &Config) -> Result<()> {
+        Self::validate_with_providers(config, &runtime_proxy_providers())
+    }
+
+    pub(crate) fn validate_with_providers(
+        config: &Config,
+        providers: &[ProxyProviderConfig],
+    ) -> Result<()> {
         Self::validate_general(&config.general)?;
         Self::validate_dns(&config.dns)?;
         Self::validate_inbounds(&config.inbounds)?;
         Self::validate_outbounds(&config.outbounds)?;
         Self::validate_rules(&config.rules)?;
-        Self::validate_cross_references(config)?;
+        Self::validate_cross_references(config, providers)?;
         Ok(())
     }
 
     /// Validate general configuration
     fn validate_general(general: &GeneralConfig) -> Result<()> {
-        // Only the port fields something actually reads are validated here.
-        // `mixed_port` and `socks_port` select the local inbound that captured
-        // TUN traffic is handed to, and `bind_address` is the listen address an
-        // inbound falls back to; `port`, `redir_port` and `tproxy_port` were
-        // accepted and never read, so they are gone from the schema instead of
-        // being validated for an effect they never had.
         for (label, port) in [
             ("socks_port", general.socks_port),
             ("mixed_port", general.mixed_port),
@@ -35,17 +40,10 @@ impl ConfigValidator {
             }
         }
 
-        // Validate bind address
         if general.bind_address.is_empty() {
             return Err(Error::config("bind_address cannot be empty"));
         }
 
-        // The external controller is served by `rpc::controller`. Its address is
-        // parsed here so that a typo is a load error instead of a dashboard
-        // that quietly never appears. Whether the address may be *served* is a
-        // separate question, answered at bind time by
-        // `ExternalControllerConfig::guard`, which refuses a non-loopback bind
-        // without a secret.
         if let Some(external_controller) = general
             .external_controller
             .as_deref()
@@ -59,9 +57,6 @@ impl ConfigValidator {
             .map_err(Error::config)?;
         }
 
-        // `external-ui` serves a dashboard's static files, which this build
-        // does not do. Saying so is the difference between a setting that does
-        // nothing and a setting that silently does nothing.
         if general.external_ui.is_some() {
             tracing::warn!(
                 "external-ui is configured but this build serves no static dashboard \
@@ -69,7 +64,6 @@ impl ConfigValidator {
             );
         }
 
-        // Validate IPv6 setting doesn't conflict with bind address
         if !general.ipv6
             && general.bind_address.contains(':')
             && !general.bind_address.starts_with('[')
@@ -93,9 +87,6 @@ impl ConfigValidator {
         if dns.enable && dns.listen.trim().is_empty() {
             return Err(Error::config("DNS listen address cannot be empty"));
         }
-        // A listener is started from this string, so an address it cannot parse
-        // is a configuration error — not something to discover as a warning at
-        // startup, when the operator has already stopped reading.
         if dns.enable {
             dns.listen
                 .trim()
@@ -211,7 +202,6 @@ impl ConfigValidator {
         let mut tags = std::collections::HashSet::new();
 
         for inbound in inbounds {
-            // Check for duplicate tags
             if !tags.insert(&inbound.tag) {
                 return Err(Error::config(format!(
                     "Duplicate inbound tag: {}",
@@ -219,12 +209,10 @@ impl ConfigValidator {
                 )));
             }
 
-            // Validate tag
             if inbound.tag.is_empty() {
                 return Err(Error::config("Inbound tag cannot be empty"));
             }
 
-            // Validate listen address
             if inbound.listen.is_empty() {
                 return Err(Error::config(format!(
                     "Inbound {} listen address cannot be empty",
@@ -232,7 +220,6 @@ impl ConfigValidator {
                 )));
             }
 
-            // Validate port
             if inbound.port == 0 {
                 return Err(Error::config(format!(
                     "Inbound {} has invalid port",
@@ -240,16 +227,11 @@ impl ConfigValidator {
                 )));
             }
 
-            // Type-specific validation
             match inbound.inbound_type {
                 InboundType::Http | InboundType::Socks5 | InboundType::Mixed => {
                     // These types are supported
                 }
                 InboundType::Redir | InboundType::Tproxy => {
-                    // No listener is implemented for transparent redirection
-                    // on any platform. Rejecting the config is the honest
-                    // outcome; accepting it would start an engine that answers
-                    // nothing while claiming the inbound exists.
                     return Err(Error::config(format!(
                         "Inbound type {:?} has no listener in this engine: transparent \
                          redirection is not implemented (use an http/socks5/mixed listener, \
@@ -258,9 +240,6 @@ impl ConfigValidator {
                     )));
                 }
                 InboundType::Tun => {
-                    // TUN is driven by the platform entry points
-                    // (`start_tun` / the VPN service hooks), never by the
-                    // `inbounds` list.
                     return Err(Error::config(
                         "A `tun` entry in `inbounds` is not supported: TUN mode is started \
                          through the platform entry points, not the listener list"
@@ -296,8 +275,6 @@ impl ConfigValidator {
                 return Err(Error::config("Outbound tag cannot be empty"));
             }
 
-            // A protocol this build did not compile in fails here, naming the
-            // cargo feature — not later on a missing server field.
             if let Some(feature) = outbound.outbound_type.disabled_feature() {
                 return Err(disabled_protocol_error(&outbound.tag, feature));
             }
@@ -427,10 +404,9 @@ impl ConfigValidator {
     }
 
     /// Validate cross-references between configuration sections
-    fn validate_cross_references(config: &Config) -> Result<()> {
+    fn validate_cross_references(config: &Config, providers: &[ProxyProviderConfig]) -> Result<()> {
         // Collect all outbound tags
-        let outbound_tags: std::collections::HashSet<_> =
-            config.outbounds.iter().map(|o| o.tag.as_str()).collect();
+        let outbound_tags: HashSet<_> = config.outbounds.iter().map(|o| o.tag.as_str()).collect();
 
         // Check that all rule outbound references exist
         for rule in &config.rules {
@@ -442,10 +418,12 @@ impl ConfigValidator {
             }
         }
 
-        // Proxy groups (selector/url-test/fallback/load-balance/relay) reference
-        // other outbounds by tag through their `outbounds` option. Validate those
-        // references eagerly so a typo fails config validation instead of at
-        // runtime when traffic is routed.
+        let provider_names: HashSet<&str> = providers
+            .iter()
+            .map(|provider| provider.name.as_str())
+            .collect();
+        let mut groups = HashMap::new();
+
         for outbound in &config.outbounds {
             if !matches!(
                 outbound.outbound_type,
@@ -490,18 +468,13 @@ impl ConfigValidator {
             // references that are neither static outbounds nor builtins are
             // allowed (they are resolved at group-construction time); when no
             // provider is declared the check stays strict so typos fail early.
-            let provider_names: std::collections::HashSet<String> =
-                crate::engine::proxy_provider::runtime_proxy_providers()
-                    .iter()
-                    .map(|provider| provider.name.clone())
-                    .collect();
             let has_dynamic_tags = !provider_names.is_empty();
 
             for member in &members {
                 let is_builtin =
                     member.eq_ignore_ascii_case("direct") || member.eq_ignore_ascii_case("reject");
-                let is_static =
-                    outbound_tags.contains(member.as_str()) || provider_names.contains(member);
+                let is_static = outbound_tags.contains(member.as_str())
+                    || provider_names.contains(member.as_str());
                 if !is_builtin && !is_static && !has_dynamic_tags {
                     return Err(Error::config(format!(
                         "Proxy group '{}' references non-existent outbound: {}",
@@ -525,7 +498,7 @@ impl ConfigValidator {
                     )));
                 };
                 for use_name in use_names {
-                    if !provider_names.contains(&use_name) {
+                    if !provider_names.contains(use_name.as_str()) {
                         return Err(Error::config(format!(
                             "Proxy group '{}' references unknown proxy provider: {}",
                             outbound.tag, use_name
@@ -533,15 +506,78 @@ impl ConfigValidator {
                     }
                 }
             }
+            groups.insert(outbound.tag.as_str(), members);
         }
 
+        let mut depths = HashMap::new();
+        let mut visiting = HashSet::new();
+        for tag in groups.keys() {
+            Self::validate_group_depth(tag, &groups, &mut depths, &mut visiting)?;
+        }
         Ok(())
+    }
+
+    // The data plane follows group membership recursively, so bound both the
+    // validation walk and the longest path through the compiled group graph.
+    fn validate_group_depth<'a>(
+        tag: &'a str,
+        groups: &'a HashMap<&str, Vec<String>>,
+        depths: &mut HashMap<&'a str, usize>,
+        visiting: &mut HashSet<&'a str>,
+    ) -> Result<usize> {
+        let Some(members) = groups.get(tag) else {
+            return Ok(0);
+        };
+        if let Some(&depth) = depths.get(tag) {
+            return Ok(depth);
+        }
+        if !visiting.insert(tag) {
+            return Err(Error::config(format!(
+                "Proxy group cycle involving '{tag}'"
+            )));
+        }
+        let depth_error = || {
+            Error::config(format!(
+                "Proxy group '{tag}' exceeds {MAX_GROUP_DEPTH} levels of nesting"
+            ))
+        };
+        if visiting.len() > MAX_GROUP_DEPTH {
+            return Err(depth_error());
+        }
+
+        let mut depth = 1;
+        for member in members {
+            depth = depth.max(Self::validate_group_depth(member, groups, depths, visiting)? + 1);
+        }
+        if depth > MAX_GROUP_DEPTH {
+            return Err(depth_error());
+        }
+        visiting.remove(tag);
+        depths.insert(tag, depth);
+        Ok(depth)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_cycles_in_proxy_group_membership() {
+        let config: Config = nextjson::from_str(
+            r#"{
+                "inbounds":[{"type":"mixed","tag":"local","listen":"127.0.0.1","port":7890}],
+                "outbounds":[
+                    {"type":"direct","tag":"DIRECT"},
+                    {"type":"selector","tag":"A","outbounds":["B"]},
+                    {"type":"selector","tag":"B","outbounds":["A"]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let error = ConfigValidator::validate_with_providers(&config, &[]).unwrap_err();
+        assert!(error.to_string().contains("group cycle"), "{error}");
+    }
 
     #[test]
     fn malformed_dns_upstreams_are_rejected_before_startup() {

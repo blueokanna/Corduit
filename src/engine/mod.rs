@@ -122,12 +122,25 @@ pub struct Corduit {
 
 impl Corduit {
     pub fn new(config: Config) -> Result<Self> {
-        config.validate()?;
+        Self::new_with_providers(
+            config,
+            routing::runtime_rule_providers(),
+            proxy_provider::runtime_proxy_providers(),
+        )
+    }
+
+    pub(crate) fn new_with_providers(
+        config: Config,
+        rule_providers: Vec<rule_provider::RuleProviderConfig>,
+        proxy_providers: Vec<proxy_provider::ProxyProviderConfig>,
+    ) -> Result<Self> {
+        config::validator::ConfigValidator::validate_with_providers(&config, &proxy_providers)?;
+        let proxy_manager =
+            ProxyManager::new_with_providers(config.clone(), rule_providers, proxy_providers)?;
         logging::init_logging(config.general.log_level)?;
         crate::dns::engine_resolver::configure(config.dns.resolver_settings());
         crate::common::socket::set_tcp_concurrent(config.general.tcp_concurrent);
 
-        let proxy_manager = ProxyManager::new(config.clone())?;
         let traffic_stats = TrafficStatsManager::new();
 
         logging::log_success("Corduit instance created", None);
@@ -273,10 +286,28 @@ impl Corduit {
 
     /// Reload configuration
     pub fn reload(&mut self, config: Config) -> Result<()> {
+        self.reload_with_providers(
+            config,
+            routing::runtime_rule_providers(),
+            proxy_provider::runtime_proxy_providers(),
+        )
+    }
+
+    pub(crate) fn reload_with_providers(
+        &mut self,
+        config: Config,
+        rule_providers: Vec<rule_provider::RuleProviderConfig>,
+        proxy_providers: Vec<proxy_provider::ProxyProviderConfig>,
+    ) -> Result<()> {
         tracing::info!("Reloading Corduit configuration");
+        config::validator::ConfigValidator::validate_with_providers(&config, &proxy_providers)?;
+        self.proxy_manager.reload_with_providers(
+            config.clone(),
+            rule_providers,
+            proxy_providers,
+        )?;
         crate::dns::engine_resolver::configure(config.dns.resolver_settings());
         crate::common::socket::set_tcp_concurrent(config.general.tcp_concurrent);
-        self.proxy_manager.reload(config.clone())?;
         self.config = config;
         self.stop_dns_listener();
         if self.running.load(std::sync::atomic::Ordering::Relaxed) {

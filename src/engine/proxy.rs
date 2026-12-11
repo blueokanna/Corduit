@@ -5,7 +5,9 @@ use crate::engine::outbound::OutboundManager;
 use crate::engine::provider_updater::{
     ProviderRegistrySync, ProviderUpdater, ProviderUpdaterConfig,
 };
-use crate::engine::routing::Router;
+use crate::engine::proxy_provider::{ProxyProviderConfig, runtime_proxy_providers};
+use crate::engine::routing::{Router, runtime_rule_providers};
+use crate::engine::rule_provider::RuleProviderConfig;
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -23,15 +25,29 @@ pub struct ProxyManager {
 impl ProxyManager {
     /// Create a new proxy manager
     pub fn new(config: Config) -> Result<Self> {
+        Self::new_with_providers(config, runtime_rule_providers(), runtime_proxy_providers())
+    }
+
+    pub(crate) fn new_with_providers(
+        config: Config,
+        rule_providers: Vec<RuleProviderConfig>,
+        proxy_providers: Vec<ProxyProviderConfig>,
+    ) -> Result<Self> {
         let config_arc = Arc::new(RwLock::new(config));
 
         // Router first: it loads rule providers and validates that every
         // RULE-SET rule references a configured provider.
-        let router = Arc::new(Router::new(config_arc.clone())?);
+        let router = Arc::new(Router::new_with_providers(
+            config_arc.clone(),
+            rule_providers,
+        )?);
 
         // Outbound manager next: it loads proxy providers into the shared
         // registry so proxy groups can reference provider proxies.
-        let outbound_manager = Arc::new(OutboundManager::new(config_arc.clone())?);
+        let outbound_manager = Arc::new(OutboundManager::new_with_providers(
+            config_arc.clone(),
+            proxy_providers,
+        )?);
 
         // Provider updater shares the live managers so interval refreshes
         // affect the same proxies/rules traffic is using; the registry sync
@@ -94,14 +110,28 @@ impl ProxyManager {
     /// `RwLock` (parking_lot's `RwLock` is not re-entrant — holding the
     /// write lock here would deadlock).
     pub fn reload(&self, new_config: Config) -> Result<()> {
+        self.reload_with_providers(
+            new_config,
+            runtime_rule_providers(),
+            runtime_proxy_providers(),
+        )
+    }
+
+    pub(crate) fn reload_with_providers(
+        &self,
+        new_config: Config,
+        rule_providers: Vec<RuleProviderConfig>,
+        proxy_providers: Vec<ProxyProviderConfig>,
+    ) -> Result<()> {
         {
             let mut config = self.config.write();
             *config = new_config;
         }
 
-        self.router.reload()?;
+        self.router.reload_with_providers(rule_providers)?;
         self.inbound_manager.reload()?;
-        self.outbound_manager.reload()?;
+        self.outbound_manager
+            .reload_with_providers(proxy_providers)?;
 
         Ok(())
     }

@@ -74,7 +74,7 @@ pub fn set_runtime_rule_providers(providers: Vec<RuleProviderConfig>) {
     }
 }
 
-fn runtime_rule_providers() -> Vec<RuleProviderConfig> {
+pub(crate) fn runtime_rule_providers() -> Vec<RuleProviderConfig> {
     match RUNTIME_RULE_PROVIDERS.read() {
         Ok(configured) => configured.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
@@ -400,11 +400,17 @@ impl Router {
     }
 
     pub fn new(config: Arc<RwLock<Config>>) -> Result<Self> {
+        Self::new_with_providers(config, runtime_rule_providers())
+    }
+
+    pub(crate) fn new_with_providers(
+        config: Arc<RwLock<Config>>,
+        provider_configs: Vec<RuleProviderConfig>,
+    ) -> Result<Self> {
         let rules = Self::compile_rules(&config.read().rules)?;
         let geoip_manager: Arc<dyn CountryMatcher> =
             Arc::new(GeoIpManager::from_embedded_country_database());
         let rule_provider_manager = Arc::new(RuleProviderManager::new());
-        let provider_configs = runtime_rule_providers();
         let configured_names: HashSet<&str> = provider_configs
             .iter()
             .map(|provider| provider.name.as_str())
@@ -717,12 +723,17 @@ impl Router {
     }
 
     pub fn reload(&self) -> Result<()> {
+        self.reload_with_providers(runtime_rule_providers())
+    }
+
+    pub(crate) fn reload_with_providers(&self, providers: Vec<RuleProviderConfig>) -> Result<()> {
         let (new_rules, defaults) = {
             let config = self.config.read();
             let new_rules = Self::compile_rules(&config.rules)?;
             let defaults = Self::resolve_default_outbounds(&config);
             (new_rules, defaults)
         };
+        self.refresh_rule_providers(providers)?;
         {
             let mut rules = self.rules.write();
             *rules = new_rules.into();
@@ -731,7 +742,6 @@ impl Router {
             let mut defaults_guard = self.defaults.write();
             *defaults_guard = defaults;
         }
-        self.refresh_rule_providers()?;
         Ok(())
     }
 
@@ -739,8 +749,7 @@ impl Router {
     /// remove providers that disappeared, add new ones, and replace providers
     /// whose config changed. Unchanged providers keep their loaded rules and
     /// are refreshed in the background by the provider updater.
-    fn refresh_rule_providers(&self) -> Result<()> {
-        let desired = runtime_rule_providers();
+    fn refresh_rule_providers(&self, desired: Vec<RuleProviderConfig>) -> Result<()> {
         let current: HashSet<String> = self
             .rule_provider_manager
             .get_provider_names()

@@ -9,10 +9,7 @@ use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 use std::time::{Duration, Instant};
 
-/// Runtime proxy provider configuration, injected by the API layer before an
-/// engine instance is created or reloaded. Mirrors `RUNTIME_RULE_PROVIDERS`
-/// in `routing.rs`; the engine consumes this so provider declarations do not
-/// have to live inside `Config`.
+/// Default provider configuration for the typed constructors and reload methods.
 static RUNTIME_PROXY_PROVIDERS: once_cell::sync::Lazy<StdRwLock<Vec<ProxyProviderConfig>>> =
     once_cell::sync::Lazy::new(|| StdRwLock::new(Vec::new()));
 
@@ -46,27 +43,27 @@ crate::impl_config_enum!(ProxyProviderType {
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct ProxyProviderConfig {
     pub name: String,
-    #[serde(rename = "type")]
+    #[njson(rename = "type")]
     pub provider_type: ProxyProviderType,
     pub url: Option<String>,
     pub path: Option<String>,
-    #[serde(default = "default_interval")]
+    #[njson(default = "default_interval")]
     pub interval: u64,
-    #[serde(default)]
+    #[njson(default)]
     pub health_check: HealthCheckConfig,
 }
 
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct HealthCheckConfig {
-    #[serde(default = "default_health_check_enabled")]
+    #[njson(default = "default_health_check_enabled")]
     pub enable: bool,
-    #[serde(default = "default_health_check_url")]
+    #[njson(default = "default_health_check_url")]
     pub url: String,
-    #[serde(default = "default_health_check_interval")]
+    #[njson(default = "default_health_check_interval")]
     pub interval: u64,
-    #[serde(default = "default_health_check_timeout")]
+    #[njson(default = "default_health_check_timeout")]
     pub timeout: u64,
-    #[serde(default)]
+    #[njson(default)]
     pub lazy: bool,
 }
 
@@ -421,6 +418,10 @@ impl ProxyProviderManager {
         Self {
             providers: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub(crate) fn replace_from(&self, prepared: Self) {
+        *self.providers.write() = std::mem::take(&mut *prepared.providers.write());
     }
 
     pub fn add_provider(&self, config: ProxyProviderConfig) -> Result<()> {

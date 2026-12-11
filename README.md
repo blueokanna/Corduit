@@ -1,9 +1,9 @@
 # Corduit
 
-A synchronous network proxy engine for Rust, with a `no_std` core. The configuration model,
-rule router, DNS stack, userspace TCP/IP stack and every wire protocol live in one crate,
-built without a third-party proxy core; **there is no async runtime anywhere in the
-dependency tree**.
+A synchronous network proxy engine for Rust with a `no_std + alloc` protocol core. The
+standard-library build provides policy routing, DNS integration, a userspace TCP/IP stack
+and platform TUN adapters. Configuration and JSON control interfaces use NextJson, and
+the binary C ABI uses RustBinary.
 
 [![Crates.io](https://img.shields.io/crates/v/corduit)](https://crates.io/crates/corduit)
 [![docs.rs](https://img.shields.io/docsrs/corduit)](https://docs.rs/corduit)
@@ -59,17 +59,10 @@ userspace TCP/IP stack. It is published for **lawful use only**.
 
 ## Motivation
 
-Proxy deployments are usually assembled: a configuration loader, a rule engine, a DNS
-resolver and several protocol kernels, each from a different upstream with its own bug
-tracker and release cadence. The seams between those parts are where behaviour drifts — a
-rule that means one thing to the router and another to the resolver, a profile key that one
-component accepts and the next silently drops.
-
-Corduit is the opposite arrangement. One crate owns the whole data plane, so a configuration
-key, a rule type or a wire detail has exactly one implementation and one set of tests. The
-engine is synchronous: no async runtime, no reactor and no `async` / `await` in the data
-path, which keeps the thread topology, the cancellation story and the failure modes
-inspectable.
+Corduit coordinates listeners, routing decisions and outbound transports through one
+configuration model. The synchronous API lets applications embed the engine in an existing
+threading model. Portable wire codecs and cryptographic primitives can also be used independently
+of the engine.
 
 ## At a glance
 
@@ -84,10 +77,6 @@ inspectable.
 | **DNS** | [RecurseX](https://crates.io/crates/recurse-x) resolver; profile-side policy, upstream bootstrap, answer filtering, optional listening resolver |
 | **Runtime** | Hot reload, per-connection accounting, JSON-RPC control plane, C ABI, Android JNI |
 
-Supported and unsupported features are held to the same standard: anything the engine
-cannot honour is refused at configuration time with an error naming the missing capability,
-rather than accepted and silently degraded. See [Known limitations](#known-limitations).
-
 ## Protocol support
 
 ### Inbounds
@@ -98,7 +87,7 @@ rather than accepted and silently degraded. See [Known limitations](#known-limit
 | `socks5` | CONNECT, UDP ASSOCIATE, username/password authentication |
 | `mixed` | One listener that detects HTTP or SOCKS5 from the first bytes without consuming them |
 | TUN | In-tree userspace TCP/IP (`netstack`), with a fake-IP pool and a DNS responder |
-| `redir`, `tproxy`, `tun` (as an `inbounds` entry) | Parsed, then **rejected at validation**: no listener exists for them, and a build that accepted them would answer nothing while claiming otherwise |
+| `redir`, `tproxy`, `tun` (as an `inbounds` entry) | Rejected during validation. TUN is started through the platform API |
 
 ### Outbounds
 
@@ -114,7 +103,7 @@ rather than accepted and silently degraded. See [Known limitations](#known-limit
 | `naive` | NaiveProxy client |
 | `shadowtls` v3, `tuic` v5, `hysteria` v1, `hysteria2` | Feature-gated (`shadowtls`, `tuic`, `hysteria`, `hysteria2`) |
 
-Shadowsocks 2022 ciphers are refused with a named error rather than half-implemented.
+The Shadowsocks outbound reports an explicit configuration error for 2022 ciphers.
 
 ## Architecture
 
@@ -149,26 +138,22 @@ and `engine` never reaches into `netstack` internals.
 
 ## Execution model
 
-There is no executor. Concurrency is explicit:
+The engine uses synchronous I/O with explicit thread ownership.
 
-- a work-stealing pool (from [`courierust`](https://crates.io/crates/courierust)) runs short,
-  bounded tasks — accepts, handshakes, provider refreshes;
-- long-lived relays own a thread each and stop when their cancellation token fires;
-- every blocking wait is either bounded by a deadline or interruptible by that token, so
-  shutdown does not depend on a network operation completing.
-
-This is why the engine can be driven from a `main` thread, a Flutter worker, an Android
-service or a C caller without an adapter layer: there is no runtime to adopt.
+- A work-stealing pool runs short tasks. [Courierust](https://crates.io/crates/courierust)
+- Long-lived relays run on dedicated threads and observe cancellation tokens.
+- Network operations use deadlines and cancellation where the transport supports them.
 
 ## Building
 
-**Requirements**: Rust 1.95 (edition 2024). No C toolchain is needed: the zlib backend for
-`.srs` is `zlib-rs`, and the zstd decoder for `.mrs` is implemented in-tree
-(`engine::ruleset::zstd`).
+The minimum supported Rust version is 1.95. The crate uses edition 2024. The `.srs` decoder
+uses `zlib-rs`, and `.mrs` decompression uses the Rust implementation in `engine::ruleset::zstd`.
+Cargo resolves registry dependencies through `Cargo.lock`. CI checks the entire lockfile for
+Serde packages and checks the repository for vendored sources.
 
 ```bash
-cargo build --release
-cargo build --release --no-default-features --features std   # engine layer only
+cargo build --locked --release
+cargo build --locked --release --no-default-features --features std
 ```
 
 ### Feature flags
@@ -187,65 +172,33 @@ cargo build --release --no-default-features --features std   # engine layer only
 
 Use `default-features = false` for `no_std + alloc`. The base build includes
 SOCKS-style address and STUN codecs and cryptographic primitives. Enable
-`tls13-core` or `reality-core` to add their portable protocol code. Cargo
-resolves third-party dependencies from crates.io using `Cargo.lock`.
+`tls13-core` or `reality-core` to add their portable protocol code.
 
 ## Running the engine
 
-```rust
-use corduit::engine::{Config, Corduit};
-
-fn main() -> corduit::engine::Result<()> {
-    let text = std::fs::read_to_string("config.yaml")?;
-    let config = Config::from_str(&text)?;
-    let engine = Corduit::new(config)?;
-    engine.start()?;
-    // ... serve until shutdown ...
-    engine.stop()
-}
+```bash
+cargo run --locked --example json_api
 ```
 
-A JSON facade (`api::start_proxy_from_yaml` and friends) and a JSON-RPC control plane
-(`rpc`) sit on top of the same engine; the C ABI in `ffi` and the Android JNI bridge call
-those. Runnable examples live in [`examples/`](examples) and are documented on docs.rs.
+Use `api::start_proxy_from_file` to load a JSON profile from disk. In-memory profiles use
+`api::start_proxy_from_yaml`, a historical API name that accepts JSON. For typed embedding,
+construct `engine::Config`, pass it to `engine::Corduit::new`, and manage the lifecycle
+through `start` and `stop`. [Examples](examples) · [Rust API](wiki/Rust-API.md)
 
 ## Configuration
 
-Profiles are YAML (or JSON) documents whose shape stays close to the dialects the engine
-consumes, with one rule: every key has exactly one meaning, and an unimplemented key is an
-error rather than a no-op.
+The engine profile is a JSON object. This profile binds a mixed HTTP/SOCKS5 listener to
+loopback and explicitly routes all connections through the direct outbound.
 
-```yaml
-general:
-  mode: rule
-  log-level: info
-
-dns:
-  enable: true
-  listen: 127.0.0.1:1053
-  enhanced-mode: fake-ip
-  nameserver: [https://1.1.1.1/dns-query]
-
-inbounds:
-  - { type: mixed, tag: mixed-in, listen: 127.0.0.1, port: 7890 }
-
-outbounds:
-  - { type: selector, tag: PROXY, outbounds: [ss-a, ss-b], tolerance: 50 }
-  - { type: shadowsocks, tag: ss-a, server: 203.0.113.10, port: 8388, cipher: aes-256-gcm, password: "..." }
-  - { type: direct, tag: DIRECT }
-
-rule-providers:
-  ads:
-    type: http
-    behavior: classical
-    url: https://example.org/ads.srs
-    interval: 86400
-
-rules:
-  - { type: geosite,  payload: category-ads-all, outbound: REJECT }
-  - { type: geoip,    payload: CN,               outbound: DIRECT }
-  - { type: rule-set, payload: ads,              outbound: REJECT }
-  - { type: match,    payload: "",               outbound: PROXY }
+```json
+{
+  "general": { "mode": "rule", "log_level": "info" },
+  "inbounds": [
+    { "type": "mixed", "tag": "local", "listen": "127.0.0.1", "port": 7890 }
+  ],
+  "outbounds": [{ "type": "direct", "tag": "DIRECT" }],
+  "rules": [{ "type": "match", "payload": "", "outbound": "DIRECT" }]
+}
 ```
 
 [`wiki/Configuration.md`](wiki/Configuration.md) documents every key;
@@ -254,48 +207,32 @@ databases in detail.
 
 ## Rule engine
 
-Rules are evaluated top to bottom and the first match wins. Three properties are worth
-stating explicitly, because they are easy to get wrong elsewhere:
-
-1. **Nothing is dropped silently.** A rule whose payload cannot be compiled, a rule set whose
-   format cannot be decoded, a Geo category that does not exist — each is reported at load
-   time with the entry named. A rule that can never match is a routing bug that is very hard
-   to find later.
-2. **The index never reorders the table.** Domain and suffix rules are indexed for lookup,
-   but candidates are still evaluated in configuration order, so an indexed rule cannot jump
-   ahead of an earlier regex or process rule.
-3. **Domain resolution is opt-in.** `ip-cidr` and `geoip` rules see addresses the router
-   resolved only when the rule did not ask for `no-resolve`, and a configuration whose IP
-   rules are all `no-resolve` never pays for a DNS lookup.
-
-Rule sets are identified by content, never by file name: a payload is classified as text,
-`.srs`, `.mrs` or a Geo database from its bytes, because an extension on a subscription URL
-is not evidence of anything.
+The first matching rule in configuration order determines the outbound. Domain and suffix indexes
+reduce the number of candidates while preserving that order. The `no-resolve` flag prevents an
+IP-based rule from triggering DNS resolution. Binary rule-set and Geo database formats are detected
+from their contents.
 
 ## Security model
 
-- **Fail closed.** A configuration naming a protocol this build disabled is rejected; it
-  never falls back to a direct connection. Global mode without a proxy outbound rejects
-  rather than leaking.
-- **Bounded input.** Every decoder in the tree has explicit limits: rule-set payloads
-  (64 MiB decoded, 2 M entries, 4 K expressions), Geo databases (512 MiB), HTTP bodies, DNS message sizes, and nesting
-  depth in logical rules and protobuf messages.
-- **No trust in profile strings.** Values that reach a wire format (hostnames, paths,
-  credentials) are validated; control characters are rejected rather than escaped.
-- **In-tree cryptography.** The AEAD, hash, KDF and stream primitives are implemented in
-  `crypto` and covered by known-answer tests; there is no OpenSSL or ring dependency.
-- **No certificate bypass by default.** `skip-cert-verify` is an explicit opt-in per
-  outbound.
+- A profile that selects a disabled protocol fails validation. Global routing requires
+  a configured proxy outbound.
+- The C ABI bounds request size. RustBinary additionally rejects trailing bytes and limits
+  collection sizes and nesting. Rule-set decompression is capped at 64 MiB.
+- JSON-RPC binds to loopback and requires authentication. The external HTTP controller
+  requires a secret for non-loopback binds.
+- TLS certificate verification is enabled by default. The cryptographic test suite includes
+  known-answer vectors for primitives implemented in `crypto`.
 
 Details are in [`wiki/Security.md`](wiki/Security.md).
 
 ## Testing and continuous integration
 
 ```bash
-cargo test --all-features      # 1097 tests
-cargo test                     # 1008 tests with default features
-cargo clippy --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
+python3 scripts/check_dependency_policy.py
+cargo audit --file Cargo.lock --deny warnings
 ```
 
 The suite covers the pure codecs with known-answer and property tests, the rule engine with
@@ -303,9 +240,9 @@ ordering and precedence tests, the binary format decoders with byte-exact fixtur
 hand-assembled ones, so a decoder cannot be validated only against its own writer), and the
 engine end to end over loopback.
 
-CI runs on three desktop platforms, checks the declared MSRV, cross-checks Android (aarch64
-and x86_64 through the NDK) and iOS, verifies the `no_std` core against a bare-metal target,
-and fails on any compiler warning or broken rustdoc link.
+CI tests Linux, macOS and Windows. It also checks the declared MSRV, Android and iOS targets,
+and the bare-metal `no_std` build. The separate security workflow runs RustSec against the
+complete lockfile and treats advisories and yanked versions as failures.
 
 ## Platform support
 
@@ -334,13 +271,12 @@ src/
 
 ## Known limitations
 
-These are deliberate, and each is visible at configuration time rather than at runtime.
-
 | Area | Status | Consequence |
 |---|---|---|
 | Traffic sniffing (TLS ClientHello SNI / HTTP Host recovery) | Not implemented | Hostnames come from the DNS side (fake-IP, redir-host). A client that dials a literal IP cannot match domain rules; use `ip-cidr` / `geoip` for those flows |
 | Sub-rules (`sub-rules` sections) | Not implemented | Use a named rule provider plus a `rule-set` rule |
 | `.srs` client conditions (`wifi_ssid`, `package_name`, …) | Recognised and refused | The rule set is rejected with the condition named; a set without them loads |
+| Policy group nesting | Up to 32 levels | Validation rejects cycles and deeper chains |
 | `DOMAIN-KEYWORD` matching | Linear in the keyword count | Keep keyword sets small, or express them as `domain-regex` |
 
 ## License

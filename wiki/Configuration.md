@@ -232,4 +232,4 @@ let cfg: Config = nextjson::from_str(&config_json)?;   // 或手写结构体
 let engine = corduit::engine::Corduit::new(cfg)?;
 ```
 
-> `rule_providers` / `proxy_providers` 两个键只在走 `api::*`（`initialize_corduit` / `reload_corduit` / `test_config` / `start_proxy_from_yaml`）时被读取和注入；直接 `Corduit::new(cfg)` 构建的 `Config` 结构体本身没有这两个字段。
+JSON 启动、重载和校验接口将两个订阅数组传入当前操作。重载按完整配置处理，省略某个数组表示清空该类订阅。使用类型化 `Corduit::new(cfg)` 时，可通过引擎的订阅配置接口设置默认订阅。策略组可嵌套至 32 层，循环引用会在配置校验时报错。

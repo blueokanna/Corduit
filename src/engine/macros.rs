@@ -5,7 +5,7 @@
 /// strings (`"socks5"`). This macro implements a string codec: the first
 /// literal is the canonical serialized name, the remaining literals are
 /// accepted deserialization aliases. This keeps the config format stable and
-/// human-friendly while staying 100% on `nextjson` (no serde anywhere).
+/// human-readable in the NextJson configuration.
 #[macro_export]
 macro_rules! impl_config_enum {
     ($ty:ident { $($variant:ident => $canonical:literal $(| $alias:literal)*),+ $(,)? }) => {
@@ -204,14 +204,14 @@ macro_rules! get_option {
     };
     ($options:expr, $key:expr, u16) => {
         $options.get($key).and_then(|v| match v {
-            nextjson::Value::Number(n) => n.as_u64().map(|n| n as u16),
+            nextjson::Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
             nextjson::Value::String(s) => s.parse::<u16>().ok(),
             _ => None,
         })
     };
     ($options:expr, $key:expr, u32) => {
         $options.get($key).and_then(|v| match v {
-            nextjson::Value::Number(n) => n.as_u64().map(|n| n as u32),
+            nextjson::Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
             nextjson::Value::String(s) => s.parse::<u32>().ok(),
             _ => None,
         })
@@ -581,6 +581,23 @@ mod tests {
         let map = create_test_map();
         let result = get_option!(map, "number_val", u16);
         assert_eq!(result, Some(42u16));
+    }
+
+    #[test]
+    fn unsigned_options_reject_out_of_range_numbers() {
+        let map = HashMap::from([
+            ("max_u16", Value::from(u16::MAX)),
+            ("overflow_u16", Value::from(u64::from(u16::MAX) + 1)),
+            ("max_u32", Value::from(u32::MAX)),
+            ("overflow_u32", Value::from(u64::from(u32::MAX) + 1)),
+            ("negative", Value::from(-1)),
+        ]);
+        assert_eq!(get_option!(map, "max_u16", u16), Some(u16::MAX));
+        assert_eq!(get_option!(map, "overflow_u16", u16), None);
+        assert_eq!(get_option!(map, "max_u32", u32), Some(u32::MAX));
+        assert_eq!(get_option!(map, "overflow_u32", u32), None);
+        assert_eq!(get_option!(map, "negative", u16), None);
+        assert_eq!(get_option!(map, "negative", u32), None);
     }
 
     #[test]
