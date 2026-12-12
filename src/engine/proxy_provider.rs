@@ -147,13 +147,16 @@ impl ProxyProvider {
     }
 
     pub fn load(&self) -> Result<()> {
-        let content = match self.config.provider_type {
-            ProxyProviderType::File => self.load_from_file()?,
+        let (content, cache) = match self.config.provider_type {
+            ProxyProviderType::File => (self.load_from_file()?, None),
             ProxyProviderType::Http => self.load_from_http()?,
         };
 
         let proxy_configs = self.parse_proxies(&content)?;
         let proxies = self.create_proxies(&proxy_configs)?;
+        if let Some(path) = cache {
+            super::provider_updater::cache_download(path, content.as_bytes());
+        }
 
         let mut configs_guard = self.proxy_configs.write();
         *configs_guard = proxy_configs;
@@ -184,18 +187,18 @@ impl ProxyProvider {
             .map_err(|e| Error::config(format!("Failed to read proxy file '{}': {}", path, e)))
     }
 
-    fn load_from_http(&self) -> Result<String> {
+    fn load_from_http(&self) -> Result<(String, Option<&Path>)> {
         let url = self
             .config
             .url
             .as_ref()
             .ok_or_else(|| Error::config("HTTP proxy provider requires 'url' field"))?;
 
-        if let Some(path) = &self.config.path
-            && Path::new(path).exists()
+        let cache = self.config.path.as_deref().map(Path::new);
+        if let Some(path) = cache
             && let Ok(content) = std::fs::read_to_string(path)
         {
-            return Ok(content);
+            return Ok((content, None));
         }
 
         let client = crate::common::HttpClient::new().with_timeout(Duration::from_secs(30));
@@ -215,14 +218,7 @@ impl ProxyProvider {
             .text()
             .map_err(|e| Error::network(format!("Failed to read response body: {e}")))?;
 
-        if let Some(path) = &self.config.path {
-            if let Some(parent) = Path::new(path).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(path, &content);
-        }
-
-        Ok(content)
+        Ok((content, cache))
     }
 
     pub fn parse_proxies(&self, content: &str) -> Result<Vec<OutboundConfig>> {

@@ -20,6 +20,7 @@ use std::ffi::{CString, c_char};
 use std::ptr;
 
 use crate::api;
+use crate::common::json_map::CheckedValue;
 use crate::rpc::{CORDUIT_API_VERSION, CORDUIT_METHODS, dispatch};
 
 // ---------------------------------------------------------------------------
@@ -31,7 +32,8 @@ use crate::rpc::{CORDUIT_API_VERSION, CORDUIT_METHODS, dispatch};
 pub struct FfiResponse {
     /// `0` on success, non-zero on error.
     pub code: i32,
-    /// UTF-8 payload (nextjson JSON). Free with [`corduit_string_free`].
+    /// UTF-8 JSON on success, or error text with NUL escaped as `\u0000`.
+    /// Free with [`corduit_string_free`].
     pub data: *mut c_char,
 }
 
@@ -56,9 +58,10 @@ impl FfiResponse {
     }
 
     fn err(s: String) -> Self {
+        // JSON escapes can introduce NUL into the plain-text error returned to C.
         Self {
             code: 1,
-            data: into_cstring(s),
+            data: into_cstring(s.replace('\0', r"\u0000")),
         }
     }
 }
@@ -214,7 +217,9 @@ pub unsafe extern "C" fn corduit_call(
         let value: nextjson::Value = if raw.is_empty() {
             nextjson::Value::Null
         } else {
-            nextjson::from_str(raw).map_err(|e| format!("invalid JSON request: {e}"))?
+            nextjson::from_str::<CheckedValue>(raw)
+                .map_err(|e| format!("invalid JSON request: {e}"))?
+                .0
         };
 
         let response = dispatch(method, &value)?;
@@ -263,8 +268,9 @@ pub unsafe extern "C" fn corduit_call_binary(
             }
             let bytes = unsafe { std::slice::from_raw_parts(payload, len) };
             rustbinary::options()
-                .deserialize(bytes)
+                .deserialize::<CheckedValue>(bytes)
                 .map_err(|e| format!("invalid binary request: {e}"))?
+                .0
         };
 
         let response = dispatch(method, &value)?;
@@ -354,13 +360,29 @@ mod tests {
     #[test]
     fn malformed_json_cannot_reach_even_a_parameterless_handler() {
         let method = CString::new("get_version").unwrap();
-        for input in [&b"{"[..], b"null true", &[0xff]] {
+        for input in [
+            &b"{"[..],
+            b"null true",
+            &[0xff],
+            b"[]",
+            br#"{"a":1,"\u0061":2}"#,
+        ] {
             let args = CString::new(input).unwrap();
             let response = unsafe { corduit_call(method.as_ptr(), args.as_ptr()) };
             let code = response.code;
             unsafe { corduit_string_free(response.data) };
             assert_ne!(code, 0, "accepted malformed input: {input:?}");
         }
+    }
+
+    #[test]
+    fn json_errors_with_escaped_nul_return_a_readable_c_string() {
+        let args = CString::new(r#"{"level":"bad\u0000level"}"#).unwrap();
+        let response = unsafe { corduit_call(c"set_log_level".as_ptr(), args.as_ptr()) };
+        assert_ne!(response.code, 0);
+        assert!(!response.data.is_null());
+        let error = unsafe { CString::from_raw(response.data) };
+        assert!(error.to_str().unwrap().contains(r"bad\u0000level"));
     }
 
     #[test]
@@ -372,6 +394,18 @@ mod tests {
             "get_version"
         );
         assert!(unsafe { read_cstr(input.as_ptr(), limit - 1) }.is_err());
+    }
+
+    #[test]
+    fn binary_arguments_reject_duplicate_keys_and_non_objects() {
+        let object = rustbinary::serialize(&nextjson::json!({"mode": 1})).unwrap();
+        let mut repeated = object.clone();
+        repeated.splice(1..1, object[1..object.len() - 1].iter().copied());
+        assert!(rustbinary::deserialize::<nextjson::Value>(&repeated).is_ok());
+        let array = rustbinary::serialize(&nextjson::Value::Array(Vec::new())).unwrap();
+        for input in [repeated, array] {
+            assert_ne!(binary_request(&input).0, 0);
+        }
     }
 
     #[test]

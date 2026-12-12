@@ -1,9 +1,9 @@
-//! Codec boundary for std maps. NextJson 0.1.5 intentionally only provides
-//! no_std collections; packet-path maps remain hash based inside Corduit.
+//! Deterministic map encoding and duplicate-key checks at the codec boundary.
 use nextjson::{
-    FormatDecoder, FormatEncoder, NsonDeserialize, NsonSchema, NsonSerialize, TypeSchema,
+    DecodeSlot, FormatDecoder, FormatEncoder, Map, NsonDeserialize, NsonSchema, NsonSerialize,
+    Token, TypeSchema, Value,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 pub(crate) struct MapRef<'a, V>(pub &'a HashMap<String, V>);
 
@@ -33,9 +33,80 @@ pub(crate) fn serialize<V: NsonSerialize, E: FormatEncoder>(
 pub(crate) fn deserialize<'de, V: NsonDeserialize<'de>, D: FormatDecoder<'de>>(
     decoder: &mut D,
 ) -> Result<HashMap<String, V>, D::Error> {
-    Ok(BTreeMap::<String, V>::nextdecode(decoder)?
-        .into_iter()
-        .collect())
+    let mut map = HashMap::new();
+    decoder.begin_object()?;
+    while let Some(key) = decoder.map_key::<String>()? {
+        if map.insert(key, V::nextdecode(decoder)?).is_some() {
+            return Err(nextjson::Error::custom("duplicate map key").into());
+        }
+        if !decoder.object_entry_sep()? {
+            break;
+        }
+    }
+    decoder.end_object()?;
+    Ok(map)
+}
+
+/// A dynamic value whose object keys are unique after unescaping. The default
+/// Value decoder overwrites earlier entries before the caller can check them.
+pub(crate) struct CheckedValue(pub Value);
+
+impl CheckedValue {
+    pub(crate) fn into_object(self) -> nextjson::Result<Map> {
+        self.0
+            .into_object()
+            .ok_or_else(|| nextjson::Error::custom("expected an object"))
+    }
+}
+
+impl<'de> NsonDeserialize<'de> for CheckedValue {
+    fn nextdecode_into<D: FormatDecoder<'de>>(
+        decoder: &mut D,
+        out: &mut DecodeSlot<Self>,
+    ) -> Result<(), D::Error> {
+        out.write(Self(decode_value(decoder)?));
+        Ok(())
+    }
+}
+
+fn decode_value<'de, D: FormatDecoder<'de>>(decoder: &mut D) -> Result<Value, D::Error> {
+    match decoder.peek_token()? {
+        Token::BeginObject => {
+            let mut map = Map::new();
+            decoder.begin_object()?;
+            while let Some(key) = decoder.object_key()? {
+                if map
+                    .insert(key.into_owned(), decode_value(decoder)?)
+                    .is_some()
+                {
+                    return Err(nextjson::Error::custom("duplicate object key").into());
+                }
+                if !decoder.object_entry_sep()? {
+                    break;
+                }
+            }
+            decoder.end_object()?;
+            Ok(Value::Object(map))
+        }
+        Token::BeginArray => deserialize_values(decoder).map(Value::Array),
+        Token::Str(_) => Ok(Value::String(decoder.string()?.into_owned())),
+        _ => Value::nextdecode(decoder),
+    }
+}
+
+pub(crate) fn deserialize_values<'de, D: FormatDecoder<'de>>(
+    decoder: &mut D,
+) -> Result<Vec<Value>, D::Error> {
+    let mut values = Vec::new();
+    decoder.begin_array()?;
+    while decoder.array_has_more()? {
+        values.push(decode_value(decoder)?);
+        if !decoder.array_entry_sep()? {
+            break;
+        }
+    }
+    decoder.end_array()?;
+    Ok(values)
 }
 
 #[cfg(test)]

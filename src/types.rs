@@ -123,7 +123,10 @@ pub struct RuleConfig {
     pub no_resolve: bool,
     /// Child rules for `and` / `or` / `not`, carried through as untyped values
     /// so nesting depth is not fixed by this DTO.
-    #[njson(default)]
+    #[njson(
+        default,
+        deserialize_with = "crate::common::json_map::deserialize_values"
+    )]
     pub rules: Vec<nextjson::Value>,
 }
 

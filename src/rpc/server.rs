@@ -364,17 +364,17 @@ fn handle_http_request(req: Request<Body>, token: &str) -> Response<Body> {
     }
 
     let body = match req.body.as_bytes() {
-        Some(b) if b.len() <= MAX_REQUEST_BODY => b.to_vec(),
+        Some(b) if b.len() <= MAX_REQUEST_BODY => b,
         Some(_) => {
             return json_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 r#"{"code":1,"error":"request too large"}"#,
             );
         }
-        None => Vec::new(),
+        None => &[],
     };
 
-    json_response(StatusCode::OK, &process_payload(&body))
+    json_response(StatusCode::OK, &process_payload(body))
 }
 
 /// A `401` for a WebSocket upgrade the client is not allowed to make.
@@ -395,19 +395,16 @@ fn process_payload(body: &[u8]) -> String {
         Ok(t) => t,
         Err(_) => return encode_response(Err("request body is not valid UTF-8".to_string())),
     };
-    let parsed: nextjson::Value = match nextjson::from_str(text) {
-        Ok(v) => v,
+    let parsed = match nextjson::from_str::<crate::common::json_map::CheckedValue>(text) {
+        Ok(v) => v.0,
         Err(e) => return encode_response(Err(format!("invalid request JSON: {e}"))),
     };
     let method = match parsed.get("method").and_then(|v| v.as_str()) {
         Some(m) => m,
         None => return encode_response(Err("missing 'method'".to_string())),
     };
-    let params = parsed
-        .get("params")
-        .cloned()
-        .unwrap_or(nextjson::Value::Null);
-    let result = crate::rpc::dispatch(method, &params);
+    let params = parsed.get("params").unwrap_or(&nextjson::Value::Null);
+    let result = crate::rpc::dispatch(method, params);
     encode_response(result)
 }
 
@@ -474,6 +471,36 @@ mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
     use std::time::Duration;
+
+    #[test]
+    fn json_rpc_rejects_ambiguous_requests_before_dispatch() {
+        for input in [
+            r#"{"method":"unknown","m\u0065thod":"get_version"}"#,
+            r#"{"method":"get_version","params":null,"params":{}}"#,
+            r#"{"method":"get_version","params":{"items":[{"port":1,"port":2}]}}"#,
+            r#"{"method":"get_version","params":[]}"#,
+        ] {
+            let reply: nextjson::Value =
+                nextjson::from_str(&process_payload(input.as_bytes())).unwrap();
+            assert_eq!(reply["code"].as_i64(), Some(1), "{input}");
+        }
+        let reply = process_payload(br#"{"method":"get_version","params":{"x":1,"\"x\"":2}}"#);
+        assert_eq!(
+            nextjson::from_str::<nextjson::Value>(&reply).unwrap()["code"].as_i64(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn json_rpc_preserves_the_decoder_depth_limit() {
+        for (depth, expected_code) in [(126, 0), (127, 1)] {
+            let data = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+            let request = format!(r#"{{"method":"get_version","params":{{"data":{data}}}}}"#);
+            let response = process_payload(request.as_bytes());
+            let reply: nextjson::Value = nextjson::from_str(&response).unwrap();
+            assert_eq!(reply["code"].as_i64(), Some(expected_code), "{response}");
+        }
+    }
 
     fn spawn_test_server() -> RpcServerHandle {
         let server = RpcServer::bind(

@@ -69,7 +69,42 @@ pub struct InboundManager {
     config: Arc<RwLock<Config>>,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
-    listeners: RwLock<Vec<Box<dyn InboundListener>>>,
+    listeners: parking_lot::Mutex<ListenerSet>,
+}
+
+pub(super) struct ListenerSet {
+    entries: Vec<Box<dyn InboundListener>>,
+    ready: Arc<RwLock<bool>>,
+}
+
+impl ListenerSet {
+    fn start(&self, publish: impl FnOnce()) -> Result<()> {
+        // Connections can arrive on the first port while another is still binding.
+        // Release the workers only when the whole profile is ready to serve.
+        let mut ready = self.ready.write();
+        if *ready {
+            return Ok(());
+        }
+        for (index, listener) in self.entries.iter().enumerate() {
+            if let Err(error) = listener.start() {
+                for started in &self.entries[..index] {
+                    let _ = started.stop();
+                }
+                return Err(error);
+            }
+        }
+        publish();
+        *ready = true;
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<()> {
+        *self.ready.write() = false;
+        for listener in &self.entries {
+            listener.stop()?;
+        }
+        Ok(())
+    }
 }
 
 /// The synchronous inbound contract: `start` spawns the accept loop(s) and
@@ -86,124 +121,100 @@ impl InboundManager {
         router: Arc<Router>,
         outbound_manager: Arc<OutboundManager>,
     ) -> Result<Self> {
-        let mut listeners: Vec<Box<dyn InboundListener>> = Vec::new();
-
-        {
-            let config_read = config.read();
-            // Thread the shared credential set into every listener so the
-            // configured `general.authentication` is actually enforced.
-            let auth = Arc::new(InboundAuth::new(
-                config_read.general.authentication.as_deref(),
-            ));
-            for inbound_config in &config_read.inbounds {
-                let listener: Box<dyn InboundListener> = match inbound_config.inbound_type {
-                    InboundType::Http => Box::new(HttpInbound::new(
-                        inbound_config.clone(),
-                        Arc::clone(&router),
-                        Arc::clone(&outbound_manager),
-                        Arc::clone(&auth),
-                    )),
-                    InboundType::Socks5 => Box::new(Socks5Inbound::new(
-                        inbound_config.clone(),
-                        Arc::clone(&router),
-                        Arc::clone(&outbound_manager),
-                        Arc::clone(&auth),
-                    )),
-                    InboundType::Mixed => {
-                        // Mixed supports both HTTP and SOCKS5 with auto-detection
-                        Box::new(MixedInbound::new(
-                            inbound_config.clone(),
-                            Arc::clone(&router),
-                            Arc::clone(&outbound_manager),
-                            Arc::clone(&auth),
-                        ))
-                    }
-                    _ => {
-                        tracing::warn!(
-                            "Unsupported inbound type: {:?}",
-                            inbound_config.inbound_type
-                        );
-                        continue;
-                    }
-                };
-                listeners.push(listener);
-            }
-        } // config_read is dropped here
-
+        let listeners = Self::build_listeners(&config.read(), &router, &outbound_manager);
         Ok(Self {
             config,
             router,
             outbound_manager,
-            listeners: RwLock::new(listeners),
+            listeners: parking_lot::Mutex::new(listeners),
         })
     }
 
-    pub fn start(&self) -> Result<()> {
-        for listener in self.listeners.read().iter() {
-            listener.start()?;
+    fn build_listeners(
+        config: &Config,
+        router: &Arc<Router>,
+        outbound_manager: &Arc<OutboundManager>,
+    ) -> ListenerSet {
+        let mut listeners = Vec::new();
+        let ready = Arc::new(RwLock::new(false));
+        let auth = Arc::new(InboundAuth::new(config.general.authentication.as_deref()));
+        for inbound_config in &config.inbounds {
+            let listener: Box<dyn InboundListener> = match inbound_config.inbound_type {
+                InboundType::Http => Box::new(HttpInbound::new(
+                    inbound_config.clone(),
+                    Arc::clone(router),
+                    Arc::clone(outbound_manager),
+                    Arc::clone(&auth),
+                    Arc::clone(&ready),
+                )),
+                InboundType::Socks5 => Box::new(Socks5Inbound::new(
+                    inbound_config.clone(),
+                    Arc::clone(router),
+                    Arc::clone(outbound_manager),
+                    Arc::clone(&auth),
+                    Arc::clone(&ready),
+                )),
+                InboundType::Mixed => Box::new(MixedInbound::new(
+                    inbound_config.clone(),
+                    Arc::clone(router),
+                    Arc::clone(outbound_manager),
+                    Arc::clone(&auth),
+                    Arc::clone(&ready),
+                )),
+                _ => {
+                    tracing::warn!(
+                        "Unsupported inbound type: {:?}",
+                        inbound_config.inbound_type
+                    );
+                    continue;
+                }
+            };
+            listeners.push(listener);
         }
-        Ok(())
+        ListenerSet {
+            entries: listeners,
+            ready,
+        }
+    }
+
+    pub fn start(&self) -> Result<()> {
+        self.listeners.lock().start(|| {})
     }
 
     pub fn stop(&self) -> Result<()> {
-        for listener in self.listeners.read().iter() {
-            listener.stop()?;
-        }
-        Ok(())
+        self.listeners.lock().stop()
     }
 
-    /// Rebuild listeners from the current configuration: stop the old set,
-    /// construct the new set, then start it.
+    /// Rebuild listeners without starting a stopped engine.
     pub fn reload(&self) -> Result<()> {
-        // Stop existing listeners before swapping so no stale sockets linger.
-        for listener in self.listeners.read().iter() {
-            let _ = listener.stop();
-        }
+        let next = self.prepare_reload(&self.config.read());
+        self.install_listeners(next, || {})
+    }
 
-        let new_listeners = {
-            let config_read = self.config.read();
-            let auth = Arc::new(InboundAuth::new(
-                config_read.general.authentication.as_deref(),
-            ));
-            let mut new_listeners: Vec<Box<dyn InboundListener>> = Vec::new();
-            for inbound_config in &config_read.inbounds {
-                let listener: Box<dyn InboundListener> = match inbound_config.inbound_type {
-                    InboundType::Http => Box::new(HttpInbound::new(
-                        inbound_config.clone(),
-                        Arc::clone(&self.router),
-                        Arc::clone(&self.outbound_manager),
-                        Arc::clone(&auth),
-                    )),
-                    InboundType::Socks5 => Box::new(Socks5Inbound::new(
-                        inbound_config.clone(),
-                        Arc::clone(&self.router),
-                        Arc::clone(&self.outbound_manager),
-                        Arc::clone(&auth),
-                    )),
-                    InboundType::Mixed => Box::new(MixedInbound::new(
-                        inbound_config.clone(),
-                        Arc::clone(&self.router),
-                        Arc::clone(&self.outbound_manager),
-                        Arc::clone(&auth),
-                    )),
-                    _ => {
-                        tracing::warn!(
-                            "Unsupported inbound type: {:?}",
-                            inbound_config.inbound_type
-                        );
-                        continue;
-                    }
-                };
-                new_listeners.push(listener);
+    pub(super) fn prepare_reload(&self, config: &Config) -> ListenerSet {
+        Self::build_listeners(config, &self.router, &self.outbound_manager)
+    }
+
+    pub(super) fn install_listeners(
+        &self,
+        next: ListenerSet,
+        publish: impl FnOnce(),
+    ) -> Result<()> {
+        let mut current = self.listeners.lock();
+        let running = *current.ready.read();
+        if running {
+            // The two profiles can share a port. Keep the old instances for rollback.
+            current.stop()?;
+            if let Err(error) = next.start(publish) {
+                current.start(|| {}).map_err(|restore| Error::network(format!(
+                    "Failed to reload listeners: {error}. Failed to restore previous listeners: {restore}"
+                )))?;
+                return Err(error);
             }
-            new_listeners
-        };
-
-        *self.listeners.write() = new_listeners;
-
-        for listener in self.listeners.read().iter() {
-            listener.start()?;
+        } else {
+            publish();
         }
+        *current = next;
         Ok(())
     }
 }

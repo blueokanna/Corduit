@@ -36,7 +36,7 @@ crate::impl_config_enum!(RuleProviderBehavior {
     Classical => "classical",
 });
 
-#[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NsonSerialize, NsonDeserialize)]
 pub struct RuleProviderConfig {
     pub name: String,
     #[njson(rename = "type")]
@@ -449,8 +449,8 @@ impl RuleProvider {
     /// be indexed are reported instead of dropped — a rule that silently never
     /// matches is the hardest kind of routing bug to find.
     pub fn load(&self) -> Result<()> {
-        let payload = match self.config.provider_type {
-            RuleProviderType::File => self.load_from_file()?,
+        let (payload, cache) = match self.config.provider_type {
+            RuleProviderType::File => (self.load_from_file()?, None),
             RuleProviderType::Http => self.load_from_http()?,
         };
 
@@ -463,8 +463,10 @@ impl RuleProvider {
             )));
         }
 
+        if let Some(path) = cache {
+            super::provider_updater::cache_download(&path, &payload);
+        }
         *self.set.write() = set;
-
         *self.last_update.write() = Some(Instant::now());
 
         tracing::info!(
@@ -590,7 +592,7 @@ impl RuleProvider {
             .map_err(|e| Error::config(format!("Failed to read rule file '{}': {}", path, e)))
     }
 
-    fn load_from_http(&self) -> Result<Vec<u8>> {
+    fn load_from_http(&self) -> Result<(Vec<u8>, Option<PathBuf>)> {
         let url = self
             .config
             .url
@@ -619,16 +621,7 @@ impl RuleProvider {
             }
         };
 
-        let content = response.bytes().to_vec();
-
-        if let Some(path) = &cache_path {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(path, &content);
-        }
-
-        Ok(content)
+        Ok((response.bytes().to_vec(), cache_path))
     }
 
     fn http_cache_path(&self) -> Option<PathBuf> {
@@ -656,7 +649,7 @@ impl RuleProvider {
         &self,
         cache_path: &Option<PathBuf>,
         message: String,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, Option<PathBuf>)> {
         if let Some(path) = cache_path
             && let Ok(content) = std::fs::read(path)
         {
@@ -665,7 +658,7 @@ impl RuleProvider {
                 self.config.name,
                 message
             );
-            return Ok(content);
+            return Ok((content, None));
         }
         Err(Error::network(message))
     }
@@ -912,8 +905,10 @@ impl RuleProvider {
     }
 }
 
+pub(super) type RuleProviders = HashMap<String, Arc<RuleProvider>>;
+
 pub struct RuleProviderManager {
-    providers: Arc<RwLock<HashMap<String, Arc<RuleProvider>>>>,
+    providers: Arc<RwLock<RuleProviders>>,
 }
 
 impl RuleProviderManager {
@@ -921,6 +916,30 @@ impl RuleProviderManager {
         Self {
             providers: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Reuse unchanged indexes without modifying the live set during I/O.
+    pub(super) fn prepare(&self, configs: Vec<RuleProviderConfig>) -> Result<RuleProviders> {
+        let mut next = HashMap::with_capacity(configs.len());
+        for config in configs {
+            let name = config.name.clone();
+            let provider = match self.get_provider(&name) {
+                Some(existing) if existing.config() == &config => existing,
+                _ => {
+                    let provider = Arc::new(RuleProvider::new(config));
+                    provider.load().map_err(|error| {
+                        Error::config(format!("Failed to load rule provider '{name}': {error}"))
+                    })?;
+                    provider
+                }
+            };
+            next.insert(name, provider);
+        }
+        Ok(next)
+    }
+
+    pub(super) fn replace_all(&self, next: RuleProviders) {
+        *self.providers.write() = next;
     }
 
     pub fn add_provider(&self, config: RuleProviderConfig) -> Result<()> {
@@ -1037,8 +1056,16 @@ fn rule_payload(content: &str) -> Result<Vec<Cow<'_, str>>> {
             .map(Cow::Borrowed)
             .collect());
     }
-    let document: nextjson::Value = nextjson::from_str(content)
-        .or_else(|_| nextjson::formats::decode_with(content.as_bytes(), nextjson::formats::Yaml))
+    let document = nextjson::from_str::<crate::common::json_map::CheckedValue>(content)
+        .map(|value| value.0)
+        .or_else(|error| {
+            // A duplicate key is a rejected JSON object. Retrying it as YAML
+            // would silently replace the first payload with the second.
+            if error.is_custom() {
+                return Err(error);
+            }
+            nextjson::formats::decode_with(content.as_bytes(), nextjson::formats::Yaml)
+        })
         .map_err(|error| Error::config(format!("Invalid rule payload: {error}")))?;
     let nextjson::Value::Object(mut object) = document else {
         return Err(Error::config("Rule document must contain a payload array"));
@@ -1117,6 +1144,66 @@ mod tests {
     }
 
     #[test]
+    fn rejected_json_downloads_do_not_replace_subscription_caches() {
+        use crate::engine::proxy_provider::{ProxyProvider, ProxyProviderConfig};
+        use courierust::courierust_body::Body;
+        use courierust::courierust_http::{Response, StatusCode};
+        use courierust::courierust_server::{ServerConfig, serve_connection};
+        use std::net::TcpListener;
+
+        fn serve(body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let config = ServerConfig {
+                    http2: true,
+                    read_timeout: Some(Duration::from_secs(5)),
+                    ..ServerConfig::default()
+                };
+                let _ = serve_connection(
+                    stream,
+                    &move |_| {
+                        let mut response = Response::with_status(StatusCode::OK);
+                        response.body = Body::from(body.as_bytes().to_vec());
+                        response
+                    },
+                    &config,
+                );
+            });
+            format!("http://{address}/")
+        }
+
+        let name = format!("corduit-test-{}", getrandom::u64().unwrap());
+        let mut config = test_provider(RuleProviderBehavior::Domain).config;
+        config.name = name.clone();
+        config.provider_type = RuleProviderType::Http;
+        const GOOD: &str = r#"{"payload":["example.org"]}"#;
+        config.url = Some(serve(GOOD));
+        let rules = RuleProvider::new(config.clone());
+        let cache = rules.http_cache_path().unwrap();
+        rules.load().unwrap();
+        config.url = Some(serve(r#"{"payload":["a.test"],"payload":["b.test"]}"#));
+        let invalid_rules = RuleProvider::new(config).load();
+        let cached = std::fs::read_to_string(&cache).unwrap();
+        std::fs::remove_file(cache).unwrap();
+
+        let path = std::env::temp_dir().join(format!("{name}.json"));
+        let mut nodes: ProxyProviderConfig =
+            nextjson::from_str(r#"{"name":"nodes","type":"http"}"#).unwrap();
+        nodes.path = Some(path.to_str().unwrap().to_owned());
+        nodes.url = Some(serve(r#"[{"type":"direct","tag":"a","t\u0061g":"b"}]"#));
+        let invalid_nodes = ProxyProvider::new(nodes).load();
+        let wrote_invalid_nodes = path.exists();
+        if wrote_invalid_nodes {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(invalid_rules.is_err() && invalid_nodes.is_err());
+        assert_eq!(cached, GOOD);
+        assert!(!wrote_invalid_nodes);
+    }
+
+    #[test]
     fn structured_rule_payloads_are_typed_and_never_fall_back_to_lines() {
         let cidr = test_provider(RuleProviderBehavior::IpCidr);
         assert_eq!(
@@ -1137,6 +1224,7 @@ mod tests {
         );
         let domain = test_provider(RuleProviderBehavior::Domain);
         for invalid in [
+            r#"{"payload":["example.test"],"payload":["other.test"]}"#,
             "payload: [",
             "payload: 42",
             "payload: [123]",

@@ -222,7 +222,7 @@ impl GroupOutbound {
                 ))
             })?;
 
-        let members = parse_member_tags(&config);
+        let members = config.group_list("outbounds")?;
 
         if members.is_empty() {
             // A group with no members cannot decide anything. Failing here is
@@ -727,45 +727,6 @@ impl OutboundProxy for GroupOutbound {
     }
 }
 
-/// Read the member tags out of a group's options.
-///
-/// The `options` map round-trips through the config codec, so a list can arrive
-/// either as a sequence or as a JSON string that encodes one. Both are accepted
-/// because both occur in profiles in the wild.
-fn parse_member_tags(config: &OutboundConfig) -> Vec<String> {
-    let Some(value) = config.options.get("outbounds") else {
-        tracing::warn!(
-            "Proxy group '{}' has no 'outbounds' in its options; available keys: {:?}",
-            config.tag,
-            config.options.keys().collect::<Vec<_>>()
-        );
-        return Vec::new();
-    };
-
-    if let Some(array) = value.as_array() {
-        return array
-            .iter()
-            .filter_map(|item| item.as_str().map(String::from))
-            .collect();
-    }
-
-    if let Some(encoded) = value.as_str() {
-        match nextjson::from_str::<Vec<String>>(encoded) {
-            Ok(members) => return members,
-            Err(error) => tracing::warn!(
-                "Proxy group '{}' has an 'outbounds' string that is not a JSON array: {error}",
-                config.tag
-            ),
-        }
-    }
-
-    tracing::warn!(
-        "Proxy group '{}' has an 'outbounds' value that is neither a sequence nor a string",
-        config.tag
-    );
-    Vec::new()
-}
-
 fn option_string(config: &OutboundConfig, key: &str) -> Option<String> {
     config
         .options
@@ -1085,6 +1046,35 @@ mod tests {
         )
         .expect("group builds");
         assert_eq!(group.members(), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn json_provider_expansion_keeps_explicit_members_in_order() {
+        use crate::engine::outbound::OutboundManager;
+        use crate::engine::proxy_provider::{ProxyProviderConfig, ProxyProviderManager};
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!("corduit-{}.json", getrandom::u64().unwrap()));
+        let mut provider: ProxyProviderConfig =
+            nextjson::from_str(r#"{"name":"feed","type":"file"}"#).unwrap();
+        provider.path = Some(path.to_str().unwrap().to_owned());
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(br#"[{"type":"direct","tag":"B"},{"type":"direct","tag":"C"}]"#)
+            .unwrap();
+        drop(file);
+        let providers = ProxyProviderManager::new();
+        let loaded = providers.add_provider(provider);
+        std::fs::remove_file(path).unwrap();
+        loaded.unwrap();
+
+        for feed in [r#"["feed"]"#, r#""[\"feed\"]""#] {
+            let mut config = nextjson::from_str(&format!(
+                r#"{{"type":"selector","tag":"G","outbounds":"[\"A\",\"B\"]","use":{feed}}}"#
+            ))
+            .unwrap();
+            OutboundManager::expand_provider_use(&mut config, &providers).unwrap();
+            assert_eq!(config.group_list("outbounds").unwrap(), ["A", "B", "C"]);
+        }
     }
 
     #[test]

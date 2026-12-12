@@ -14,6 +14,7 @@ use std::sync::Arc;
 /// Proxy manager that coordinates inbound and outbound connections
 pub struct ProxyManager {
     config: Arc<RwLock<Config>>,
+    reload_lock: parking_lot::Mutex<()>,
     inbound_manager: InboundManager,
     outbound_manager: Arc<OutboundManager>,
     router: Arc<Router>,
@@ -68,6 +69,7 @@ impl ProxyManager {
 
         Ok(Self {
             config: config_arc,
+            reload_lock: parking_lot::Mutex::new(()),
             inbound_manager,
             outbound_manager,
             router,
@@ -105,10 +107,8 @@ impl ProxyManager {
 
     /// Reload configuration.
     ///
-    /// The config write lock is released before the router/inbound/outbound
-    /// reloads run, because each of those takes a read lock on the *same*
-    /// `RwLock` (parking_lot's `RwLock` is not re-entrant — holding the
-    /// write lock here would deadlock).
+    /// Prepare subscriptions and routes before touching active listeners.
+    /// Publish the new profile only after all required listeners start.
     pub fn reload(&self, new_config: Config) -> Result<()> {
         self.reload_with_providers(
             new_config,
@@ -123,17 +123,17 @@ impl ProxyManager {
         rule_providers: Vec<RuleProviderConfig>,
         proxy_providers: Vec<ProxyProviderConfig>,
     ) -> Result<()> {
-        {
-            let mut config = self.config.write();
-            *config = new_config;
-        }
-
-        self.router.reload_with_providers(rule_providers)?;
-        self.inbound_manager.reload()?;
-        self.outbound_manager
-            .reload_with_providers(proxy_providers)?;
-
-        Ok(())
+        let _reload = self.reload_lock.lock();
+        let built = self
+            .outbound_manager
+            .build_outbounds(&new_config, proxy_providers)?;
+        let routes = self.router.prepare_reload(&new_config, rule_providers)?;
+        let listeners = self.inbound_manager.prepare_reload(&new_config);
+        self.inbound_manager.install_listeners(listeners, || {
+            self.outbound_manager.install_outbounds(built);
+            self.router.install_rules(routes);
+            *self.config.write() = new_config;
+        })
     }
 
     /// Get current configuration
@@ -154,5 +154,128 @@ impl ProxyManager {
     /// Get outbound manager reference
     pub fn outbound_manager(&self) -> &OutboundManager {
         &self.outbound_manager
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn json_reload_rejects_missing_providers_inside_logical_rules() {
+        let config: Config = nextjson::from_str(
+            r#"{
+            "outbounds":[{"type":"direct","tag":"old"}],
+            "rules":[{"type":"geosite","payload":"cn","outbound":"old"}]
+        }"#,
+        )
+        .unwrap();
+        let manager = ProxyManager::new_with_providers(config, vec![], vec![]).unwrap();
+        let candidate = nextjson::from_str(
+            r#"{
+            "outbounds":[{"type":"direct","tag":"new"}],
+            "rules":[{"type":"not","outbound":"new","rules":[
+                {"type":"rule-set","payload":"missing","outbound":"new"}
+            ]}]
+        }"#,
+        )
+        .unwrap();
+        let err = manager
+            .reload_with_providers(candidate, vec![], vec![])
+            .unwrap_err();
+        assert!(err.to_string().contains("missing provider 'missing'"));
+        assert_eq!(manager.get_config().outbounds[0].tag, "old");
+    }
+
+    #[test]
+    fn failed_listener_reload_restores_the_previous_profile() {
+        use std::net::{TcpListener, TcpStream};
+        let address = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut config: Config = nextjson::from_str(
+            r#"{
+            "inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","port":1}],
+            "outbounds":[{"type":"direct","tag":"old"}]
+        }"#,
+        )
+        .unwrap();
+        config.inbounds[0].port = address.port();
+        let manager = ProxyManager::new_with_providers(config.clone(), vec![], vec![]).unwrap();
+        manager
+            .reload_with_providers(config.clone(), vec![], vec![])
+            .unwrap();
+        drop(
+            TcpListener::bind(address).expect("a stopped engine must not open the port on reload"),
+        );
+        manager.start_inbounds().unwrap();
+        config.outbounds[0].tag = "new".into();
+        let mut invalid = config.inbounds[0].clone();
+        invalid.tag = "second".into();
+        invalid.listen = "invalid-address".into();
+        config.inbounds.push(invalid);
+        let result = manager.reload_with_providers(config, vec![], vec![]);
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(&[5, 1, 0]).unwrap();
+        let mut greeting = [0; 2];
+        std::io::Read::read_exact(&mut stream, &mut greeting).unwrap();
+        drop(stream);
+        manager.stop().unwrap();
+        assert!(result.is_err());
+        assert_eq!(manager.get_config().outbounds[0].tag, "old");
+        assert_eq!(manager.outbound_manager().get_all_tags(), ["old"]);
+        assert_eq!(greeting, [5, 0]);
+    }
+
+    #[test]
+    fn rejected_json_subscriptions_keep_the_live_config_and_rule_provider() {
+        let path = std::env::temp_dir().join(format!("corduit-{}.json", getrandom::u64().unwrap()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(br#"{"payload":["example.org"]}"#).unwrap();
+        drop(file);
+        let mut rules: RuleProviderConfig =
+            nextjson::from_str(r#"{"name":"domains","type":"file","behavior":"domain"}"#).unwrap();
+        rules.path = Some(path.to_str().unwrap().to_owned());
+        let mut nodes: ProxyProviderConfig =
+            nextjson::from_str(r#"{"name":"nodes","type":"file"}"#).unwrap();
+        nodes.path = rules.path.clone();
+        let config: Config =
+            nextjson::from_str(r#"{"outbounds":[{"type":"direct","tag":"old"}]}"#).unwrap();
+        let manager =
+            ProxyManager::new_with_providers(config.clone(), vec![rules.clone()], vec![]).unwrap();
+        let router = manager.router();
+        let active = || {
+            router
+                .rule_provider_manager()
+                .get_provider("domains")
+                .unwrap()
+        };
+        let original = active();
+        let mut candidate = config;
+        candidate.outbounds[0].tag = "new".into();
+        rules.interval += 1;
+        std::fs::write(&path, r#"{"payload":["a.test"],"payload":["b.test"]}"#).unwrap();
+        let rule_result = manager.reload_with_providers(candidate.clone(), vec![rules], vec![]);
+        let retained = router.rule_provider_manager().get_provider("domains");
+        std::fs::write(&path, r#"[{"type":"direct","tag":"x","tag":"y"}]"#).unwrap();
+        let proxy_result = manager.reload_with_providers(candidate.clone(), vec![], vec![nodes]);
+        std::fs::remove_file(path).unwrap();
+
+        assert!(rule_result.is_err() && proxy_result.is_err());
+        assert!(retained.is_some_and(|p| Arc::ptr_eq(&original, &p)));
+        assert!(Arc::ptr_eq(&original, &active()));
+        assert_eq!(manager.get_config().outbounds[0].tag, "old");
+        assert_eq!(manager.outbound_manager().get_all_tags(), ["old"]);
+
+        manager
+            .reload_with_providers(candidate, vec![original.config().clone()], vec![])
+            .unwrap();
+        assert!(Arc::ptr_eq(&original, &active()));
+        assert_eq!(manager.outbound_manager().get_all_tags(), ["new"]);
     }
 }

@@ -2,8 +2,7 @@ use crate::common::lru::LruCache;
 use crate::engine::config::{Config, Mode, RuleConfig, RuleType};
 use crate::engine::error::{Error, Result};
 use crate::engine::geoip::{CountryMatcher, GeoIpManager, is_non_routable};
-use crate::engine::rule_provider::RuleProviderConfig;
-use crate::engine::rule_provider::RuleProviderManager;
+use crate::engine::rule_provider::{RuleProviderConfig, RuleProviderManager, RuleProviders};
 use ipnet::IpNet;
 use parking_lot::{Mutex, RwLock};
 use regex::{Regex, RegexBuilder};
@@ -81,17 +80,6 @@ pub(crate) fn runtime_rule_providers() -> Vec<RuleProviderConfig> {
     }
 }
 
-/// Whether two rule provider configs differ in any field that affects the
-/// loaded rule set. Unchanged providers are left untouched on reload so their
-/// rules keep working while the provider updater refreshes them in place.
-fn rule_provider_config_changed(a: &RuleProviderConfig, b: &RuleProviderConfig) -> bool {
-    a.provider_type != b.provider_type
-        || a.behavior != b.behavior
-        || a.url != b.url
-        || a.path != b.path
-        || a.interval != b.interval
-}
-
 pub struct Router {
     config: Arc<RwLock<Config>>,
     rules: RwLock<RuleTable>,
@@ -100,6 +88,12 @@ pub struct Router {
     geoip_manager: Arc<dyn CountryMatcher>,
     /// Arc so the background provider updater can share the same manager.
     rule_provider_manager: Arc<RuleProviderManager>,
+}
+
+pub(super) struct PreparedRoutes {
+    rules: RuleTable,
+    defaults: DefaultOutbounds,
+    providers: RuleProviders,
 }
 
 /// Fallback outbound tags resolved once per configuration, not per request.
@@ -217,6 +211,8 @@ struct RuleTable {
     rules: Vec<CompiledRule>,
     exact: HashMap<String, Vec<usize>>,
     suffix: HashMap<String, Vec<usize>>,
+    literal_networks: HashMap<IpNet, usize>,
+    prefix_lengths: [Vec<u8>; 2],
     residual: Vec<usize>,
 }
 
@@ -226,6 +222,8 @@ impl From<Vec<CompiledRule>> for RuleTable {
             rules,
             exact: HashMap::new(),
             suffix: HashMap::new(),
+            literal_networks: HashMap::new(),
+            prefix_lengths: Default::default(),
             residual: Vec::new(),
         };
         for (position, rule) in table.rules.iter().enumerate() {
@@ -240,6 +238,21 @@ impl From<Vec<CompiledRule>> for RuleTable {
                     .entry(rule.pattern.trim_start_matches('.').to_string())
                     .or_default()
                     .push(position),
+                // Only literal-only rules can be removed from the lazy DNS
+                // path. Identical networks always have the same predicate.
+                RuleType::IpCidr if rule.no_resolve => {
+                    if let Some(network) = rule.ipnet {
+                        let lengths =
+                            &mut table.prefix_lengths[usize::from(network.addr().is_ipv6())];
+                        if !lengths.contains(&network.prefix_len()) {
+                            lengths.push(network.prefix_len());
+                        }
+                        table
+                            .literal_networks
+                            .entry(network.trunc())
+                            .or_insert(position);
+                    }
+                }
                 _ => {
                     table.residual.push(position);
                 }
@@ -257,17 +270,43 @@ impl std::ops::Deref for RuleTable {
 }
 
 impl RuleTable {
-    fn candidates(&self, domain: Option<&str>) -> Vec<usize> {
-        let mut positions = self.residual.clone();
-        if let Some(domain) = domain {
-            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
-            if let Some(exact) = self.exact.get(normalized.as_str()) {
-                positions.extend_from_slice(exact);
+    fn candidates(
+        &self,
+        domain: Option<&str>,
+        dst_ip: Option<IpAddr>,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let mut indexed = Vec::new();
+        if let Some(ip) = dst_ip {
+            // Profile order decides between overlapping prefixes. The first
+            // matching literal rule also dominates all later literal matches.
+            let lengths = &self.prefix_lengths[usize::from(ip.is_ipv6())];
+            if let Some(&first) = lengths
+                .iter()
+                .filter_map(|&length| {
+                    let key = IpNet::new(ip, length).ok()?.trunc();
+                    self.literal_networks.get(&key)
+                })
+                .min()
+            {
+                indexed.push(first);
             }
-            let mut tail = normalized.as_str();
+        }
+        if let Some(domain) = domain.filter(|_| !self.exact.is_empty() || !self.suffix.is_empty()) {
+            let domain = domain.trim_end_matches('.');
+            let lowercase;
+            let normalized = if domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                lowercase = domain.to_ascii_lowercase();
+                lowercase.as_str()
+            } else {
+                domain
+            };
+            if let Some(exact) = self.exact.get(normalized) {
+                indexed.extend_from_slice(exact);
+            }
+            let mut tail = normalized;
             loop {
                 if let Some(suffix) = self.suffix.get(tail) {
-                    positions.extend_from_slice(suffix);
+                    indexed.extend_from_slice(suffix);
                 }
                 let Some((_, rest)) = tail.split_once('.') else {
                     break;
@@ -275,8 +314,16 @@ impl RuleTable {
                 tail = rest;
             }
         }
-        positions.sort_unstable();
-        positions
+        indexed.sort_unstable();
+        // Both streams are in profile order. Stop reading either stream as soon
+        // as the router accepts a rule, even with a large inline CIDR list.
+        let mut indexed = indexed.into_iter().peekable();
+        let mut residual = self.residual.iter().copied().peekable();
+        std::iter::from_fn(move || match (indexed.peek(), residual.peek()) {
+            (Some(a), Some(b)) if a < b => indexed.next(),
+            (_, Some(_)) => residual.next(),
+            _ => indexed.next(),
+        })
     }
 }
 
@@ -407,52 +454,49 @@ impl Router {
         config: Arc<RwLock<Config>>,
         provider_configs: Vec<RuleProviderConfig>,
     ) -> Result<Self> {
-        let rules = Self::compile_rules(&config.read().rules)?;
+        let (rules, defaults) = Self::compile_config(&config.read(), &provider_configs)?;
         let geoip_manager: Arc<dyn CountryMatcher> =
             Arc::new(GeoIpManager::from_embedded_country_database());
         let rule_provider_manager = Arc::new(RuleProviderManager::new());
-        let configured_names: HashSet<&str> = provider_configs
-            .iter()
-            .map(|provider| provider.name.as_str())
-            .collect();
-        for provider_name in rules
-            .iter()
-            .filter(|rule| matches!(rule.rule_type, RuleType::RuleSet | RuleType::Geosite))
-            .map(|rule| rule.pattern.as_str())
-        {
-            if !configured_names.contains(provider_name) {
-                return Err(Error::config(format!(
-                    "Rule references missing provider '{provider_name}'"
-                )));
-            }
-        }
-
-        // Load each rule provider synchronously in configuration order. Each
-        // provider fetch blocks (file read or bounded HTTP GET), which is
-        // fine at startup / reload on a worker thread.
-        for provider in provider_configs {
-            let provider_name = provider.name.clone();
-            rule_provider_manager
-                .add_provider(provider)
-                .map_err(|error| {
-                    Error::config(format!(
-                        "Failed to load rule provider '{provider_name}': {error}"
-                    ))
-                })?;
-        }
-
-        let defaults = {
-            let config_guard = config.read();
-            Self::resolve_default_outbounds(&config_guard)
-        };
-
+        rule_provider_manager.replace_all(rule_provider_manager.prepare(provider_configs)?);
         Ok(Self {
             config,
-            rules: RwLock::new(rules.into()),
+            rules: RwLock::new(rules),
             defaults: RwLock::new(defaults),
             geoip_manager,
             rule_provider_manager,
         })
+    }
+
+    fn compile_config(
+        config: &Config,
+        providers: &[RuleProviderConfig],
+    ) -> Result<(RuleTable, DefaultOutbounds)> {
+        let rules = Self::compile_rules(&config.rules)?;
+        let mut configured_names = HashSet::new();
+        for provider in providers {
+            if !configured_names.insert(provider.name.as_str()) {
+                return Err(Error::config(format!(
+                    "Duplicate rule provider name '{}'",
+                    provider.name
+                )));
+            }
+        }
+        Self::validate_provider_references(&rules, &configured_names)?;
+        Ok((rules.into(), Self::resolve_default_outbounds(config)))
+    }
+
+    fn validate_provider_references(rules: &[CompiledRule], names: &HashSet<&str>) -> Result<()> {
+        for rule in rules {
+            if rule.rule_type == RuleType::RuleSet && !names.contains(rule.pattern.as_str()) {
+                return Err(Error::config(format!(
+                    "Rule references missing provider '{}'",
+                    rule.pattern
+                )));
+            }
+            Self::validate_provider_references(&rule.children, names)?;
+        }
+        Ok(())
     }
 
     /// Install a Geo database file, deciding its kind from its content.
@@ -534,23 +578,11 @@ impl Router {
     }
 
     fn decide(&self, request: &RouteRequest<'_>) -> (String, Option<usize>, Option<RuleType>) {
-        let runtime_mode = get_runtime_proxy_mode();
-        let effective_mode = {
-            let config = self.config.read();
-            match runtime_mode {
-                proxy_mode::GLOBAL => Mode::Global,
-                proxy_mode::DIRECT => Mode::Direct,
-                proxy_mode::RULE => Mode::Rule,
-                _ => config.general.mode,
-            }
-        };
-        let (direct_outbound, global_outbound, default_outbound) = {
-            let defaults = self.defaults.read();
-            (
-                defaults.direct.clone(),
-                defaults.global.clone(),
-                defaults.default.clone(),
-            )
+        let effective_mode = match get_runtime_proxy_mode() {
+            proxy_mode::GLOBAL => Mode::Global,
+            proxy_mode::DIRECT => Mode::Direct,
+            proxy_mode::RULE => Mode::Rule,
+            _ => self.config.read().general.mode,
         };
 
         tracing::debug!(
@@ -565,29 +597,26 @@ impl Router {
         );
 
         if matches!(effective_mode, Mode::Global) {
-            if let Some(outbound) = global_outbound {
-                tracing::info!("Global mode: routing to proxy outbound '{}'", outbound);
-                return (outbound, None, None);
-            }
             // Global routing must never leak traffic through DIRECT when
             // the profile has no proxy. A missing REJECT tag also fails closed.
-            return ("REJECT".to_string(), None, None);
+            let defaults = self.defaults.read();
+            let outbound = defaults.global.as_deref().unwrap_or("REJECT");
+            tracing::debug!(outbound, "Global route");
+            return (outbound.to_owned(), None, None);
         }
 
         if matches!(effective_mode, Mode::Direct) {
+            let direct_outbound = self.defaults.read().direct.clone();
             tracing::debug!("Direct mode: routing to '{}'", direct_outbound);
             return (direct_outbound, None, None);
         }
 
         let rules = self.rules.read();
-        let mut resolved: Vec<IpAddr> = match request.dst_ip {
-            Some(address) => vec![address],
-            None if rules.is_empty() => Self::resolve_destination_ips(request.domain, None),
-            None => Vec::new(),
-        };
+        let mut resolved = Vec::new();
         let mut resolution_attempted = request.dst_ip.is_some() || rules.is_empty();
         if rules.is_empty() {
             if Self::is_mainland_china_domain(request.domain) {
+                let direct_outbound = self.defaults.read().direct.clone();
                 tracing::info!(
                     "Mainland China domain identified: domain={:?} -> '{}'",
                     request.domain,
@@ -596,18 +625,25 @@ impl Router {
                 return (direct_outbound, None, None);
             }
 
-            if self.is_mainland_china_ip(&resolved) {
+            let addresses = if request.dst_ip.is_some() {
+                request.dst_ip.as_slice()
+            } else {
+                resolved = Self::resolve_destination_ips(request.domain, None);
+                &resolved
+            };
+            if self.is_mainland_china_ip(addresses) {
+                let direct_outbound = self.defaults.read().direct.clone();
                 tracing::info!(
                     "Mainland China destination identified: domain={:?}, ips={:?} -> '{}'",
                     request.domain,
-                    resolved,
+                    addresses,
                     direct_outbound
                 );
                 return (direct_outbound, None, None);
             }
         }
 
-        for index in rules.candidates(request.domain) {
+        for index in rules.candidates(request.domain, request.dst_ip) {
             let rule = &rules[index];
             if !resolution_attempted && request.dst_ip.is_none() && self.wants_dst_ip(rule) {
                 resolved = Self::resolve_destination_ips(request.domain, None);
@@ -641,6 +677,7 @@ impl Router {
             }
         }
 
+        let default_outbound = self.defaults.read().default.clone();
         tracing::debug!(
             "No rule matched, using default outbound: {}",
             default_outbound
@@ -723,70 +760,32 @@ impl Router {
     }
 
     pub fn reload(&self) -> Result<()> {
-        self.reload_with_providers(runtime_rule_providers())
-    }
-
-    pub(crate) fn reload_with_providers(&self, providers: Vec<RuleProviderConfig>) -> Result<()> {
-        let (new_rules, defaults) = {
-            let config = self.config.read();
-            let new_rules = Self::compile_rules(&config.rules)?;
-            let defaults = Self::resolve_default_outbounds(&config);
-            (new_rules, defaults)
-        };
-        self.refresh_rule_providers(providers)?;
-        {
-            let mut rules = self.rules.write();
-            *rules = new_rules.into();
-        }
-        {
-            let mut defaults_guard = self.defaults.write();
-            *defaults_guard = defaults;
-        }
+        let config = self.config.read().clone();
+        let routes = self.prepare_reload(&config, runtime_rule_providers())?;
+        self.install_rules(routes);
         Ok(())
     }
 
-    /// Synchronize the loaded rule providers with the runtime configuration:
-    /// remove providers that disappeared, add new ones, and replace providers
-    /// whose config changed. Unchanged providers keep their loaded rules and
-    /// are refreshed in the background by the provider updater.
-    fn refresh_rule_providers(&self, desired: Vec<RuleProviderConfig>) -> Result<()> {
-        let current: HashSet<String> = self
-            .rule_provider_manager
-            .get_provider_names()
-            .into_iter()
-            .collect();
+    pub(super) fn prepare_reload(
+        &self,
+        config: &Config,
+        providers: Vec<RuleProviderConfig>,
+    ) -> Result<PreparedRoutes> {
+        let (rules, defaults) = Self::compile_config(config, &providers)?;
+        let providers = self.rule_provider_manager.prepare(providers)?;
+        Ok(PreparedRoutes {
+            rules,
+            defaults,
+            providers,
+        })
+    }
 
-        let mut desired_map: HashMap<String, RuleProviderConfig> = HashMap::new();
-        for config in desired {
-            let name = config.name.clone();
-            if desired_map.insert(name.clone(), config).is_some() {
-                return Err(Error::config(format!(
-                    "Duplicate rule provider name '{name}'"
-                )));
-            }
-        }
-
-        // Remove providers that are no longer configured.
-        for name in &current {
-            if !desired_map.contains_key(name) {
-                self.rule_provider_manager.remove_provider(name);
-            }
-        }
-
-        // Add new providers and replace changed ones.
-        for (name, config) in desired_map {
-            match self.rule_provider_manager.get_provider(&name) {
-                Some(existing) if !rule_provider_config_changed(existing.config(), &config) => {}
-                Some(_) => {
-                    self.rule_provider_manager.remove_provider(&name);
-                    self.rule_provider_manager.add_provider(config)?;
-                }
-                None => {
-                    self.rule_provider_manager.add_provider(config)?;
-                }
-            }
-        }
-        Ok(())
+    pub(super) fn install_rules(&self, routes: PreparedRoutes) {
+        // Route matching reads providers and defaults under the rule table lock.
+        let mut rules = self.rules.write();
+        self.rule_provider_manager.replace_all(routes.providers);
+        *self.defaults.write() = routes.defaults;
+        *rules = routes.rules;
     }
 
     /// Compute the fallback outbound tags for a given configuration.
@@ -851,8 +850,8 @@ impl Router {
     /// Decode and compile one level of nested rules.
     ///
     /// Children arrive as untyped values because `RuleConfig` cannot hold a
-    /// `Vec<RuleConfig>` — see the field's own note. Decoding each level on the
-    /// way in keeps nesting depth unbounded.
+    /// `Vec<RuleConfig>` — see the field's own note. Check the depth before
+    /// decoding each level.
     fn compile_nested_rules(rules: &[nextjson::Value], depth: usize) -> Result<Vec<CompiledRule>> {
         if depth > MAX_RULE_DEPTH {
             return Err(Error::config(format!(
@@ -876,9 +875,6 @@ impl Router {
         let children = if matches!(rule_type, RuleType::And | RuleType::Or | RuleType::Not) {
             let children = Self::compile_nested_rules(&rule.rules, depth + 1)?;
             match rule_type {
-                // A combinator with nothing to combine either always matches
-                // or never matches depending on the operator. Both are config
-                // mistakes, so refuse instead of guessing which one was meant.
                 RuleType::And | RuleType::Or if children.is_empty() => {
                     return Err(Error::config(format!(
                         "{rule_type:?} rule for '{outbound}' has no child rules"
@@ -918,15 +914,6 @@ impl Router {
         }
 
         let regex = if rule_type == RuleType::DomainRegex {
-            // Case-insensitive, because a DNS name is (RFC 1035 §2.3.3) and
-            // every sibling rule type here already is: their patterns are
-            // lowercased at compile time and their comparisons ignore case. A
-            // case-sensitive regex was the one hole in that, and it is the kind
-            // that fails silently — `domain-regex:"^ad\."` would miss
-            // `Host: AD.example.com`, and the rule would look like it worked.
-            //
-            // A pattern that genuinely needs case sensitivity can still ask for
-            // it with an inline `(?i)`-off group, `(?-i)`.
             Some(
                 RegexBuilder::new(&rule.payload)
                     .case_insensitive(true)
@@ -1415,8 +1402,6 @@ pub(crate) mod tests {
 
     #[test]
     fn mainland_cn_domain_follows_rule_when_configured() {
-        // With rules configured, the explicit MATCH rule wins over the
-        // mainland-China auto-direct shortcut: first match in order.
         let _mode = ModeGuard::pin(proxy_mode::RULE);
         let router = mainland_routing_test_router();
 
@@ -2324,9 +2309,44 @@ mod domain_index_tests {
             rules.push(rule);
         }
         let table = RuleTable::from(rules);
-        assert_eq!(table.candidates(Some("A.Example.COM.")), vec![0, 1, 2, 3]);
-        assert_eq!(table.candidates(Some("notexample.com")), vec![1, 3]);
-        assert_eq!(table.candidates(None), vec![1, 3]);
+        assert!(
+            table
+                .candidates(Some("A.Example.COM."), None)
+                .eq([0, 1, 2, 3])
+        );
+        assert!(table.candidates(Some("notexample.com"), None).eq([1, 3]));
+        assert!(table.candidates(None, None).eq([1, 3]));
+    }
+
+    #[test]
+    fn literal_networks_preserve_first_match_and_lazy_resolution() {
+        let mut rules = Vec::new();
+        for (cidr, no_resolve) in [
+            ("10.1.2.3/8", true),
+            ("0.0.0.0/0", false),
+            ("10.2.0.0/16", true),
+            ("10.0.0.0/8", true),
+            ("::/0", true),
+            ("::1/128", true),
+        ] {
+            let mut rule = CompiledRule::blank();
+            rule.rule_type = RuleType::IpCidr;
+            rule.ipnet = Some(cidr.parse().unwrap());
+            rule.no_resolve = no_resolve;
+            rules.push(rule);
+        }
+        let table = RuleTable::from(rules);
+        assert!(
+            table
+                .candidates(None, Some("10.2.3.4".parse().unwrap()))
+                .eq([0, 1])
+        );
+        assert!(
+            table
+                .candidates(None, Some("::1".parse().unwrap()))
+                .eq([1, 4])
+        );
+        assert!(table.candidates(Some("example.test"), None).eq([1]));
     }
     #[test]
     fn hundred_thousand_domains_produce_only_matching_candidates() {
@@ -2339,14 +2359,15 @@ mod domain_index_tests {
         }
         rules.push(CompiledRule::blank());
         let table = RuleTable::from(rules);
-        assert_eq!(
-            table.candidates(Some("www.site99999.example")),
-            vec![99_999, 100_000]
+        assert!(
+            table
+                .candidates(Some("www.site99999.example"), None)
+                .eq([99_999, 100_000])
         );
-        assert_eq!(table.candidates(Some("unmatched.test")), vec![100_000]);
+        assert!(table.candidates(Some("unmatched.test"), None).eq([100_000]));
         let start = Instant::now();
         for _ in 0..10_000 {
-            std::hint::black_box(table.candidates(Some("www.site99999.example")));
+            std::hint::black_box(table.candidates(Some("www.site99999.example"), None).next());
         }
         eprintln!("100k domain rules, 10k lookups: {:?}", start.elapsed());
     }

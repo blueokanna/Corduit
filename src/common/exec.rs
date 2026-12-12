@@ -33,7 +33,82 @@
 //! cancellation latency is bounded by the configured read timeout.
 
 use courierust::courierust_pool::ThreadPool;
+use parking_lot::{Condvar, Mutex};
+use std::collections::VecDeque;
+use std::io;
+use std::sync::Arc;
 use std::time::Duration;
+
+type BlockingJob = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct Standby {
+    waiting: usize,
+    assigned: VecDeque<BlockingJob>,
+}
+
+/// Reuse recently released connection threads during a burst. Each job owns
+/// a worker for its entire lifetime. A blocking relay can never queue behind
+/// another relay (including the other half of the same connection).
+pub(crate) struct BlockingWorkers {
+    name: &'static str,
+    stack: usize,
+    standby: Mutex<Standby>,
+    ready: Condvar,
+}
+
+impl BlockingWorkers {
+    const MAX_IDLE: usize = 4;
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+    pub(crate) fn new(name: &'static str, stack: usize) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            stack,
+            standby: Mutex::default(),
+            ready: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn dispatch(
+        self: &Arc<Self>,
+        job: impl FnOnce() + Send + 'static,
+    ) -> io::Result<()> {
+        {
+            let mut state = self.standby.lock();
+            // Reservations and timeout retirement share this lock. There is
+            // always one waiting worker for every outstanding handoff.
+            if state.assigned.len() < state.waiting {
+                state.assigned.push_back(Box::new(job));
+                self.ready.notify_one();
+                return Ok(());
+            }
+        }
+        let workers = Arc::clone(self);
+        std::thread::Builder::new()
+            .name(self.name.into())
+            .stack_size(self.stack)
+            .spawn(move || {
+                job();
+                while let Some(next) = workers.next() {
+                    next();
+                }
+            })?;
+        Ok(())
+    }
+
+    fn next(&self) -> Option<BlockingJob> {
+        let mut state = self.standby.lock();
+        if state.waiting >= Self::MAX_IDLE {
+            return None;
+        }
+        state.waiting += 1;
+        self.ready
+            .wait_while_for(&mut state, |s| s.assigned.is_empty(), Self::IDLE_TIMEOUT);
+        state.waiting -= 1;
+        state.assigned.pop_front()
+    }
+}
 
 /// Default worker count if `available_parallelism` reports nothing useful.
 const FALLBACK_WORKERS: usize = 4;
@@ -127,5 +202,36 @@ mod tests {
     fn task_joins_with_value() {
         let t = Task::spawn(|| 6 * 7);
         assert_eq!(t.join(), 42);
+    }
+
+    #[test]
+    fn blocked_connections_never_starve_a_new_direction() {
+        let workers = BlockingWorkers::new("test-blocking", 512 * 1024);
+        let (started, events) = std::sync::mpsc::channel();
+        let mut gates = Vec::new();
+        for _ in 0..BlockingWorkers::MAX_IDLE + 2 {
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            gates.push(open);
+            let started = started.clone();
+            workers
+                .dispatch(move || {
+                    started.send(std::thread::current().id()).unwrap();
+                    let _ = gate.recv_timeout(Duration::from_secs(10));
+                })
+                .unwrap();
+        }
+        let ids: Vec<_> = (0..gates.len())
+            .map(|_| events.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        drop(gates);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while workers.standby.lock().waiting < BlockingWorkers::MAX_IDLE {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        workers
+            .dispatch(move || started.send(std::thread::current().id()).unwrap())
+            .unwrap();
+        assert!(ids.contains(&events.recv_timeout(Duration::from_secs(5)).unwrap()));
     }
 }

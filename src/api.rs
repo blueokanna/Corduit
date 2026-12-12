@@ -404,28 +404,16 @@ pub fn get_proxy_groups() -> std::result::Result<Vec<ProxyGroupDto>, String> {
             }
             let group_type = outbound.outbound_type.as_str();
 
-            let mut proxies: Vec<String> = outbound
-                .options
-                .get("outbounds")
-                .or_else(|| outbound.options.get("proxies"))
-                .and_then(|v| v.as_array())
-                .map(|seq| {
-                    seq.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            if let Some(use_value) = outbound.options.get("use") {
-                let use_names: Vec<String> = if let Some(arr) = use_value.as_array() {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                } else if let Some(s) = use_value.as_str() {
-                    nextjson::from_str::<Vec<String>>(s).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+            let members_key = if outbound.options.contains_key("outbounds") {
+                "outbounds"
+            } else {
+                "proxies"
+            };
+            let mut proxies = outbound
+                .group_list(members_key)
+                .map_err(|e| e.to_string())?;
+            let use_names = outbound.group_list("use").map_err(|e| e.to_string())?;
+            if !use_names.is_empty() {
                 let providers = outbound_manager.proxy_provider_manager();
                 for name in use_names {
                     if let Some(provider) = providers.get_provider(&name) {
@@ -797,27 +785,11 @@ pub fn start_tun_mode(
 pub fn stop_tun_mode() -> std::result::Result<(), String> {
     #[cfg(windows)]
     {
-        tracing::info!("Stopping TUN mode...");
-
-        if let Some(processor) = crate::get_windows_vpn_processor() {
-            processor.stop();
-            processor.reset();
+        let _lifecycle_guard = crate::TUN_LIFECYCLE_LOCK.lock();
+        let errors = stop_windows_tun_runtime();
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
         }
-        crate::clear_windows_vpn_processor();
-        if let Some(mut route_manager) = crate::get_windows_route_manager_mut() {
-            let _ = route_manager.disable_global_mode();
-        }
-        crate::clear_windows_route_manager();
-        if let Some(mut tun_device) = crate::take_windows_tun_device() {
-            tun_device
-                .stop()
-                .map_err(|e| format!("Failed to stop TUN device: {}", e))?;
-        }
-
-        crate::engine::set_runtime_proxy_mode(0);
-        crate::netstack::set_windows_proxy_mode(0);
-
-        tracing::info!("TUN mode stopped successfully");
         Ok(())
     }
 
@@ -1590,18 +1562,10 @@ fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
         }),
         allow_lan: ffi_config.general.allow_lan,
         bind_address: ffi_config.general.bind_address,
-        mode: match ffi_config.general.mode.as_str() {
-            "global" => Mode::Global,
-            "direct" => Mode::Direct,
-            _ => Mode::Rule,
-        },
-        log_level: match ffi_config.general.log_level.as_str() {
-            "warning" => LogLevel::Warning,
-            "error" => LogLevel::Error,
-            "debug" => LogLevel::Debug,
-            "silent" => LogLevel::Silent,
-            _ => LogLevel::Info,
-        },
+        mode: Mode::parse(&ffi_config.general.mode)
+            .ok_or_else(|| CorduitError::Config("Invalid general.mode".into()))?,
+        log_level: LogLevel::parse(&ffi_config.general.log_level)
+            .ok_or_else(|| CorduitError::Config("Invalid general.log_level".into()))?,
         ipv6: ffi_config.general.ipv6,
         tcp_concurrent: ffi_config.general.tcp_concurrent,
         external_controller: ffi_config.general.external_controller,
@@ -1617,12 +1581,8 @@ fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
     dns.listen = ffi_config.dns.listen;
     dns.nameservers = ffi_config.dns.nameservers;
     dns.fallback = ffi_config.dns.fallback;
-    dns.enhanced_mode = match ffi_config.dns.enhanced_mode.as_str() {
-        "fake-ip" | "fakeip" | "fake_ip" => DnsMode::FakeIp,
-        // Includes `redir-host`: this engine answers with the real address and
-        // routes on the resolved IP, which is what the client gets either way.
-        _ => DnsMode::Normal,
-    };
+    dns.enhanced_mode = DnsMode::parse(&ffi_config.dns.enhanced_mode)
+        .ok_or_else(|| CorduitError::Config("Invalid dns.enhanced_mode".into()))?;
     dns.nameserver_policy = ffi_config.dns.nameserver_policy;
     dns.default_nameserver = ffi_config.dns.default_nameserver;
     dns.fake_ip_filter = ffi_config.dns.fake_ip_filter;
@@ -1823,11 +1783,22 @@ fn decode_options(kind: &str, tag: &str, raw: &str) -> Result<HashMap<String, ne
         return Ok(HashMap::new());
     }
 
-    nextjson::from_str::<std::collections::BTreeMap<String, nextjson::Value>>(raw)
-        .map(|options| options.into_iter().collect())
+    let options = nextjson::from_str::<crate::common::json_map::CheckedValue>(raw)
+        .and_then(|value| value.into_object())
         .map_err(|error| {
             CorduitError::Config(format!("Invalid {kind} options for '{tag}': {error}"))
-        })
+        })?;
+    let reserved = match kind {
+        "inbound" => crate::engine::InboundConfig::RESERVED_FIELDS,
+        "outbound" => crate::engine::OutboundConfig::RESERVED_FIELDS,
+        _ => return Err(CorduitError::Config("Unknown options type".into())),
+    };
+    if let Some(key) = reserved.into_iter().find(|key| options.contains_key(key)) {
+        return Err(CorduitError::Config(format!(
+            "Invalid {kind} options for '{tag}': reserved field '{key}'"
+        )));
+    }
+    Ok(options.into_iter().collect())
 }
 
 // ============== Latency Testing ==============
@@ -2577,8 +2548,7 @@ fn stop_windows_tun_runtime() -> Vec<String> {
         processor.reset();
     }
 
-    crate::engine::set_runtime_proxy_mode(0);
-    crate::netstack::set_windows_proxy_mode(0);
+    // Local HTTP and SOCKS listeners continue using the selected routing mode.
     Vec::new()
 }
 
@@ -2876,7 +2846,7 @@ pub fn enable_tun_mode_with_mode(mode: String) -> Result<TunStatus> {
 
         let processor_clone = processor.clone();
         // Long-lived packet loop on a dedicated OS thread.
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("corduit-tun-packet".to_string())
             .spawn(move || {
                 tracing::info!("=== Windows TUN packet processing task started ===");
@@ -2902,7 +2872,13 @@ pub fn enable_tun_mode_with_mode(mode: String) -> Result<TunStatus> {
                 );
                 processor_clone.stop();
             })
-            .ok();
+        {
+            let _ = tun.stop();
+            crate::dns::trusted::clear();
+            return Err(CorduitError::Internal(format!(
+                "Failed to start the Windows TUN packet thread: {error}"
+            )));
+        }
 
         let mut route_manager = WindowsRouteManager::new(&config.name, tun_address);
 
@@ -2913,8 +2889,6 @@ pub fn enable_tun_mode_with_mode(mode: String) -> Result<TunStatus> {
                 processor.reset();
                 let _ = tun.stop();
                 crate::dns::trusted::clear();
-                crate::engine::set_runtime_proxy_mode(0);
-                crate::netstack::set_windows_proxy_mode(0);
                 return Ok(TunStatus {
                     enabled: false,
                     interface_name: None,
@@ -2930,8 +2904,6 @@ pub fn enable_tun_mode_with_mode(mode: String) -> Result<TunStatus> {
             processor.reset();
             let _ = tun.stop();
             crate::dns::trusted::clear();
-            crate::engine::set_runtime_proxy_mode(0);
-            crate::netstack::set_windows_proxy_mode(0);
             return Ok(TunStatus {
                 enabled: false,
                 interface_name: None,
@@ -4272,6 +4244,60 @@ mod config_conversion_tests {
                 "expected an error for {input}"
             );
         }
+    }
+
+    #[test]
+    fn json_provider_scan_validates_escapes_in_skipped_sections() {
+        let valid = r#"{"metadata":{"\u006b":["\ud83d\ude00"]},"proxy_providers":[{"name":"\u4e2d","type":"file","path":"nodes.json"}]}"#;
+        assert_eq!(
+            parse_providers(valid).unwrap().proxy_providers[0].name,
+            "中"
+        );
+        for invalid in [
+            r#"{"metadata":{"\ud800":true}}"#,
+            r#"{"metadata":{"a":["\uDC00"]}}"#,
+            r#"{"metadata":[{"a":"\q"}]}"#,
+        ] {
+            assert!(parse_providers(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn json_ffi_settings_use_the_engine_vocabulary() {
+        let raw = r#"{
+            "general":{"allow_lan":false,"bind_address":"127.0.0.1","mode":"global","log_level":"warn","ipv6":false,"tcp_concurrent":false},
+            "dns":{"enable":false,"listen":"127.0.0.1:53","nameservers":[],"fallback":[],"enhanced_mode":"fake_ip"},
+            "inbounds":[],"outbounds":[],"rules":[]
+        }"#;
+        let config = convert_ffi_config_to_core(nextjson::from_str(raw).unwrap()).unwrap();
+        assert_eq!(
+            config.general.log_level,
+            crate::engine::config::LogLevel::Warning
+        );
+        assert_eq!(config.general.mode, crate::engine::config::Mode::Global);
+        assert_eq!(
+            config.dns.enhanced_mode,
+            crate::engine::config::DnsMode::FakeIp
+        );
+        for setting in ["global", "warn", "fake_ip"] {
+            let invalid = raw.replace(setting, "typo");
+            let invalid = nextjson::from_str(&invalid).unwrap();
+            assert!(convert_ffi_config_to_core(invalid).is_err(), "{setting}");
+        }
+    }
+
+    #[test]
+    fn json_ffi_options_protect_reserved_fields_and_keep_quoted_keys() {
+        for (kind, raw) in [
+            ("inbound", r#"{"listen":"0.0.0.0"}"#),
+            ("outbound", r#"{"s\u0065rver":"other.test"}"#),
+            ("outbound", r#"{"tag":"other"}"#),
+            ("outbound", r#"{"tls":true,"tls":false}"#),
+        ] {
+            assert!(decode_options(kind, "node", raw).is_err(), "{raw}");
+        }
+        let options = decode_options("outbound", "node", r#"{"\"tag\"":"literal"}"#).unwrap();
+        assert_eq!(options["\"tag\""].as_str(), Some("literal"));
     }
 
     #[test]

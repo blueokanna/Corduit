@@ -42,6 +42,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::common::cancel::CancellationToken;
+use crate::common::exec::BlockingWorkers;
 
 /// Budget for the single connect that releases a blocked `accept`.
 ///
@@ -195,6 +196,7 @@ impl ConnectionListener {
         let running = Arc::clone(&self.running);
         let slots = Arc::clone(&self.slots);
         let handler = Arc::new(handler);
+        let workers = BlockingWorkers::new(thread_name, CONNECTION_THREAD_STACK);
         let addr = self.addr;
 
         let wake_address = wake_target(addr);
@@ -222,29 +224,17 @@ impl ConnectionListener {
                                 if let Err(error) = stream.set_nonblocking(false) {
                                     tracing::warn!("accepted socket keeps its mode: {error}");
                                 }
-                                // Every listener here fronts a relay, and a
-                                // relay writes in small pieces — a request
-                                // head, a record. Nagle would hold the second
-                                // piece behind the first one's ACK, which is
-                                // queueing latency added to the local hop of
-                                // a path whose remote half is tuned for
-                                // latency. It costs nothing when idle: with
-                                // nothing unacknowledged it never delays.
                                 let _ = stream.set_nodelay(true);
                                 let Some(slot) = Slots::acquire(&slots, &cancel) else {
                                     drop(stream);
                                     break;
                                 };
                                 let handler = Arc::clone(&handler);
-                                let worker = std::thread::Builder::new()
-                                    .name(thread_name.into())
-                                    .stack_size(CONNECTION_THREAD_STACK)
-                                    .spawn(move || {
-                                        let _slot = slot;
-                                        handler(stream, peer);
-                                    });
-                                if worker.is_err() {
-                                    tracing::error!("failed to spawn a connection thread");
+                                if let Err(error) = workers.dispatch(move || {
+                                    let _slot = slot;
+                                    handler(stream, peer);
+                                }) {
+                                    tracing::error!("failed to start a connection thread: {error}");
                                 }
                             }
                             Err(e)

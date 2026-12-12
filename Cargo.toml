@@ -1,6 +1,6 @@
 [package]
 name = "corduit"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 rust-version = "1.95"
 license-file = "LICENSE"
@@ -76,7 +76,7 @@ once_cell = { version = "1", optional = true }
 thiserror = { version = "2.0.21", default-features = false }
 
 # --- codec / time  -------------------------------
-nextjson = { version = "0.1.5", default-features = false, features = [
+nextjson = { version = "0.1.6", default-features = false, features = [
     "derive",
 ], optional = true }
 rustbinary = { version = "0.1.10", default-features = false, features = [
@@ -116,7 +116,7 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
     "socket-tcp",
     "socket-udp",
 ], optional = true }
-socket2 = { version = "0.6", features = ["all"], optional = true }
+socket2 = { version = "0.6.7", features = ["all"], optional = true }
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 sysinfo = { version = "0.40.5", default-features = false, features = [
     "system",
@@ -129,8 +129,6 @@ mach2 = { version = "0.8.1", optional = true }
 libc = { version = "0.2", default-features = false, optional = true }
 
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
-# Constrain tun-rs's ahash dependency. Starting at 0.8.13, the default std
-# feature adds a weak serialization dependency to Cargo's lockfile.
 ahash = { version = "=0.8.12", default-features = false, optional = true }
 
 [target.'cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
@@ -147,6 +145,7 @@ windows = { version = "0.101.0", optional = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_System_IO",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
@@ -156,8 +155,10 @@ jni = { version = "0.22.4", optional = true }
 tracing-android = { version = "0.2", optional = true }
 
 [dev-dependencies]
-# Retain shrinking, regex strategies, and timeout support. The suite uses no bit-set strategies.
-proptest = { version = "1.8.0", default-features = false, features = ["std", "timeout"] }
+proptest = { version = "1.8.0", default-features = false, features = [
+    "std",
+    "timeout",
+] }
 
 [package.metadata.docs.rs]
 all-features = true

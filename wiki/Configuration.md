@@ -1,6 +1,8 @@
 # 配置（Configuration）
 
-配置是一个 **nextjson 原生 JSON 对象**（零 serde）。主体五段：`general` / `dns` / `inbounds` / `outbounds` / `rules`；另外两个顶层键 `rule_providers` / `proxy_providers` 用于外部规则集和订阅（由 API 层在启动/重载/校验时读取，不进入 `Config` 结构体）。所有枚举值都是字符串（见各表），未知字段或非法类型会在 `validate()` 时报错。
+配置是一个 **nextjson 原生 JSON 对象**（零 serde），包含 `general`、`dns`、`inbounds`、`outbounds` 和 `rules`。API 在启动、重载和校验时单独读取顶层的 `rule_providers` 和 `proxy_providers`，这两项不进入 `Config`。枚举值使用字符串，具体取值见各表。
+
+已知字段的类型在解码时检查，引用关系在配置校验时检查。普通结构体可以跳过未知字段，入站和出站则把额外字段保留为协议选项。DNS 映射、入站和出站选项以及逻辑子规则中的同一对象不能有重复键。键名按 JSON 转义解码后的文本比较，`"tag"` 与 `"t\u0061g"` 冲突，`"\"tag\""` 会保留字面引号。
 
 规则引擎的完整语义（三模式、规则顺序、DNS 行为、provider 刷新）见 [Rules](Rules)，本文只给配置字段本身。
 
@@ -55,7 +57,7 @@
 }
 ```
 
-> 注意：代理组（selector 等）的成员键是 **`outbounds`**（tag 数组），不是 `proxies`。`use` 键用于引用代理订阅，见下。
+> 代理组用 **`outbounds`** 指定至少一个成员 tag，用 `use` 引用代理订阅。两项都接受字符串数组（如 `["DIRECT"]`），也兼容编码成 JSON 字符串的数组（如 `"[\"DIRECT\"]"`）。数组中混入其他类型或字符串无法解码时，配置会被拒绝。展开订阅时保留显式成员的顺序，再追加尚未列出的订阅成员。
 
 ## general（通用）
 

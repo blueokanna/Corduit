@@ -36,7 +36,7 @@ use crate::common::listener::ConnectionListener;
 use crate::common::stream::{BoxStream, SyncStream};
 use crate::engine::config::InboundConfig;
 use crate::engine::connection_tracker::{
-    TrackedConnection, fill_destination_ip_in_background, global_tracker,
+    ConnectionHandle, TrackedConnection, fill_destination_ip_in_background, global_tracker,
 };
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::InboundAuth;
@@ -53,9 +53,8 @@ use courierust::courierust_io::{BufReader, SliceReader};
 use courierust::courierust_server::{Handler, ServerConfig, serve_connection};
 use parking_lot::Mutex;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Cap for a single request head (status line + header list).
@@ -193,9 +192,11 @@ fn serve_connect(
         );
     };
 
+    let destination = host.parse::<IpAddr>().ok();
     let outbound_tag = {
         let decision = handler.router.route(&RouteRequest {
-            domain: Some(&host),
+            domain: destination.is_none().then_some(&host),
+            dst_ip: destination,
             dst_port: Some(port),
             inbound: InboundContext {
                 name: Some(handler.kind),
@@ -334,22 +335,28 @@ struct ConnectRelay {
 impl ConnectRelay {
     fn relay(&self, client: BoxStream) {
         let tracker = global_tracker();
+        let ip = self.host.parse::<IpAddr>().ok();
         let tracked = tracker.track(TrackedConnection::new_with_ip(
             self.kind.to_string(),
             self.outbound_tag.clone(),
             self.host.clone(),
-            None,
+            ip.map(|address| address.to_string()),
             self.port,
             "HTTPS".to_string(),
             "tcp".to_string(),
             "HTTP-CONNECT".to_string(),
             format!("{}:{}", self.host, self.port),
         ));
-        fill_destination_ip_in_background(Arc::clone(&tracked), self.host.clone(), self.port);
+        if ip.is_none() {
+            fill_destination_ip_in_background(Arc::clone(&tracked), self.host.clone(), self.port);
+        }
 
         let result = self.outbound.relay_tcp_with_connection(
             client,
-            TargetAddr::new_domain(self.host.clone(), self.port),
+            match ip {
+                Some(address) => TargetAddr::new_ip((address, self.port).into()),
+                None => TargetAddr::new_domain(self.host.clone(), self.port),
+            },
             Some(Arc::clone(&tracked)),
         );
         tracker.untrack(&tracked.id);
@@ -362,6 +369,16 @@ impl ConnectRelay {
                 e
             );
         }
+    }
+}
+
+/// A single upstream request owns its relay. A framed response can finish
+/// before the origin sends FIN, including when it ignores Connection: close.
+struct HttpExchange(ConnectionHandle);
+
+impl Drop for HttpExchange {
+    fn drop(&mut self) {
+        self.0.connection().cancellation_token().cancel();
     }
 }
 
@@ -408,9 +425,11 @@ impl HttpProxyHandler {
         let (host, port) = parse_http_target(&req)
             .ok_or_else(|| Error::protocol("Invalid HTTP proxy request: missing host"))?;
 
+        let destination = host.parse::<IpAddr>().ok();
         let outbound_tag = {
             let decision = self.router.route(&RouteRequest {
-                domain: Some(&host),
+                domain: destination.is_none().then_some(&host),
+                dst_ip: destination,
                 dst_port: Some(port),
                 inbound: InboundContext {
                     name: Some(self.kind),
@@ -422,7 +441,7 @@ impl HttpProxyHandler {
             });
             decision.outbound
         };
-        tracing::info!("HTTP {} -> {}", req.uri.as_str(), outbound_tag);
+        tracing::debug!(%host, port, %outbound_tag, "HTTP route");
 
         let outbound = self
             .outbound_manager
@@ -430,17 +449,42 @@ impl HttpProxyHandler {
             .ok_or_else(|| Error::config(format!("Outbound '{outbound_tag}' not found")))?;
 
         let method = req.method.clone();
-        let path = req.uri.as_str().to_string();
+        let path = origin_form(req.uri.as_str());
         let is_head = method == Method::HEAD;
 
-        let target = TargetAddr::new_domain(host.clone(), port);
+        let target = match destination {
+            Some(address) => TargetAddr::new_ip((address, port).into()),
+            None => TargetAddr::new_domain(host.clone(), port),
+        };
+        let tracker = global_tracker();
+        let tracked = tracker.track(TrackedConnection::new_with_ip(
+            self.kind.to_owned(),
+            outbound_tag,
+            host.clone(),
+            destination.map(|ip| ip.to_string()),
+            port,
+            "HTTP".to_owned(),
+            "tcp".to_owned(),
+            "HTTP".to_owned(),
+            target.to_string(),
+        ));
+        let _exchange = HttpExchange(ConnectionHandle::new(tracker, tracked.clone()));
         let (mut client_side, server_side) = forward::mem_duplex(64 * 1024);
-        let relay_handle = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("corduit-http-relay".into())
             .stack_size(crate::common::stream::RELAY_THREAD_STACK)
-            .spawn(move || outbound.relay_tcp(Box::new(server_side) as BoxStream, target))
+            .spawn(move || {
+                if let Err(error) = outbound.relay_tcp_with_connection(
+                    Box::new(server_side),
+                    target,
+                    Some(tracked.clone()),
+                ) && !tracked.cancellation_token().is_cancelled()
+                {
+                    tracing::debug!(%error, "HTTP relay failed");
+                }
+            })
             .map_err(|e| Error::network(format!("Failed to spawn relay thread: {e}")))?;
-        let body = req.body.as_bytes().map(|b| b.to_vec()).unwrap_or_default();
+        let body = req.body.as_bytes().unwrap_or_default();
 
         forward::send_request(
             &mut client_side,
@@ -449,16 +493,14 @@ impl HttpProxyHandler {
             &req.headers,
             &host,
             port,
-            &body,
+            body,
         )?;
 
         client_side
             .shutdown(Shutdown::Write)
             .map_err(|e| Error::network(format!("Failed to shutdown write: {e}")))?;
 
-        let response = forward::read_http_response(&mut client_side, is_head)?;
-        let _ = relay_handle.join();
-        Ok(response)
+        forward::read_http_response(&mut client_side, is_head)
     }
 }
 
@@ -485,7 +527,7 @@ pub struct HttpInbound {
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     auth: Arc<InboundAuth>,
-    running: Arc<AtomicBool>,
+    ready: Arc<parking_lot::RwLock<bool>>,
     server: Mutex<Option<ConnectionListener>>,
 }
 
@@ -510,26 +552,24 @@ impl HttpInbound {
         router: Arc<Router>,
         outbound_manager: Arc<OutboundManager>,
         auth: Arc<InboundAuth>,
+        ready: Arc<parking_lot::RwLock<bool>>,
     ) -> Self {
         Self {
             config,
             router,
             outbound_manager,
             auth,
-            running: Arc::new(AtomicBool::new(false)),
+            ready,
             server: Mutex::new(None),
         }
     }
 
     fn start_listener(&self) -> Result<()> {
-        if self.running.load(Ordering::Relaxed) {
-            tracing::warn!(
-                "HTTP inbound already running on {}:{}",
-                self.config.listen,
-                self.config.port
-            );
+        let mut slot = self.server.lock();
+        if slot.is_some() {
             return Ok(());
         }
+        let ready = Arc::clone(&self.ready);
 
         let (listener, addr) = bind_tcp_listener(&self.config.listen, self.config.port, "HTTP")?;
         let handler = Arc::new(HttpProxyHandler::new(
@@ -544,14 +584,16 @@ impl HttpInbound {
         let mut server = ConnectionListener::new(listener, addr, PROXY_MAX_CONNECTIONS);
         server
             .start("corduit-http-conn", move |stream, peer| {
+                if !*ready.read() {
+                    return;
+                }
                 if let Err(e) = serve_proxy_connection(stream, &handler, &server_config) {
                     tracing::debug!("HTTP connection from {peer} ended: {e}");
                 }
             })
             .map_err(|e| Error::network(format!("Failed to serve HTTP inbound on {addr}: {e}")))?;
 
-        *self.server.lock() = Some(server);
-        self.running.store(true, Ordering::Relaxed);
+        *slot = Some(server);
         tracing::info!("HTTP inbound listening on {addr}");
         Ok(())
     }
@@ -566,7 +608,6 @@ impl HttpInbound {
         if let Some(server) = server.as_mut() {
             server.stop();
         }
-        self.running.store(false, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -649,6 +690,20 @@ fn split_authority_path(rest: &str) -> (&str, &str) {
     match rest.find(['/', '?']) {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
+    }
+}
+
+fn origin_form(target: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    else {
+        return target.into();
+    };
+    match split_authority_path(rest).1 {
+        "" => "/".into(),
+        query if query.starts_with('?') => format!("/{query}").into(),
+        path => path.into(),
     }
 }
 
@@ -735,6 +790,10 @@ mod tests {
 
     #[test]
     fn parses_absolute_and_origin_form_targets() {
+        assert_eq!(origin_form("http://example.com"), "/");
+        assert_eq!(origin_form("http://[::1]:8080?x=1"), "/?x=1");
+        assert_eq!(origin_form("http://example.com/p%2F?q=1"), "/p%2F?q=1");
+        assert_eq!(origin_form("/a?b=1"), "/a?b=1");
         let abs = Request::new(Method::GET, "http://example.com:8080/a?b=1");
         assert_eq!(
             parse_http_target(&abs),

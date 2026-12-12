@@ -138,35 +138,29 @@ sequenceDiagram
     participant O as OutboundManager
 
     C->>PM: reload(new_config)
-    PM->>CFG: write(new_config) 后立即释放写锁
-    PM->>R: reload()（内部读同一把锁）
-    PM->>I: reload()
-    PM->>O: reload()
-    R-->>PM: ok
-    I-->>PM: ok
-    O-->>PM: ok
-    PM-->>C: Ok(())
+    PM->>O: 加载代理订阅，构建出站和代理组
+    PM->>R: 编译规则，校验引用，准备规则集
+    alt 准备失败
+        PM-->>C: 返回错误，保留运行中的配置和监听器
+    else 准备成功
+        PM->>I: 构建监听器，运行中才重新绑定端口
+        alt 新监听器启动失败
+            I->>I: 关闭已启动的新监听器，尝试恢复旧监听器
+            I-->>PM: 返回启动错误和可能的恢复错误
+            PM-->>C: 返回错误，保留原配置、出站和路由
+        else 可以应用配置
+            PM->>O: 替换出站注册表和代理订阅
+            PM->>R: 替换规则集、默认出站和规则表
+            PM->>CFG: 写入新配置
+            I->>I: 放行新监听器接收的连接
+            PM-->>C: Ok(())
+        end
+    end
 ```
 
-> 注意：`ProxyManager::reload` 先替换配置、释放写锁，再让各子管理器各自拿读锁重载。
-> parking_lot 的 `RwLock` 不可重入，持写锁等读锁会死锁——这是刻意设计。
+`ProxyManager` 串行执行重载。读取订阅和编译规则时不持有共享配置的写锁。每次重载都会构建新的出站注册表，配置未变的规则集则复用已加载的索引。单个订阅通过校验后即可更新自己的磁盘缓存，详见 [订阅热重载语义](Rules.md#43-两者的热重载语义)。
 
-重载时 provider 的同步（`Router::reload` + `OutboundManager::reload`）：
-
-```mermaid
-sequenceDiagram
-    participant R as Router
-    participant RPM as RuleProviderManager
-    participant O as OutboundManager
-    participant PPM as ProxyProviderManager
-
-    R->>R: 重编译规则 + 默认出站
-    R->>RPM: 删除消失的 provider；新增/替换配置变化的；未变的不动
-    O->>O: 清空注册表 + 清空 provider
-    O->>PPM: 按 runtime 配置重新加载订阅，节点重新注册
-    PPM-->>O: 节点按 tag 进入共享注册表
-    O-->>R: ok
-```
+运行中的监听器可能需要复用旧端口，重新绑定期间接入会短暂中断。新监听器的连接处理线程会等待出站、路由和配置全部就绪。若启动失败，等待中的连接会关闭。已经开始转发的连接不参与这次切换。
 
 ProviderUpdater 在 `Corduit::start` 时启动、`stop` 时停止，默认 60 秒 tick，按各自 `interval` 刷新订阅/规则并跑健康检查（见 [Rules](Rules#6-后台-providerupdater)）。
 

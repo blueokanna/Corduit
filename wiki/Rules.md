@@ -187,13 +187,15 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 | `ip-cidr` | `payload:` 列表或逐行 CIDR | `telegramcidr.txt`、`cncidr.txt`、`lancidr.txt` |
 | `classical` | 完整的规则行：`DOMAIN,xxx`、`DOMAIN-SUFFIX,xxx`、`DOMAIN-KEYWORD,xxx`、`DOMAIN-REGEX,xxx`、`IP-CIDR,xxx`、`IP-CIDR6,xxx`、`SRC-IP-CIDR,xxx`、`PROCESS-NAME,xxx` | 混合规则文件 |
 
+结构化规则文件使用带 `payload` 数组的对象，例如 `{"payload":["example.com","+.example.org"]}`。每项都必须是去掉首尾空白后仍有内容的字符串。JSON 对象的键名在解码后必须唯一，重复的 `payload` 会导致加载失败。
+
 加载细节：
 
 - 内容为空 → 报错（宁可不加载，也不留一个空集让流量漏过）；
 - `http` 拉取失败时自动回退到本地缓存（`%TEMP%/corduit/rule-providers/<name>.rules`），缓存也没有才报错；
 - 规则在启动时加载，之后由后台 **ProviderUpdater** 按 `interval` 自动刷新（见第 6 节）。
 
-规则里引用：`{ "type": "rule-set", "payload": "proxy", "outbound": "PROXY" }`。**启动时校验**：所有 `rule-set` 规则引用的名字必须存在于 `rule_providers`，否则报「Rule references missing provider」。
+例如，`{ "type": "rule-set", "payload": "proxy", "outbound": "PROXY" }` 引用名为 `proxy` 的规则集。启动和重载时，内核会检查所有 `rule-set` 引用，包括 `and`、`or`、`not` 嵌套的子规则。如果名称未在 `rule_providers` 中声明，内核会返回 `Rule references missing provider`。`geosite` 分类由 Geo 数据库提供，无需声明同名规则集。
 
 ### 4.2 proxy-provider（代理订阅）
 
@@ -245,10 +247,12 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 
 ### 4.3 两者的热重载语义
 
-重载配置（`reload`）时：
+重载配置时，内核先解析代理订阅并加载新增或变更的规则集。如果这些数据解码失败，正在使用的配置、规则集、出站和监听器保持不变。加载成功后，内核按以下方式更新。
 
-- **规则集**：删除已消失的、新增新出现的、替换「配置有变化」的；配置没变的规则集保持已加载内容不动（由后台 updater 按自己的 interval 刷新）；
-- **代理订阅**：出站注册表清空后整体重建（`OutboundManager::reload`），旧节点不再残留。
+- **规则集**会复用配置未变的已加载实例，后台仍按 `interval` 刷新。内核在新规则集加载成功后整体替换集合，移除已删除的来源。
+- **代理订阅**会先构建完整的出站注册表，再替换旧表。
+- **HTTP 缓存**按订阅分别更新。下载的代理配置通过解码、规则集通过编译后，才会替换相应的缓存文件。其他订阅随后加载失败时，已成功写入的缓存不会回滚。
+- **监听器**仅在运行时重新绑定。若新端口启动失败，内核会关闭本次已启动的监听器并尝试恢复旧监听器。若旧端口也无法重新绑定，错误信息会同时说明两次失败。重载已停止的内核不会启动监听器。
 
 ### 4.4 二进制与数据库载荷（`.srs` / `.mrs` / `.dat` / `.mmdb`）
 
@@ -256,7 +260,7 @@ rule-provider 的载荷**按内容判格式**（`ruleset::detect`）：扩展名
 
 | 载荷内容 | 结果 |
 |---|---|
-| 文本 / `payload:` YAML / JSON 数组 | 按 `behavior` 解析（4.1 节，行为不变） |
+| 逐行文本、含 `payload` 数组的 YAML 或 JSON 对象 | 按 `behavior` 解析（见 4.1 节） |
 | sing-box 二进制规则集（文件以 `SRS` 开头） | **完整解码**，见下 |
 | 另一族二进制规则集（文件是 zstd 帧，帧内 `MRS` + 版本） | **完整解码**，见下 |
 | `geosite.dat` / `geoip.dat` | 拒绝：那是数据库不是规则集，报错指路到 `GEOSITE,<分类>` / `GEOIP,<国家>` |

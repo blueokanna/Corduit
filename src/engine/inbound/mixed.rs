@@ -24,7 +24,6 @@ use courierust::courierust_server::ServerConfig;
 use parking_lot::Mutex;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// SOCKS5 version byte — the marker that selects the SOCKS5 branch.
@@ -39,7 +38,7 @@ pub struct MixedInbound {
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     auth: Arc<InboundAuth>,
-    running: Arc<AtomicBool>,
+    ready: Arc<parking_lot::RwLock<bool>>,
     /// The accept loop; each connection is served on its own thread.
     server: Mutex<Option<ConnectionListener>>,
 }
@@ -65,26 +64,24 @@ impl MixedInbound {
         router: Arc<Router>,
         outbound_manager: Arc<OutboundManager>,
         auth: Arc<InboundAuth>,
+        ready: Arc<parking_lot::RwLock<bool>>,
     ) -> Self {
         Self {
             config,
             router,
             outbound_manager,
             auth,
-            running: Arc::new(AtomicBool::new(false)),
+            ready,
             server: Mutex::new(None),
         }
     }
 
     fn start_listener(&self) -> Result<()> {
-        if self.running.load(Ordering::Relaxed) {
-            tracing::warn!(
-                "Mixed inbound already running on {}:{}",
-                self.config.listen,
-                self.config.port
-            );
+        let mut slot = self.server.lock();
+        if slot.is_some() {
             return Ok(());
         }
+        let ready = Arc::clone(&self.ready);
 
         let (listener, addr) = bind_tcp_listener(&self.config.listen, self.config.port, "Mixed")?;
         let handler = Arc::new(HttpProxyHandler::new(
@@ -102,6 +99,9 @@ impl MixedInbound {
         let mut server = ConnectionListener::new(listener, addr, PROXY_MAX_CONNECTIONS);
         server
             .start("corduit-mixed-conn", move |stream, peer| {
+                if !*ready.read() {
+                    return;
+                }
                 if let Err(e) = dispatch(
                     stream,
                     peer,
@@ -116,8 +116,7 @@ impl MixedInbound {
             })
             .map_err(|e| Error::network(format!("Failed to serve Mixed inbound on {addr}: {e}")))?;
 
-        *self.server.lock() = Some(server);
-        self.running.store(true, Ordering::Relaxed);
+        *slot = Some(server);
         tracing::info!("Mixed inbound (HTTP/SOCKS5) listening on {addr}");
         Ok(())
     }
@@ -133,7 +132,6 @@ impl MixedInbound {
         if let Some(server) = server.as_mut() {
             server.stop();
         }
-        self.running.store(false, Ordering::Relaxed);
         tracing::info!("Mixed inbound stopped");
         Ok(())
     }

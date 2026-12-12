@@ -35,7 +35,7 @@ Corduit 同时做**依赖图审计**与**源码级加固**。
 | CWE-345 DNS 应答（引擎自用回退解析器） | 只接受事务 ID 与问题（名字/类型/类）完全匹配的应答，截断（TC）按失败处理并换下一台——竞态或伪造的应答不会被当成地址（`dns::trusted`） |
 | CWE-400 资源耗尽 | DNS 压缩指针 ≤128 跳（内置应答器同样）；MMDB 读取全程边界检查；HTTP body ≤64 MiB；RPC body/WS 消息 ≤16 MiB；RPC 连接 600s 上限；重定向 ≤8 跳；UDP 会话（direct/shadowsocks）并发上限 1024，QUIC 流表 1024、datagram 队列 64，hysteria2/tuic 分片重组 4 MiB/64 条 |
 | CWE-306 缺少鉴权 | RPC 必须 token |
-| CWE-502 反序列化 | FFI 请求大小上限为 64 MiB。RustBinary 还限制集合大小和嵌套深度，并拒绝尾随字节 |
+| CWE-502 反序列化 | FFI 请求上限为 64 MiB。FFI、RPC 和外部控制器拒绝请求对象中的重复键，包括嵌套对象。JSON 解码限制为 128 层，RustBinary 另有限制集合大小和嵌套深度的检查，并拒绝尾随字节 |
 | 开放代理 | SOCKS5 UDP ASSOCIATE 仅中继来自关联客户端 IP 和端口的数据报 |
 | panic 安全 | FFI 调用在请求解码、分发与响应编码阶段捕获可展开的 panic |
 

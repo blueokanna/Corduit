@@ -11,6 +11,7 @@
 //! proper half-close semantics.
 
 use crate::common::cancel::CancellationToken;
+use crate::common::exec::BlockingWorkers;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +66,9 @@ pub const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// connection for headroom nothing uses; at a listener's budget of 2048 live
 /// connections that is the difference between 4 GiB and 1 GiB of address space.
 pub const RELAY_THREAD_STACK: usize = 512 * 1024;
+
+static UPLOAD_WORKERS: std::sync::LazyLock<Arc<BlockingWorkers>> =
+    std::sync::LazyLock::new(|| BlockingWorkers::new("corduit-relay-up", RELAY_THREAD_STACK));
 
 /// A boxed synchronous duplex byte stream — the engine's canonical relay
 /// type.
@@ -304,11 +308,30 @@ impl StreamHandle for TcpStream {
     }
 
     fn shutdown_shared(&self, how: Shutdown) -> io::Result<()> {
-        match TcpStream::shutdown(self, how) {
+        let result = TcpStream::shutdown(self, how);
+        // On Winsock shutdown prevents new reads but a pending recv can
+        // remain blocked until the peer sends data or closes the connection.
+        // Only cancellation/teardown owns both directions, never a FIN.
+        #[cfg(windows)]
+        if how == Shutdown::Both {
+            cancel_socket_io(self);
+        }
+        match result {
             Err(error) if is_benign_shutdown_error(&error) => Ok(()),
             other => other,
         }
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn cancel_socket_io(socket: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::{Foundation::HANDLE, System::IO::CancelIoEx};
+    // SAFETY: the borrowed stream keeps this socket handle alive for the
+    // call. A null OVERLAPPED cancels pending operations on this handle only.
+    // No pending operations (ERROR_NOT_FOUND) is a normal teardown race.
+    let _ = unsafe { CancelIoEx(HANDLE(socket.as_raw_socket() as *mut _), None) };
 }
 
 impl SyncStream for TcpStream {
@@ -344,6 +367,10 @@ impl SyncStream for TcpStream {
 }
 
 impl<T: SyncStream + ?Sized> SyncStream for &mut T {
+    fn shared_handle(&self) -> Option<SharedStream> {
+        (**self).shared_handle()
+    }
+
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         (**self).shutdown(how)
     }
@@ -362,6 +389,10 @@ impl<T: SyncStream + ?Sized> SyncStream for &mut T {
 }
 
 impl SyncStream for Box<dyn SyncStream> {
+    fn shared_handle(&self) -> Option<SharedStream> {
+        (**self).shared_handle()
+    }
+
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         (**self).shutdown(how)
     }
@@ -753,17 +784,24 @@ pub fn relay_with(
     }
 
     {
-        let a = Arc::clone(&a);
-        let b = Arc::clone(&b);
+        // The tracker can retain its token after a relay has finished. A
+        // cancellation hook must not keep either socket or its buffers alive.
+        let a = Arc::downgrade(&a);
+        let b = Arc::downgrade(&b);
         token.on_cancel(move || {
-            a.release();
-            b.release();
+            if let Some(a) = a.upgrade() {
+                a.release();
+            }
+            if let Some(b) = b.upgrade() {
+                b.release();
+            }
         });
     }
 
     let stats = Arc::new(Mutex::new(RelayStats::default()));
     let finished = Arc::new(AtomicBool::new(false));
-    let upstream = {
+    let (complete, upstream) = std::sync::mpsc::sync_channel(1);
+    let started = {
         let src = Arc::clone(&a);
         let dst = Arc::clone(&b);
         let token = token.clone();
@@ -773,34 +811,31 @@ pub fn relay_with(
         let release_a = Arc::clone(&a);
         let release_b = Arc::clone(&b);
         let release_flag = Arc::clone(&finished);
-        std::thread::Builder::new()
-            .name("corduit-relay-up".into())
-            .stack_size(RELAY_THREAD_STACK)
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    copy_direction(src, dst, token, finished, stats, accounting, true)
-                }));
-                match result {
-                    Ok(outcome) => outcome,
-                    Err(payload) => {
-                        release_flag.store(true, Ordering::Release);
-                        release_a.release();
-                        release_b.release();
-                        std::panic::resume_unwind(payload);
-                    }
+        UPLOAD_WORKERS.dispatch(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                copy_direction(src, dst, token, finished, stats, accounting, true)
+            }));
+            match result {
+                Ok(outcome) => {
+                    drop((release_a, release_b));
+                    let _ = complete.send(outcome);
                 }
-            })
+                Err(payload) => {
+                    release_flag.store(true, Ordering::Release);
+                    release_a.release();
+                    release_b.release();
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        })
     };
 
-    let upstream = match upstream {
-        Ok(handle) => handle,
-        Err(error) => {
-            finished.store(true, Ordering::Release);
-            a.release();
-            b.release();
-            return Err(error);
-        }
-    };
+    if let Err(error) = started {
+        finished.store(true, Ordering::Release);
+        a.release();
+        b.release();
+        return Err(error);
+    }
 
     let downstream = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         copy_direction(
@@ -819,9 +854,9 @@ pub fn relay_with(
         b.release();
     }
 
-    // The join runs before any `?`, so a panic can never return early and
+    // Wait for completion before any `?`, so a panic can never return early and
     // strand the other direction.
-    let up = upstream.join();
+    let up = upstream.recv();
     let up = up.map_err(|_| io::Error::other("upstream relay direction panicked"))?;
     let down = downstream.map_err(|_| io::Error::other("downstream relay direction panicked"))?;
 
@@ -1081,8 +1116,12 @@ mod tests {
     #[test]
     fn a_socket_offers_a_shared_handle() {
         let (socket, _peer) = socket_pair();
-        let handle = socket.shared_handle().expect("a socket is concurrent");
-        let side = Side::new(Box::new(socket), Some(handle));
+        let mut stream: BoxStream = Box::new(socket);
+        assert!(SyncStream::shared_handle(&&mut *stream).is_some());
+        let handle = stream
+            .shared_handle()
+            .expect("a boxed socket is concurrent");
+        let side = Side::new(stream, Some(handle));
         assert!(side.is_shared());
     }
 
@@ -1156,8 +1195,15 @@ mod tests {
         });
 
         std::thread::sleep(Duration::from_millis(50));
+        let started = std::time::Instant::now();
         token.cancel();
-
+        while !relayed.is_finished() && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            relayed.is_finished(),
+            "cancellation depended on peer shutdown"
+        );
         let outcome = relayed.join().expect("relay thread");
         assert!(outcome.is_err(), "a cancelled relay reports interruption");
     }

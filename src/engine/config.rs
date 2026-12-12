@@ -364,7 +364,7 @@ impl Default for DnsConfig {
 
 /// Inbound configuration
 #[derive(Debug, Clone, NsonDeserialize)]
-#[njson(from = "wire::Inbound")]
+#[njson(try_from = "crate::common::json_map::CheckedValue")]
 pub struct InboundConfig {
     /// Inbound type
     #[njson(rename = "type")]
@@ -387,7 +387,7 @@ pub struct InboundConfig {
 
 /// Outbound configuration
 #[derive(Debug, Clone, NsonDeserialize)]
-#[njson(from = "wire::Outbound")]
+#[njson(try_from = "crate::common::json_map::CheckedValue")]
 pub struct OutboundConfig {
     /// Outbound type
     #[njson(rename = "type")]
@@ -405,6 +405,29 @@ pub struct OutboundConfig {
     /// Protocol-specific options
     #[njson(flatten)]
     pub options: HashMap<String, nextjson::Value>,
+}
+
+impl OutboundConfig {
+    /// Group lists may be JSON arrays or strings containing an encoded array.
+    pub(crate) fn group_list(&self, key: &str) -> crate::engine::error::Result<Vec<String>> {
+        let invalid = || {
+            crate::engine::error::Error::config(format!(
+                "Proxy group '{}' requires an array of strings for '{key}'",
+                self.tag
+            ))
+        };
+        match self.options.get(key) {
+            None => Ok(Vec::new()),
+            Some(nextjson::Value::Array(items)) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned).ok_or_else(invalid))
+                .collect(),
+            Some(nextjson::Value::String(encoded)) => {
+                nextjson::from_str(encoded).map_err(|_| invalid())
+            }
+            Some(_) => Err(invalid()),
+        }
+    }
 }
 
 /// Routing rule configuration
@@ -443,9 +466,11 @@ pub struct RuleConfig {
     /// Decoded on demand rather than typed as `Vec<RuleConfig>`: the derived
     /// schema constant of a type that contains itself is self-referential, and
     /// the compiler rejects that cycle outright. The router decodes one level
-    /// at a time while compiling, so nesting depth stays unbounded while the
-    /// config structure stays flat.
-    #[njson(default)]
+    /// at a time and checks the logical rule depth during compilation.
+    #[njson(
+        default,
+        deserialize_with = "crate::common::json_map::deserialize_values"
+    )]
     pub rules: Vec<nextjson::Value>,
 }
 
@@ -721,6 +746,27 @@ fn default_dns_listen() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_dns_maps_preserve_distinct_names_and_reject_duplicate_entries() {
+        let dns: DnsConfig =
+            nextjson::from_str(r#"{"hosts":{"a.test":"192.0.2.1","\"a.test\"":"192.0.2.2"}}"#)
+                .unwrap();
+        assert_eq!(dns.hosts["a.test"], "192.0.2.1");
+        assert_eq!(dns.hosts["\"a.test\""], "192.0.2.2");
+        for input in [
+            r#"{"hosts":{"a.test":"192.0.2.1","\u0061.test":"192.0.2.2"}}"#,
+            r#"{"nameserver-policy":{"a.test":["1.1.1.1"],"a.test":["8.8.8.8"]}}"#,
+        ] {
+            assert!(nextjson::from_str::<DnsConfig>(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn json_child_rules_reject_duplicate_fields_before_compilation() {
+        let rule = r#"{"type":"not","outbound":"A","rules":[{"type":"match","type":"domain","outbound":"A"}]}"#;
+        assert!(nextjson::from_str::<RuleConfig>(rule).is_err());
+    }
 
     /// The compatibility contract for the DNS section.
     ///

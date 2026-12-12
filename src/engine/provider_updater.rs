@@ -5,6 +5,35 @@ use parking_lot::RwLock;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Readers must see either the previous subscription or the full validated download.
+pub(super) fn cache_download(path: &std::path::Path, content: &[u8]) {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    let save = || -> std::io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing cache directory"))?;
+        fs::create_dir_all(parent)?;
+        let nonce = getrandom::u64().map_err(std::io::Error::other)?;
+        let temp = parent.join(format!(".corduit-{nonce}.tmp"));
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.write(true).create_new(true).open(&temp)?;
+        let written = file.write_all(content);
+        drop(file);
+        if let Err(error) = written.and_then(|()| fs::rename(&temp, path)) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        Ok(())
+    };
+    if let Err(error) = save() {
+        tracing::warn!("Could not cache subscription: {error}");
+    }
+}
+
 /// Hook invoked after proxy providers are refreshed in the background, so the
 /// component that owns the live proxy registry can re-sync provider proxies.
 /// The refresh itself is owned by `ProxyProviderManager`; this hook closes the

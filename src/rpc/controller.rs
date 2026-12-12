@@ -1201,7 +1201,9 @@ fn parse_body(req: &Request<Body>) -> Option<nextjson::Value> {
     if bytes.is_empty() {
         return None;
     }
-    nextjson::from_slice::<nextjson::Value>(bytes).ok()
+    nextjson::from_slice::<crate::common::json_map::CheckedValue>(bytes)
+        .ok()
+        .map(|value| value.0)
 }
 
 /// A `200` JSON response.
@@ -1672,10 +1674,12 @@ mod tests {
     #[test]
     fn a_broken_body_is_reported_as_a_bad_request() {
         let server = spawn_loopback(SECRET);
-        let (status, body) =
-            http_request(server.addr(), "PATCH", "/configs", Some(SECRET), "not json");
-        assert_eq!(status, 400, "{body}");
-        assert!(body.contains("not valid JSON"), "{body}");
+        for input in ["not json", r#"{"mode":"rule","m\u006fde":"global"}"#] {
+            let (status, body) =
+                http_request(server.addr(), "PATCH", "/configs", Some(SECRET), input);
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("not valid JSON"), "{body}");
+        }
         server.stop();
     }
 

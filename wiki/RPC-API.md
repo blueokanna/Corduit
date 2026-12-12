@@ -41,7 +41,7 @@ api::start_rpc_server(8765, Some("my-secret-token".into()))?;
 { "code": 1, "error": "Proxy not initialized" }
 ```
 
-`params` 可以省略（等价于 `{}`）。
+HTTP 和 WebSocket 使用相同的请求格式。`params` 应为命名参数对象，无参数时可以省略、传 `null` 或传 `{}`。数组和非空标量会被拒绝。请求内每个对象的键名在 JSON 转义解码后必须唯一，例如同时传 `"method"` 和 `"m\u0065thod"` 会在分发前返回 `code: 1`。
 
 ## curl 示例
 

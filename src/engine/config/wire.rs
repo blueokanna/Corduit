@@ -1,57 +1,91 @@
 //! Codec views keep the public hash tables and flattened JSON layout stable.
 use super::{InboundConfig, InboundType, OutboundConfig, OutboundType, default_bind_address};
-use crate::common::json_map::MapRef;
-use nextjson::{FormatEncoder, NsonDeserialize, NsonSchema, NsonSerialize, TypeSchema, Value};
-use std::collections::BTreeMap;
+use crate::common::json_map::{CheckedValue, MapRef};
+use nextjson::{FormatEncoder, Map, NsonDeserialize, NsonSchema, NsonSerialize, TypeSchema, Value};
 
-#[derive(NsonSerialize, NsonDeserialize)]
-pub(super) struct Inbound {
-    #[njson(rename = "type")]
-    inbound_type: InboundType,
-    tag: String,
-    #[njson(default = "default_bind_address")]
-    listen: String,
-    port: u16,
-    #[njson(flatten)]
-    options: BTreeMap<String, Value>,
-}
-#[derive(NsonSerialize, NsonDeserialize)]
-pub(super) struct Outbound {
-    #[njson(rename = "type")]
-    outbound_type: OutboundType,
-    tag: String,
-    server: Option<String>,
-    port: Option<u16>,
-    #[njson(flatten)]
-    options: BTreeMap<String, Value>,
-}
-impl From<Inbound> for InboundConfig {
-    fn from(v: Inbound) -> Self {
-        Self {
-            inbound_type: v.inbound_type,
-            tag: v.tag,
-            listen: v.listen,
-            port: v.port,
-            options: v.options.into_iter().collect(),
+impl InboundConfig {
+    pub(crate) const RESERVED_FIELDS: [&'static str; 4] = ["type", "tag", "listen", "port"];
+
+    pub(super) fn validate_options(&self) -> nextjson::Result<()> {
+        if Self::RESERVED_FIELDS
+            .iter()
+            .any(|key| self.options.contains_key(*key))
+        {
+            return Err(nextjson::Error::custom(
+                "inbound options contain a reserved field",
+            ));
         }
+        Ok(())
     }
 }
-impl From<Outbound> for OutboundConfig {
-    fn from(v: Outbound) -> Self {
-        Self {
-            outbound_type: v.outbound_type,
-            tag: v.tag,
-            server: v.server,
-            port: v.port,
-            options: v.options.into_iter().collect(),
+
+impl OutboundConfig {
+    pub(crate) const RESERVED_FIELDS: [&'static str; 4] = ["type", "tag", "server", "port"];
+
+    pub(super) fn validate_options(&self) -> nextjson::Result<()> {
+        if Self::RESERVED_FIELDS
+            .iter()
+            .any(|key| self.options.contains_key(*key))
+        {
+            return Err(nextjson::Error::custom(
+                "outbound options contain a reserved field",
+            ));
         }
+        Ok(())
     }
 }
+
+fn required<T: for<'de> NsonDeserialize<'de>>(
+    fields: &mut Map,
+    key: &'static str,
+) -> nextjson::Result<T> {
+    nextjson::from_value(
+        fields
+            .remove(key)
+            .ok_or_else(|| nextjson::Error::missing_field(key))?,
+    )
+}
+
+impl TryFrom<CheckedValue> for InboundConfig {
+    type Error = nextjson::Error;
+
+    fn try_from(value: CheckedValue) -> nextjson::Result<Self> {
+        let mut fields = value.into_object()?;
+        Ok(Self {
+            inbound_type: required(&mut fields, "type")?,
+            tag: required(&mut fields, "tag")?,
+            listen: fields
+                .remove("listen")
+                .map(nextjson::from_value)
+                .transpose()?
+                .unwrap_or_else(default_bind_address),
+            port: required(&mut fields, "port")?,
+            options: fields.into_iter().collect(),
+        })
+    }
+}
+
+impl TryFrom<CheckedValue> for OutboundConfig {
+    type Error = nextjson::Error;
+
+    fn try_from(value: CheckedValue) -> nextjson::Result<Self> {
+        let mut fields = value.into_object()?;
+        Ok(Self {
+            outbound_type: required(&mut fields, "type")?,
+            tag: required(&mut fields, "tag")?,
+            server: nextjson::from_value(fields.remove("server").unwrap_or(Value::Null))?,
+            port: nextjson::from_value(fields.remove("port").unwrap_or(Value::Null))?,
+            options: fields.into_iter().collect(),
+        })
+    }
+}
+
 #[derive(NsonSerialize)]
 struct InboundRef<'a> {
     #[njson(rename = "type")]
     inbound_type: &'a InboundType,
     tag: &'a str,
+    #[njson(default)]
     listen: &'a str,
     port: u16,
     #[njson(flatten)]
@@ -62,14 +96,14 @@ struct OutboundRef<'a> {
     #[njson(rename = "type")]
     outbound_type: &'a OutboundType,
     tag: &'a str,
-    server: &'a Option<String>,
+    server: Option<&'a str>,
     port: Option<u16>,
     #[njson(flatten)]
     options: MapRef<'a, Value>,
 }
 impl NsonSchema for InboundConfig {
     const SCHEMA: TypeSchema = {
-        const SCHEMA: nextjson::StructSchema = match Inbound::SCHEMA {
+        const SCHEMA: nextjson::StructSchema = match InboundRef::SCHEMA {
             TypeSchema::Struct(schema) => nextjson::StructSchema {
                 name: "InboundConfig",
                 ..*schema
@@ -81,12 +115,7 @@ impl NsonSchema for InboundConfig {
 }
 impl NsonSerialize for InboundConfig {
     fn nextencode<E: FormatEncoder>(&self, encoder: &mut E) -> Result<(), E::Error> {
-        if ["type", "tag", "listen", "port"]
-            .iter()
-            .any(|key| self.options.contains_key(*key))
-        {
-            return Err(nextjson::Error::custom("inbound options contain a reserved field").into());
-        }
+        self.validate_options()?;
         InboundRef {
             inbound_type: &self.inbound_type,
             tag: &self.tag,
@@ -99,7 +128,7 @@ impl NsonSerialize for InboundConfig {
 }
 impl NsonSchema for OutboundConfig {
     const SCHEMA: TypeSchema = {
-        const SCHEMA: nextjson::StructSchema = match Outbound::SCHEMA {
+        const SCHEMA: nextjson::StructSchema = match OutboundRef::SCHEMA {
             TypeSchema::Struct(schema) => nextjson::StructSchema {
                 name: "OutboundConfig",
                 ..*schema
@@ -111,18 +140,11 @@ impl NsonSchema for OutboundConfig {
 }
 impl NsonSerialize for OutboundConfig {
     fn nextencode<E: FormatEncoder>(&self, encoder: &mut E) -> Result<(), E::Error> {
-        if ["type", "tag", "server", "port"]
-            .iter()
-            .any(|key| self.options.contains_key(*key))
-        {
-            return Err(
-                nextjson::Error::custom("outbound options contain a reserved field").into(),
-            );
-        }
+        self.validate_options()?;
         OutboundRef {
             outbound_type: &self.outbound_type,
             tag: &self.tag,
-            server: &self.server,
+            server: self.server.as_deref(),
             port: self.port,
             options: MapRef(&self.options),
         }
@@ -132,6 +154,30 @@ impl NsonSerialize for OutboundConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(NsonSerialize)]
+    struct Inbound {
+        #[njson(rename = "type")]
+        inbound_type: InboundType,
+        tag: String,
+        #[njson(default = "default_bind_address")]
+        listen: String,
+        port: u16,
+        #[njson(flatten)]
+        options: BTreeMap<String, Value>,
+    }
+
+    #[derive(NsonSerialize)]
+    struct Outbound {
+        #[njson(rename = "type")]
+        outbound_type: OutboundType,
+        tag: String,
+        server: Option<String>,
+        port: Option<u16>,
+        #[njson(flatten)]
+        options: BTreeMap<String, Value>,
+    }
 
     #[test]
     fn public_schemas_preserve_codec_metadata() {
@@ -168,6 +214,32 @@ mod tests {
         assert!(!again.options.contains_key("type"));
     }
     #[test]
+    fn json_options_keep_literal_quotes_and_reject_duplicate_keys() {
+        let raw =
+            r#"{"type":"direct","tag":"node","\"tag\"":"literal","nested":[{"key":1},{"key":2}]}"#;
+        let decoded: OutboundConfig = nextjson::from_str(raw).unwrap();
+        assert_eq!(decoded.tag, "node");
+        assert_eq!(decoded.options["\"tag\""].as_str(), Some("literal"));
+        let encoded = nextjson::to_string(&decoded).unwrap();
+        let again: OutboundConfig = nextjson::from_str(&encoded).unwrap();
+        assert_eq!(again.options, decoded.options);
+
+        for invalid in [
+            r#"{"type":"direct","tag":"a","t\u0061g":"b"}"#,
+            r#"{"type":"direct","tag":"a","port":null,"port":80}"#,
+            r#"{"type":"direct","tag":"a","tls":true,"tls":false}"#,
+            r#"{"type":"direct","tag":"a","nested":[{"key":1,"key":2}]}"#,
+        ] {
+            assert!(
+                nextjson::from_str::<OutboundConfig>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        let inbound = r#"{"type":"mixed","tag":"in","port":80,"port":81}"#;
+        assert!(nextjson::from_str::<InboundConfig>(inbound).is_err());
+    }
+
+    #[test]
     fn inbound_defaults_and_invalid_fields_match_existing_contract() {
         let decoded: InboundConfig =
             nextjson::from_str(r#"{"type":"mixed","tag":"local","port":7890,"sniff":true}"#)
@@ -191,6 +263,7 @@ mod tests {
             let mut config = outbound.clone();
             config.options.insert(key.into(), Value::Null);
             assert!(nextjson::to_string(&config).is_err(), "reserved key: {key}");
+            assert!(config.validate_options().is_err());
         }
         let inbound: InboundConfig =
             nextjson::from_str(r#"{"type":"mixed","tag":"safe","port":7890}"#).unwrap();
@@ -198,6 +271,7 @@ mod tests {
             let mut config = inbound.clone();
             config.options.insert(key.into(), Value::Null);
             assert!(nextjson::to_string(&config).is_err(), "reserved key: {key}");
+            assert!(config.validate_options().is_err());
         }
     }
 }

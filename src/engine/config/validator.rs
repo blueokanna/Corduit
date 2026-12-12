@@ -202,6 +202,9 @@ impl ConfigValidator {
         let mut tags = std::collections::HashSet::new();
 
         for inbound in inbounds {
+            inbound
+                .validate_options()
+                .map_err(|e| Error::config(e.to_string()))?;
             if !tags.insert(&inbound.tag) {
                 return Err(Error::config(format!(
                     "Duplicate inbound tag: {}",
@@ -262,6 +265,9 @@ impl ConfigValidator {
         let mut has_direct = false;
 
         for outbound in outbounds {
+            outbound
+                .validate_options()
+                .map_err(|e| Error::config(e.to_string()))?;
             // Check for duplicate tags
             if !tags.insert(&outbound.tag) {
                 return Err(Error::config(format!(
@@ -425,36 +431,11 @@ impl ConfigValidator {
         let mut groups = HashMap::new();
 
         for outbound in &config.outbounds {
-            if !matches!(
-                outbound.outbound_type,
-                OutboundType::Selector
-                    | OutboundType::Urltest
-                    | OutboundType::Fallback
-                    | OutboundType::Loadbalance
-                    | OutboundType::Relay
-            ) {
+            if !outbound.outbound_type.is_group() {
                 continue;
             }
 
-            let Some(outbounds_value) = outbound.options.get("outbounds") else {
-                return Err(Error::config(format!(
-                    "Proxy group '{}' requires an 'outbounds' list",
-                    outbound.tag
-                )));
-            };
-
-            let members: Vec<String> = if let Some(arr) = outbounds_value.as_array() {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            } else if let Some(s) = outbounds_value.as_str() {
-                nextjson::from_str::<Vec<String>>(s).unwrap_or_default()
-            } else {
-                return Err(Error::config(format!(
-                    "Proxy group '{}' has an invalid 'outbounds' value",
-                    outbound.tag
-                )));
-            };
+            let members = outbound.group_list("outbounds")?;
 
             if members.is_empty() {
                 return Err(Error::config(format!(
@@ -484,26 +465,12 @@ impl ConfigValidator {
             }
 
             // A group's `use:` option must reference a declared proxy provider.
-            if let Some(use_value) = outbound.options.get("use") {
-                let use_names: Vec<String> = if let Some(arr) = use_value.as_array() {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                } else if let Some(s) = use_value.as_str() {
-                    nextjson::from_str::<Vec<String>>(s).unwrap_or_default()
-                } else {
+            for use_name in outbound.group_list("use")? {
+                if !provider_names.contains(use_name.as_str()) {
                     return Err(Error::config(format!(
-                        "Proxy group '{}' has an invalid 'use' value",
-                        outbound.tag
+                        "Proxy group '{}' references unknown proxy provider: {}",
+                        outbound.tag, use_name
                     )));
-                };
-                for use_name in use_names {
-                    if !provider_names.contains(use_name.as_str()) {
-                        return Err(Error::config(format!(
-                            "Proxy group '{}' references unknown proxy provider: {}",
-                            outbound.tag, use_name
-                        )));
-                    }
                 }
             }
             groups.insert(outbound.tag.as_str(), members);
@@ -561,6 +528,25 @@ impl ConfigValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_proxy_groups_reject_partial_or_malformed_lists() {
+        for extra in [
+            r#""outbounds":["DIRECT",false]"#,
+            r#""outbounds":["DIRECT"],"use":[123]"#,
+            r#""outbounds":["DIRECT"],"use":"[broken""#,
+        ] {
+            let config: Config = nextjson::from_str(&format!(
+                r#"{{"inbounds":[{{"type":"mixed","tag":"in","port":7890}}],
+                   "outbounds":[{{"type":"direct","tag":"DIRECT"}},{{"type":"selector","tag":"A",{extra}}}]}}"#
+            ))
+            .unwrap();
+            assert!(
+                ConfigValidator::validate_with_providers(&config, &[]).is_err(),
+                "{extra}"
+            );
+        }
+    }
 
     #[test]
     fn rejects_cycles_in_proxy_group_membership() {

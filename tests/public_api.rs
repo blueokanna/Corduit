@@ -19,8 +19,8 @@
 
 use corduit::api::{
     get_connections, get_connections_dto, get_proxies, get_proxy_groups, get_rules,
-    get_traffic_stats_dto, is_proxy_running, select_proxy_in_group, set_log_level, set_proxy_mode,
-    start_proxy_from_yaml, stop_proxy,
+    get_traffic_stats_dto, is_proxy_running, reload_config_from_yaml, select_proxy_in_group,
+    set_log_level, set_proxy_mode, start_proxy_from_yaml, stop_proxy,
 };
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -186,6 +186,19 @@ fn the_public_facade_drives_a_full_lifecycle() {
     assert_eq!(rules[1].outbound, "PROXY");
     assert!(select_proxy_in_group("PROXY".to_string(), "ss-node".to_string()).expect("select"));
     assert!(!select_proxy_in_group("missing".to_string(), "DIRECT".to_string()).expect("select"));
+
+    let ambiguous =
+        profile(port).replace(r#""tag": "DIRECT""#, r#""tag":"other","t\u0061g":"DIRECT""#);
+    assert!(reload_config_from_yaml(ambiguous).is_err());
+    assert_eq!(get_proxy_groups().unwrap()[0].selected, "ss-node");
+
+    let encoded =
+        profile(port).replace(r#"["DIRECT", "ss-node"]"#, r#""[\"ss-node\",\"DIRECT\"]""#);
+    reload_config_from_yaml(encoded).expect("reload a string-encoded member list");
+    assert_eq!(
+        get_proxy_groups().unwrap()[0].proxies,
+        ["ss-node", "DIRECT"]
+    );
 
     let stats = get_traffic_stats_dto().expect("stats");
     assert_eq!(stats.connection_count, 0, "nothing has connected yet");

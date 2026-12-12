@@ -206,13 +206,14 @@ impl UdpReplySink {
     }
 }
 
-/// A built outbound set: the lifecycle list plus the set of tags owned by
-/// proxy providers (so a background refresh can replace exactly those
-/// registry entries).
-pub(crate) type BuiltOutbounds = (
-    Vec<Arc<dyn OutboundProxy>>,
-    std::collections::HashSet<String>,
-);
+/// Probes must wait until all subscriptions have decoded and the new registry is live.
+pub(super) struct BuiltOutbounds {
+    registry: HashMap<String, Arc<dyn OutboundProxy>>,
+    groups: Vec<Arc<GroupOutbound>>,
+    proxy_list: Vec<Arc<dyn OutboundProxy>>,
+    provider_tags: std::collections::HashSet<String>,
+    providers: ProxyProviderManager,
+}
 
 pub struct OutboundManager {
     config: Arc<ParkingRwLock<Config>>,
@@ -389,21 +390,17 @@ impl OutboundManager {
         config: Arc<ParkingRwLock<Config>>,
         provider_configs: Vec<ProxyProviderConfig>,
     ) -> Result<Self> {
-        let proxies: ProxyRegistry = Arc::new(ParkingRwLock::new(HashMap::new()));
-        let proxy_providers = Arc::new(ProxyProviderManager::new());
-        let (proxy_list, provider_tags) = {
-            let config_read = config.read();
-            Self::build_outbounds(&config_read, &proxies, &proxy_providers, provider_configs)?
-        };
-
-        Ok(Self {
+        let manager = Self {
             config,
-            proxies,
-            proxy_list: parking_lot::RwLock::new(proxy_list),
-            proxy_providers,
-            provider_tags: parking_lot::RwLock::new(provider_tags),
+            proxies: Arc::default(),
+            proxy_list: Default::default(),
+            proxy_providers: Arc::new(ProxyProviderManager::new()),
+            provider_tags: Default::default(),
             provider_update: parking_lot::Mutex::new(()),
-        })
+        };
+        let built = manager.build_outbounds(&manager.config.read(), provider_configs)?;
+        manager.install_outbounds(built);
+        Ok(manager)
     }
 
     /// Shared handle to the proxy provider manager (used by the background
@@ -413,16 +410,14 @@ impl OutboundManager {
     }
 
     /// Build the outbound registry and lifecycle list from a configuration.
-    /// Returns the lifecycle list and the set of tags owned by proxy providers.
-    ///
     /// Pass order matters: leaf proxies first, then proxy-provider proxies
     /// (so groups can reference provider tags), then groups themselves.
-    fn build_outbounds(
+    pub(super) fn build_outbounds(
+        &self,
         config: &Config,
-        registry: &ProxyRegistry,
-        provider_manager: &ProxyProviderManager,
         provider_configs: Vec<ProxyProviderConfig>,
     ) -> Result<BuiltOutbounds> {
+        let provider_manager = ProxyProviderManager::new();
         let mut proxy_list: Vec<Arc<dyn OutboundProxy>> = Vec::new();
         let mut proxy_group_configs: Vec<OutboundConfig> = Vec::new();
         let mut outbounds = HashMap::new();
@@ -456,8 +451,8 @@ impl OutboundManager {
         // providers exist: it resolves members by tag and nothing else.
         let mut groups = Vec::with_capacity(proxy_group_configs.len());
         for mut group_config in proxy_group_configs {
-            Self::expand_provider_use(&mut group_config, provider_manager)?;
-            let group = Arc::new(GroupOutbound::new(group_config, registry.clone())?);
+            Self::expand_provider_use(&mut group_config, &provider_manager)?;
+            let group = Arc::new(GroupOutbound::new(group_config, self.proxies.clone())?);
             let proxy: Arc<dyn OutboundProxy> = group.clone();
             let tag = proxy.tag().to_string();
             proxy_list.push(proxy.clone());
@@ -465,12 +460,24 @@ impl OutboundManager {
             groups.push(group);
         }
 
-        *registry.write() = outbounds;
-        for group in groups {
+        Ok(BuiltOutbounds {
+            registry: outbounds,
+            groups,
+            proxy_list,
+            provider_tags,
+            providers: provider_manager,
+        })
+    }
+
+    pub(super) fn install_outbounds(&self, built: BuiltOutbounds) {
+        let _update = self.provider_update.lock();
+        *self.proxies.write() = built.registry;
+        self.proxy_providers.replace_from(built.providers);
+        *self.proxy_list.write() = built.proxy_list;
+        *self.provider_tags.write() = built.provider_tags;
+        for group in built.groups {
             group.ensure_prober();
         }
-
-        Ok((proxy_list, provider_tags))
     }
 
     /// Re-sync provider-origin entries in the shared registry after the
@@ -513,37 +520,12 @@ impl OutboundManager {
         group_config: &mut OutboundConfig,
         provider_manager: &ProxyProviderManager,
     ) -> Result<()> {
-        let Some(use_value) = group_config.options.get("use") else {
-            return Ok(());
-        };
-
-        let use_names: Vec<String> = if let Some(arr) = use_value.as_array() {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        } else if let Some(s) = use_value.as_str() {
-            nextjson::from_str::<Vec<String>>(s).unwrap_or_default()
-        } else {
-            return Err(Error::config(format!(
-                "Proxy group '{}' has an invalid 'use' value",
-                group_config.tag
-            )));
-        };
-
+        let use_names = group_config.group_list("use")?;
         if use_names.is_empty() {
             return Ok(());
         }
 
-        let mut members: Vec<String> = group_config
-            .options
-            .get("outbounds")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut members = group_config.group_list("outbounds")?;
 
         for use_name in &use_names {
             let provider = provider_manager.get_provider(use_name).ok_or_else(|| {
@@ -593,19 +575,8 @@ impl OutboundManager {
     /// Rebuild the proxy pool from the current configuration. Removed
     /// outbounds are dropped; the registry is replaced atomically.
     pub fn reload(&self) -> Result<()> {
-        self.reload_with_providers(runtime_proxy_providers())
-    }
-
-    pub(crate) fn reload_with_providers(&self, providers: Vec<ProxyProviderConfig>) -> Result<()> {
-        let _update = self.provider_update.lock();
-        let prepared = ProxyProviderManager::new();
-        let rebuilt = {
-            let config = self.config.read();
-            Self::build_outbounds(&config, &self.proxies, &prepared, providers)?
-        };
-        self.proxy_providers.replace_from(prepared);
-        *self.proxy_list.write() = rebuilt.0;
-        *self.provider_tags.write() = rebuilt.1;
+        let built = self.build_outbounds(&self.config.read(), runtime_proxy_providers())?;
+        self.install_outbounds(built);
         tracing::info!(
             "OutboundManager reloaded {} proxies",
             self.proxy_list.read().len()

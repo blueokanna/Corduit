@@ -29,10 +29,14 @@ void                corduit_binary_free(FfiBinaryResponse resp);
 
 ## 调用约定
 
-1. `args_json` 是**命名参数对象**，例如 `{"tag":"ss-jp","test_url":"http://example.com","timeout_ms":3000}`；不需要参数时传 `NULL`。
+1. `args_json` 是**命名参数对象**，例如 `{"tag":"ss-jp","test_url":"http://example.com","timeout_ms":3000}`。无参数时可传 `NULL`、`null` 或 `{}`。JSON 和 RustBinary 入口均拒绝数组、非空标量以及同一对象内的重复键，包括嵌套对象。
 2. 返回的 `data` 是**调用方负责释放**的堆内存（`corduit_string_free` / `corduit_binary_free`）。
 3. 线程安全：内部是同步引擎（work-stealing 池 + 专用线程），无 async runtime；`corduit_call*` 可从任意线程调用。
 4. **不会跨边界 panic**：内部 panic 会被捕获并转为 `code!=0` 的错误响应。
+
+`corduit_call` 失败时返回 UTF-8 错误文本，内嵌 NUL 会写成可见的 `\u0000`。二进制入口通过 `len` 指明错误文本长度。
+
+FFI 配置里的 `options` 是编码为字符串的 JSON 对象。入站选项不能包含 `type`、`tag`、`listen`、`port`，出站选项不能包含 `type`、`tag`、`server`、`port`。`general.mode`、`general.log_level` 和 `dns.enhanced_mode` 使用内核的枚举解析规则，`warn` 和 `warning` 等价，未知取值会报错。
 
 ## C 语言示例
 

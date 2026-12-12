@@ -167,6 +167,9 @@ fn ok_null() -> HandlerResult {
 /// Unknown methods and malformed arguments are reported as errors, never
 /// panics.
 pub fn dispatch(method: &str, args: &nextjson::Value) -> HandlerResult {
+    if !args.is_null() && !args.is_object() {
+        return Err("arguments must be an object or null".into());
+    }
     let args = Args(args);
     match method {
         // ---- lifecycle ----

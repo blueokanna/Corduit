@@ -106,7 +106,6 @@ pub(crate) fn build_request_head(
     out.extend_from_slice(path.as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\n");
 
-    let mut has_host = false;
     let mut has_content_length = false;
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
@@ -114,10 +113,11 @@ pub(crate) fn build_request_head(
             continue;
         }
         if lower == "host" {
-            has_host = true;
+            continue;
         }
         if lower == "content-length" {
             has_content_length = true;
+            continue;
         }
         // courierust's parser validated values (no CR/LF injection); drop
         // non-visible ASCII values defensively.
@@ -129,14 +129,17 @@ pub(crate) fn build_request_head(
         }
     }
 
-    if !has_host {
-        out.extend_from_slice(b"Host: ");
+    // Use the authority we actually routed. The outbound relay is single-use,
+    // even if the client keeps the inbound HTTP connection alive.
+    out.extend_from_slice(b"Connection: close\r\nHost: ");
+    if host.contains(':') {
+        out.extend_from_slice(format!("[{host}]").as_bytes());
+    } else {
         out.extend_from_slice(host.as_bytes());
-        out.extend_from_slice(format!(":{port}").as_bytes());
-        out.extend_from_slice(b"\r\n");
     }
+    out.extend_from_slice(format!(":{port}\r\n").as_bytes());
 
-    if body_len > 0 && !has_content_length {
+    if body_len > 0 || has_content_length {
         out.extend_from_slice(b"Content-Length: ");
         out.extend_from_slice(body_len.to_string().as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -728,40 +731,18 @@ impl Read for MemDuplex {
             return Ok(0);
         }
         let inner = &self.inner;
-        let mut state = inner.state.lock().unwrap();
-        {
-            let mine = self.my_read_buf(&mut state);
-            if !mine.is_empty() {
-                let n = mine.len().min(buf.len());
-                for (dst, src) in buf[..n].iter_mut().zip(mine.drain(..n)) {
-                    *dst = src;
-                }
-                return Ok(n);
-            }
-        }
-        if self.peer_write_closed(&state) {
-            return Ok(0); // EOF
-        }
-        if self.my_both(&state) || self.peer_both(&state) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "duplex closed",
-            ));
-        }
-        // Idle: wait one window for data (a writer notifies), then
-        // report `WouldBlock` so the relay releases its stream lock.
-        let (guard, _) = inner
+        let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut state, _) = inner
             .cond
-            .wait_timeout(state, DUPLEX_IDLE_TIMEOUT)
+            .wait_timeout_while(state, DUPLEX_IDLE_TIMEOUT, |s| {
+                !self.my_both(s) && !self.peer_write_closed(s) && self.my_read_buf(s).is_empty()
+            })
             .unwrap_or_else(|e| e.into_inner());
-        state = guard;
         {
             let mine = self.my_read_buf(&mut state);
             if !mine.is_empty() {
-                let n = mine.len().min(buf.len());
-                for (dst, src) in buf[..n].iter_mut().zip(mine.drain(..n)) {
-                    *dst = src;
-                }
+                let n = mine.read(buf)?;
+                inner.cond.notify_all();
                 return Ok(n);
             }
         }
@@ -783,41 +764,31 @@ impl Read for MemDuplex {
 
 impl Write for MemDuplex {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let inner = &self.inner;
-        let mut state = inner.state.lock().unwrap();
+        let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut state, _) = inner
+            .cond
+            .wait_timeout_while(state, DUPLEX_WRITE_TIMEOUT, |s| {
+                !self.my_write_closed(s)
+                    && !self.peer_both(s)
+                    && self.my_write_buf(s).len() >= inner.capacity
+            })
+            .unwrap_or_else(|e| e.into_inner());
         if self.my_write_closed(&state) || self.my_both(&state) || self.peer_both(&state) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "duplex write closed",
             ));
         }
-        {
-            let mine = self.my_write_buf(&mut state);
-            let space = inner.capacity - mine.len();
-            if space > 0 {
-                let n = space.min(buf.len());
-                mine.extend(buf[..n].iter().copied());
-                let _ = mine;
-                inner.cond.notify_all();
-                return Ok(n);
-            }
-        }
-        // Full: wait for the reader to drain, bounded by a write timeout.
-        let (guard, _) = inner
-            .cond
-            .wait_timeout(state, DUPLEX_WRITE_TIMEOUT)
-            .unwrap_or_else(|e| e.into_inner());
-        state = guard;
-        {
-            let mine = self.my_write_buf(&mut state);
-            let space = inner.capacity - mine.len();
-            if space > 0 {
-                let n = space.min(buf.len());
-                mine.extend(buf[..n].iter().copied());
-                let _ = mine;
-                inner.cond.notify_all();
-                return Ok(n);
-            }
+        let mine = self.my_write_buf(&mut state);
+        let n = (inner.capacity - mine.len()).min(buf.len());
+        if n > 0 {
+            mine.extend(&buf[..n]);
+            inner.cond.notify_all();
+            return Ok(n);
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -832,7 +803,7 @@ impl Write for MemDuplex {
 
 impl crate::common::stream::SyncStream for MemDuplex {
     fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_a {
             match how {
                 std::net::Shutdown::Write | std::net::Shutdown::Both => state.a_write_closed = true,
@@ -852,5 +823,64 @@ impl crate::common::stream::SyncStream for MemDuplex {
         }
         self.inner.cond.notify_all();
         Ok(())
+    }
+}
+
+impl Drop for MemDuplex {
+    fn drop(&mut self) {
+        // Failed dials and REJECT can drop a stream before relay startup.
+        let _ = crate::common::stream::SyncStream::shutdown(self, std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_wakes_after_drain_and_drop_delivers_eof() {
+        let (mut writer, mut reader) = mem_duplex(64);
+        let data = vec![42u8; 8192];
+        let (done, finished) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || writer.write_all(&data));
+        let receiver = std::thread::spawn(move || {
+            let mut buf = [0; 97];
+            let mut bytes = 0;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        assert!(buf[..n].iter().all(|b| *b == 42));
+                        bytes += n;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            done.send(bytes).unwrap();
+        });
+        assert_eq!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            8192
+        );
+        sender.join().unwrap().unwrap();
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn request_uses_routed_authority_and_materialized_body_length() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("host"),
+            HeaderValue::from_static("unrelated.test"),
+        );
+        headers.insert(
+            HeaderName::from_static("content-length"),
+            HeaderValue::from_static("55"),
+        );
+        let head = build_request_head(&Method::POST, "/", &headers, "::1", 8080, 3);
+        assert_eq!(head, b"POST / HTTP/1.1\r\nConnection: close\r\nHost: [::1]:8080\r\nContent-Length: 3\r\n\r\n");
     }
 }

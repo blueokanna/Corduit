@@ -34,7 +34,7 @@ use parking_lot::Mutex;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -887,7 +887,7 @@ pub struct Socks5Inbound {
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     auth: Arc<InboundAuth>,
-    running: Arc<AtomicBool>,
+    ready: Arc<parking_lot::RwLock<bool>>,
     server: Mutex<Option<ConnectionListener>>,
 }
 
@@ -912,26 +912,24 @@ impl Socks5Inbound {
         router: Arc<Router>,
         outbound_manager: Arc<OutboundManager>,
         auth: Arc<InboundAuth>,
+        ready: Arc<parking_lot::RwLock<bool>>,
     ) -> Self {
         Self {
             config,
             router,
             outbound_manager,
             auth,
-            running: Arc::new(AtomicBool::new(false)),
+            ready,
             server: Mutex::new(None),
         }
     }
 
     fn start_listener(&self) -> Result<()> {
-        if self.running.load(Ordering::Relaxed) {
-            tracing::warn!(
-                "SOCKS5 inbound already running on {}:{}",
-                self.config.listen,
-                self.config.port
-            );
+        let mut slot = self.server.lock();
+        if slot.is_some() {
             return Ok(());
         }
+        let ready = Arc::clone(&self.ready);
 
         let (listener, addr) = bind_tcp_listener(&self.config.listen, self.config.port, "SOCKS5")?;
         let router = Arc::clone(&self.router);
@@ -942,6 +940,9 @@ impl Socks5Inbound {
         let mut server = ConnectionListener::new(listener, addr, MAX_CONNECTIONS);
         server
             .start("corduit-socks5-conn", move |stream, peer| {
+                if !*ready.read() {
+                    return;
+                }
                 if let Err(e) = serve_connection(
                     stream,
                     peer,
@@ -958,8 +959,7 @@ impl Socks5Inbound {
                 Error::network(format!("Failed to serve SOCKS5 inbound on {addr}: {e}"))
             })?;
 
-        *self.server.lock() = Some(server);
-        self.running.store(true, Ordering::Relaxed);
+        *slot = Some(server);
         tracing::info!("SOCKS5 inbound listening on {addr}");
         Ok(())
     }
@@ -975,7 +975,6 @@ impl Socks5Inbound {
         if let Some(server) = server.as_mut() {
             server.stop();
         }
-        self.running.store(false, Ordering::Relaxed);
         tracing::info!("SOCKS5 inbound stopped");
         Ok(())
     }

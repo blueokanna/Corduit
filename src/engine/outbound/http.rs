@@ -217,7 +217,7 @@ impl HttpOutbound {
         target: &TargetAddr,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
-        let target_str = target.to_string();
+        let target_str = http_authority(target);
         let mut request = format!("CONNECT {target_str} HTTP/1.1\r\nHost: {target_str}\r\n");
         request.push_str("Proxy-Connection: keep-alive\r\n");
         if let (Some(user), Some(pass)) = (&self.username, &self.password) {
@@ -268,6 +268,17 @@ impl HttpOutbound {
 
         tracing::debug!("HTTP proxy: tunnel established to {target}");
         Ok(tunnel)
+    }
+}
+
+fn http_authority(target: &TargetAddr) -> String {
+    // HTTP inbounds and probe URLs can carry an IPv6 literal as a bare host
+    // with a separate port. The HTTP authority requires brackets around it.
+    match target {
+        TargetAddr::Domain(host, port) if host.contains(':') && !host.starts_with('[') => {
+            format!("[{host}]:{port}")
+        }
+        _ => target.to_string(),
     }
 }
 
@@ -337,8 +348,9 @@ impl OutboundProxy for HttpOutbound {
             )));
         }
 
+        let authority = http_authority(&target);
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: Corduit/1.0\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nUser-Agent: Corduit/1.0\r\n\r\n"
         );
 
         if self.tls.is_some() {
@@ -357,10 +369,6 @@ impl OutboundProxy for HttpOutbound {
         let leftover = self.connect_over(&mut tcp, &target, deadline)?;
 
         if https {
-            // Nothing was read past the head, because the target cannot speak
-            // before it sees a ClientHello. If that ever stops holding the
-            // handshake would silently start at the wrong offset, so it is
-            // checked rather than assumed.
             if !leftover.is_empty() {
                 return Err(Error::protocol(
                     "the target sent bytes before the probe's TLS handshake; the socket \
@@ -697,6 +705,7 @@ mod tests {
     /// as a MySQL or SSH server behind it would.
     #[test]
     fn a_tunnel_keeps_the_bytes_read_past_the_connect_response() {
+        let target = TargetAddr::Domain("2001:db8::42".to_string(), 3306);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -711,7 +720,11 @@ mod tests {
                 }
             }
             let head = String::from_utf8_lossy(&seen).to_string();
-            assert!(head.starts_with("CONNECT nickname:3306 HTTP/1.1"), "{head}");
+            assert!(
+                head.starts_with("CONNECT [2001:db8::42]:3306 HTTP/1.1"),
+                "{head}"
+            );
+            assert!(head.contains("\r\nHost: [2001:db8::42]:3306\r\n"), "{head}");
             assert!(head.contains("Proxy-Authorization: Basic "), "{head}");
             sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n\x4a\x00\x00\x00GREETING")
                 .unwrap();
@@ -723,12 +736,7 @@ mod tests {
         ))
         .unwrap();
 
-        let mut tunnel = out
-            .open_tunnel(
-                &TargetAddr::Domain("nickname".to_string(), 3306),
-                Duration::from_secs(5),
-            )
-            .unwrap();
+        let mut tunnel = out.open_tunnel(&target, Duration::from_secs(5)).unwrap();
         let mut greeting = [0u8; 12];
         tunnel.read_exact(&mut greeting).unwrap();
         assert_eq!(&greeting, b"\x4a\x00\x00\x00GREETING");
