@@ -3,6 +3,9 @@
 //! This module handles Windows routing table manipulation for global proxy mode.
 //! It adds/removes routes to redirect traffic through the TUN interface.
 
+mod network;
+pub(crate) use network::Network;
+
 use std::net::Ipv4Addr;
 use std::process::Command;
 use tracing::{error, info, warn};
@@ -71,59 +74,8 @@ impl WindowsRouteManager {
         }
     }
 
-    /// Get the interface index for the TUN adapter
-    fn get_interface_index(&self) -> Option<u32> {
-        let name = sanitize_interface_name(&self.interface_name).ok()?;
-        let output = Command::new("powershell")
-            .args([
-                "-Command",
-                &format!(
-                    "(Get-NetAdapter -Name '{}' -ErrorAction SilentlyContinue).ifIndex",
-                    name
-                ),
-            ])
-            .output()
-            .ok()?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        stdout.trim().parse().ok()
-    }
-
-    /// Save the current default gateway for later restoration
-    fn save_original_gateway(&mut self) -> Result<(), String> {
-        let output = match Command::new("powershell")
-            .args([
-                "-Command",
-                "$ErrorActionPreference='Stop'; Get-NetRoute -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore | Where-Object State -eq 'Alive' | Sort-Object @{Expression={$_.RouteMetric + $_.InterfaceMetric}} | Select-Object -First 1 | ForEach-Object { \"$($_.NextHop)|$($_.InterfaceIndex)\" }",
-            ])
-            .output()
-        {
-            Ok(o) => o,
-            Err(e) => {
-                error!("Failed to get original gateway: {}", e);
-                return Err(format!("Failed to get original gateway: {e}"));
-            }
-        };
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parts: Vec<&str> = stdout.trim().split('|').collect();
-
-        if parts.len() >= 2 {
-            self.original_gateway = Some(parts[0].to_string());
-            self.original_interface = parts[1].parse().ok();
-            info!(
-                "Saved original gateway: {:?}, interface: {:?}",
-                self.original_gateway, self.original_interface
-            );
-            if self.original_gateway.as_deref().is_some_and(str::is_empty)
-                || self.original_interface.is_none()
-            {
-                return Err("Default route contains an invalid gateway or interface".to_string());
-            }
-            Ok(())
-        } else {
-            Err(format!("Could not parse original gateway info: {stdout}"))
-        }
+    fn get_interface_index(&self) -> Result<u32, String> {
+        network::interface_index(sanitize_interface_name(&self.interface_name)?)
     }
 
     /// Enable global mode by adding routes through TUN
@@ -133,72 +85,50 @@ impl WindowsRouteManager {
             return Ok(());
         }
 
-        info!(
-            "Enabling global mode routes for interface: {}",
-            self.interface_name
-        );
+        let network = Network::snapshot(&self.interface_name)?;
+        self.enable_with_network(excluded_ips, &network)
+    }
 
-        // Get TUN interface index
-        let if_index = self
-            .get_interface_index()
-            .ok_or_else(|| format!("Could not find interface: {}", self.interface_name))?;
-
-        info!("TUN interface index: {}", if_index);
-
-        self.save_original_gateway()?;
-
-        if let Some(index) = self.original_interface {
-            crate::common::socket::set_outbound_interface_index(Some(index));
+    pub(crate) fn enable_with_network(
+        &mut self,
+        excluded_ips: &[Ipv4Addr],
+        network: &Network,
+    ) -> Result<(), String> {
+        let tun = self.get_interface_index()?;
+        self.original_interface = network.v4.map(|(index, _)| index);
+        self.original_gateway = network.v4.map(|(_, gateway)| gateway.to_string());
+        if self.original_interface == Some(tun) || network.v6 == Some(tun) {
+            return Err("TUN cannot be its own outbound interface".into());
         }
+        if network.v4.is_none() && !excluded_ips.is_empty() {
+            return Err("IPv4 exclusions require an IPv4 default route".into());
+        }
+        crate::common::socket::set_outbound_interfaces(self.original_interface, network.v6);
         self.routes_active = true;
-
-        let original_gateway = self
-            .original_gateway
-            .clone()
-            .ok_or_else(|| "Original gateway not saved".to_string())?;
-        let original_interface = self
-            .original_interface
-            .ok_or_else(|| "Original interface not saved".to_string())?;
-        for address in excluded_ips {
-            if let Err(error) = self.add_managed_route(
-                &address.to_string(),
-                "255.255.255.255",
-                &original_gateway,
-                original_interface,
-            ) {
-                let rollback_error = self.disable_global_mode().err();
-                return Err(match rollback_error {
-                    Some(rollback) => format!("{error}; rollback failed: {rollback}"),
-                    None => error,
-                });
+        let mut install = || -> Result<(), String> {
+            if let Some((index, gateway)) = network.v4 {
+                let gateway = gateway.to_string();
+                for address in excluded_ips {
+                    self.add_managed_route(
+                        &address.to_string(),
+                        "255.255.255.255",
+                        &gateway,
+                        index,
+                    )?;
+                }
+                for prefix in ["0.0.0.0", "128.0.0.0"] {
+                    self.add_managed_route(prefix, "128.0.0.0", &self.gateway.to_string(), tun)?;
+                }
             }
-        }
-
-        let routes = [
-            ("0.0.0.0", "128.0.0.0"),   // 0.0.0.0/1
-            ("128.0.0.0", "128.0.0.0"), // 128.0.0.0/1
-        ];
-
-        for (dest, mask) in routes {
-            if let Err(error) =
-                self.add_managed_route(dest, mask, &self.gateway.to_string(), if_index)
-            {
-                let rollback_error = self.disable_global_mode().err();
-                return Err(match rollback_error {
-                    Some(rollback) => format!("{error}; rollback failed: {rollback}"),
-                    None => error,
-                });
+            if network.v6.is_some() {
+                self.enable_ipv6_routes(tun)?;
             }
-        }
-        if let Err(error) = self.enable_ipv6_routes(if_index) {
-            let rollback = self.disable_global_mode().err();
-            return Err(match rollback {
-                Some(rollback) => format!("{error}; rollback failed: {rollback}"),
-                None => error,
-            });
-        }
-        info!("Global mode IPv4 and IPv6 routes enabled successfully");
-        Ok(())
+            Ok(())
+        };
+        install().map_err(|error| match self.disable_global_mode() {
+            Ok(()) => error,
+            Err(rollback) => format!("{error}, rollback failed: {rollback}"),
+        })
     }
 
     fn enable_ipv6_routes(&mut self, interface: u32) -> Result<(), String> {
@@ -323,10 +253,7 @@ impl WindowsRouteManager {
 
     /// Add a specific route through TUN
     pub fn add_route(&mut self, destination: &str, mask: &str) -> Result<(), String> {
-        let if_index = self
-            .get_interface_index()
-            .ok_or_else(|| format!("Could not find interface: {}", self.interface_name))?;
-
+        let if_index = self.get_interface_index()?;
         self.add_managed_route(destination, mask, &self.gateway.to_string(), if_index)
     }
 

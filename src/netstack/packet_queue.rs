@@ -4,7 +4,7 @@
 //! unacknowledged data and retransmits; blocking here could prevent its ACKs
 //! from being processed. A disconnected writer remains a terminal error.
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -23,6 +23,14 @@ struct Budget {
 }
 
 impl Budget {
+    fn admit(&self, length: usize) -> bool {
+        if length <= MAX_PACKET_BYTES && self.try_reserve(length) {
+            return true;
+        }
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
     fn try_reserve(&self, length: usize) -> bool {
         // Use CAS to support the MSRV without the deprecated fetch_update API.
         let mut used = self.bytes.load(Ordering::Acquire);
@@ -88,27 +96,28 @@ impl PacketSender {
         if budget.closed.load(Ordering::Acquire) {
             return Err(mpsc::SendError(packet));
         }
-        let length = packet.len();
-        if length > MAX_PACKET_BYTES {
-            budget.dropped.fetch_add(1, Ordering::Relaxed);
+        if !budget.admit(packet.len()) {
             return Ok(());
         }
-        if !budget.try_reserve(length) {
-            budget.dropped.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        let queued = QueuedPacket {
-            bytes: packet.as_ref().into(),
-            budget: Arc::clone(budget),
-        };
-        match sender.try_send(queued) {
-            Ok(()) => Ok(()),
-            Err(mpsc::TrySendError::Full(_)) => {
-                budget.dropped.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+        enqueue(sender, budget, packet.as_ref().into()).map_err(|_| mpsc::SendError(packet))
+    }
+
+    pub(crate) fn send_owned(&self, packet: Vec<u8>) -> Result<(), mpsc::SendError<()>> {
+        let (sender, budget) = match &self.0 {
+            Sender::Bounded(sender, budget) => (sender, budget),
+            Sender::Legacy(sender) => {
+                return sender
+                    .send(Bytes::from(packet).into())
+                    .map_err(|_| mpsc::SendError(()));
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => Err(mpsc::SendError(packet)),
+        };
+        if budget.closed.load(Ordering::Acquire) {
+            return Err(mpsc::SendError(()));
         }
+        if !budget.admit(packet.len()) {
+            return Ok(());
+        }
+        enqueue(sender, budget, packet.into_boxed_slice())
     }
 
     /// Includes packets currently held by the writer, not only waiting packets.
@@ -123,6 +132,25 @@ impl PacketSender {
             Sender::Bounded(_, budget) => budget.dropped.load(Ordering::Relaxed),
             Sender::Legacy(_) => 0,
         }
+    }
+}
+
+fn enqueue(
+    sender: &mpsc::SyncSender<QueuedPacket>,
+    budget: &Arc<Budget>,
+    bytes: Box<[u8]>,
+) -> Result<(), mpsc::SendError<()>> {
+    let packet = QueuedPacket {
+        bytes,
+        budget: Arc::clone(budget),
+    };
+    match sender.try_send(packet) {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Full(_)) => {
+            budget.dropped.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => Err(mpsc::SendError(())),
     }
 }
 
@@ -161,6 +189,19 @@ pub fn channel(packets: usize) -> (PacketSender, PacketReceiver) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_packet_is_queued_without_copying() {
+        let (sender, receiver) = channel(1);
+        let packet = vec![0x42; 1400];
+        let address = packet.as_ptr();
+        sender.send_owned(packet).unwrap();
+        let queued = receiver.recv().unwrap();
+        assert_eq!(queued.as_ptr(), address);
+        assert_eq!(sender.retained_bytes(), Some(1400));
+        drop(queued);
+        assert_eq!(sender.retained_bytes(), Some(0));
+    }
 
     #[test]
     fn slow_writer_cannot_retain_more_than_the_byte_budget() {

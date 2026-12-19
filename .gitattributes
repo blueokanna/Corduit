@@ -10,3 +10,6 @@ src/protocol/tls13/testdata/** -text
 # endings: the compressed side is binary, and the expected plaintext lives in the
 # test itself precisely so that a checkout cannot change it.
 tests/data/zstd/** -text -diff
+
+# Preserve the published SHA-256 of each raw benchmark run across checkouts.
+benches/relay/windows-x64-*.txt -text

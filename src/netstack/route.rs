@@ -7,12 +7,32 @@
 //! 3. Restore original routes when TUN is disabled
 
 use crate::netstack::error::{NetStackError, Result};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+)))]
+use std::net::Ipv4Addr;
 use tracing::warn;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+mod desktop;
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub use desktop::DesktopRouteOptions;
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+pub(super) use desktop::valid_device;
+
+#[cfg(windows)]
 use std::process::Command;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 use tracing::{debug, info};
 
 /// Route entry for tracking added routes
@@ -48,6 +68,11 @@ pub struct RouteManager {
     tun_interface_name: Option<String>,
     /// Physical interface that owned the default route before TUN startup.
     original_interface_name: Option<String>,
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    desktop: desktop::Capture,
 }
 
 impl RouteManager {
@@ -60,6 +85,11 @@ impl RouteManager {
             excluded_addresses: Vec::new(),
             tun_interface_name: None,
             original_interface_name: None,
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", not(target_env = "ohos"))
+            ))]
+            desktop: desktop::Capture::default(),
         }
     }
 
@@ -264,144 +294,26 @@ impl RouteManager {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn setup_routes(&mut self, _tun_gateway: Ipv4Addr) -> Result<()> {
-        let tun_name = self
-            .tun_interface_name
-            .clone()
-            .ok_or_else(|| NetStackError::RoutingError("TUN interface name not set".into()))?;
-        let (gateway, interface) = self.read_linux_default_route()?;
-        self.original_gateway = gateway.map(IpAddr::V4);
-        self.original_interface_name = Some(interface.clone());
-
-        for address in self.excluded_addresses.clone() {
-            let IpAddr::V4(address) = address else {
-                warn!(address = %address, "IPv6 route exclusion is not supported by the IPv4 TUN stack");
-                continue;
-            };
-            self.add_linux_route(
-                IpAddr::V4(address),
-                32,
-                gateway.map(IpAddr::V4),
-                &interface,
-                true,
-            )?;
-        }
-
-        self.add_linux_route(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1, None, &tun_name, false)?;
-        self.add_linux_route(
-            IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)),
-            1,
-            None,
-            &tun_name,
-            false,
-        )?;
-
-        info!(interface = %tun_name, "Linux TUN routes installed");
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn restore_routes(&mut self) -> Result<()> {
-        let mut first_error = None;
-        for route in self.added_routes.drain(..).rev() {
-            let cidr = format!("{}/{}", route.destination, route.prefix_len);
-            let output = Command::new("ip")
-                .args(["-4", "route", "del", &cidr])
-                .output()
-                .map_err(|error| {
-                    NetStackError::RoutingError(format!("Failed to execute ip route del: {error}"))
-                })?;
-            if !output.status.success() {
-                let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                warn!(route = %cidr, error = %message, "Failed to remove Linux TUN route");
-                first_error.get_or_insert(NetStackError::RoutingError(message));
-            }
-        }
-        self.original_gateway = None;
-        self.original_interface_name = None;
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn read_linux_default_route(&self) -> Result<(Option<Ipv4Addr>, String)> {
-        let output = Command::new("ip")
-            .args(["-4", "route", "show", "default"])
-            .output()
-            .map_err(|error| {
-                NetStackError::RoutingError(format!("Failed to inspect default route: {error}"))
-            })?;
-        if !output.status.success() {
-            return Err(NetStackError::RoutingError(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ));
-        }
-        parse_linux_default_route(&String::from_utf8_lossy(&output.stdout))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn add_linux_route(
-        &mut self,
-        destination: IpAddr,
-        prefix_len: u8,
-        gateway: Option<IpAddr>,
-        interface: &str,
-        allow_existing: bool,
-    ) -> Result<()> {
-        let cidr = format!("{destination}/{prefix_len}");
-        let mut args = vec![
-            "-4".to_string(),
-            "route".to_string(),
-            "add".to_string(),
-            cidr,
-        ];
-        if let Some(gateway) = gateway {
-            args.extend(["via".to_string(), gateway.to_string()]);
-        }
-        args.extend([
-            "dev".to_string(),
-            interface.to_string(),
-            "metric".to_string(),
-            "1".to_string(),
-        ]);
-
-        let output = Command::new("ip").args(&args).output().map_err(|error| {
-            NetStackError::RoutingError(format!("Failed to execute ip route add: {error}"))
-        })?;
-        if !output.status.success() {
-            let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if allow_existing && message.contains("File exists") {
-                debug!(route = %args.join(" "), "Keeping existing Linux route exclusion");
-                return Ok(());
-            }
-            return Err(NetStackError::RoutingError(format!(
-                "ip {} failed: {}",
-                args.join(" "),
-                message
-            )));
-        }
-
-        self.added_routes.push(RouteEntry {
-            destination,
-            prefix_len,
-            gateway,
-            interface_index: 0,
-            metric: 1,
-        });
-        Ok(())
-    }
-
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))
+    ))]
     pub fn setup_routes(&mut self, _tun_gateway: Ipv4Addr) -> Result<()> {
         Err(NetStackError::RoutingError(
             "Route management is not implemented for this platform".to_string(),
         ))
     }
 
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))
+    ))]
     pub fn restore_routes(&mut self) -> Result<()> {
         if self.added_routes.is_empty() {
             Ok(())
@@ -413,29 +325,6 @@ impl RouteManager {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_default_route(output: &str) -> Result<(Option<Ipv4Addr>, String)> {
-    let line = output
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("default "))
-        .ok_or_else(|| NetStackError::RoutingError("No IPv4 default route found".to_string()))?;
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    let interface = fields
-        .windows(2)
-        .find_map(|pair| (pair[0] == "dev").then_some(pair[1]))
-        .ok_or_else(|| NetStackError::RoutingError("Default route has no interface".to_string()))?;
-    let gateway = fields
-        .windows(2)
-        .find_map(|pair| (pair[0] == "via").then_some(pair[1]))
-        .map(str::parse)
-        .transpose()
-        .map_err(|error| {
-            NetStackError::RoutingError(format!("Invalid default gateway: {error}"))
-        })?;
-    Ok((gateway, interface.to_string()))
-}
-
 impl Default for RouteManager {
     fn default() -> Self {
         Self::new()
@@ -444,6 +333,15 @@ impl Default for RouteManager {
 
 impl Drop for RouteManager {
     fn drop(&mut self) {
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))]
+        if self.desktop.active()
+            && let Err(error) = self.restore_routes()
+        {
+            warn!("TUN route cleanup failed: {error}");
+        }
         if !self.added_routes.is_empty() {
             warn!(
                 "RouteManager dropped with {} routes still active",
@@ -486,20 +384,5 @@ mod tests {
         assert_eq!(prefix_to_netmask(16), "255.255.0.0");
         assert_eq!(prefix_to_netmask(24), "255.255.255.0");
         assert_eq!(prefix_to_netmask(32), "255.255.255.255");
-    }
-
-    #[test]
-    fn test_parse_linux_default_route() {
-        let (gateway, interface) = parse_linux_default_route(
-            "default via 192.0.2.1 dev eth0 proto dhcp src 192.0.2.10 metric 100\n",
-        )
-        .unwrap();
-        assert_eq!(gateway, Some(Ipv4Addr::new(192, 0, 2, 1)));
-        assert_eq!(interface, "eth0");
-
-        let (gateway, interface) =
-            parse_linux_default_route("default dev ppp0 scope link\n").unwrap();
-        assert_eq!(gateway, None);
-        assert_eq!(interface, "ppp0");
     }
 }

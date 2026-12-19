@@ -1,20 +1,8 @@
-//! A bounded listener that runs one blocking server engine per connection.
+//! A bounded listener for blocking handshakes and long-lived tunnels.
 //!
-//! Corduit's servers own their accept loops because two of them need
-//! something the bundled scheduler does not provide:
-//!
-//! * the `http` / `mixed` inbounds hand a `CONNECT` connection to a relay
-//!   that blocks for the tunnel's lifetime;
-//! * the `mixed` inbound must sniff the first byte of every connection
-//!   before deciding which protocol it speaks.
-//!
-//! [`courierust_server::serve_connection`] is the public entry point for
-//! exactly that situation — the full per-connection engine (TLS/ALPN,
-//! HTTP/1.1 and HTTP/2, keep-alive, `CONNECT` tunnels, WebSocket upgrades)
-//! over a socket the caller accepted. This listener supplies the accept
-//! loop and the concurrency bound around it: one dedicated thread per
-//! connection, with the accept thread applying backpressure once
-//! `max_sessions` connections are live.
+//! Each accepted connection owns a permit. A handler can transfer that
+//! permit with its socket to a shared relay worker. The listener applies
+//! backpressure until a connection actually closes.
 //!
 //! # The accept loop does not poll
 //!
@@ -31,8 +19,6 @@
 //! address, the kernel wakes the blocked `accept`, the loop sees the flag and
 //! leaves. Idle cost is zero and the stop is immediate, both because the event
 //! that ends the wait is the event that asked for it.
-//!
-//! [`courierust_server::serve_connection`]: courierust::courierust_server::serve_connection
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -57,12 +43,8 @@ const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(5);
 
 /// Stack budget for a connection thread.
 ///
-/// The thread carries courierust's per-connection engine and, for a relayed
-/// connection, one direction of the copy loop (the other runs on
-/// `corduit-relay-up`); the copy loop's own buffers are heap, so the stack
-/// only has to cover frame depth. One ceiling for both roles is deliberate:
-/// the connection thread *becomes* a relay direction, and a second number
-/// would just be a second thing to keep right.
+/// The thread runs the inbound protocol and the relay. The copy buffers
+/// live on the heap, leaving this stack for protocol and I/O frames.
 const CONNECTION_THREAD_STACK: usize = 512 * 1024;
 
 /// A shared admission counter for live connections.
@@ -73,7 +55,24 @@ struct Slots {
 }
 
 /// A permit for one live connection; releases its slot on drop.
-struct Slot(Arc<Slots>);
+pub(crate) struct Slot(Arc<Slots>);
+
+pub(crate) struct Accepted {
+    pub stream: TcpStream,
+    pub peer: SocketAddr,
+    pub slot: Slot,
+}
+
+#[cfg(test)]
+impl Accepted {
+    pub(crate) fn for_test(stream: TcpStream) -> Self {
+        Self {
+            peer: stream.peer_addr().unwrap(),
+            stream,
+            slot: Slots::acquire(&Slots::new(1), &CancellationToken::new()).unwrap(),
+        }
+    }
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -182,6 +181,15 @@ impl ConnectionListener {
     where
         F: Fn(TcpStream, SocketAddr) + Send + Sync + 'static,
     {
+        self.start_owned(thread_name, move |client| {
+            handler(client.stream, client.peer)
+        })
+    }
+
+    pub(crate) fn start_owned<F>(&mut self, thread_name: &'static str, handler: F) -> io::Result<()>
+    where
+        F: Fn(Accepted) + Send + Sync + 'static,
+    {
         if self.accept_thread.is_some() {
             return Ok(());
         }
@@ -231,8 +239,7 @@ impl ConnectionListener {
                                 };
                                 let handler = Arc::clone(&handler);
                                 if let Err(error) = workers.dispatch(move || {
-                                    let _slot = slot;
-                                    handler(stream, peer);
+                                    handler(Accepted { stream, peer, slot });
                                 }) {
                                     tracing::error!("failed to start a connection thread: {error}");
                                 }
@@ -263,7 +270,7 @@ impl ConnectionListener {
     }
 
     /// Stop accepting and wait for the accept loop to exit. Connections
-    /// already running keep their threads until they finish.
+    /// already running retain their permits until they finish.
     pub fn stop(&mut self) {
         self.cancel.cancel();
         if let Some(thread) = self.accept_thread.take() {

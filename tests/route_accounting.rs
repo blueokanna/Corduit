@@ -76,7 +76,8 @@ fn leaf_accounting_survives_short_connections_and_counts_groups_once() {
         "DIRECT"
     );
     set_runtime_proxy_mode(proxy_mode::GLOBAL);
-    let global = router.match_outbound(None, Some(target.ip()), Some(target.port()), None);
+    let remote_ip = "203.0.113.1".parse().unwrap();
+    let global = router.match_outbound(None, Some(remote_ip), Some(target.port()), None);
     assert_eq!(global, "GLOBAL");
     let payload = vec![0x5a; 16384];
     for tag in ["DIRECT", "GROUP", global.as_str()] {

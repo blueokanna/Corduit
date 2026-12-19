@@ -1,3 +1,5 @@
+use super::transport::{self, Transport};
+use crate::common::lru::LruCache;
 use crate::common::stream::BoxStream;
 use crate::crypto::aead::{Aead, Aes128Gcm, ChaCha20Poly1305};
 use crate::crypto::digest::Digest;
@@ -8,10 +10,11 @@ use crate::engine::config::OutboundConfig;
 use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
-use dashmap::DashMap;
+use courierust::courierust_net::outbound::generation;
+use parking_lot::Mutex;
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VMESS_VERSION: u8 = 1;
@@ -89,123 +92,26 @@ pub enum VmessAddressType {
     Ipv6 = 0x03,
 }
 
-bitflags::bitflags! {
-    #[derive(Debug, Clone, Copy)]
-    pub struct VmessOption: u8 {
-        const CHUNK_STREAM = 0x01;
-        const CONNECTION_REUSE = 0x02;
-        const CHUNK_MASKING = 0x04;
-        const GLOBAL_PADDING = 0x08;
-        const AUTHENTICATED_LENGTH = 0x10;
-    }
-}
+const CHUNK_STREAM: u8 = 0x01;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VmessTransport {
-    Tcp,
-    Ws,
-    H2,
-    Grpc,
-}
+type UdpSlot = Arc<Mutex<Option<VmessUdpSession>>>;
 
-impl VmessTransport {
-    /// Parse the configured transport name. `None` means the name is not a
-    /// transport this engine knows — the caller must reject the config
-    /// instead of guessing (a wrong guess speaks the wrong protocol on the
-    /// wire and surfaces as an inscrutable EOF later).
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "" | "tcp" | "raw" => Some(VmessTransport::Tcp),
-            "ws" | "websocket" => Some(VmessTransport::Ws),
-            "h2" | "http2" => Some(VmessTransport::H2),
-            "grpc" => Some(VmessTransport::Grpc),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct VmessWsOptions {
-    pub path: String,
-    pub host: Option<String>,
-    pub headers: std::collections::HashMap<String, String>,
-}
-
-impl Default for VmessWsOptions {
-    fn default() -> Self {
-        Self {
-            path: "/".to_string(),
-            host: None,
-            headers: std::collections::HashMap::new(),
-        }
-    }
-}
-
-/// UDP session state for VMess
 struct VmessUdpSession {
-    stream: parking_lot::Mutex<BoxStream>,
+    stream: BoxStream,
     request_key: [u8; 16],
     request_iv: [u8; 16],
     response_key: [u8; 16],
     response_iv: [u8; 16],
-    chunk_count: AtomicU64,
-    response_chunk_count: AtomicU64,
+    request_count: u16,
+    response_count: u16,
     expected_response_header: u8,
-    header_consumed: AtomicBool,
-    last_used: std::sync::RwLock<Instant>,
+    network: u64,
+    last_used: Instant,
 }
 
 impl VmessUdpSession {
-    fn new(
-        stream: BoxStream,
-        request_key: [u8; 16],
-        request_iv: [u8; 16],
-        response_key: [u8; 16],
-        response_iv: [u8; 16],
-        expected_response_header: u8,
-    ) -> Self {
-        Self {
-            stream: parking_lot::Mutex::new(stream),
-            request_key,
-            request_iv,
-            response_key,
-            response_iv,
-            chunk_count: AtomicU64::new(0),
-            response_chunk_count: AtomicU64::new(0),
-            expected_response_header,
-            header_consumed: AtomicBool::new(false),
-            last_used: std::sync::RwLock::new(Instant::now()),
-        }
-    }
-
-    /// The next request nonce counter, or `None` once the 2-byte field is
-    /// exhausted: wrapping would repeat a nonce under the same key.
-    fn next_chunk_count(&self) -> Option<u16> {
-        let count = self.chunk_count.fetch_add(1, Ordering::SeqCst);
-        u16::try_from(count).ok()
-    }
-
-    /// Response chunks carry an independent nonce counter (zero-based for a
-    /// fresh session). Reusing the request counter — or any fixed value —
-    /// makes every chunk after the first fail its GCM open, because the
-    /// nonce is part of the ciphertext's authentication.
-    fn next_response_chunk_count(&self) -> Option<u16> {
-        let count = self.response_chunk_count.fetch_add(1, Ordering::SeqCst);
-        u16::try_from(count).ok()
-    }
-
-    fn touch(&self) {
-        if let Ok(mut guard) = self.last_used.write() {
-            *guard = Instant::now();
-        }
-    }
-
-    fn is_expired(&self, timeout: Duration) -> bool {
-        if let Ok(guard) = self.last_used.read() {
-            guard.elapsed() > timeout
-        } else {
-            true
-        }
+    fn reusable(&self) -> bool {
+        self.network == generation() && self.last_used.elapsed() < Duration::from_secs(60)
     }
 }
 
@@ -222,19 +128,15 @@ pub struct VmessOutbound {
     /// The alter-ID chain a legacy server accepts, primary UUID last. One
     /// entry is picked per connection, exactly like the reference client.
     alter_uuids: Vec<[u8; 16]>,
-    transport: VmessTransport,
+    transport: Transport,
     tls_enabled: bool,
     skip_cert_verify: bool,
     sni: Option<String>,
-    ws_opts: Option<VmessWsOptions>,
-    // ALPN override for the TLS layer (was `quic-opts.alpn` before the QUIC
-    // transport was removed; kept as the TLS ALPN source).
     alpn: Vec<String>,
     /// `fingerprint` / `security: reality`: handshake options courierust's
     /// connector cannot express (parsed at construction, fail-closed).
     advanced: crate::engine::tls::AdvancedTlsOptions,
-    // UDP session management
-    udp_sessions: DashMap<String, Arc<VmessUdpSession>>,
+    udp_sessions: Mutex<LruCache<TargetAddr, UdpSlot>>,
 }
 
 pub struct VmessHeader {
@@ -242,7 +144,7 @@ pub struct VmessHeader {
     pub request_body_iv: [u8; 16],
     pub request_body_key: [u8; 16],
     pub response_header: u8,
-    pub option: VmessOption,
+    pub option: u8,
     pub padding_length: u8,
     pub security: VmessCipher,
     pub command: VmessCommand,
@@ -253,13 +155,16 @@ pub struct VmessHeader {
 
 impl VmessOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .clone()
-            .ok_or_else(|| Error::config("Missing server address for VMess"))?;
+        let server = transport::server_name(
+            config
+                .server
+                .as_deref()
+                .ok_or_else(|| Error::config("Missing server address for VMess"))?,
+        )?;
 
         let port = config
             .port
+            .filter(|p| *p != 0)
             .ok_or_else(|| Error::config("Missing port for VMess"))?;
 
         let uuid_str = config
@@ -272,13 +177,17 @@ impl VmessOutbound {
             Uuid::parse_str(uuid_str).map_err(|e| Error::config(format!("Invalid UUID: {}", e)))?;
 
         let uuid_bytes = *uuid.as_bytes();
-        let alter_id = config
-            .options
-            .get("alterId")
-            .or_else(|| config.options.get("alter-id"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .clamp(0, u16::MAX as i64) as u16;
+        let alter_id = match (
+            config.options.get("alterId"),
+            config.options.get("alter-id"),
+        ) {
+            (None, None) => 0,
+            (Some(v), None) | (None, Some(v)) => v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or_else(|| Error::config("Invalid VMess alterId"))?,
+            _ => return Err(Error::config("Conflicting VMess alterId options")),
+        };
         let legacy = alter_id > 0;
         let alter_uuids = if legacy {
             build_alter_list(uuid_bytes, alter_id)
@@ -295,103 +204,21 @@ impl VmessOutbound {
         let cipher_str = config
             .options
             .get("cipher")
-            .and_then(|v| v.as_str())
-            .unwrap_or("auto");
+            .map_or(Some("auto"), |v| v.as_str())
+            .ok_or_else(|| Error::config("Invalid VMess cipher"))?;
         let cipher = VmessCipher::from_str(cipher_str);
-
-        let udp_enabled = config
-            .options
-            .get("udp")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-
-        // Parse transport type
-        let transport_str = config
-            .options
-            .get("network")
-            .and_then(|v| v.as_str())
-            .unwrap_or("tcp");
-        let transport = match VmessTransport::from_str(transport_str) {
-            Some(transport) => transport,
-            None => {
-                return Err(Error::config(format!(
-                    "unsupported VMess transport '{transport_str}'; supported transports: tcp, ws"
-                )));
-            }
-        };
-
-        if matches!(transport, VmessTransport::H2 | VmessTransport::Grpc) {
-            return Err(Error::config(format!(
-                "VMess transport '{transport_str}' is not implemented yet; supported transports: tcp, ws"
-            )));
+        if cipher == VmessCipher::Auto && !cipher_str.eq_ignore_ascii_case("auto") {
+            return Err(Error::config("Unsupported VMess cipher"));
         }
-
-        // Parse TLS settings
-        let tls_enabled = config
-            .options
-            .get("tls")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let skip_cert_verify = config
-            .options
-            .get("skip-cert-verify")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let sni = config
-            .options
-            .get("sni")
-            .or_else(|| config.options.get("servername"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        // Parse WebSocket options
-        let ws_opts = if transport == VmessTransport::Ws {
-            let ws_opts_value = config.options.get("ws-opts");
-            let path = ws_opts_value
-                .and_then(|v| v.get("path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("/")
-                .to_string();
-
-            let host = ws_opts_value
-                .and_then(|v| v.get("headers"))
-                .and_then(|v| v.get("Host"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-
-            let mut headers = std::collections::HashMap::new();
-            if let Some(headers_value) = ws_opts_value.and_then(|v| v.get("headers"))
-                && let Some(map) = headers_value.as_object()
-            {
-                for (k, v) in map.iter() {
-                    if let Some(value) = v.as_str() {
-                        headers.insert(k.to_string(), value.to_string());
-                    }
-                }
-            }
-
-            Some(VmessWsOptions {
-                path,
-                host,
-                headers,
-            })
-        } else {
-            None
-        };
-
-        let alpn = config
-            .options
-            .get("alpn")
-            .or_else(|| config.options.get("quic-opts").and_then(|v| v.get("alpn")))
-            .and_then(|v| v.as_array())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let udp_enabled = transport::flag(&config, "udp", true)?;
+        let tls_enabled = transport::flag(&config, "tls", false)?;
+        let (sni, skip_cert_verify, reality) = transport::tls_settings(&config, tls_enabled)?;
+        let host = sni.as_deref().unwrap_or(&server);
+        let transport = Transport::parse(&config, host, reality)?;
+        if !tls_enabled && matches!(transport, Transport::Http2(_)) {
+            return Err(Error::config("VMess XHTTP and gRPC require TLS"));
+        }
+        let alpn = transport.alpn(&config)?;
 
         let cmd_key = generate_cmd_key(&uuid_bytes);
 
@@ -401,11 +228,10 @@ impl VmessOutbound {
         )?;
 
         tracing::info!(
-            "VMess outbound '{}' created: server={}:{}, transport={:?}, tls={}, udp={}",
+            "VMess outbound '{}' created: server={}:{}, tls={}, udp={}",
             config.tag,
             server,
             port,
-            transport,
             tls_enabled,
             udp_enabled
         );
@@ -423,10 +249,9 @@ impl VmessOutbound {
             tls_enabled,
             skip_cert_verify,
             sni,
-            ws_opts,
             alpn,
             advanced,
-            udp_sessions: DashMap::new(),
+            udp_sessions: Mutex::new(LruCache::new(std::num::NonZeroUsize::new(1024).unwrap())),
         })
     }
 
@@ -502,7 +327,7 @@ impl VmessOutbound {
         header_buf.extend_from_slice(&header.request_body_iv);
         header_buf.extend_from_slice(&header.request_body_key);
         header_buf.push(header.response_header);
-        header_buf.push(header.option.bits());
+        header_buf.push(header.option);
 
         let padding_and_security = (header.padding_length << 4) | header.security.as_byte();
         header_buf.push(padding_and_security);
@@ -668,90 +493,30 @@ impl VmessOutbound {
         Ok(())
     }
 
-    fn connect_tcp(&self) -> Result<std::net::TcpStream> {
-        let addr = format!("{}:{}", self.server, self.port);
-        let stream =
-            crate::common::socket::connect_host(&self.server, self.port, Duration::from_secs(30))
-                .map_err(|e| {
-                Error::network(format!("Failed to connect to VMess server {}: {}", addr, e))
-            })?;
-        stream.set_nodelay(true).ok();
-        Ok(stream)
-    }
-
-    /// Connect with TLS if enabled (courierust TLS, boxed sync stream).
-    fn connect_tls(&self) -> Result<BoxStream> {
-        let tcp_stream = self.connect_tcp()?;
-        let sni = self.sni.as_deref().unwrap_or(&self.server).to_string();
-        if !self.advanced.is_empty() {
-            return crate::engine::tls::connect_advanced_tls(
-                tcp_stream,
-                &sni,
-                &self.effective_alpn(),
-                self.skip_cert_verify,
-                &self.advanced,
-            );
-        }
-        let connector = self.create_tls_connector()?;
-        connector
-            .connect(tcp_stream, &sni)
-            .map_err(|e| Error::network(format!("TLS handshake failed: {}", e)))
-    }
-
-    /// The ALPN offer for the TLS layer: an explicit `alpn` option wins,
-    /// otherwise the transport shape decides. WebSocket upgrades are
-    /// HTTP/1.1-only — advertising `h2` makes the server negotiate HTTP/2
-    /// and the HTTP/1.1 upgrade bytes become a protocol error (observed
-    /// with a reference Xray server: an h2 SETTINGS frame, then close).
-    fn effective_alpn(&self) -> Vec<String> {
-        crate::engine::tls::effective_alpn(&self.alpn, self.transport == VmessTransport::Ws)
-    }
-
-    /// Build the courierust TLS connector from the VMess options.
-    fn create_tls_connector(&self) -> Result<crate::engine::tls::TlsConnector> {
-        let config = crate::engine::tls::ClientConfig {
-            server_name: self.sni.clone(),
-            alpn: self.effective_alpn(),
+    fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
+        let tls = self.tls_enabled.then_some(transport::TlsOptions {
+            sni: self.sni.as_deref().unwrap_or(&self.server),
+            alpn: &self.alpn,
             skip_cert_verify: self.skip_cert_verify,
-            enable_sni: true,
-        };
-        crate::engine::tls::TlsConnector::new(config).map_err(|e| Error::Tls {
-            message: format!("Failed to create VMess TLS connector: {e}"),
-            source: None,
-        })
+            advanced: &self.advanced,
+        });
+        self.transport
+            .connect(&self.server, self.port, tls, timeout)
     }
 
-    /// Connect and return a boxed stream (TCP, TLS, or WebSocket)
-    fn connect_stream(&self) -> Result<BoxStream> {
-        match self.transport {
-            VmessTransport::Ws => {
-                let default_ws_opts = VmessWsOptions::default();
-                let ws_opts = self.ws_opts.as_ref().unwrap_or(&default_ws_opts);
-                let host = ws_opts.host.as_deref().unwrap_or(&self.server);
-                let stream: BoxStream = if self.tls_enabled {
-                    self.connect_tls()?
-                } else {
-                    Box::new(self.connect_tcp()?)
-                };
-                let ws = crate::protocol::ws::WebSocket::connect(
-                    stream,
-                    host,
-                    &ws_opts.path,
-                    &ws_opts.headers,
-                )
-                .map_err(|e| Error::network(format!("WebSocket handshake failed: {e}")))?;
-                Ok(Box::new(ws) as BoxStream)
-            }
-            _ => {
-                if self.tls_enabled {
-                    let tls_stream = self.connect_tls()?;
-                    Ok(Box::new(tls_stream) as BoxStream)
-                } else {
-                    let tcp_stream = self.connect_tcp()?;
-                    Ok(Box::new(tcp_stream) as BoxStream)
-                }
-            }
-        }
+    fn tcp_stream(&self, mut stream: BoxStream, target: &TargetAddr) -> Result<VmessStream> {
+        let (request_key, request_iv, response_header) =
+            self.handshake(&mut *stream, target, VmessCommand::Tcp)?;
+        Ok(VmessStream::new(
+            stream,
+            self.cipher,
+            request_key,
+            request_iv,
+            self.generate_response_key(&request_key),
+            self.generate_response_iv(&request_iv),
+            response_header,
+            self.legacy,
+        ))
     }
 
     fn handshake<S: Read + Write + ?Sized>(
@@ -782,7 +547,7 @@ impl VmessOutbound {
             request_body_iv: request_iv,
             request_body_key: request_key,
             response_header: response_header_byte,
-            option: VmessOption::CHUNK_STREAM,
+            option: CHUNK_STREAM,
             padding_length: crate::engine::random::u8() % 16,
             security: self.cipher,
             command: cmd,
@@ -805,7 +570,7 @@ impl VmessOutbound {
         stream
             .write_all(&sealed_header)
             .map_err(|e| Error::network(format!("Failed to send VMess header: {}", e)))?;
-        stream.flush().ok();
+        stream.flush()?;
 
         tracing::debug!("VMess handshake sent for target: {}", target);
 
@@ -816,166 +581,145 @@ impl VmessOutbound {
         self.udp_enabled
     }
 
-    /// Get or create a UDP session for the given target
-    fn get_or_create_udp_session(&self, target: &TargetAddr) -> Result<Arc<VmessUdpSession>> {
-        let session_key = target.to_string();
-
-        if let Some(session) = self.udp_sessions.get(&session_key) {
-            let session = session.clone();
-            if !session.is_expired(Duration::from_secs(60)) {
-                session.touch();
-                return Ok(session);
-            }
-            // Session expired, remove it
-            self.udp_sessions.remove(&session_key);
-        }
-
-        self.cleanup_udp_sessions();
-
-        let mut stream = self.connect_stream()?;
-        let _ = stream.set_read_timeout(Some(VMESS_READ_POLL));
-        let (request_key, request_iv, response_header) =
+    fn open_udp(&self, target: &TargetAddr) -> Result<VmessUdpSession> {
+        let network = generation();
+        let mut stream = self.connect_transport(Duration::from_secs(30))?;
+        stream.set_read_timeout(Some(VMESS_READ_POLL))?;
+        let (request_key, request_iv, expected_response_header) =
             self.handshake(&mut *stream, target, VmessCommand::Udp)?;
-
-        let response_key = self.generate_response_key(&request_key);
-        let response_iv = self.generate_response_iv(&request_iv);
-        let session = Arc::new(VmessUdpSession::new(
+        Ok(VmessUdpSession {
             stream,
             request_key,
             request_iv,
-            response_key,
-            response_iv,
-            response_header,
-        ));
-
-        self.udp_sessions.insert(session_key, session.clone());
-
-        tracing::debug!("Created new VMess UDP session for {}", target);
-        Ok(session)
+            expected_response_header,
+            response_key: self.generate_response_key(&request_key),
+            response_iv: self.generate_response_iv(&request_iv),
+            request_count: 0,
+            response_count: 0,
+            network,
+            last_used: Instant::now(),
+        })
     }
 
-    /// Clean up expired UDP sessions
+    fn udp_slot(&self, target: &TargetAddr) -> Result<UdpSlot> {
+        let mut sessions = self.udp_sessions.lock();
+        if let Some(slot) = sessions.get(target) {
+            return Ok(slot.clone());
+        }
+        // An active exchange or waiter must keep its place in the cache.
+        let retired = if sessions.len() == sessions.capacity() {
+            Some(
+                sessions
+                    .pop_lru_where(|slot| Arc::strong_count(slot) == 1)
+                    .ok_or_else(|| Error::network("VMess UDP session limit reached"))?,
+            )
+        } else {
+            None
+        };
+        let slot = UdpSlot::default();
+        sessions.put(target.clone(), slot.clone());
+        drop(sessions);
+        drop(retired);
+        Ok(slot)
+    }
+
     pub fn cleanup_udp_sessions(&self) {
-        let mut expired_keys = Vec::new();
+        let mut sessions = self.udp_sessions.lock();
+        let expired: Vec<_> = sessions
+            .iter()
+            .filter(|(_, slot)| {
+                Arc::strong_count(slot) == 1
+                    && slot
+                        .try_lock()
+                        .is_some_and(|s| s.as_ref().is_none_or(|s| !s.reusable()))
+            })
+            .map(|(target, _)| target.clone())
+            .collect();
+        let retired: Vec<_> = expired
+            .iter()
+            .filter_map(|target| sessions.pop(target))
+            .collect();
+        drop(sessions);
+        drop(retired);
+    }
 
-        for entry in self.udp_sessions.iter() {
-            if entry.value().is_expired(Duration::from_secs(120)) {
-                expired_keys.push(entry.key().clone());
-            }
+    fn write_datagram(&self, session: &mut VmessUdpSession, data: &[u8]) -> Result<()> {
+        let frame = self.encrypt_chunk(
+            data,
+            &session.request_key,
+            &session.request_iv,
+            session.request_count,
+        )?;
+        if session.network != generation() {
+            return Err(Error::network("Network changed during VMess UDP setup"));
         }
+        session.stream.write_all(&frame)?;
+        session.stream.flush()?;
+        Ok(())
+    }
 
-        for key in expired_keys {
-            self.udp_sessions.remove(&key);
-            tracing::debug!("Removed expired VMess UDP session: {}", key);
+    fn validate_datagram(&self, data: &[u8]) -> Result<()> {
+        if !self.udp_enabled {
+            return Err(Error::config("VMess UDP is disabled"));
         }
+        let overhead = if matches!(self.cipher, VmessCipher::None | VmessCipher::Zero) {
+            0
+        } else {
+            16
+        };
+        if data.len() > u16::MAX as usize - overhead {
+            return Err(Error::protocol("VMess UDP frame too large"));
+        }
+        Ok(())
     }
 
     pub fn relay_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        if !self.udp_enabled {
-            return Err(Error::config(
-                "UDP relay is not enabled for this VMess proxy",
-            ));
-        }
-
-        let session = self.get_or_create_udp_session(target)?;
-
-        let Some(chunk_count) = session.next_chunk_count() else {
-            self.udp_sessions.remove(&target.to_string());
-            return Err(Error::network(
-                "VMess UDP session exhausted its 2-byte chunk counter (nonce reuse); \
-                 the session must be re-established",
-            ));
+        self.validate_datagram(data)?;
+        // Counter allocation and wire order must agree. Any partial frame or
+        // failed exchange retires the stream before the next waiter runs.
+        let slot = self.udp_slot(target)?;
+        let mut guard = slot.lock();
+        let mut session = match guard.take().filter(VmessUdpSession::reusable) {
+            Some(session) => session,
+            None => self.open_udp(target)?,
         };
-        let request_key = session.request_key;
-        let request_iv = session.request_iv;
-        let response_key = session.response_key;
-        let response_iv = session.response_iv;
-        let target_str = target.to_string();
-
-        let mut stream_guard = session.stream.lock();
-
-        let encrypted_data = self.encrypt_chunk(data, &request_key, &request_iv, chunk_count)?;
-        if let Err(e) = stream_guard.write_all(&encrypted_data) {
-            drop(stream_guard);
-            self.udp_sessions.remove(&target_str);
-            return Err(Error::network(format!("Failed to send UDP data: {}", e)));
-        }
-        stream_guard.flush().ok();
-        session.touch();
-
+        self.write_datagram(&mut session, data)?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        if !session.header_consumed.swap(true, Ordering::SeqCst)
-            && let Err(e) = self.read_response_header(
-                &mut **stream_guard,
-                &response_key,
-                &response_iv,
+        if session.response_count == 0 {
+            self.read_response_header(
+                &mut *session.stream,
+                &session.response_key,
+                &session.response_iv,
                 session.expected_response_header,
                 Some(deadline),
-            )
-        {
-            drop(stream_guard);
-            self.udp_sessions.remove(&target_str);
-            return Err(Error::network(format!(
-                "Failed to read the UDP response header: {e}"
-            )));
+            )?;
         }
-
-        let Some(response_count) = session.next_response_chunk_count() else {
-            drop(stream_guard);
-            self.udp_sessions.remove(&target_str);
-            return Err(Error::network(
-                "VMess UDP response counter exhausted (nonce reuse); \
-                 the session must be re-established",
-            ));
-        };
-        let read_result = self.read_response_chunk(
-            &mut **stream_guard,
-            &response_key,
-            &response_iv,
-            response_count,
+        let response = self.read_response_chunk(
+            &mut *session.stream,
+            &session.response_key,
+            &session.response_iv,
+            session.response_count,
             deadline,
-        );
-        drop(stream_guard);
-
-        match read_result {
-            Ok(response) => Ok(response),
-            Err(e) => {
-                self.udp_sessions.remove(&target_str);
-                Err(Error::network(format!(
-                    "Failed to receive UDP response: {e}"
-                )))
-            }
+        )?;
+        if generation() != session.network {
+            return Err(Error::network("Network changed during VMess UDP exchange"));
         }
+        if let (Some(request), Some(reply)) = (
+            session.request_count.checked_add(1),
+            session.response_count.checked_add(1),
+        ) {
+            session.request_count = request;
+            session.response_count = reply;
+            session.last_used = Instant::now();
+            *guard = Some(session);
+        }
+        Ok(response)
     }
 
-    /// Relay UDP packet without waiting for response (fire and forget for some protocols)
+    /// A reply to a one-way datagram must not be consumed by a later exchange.
     pub fn send_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<()> {
-        if !self.udp_enabled {
-            return Err(Error::config(
-                "UDP relay is not enabled for this VMess proxy",
-            ));
-        }
-
-        let session = self.get_or_create_udp_session(target)?;
-
-        let Some(chunk_count) = session.next_chunk_count() else {
-            self.udp_sessions.remove(&target.to_string());
-            return Err(Error::network(
-                "VMess UDP session exhausted its 2-byte chunk counter (nonce reuse); \
-                 the session must be re-established",
-            ));
-        };
-        let request_key = session.request_key;
-        let request_iv = session.request_iv;
-        let encrypted_data = self.encrypt_chunk(data, &request_key, &request_iv, chunk_count)?;
-        let mut stream_guard = session.stream.lock();
-        stream_guard
-            .write_all(&encrypted_data)
-            .map_err(|e| Error::network(format!("Failed to send UDP data: {}", e)))?;
-        stream_guard.flush().ok();
-        session.touch();
-
-        Ok(())
+        self.validate_datagram(data)?;
+        self.write_datagram(&mut self.open_udp(target)?, data)
     }
 
     fn encrypt_chunk(
@@ -1239,7 +983,7 @@ fn read_exact_with_deadline<R: Read + ?Sized>(
 
 impl OutboundProxy for VmessOutbound {
     fn connect(&self) -> Result<()> {
-        let _stream = self.connect_tcp()?;
+        let _stream = self.connect_transport(Duration::from_secs(30))?;
         tracing::info!(
             "VMess outbound '{}' can reach {}:{}",
             self.config.tag,
@@ -1274,69 +1018,14 @@ impl OutboundProxy for VmessOutbound {
         self.relay_udp(target, data)
     }
 
-    fn test_http_latency(
-        &self,
-        test_url: &str,
-        timeout: std::time::Duration,
-    ) -> Result<std::time::Duration> {
-        use std::time::Instant;
-
-        let url = crate::common::url::Url::parse(test_url)
-            .map_err(|e| Error::config(format!("Invalid test URL: {}", e)))?;
-
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::config("Test URL has no host"))?
-            .to_string();
-        let url_port = url
-            .port()
-            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-        let path = if url.path().is_empty() {
-            "/"
-        } else {
-            url.path()
+    fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
+        let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
+        let target = match probe.url.host.parse() {
+            Ok(ip) => TargetAddr::Ip(std::net::SocketAddr::new(ip, probe.url.port)),
+            Err(_) => TargetAddr::Domain(probe.url.host.clone(), probe.url.port),
         };
-
-        let start = Instant::now();
-
-        let mut stream = self.connect_stream()?;
-        let target = TargetAddr::Domain(host.clone(), url_port);
-        let (request_key, request_iv, response_header) =
-            self.handshake(&mut *stream, &target, VmessCommand::Tcp)?;
-
-        let http_request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: Corduit/1.0\r\n\r\n",
-            path, host
-        );
-
-        let encrypted_request =
-            self.encrypt_chunk(http_request.as_bytes(), &request_key, &request_iv, 0)?;
-        stream
-            .write_all(&encrypted_request)
-            .map_err(|e| Error::network(format!("Failed to send HTTP request: {}", e)))?;
-
-        let response_key = self.generate_response_key(&request_key);
-        let response_iv = self.generate_response_iv(&request_iv);
-        let deadline = Instant::now() + timeout;
-        self.read_response_header(
-            &mut *stream,
-            &response_key,
-            &response_iv,
-            response_header,
-            Some(deadline),
-        )?;
-        let response = self
-            .read_response_chunk(&mut *stream, &response_key, &response_iv, 0, deadline)
-            .map_err(|e| Error::network(format!("Failed to read response: {}", e)))?;
-
-        let response_str = String::from_utf8_lossy(&response);
-        if response_str.starts_with("HTTP/") {
-            let elapsed = start.elapsed();
-            tracing::info!("VMess latency test success: {}ms", elapsed.as_millis());
-            Ok(elapsed)
-        } else {
-            Err(Error::network("Invalid HTTP response"))
-        }
+        let stream = probe.bound_stream(self.connect_transport(probe.remaining()?)?);
+        probe.finish_stream(Box::new(self.tcp_stream(stream, &target)?))
     }
 
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
@@ -1349,22 +1038,8 @@ impl OutboundProxy for VmessOutbound {
         target: TargetAddr,
         connection: Option<Arc<TrackedConnection>>,
     ) -> Result<()> {
-        let mut stream = self.connect_stream()?;
-        let (request_key, request_iv, response_header) =
-            self.handshake(&mut *stream, &target, VmessCommand::Tcp)?;
-
-        let response_key = self.generate_response_key(&request_key);
-        let response_iv = self.generate_response_iv(&request_iv);
-        let vmess_stream = VmessStream::new(
-            stream,
-            self.cipher,
-            request_key,
-            request_iv,
-            response_key,
-            response_iv,
-            response_header,
-            self.legacy,
-        );
+        let stream = self.connect_transport(Duration::from_secs(30))?;
+        let vmess_stream = self.tcp_stream(stream, &target)?;
 
         tracing::debug!(
             "VMess: relaying TCP to {} via {}:{} (tls={})",
@@ -2266,11 +1941,11 @@ mod tests {
         );
         options.insert("tls".to_string(), nextjson::Value::Bool(true));
         let outbound = outbound_with(options).unwrap();
-        assert_eq!(outbound.effective_alpn(), vec!["http/1.1".to_string()]);
+        assert_eq!(outbound.alpn, vec!["http/1.1".to_string()]);
     }
 
     #[test]
-    fn test_vmess_explicit_alpn_wins_over_the_default() {
+    fn vmess_rejects_alpn_without_tls_and_http2_for_websocket() {
         let mut options = options_with_uuid();
         options.insert(
             "network".to_string(),
@@ -2280,8 +1955,9 @@ mod tests {
             "alpn".to_string(),
             nextjson::Value::Array(vec![nextjson::Value::String("h2".to_string())]),
         );
-        let outbound = outbound_with(options).unwrap();
-        assert_eq!(outbound.effective_alpn(), vec!["h2".to_string()]);
+        assert!(outbound_with(options.clone()).is_err());
+        options.insert("tls".into(), true.into());
+        assert!(outbound_with(options).is_err());
     }
 
     #[test]
@@ -2290,13 +1966,39 @@ mod tests {
         options.insert("tls".to_string(), nextjson::Value::Bool(true));
         let outbound = outbound_with(options).unwrap();
         assert_eq!(
-            outbound.effective_alpn(),
+            outbound.alpn,
             vec!["h2".to_string(), "http/1.1".to_string()]
         );
     }
 
     #[test]
-    fn test_vmess_unimplemented_or_unknown_transports_are_rejected() {
+    fn vmess_udp_eviction_preserves_in_flight_exchanges() {
+        let outbound = outbound_with(options_with_uuid()).unwrap();
+        *outbound.udp_sessions.lock() = LruCache::new(std::num::NonZeroUsize::new(2).unwrap());
+        let target = |port| TargetAddr::Ip(([127, 0, 0, 1], port).into());
+        let first = outbound.udp_slot(&target(1)).unwrap();
+        let second = outbound.udp_slot(&target(2)).unwrap();
+        assert!(outbound.udp_slot(&target(3)).is_err());
+        drop(second);
+        let third = outbound.udp_slot(&target(3)).unwrap();
+        assert!(Arc::ptr_eq(&first, &outbound.udp_slot(&target(1)).unwrap()));
+        assert!(outbound.udp_slot(&target(2)).is_err());
+        drop(first);
+        outbound.cleanup_udp_sessions();
+        assert!(Arc::ptr_eq(&third, &outbound.udp_slot(&target(3)).unwrap()));
+        assert_eq!(outbound.udp_sessions.lock().len(), 1);
+    }
+
+    #[test]
+    fn vmess_rejects_oversized_udp_before_dialing() {
+        let outbound = outbound_with(options_with_uuid()).unwrap();
+        let target = TargetAddr::Ip("[::1]:53".parse().unwrap());
+        assert!(outbound.relay_udp(&target, &vec![0; 65520]).is_err());
+        assert!(outbound.udp_sessions.lock().is_empty());
+    }
+
+    #[test]
+    fn vmess_rejects_unknown_transports_and_grpc_without_tls() {
         for name in ["grpc", "h2", "http2", "quic", "kcp", "domainsocket"] {
             let mut options = options_with_uuid();
             options.insert(
@@ -2678,7 +2380,7 @@ mod property_tests {
             request_body_iv: [0x11u8; 16],
             request_body_key: [0x22u8; 16],
             response_header: 0x5a,
-            option: VmessOption::CHUNK_STREAM,
+            option: CHUNK_STREAM,
             padding_length: 0,
             security: VmessCipher::Aes128Gcm,
             command: VmessCommand::Tcp,
@@ -2717,7 +2419,7 @@ mod property_tests {
         assert_eq!(&body[1..17], &header.request_body_iv);
         assert_eq!(&body[17..33], &header.request_body_key);
         assert_eq!(body[33], 0x5a);
-        assert_eq!(body[34], VmessOption::CHUNK_STREAM.bits());
+        assert_eq!(body[34], CHUNK_STREAM);
         assert_eq!(body[35] >> 4, 0, "padding length");
         assert_eq!(body[35] & 0x0f, VmessCipher::Aes128Gcm.as_byte());
         assert_eq!(body[36], 0);
@@ -2740,7 +2442,7 @@ mod property_tests {
         let response_key = outbound.generate_response_key(&[0x33u8; 16]);
         let response_iv = outbound.generate_response_iv(&[0x44u8; 16]);
 
-        let mut block = [0x5au8, VmessOption::CHUNK_STREAM.bits(), 0, 0];
+        let mut block = [0x5au8, CHUNK_STREAM, 0, 0];
         aes128_cfb_encrypt(&response_key, &response_iv, &mut block).unwrap();
 
         let mut reader = std::io::Cursor::new(block.to_vec());
@@ -2777,7 +2479,7 @@ mod property_tests {
         let dec_iv = outbound.generate_response_iv(&[0x22u8; 16]);
 
         let mut wire = Vec::new();
-        let mut header = [0x5au8, VmessOption::CHUNK_STREAM.bits(), 0, 0];
+        let mut header = [0x5au8, CHUNK_STREAM, 0, 0];
         aes128_cfb_encrypt(&dec_key, &dec_iv, &mut header).unwrap();
         wire.extend_from_slice(&header);
         wire.extend_from_slice(
@@ -3143,7 +2845,7 @@ mod property_tests {
 
         assert_eq!(plain[0], VMESS_VERSION);
         assert_eq!(plain[33], response_header_byte);
-        assert_eq!(plain[34], VmessOption::CHUNK_STREAM.bits());
+        assert_eq!(plain[34], CHUNK_STREAM);
         assert_eq!(plain[35] & 0x0f, VmessCipher::Aes128Gcm.as_byte());
         assert_eq!(plain[37], VmessCommand::Tcp as u8);
         assert_eq!(u16::from_be_bytes([plain[38], plain[39]]), 443);
@@ -3273,7 +2975,7 @@ mod property_tests {
         assert_eq!(&plain[1..17], &request_iv);
         assert_eq!(&plain[17..33], &request_key);
         assert_eq!(plain[33], response_header_byte);
-        assert_eq!(plain[34] & VmessOption::CHUNK_STREAM.bits(), 0x01);
+        assert_eq!(plain[34] & CHUNK_STREAM, 0x01);
         assert_eq!(plain[35] & 0x0f, VmessCipher::Aes128Gcm.as_byte());
         assert_eq!(plain[36], 0x00);
         assert_eq!(plain[37], VmessCommand::Tcp as u8);

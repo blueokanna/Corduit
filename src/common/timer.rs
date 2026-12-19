@@ -237,7 +237,7 @@ impl Drop for TimerHandle {
 
 /// The process-wide timer wheel.
 pub fn timer() -> &'static Timer {
-    static TIMER: once_cell::sync::Lazy<Timer> = once_cell::sync::Lazy::new(Timer::new);
+    static TIMER: std::sync::LazyLock<Timer> = std::sync::LazyLock::new(Timer::new);
     &TIMER
 }
 

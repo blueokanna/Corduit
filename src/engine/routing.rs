@@ -1,26 +1,30 @@
-use crate::common::lru::LruCache;
+use crate::dns::bogon::{BogonType, classify_bogon};
+use crate::dns::pattern::is_local_hostname;
 use crate::engine::config::{Config, Mode, RuleConfig, RuleType};
 use crate::engine::error::{Error, Result};
 use crate::engine::geoip::{CountryMatcher, GeoIpManager, is_non_routable};
 use crate::engine::rule_provider::{RuleProviderConfig, RuleProviderManager, RuleProviders};
 use ipnet::IpNet;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use regex::{Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static RUNTIME_PROXY_MODE: AtomicI32 = AtomicI32::new(0);
-static RUNTIME_RULE_PROVIDERS: once_cell::sync::Lazy<StdRwLock<Vec<RuleProviderConfig>>> =
-    once_cell::sync::Lazy::new(|| StdRwLock::new(Vec::new()));
-const DNS_CACHE_CAPACITY: usize = 4096;
-const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
-const DNS_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+static RUNTIME_RULE_PROVIDERS: std::sync::LazyLock<StdRwLock<Vec<RuleProviderConfig>>> =
+    std::sync::LazyLock::new(|| StdRwLock::new(Vec::new()));
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn is_local_address(ip: IpAddr) -> bool {
+    matches!(
+        classify_bogon(ip),
+        BogonType::Private | BogonType::Loopback | BogonType::LinkLocal
+    )
+}
 
 /// Runtime proxy mode values.
 ///
@@ -48,19 +52,6 @@ pub fn set_runtime_proxy_mode(mode: i32) {
     tracing::info!("Setting runtime proxy mode to {}", normalized);
     RUNTIME_PROXY_MODE.store(normalized, Ordering::SeqCst);
 }
-
-#[derive(Clone)]
-struct CachedResolution {
-    addresses: Vec<IpAddr>,
-    expires_at: Instant,
-}
-
-static DNS_CACHE: once_cell::sync::Lazy<Mutex<LruCache<String, CachedResolution>>> =
-    once_cell::sync::Lazy::new(|| {
-        Mutex::new(LruCache::new(
-            NonZeroUsize::new(DNS_CACHE_CAPACITY).expect("DNS cache capacity must be non-zero"),
-        ))
-    });
 
 pub fn get_runtime_proxy_mode() -> i32 {
     RUNTIME_PROXY_MODE.load(Ordering::SeqCst)
@@ -102,6 +93,7 @@ struct DefaultOutbounds {
     direct: String,
     global: Option<String>,
     default: String,
+    direct_or_reject: HashSet<String>,
 }
 
 /// Nesting limit for `and` / `or` / `not` rules. A cycle is impossible in a
@@ -214,11 +206,13 @@ struct RuleTable {
     literal_networks: HashMap<IpNet, usize>,
     prefix_lengths: [Vec<u8>; 2],
     residual: Vec<usize>,
+    uses_domain: bool,
 }
 
 impl From<Vec<CompiledRule>> for RuleTable {
     fn from(rules: Vec<CompiledRule>) -> Self {
         let mut table = Self {
+            uses_domain: rules.iter().any(CompiledRule::uses_domain),
             rules,
             exact: HashMap::new(),
             suffix: HashMap::new(),
@@ -328,6 +322,21 @@ impl RuleTable {
 }
 
 impl CompiledRule {
+    fn uses_domain(&self) -> bool {
+        match self.rule_type {
+            RuleType::Domain
+            | RuleType::DomainSuffix
+            | RuleType::DomainKeyword
+            | RuleType::DomainRegex
+            | RuleType::Geosite
+            | RuleType::RuleSet => true,
+            RuleType::And | RuleType::Or | RuleType::Not => {
+                self.children.iter().any(Self::uses_domain)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this rule, or a nested one, can only be decided once the
     /// destination address is known.
     ///
@@ -458,7 +467,8 @@ impl Router {
         let geoip_manager: Arc<dyn CountryMatcher> =
             Arc::new(GeoIpManager::from_embedded_country_database());
         let rule_provider_manager = Arc::new(RuleProviderManager::new());
-        rule_provider_manager.replace_all(rule_provider_manager.prepare(provider_configs)?);
+        let dns = config.read().dns.clone();
+        rule_provider_manager.replace_all(rule_provider_manager.prepare(provider_configs, &dns)?);
         Ok(Self {
             config,
             rules: RwLock::new(rules),
@@ -484,6 +494,24 @@ impl Router {
         }
         Self::validate_provider_references(&rules, &configured_names)?;
         Ok((rules.into(), Self::resolve_default_outbounds(config)))
+    }
+
+    pub(crate) fn validate_resources(&self) -> Result<()> {
+        self.check_categories(&self.rules.read())
+    }
+
+    fn check_categories(&self, rules: &[CompiledRule]) -> Result<()> {
+        for rule in rules {
+            match rule.rule_type {
+                RuleType::Geosite => self.geoip_manager.validate_geosite(&rule.pattern)?,
+                RuleType::Geoip => self.geoip_manager.validate_geoip(&rule.pattern)?,
+                _ => (),
+            }
+            if !rule.children.is_empty() {
+                self.check_categories(&rule.children)?;
+            }
+        }
+        Ok(())
     }
 
     fn validate_provider_references(rules: &[CompiledRule], names: &HashSet<&str>) -> Result<()> {
@@ -533,8 +561,24 @@ impl Router {
 
     /// Decide which outbound serves one connection attempt.
     pub fn route(&self, request: &RouteRequest<'_>) -> RouteDecision {
+        self.route_with_hint(request, None)
+    }
+
+    pub(crate) fn should_sniff(&self, ip: IpAddr) -> bool {
+        !is_local_address(ip)
+            && self.effective_mode() == Mode::Rule
+            && self.rules.read().uses_domain
+    }
+
+    /// A hostname observed on a literal-address flow can inform domain rules.
+    /// Address rules and automatic bypass still use the actual destination.
+    pub(crate) fn route_with_hint(
+        &self,
+        request: &RouteRequest<'_>,
+        hint: Option<&str>,
+    ) -> RouteDecision {
         let started = Instant::now();
-        let (outbound, rule_index, rule_type) = self.decide(request);
+        let (outbound, rule_index, rule_type) = self.decide(request, hint);
         RouteDecision {
             outbound,
             rule_index,
@@ -577,17 +621,37 @@ impl Router {
             .collect()
     }
 
-    fn decide(&self, request: &RouteRequest<'_>) -> (String, Option<usize>, Option<RuleType>) {
-        let effective_mode = match get_runtime_proxy_mode() {
+    fn effective_mode(&self) -> Mode {
+        match get_runtime_proxy_mode() {
             proxy_mode::GLOBAL => Mode::Global,
             proxy_mode::DIRECT => Mode::Direct,
             proxy_mode::RULE => Mode::Rule,
             _ => self.config.read().general.mode,
+        }
+    }
+
+    fn decide(
+        &self,
+        request: &RouteRequest<'_>,
+        hint: Option<&str>,
+    ) -> (String, Option<usize>, Option<RuleType>) {
+        let effective_mode = self.effective_mode();
+        let local = match request.dst_ip {
+            Some(ip) => is_local_address(ip),
+            None => request.domain.is_some_and(|domain| {
+                domain
+                    .parse::<IpAddr>()
+                    .map_or_else(|_| is_local_hostname(domain), is_local_address)
+            }),
         };
+        let domain = request.domain.or_else(|| {
+            request.dst_ip?;
+            hint.filter(|name| !is_local_hostname(name))
+        });
 
         tracing::debug!(
             "Routing request: domain={:?}, dst={:?}:{:?}, src={:?}:{:?}, network={:?}, mode={:?}",
-            request.domain,
+            domain,
             request.dst_ip,
             request.dst_port,
             request.src_ip,
@@ -597,10 +661,13 @@ impl Router {
         );
 
         if matches!(effective_mode, Mode::Global) {
-            // Global routing must never leak traffic through DIRECT when
-            // the profile has no proxy. A missing REJECT tag also fails closed.
+            // Global mode fails closed for remote destinations without a proxy.
             let defaults = self.defaults.read();
-            let outbound = defaults.global.as_deref().unwrap_or("REJECT");
+            let outbound = if local {
+                &defaults.direct
+            } else {
+                defaults.global.as_deref().unwrap_or("REJECT")
+            };
             tracing::debug!(outbound, "Global route");
             return (outbound.to_owned(), None, None);
         }
@@ -615,6 +682,9 @@ impl Router {
         let mut resolved = Vec::new();
         let mut resolution_attempted = request.dst_ip.is_some() || rules.is_empty();
         if rules.is_empty() {
+            if local {
+                return (self.defaults.read().direct.clone(), None, None);
+            }
             if Self::is_mainland_china_domain(request.domain) {
                 let direct_outbound = self.defaults.read().direct.clone();
                 tracing::info!(
@@ -643,7 +713,7 @@ impl Router {
             }
         }
 
-        for index in rules.candidates(request.domain, request.dst_ip) {
+        for index in rules.candidates(domain, request.dst_ip) {
             let rule = &rules[index];
             if !resolution_attempted && request.dst_ip.is_none() && self.wants_dst_ip(rule) {
                 resolved = Self::resolve_destination_ips(request.domain, None);
@@ -652,7 +722,7 @@ impl Router {
 
             let context = MatchContext {
                 mode: effective_mode,
-                domain: request.domain,
+                domain,
                 dst_ip: request.dst_ip,
                 resolved: &resolved,
                 dst_port: request.dst_port,
@@ -665,6 +735,13 @@ impl Router {
             };
 
             if self.matches_rule_with(rule, &context) {
+                if local {
+                    let defaults = self.defaults.read();
+                    if !defaults.direct_or_reject.contains(&rule.outbound) {
+                        tracing::debug!(outbound = %defaults.direct, "Local destination route");
+                        return (defaults.direct.clone(), None, None);
+                    }
+                }
                 rule.hits.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(
                     "Rule matched: #{} {:?} '{}' -> '{}'",
@@ -677,7 +754,12 @@ impl Router {
             }
         }
 
-        let default_outbound = self.defaults.read().default.clone();
+        let defaults = self.defaults.read();
+        let default_outbound = if local {
+            defaults.direct.clone()
+        } else {
+            defaults.default.clone()
+        };
         tracing::debug!(
             "No rule matched, using default outbound: {}",
             default_outbound
@@ -726,37 +808,13 @@ impl Router {
             return vec![ip];
         }
 
-        let now = Instant::now();
-        {
-            let mut cache = DNS_CACHE.lock();
-            if let Some(cached) = cache.get(&normalized)
-                && cached.expires_at > now
-            {
-                return cached.addresses.clone();
-            }
-            cache.pop(&normalized);
-        }
-        let addresses =
-            match crate::common::socket::resolve_host_all(&normalized, DNS_LOOKUP_TIMEOUT) {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    tracing::debug!("Failed to resolve '{}' for routing: {}", normalized, error);
-                    Vec::new()
-                }
-            };
-        let ttl = if addresses.is_empty() {
-            DNS_NEGATIVE_CACHE_TTL
-        } else {
-            DNS_CACHE_TTL
-        };
-        DNS_CACHE.lock().put(
-            normalized,
-            CachedResolution {
-                addresses: addresses.clone(),
-                expires_at: now + ttl,
+        // Only the selected resolver knows the answer TTL and the active network.
+        crate::common::socket::resolve_host_all(&normalized, DNS_LOOKUP_TIMEOUT).unwrap_or_else(
+            |error| {
+                tracing::debug!(%error, "DNS lookup failed during routing");
+                Vec::new()
             },
-        );
-        addresses
+        )
     }
 
     pub fn reload(&self) -> Result<()> {
@@ -772,7 +830,8 @@ impl Router {
         providers: Vec<RuleProviderConfig>,
     ) -> Result<PreparedRoutes> {
         let (rules, defaults) = Self::compile_config(config, &providers)?;
-        let providers = self.rule_provider_manager.prepare(providers)?;
+        self.check_categories(&rules)?;
+        let providers = self.rule_provider_manager.prepare(providers, &config.dns)?;
         Ok(PreparedRoutes {
             rules,
             defaults,
@@ -826,10 +885,23 @@ impl Router {
             .first()
             .map(|outbound| outbound.tag.clone())
             .unwrap_or_else(|| direct.clone());
+        let direct_or_reject = config
+            .outbounds
+            .iter()
+            .filter(|outbound| {
+                matches!(
+                    outbound.outbound_type,
+                    crate::engine::config::OutboundType::Direct
+                        | crate::engine::config::OutboundType::Reject
+                )
+            })
+            .map(|outbound| outbound.tag.clone())
+            .collect();
         DefaultOutbounds {
             direct,
             global,
             default,
+            direct_or_reject,
         }
     }
 
@@ -1263,8 +1335,8 @@ pub(crate) mod tests {
     /// read the same global through a real inbound: a `GLOBAL` window left open
     /// by a routing test turns their `CONNECT` into a SOCKS failure. Locking the
     /// readers against the writers makes that impossible rather than unlikely.
-    pub(crate) static MODE_LOCK: once_cell::sync::Lazy<parking_lot::Mutex<()>> =
-        once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(()));
+    pub(crate) static MODE_LOCK: std::sync::LazyLock<parking_lot::Mutex<()>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(()));
 
     /// Pins the runtime proxy mode for as long as the guard lives.
     ///
@@ -1276,14 +1348,14 @@ pub(crate) mod tests {
     ///
     /// Resetting on `Drop` also covers a failing assertion — a test that panics
     /// must not poison its siblings for the rest of the run.
-    pub(super) struct ModeGuard {
+    pub(in crate::engine) struct ModeGuard {
         /// Held for the guard's lifetime: the mode must not change under it.
         _lock: parking_lot::MutexGuard<'static, ()>,
     }
 
     impl ModeGuard {
         /// Take the mode lock and set `mode` under it.
-        pub(super) fn pin(mode: i32) -> Self {
+        pub(in crate::engine) fn pin(mode: i32) -> Self {
             let lock = MODE_LOCK.lock();
             set_runtime_proxy_mode(mode);
             Self { _lock: lock }
@@ -1386,6 +1458,7 @@ pub(crate) mod tests {
                 direct: "bypass".to_string(),
                 global: Some("proxy".to_string()),
                 default: "proxy".to_string(),
+                direct_or_reject: HashSet::from(["bypass".to_string()]),
             }),
             geoip_manager: Arc::new(StubCountryMatcher),
             rule_provider_manager: Arc::new(RuleProviderManager::new()),
@@ -1398,6 +1471,159 @@ pub(crate) mod tests {
         let mut router = mainland_routing_test_router();
         router.rules = RwLock::new(Vec::new().into());
         router
+    }
+
+    #[test]
+    fn genuine_local_destinations_use_the_direct_outbound_in_rule_and_global_modes() {
+        let mode = ModeGuard::pin(proxy_mode::RULE);
+        let router = mainland_routing_test_router();
+        for routing_mode in [proxy_mode::RULE, proxy_mode::GLOBAL] {
+            mode.set(routing_mode);
+            for ip in [
+                "127.0.0.1",
+                "192.168.1.2",
+                "169.254.1.2",
+                "fd00::1",
+                "fe80::1",
+                "::ffff:10.0.0.1",
+            ] {
+                let request = RouteRequest {
+                    dst_ip: Some(ip.parse().unwrap()),
+                    ..RouteRequest::default()
+                };
+                assert_eq!(
+                    router
+                        .route_with_hint(&request, Some("public.example"))
+                        .outbound,
+                    "bypass",
+                    "{ip}"
+                );
+            }
+            for name in ["LOCALHOST.", "router", "Printer.LAN.", "device.home.arpa"] {
+                assert_eq!(
+                    router.match_outbound(Some(name), None, Some(80), None),
+                    "bypass",
+                    "{name}"
+                );
+            }
+            for name in [
+                "external.example",
+                "router.local.example",
+                "notlocaldomain.example",
+                "134744072",
+                "0x08080808",
+            ] {
+                assert_eq!(
+                    router.match_outbound(Some(name), None, Some(80), None),
+                    "proxy",
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_fallback_preserves_explicit_deny_and_direct_rule_metadata() {
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let config = Config {
+            outbounds: [
+                (OutboundType::Direct, "default-direct"),
+                (OutboundType::Direct, "alternate-direct"),
+                (OutboundType::Reject, "denied"),
+                (OutboundType::Socks5, "proxy"),
+            ]
+            .map(|(outbound_type, tag)| OutboundConfig {
+                outbound_type,
+                tag: tag.into(),
+                server: None,
+                port: None,
+                options: Default::default(),
+            })
+            .into(),
+            rules: vec![
+                rule(RuleType::Domain, "blocked.lan", "denied"),
+                rule(RuleType::IpCidr, "127.0.0.42/32", "denied"),
+                rule(RuleType::IpCidr, "192.168.1.4/32", "alternate-direct"),
+                rule(RuleType::Match, "", "proxy"),
+            ],
+            ..Config::default()
+        };
+        let router = Router::new_with_providers(Arc::new(RwLock::new(config)), Vec::new()).unwrap();
+        let denied_name = router.route(&RouteRequest {
+            domain: Some("blocked.lan"),
+            ..RouteRequest::default()
+        });
+        assert_eq!(denied_name.outbound, "denied");
+        assert_eq!(denied_name.rule_index, Some(0));
+        assert_eq!(denied_name.rule_type, Some(RuleType::Domain));
+        for (address, outbound, rule_index) in [
+            ("127.0.0.42", "denied", Some(1)),
+            ("192.168.1.4", "alternate-direct", Some(2)),
+            ("192.168.1.5", "default-direct", None),
+        ] {
+            let decision = router.route(&RouteRequest {
+                dst_ip: Some(address.parse().unwrap()),
+                ..RouteRequest::default()
+            });
+            assert_eq!(decision.outbound, outbound);
+            assert_eq!(decision.rule_index, rule_index);
+            assert_eq!(decision.rule_type, rule_index.map(|_| RuleType::IpCidr));
+        }
+        assert_eq!(router.rule_hits(), vec![1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn tcp_name_hints_match_domain_rules_without_becoming_a_destination() {
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let mut router = mainland_routing_test_router();
+        let config_rules = [
+            (RuleType::IpCidr, "8.8.4.4/32", "bypass"),
+            (RuleType::IpCidr, "127.0.0.0/8", "bypass"),
+            (RuleType::DomainSuffix, "lan", "bypass"),
+            (RuleType::DomainSuffix, "domain-hint.example", "named-proxy"),
+            (RuleType::Match, "", "proxy"),
+        ];
+        router.rules = RwLock::new(
+            Router::compile_rules(
+                &config_rules.map(|(rule_type, payload, outbound)| RuleConfig {
+                    rule_type,
+                    payload: payload.into(),
+                    outbound: outbound.into(),
+                    ..RuleConfig::default()
+                }),
+            )
+            .unwrap()
+            .into(),
+        );
+        let mut request = RouteRequest {
+            dst_ip: Some("8.8.8.8".parse().unwrap()),
+            ..RouteRequest::default()
+        };
+        let hint = "www.domain-hint.example";
+        assert_eq!(
+            router.route_with_hint(&request, Some(hint)).outbound,
+            "named-proxy"
+        );
+        for local_hint in ["localhost", "host.lan", "device.home.arpa"] {
+            assert_eq!(
+                router.route_with_hint(&request, Some(local_hint)).outbound,
+                "proxy"
+            );
+        }
+        request.dst_ip = Some("8.8.4.4".parse().unwrap());
+        assert_eq!(
+            router.route_with_hint(&request, Some(hint)).outbound,
+            "bypass"
+        );
+
+        let router = mainland_routing_test_router_no_rules();
+        request.dst_ip = Some("8.8.8.8".parse().unwrap());
+        assert_eq!(
+            router
+                .route_with_hint(&request, Some("forged.example.cn"))
+                .outbound,
+            "proxy"
+        );
     }
 
     #[test]
@@ -1532,6 +1758,7 @@ pub(crate) mod tests {
                 direct: "DIRECT".to_string(),
                 global: Some("PROXY".to_string()),
                 default: "DIRECT".to_string(),
+                direct_or_reject: HashSet::from(["DIRECT".to_string()]),
             }),
             geoip_manager: Arc::new(StubCountryMatcher),
             rule_provider_manager: Arc::new(RuleProviderManager::new()),
@@ -1818,6 +2045,7 @@ pub(crate) mod tests {
                 direct: "DIRECT".to_string(),
                 global: None,
                 default: "DIRECT".to_string(),
+                direct_or_reject: HashSet::from(["DIRECT".to_string()]),
             }),
             geoip_manager: Arc::new(StubCountryMatcher),
             rule_provider_manager: Arc::new(RuleProviderManager::new()),
@@ -2027,6 +2255,7 @@ mod property_tests {
                     direct: "proxy".to_string(),
                     global: None,
                     default: "proxy".to_string(),
+                    direct_or_reject: HashSet::from(["proxy".to_string()]),
                 }),
                 geoip_manager: Arc::new(GeoIpManager::new()),
                 rule_provider_manager: Arc::new(RuleProviderManager::new()),
@@ -2075,6 +2304,7 @@ mod property_tests {
                     direct: "proxy".to_string(),
                     global: None,
                     default: "proxy".to_string(),
+                    direct_or_reject: HashSet::from(["proxy".to_string()]),
                 }),
                 geoip_manager: Arc::new(GeoIpManager::new()),
                 rule_provider_manager: Arc::new(RuleProviderManager::new()),
@@ -2116,6 +2346,7 @@ mod property_tests {
                     direct: "proxy".to_string(),
                     global: None,
                     default: "proxy".to_string(),
+                    direct_or_reject: HashSet::from(["proxy".to_string()]),
                 }),
                 geoip_manager: Arc::new(GeoIpManager::new()),
                 rule_provider_manager: Arc::new(RuleProviderManager::new()),
@@ -2218,6 +2449,7 @@ mod property_tests {
                     direct: "proxy".to_string(),
                     global: None,
                     default: "proxy".to_string(),
+                    direct_or_reject: HashSet::from(["proxy".to_string()]),
                 }),
                 geoip_manager: Arc::new(GeoIpManager::new()),
                 rule_provider_manager: Arc::new(RuleProviderManager::new()),

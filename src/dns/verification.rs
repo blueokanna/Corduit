@@ -1,0 +1,221 @@
+use super::*;
+use crate::crypto::codec::hex_decode;
+use crate::engine::Config;
+use recurse_x::qtype::{DnssecAlgorithm, RrClass};
+use recurse_x::{Message, RData, Record};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+
+fn address(name: Name) -> Record {
+    Record { name, rr_type: RrType::A, class: RrClass::IN, ttl: 60, rdata: RData::A(Ipv4Addr::new(192, 0, 2, 18)) }
+}
+
+fn answer(request: &Message) -> Message {
+    let mut reply = Message::new(request.id);
+    reply.flags.qr = true;
+    reply.flags.ra = true;
+    reply.flags.rd = request.flags.rd;
+    reply.questions.clone_from(&request.questions);
+    reply
+}
+
+// Independent Ed25519 fixture for signed.example, generated with Node's crypto.sign.
+// Only the public DNSKEY, DS digest and signatures are retained.
+fn signed_reply(request: &Message, modified: bool) -> Message {
+    let mut reply = answer(request);
+    let question = request.question().unwrap();
+    let name = Name::from_ascii("signed.example").unwrap();
+    assert_eq!(question.qname, name);
+    assert!(request.flags.cd && request.edns.as_ref().is_some_and(|e| e.dnssec_ok));
+    let mut record = address(name.clone());
+    let signature = match question.qtype {
+        RrType::DNSKEY => {
+            record.rr_type = RrType::DNSKEY;
+            record.rdata = RData::Dnskey {
+                flags: 257, protocol: 3, algorithm: DnssecAlgorithm(15),
+                public_key: hex_decode(b"ed8c53741b62cd3154443087a3b4629dc96fd3af6ea4d2e896102973a0847550").unwrap(),
+            };
+            "c35177faad50442149c54261e334df27b0ee4885a8b6f2dff92408dab83644f7cc65a2c0039fcd3a9e4f5c4f2206b08af08bf644673e823e1abcca17b934ec09"
+        }
+        RrType::A => {
+            if modified {
+                record.rdata = RData::A(Ipv4Addr::new(192, 0, 2, 19));
+            }
+            "e78141f3966cf8949715c4ada250e5179c1df0d4703a34c00871c3a1a199679630366d1f0d87019f2f92a955269df302f582aa770d7ba0ae097755962de94701"
+        }
+        _ => panic!("unexpected question {question:?}"),
+    };
+    reply.flags.ad = modified;
+    reply.answers.push(record);
+    reply.answers.push(Record {
+        name: name.clone(), rr_type: RrType::RRSIG, class: RrClass::IN, ttl: 60,
+        rdata: RData::Rrsig {
+            type_covered: question.qtype, algorithm: DnssecAlgorithm(15), labels: 2, original_ttl: 60,
+            inception: 1_577_836_800, expiration: 2_082_758_400, key_tag: 27848, signer: name,
+            signature: hex_decode(signature.as_bytes()).unwrap(),
+        },
+    });
+    reply
+}
+
+#[test]
+fn local_dnssec_accepts_signed_answers_and_rejects_modified_data_even_with_ad() {
+    for modified in [false, true] {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let profile = Config::import_json(&format!(r#"{{"mixed-port":7890,"dns":{{"nameservers":["{}"],"dnssec":true,"dnssec-trust-anchors":[{{"name":"signed.example","keyTag":27848,"algorithm":15,"digestType":2,"digest":"9fc6895fd5704c6977ed17a66ccfde249087846efcdf37930277618409aad2bf"}}]}}}}"#, socket.local_addr().unwrap())).unwrap();
+        let dns = EngineResolver::from_settings(profile.config.dns.resolver_settings()).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            for _ in 0..2 {
+                let (n, peer) = socket.recv_from(&mut buffer).unwrap();
+                let request = Message::parse(&buffer[..n]).unwrap();
+                let reply = signed_reply(&request, modified).to_bytes().unwrap();
+                socket.send_to(&reply, peer).unwrap();
+            }
+        });
+        let result = dns.resolve_ips("signed.example", false);
+        server.join().unwrap();
+        if modified {
+            assert!(result.is_err(), "unverified data returned: {result:?}");
+            assert_eq!(dns.stats().unwrap().0.cache_hits, 0);
+        } else {
+            assert_eq!(result.unwrap(), [IpAddr::from([192,0,2,18])]);
+        }
+    }
+}
+
+#[test]
+fn masque_upgrade_delivers_dns_through_a_verified_tls_connection() {
+    use courierust::courierust_io::{BufReader, Write};
+    use courierust::courierust_quic::varint;
+    use courierust::courierust_tls::{Identity, RootStore, ServerConfig, TlsAcceptor, TlsVersion};
+    let cert = include_bytes!("../protocol/tls13/testdata/ec_cert.der").to_vec();
+    let key = include_bytes!("../protocol/tls13/testdata/ec_key.der").to_vec();
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let proxy = tcp.local_addr().unwrap();
+    let target = udp.local_addr().unwrap();
+    let profile = Config::import_json(&format!(r#"{{"mixed-port":7890,"dns":{{"nameserver":["masque://{proxy}/{target}#localhost"]}}}}"#)).unwrap();
+    let dns = EngineResolver::from_settings(profile.config.dns.resolver_settings()).unwrap();
+    let mut cfg = dns.plan.resolver_config(Role::Engine, dns.plan.upstream_groups(None)).unwrap();
+    let mut roots = RootStore::new();
+    roots.add_der(cert.clone());
+    cfg.engine.forwarder_roots = roots;
+    let acceptor = TlsAcceptor::new(ServerConfig {
+        identity: Identity::from_der(vec![cert], key).unwrap(),
+        alpn: vec![b"http/1.1".to_vec()], min_version: TlsVersion::Tls13, max_version: TlsVersion::Tls13,
+        session_ticket_key: None, client_auth: None,
+    });
+    let timeout = Some(Duration::from_secs(5));
+    udp.set_read_timeout(timeout).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut buffer = [0u8;4096];
+        let (n, peer) = udp.recv_from(&mut buffer).unwrap();
+        let request = Message::parse(&buffer[..n]).unwrap();
+        assert_eq!(n % 128, 0);
+        let mut response = answer(&request);
+        response.answers.push(address(request.question().unwrap().qname.clone()));
+        udp.send_to(&response.to_bytes().unwrap(), peer).unwrap();
+    });
+    let tunnel = std::thread::spawn(move || {
+        tcp.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match tcp.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("accept: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+        let mut tls = acceptor.accept(&stream, &stream).unwrap();
+        let mut reader = BufReader::new(&mut tls, 4096);
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            assert!(request.len() < 4096);
+            request.push(reader.read_u8().unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert!(request.contains(&format!("/.well-known/masque/udp/127.0.0.1/{}/ HTTP/1.1",target.port())));
+        assert!(request.contains("Upgrade: connect-udp\r\n"));
+        tls.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n").unwrap();
+        tls.flush().unwrap();
+        let mut reader = BufReader::new(&mut tls, 4096);
+        assert_eq!(reader.read_u8().unwrap(), 0);
+        let mut size = [0_u8; 8];
+        size[0] = reader.read_u8().unwrap();
+        let width = 1 << (size[0] >> 6);
+        reader.read_exact_into(&mut size[1..width]).unwrap();
+        let n = varint::read(&size[..width]).unwrap() as usize;
+        assert!((2..=4097).contains(&n));
+        assert_eq!(reader.read_u8().unwrap(), 0);
+        let mut bytes = [0;4096];
+        reader.read_exact_into(&mut bytes[..n-1]).unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay.set_read_timeout(timeout).unwrap();
+        relay.connect(target).unwrap();
+        relay.send(&bytes[..n-1]).unwrap();
+        let n = relay.recv(&mut bytes).unwrap();
+        let mut capsule = vec![0];
+        capsule.extend(varint::encode(n as u64 + 1));
+        capsule.push(0);
+        capsule.extend_from_slice(&bytes[..n]);
+        tls.write_all(&capsule).unwrap();
+        tls.flush().unwrap();
+    });
+    let resolver = Resolver::new(cfg);
+    let result = resolver.resolve(&Name::from_ascii("masque.example").unwrap(), RrType::A);
+    tunnel.join().unwrap();
+    server.join().unwrap();
+    assert_eq!(addresses_of(&result.unwrap()), [IpAddr::from([192,0,2,18])]);
+}
+
+#[test]
+fn snapshots_survive_restart_but_never_cross_roles_or_policies() {
+    let dir = std::env::temp_dir().join(format!("corduit-snapshots-{:016x}",getrandom::u64().unwrap()));
+    let (port, _worker) = testing::spawn_udp_server(|_| Some(Ipv4Addr::new(192,0,2,18)));
+    let mut settings = EngineDnsSettings {
+        nameservers: vec![format!("127.0.0.1:{port}")],
+        persist: Some(DnsPersistence { path: dir.to_string_lossy().into_owned(), save_interval_ms: 0, frame_limit: 1024 * 1024 }),
+        ..Default::default()
+    };
+    let dns = EngineResolver::from_settings(settings.clone()).unwrap();
+    assert_eq!(dns.persist_cache().unwrap(), 0);
+    assert!(!dir.exists());
+    dns.resolve_ips("hot.example", false).unwrap();
+    assert!(dns.persist_cache().unwrap() > 0);
+    dns.resolve_ips("final.example", false).unwrap();
+    let (active,_) = dns.live().unwrap();
+    let snapshot = active.config().persist.as_ref().unwrap().path.clone();
+    let listener = dns.client_resolver().unwrap();
+    assert_ne!(listener.config().persist.as_ref().unwrap().path, snapshot);
+    let fallback = dns.plan.build_fallback(active.config().dns.upstreams.default.clone()).unwrap();
+    assert_ne!(fallback.config().persist.as_ref().unwrap().path, snapshot);
+    dns.retire_writers();
+    assert!(active.is_shutting_down());
+    assert!(dns.live().is_none());
+    let restored = EngineResolver::from_settings(settings.clone()).unwrap();
+    let result = restored.address_answer("final.example", false).unwrap();
+    assert!(result.ttl > 0 && result.ttl <= 60);
+    assert_eq!(restored.stats().unwrap().0.cache_hits, 1);
+    drop(restored);
+    settings.policy.insert("+.private.test".into(), vec!["127.0.0.1:9".into()]);
+    let changed = EngineResolver::from_settings(settings.clone()).unwrap();
+    changed.resolve_ips("final.example", false).unwrap();
+    assert_eq!(changed.stats().unwrap().0.cache_hits, 0);
+    drop(changed);
+    settings.policy.clear();
+    settings.dnssec = true;
+    let secured = EngineResolver::from_settings(settings.clone()).unwrap();
+    assert_ne!(secured.live().unwrap().0.config().persist.as_ref().unwrap().path, snapshot);
+    drop(secured);
+    settings.dnssec = false;
+    std::fs::write(&snapshot, b"damaged snapshot").unwrap();
+    let fresh = EngineResolver::from_settings(settings).unwrap();
+    fresh.resolve_ips("hot.example", false).unwrap();
+    assert_eq!(fresh.stats().unwrap().0.cache_misses, 1);
+    drop(fresh);
+    std::fs::remove_dir_all(dir).unwrap();
+}

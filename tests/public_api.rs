@@ -190,7 +190,24 @@ fn the_public_facade_drives_a_full_lifecycle() {
     let ambiguous =
         profile(port).replace(r#""tag": "DIRECT""#, r#""tag":"other","t\u0061g":"DIRECT""#);
     assert!(reload_config_from_yaml(ambiguous).is_err());
-    assert_eq!(get_proxy_groups().unwrap()[0].selected, "ss-node");
+    for invalid in [
+        "UNKNOWN,example.test,REJECT",
+        "MATCH,missing",
+        "AND,((GEOSITE,corduit-test-missing-db-23c1),(NETWORK,tcp)),DIRECT",
+        "OR,((GEOIP,corduit-test-missing-db-23c1),(NETWORK,tcp)),REJECT",
+    ] {
+        let yaml = format!("mixed-port: {port}\nproxies: []\nrules:\n  - {invalid}\n");
+        assert!(reload_config_from_yaml(yaml).is_err());
+        assert_eq!(get_proxy_groups().unwrap()[0].selected, "ss-node");
+    }
+    let yaml = format!(
+        "mixed-port: {port}\nproxies: []\nrules:\n  - DOMAIN,blocked.example,REJECT\n  - MATCH,DIRECT\n"
+    );
+    reload_config_from_yaml(yaml).expect("hot reload a Clash YAML profile");
+    assert_eq!(get_rules().unwrap()[0].outbound, "REJECT");
+    let flow = format!("{{mixed-port: {port}, rules: ['GEOIP,LAN,DIRECT', 'MATCH,REJECT']}}");
+    reload_config_from_yaml(flow).expect("YAML flow mapping with a built-in address category");
+    assert_eq!(get_rules().unwrap()[0].outbound, "DIRECT");
 
     let encoded =
         profile(port).replace(r#"["DIRECT", "ss-node"]"#, r#""[\"ss-node\",\"DIRECT\"]""#);
@@ -257,4 +274,64 @@ fn the_public_facade_drives_a_full_lifecycle() {
         get_proxies().is_err(),
         "with the engine gone the facade says so instead of answering from a stale config"
     );
+
+    verify_toml_rpc_lifecycle();
+}
+
+fn verify_toml_rpc_lifecycle() {
+    use corduit::rpc::dispatch;
+    use nextjson::Value;
+
+    let stats = || dispatch("get_dns_stats", &Value::Null).expect("resolver snapshot");
+    assert_eq!(stats()["configured"].as_bool(), Some(false));
+    let port = free_port();
+    let config = format!(
+        r#"mixed-port = {port}
+        rules = ["MATCH,DIRECT"]
+        [dns]
+        nameservers = []
+        query-budget-ms = 750
+        max-ttl-cap = 30
+        negative-ttl-cap = 5
+        stale-window-secs = 0
+        [dns.hosts]
+        "*.local.test" = "::1"
+        "#
+    );
+    let args = |text: &str| {
+        let mut values = nextjson::Map::new();
+        values.insert("toml_config".into(), Value::from(text));
+        Value::Object(values)
+    };
+    dispatch("start_proxy_from_toml", &args(&config)).unwrap();
+    let dns = dispatch("get_dns_config", &Value::Null).unwrap();
+    for (field, expected) in [
+        ("query_budget_ms", 750),
+        ("max_ttl_cap", 30),
+        ("negative_ttl_cap", 5),
+        ("stale_window_secs", 0),
+        ("host_count", 1),
+    ] {
+        assert_eq!(dns[field].as_u64(), Some(expected), "{field}");
+    }
+    let snapshot = stats();
+    assert_eq!(snapshot["configured"].as_bool(), Some(true));
+    assert!(snapshot["primary"].is_null() && snapshot["fallback"].is_null());
+    let engine = corduit::dns::engine_resolver::resolver().unwrap();
+    assert_eq!(
+        engine.resolve("a.local.test", 443).unwrap(),
+        ["[::1]:443".parse::<SocketAddr>().unwrap()]
+    );
+    assert!(stats()["primary"].is_null());
+    let reload = |text: &str| dispatch("reload_config_from_toml", &args(text));
+    assert!(reload(&config.replace("query-budget-ms = 750", "query-budget-ms = 60001")).is_err());
+    assert_eq!(get_rules().unwrap()[0].outbound, "DIRECT");
+    assert!(std::sync::Arc::ptr_eq(
+        &engine,
+        &corduit::dns::engine_resolver::resolver().unwrap()
+    ));
+    reload(&config.replace("MATCH,DIRECT", "MATCH,REJECT")).unwrap();
+    assert_eq!(get_rules().unwrap()[0].outbound, "REJECT");
+    stop_proxy().unwrap();
+    assert_eq!(stats()["configured"].as_bool(), Some(false));
 }

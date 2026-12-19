@@ -79,6 +79,7 @@ impl ProxyManager {
 
     /// Start all inbound listeners
     pub fn start_inbounds(&self) -> Result<()> {
+        self.router.validate_resources()?;
         self.inbound_manager.start()
     }
 
@@ -230,6 +231,91 @@ mod tests {
         assert_eq!(manager.get_config().outbounds[0].tag, "old");
         assert_eq!(manager.outbound_manager().get_all_tags(), ["old"]);
         assert_eq!(greeting, [5, 0]);
+    }
+
+    #[test]
+    fn refreshed_subscriptions_change_live_group_members_without_shadowing_other_nodes() {
+        let root = std::env::temp_dir().join(format!("corduit-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let write = |feed: &str, tag: &str| {
+            std::fs::write(
+                root.join(feed),
+                format!("proxies: [{{name: {tag}, type: socks5, server: '::1', port: 1080}}]"),
+            )
+            .unwrap();
+        };
+        write("a", "first");
+        write("b", "second");
+        let feeds = ["a", "b"].map(|name| {
+            let mut feed: ProxyProviderConfig =
+                nextjson::from_str(r#"{"name":"feed","type":"file"}"#).unwrap();
+            feed.name = name.into();
+            feed.path = Some(root.join(name).to_string_lossy().into_owned());
+            feed
+        });
+        let config = nextjson::from_str(r#"{"outbounds":[{"type":"direct","tag":"local"},{"type":"selector","tag":"feed-group","use":["a","b"]}]}"#).unwrap();
+        let manager = ProxyManager::new_with_providers(config, vec![], feeds.into()).unwrap();
+        let out = manager.outbound_manager();
+        let group = || out.get_proxy("feed-group").unwrap();
+        let original = group();
+        assert_eq!(original.group_members().unwrap(), ["first", "second"]);
+        for conflict in ["local", "feed-group", "second"] {
+            write("a", conflict);
+            assert!(manager.provider_updater.force_update_all().is_err());
+            assert!(Arc::ptr_eq(&original, &group()));
+            assert!(out.get_proxy("local").unwrap().as_direct().is_some());
+        }
+        write("a", "replacement");
+        manager.provider_updater.force_update_all().unwrap();
+        std::fs::remove_file(root.join("a")).unwrap();
+        std::fs::remove_file(root.join("b")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(group().group_members().unwrap(), ["replacement", "second"]);
+        assert!(out.get_proxy("first").is_none());
+        assert!(out.set_selector_proxy("feed-group", "first").is_err());
+        assert_eq!(
+            out.get_all_tags(),
+            ["local", "replacement", "second", "feed-group"]
+        );
+    }
+
+    #[test]
+    fn pinned_subscription_members_survive_rejected_refreshes() {
+        let path = std::env::temp_dir().join(format!("corduit-{}.toml", getrandom::u64().unwrap()));
+        let write = |name: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[[proxies]]\nname = '{name}'\ntype = 'http'\nserver = '::1'\nport = 8080\n"
+                ),
+            )
+            .unwrap()
+        };
+        let mut feed: ProxyProviderConfig =
+            nextjson::from_str(r#"{"name":"nodes","type":"file"}"#).unwrap();
+        feed.path = Some(path.to_string_lossy().into_owned());
+        let config = || {
+            nextjson::from_str(
+                r#"{"outbounds":[{"type":"selector","tag":"group","outbounds":["pinned"]}]}"#,
+            )
+            .unwrap()
+        };
+        write("other");
+        assert!(ProxyManager::new_with_providers(config(), vec![], vec![feed.clone()]).is_err());
+        write("pinned");
+        let manager = ProxyManager::new_with_providers(config(), vec![], vec![feed]).unwrap();
+        let out = manager.outbound_manager();
+        let provider = out.proxy_provider_manager().get_provider("nodes").unwrap();
+        let previous = out.get_proxy("pinned").unwrap();
+        write("other");
+        assert!(manager.provider_updater.force_update_all().is_err());
+        std::fs::remove_file(path).unwrap();
+        assert!(Arc::ptr_eq(
+            &previous,
+            &provider.get_proxy("pinned").unwrap()
+        ));
+        assert!(Arc::ptr_eq(&previous, &out.get_proxy("pinned").unwrap()));
+        assert!(provider.get_proxy("other").is_none());
     }
 
     #[test]

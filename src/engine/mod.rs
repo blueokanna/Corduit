@@ -135,6 +135,9 @@ impl Corduit {
         proxy_providers: Vec<proxy_provider::ProxyProviderConfig>,
     ) -> Result<Self> {
         config::validator::ConfigValidator::validate_with_providers(&config, &proxy_providers)?;
+        if let Some(cache) = &config.dns.persist {
+            cache.prepare().map_err(|e| Error::config(format!("dns.persist.path: {e}")))?;
+        }
         let proxy_manager =
             ProxyManager::new_with_providers(config.clone(), rule_providers, proxy_providers)?;
         logging::init_logging(config.general.log_level)?;
@@ -195,7 +198,7 @@ impl Corduit {
 
         let started = crate::dns::engine_resolver::client_resolver(dns.resolver_settings())
             .and_then(|resolver| {
-                crate::dns::DnsServer::start_with_lan_access(
+                crate::dns::DnsServer::start_managed(
                     resolver,
                     listen,
                     self.config.general.allow_lan,
@@ -301,6 +304,9 @@ impl Corduit {
     ) -> Result<()> {
         tracing::info!("Reloading Corduit configuration");
         config::validator::ConfigValidator::validate_with_providers(&config, &proxy_providers)?;
+        if let Some(cache) = &config.dns.persist {
+            cache.prepare().map_err(|e| Error::config(format!("dns.persist.path: {e}")))?;
+        }
         self.proxy_manager.reload_with_providers(
             config.clone(),
             rule_providers,

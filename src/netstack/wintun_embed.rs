@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use tracing::{debug, info, warn};
 
 #[cfg(windows)]
-use once_cell::sync::OnceCell;
+use std::sync::OnceLock;
 
 #[cfg(windows)]
-static WINTUN_INSTANCE: OnceCell<wintun_bindings::Wintun> = OnceCell::new();
+static WINTUN_INSTANCE: OnceLock<wintun_bindings::Wintun> = OnceLock::new();
 
 #[cfg(windows)]
 const WINTUN_DLL_BYTES: Option<&[u8]> = None;
@@ -111,7 +111,7 @@ pub fn ensure_wintun_available() -> Result<PathBuf> {
 
 /// Download wintun.dll from the official source.
 ///
-/// The archive lands beside the executable, the only directory this module
+/// The verified driver lands beside the executable, the only directory this module
 /// will later load from; an install directory that cannot be written is an
 /// error the user has to resolve (install Wintun system-wide, or run from a
 /// writable directory), not a reason to fall back to a user-writable one.
@@ -125,11 +125,13 @@ pub fn download_wintun_dll() -> Result<PathBuf> {
 
     info!("Downloading wintun.dll from {}...", WINTUN_DOWNLOAD_URL);
 
-    let client = crate::common::HttpClient::new().with_timeout(std::time::Duration::from_secs(60));
-
-    let response = client
-        .get(WINTUN_DOWNLOAD_URL)
-        .map_err(|e| NetStackError::TunError(format!("Failed to download wintun: {e}")))?;
+    let response = crate::common::HttpClient::download(
+        WINTUN_DOWNLOAD_URL,
+        MAX_ARCHIVE_BYTES,
+        std::time::Duration::from_secs(60),
+        crate::dns::engine_resolver::resolver(),
+    )
+    .map_err(|e| NetStackError::TunError(format!("Failed to download wintun: {e}")))?;
 
     if !response.is_success() {
         return Err(NetStackError::TunError(format!(
@@ -138,15 +140,7 @@ pub fn download_wintun_dll() -> Result<PathBuf> {
         )));
     }
 
-    #[cfg(target_arch = "x86_64")]
-    let dll_name = "wintun/bin/amd64/wintun.dll";
-    #[cfg(target_arch = "aarch64")]
-    let dll_name = "wintun/bin/arm64/wintun.dll";
-    #[cfg(target_arch = "x86")]
-    let dll_name = "wintun/bin/x86/wintun.dll";
-
-    verify_wintun_archive(response.bytes())?;
-    let dll_bytes = read_archived_dll(response.bytes(), dll_name)?;
+    let dll_bytes = extract_driver(response.bytes(), std::env::consts::ARCH)?;
     publish_dll(&dll_path, &dll_bytes)?;
 
     info!(
@@ -158,46 +152,55 @@ pub fn download_wintun_dll() -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
-const MAX_DLL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 
+// Wintun 0.14.1 is content-addressed. The raw DEFLATE spans below belong only
+// to this exact archive. No filename, link, size or offset comes from the network.
 #[cfg(windows)]
-fn verify_wintun_archive(bytes: &[u8]) -> Result<()> {
+fn extract_driver(bytes: &[u8], arch: &str) -> Result<Vec<u8>> {
     use crate::crypto::{codec::hex_encode, hash::Sha256};
-    if bytes.len() > 8 * 1024 * 1024 {
-        return Err(NetStackError::TunError(
-            "Wintun archive exceeds 8 MiB".into(),
-        ));
-    }
-    if hex_encode(&Sha256::digest(bytes)) != WINTUN_ARCHIVE_SHA256 {
+    if bytes.len() > MAX_ARCHIVE_BYTES
+        || hex_encode(&Sha256::digest(bytes)) != WINTUN_ARCHIVE_SHA256
+    {
         return Err(NetStackError::TunError(
             "Wintun archive SHA-256 mismatch".into(),
         ));
     }
-    Ok(())
-}
-
-/// Read one fixed archive member; never create paths or links from ZIP metadata.
-#[cfg(windows)]
-fn read_archived_dll(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| NetStackError::TunError(format!("Invalid Wintun archive: {e}")))?;
-    let file = archive
-        .by_name(name)
-        .map_err(|e| NetStackError::TunError(format!("Missing Wintun DLL {name}: {e}")))?;
-    let expected = file.size();
-    if file.is_dir() || file.is_symlink() || expected == 0 || expected > MAX_DLL_BYTES {
+    let (span, size, digest) = match arch {
+        "x86_64" => (
+            6839..203651,
+            427552,
+            "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+        ),
+        "aarch64" => (
+            380740..481880,
+            222488,
+            "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80",
+        ),
+        "x86" => (
+            481935..747134,
+            550928,
+            "d694fa46ab4cfebcb2632d094c7aa97278eef2f8052438621766d863ae98a931",
+        ),
+        "arm" => (
+            203706..380683,
+            364552,
+            "daad267411ecdc70a0535e274d2c3e9da3d0084bdac7662cb8424dd4a031b4d9",
+        ),
+        _ => {
+            return Err(NetStackError::TunError(
+                "Unsupported Wintun architecture".into(),
+            ));
+        }
+    };
+    let compressed = bytes
+        .get(span)
+        .ok_or_else(|| NetStackError::TunError("Missing Wintun DLL".into()))?;
+    let dll = courierust::courierust_deflate::inflate(compressed, size)
+        .map_err(|_| NetStackError::TunError("Wintun decompression failed".into()))?;
+    if dll.len() != size || hex_encode(&Sha256::digest(&dll)) != digest {
         return Err(NetStackError::TunError(
-            "Invalid Wintun DLL entry type or size".into(),
-        ));
-    }
-    let mut dll = Vec::with_capacity(expected as usize);
-    file.take(MAX_DLL_BYTES + 1)
-        .read_to_end(&mut dll)
-        .map_err(|e| NetStackError::TunError(format!("Failed to decode Wintun DLL: {e}")))?;
-    if dll.len() as u64 != expected || dll.len() as u64 > MAX_DLL_BYTES {
-        return Err(NetStackError::TunError(
-            "Wintun DLL size does not match its archive entry".into(),
+            "Wintun DLL integrity check failed".into(),
         ));
     }
     Ok(dll)
@@ -299,45 +302,31 @@ mod tests {
         assert!(path.is_ok());
         assert!(path.unwrap().ends_with("wintun.dll"));
     }
-    #[cfg(windows)]
-    fn dll_archive(symlink: bool) -> Vec<u8> {
-        use std::io::Write;
-        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        if symlink {
-            archive
-                .add_symlink("wintun/bin/amd64/wintun.dll", "outside.dll", options)
-                .unwrap();
-        } else {
-            archive
-                .start_file("wintun/bin/amd64/wintun.dll", options)
-                .unwrap();
-            archive.write_all(b"bounded archive fixture").unwrap();
-        }
-        archive.finish().unwrap().into_inner()
-    }
-
     #[test]
     #[cfg(windows)]
     fn unpinned_wintun_archive_is_rejected() {
-        assert!(verify_wintun_archive(&dll_archive(false)).is_err());
+        for bytes in [
+            &b"PK\x03\x04wintun/bin/amd64/wintun.dll"[..],
+            &[],
+            &[0; 1024],
+        ] {
+            let error = extract_driver(bytes, "x86_64").unwrap_err();
+            assert!(error.to_string().contains("SHA-256"));
+        }
     }
 
     #[test]
     #[cfg(windows)]
-    fn dll_archive_rejects_links_missing_members_and_hostile_sizes() {
-        let name = "wintun/bin/amd64/wintun.dll";
-        assert_eq!(
-            read_archived_dll(&dll_archive(false), name).unwrap(),
-            b"bounded archive fixture"
-        );
-        assert!(read_archived_dll(&dll_archive(true), name).is_err());
-        assert!(read_archived_dll(&dll_archive(false), "wrong-architecture.dll").is_err());
-        let mut hostile = dll_archive(false);
-        let central = hostile.windows(4).position(|b| b == b"PK\x01\x02").unwrap();
-        hostile[central + 24..central + 28].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(read_archived_dll(&hostile, name).is_err());
+    #[ignore = "requires the official Wintun 0.14.1 ZIP in CORDUIT_WINTUN_ARCHIVE"]
+    fn verified_wintun_members_match_every_architecture() {
+        let mut archive =
+            std::fs::read(std::env::var_os("CORDUIT_WINTUN_ARCHIVE").unwrap()).unwrap();
+        for arch in ["x86_64", "aarch64", "x86", "arm"] {
+            assert!(extract_driver(&archive, arch).unwrap().starts_with(b"MZ"));
+        }
+        assert!(extract_driver(&archive, "unknown").is_err());
+        archive[6839] ^= 1;
+        assert!(extract_driver(&archive, "x86_64").is_err());
     }
 
     #[test]

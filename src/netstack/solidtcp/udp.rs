@@ -1,3 +1,4 @@
+use super::stats::StackStats;
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
 use crate::netstack::solidtcp::nat::NatKey;
 use dashmap::DashMap;
@@ -88,6 +89,7 @@ impl UdpSession {
 
     pub fn close(&mut self) {
         self.state = UdpSessionState::Closed;
+        self.proxy_tx.take();
     }
 
     pub fn stats(&self) -> (u64, u64, u64, u64) {
@@ -115,6 +117,8 @@ pub struct UdpManagerStats {
 }
 
 pub struct UdpManager {
+    stack_stats: Arc<StackStats>,
+    admission: parking_lot::Mutex<()>,
     sessions: DashMap<NatKey, Arc<parking_lot::RwLock<UdpSession>>>,
     config: UdpConfig,
     stats: UdpManagerStats,
@@ -126,7 +130,13 @@ impl UdpManager {
     }
 
     pub fn with_config(config: UdpConfig) -> Self {
+        Self::with_stats(config, Arc::default())
+    }
+
+    pub(super) fn with_stats(config: UdpConfig, stack_stats: Arc<StackStats>) -> Self {
         Self {
+            stack_stats,
+            admission: parking_lot::Mutex::new(()),
             sessions: DashMap::new(),
             config,
             stats: UdpManagerStats::default(),
@@ -141,10 +151,17 @@ impl UdpManager {
     ) -> Result<Arc<parking_lot::RwLock<UdpSession>>> {
         let key = NatKey::new(src, dst);
 
-        if let Some(session) = self.sessions.get(&key) {
-            return Ok(session.clone());
+        let _guard = self.admission.lock();
+        if let Some(session) = self.get_session(src, dst) {
+            let mut current = session.write();
+            if current.is_active() && !current.is_timed_out(self.config.session_timeout) {
+                drop(current);
+                return Ok(session);
+            }
+            current.close();
+            drop(current);
+            self.remove_if_current(key, &session);
         }
-
         if self.sessions.len() >= self.config.max_sessions {
             return Err(SolidTcpError::UdpError(format!(
                 "Max sessions reached: {}",
@@ -154,6 +171,7 @@ impl UdpManager {
 
         let session = UdpSession::new(key, domain);
         let session = Arc::new(parking_lot::RwLock::new(session));
+        self.stack_stats.record_udp_session();
         self.sessions.insert(key, session.clone());
         self.stats.sessions_created.fetch_add(1, Ordering::Relaxed);
 
@@ -176,43 +194,71 @@ impl UdpManager {
         dst: SocketAddr,
     ) -> Option<Arc<parking_lot::RwLock<UdpSession>>> {
         let key = NatKey::new(src, dst);
-        if let Some((_, session)) = self.sessions.remove(&key) {
-            self.stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
-            Some(session)
-        } else {
-            None
+        let session = self.get_session(src, dst)?;
+        self.remove_if_current(key, &session).then_some(session)
+    }
+
+    pub(super) fn remove_if_current(
+        &self,
+        key: NatKey,
+        expected: &Arc<parking_lot::RwLock<UdpSession>>,
+    ) -> bool {
+        // Finish any in-flight delivery before another sender can see a vacant key.
+        // Never wait for a session while holding the map's shard lock.
+        expected.write().close();
+        let removed = self
+            .sessions
+            .remove_if(&key, |_, candidate| Arc::ptr_eq(candidate, expected))
+            .is_some();
+        if removed {
+            self.count_closed();
         }
+        removed
+    }
+
+    fn count_closed(&self) {
+        self.stack_stats.record_udp_closed();
+        self.stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn session_count(&self) -> usize {
         self.sessions.len()
     }
 
-    pub fn cleanup(&self) {
-        let timeout = self.config.session_timeout;
-        let to_remove: Vec<_> = self
-            .sessions
-            .iter()
-            .filter(|entry| {
-                let session = entry.read();
-                session.state == UdpSessionState::Closed || session.is_timed_out(timeout)
-            })
-            .map(|entry| *entry.key())
-            .collect();
-
-        for key in to_remove {
-            if let Some((_, _)) = self.sessions.remove(&key) {
-                self.stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
-                trace!("UDP session cleaned up: {:?}", key);
-            }
+    pub(super) fn close_all(&self) {
+        let keys: Vec<_> = self.sessions.iter().map(|entry| *entry.key()).collect();
+        for key in keys {
+            self.remove_session(key.src, key.dst);
         }
     }
 
+    pub fn cleanup(&self) {
+        let timeout = self.config.session_timeout;
+        self.sessions.retain(|key, entry| {
+            let Some(mut session) = entry.try_write() else {
+                return true;
+            };
+            if session.is_active() && !session.is_timed_out(timeout) {
+                return true;
+            }
+            session.close();
+            self.count_closed();
+            trace!("UDP session cleaned up: {:?}", key);
+            false
+        });
+    }
+
     pub fn record_sent(&self, src: SocketAddr, dst: SocketAddr, bytes: usize) {
-        let key = NatKey::new(src, dst);
-        if let Some(session) = self.sessions.get(&key) {
-            session.write().record_sent(bytes);
+        if let Some(session) = self.get_session(src, dst) {
+            let mut session = session.write();
+            if session.is_active() {
+                session.record_sent(bytes);
+            }
         }
+        self.count_sent(bytes);
+    }
+
+    pub(super) fn count_sent(&self, bytes: usize) {
         self.stats.datagrams_sent.fetch_add(1, Ordering::Relaxed);
         self.stats
             .bytes_sent
@@ -220,10 +266,16 @@ impl UdpManager {
     }
 
     pub fn record_recv(&self, src: SocketAddr, dst: SocketAddr, bytes: usize) {
-        let key = NatKey::new(src, dst);
-        if let Some(session) = self.sessions.get(&key) {
-            session.write().record_recv(bytes);
+        if let Some(session) = self.get_session(src, dst) {
+            let mut session = session.write();
+            if session.is_active() {
+                session.record_recv(bytes);
+            }
         }
+        self.count_recv(bytes);
+    }
+
+    pub(super) fn count_recv(&self, bytes: usize) {
         self.stats
             .datagrams_received
             .fetch_add(1, Ordering::Relaxed);
@@ -243,5 +295,52 @@ impl UdpManager {
 impl Default for UdpManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_and_closed_sessions_release_their_slot_before_the_next_sweep() {
+        let manager = UdpManager::with_config(UdpConfig {
+            session_timeout: Duration::from_millis(100),
+            max_sessions: 1,
+            ..Default::default()
+        });
+        let key = NatKey::new(
+            "192.0.2.1:1024".parse().unwrap(),
+            "203.0.113.9:443".parse().unwrap(),
+        );
+        let open = || {
+            manager
+                .get_or_create_session(key.src, key.dst, None)
+                .unwrap()
+        };
+        let first = open();
+        first.write().last_activity -= Duration::from_secs(1);
+        let second = open();
+        assert!(!first.read().is_active());
+        second.write().close();
+        let third = open();
+        manager.remove_if_current(key, &first);
+        manager.remove_if_current(key, &second);
+        assert!(third.read().is_active());
+        assert!(Arc::ptr_eq(
+            &third,
+            &manager.get_session(key.src, key.dst).unwrap()
+        ));
+        assert_eq!(manager.stack_stats.snapshot().udp_sessions_active, 1);
+        let mut busy = third.write();
+        busy.last_activity -= Duration::from_secs(1);
+        manager.cleanup();
+        assert_eq!(manager.session_count(), 1);
+        drop(busy);
+        manager.cleanup();
+        assert!(!third.read().is_active());
+        assert_eq!(manager.session_count(), 0);
+        manager.close_all();
+        assert_eq!(manager.stack_stats.snapshot().udp_sessions_active, 0);
     }
 }

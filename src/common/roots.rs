@@ -20,6 +20,42 @@
 use courierust::courierust_tls::RootStore;
 use std::sync::OnceLock;
 
+/// Courierust 1.1.3 fixes certificate and ticket validation time at construction.
+/// Reuse a snapshot only within that clock second, including after clock rollback.
+pub(crate) struct TlsCache<T>(parking_lot::Mutex<Option<(i64, T)>>);
+
+impl<T: Clone> TlsCache<T> {
+    pub(crate) const fn new() -> Self {
+        Self(parking_lot::Mutex::new(None))
+    }
+
+    pub(crate) fn current(&self, build: impl FnOnce(i64) -> T) -> T {
+        self.at(
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs() as i64)
+            },
+            build,
+        )
+    }
+
+    fn at(&self, clock: impl FnOnce() -> i64, build: impl FnOnce(i64) -> T) -> T {
+        let mut cached = self.0.lock();
+        let now = clock();
+        if let Some((created, value)) = cached.as_ref()
+            && *created == now
+        {
+            return value.clone();
+        }
+        let value = build(now);
+        let old = cached.replace((now, value.clone()));
+        drop(cached);
+        drop(old);
+        value
+    }
+}
+
 /// Load (once per process) and return the system root store.
 pub fn system_root_store() -> &'static RootStore {
     static STORE: OnceLock<RootStore> = OnceLock::new();
@@ -174,6 +210,29 @@ pub(crate) fn base64_decode(input: &str) -> std::io::Result<Vec<u8>> {
 mod tests {
     #[cfg(not(windows))]
     use super::*;
+
+    #[test]
+    fn tls_snapshots_follow_verification_time_in_both_directions() {
+        let cache = super::TlsCache::new();
+        for timestamp in [1_800_000_000, 1_800_000_001, 1_700_000_000] {
+            let connector = cache.at(
+                || timestamp,
+                |now| {
+                    std::sync::Arc::new(courierust::courierust_tls::TlsConnector::new(
+                        courierust::courierust_tls::ClientConfig {
+                            now,
+                            ..Default::default()
+                        },
+                    ))
+                },
+            );
+            assert_eq!(connector.config().now, timestamp);
+            assert!(std::sync::Arc::ptr_eq(
+                &connector,
+                &cache.at(|| timestamp, |_| unreachable!())
+            ));
+        }
+    }
 
     #[test]
     #[cfg(not(windows))]

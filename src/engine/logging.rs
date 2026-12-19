@@ -51,8 +51,8 @@ fn console_filter(level: LogLevel) -> Result<EnvFilter> {
 
 /// Global log buffer for storing recent logs
 /// Bounded by entry count and UTF-8 byte size.
-static LOG_BUFFER: once_cell::sync::Lazy<Arc<Mutex<LogBuffer>>> =
-    once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(LogBuffer::new(2000))));
+static LOG_BUFFER: std::sync::LazyLock<Arc<Mutex<LogBuffer>>> =
+    std::sync::LazyLock::new(|| Arc::new(Mutex::new(LogBuffer::new(2000))));
 
 /// Buffer for storing recent log messages
 pub struct LogBuffer {

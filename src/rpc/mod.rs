@@ -1,12 +1,12 @@
 //! Shared RPC dispatch layer for the Corduit engine.
 //!
-//! This module is the **single source of truth** for the remote-control
-//! surface of the engine. Every transport calls [`dispatch`]:
+//! The dispatcher checks the transport before handling process-local operations.
 //!
 //! * the hand-written C ABI (`crate::ffi`) — used by Flutter / Kotlin / Swift
 //!   native hosts;
 //! * the localhost HTTP + WebSocket JSON-RPC server (`crate::rpc::server`) —
-//!   used by web dashboards and any language with an HTTP stack.
+//!   used by web dashboards and any language with an HTTP stack. Process-local
+//!   VPN descriptor methods are reserved for the C ABI and are rejected here.
 //!
 //! The wire contract is intentionally tiny and format-neutral:
 //!
@@ -157,16 +157,27 @@ fn ok_null() -> HandlerResult {
     Ok(nextjson::Value::Null)
 }
 
-// ---------------------------------------------------------------------------
-// Typed dispatch table (single source of truth for every method)
-// ---------------------------------------------------------------------------
-
-/// Invoke a named API method with a JSON object of named arguments.
-///
-/// This is the only entry point every transport (FFI, HTTP, WebSocket) calls.
-/// Unknown methods and malformed arguments are reported as errors, never
-/// panics.
+/// Dispatch an HTTP or WebSocket request without access to process-local descriptors.
 pub fn dispatch(method: &str, args: &nextjson::Value) -> HandlerResult {
+    dispatch_with_context(method, args, false)
+}
+
+/// Dispatch a call from the in-process C ABI. Process-local descriptor methods
+/// are intentionally available only through this boundary.
+pub(crate) fn dispatch_trusted(method: &str, args: &nextjson::Value) -> HandlerResult {
+    dispatch_with_context(method, args, true)
+}
+
+fn dispatch_with_context(
+    method: &str,
+    args: &nextjson::Value,
+    trusted_process: bool,
+) -> HandlerResult {
+    if !trusted_process
+        && (method.ends_with("_vpn_fd") || method == "set_protect_socket_callback_enabled")
+    {
+        return Err("method is available only through the in-process FFI boundary".into());
+    }
     if !args.is_null() && !args.is_object() {
         return Err("arguments must be an object or null".into());
     }
@@ -178,11 +189,12 @@ pub fn dispatch(method: &str, args: &nextjson::Value) -> HandlerResult {
             ok_null()
         }
 
-        // ---- proxy control (YAML) ----
+        // ---- proxy control ----
         "start_proxy_from_yaml" => {
             let yaml = args.string("yaml_config")?;
             call(api::start_proxy_from_yaml(yaml))
         }
+        "start_proxy_from_toml" => call(api::start_proxy_from_toml(args.string("toml_config")?)),
         "start_proxy_from_file" => {
             let path = args.string("config_path")?;
             call(api::start_proxy_from_file(path))
@@ -192,6 +204,9 @@ pub fn dispatch(method: &str, args: &nextjson::Value) -> HandlerResult {
         "reload_config_from_yaml" => {
             let yaml = args.string("yaml_config")?;
             call(api::reload_config_from_yaml(yaml))
+        }
+        "reload_config_from_toml" => {
+            call(api::reload_config_from_toml(args.string("toml_config")?))
         }
         "reload_config_from_file" => {
             let path = args.string("config_path")?;
@@ -226,6 +241,7 @@ pub fn dispatch(method: &str, args: &nextjson::Value) -> HandlerResult {
         }
         "get_rules" => call(api::get_rules()),
         "get_dns_config" => call(api::get_dns_config()),
+        "get_dns_stats" => value(&api::get_dns_stats()),
         "set_proxy_mode" => {
             let mode = args.i32("mode")?;
             call(api::set_proxy_mode(mode))
@@ -386,7 +402,20 @@ pub fn dispatch(method: &str, args: &nextjson::Value) -> HandlerResult {
             ok_null()
         }
 
-        // ---- VPN fd (Android, legacy) ----
+        // ---- HarmonyOS ----
+        "set_ohos_vpn_fd" => {
+            api::set_ohos_vpn_fd(args.i32("fd")?);
+            ok_null()
+        }
+        "get_ohos_vpn_fd" => value(&api::get_ohos_vpn_fd()),
+        "clear_ohos_vpn_fd" => {
+            api::clear_ohos_vpn_fd();
+            ok_null()
+        }
+        "start_ohos_vpn" => call(api::start_ohos_vpn()),
+        "stop_ohos_vpn" => call(api::stop_ohos_vpn()),
+
+        // ---- Host-supplied VPN descriptors ----
         "set_vpn_fd" => {
             let fd = args.i32("fd")?;
             api::set_vpn_fd(fd);
@@ -434,18 +463,19 @@ pub fn dispatch(method: &str, args: &nextjson::Value) -> HandlerResult {
 /// with a manifest version bump and nothing else to update.
 pub const CORDUIT_API_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Every method accepted by [`dispatch`]. Cross-language hosts use this to
-/// validate their bindings against the running library instead of hard-coding
-/// method lists.
+/// In-process method inventory for native binding discovery. Web clients have
+/// no access to the VPN descriptor and socket-protection methods.
 pub const CORDUIT_METHODS: &[&str] = &[
     // lifecycle
     "init_app",
-    // proxy control (YAML)
+    // proxy control
     "start_proxy_from_yaml",
+    "start_proxy_from_toml",
     "start_proxy_from_file",
     "stop_proxy",
     "is_proxy_running",
     "reload_config_from_yaml",
+    "reload_config_from_toml",
     "reload_config_from_file",
     // dashboard / DTOs
     "get_traffic_stats_dto",
@@ -459,6 +489,7 @@ pub const CORDUIT_METHODS: &[&str] = &[
     "test_all_proxies_latency",
     "get_rules",
     "get_dns_config",
+    "get_dns_stats",
     "set_proxy_mode",
     "get_proxy_mode",
     // TUN / VPN
@@ -515,7 +546,14 @@ pub const CORDUIT_METHODS: &[&str] = &[
     "get_android_proxy_mode",
     "start_android_vpn",
     "stop_android_vpn",
-    // vpn fd (legacy)
+    "set_ios_vpn_fd",
+    "get_ios_vpn_fd",
+    "clear_ios_vpn_fd",
+    "set_ohos_vpn_fd",
+    "get_ohos_vpn_fd",
+    "clear_ohos_vpn_fd",
+    "start_ohos_vpn",
+    "stop_ohos_vpn",
     "set_vpn_fd",
     "clear_vpn_fd",
     "set_protect_socket_callback_enabled",

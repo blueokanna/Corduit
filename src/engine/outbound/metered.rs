@@ -41,6 +41,9 @@ impl OutboundProxy for MeteredOutbound {
     fn server_addr(&self) -> Option<(String, u16)> {
         self.inner.server_addr()
     }
+    fn as_direct(&self) -> Option<&super::DirectOutbound> {
+        self.inner.as_direct()
+    }
     fn supports_udp(&self) -> bool {
         self.inner.supports_udp()
     }

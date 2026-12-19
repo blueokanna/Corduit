@@ -1,27 +1,24 @@
 # 方法参考（Methods Reference）
 
-这张表就是 `rpc::dispatch` 的全部方法——FFI、HTTP、WebSocket 三端共享。参数一律是**命名参数对象**；下面用 `curl` 展示，但同样的 `{method, params}` 在三种前端都一样。
-
-约定：
-- 返回 `data` 一栏写的是成功时的值类型；
-- `params` 省略 = `{}`；
-- 错误统一返回 `{"code":1,"error":"..."}`。
+FFI、HTTP 和 WebSocket 使用相同的方法名和命名参数。以 `_vpn_fd` 结尾的方法及 `set_protect_socket_callback_enabled` 仅允许进程内 FFI 调用。表中 `data` 表示成功时的返回值。无参数时可省略 `params`。调用失败时，响应包含 `code` 和 `error`。
 
 ## 生命周期
 
 | method | params | 返回 data | 说明 |
 |---|---|---|---|
 | `init_app` | — | `null` | 初始化日志/TLS（幂等） |
-| `start_proxy_from_yaml` | `yaml_config: string` | `null` | 从 JSON 字符串启动代理 |
-| `start_proxy_from_file` | `config_path: string` | `null` | 从文件启动 |
+| `start_proxy_from_yaml` | `yaml_config: string` | `null` | 从 YAML 或 JSON 字符串启动 |
+| `start_proxy_from_toml` | `toml_config: string` | `null` | 从 TOML 字符串启动 |
+| `start_proxy_from_file` | `config_path: string` | `null` | 读取 JSON、YAML、TOML 或 `.rbin` 文件 |
 | `stop_proxy` | — | `null` | 停止代理（含引擎按 profile 起的那份外部控制器；未运行时静默返回成功） |
 | `is_proxy_running` | — | `bool` | 是否运行中 |
-| `reload_config_from_yaml` | `yaml_config: string` | `null` | 热重载（接受引擎核心配置写法） |
-| `reload_config_from_file` | `config_path: string` | `null` | 热重载（文件） |
+| `reload_config_from_yaml` | `yaml_config: string` | `null` | 使用完整 YAML 或 JSON 配置重载 |
+| `reload_config_from_toml` | `toml_config: string` | `null` | 使用完整 TOML 配置重载 |
+| `reload_config_from_file` | `config_path: string` | `null` | 文件格式与 `start_proxy_from_file` 一致 |
 
 ```bash
 curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Content-Type: application/json" \
-  -d '{"method":"start_proxy_from_yaml","params":{"yaml_config":"{\"general\":{},\"inbounds\":[],\"outbounds\":[],\"rules\":[]}"}}'
+  -d '{"method":"start_proxy_from_yaml","params":{"yaml_config":"mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n"}}'
 ```
 
 ## 现代引擎 API
@@ -34,7 +31,7 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 | `reload_corduit` | `config_json: string` | `null` | 原子热重载 |
 | `get_corduit_status` | — | `ProxyStatus` | `{running,inbound_count,outbound_count,connection_count,memory_usage,uptime}` |
 | `get_traffic_stats` | — | `TrafficStats` | `{upload,download,upload_speed,download_speed}` |
-| `test_config` | `config_json: string` | `bool` | 只校验不启动 |
+| `test_config` | `config_json: string` | `bool` | 校验 `CorduitConfig`，可读取订阅文件和访问网络，不启动代理入站 |
 | `get_system_info` | — | `SystemInfo` | 平台/CPU/内存 |
 | `get_version` | — | `string` | 版本号 |
 | `get_build_info` | — | `string` | 构建信息 |
@@ -68,10 +65,10 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 
 | method | params | 返回 data | 说明 |
 |---|---|---|---|
-| `test_proxy_latency` | `server: string, port: u16, timeout_ms: u32` | `LatencyTestResult` | `{proxy_name,latency_ms,success,error}` |
+| `test_proxy_latency` | `server: string, port: u16, timeout_ms: u32` | `LatencyTestResult` | 经本地 HTTP 或 mixed 入站测试，`server` 和 `port` 仅标记结果。测指定节点用 `test_outbound_latency` |
 | `test_outbound_latency` | `outbound_name: string, timeout_ms: u32` | `LatencyTestResult` | 按 tag 测 |
 | `test_tcp_connectivity` | `server: string, port: u16, timeout_ms: u32` | `LatencyTestResult` | 纯 TCP 连通 |
-| `test_shadowsocks_latency` | `server,port,password,cipher,timeout_ms` | `LatencyTestResult` | SS 握手延迟 |
+| `test_shadowsocks_latency` | `server,port,password,cipher,timeout_ms` | `LatencyTestResult` | 经指定 Shadowsocks 节点请求 `/generate_204`，收到 HTTP 200–399 才算成功 |
 | `test_proxies_latency` | `proxies: [{server,port}], timeout_ms: u32` | `[LatencyTestResult]` | 批量 |
 | `test_proxy_latency_dto` | `tag, test_url, timeout_ms: u64` | `u64` | 毫秒延迟 |
 | `test_all_proxies_latency` | `test_url, timeout_ms: u64` | `[ProxyLatencyDto]` | 全部节点 |
@@ -86,10 +83,12 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 | method | params | 返回 data | 说明 |
 |---|---|---|---|
 | `get_rules` | — | `[RuleDto]` | `{rule_type,payload,outbound,matched_count}`，`rule_type` 用 profile 的写法（`domain-suffix` / `ip-cidr` / `rule-set`） |
-| `get_dns_config` | — | `DnsConfigDto` | `{enable,listen,enhanced_mode,nameservers,fallback}` |
-| `set_proxy_mode` | `mode: i32` | `null` | `1=global 2=direct 3=rule` |
+| `get_dns_config` | — | `DnsConfigDto` | `enable`、`listen`、`enhanced_mode`、`nameservers`、`fallback`、`nameserver_policy`、`default_nameserver`、`fallback_filter`、`fake_ip_range`、`fake_ip_filter`、`fake_ip_ttl`、`host_count`、`use_hosts`、`cache_size`、`query_budget_ms`、`max_ttl_cap`、`negative_ttl_cap`、`stale_window_secs`。只返回静态映射数量 |
+| `get_dns_stats` | — | `DnsStatsDto` | `{configured,primary,fallback}`，仅统计活动引擎解析器，读取不触发查询。字段与缺省值见 [DNS 排障](Troubleshooting.md#系统能解析节点域名启用-tun-后解析失败) |
+| `set_proxy_mode` | `mode: i32` | `null` | `0` 沿用配置，`1` 全局，`2` 直连，`3` 规则 |
 | `get_proxy_mode` | — | `i32` | 当前模式 |
-| `get_logs` | `lines?: u32` | `[string]` | 最近日志 |
+| `get_logs` | `lines?: u32` | `[string]` | 最近日志，默认最多 100 行 |
+| `clear_logs` | — | `null` | 清空进程日志缓冲区。调用返回后仍可写入新日志 |
 | `set_log_level` | `level: string` | `null` | `silent/error/warning/info/debug`；**运行时真正切换**控制台过滤器（日志缓冲区不受影响）。日志系统未安装时（启动时配了 `silent`，或宿主已自行装好订阅器）返回错误，不假装成功 |
 
 ## TUN / Windows
@@ -99,27 +98,29 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 | `start_tun_mode` | `tun_name,tun_address,tun_netmask` | `null` | Windows |
 | `stop_tun_mode` | — | `null` | Windows |
 | `is_wintun_available` | — | `bool` | Windows |
-| `get_wintun_dll_path` | — | `string` | Windows |
-| `ensure_wintun_dll` | — | `null` | Windows（自动下载） |
-| `enable_tun_mode` | — | `null` | Windows |
-| `enable_tun_mode_with_mode` | `mode: string` | `null` | Windows |
-| `disable_tun_mode` | — | `null` | Windows |
-| `get_tun_status` | — | `TunStatus` | Windows |
-| `set_windows_proxy_mode` | `mode: string` | `null` | Windows（系统代理） |
+| `get_wintun_dll_path` | — | `string?` | Windows |
+| `ensure_wintun_dll` | — | `string` | Windows，返回驱动路径 |
+| `enable_tun_mode` | — | `TunStatus` | Windows、Linux、macOS、iOS、Android。Linux 默认 `global`，其他平台默认 `rule` |
+| `enable_tun_mode_with_mode` | `mode: string` | `TunStatus` | `global`、`rule` 或 `direct`。检查 `enabled` 与 `error` 确认接管结果 |
+| `disable_tun_mode` | — | `TunStatus` | 停止接管并报告清理错误 |
+| `get_tun_status` | — | `TunStatus` | 当前接管状态 |
+| `set_windows_proxy_mode` | `mode: string` | `bool` | 切换内核运行时路由模式，保留已安装的接管路由 |
 | `get_windows_proxy_mode_str` | — | `string` | Windows |
 | `get_windows_tun_stats` | — | 统计对象 | Windows |
 | `list_uwp_loopback` | — | `[UwpLoopbackEntry]` | Windows；`{name,family,exempt}`，由 `Get-AppxPackage` 与 `CheckNetIsolation LoopbackExempt -s` 联表得到 |
 | `set_uwp_loopback` | `family: string, exempt: bool` | `null` | Windows；family 按 `<name>_<13位哈希>` 形状校验后才进命令行（CWE-78），切换需要提权 |
 
-## Android / iOS / VPN fd
+## Android、Apple 平台与 OHOS VPN
 
 | method | params | 返回 data | 平台 |
 |---|---|---|---|
-| `set_android_vpn_fd` / `get_android_vpn_fd` / `clear_android_vpn_fd` | `fd: i32` | — | Android |
-| `set_android_proxy_mode` / `get_android_proxy_mode` | `mode: string` | — | Android |
-| `start_android_vpn` / `stop_android_vpn` | — | — | Android |
-| `set_ios_vpn_fd` / `get_ios_vpn_fd` / `clear_ios_vpn_fd` | `fd: i32` | — | iOS |
-| `set_vpn_fd` / `clear_vpn_fd` | `fd: i32` | — | Android/iOS |
+| `set_android_vpn_fd` / `get_android_vpn_fd` / `clear_android_vpn_fd` | 仅写入时传 `fd: i32` | 读取返回 `i32` | Android |
+| `set_android_proxy_mode` / `get_android_proxy_mode` | 仅写入时传 `mode: string` | 读取返回 `string` | Android |
+| `start_android_vpn` / `stop_android_vpn` | — | `bool` | Android |
+| `set_ios_vpn_fd` / `get_ios_vpn_fd` / `clear_ios_vpn_fd` | 仅写入时传 `fd: i32` | 读取返回 `i32` | iOS、macOS |
+| `set_ohos_vpn_fd` / `get_ohos_vpn_fd` / `clear_ohos_vpn_fd` | 仅写入时传 `fd: i32` | 读取返回 `i32` | OHOS |
+| `start_ohos_vpn` / `stop_ohos_vpn` | — | `bool` | OHOS |
+| `set_vpn_fd` / `clear_vpn_fd` | 仅写入时传 `fd: i32` | `null` | Android、iOS、macOS、OHOS |
 | `set_protect_socket_callback_enabled` | `enabled: bool` | — | Android |
 
 ## 本地 RPC 服务控制
@@ -148,4 +149,4 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 
 ## 运行时发现
 
-不想硬编码方法名？调 `corduit_methods()`（FFI）或在任意传输里请求后自行维护；`CORDUIT_METHODS` 常量在 Rust 侧 `corduit::rpc::CORDUIT_METHODS`。
+进程内可通过 C ABI 的 `corduit_methods()` 或 Rust 的 `corduit::rpc::CORDUIT_METHODS` 获取完整方法列表。HTTP 和 WebSocket 客户端应排除仅限进程内调用的方法。

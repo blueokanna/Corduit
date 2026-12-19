@@ -476,8 +476,8 @@ impl Drop for ConnectionHandle {
 }
 
 // Global tracker instance
-static GLOBAL_TRACKER: once_cell::sync::Lazy<Arc<ConnectionTracker>> =
-    once_cell::sync::Lazy::new(|| Arc::new(ConnectionTracker::new()));
+static GLOBAL_TRACKER: std::sync::LazyLock<Arc<ConnectionTracker>> =
+    std::sync::LazyLock::new(|| Arc::new(ConnectionTracker::new()));
 
 /// Get the global connection tracker
 pub fn global_tracker() -> Arc<ConnectionTracker> {

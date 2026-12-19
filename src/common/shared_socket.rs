@@ -24,6 +24,11 @@ impl SharedTcpStream {
         Self(Arc::new(stream))
     }
 
+    #[cfg(all(feature = "tls13", any(unix, windows)))]
+    pub(crate) fn poll_source(&self) -> crate::common::stream::PollSource {
+        crate::common::stream::PollSource(self.0.clone())
+    }
+
     /// Set `TCP_NODELAY`.
     pub fn set_nodelay(&self, enabled: bool) -> std::io::Result<()> {
         self.0.set_nodelay(enabled)

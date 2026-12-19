@@ -229,8 +229,19 @@ pub fn connect(
     let _ = &options.spider_x; // parsed for compatibility; see the module docs
 
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let wire = |error: std::io::Error| RealityError::Wire(error.to_string());
+    let read = stream
+        .read_timeout()
+        .map_err(wire)?
+        .unwrap_or(HANDSHAKE_TIMEOUT)
+        .min(HANDSHAKE_TIMEOUT);
+    let write = stream
+        .write_timeout()
+        .map_err(wire)?
+        .unwrap_or(WRITE_TIMEOUT)
+        .min(WRITE_TIMEOUT);
+    stream.set_read_timeout(Some(read)).map_err(wire)?;
+    stream.set_write_timeout(Some(write)).map_err(wire)?;
 
     let auth_key: AuthKeySlot = Arc::new(Mutex::new(None));
     let hook = RealityHook {
@@ -270,9 +281,11 @@ pub fn connect(
         other => RealityError::Wire(other.to_string()),
     })?;
 
-    let _ = control.set_read_timeout(Some(RELAY_READ_TIMEOUT));
+    control
+        .set_read_timeout(Some(RELAY_READ_TIMEOUT.min(read)))
+        .map_err(wire)?;
 
-    Ok(Box::new(tls) as BoxStream)
+    Ok(Box::new(tls.with_socket(control)) as BoxStream)
 }
 
 fn unix_now() -> u32 {

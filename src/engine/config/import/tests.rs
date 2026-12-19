@@ -1,0 +1,379 @@
+use super::*;
+
+#[test]
+fn toml_and_binary_preserve_credentials_rules_and_provider_declarations() {
+    let text = r#"
+mixed-port = 17891
+rules = ["RULE-SET,sites,pool", "MATCH,REJECT"]
+[proxy-providers.feed]
+type = 'file'
+path = 'nodes.yaml'
+[rule-providers.sites]
+type = 'file'
+path = 'sites.mrs'
+behavior = 'domain'
+[[proxies]]
+name = 'edge'
+type = 'trojan'
+server = '2001:db8::1'
+port = 443
+password = '0009.#={},'
+network = 'grpc'
+grpcSettings = { serviceName = 'edge' }
+[[proxy-groups]]
+name = 'pool'
+type = 'select'
+proxies = ['edge']
+use = ['feed']
+"#;
+    let profile = Config::import_toml(text).unwrap();
+    let yaml = profile.to_yaml().unwrap();
+    let from_yaml = Config::import_yaml(&yaml).unwrap();
+    assert_eq!(
+        nextjson::to_value(&profile).unwrap(),
+        nextjson::to_value(&from_yaml).unwrap()
+    );
+    let encoded = profile.to_binary().unwrap();
+    let restored = Config::import_binary(&encoded).unwrap();
+    assert_eq!(
+        restored.config.outbounds[0].options["password"].as_str(),
+        Some("0009.#={},")
+    );
+    assert_eq!(restored.config.rules[0].outbound, "pool");
+    assert_eq!(restored.rule_providers[0].name, "sites");
+    assert_eq!(restored.proxy_providers[0].name, "feed");
+    assert_eq!(
+        nextjson::to_string(&profile).unwrap(),
+        nextjson::to_string(&restored).unwrap()
+    );
+    for ext in ["toml", "RBIN"] {
+        let file =
+            std::env::temp_dir().join(format!("corduit-{}.{ext}", getrandom::u64().unwrap()));
+        std::fs::write(
+            &file,
+            if ext == "toml" {
+                text.as_bytes()
+            } else {
+                &encoded
+            },
+        )
+        .unwrap();
+        let decoded = Config::import_file(&file);
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(decoded.unwrap().config.inbounds[0].port, 17891);
+    }
+    assert!(Config::import_binary(&[]).is_err());
+    assert!(Config::import_binary(&encoded[..encoded.len() - 1]).is_err());
+    let mut extra = encoded;
+    extra.push(0);
+    assert!(Config::import_binary(&extra).is_err());
+}
+
+#[test]
+fn toml_preserves_multiline_credentials_and_quoted_host_keys() {
+    let doc = codec::toml(
+        r####"
+        # = ignored [
+        dns = { hosts = { "a.b" = "::1" } }
+        [[proxies]]
+        name = "\u8282\u70b9"
+        password = """
+第一行 # [{
+last \t\u0020""" # trailing spaces are part of the password
+        secret = '''test'''''
+        other = """end""""
+    "####,
+    )
+    .unwrap();
+    assert_eq!(doc["dns"]["hosts"]["a.b"].as_str(), Some("::1"));
+    let node = &doc["proxies"][0];
+    assert_eq!(node["name"].as_str(), Some("节点"));
+    assert_eq!(node["password"].as_str(), Some("第一行 # [{\nlast \t "));
+    assert_eq!(node["secret"].as_str(), Some("test''"));
+    assert_eq!(node["other"].as_str(), Some("end\""));
+}
+
+#[test]
+fn toml_rejects_ambiguous_keys_and_excessive_paths_without_echoing_values() {
+    for s in [
+        "mixed-port = 1\nmixed-port = 2",
+        "mixed-port = 1\ndns = { enable = true, 'enable' = false }",
+        r#"mixed-port = 1
+            dns = { enable = true, "en\u0061ble" = false }"#,
+        "mixed-port = 1\nsecret = sensitive",
+        &format!("[{}x]", "a.".repeat(8192)),
+        &format!("[{}x]\na.b.c = [[1]]", "a.".repeat(44)),
+        "dns = { hosts = { 'a.b' = '::1', \"a.b\" = '::2' } }",
+        &format!("rules = {}{}", "[".repeat(50), "]".repeat(50)),
+    ] {
+        let error = Config::import_toml(s).unwrap_err().to_string();
+        assert!(!error.contains("sensitive"));
+    }
+}
+
+#[test]
+fn imports_clash_settings_nodes_and_rules_and_roundtrips_native_json() {
+    let profile = Config::import_json(r#"{
+        "mixed-port":17890,"port":18080,"socks-port":11080,"allow-lan":false,
+        "tcp-concurrent":true,"mode":"Rule","log-level":"warn","authentication":["user:private:word"],
+        "dns":{"enable":true,"nameserver":["1.1.1.1"],"nameserver-policy":{"+.example.org":"8.8.8.8"},"fake-ip-ttl":25},
+        "hosts":{"internal.test":"192.0.2.4"},
+        "proxies":[{"name":"一","type":"ss","server":"node.example","port":443,"cipher":"aes-128-gcm","password":"private"},
+                   {"name":"二","type":"socks5","server":"127.0.0.1","port":1080}],
+        "proxy-groups":[{"name":"出口","type":"select","proxies":["智能","REJECT"]},
+            {"name":"智能","type":"load-balance","strategy":"smart","urls":["https://example.org/probe"],"proxies":["二","一"]}],
+        "rules":["GEOSITE,cn,出口","IP-CIDR6,2001:db8::/32,REJECT,no-resolve","MATCH,智能"]
+    }"#).unwrap();
+    let c = &profile.config;
+    assert_eq!(c.inbounds.len(), 3);
+    assert_eq!(
+        c.general.authentication.as_ref().unwrap()[0].password,
+        "private:word"
+    );
+    assert!(c.general.tcp_concurrent);
+    assert_eq!(c.dns.nameservers, ["1.1.1.1"]);
+    assert_eq!(c.dns.fake_ip_ttl, 25);
+    assert_eq!(c.dns.nameserver_policy["+.example.org"], ["8.8.8.8"]);
+    assert_eq!(c.dns.hosts["internal.test"], "192.0.2.4");
+    assert_eq!(c.outbounds[0].options["password"].as_str(), Some("private"));
+    assert_eq!(
+        c.outbounds[3].group_list("outbounds").unwrap(),
+        ["二", "一"]
+    );
+    assert_eq!(c.outbounds[3].options["strategy"].as_str(), Some("smart"));
+    assert_eq!(c.rules[0].rule_type, RuleType::Geosite);
+    assert_eq!(c.rules[0].outbound, "出口");
+    assert!(c.rules[1].no_resolve);
+    assert_eq!(c.rules[2].outbound, "智能");
+    assert!(!format!("{profile:?}").contains("private"));
+    let json = nextjson::to_string(&profile).unwrap();
+    let again = import_config_json(&json).unwrap();
+    assert_eq!(nextjson::to_string(&again).unwrap(), json);
+}
+
+#[test]
+fn geosite_overrides_are_explicit_recursive_and_restricted_to_domain_sets() {
+    let raw = r#"{"rule-providers":{"local":{"type":"file","path":"domains.mrs","behavior":"domain"}},
+        "geosite-providers":{"work":"local"},
+        "rules":["NOT,((GEOSITE,work)),REJECT","GEOSITE,local,DIRECT","MATCH,REJECT"]}"#;
+    let profile = Config::import_json(raw).unwrap();
+    let rules = &profile.config.rules;
+    assert_eq!(rules[0].rules[0]["type"].as_str(), Some("rule-set"));
+    assert_eq!(rules[0].rules[0]["payload"].as_str(), Some("local"));
+    assert_eq!(rules[1].rule_type, RuleType::Geosite);
+    Config::import_json(&nextjson::to_string(&profile).unwrap()).unwrap();
+    for invalid in [
+        raw.replace("\"work\":\"local\"", "\"work\":\"missing\""),
+        raw.replace("\"domain\"", "\"ipcidr\""),
+    ] {
+        assert!(Config::import_json(&invalid).is_err());
+    }
+}
+
+#[test]
+fn provider_only_groups_and_nested_rules_stay_offline() {
+    let raw = r#"{"proxy-providers":{"feed":{"type":"http","url":"https://unreachable.invalid/feed?key=private","health-check":{"enable":false}}},
+        "rule-providers":{"sites":{"type":"file","path":"does-not-exist.mrs","behavior":"domain"}},
+        "proxy-groups":[{"name":"group","type":"select","use":["feed"]}],
+        "rules":["AND,((RULE-SET,sites),(NOT,((GEOSITE,cn)))),group","MATCH,REJECT"]}"#;
+    let profile = Config::import_json(raw).unwrap();
+    assert!(!profile.proxy_providers[0].health_check.enable);
+    let json = nextjson::to_string(&profile).unwrap();
+    let mut native = Config::import_json(&json).unwrap();
+    native.rule_providers.clear();
+    assert!(
+        native
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("rules[0].rules[0]")
+    );
+    for (from, to, expected) in [
+        (
+            "\"use\":[\"feed\"]",
+            "\"use\":[\"feed\"],\"proxies\":[\"missing\"]",
+            "proxy-groups[0].proxies[0]",
+        ),
+        ("https://", "http://", "proxy-providers[0].url"),
+        (
+            "\"use\":[\"feed\"]",
+            "\"use\":[\"bad\"]",
+            "proxy-groups[0].use[0]",
+        ),
+    ] {
+        let err = Config::import_json(&raw.replace(from, to)).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(!format!("{err:?}").contains("private"));
+    }
+}
+
+#[test]
+fn bad_entries_fail_the_whole_profile_with_their_source_location() {
+    for (raw, path) in [
+        (
+            r#"{"proxies":[{"type":"http","name":"n","server":"host","port":443},{"type":"unknown","password":"private"}]}"#,
+            "proxies[1].type",
+        ),
+        (
+            r#"{"proxies":[{"type":"http","name":"n","server":"host","port":443,"dialer-proxy":"x"}]}"#,
+            "proxies[0].dialer-proxy",
+        ),
+        (
+            r#"{"proxies":[],"rules":["GEOSITE,cn,DIRECT","MATCH,missing"]}"#,
+            "rules[1].outbound",
+        ),
+        (
+            r#"{"proxies":[],"rules":["BAD,foo,DIRECT"]}"#,
+            "rules[0].type",
+        ),
+        (
+            r#"{"proxies":[],"rules":["RULE-SET,cn,DIRECT"]}"#,
+            "rules[0].payload",
+        ),
+        (
+            r#"{"proxy-groups":[{"type":"select","name":"loop","proxies":["loop"]}]}"#,
+            "proxy-groups[0]",
+        ),
+        (
+            r#"{"proxies":[],"dns":{"nameserver":["udp://"]}}"#,
+            "dns.nameservers[0]",
+        ),
+        (
+            r#"{"proxies":[],"dns":{"nameserver":[],"nameservers":[]}}"#,
+            "dns.nameserver",
+        ),
+        (
+            r#"{"proxies":[],"dns":{"nameserver-policy":{"+.node.test":["1.1.1.1","https://dns.test:abc/?token=private"]}}}"#,
+            "dns.nameserver-policy['+.node.test'][1]",
+        ),
+        (
+            r#"{"proxies":[],"dns":{"default-nameserver":["https://dns.test/private"]}}"#,
+            "dns.default-nameserver[0]",
+        ),
+        (r#"{"proxies":[],"tun":{"enable":true}}"#, "$.tun"),
+        (r#"{"proxies":[],"pr\u006fxies":[]}"#, "$"),
+        (r#"{"outbounds":[],"proxies":[]}"#, "$.proxies"),
+        (r#"{"general":{"mode":"rule","typo":true}}"#, "general.typo"),
+        (
+            r#"{"outbounds":[{"type":"vless","tag":"node","port":443,"server":"host","uuid":"private"}],"inbounds":[{"tag":"in","type":"mixed","port":7890}]}"#,
+            "outbounds[0]",
+        ),
+    ] {
+        let err = Config::import_json(raw).unwrap_err();
+        assert!(err.to_string().contains(path), "{err}");
+        assert!(!format!("{err:?}").contains("private"));
+    }
+}
+
+#[test]
+fn malformed_rules_cannot_turn_into_catchalls() {
+    for rule in [
+        "MATCH,DIRECT,extra",
+        "DOMAIN,foo,DIRECT,no-resolve",
+        "IP-CIDR,invalid,DIRECT",
+        "DST-PORT,20-10,DIRECT",
+        "GEOIP,cn,DIRECT,extra",
+        "NOT,((DOMAIN,a),(DOMAIN,b)),DIRECT",
+        "OR,((UNKNOWN,a)),DIRECT",
+        "DOMAIN-REGEX,[,DIRECT",
+        "DOMAIN-REGEX,(?x)foo# {,DIRECT,REJECT",
+        "DOMAIN-REGEX,(?x)foo# {1,extra},DIRECT",
+        "NETWORK,bad,DIRECT",
+    ] {
+        assert!(parse_clash_rule(rule).is_err(), "{rule}");
+    }
+}
+
+#[test]
+fn shared_transports_validate_tls_aliases_and_nested_options() {
+    for identity in [
+        r#""type":"vmess","uuid":"11111111-2222-4333-8444-555555555555","tls":true"#,
+        r#""type":"trojan","password":"private""#,
+    ] {
+        let profile = |opts: &str| {
+            format!(
+                r#"{{"proxies":[{{"name":"edge","server":"[2001:db8::3]","port":443,{identity},{opts}}}],"rules":["MATCH,edge"]}}"#
+            )
+        };
+        for opts in [
+            r#""network":"xhttp","xhttpSettings":{"mode":"stream-up","extra":{"noGRPCHeader":true}}"#,
+            r#""network":"grpc","grpcSettings":{"serviceName":"rpc","multiMode":true}"#,
+            r#""network":"ws","wsSettings":{"host":"test.example","path":"/ws"}"#,
+            r#""transport":{"type":"xhttp","mode":"packet-up","scMaxEachPostBytes":1024}"#,
+        ] {
+            let imported = Config::import_json(&profile(opts)).unwrap();
+            Config::import_json(&nextjson::to_string(&imported).unwrap()).unwrap();
+        }
+        for opts in [
+            r#""network":"xhttp","xhttp-opts":{},"xhttpSettings":{}"#,
+            r#""network":"grpc","alpn":["http/1.1"]"#,
+            r#""network":"xhttp","xhttp-opts":{"extra":{"downloadSettings":{}}}"#,
+            r#""network":"xhttp","xhttp-opts":{"xPaddingBytes":1,"extra":{"xPaddingBytes":2}}"#,
+            r#""network":"xhttp","xhttp-opts":{"mode":"packet-up","extra":{"noGRPCHeader":true}}"#,
+            r#""network":"ws","ws-opts":{"headers":{"Connection":"close"}}"#,
+            r#""network":"grpc","sni":"a.example","servername":"b.example""#,
+            r#""network":"grpc","security":"unknown""#,
+            r#""network":"grpc","skip-cert-verify":"true""#,
+        ] {
+            let error = Config::import_json(&profile(opts)).unwrap_err();
+            assert!(!error.to_string().contains("private"));
+        }
+    }
+}
+
+#[test]
+fn vless_transports_survive_import() {
+    for options in [
+        r#""network":"xhttp","xhttp-opts":{"path":"/x","mode":"packet-up"}"#,
+        r#""network":"grpc","grpc-opts":{"grpc-service-name":"edge.rpc","grpc-mode":"multi"}"#,
+        r#""transport":{"type":"xhttp","path":"/x","mode":"stream-one"}"#,
+        r#""network":"ws","ws-opts":{"path":"/ws","headers":{"Host":"edge.test"}}"#,
+    ] {
+        let raw = format!(
+            r#"{{"proxies":[{{"name":"node","type":"vless","server":"node.test","port":443,"uuid":"11111111-2222-4333-8444-555555555555",{options}}}],"rules":["MATCH,node"]}}"#
+        );
+        let imported = Config::import_json(&raw).unwrap();
+        let node = &imported.config.outbounds[0];
+        assert_eq!(
+            node.options.len(),
+            if options.starts_with("\"transport") {
+                2
+            } else {
+                3
+            }
+        );
+        imported.validate().unwrap();
+    }
+}
+
+#[test]
+fn clash_reality_options_require_a_supported_unambiguous_identity() {
+    let raw = r#"{"proxies":[{"name":"node","type":"vless","server":"node.test","port":443,"uuid":"11111111-2222-4333-8444-555555555555","client-fingerprint":"chrome","reality-opts":{"public-key":"09c0c222c6bad1f39d638b25d3c81d69624241e5331101cf59c8baf5f24ee153","short-id":"0011"}}],"rules":["MATCH,node"]}"#;
+    let result = Config::import_json(raw);
+    #[cfg(feature = "reality")]
+    {
+        let profile = result.unwrap();
+        let options = &profile.config.outbounds[0].options;
+        assert_eq!(options["security"].as_str(), Some("reality"));
+        assert_eq!(options["short-id"].as_str(), Some("0011"));
+        assert_eq!(options["fingerprint"].as_str(), Some("chrome"));
+    }
+    #[cfg(not(feature = "reality"))]
+    assert!(result.is_err());
+    for conflict in [
+        r#""security":"tls""#,
+        r#""fingerprint":"off""#,
+        r#""short-id":"ff""#,
+    ] {
+        let ambiguous = raw.replace(r#""port":443"#, &format!(r#""port":443,{conflict}"#));
+        assert!(Config::import_json(&ambiguous).is_err());
+    }
+}
+
+#[test]
+fn vless_validation_reports_only_the_tag() {
+    let profile: Config = nextjson::from_str(r#"{"inbounds":[{"type":"mixed","port":7890,"tag":"in"}],"outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"vless","tag":"edge","server":"example.org","port":443,"uuid":"not-for-logs"}]}"#).unwrap();
+    let error = validator::ConfigValidator::validate_with_providers(&profile, &[]).unwrap_err();
+    assert!(error.to_string().contains("edge"));
+    assert!(!format!("{error:?}").contains("not-for-logs"));
+}

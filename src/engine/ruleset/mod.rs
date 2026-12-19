@@ -21,6 +21,7 @@
 
 pub mod mrs;
 pub mod reader;
+pub(super) mod source;
 pub mod srs;
 pub mod succinct;
 pub mod zstd;
@@ -56,7 +57,7 @@ pub const MAX_RULE_SET_REGEXES: usize = 1 << 12;
 /// Most domain keywords one rule set may carry.
 ///
 /// Keyword matching is a substring scan per keyword per connection, so an
-/// unbounded keyw  ord list would turn every connection into a linear search over
+/// unbounded keyword list would turn every connection into a linear search over
 /// the whole list — a slow-down an attacker can ship inside a rule set.
 pub const MAX_RULE_SET_KEYWORDS: usize = 1 << 16;
 
@@ -65,6 +66,49 @@ pub const MAX_RULE_SET_KEYWORDS: usize = 1 << 16;
 /// `regex` grows a program until a limit is hit; stating the limit here keeps a
 /// crafted pattern from choosing a much larger one.
 pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+pub(super) const MAX_LOGICAL_DEPTH: usize = 100;
+
+#[derive(Default)]
+pub(super) struct RuleBudget {
+    entries: usize,
+    regexes: usize,
+    keywords: usize,
+}
+
+impl RuleBudget {
+    pub(super) fn spend_entries(&mut self, count: usize) -> Result<()> {
+        Self::spend(&mut self.entries, count, MAX_RULE_SET_ENTRIES, "entries")
+    }
+
+    pub(super) fn spend_regexes(&mut self, count: usize) -> Result<()> {
+        Self::spend(
+            &mut self.regexes,
+            count,
+            MAX_RULE_SET_REGEXES,
+            "regular expressions",
+        )
+    }
+
+    pub(super) fn spend_keywords(&mut self, count: usize) -> Result<()> {
+        Self::spend(
+            &mut self.keywords,
+            count,
+            MAX_RULE_SET_KEYWORDS,
+            "domain keywords",
+        )
+    }
+
+    fn spend(total: &mut usize, count: usize, limit: usize, kind: &str) -> Result<()> {
+        *total = total.saturating_add(count);
+        if *total > limit {
+            return Err(Error::config(format!(
+                "Rule set declares more than {limit} {kind}"
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Which family a payload belongs to.
 ///
@@ -94,13 +138,6 @@ crate::impl_config_enum!(Format {
 
 /// Magic that starts a sing-box binary rule set: `SRS`.
 const SRS_MAGIC: [u8; 3] = [0x53, 0x52, 0x53];
-/// Magic that starts a zstd frame, which is all an `.mrs` file shows before it is
-/// decompressed: the container's own magic is inside the compressed stream.
-///
-/// Declared here rather than in the decoder so that *recognising* the format does
-/// not depend on the feature that can decode it: a build without `mrs` still
-/// names what it was handed instead of calling it text.
-const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// Trailer every MaxMind DB ends with.
 const MMDB_TRAILER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 
@@ -114,7 +151,7 @@ pub fn detect(bytes: &[u8]) -> Format {
     if bytes.len() >= 4 && bytes[..3] == SRS_MAGIC {
         return Format::Srs;
     }
-    if bytes.len() >= 4 && bytes[..4] == ZSTD_MAGIC {
+    if zstd::starts_with_frame(bytes) {
         // A zstd payload that is not an MRS is refused by the decoder, with the
         // missing inner magic named. Keying on the frame magic is the only way to
         // see this format at all.
@@ -239,7 +276,7 @@ pub enum LogicalMode {
 }
 
 /// One rule from a rule set, in the form matching uses.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct HeadlessRule {
     /// Transports the rule applies to; empty means either.
     pub network: Vec<Transport>,
@@ -257,6 +294,8 @@ pub struct HeadlessRule {
     pub domain_regexes: Vec<Regex>,
     /// Destination addresses.
     pub ip_cidr: Option<super::geo::ipset::IpRangeSet>,
+    /// Whether this CIDR can use existing addresses without requesting DNS.
+    pub ip_cidr_no_resolve: bool,
     /// Source addresses.
     pub src_ip_cidr: Option<super::geo::ipset::IpRangeSet>,
     /// Destination ports, as inclusive ranges.
@@ -265,6 +304,8 @@ pub struct HeadlessRule {
     pub src_ports: Vec<(u16, u16)>,
     /// Executable names.
     pub process_names: Vec<Box<str>>,
+    /// Regular expressions over the executable name.
+    pub process_name_regexes: Vec<Regex>,
     /// Executable paths.
     pub process_paths: Vec<Box<str>>,
     /// Regular expressions over the executable path.
@@ -288,7 +329,7 @@ impl HeadlessRule {
         matched != self.invert
     }
 
-    /// Whether every condition this rule carries holds.
+    /// Whether every condition group this rule carries matches.
     ///
     /// Conditions a rule does not carry never constrain it, which is why each one
     /// is guarded by its own emptiness check rather than defaulting to `true`.
@@ -297,35 +338,12 @@ impl HeadlessRule {
             return false;
         }
 
-        if let Some(domains) = &self.domains
-            && !input.domain.is_some_and(|domain| domains.matches(domain))
-        {
-            return false;
-        }
-        if !self.domain_keywords.is_empty()
-            && !input.domain.is_some_and(|domain| {
-                self.domain_keywords
-                    .iter()
-                    .any(|keyword| contains_ignore_ascii_case(domain, keyword))
-            })
-        {
-            return false;
-        }
-        if !self.domain_regexes.is_empty()
-            && !input.domain.is_some_and(|domain| {
-                self.domain_regexes
-                    .iter()
-                    .any(|regex| regex.is_match(domain))
-            })
-        {
-            return false;
-        }
-
-        if let Some(networks) = &self.ip_cidr
-            && !input
-                .dst_candidates()
-                .any(|address| networks.contains(address))
-        {
+        // Sing-box groups destination domains and IP CIDRs as alternatives.
+        let has_destination = self.domains.is_some()
+            || !self.domain_keywords.is_empty()
+            || !self.domain_regexes.is_empty()
+            || self.ip_cidr.is_some();
+        if has_destination && !self.destination_matches(input) {
             return false;
         }
         if let Some(networks) = &self.src_ip_cidr
@@ -360,6 +378,17 @@ impl HeadlessRule {
         {
             return false;
         }
+        if !self.process_name_regexes.is_empty() {
+            let name = input.process_name.unwrap_or_default();
+            let basename = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            if !self
+                .process_name_regexes
+                .iter()
+                .any(|regex| regex.is_match(basename))
+            {
+                return false;
+            }
+        }
         if !self.process_paths.is_empty()
             && !input.process_path.is_some_and(|path| {
                 self.process_paths
@@ -382,13 +411,36 @@ impl HeadlessRule {
         true
     }
 
+    fn destination_matches(&self, input: &RuleSetInput<'_>) -> bool {
+        let matched_domain_set = self.domains.as_ref().is_some_and(|domains| match domains {
+            DomainCondition::Glob(_) => domains.matches(input.domain.unwrap_or_default()),
+            _ => input.domain.is_some_and(|domain| domains.matches(domain)),
+        });
+        matched_domain_set
+            || input.domain.is_some_and(|domain| {
+                let domain = domain.trim_end_matches('.');
+                self.domain_keywords
+                    .iter()
+                    .any(|keyword| contains_ignore_ascii_case(domain, keyword))
+                    || self
+                        .domain_regexes
+                        .iter()
+                        .any(|regex| regex.is_match(domain))
+            })
+            || self.ip_cidr.as_ref().is_some_and(|networks| {
+                input
+                    .dst_candidates()
+                    .any(|address| networks.contains(address))
+            })
+    }
+
     /// Whether this rule, or any rule inside it, needs the destination address.
     ///
     /// The router asks before paying for a DNS lookup: a set of domain patterns
     /// must not trigger one, and a set holding address ranges cannot decide
     /// without it.
     pub fn wants_dst_ip(&self) -> bool {
-        if self.ip_cidr.is_some() {
+        if self.ip_cidr.is_some() && !self.ip_cidr_no_resolve {
             return true;
         }
         match &self.logical {
@@ -410,6 +462,7 @@ impl HeadlessRule {
             + self.ports.len()
             + self.src_ports.len()
             + self.process_names.len()
+            + self.process_name_regexes.len()
             + self.process_paths.len()
             + self.process_path_regexes.len()
             + usize::from(!self.network.is_empty())
@@ -498,23 +551,30 @@ pub fn parse_port_ranges<S: AsRef<str>>(
             if piece.is_empty() {
                 continue;
             }
-            let (start, end) = match piece.split_once(['-', ':', '/']) {
-                Some((start, end)) if !start.trim().is_empty() && !end.trim().is_empty() => {
-                    (start.trim(), end.trim())
-                }
-                Some(_) => {
-                    return Err(Error::config(format!(
-                        "Rule set port range '{piece}' is missing a bound"
-                    )));
-                }
-                None => (piece, piece),
+            let parse = |bound: &str| {
+                bound
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| Error::config(format!("Rule set port '{bound}' is not a port")))
             };
-            let start: u16 = start
-                .parse()
-                .map_err(|_| Error::config(format!("Rule set port '{start}' is not a port")))?;
-            let end: u16 = end
-                .parse()
-                .map_err(|_| Error::config(format!("Rule set port '{end}' is not a port")))?;
+            let (start, end) = if let Some((start, end)) = piece.split_once(':') {
+                let start = if start.trim().is_empty() {
+                    0
+                } else {
+                    parse(start)?
+                };
+                let end = if end.trim().is_empty() {
+                    u16::MAX
+                } else {
+                    parse(end)?
+                };
+                (start, end)
+            } else if let Some((start, end)) = piece.split_once(['-', '/']) {
+                (parse(start)?, parse(end)?)
+            } else {
+                let port = parse(piece)?;
+                (port, port)
+            };
             if start > end {
                 return Err(Error::config(format!(
                     "Rule set port range '{piece}' is inverted"
@@ -557,6 +617,19 @@ pub fn process_name_matches(pattern: &str, process: &str) -> bool {
         .eq_ignore_ascii_case(pattern)
 }
 
+pub(super) fn lowercase_mihomo_hostname(hostname: &str) -> std::borrow::Cow<'_, str> {
+    if hostname.is_ascii() && !hostname.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return std::borrow::Cow::Borrowed(hostname);
+    }
+    // Go's strings.ToLower maps each rune independently to one rune.
+    std::borrow::Cow::Owned(
+        hostname
+            .chars()
+            .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+            .collect(),
+    )
+}
+
 /// A domain condition in the encoding its file used.
 #[derive(Debug, Clone)]
 pub enum DomainCondition {
@@ -564,6 +637,8 @@ pub enum DomainCondition {
     Marked(DomainMatcher),
     /// Exact, suffix and wildcard entries in the encoding `.mrs` ships.
     Wildcard(SuccinctSet),
+    /// A Mihomo classical wildcard over the whole hostname.
+    Glob(regex::bytes::Regex),
 }
 
 impl DomainCondition {
@@ -572,6 +647,7 @@ impl DomainCondition {
         match self {
             Self::Marked(matcher) => matcher.matches(domain),
             Self::Wildcard(set) => set.has_wildcards(domain),
+            Self::Glob(regex) => regex.is_match(lowercase_mihomo_hostname(domain).as_bytes()),
         }
     }
 
@@ -580,6 +656,7 @@ impl DomainCondition {
         match self {
             Self::Marked(matcher) => matcher.is_empty(),
             Self::Wildcard(set) => set.is_empty(),
+            Self::Glob(_) => false,
         }
     }
 
@@ -588,6 +665,7 @@ impl DomainCondition {
         match self {
             Self::Marked(matcher) => matcher.len(),
             Self::Wildcard(set) => set.len(),
+            Self::Glob(_) => 1,
         }
     }
 }

@@ -1,3 +1,4 @@
+use super::transport::{self, Transport};
 use crate::common::stream::BoxStream;
 use crate::crypto::codec::hex_encode;
 use crate::crypto::digest::Digest;
@@ -6,7 +7,6 @@ use crate::engine::config::OutboundConfig;
 use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
-use crate::engine::tls::{ClientConfig, TlsConnector};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ pub struct TrojanOutbound {
     config: OutboundConfig,
     server: String,
     port: u16,
+    transport: Transport,
     password_hash: [u8; 56],
     sni: String,
     skip_cert_verify: bool,
@@ -34,13 +35,16 @@ pub struct TrojanOutbound {
 
 impl TrojanOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .clone()
-            .ok_or_else(|| Error::config("Missing server address for Trojan"))?;
+        let server = transport::server_name(
+            config
+                .server
+                .as_deref()
+                .ok_or_else(|| Error::config("Missing server address for Trojan"))?,
+        )?;
 
         let port = config
             .port
+            .filter(|p| *p != 0)
             .ok_or_else(|| Error::config("Missing port for Trojan"))?;
 
         let password = config
@@ -54,36 +58,15 @@ impl TrojanOutbound {
             return Err(Error::config("Missing password for Trojan"));
         }
 
-        let sni = config
-            .options
-            .get("sni")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| server.clone());
+        if !transport::flag(&config, "tls", true)? {
+            return Err(Error::config("Trojan requires TLS"));
+        }
+        let (sni, skip_cert_verify, reality) = transport::tls_settings(&config, true)?;
+        let sni = sni.unwrap_or_else(|| server.clone());
+        let transport = Transport::parse(&config, &sni, reality)?;
+        let alpn = transport.alpn(&config)?;
 
-        let skip_cert_verify = config
-            .options
-            .get("skip-cert-verify")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let alpn = config
-            .options
-            .get("alpn")
-            .and_then(|v| v.as_array())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["h2".to_string(), "http/1.1".to_string()]);
-
-        // Default UDP to true to support QUIC and other UDP protocols
-        let udp_enabled = config
-            .options
-            .get("udp")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let udp_enabled = transport::flag(&config, "udp", true)?;
 
         let password_hash = compute_password_hash(&password);
 
@@ -93,6 +76,7 @@ impl TrojanOutbound {
             config,
             server,
             port,
+            transport,
             password_hash,
             sni,
             skip_cert_verify,
@@ -102,52 +86,15 @@ impl TrojanOutbound {
         })
     }
 
-    fn create_tls_connector(&self) -> Result<TlsConnector> {
-        let config = ClientConfig {
-            server_name: Some(self.sni.clone()),
-            alpn: self.alpn.clone(),
+    fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
+        let tls = Some(transport::TlsOptions {
+            sni: &self.sni,
+            alpn: &self.alpn,
             skip_cert_verify: self.skip_cert_verify,
-            enable_sni: true,
-        };
-        TlsConnector::new(config).map_err(|e| Error::Tls {
-            message: format!("Failed to create Trojan TLS connector: {e}"),
-            source: None,
-        })
-    }
-
-    fn connect_tls(&self) -> Result<BoxStream> {
-        let addr = format!("{}:{}", self.server, self.port);
-        let stream =
-            crate::common::socket::connect_host(&self.server, self.port, Duration::from_secs(30))
-                .map_err(|e| {
-                Error::network(format!(
-                    "Failed to connect to Trojan server {}: {}",
-                    addr, e
-                ))
-            })?;
-
-        let connector = self.create_tls_connector()?;
-        let tls_stream = if self.advanced.is_empty() {
-            connector
-                .connect(stream, &self.sni)
-                .map_err(|e| Error::network(format!("TLS handshake failed: {}", e)))?
-        } else {
-            crate::engine::tls::connect_advanced_tls(
-                stream,
-                &self.sni,
-                &self.alpn,
-                self.skip_cert_verify,
-                &self.advanced,
-            )?
-        };
-
-        tracing::debug!(
-            "Trojan TLS connection established to {} (SNI: {})",
-            addr,
-            self.sni
-        );
-
-        Ok(tls_stream)
+            advanced: &self.advanced,
+        });
+        self.transport
+            .connect(&self.server, self.port, tls, timeout)
     }
 
     fn handshake<S: Read + Write + ?Sized>(
@@ -190,7 +137,7 @@ impl TrojanOutbound {
             ));
         }
 
-        let mut tls_stream = self.connect_tls()?;
+        let mut tls_stream = self.connect_transport(Duration::from_secs(30))?;
 
         self.handshake(&mut tls_stream, target, TrojanCommand::UdpAssociate)?;
 
@@ -198,7 +145,7 @@ impl TrojanOutbound {
         tls_stream
             .write_all(&udp_packet)
             .map_err(|e| Error::network(format!("Failed to send UDP packet: {}", e)))?;
-        tls_stream.flush().ok();
+        tls_stream.flush()?;
 
         tracing::debug!(
             "Trojan UDP: sent {} bytes to {} via {}:{}",
@@ -224,7 +171,7 @@ impl TrojanOutbound {
 
 impl OutboundProxy for TrojanOutbound {
     fn connect(&self) -> Result<()> {
-        let _tls_stream = self.connect_tls()?;
+        let _tls_stream = self.connect_transport(Duration::from_secs(30))?;
         tracing::info!(
             "Trojan outbound '{}' can reach {}:{}",
             self.config.tag,
@@ -259,57 +206,16 @@ impl OutboundProxy for TrojanOutbound {
         self.relay_udp(target, data)
     }
 
-    fn test_http_latency(
-        &self,
-        test_url: &str,
-        timeout: std::time::Duration,
-    ) -> Result<std::time::Duration> {
-        use std::time::Instant;
-
-        let url = crate::common::url::Url::parse(test_url)
-            .map_err(|e| Error::config(format!("Invalid test URL: {}", e)))?;
-
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::config("Test URL has no host"))?
-            .to_string();
-        let url_port = url
-            .port()
-            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-        let path = if url.path().is_empty() {
-            "/"
-        } else {
-            url.path()
+    fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
+        let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
+        let target = match probe.url.host.parse() {
+            Ok(ip) => TargetAddr::Ip(std::net::SocketAddr::new(ip, probe.url.port)),
+            Err(_) => TargetAddr::Domain(probe.url.host.clone(), probe.url.port),
         };
-
-        let start = Instant::now();
-
-        let mut tls_stream = self.connect_tls()?;
-
-        let target = TargetAddr::Domain(host.clone(), url_port);
-        self.handshake(&mut tls_stream, &target, TrojanCommand::Connect)?;
-
-        let http_request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: Corduit/1.0\r\n\r\n",
-            path, host
-        );
-
-        tls_stream
-            .write_all(http_request.as_bytes())
-            .map_err(|e| Error::network(format!("Failed to send HTTP request: {}", e)))?;
-
-        // Bounded response read: retry transient timeouts up to the deadline.
-        let deadline = Instant::now() + timeout;
-        let response = read_http_response(&mut tls_stream, deadline)
-            .map_err(|e| Error::network(format!("Failed to read response: {}", e)))?;
-
-        if response.starts_with("HTTP/") {
-            let elapsed = start.elapsed();
-            tracing::info!("Trojan latency test success: {}ms", elapsed.as_millis());
-            Ok(elapsed)
-        } else {
-            Err(Error::network("Invalid HTTP response"))
-        }
+        let stream = probe.bound_stream(self.connect_transport(probe.remaining()?)?);
+        let mut stream = stream;
+        self.handshake(&mut stream, &target, TrojanCommand::Connect)?;
+        probe.finish_stream(stream)
     }
 
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
@@ -322,7 +228,7 @@ impl OutboundProxy for TrojanOutbound {
         target: TargetAddr,
         connection: Option<Arc<TrackedConnection>>,
     ) -> Result<()> {
-        let tls_stream = self.connect_tls()?;
+        let tls_stream = self.connect_transport(Duration::from_secs(30))?;
 
         let mut tls_stream = tls_stream;
         self.handshake(&mut tls_stream, &target, TrojanCommand::Connect)?;
@@ -483,38 +389,6 @@ fn read_exact_deadline(
         }
     }
     Ok(())
-}
-
-/// Read the first HTTP response chunk within `deadline`, returning it as
-/// UTF-8 lossy text (used by the latency test).
-fn read_http_response(stream: &mut dyn Read, deadline: Instant) -> std::io::Result<String> {
-    let mut response = vec![0u8; 1024];
-    let mut pos = 0usize;
-    while pos < response.len() {
-        match stream.read(&mut response[pos..]) {
-            Ok(0) => break,
-            Ok(n) => pos += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if pos > 0 {
-                    // Already have data; treat a stall as end-of-chunk.
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "read timed out",
-                    ));
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(String::from_utf8_lossy(&response[..pos]).into_owned())
 }
 
 #[cfg(test)]

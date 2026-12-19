@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use courierust::courierust_bytes::Bytes;
 use courierust::courierust_error::ErrorKind as CourierKind;
 use courierust::courierust_io::{BufReader, Read as CRead, Write as CWrite};
 use courierust::courierust_ws::handshake::{accept_key, generate_key, is_token};
@@ -126,7 +127,7 @@ pub struct WebSocket<S: SyncStream> {
     stream: Arc<Mutex<S>>,
     session: Mutex<Session<SharedIo<S>, StreamSink<SharedIo<S>>>>,
     /// Payload bytes of the current message not yet handed to the caller.
-    pending: Vec<u8>,
+    pending: Bytes,
     pending_pos: usize,
     close_sent: AtomicBool,
 }
@@ -140,16 +141,26 @@ impl<S: SyncStream> WebSocket<S> {
     /// validated (token name, no CR/LF in the value) and may not override
     /// the handshake's own headers.
     pub fn connect(
-        mut stream: S,
+        stream: S,
         host: &str,
         path: &str,
         headers: &HashMap<String, String>,
     ) -> io::Result<Self> {
+        Self::connect_with_timeout(stream, host, path, headers, HANDSHAKE_TIMEOUT)
+    }
+
+    pub(crate) fn connect_with_timeout(
+        mut stream: S,
+        host: &str,
+        path: &str,
+        headers: &HashMap<String, String>,
+        budget: Duration,
+    ) -> io::Result<Self> {
         validate_host(host)?;
         validate_path(path)?;
-
-        if stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).is_err()
-            || stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).is_err()
+        let timeout = budget.min(HANDSHAKE_TIMEOUT);
+        if stream.set_read_timeout(Some(timeout)).is_err()
+            || stream.set_write_timeout(Some(timeout)).is_err()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -234,7 +245,7 @@ impl<S: SyncStream> WebSocket<S> {
         Self {
             stream,
             session: Mutex::new(session),
-            pending: Vec::new(),
+            pending: Bytes::new(),
             pending_pos: 0,
             close_sent: AtomicBool::new(false),
         }
@@ -248,35 +259,28 @@ impl<S: SyncStream> WebSocket<S> {
     /// retained, so the next call resumes exactly where this one stopped.
     pub fn read_message(&mut self) -> io::Result<Message> {
         loop {
-            let event = {
-                let mut session = self
-                    .session
-                    .lock()
-                    .map_err(|_| io::Error::other("websocket: session lock poisoned"))?;
-                match session.poll_message() {
-                    Ok(Some(event)) => {
-                        if !matches!(event, Event::Text(_) | Event::Binary(_)) {
-                            let _ = session.flush();
-                        }
-                        Some(event)
-                    }
-                    Ok(None) => None,
-                    Err(e) => return Err(session_error(e)),
-                }
-            };
-            match event {
-                Some(Event::Text(text)) => return Ok(Message::Text(text)),
-                Some(Event::Binary(bytes)) => return Ok(Message::Binary(bytes.to_vec())),
-                Some(Event::Ping(_)) | Some(Event::Pong(_)) => continue,
-                Some(Event::Close(_)) => return Ok(Message::Close),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "websocket: no complete message yet",
-                    ));
-                }
+            match self.next_event()? {
+                Event::Text(text) => return Ok(Message::Text(text)),
+                Event::Binary(bytes) => return Ok(Message::Binary(bytes.to_vec())),
+                Event::Ping(_) | Event::Pong(_) => continue,
+                Event::Close(_) => return Ok(Message::Close),
             }
         }
+    }
+
+    fn next_event(&mut self) -> io::Result<Event> {
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| io::Error::other("websocket: session lock poisoned"))?;
+        let event = session
+            .poll_message()
+            .map_err(session_error)?
+            .ok_or(io::ErrorKind::WouldBlock)?;
+        if !matches!(event, Event::Text(_) | Event::Binary(_)) {
+            let _ = session.flush();
+        }
+        Ok(event)
     }
 
     /// Send one text message.
@@ -328,35 +332,30 @@ impl<S: SyncStream> Read for WebSocket<S> {
         if buf.is_empty() {
             return Ok(0);
         }
-        loop {
-            if self.pending_pos < self.pending.len() {
-                let n = (self.pending.len() - self.pending_pos).min(buf.len());
-                buf[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
-                self.pending_pos += n;
-                if self.pending_pos == self.pending.len() {
-                    self.pending.clear();
-                    self.pending_pos = 0;
+        for _ in 0..16 {
+            if self.pending.is_empty() {
+                self.pending = match self.next_event() {
+                    Ok(Event::Binary(data)) => data,
+                    Ok(Event::Text(text)) => Bytes::from(text.into_bytes()),
+                    Ok(Event::Ping(_) | Event::Pong(_)) => continue,
+                    Ok(Event::Close(_)) => return Ok(0),
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+                    Err(e) => return Err(e),
+                };
+                if self.pending.is_empty() {
+                    continue;
                 }
-                return Ok(n);
             }
-            match self.read_message() {
-                Ok(Message::Binary(data)) => {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    self.pending = data;
-                }
-                Ok(Message::Text(text)) => {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    self.pending = text.into_bytes();
-                }
-                Ok(Message::Close) => return Ok(0),
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
-                Err(e) => return Err(e),
+            let n = (self.pending.len() - self.pending_pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+            self.pending_pos += n;
+            if self.pending_pos == self.pending.len() {
+                self.pending = Bytes::new();
+                self.pending_pos = 0;
             }
+            return Ok(n);
         }
+        Err(crate::common::stream::yield_read())
     }
 }
 
@@ -375,6 +374,11 @@ impl<S: SyncStream> Write for WebSocket<S> {
 }
 
 impl<S: SyncStream> SyncStream for WebSocket<S> {
+    #[cfg(any(unix, windows))]
+    fn poll_source(&self) -> Option<crate::common::stream::PollSource> {
+        self.stream.lock().ok()?.poll_source()
+    }
+
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         if matches!(how, Shutdown::Write | Shutdown::Both)
             && !self.close_sent.swap(true, Ordering::AcqRel)

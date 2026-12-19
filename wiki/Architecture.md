@@ -1,6 +1,6 @@
 # 架构（Architecture）
 
-Corduit 是一个单一 crate，内部按内聚模块组织，每个文件夹对应一个 `mod.rs`。
+Corduit 将配置导入、代理引擎、协议实现和平台接管放在同一个 crate 中。宿主可通过 Rust API、C ABI 或控制接口管理同一套运行状态。
 
 ## 模块结构
 
@@ -33,14 +33,21 @@ flowchart TB
     ENGINE --> ET["traffic_stats.rs<br/>流量统计"]
 ```
 
-## 与 courierust 的分工
+## 配置与解析器
 
-Corduit 只实现 courierust 有意不暴露的层；协议本身的编解码不在仓库内重复实现。
+[配置导入](../src/engine/config/import.rs) 将 JSON、YAML、TOML 和 RustBinary 统一为 NextJson 值，再校验出站、策略组、规则及订阅引用。YAML 在构造值之前通过 Saphyr 事件检查重复键和别名展开预算。订阅下载使用待加载配置的 DNS，刷新失败时保留已发布的运行快照。
+
+[引擎解析器](../src/dns/engine_resolver.rs) 在离线阶段编译 RecurseX 分域策略。首次查询时才解析上游主机名，并为每个可用地址建立转发条目。不可达的分域组保留原有编号，避免请求落入其他组。引擎与客户端监听器复用同一套策略，各自维护缓存。TUN 使用 RecurseX 解析和生成 DNS 报文，SolidTCP 持有可反查的 Fake-IP 租约。
+
+## 与 Courierust 的分工
+
+Courierust 处理 HTTP、常规 TLS、WebSocket，以及 gRPC 的 protobuf、元数据和状态码。Corduit 负责出口选择、Xray 增量分帧、协议专用握手和连接生命周期。
 
 ```mermaid
 flowchart LR
     subgraph CR["courierust（零依赖协议套件）"]
         H1["courierust_h1 / h2 / h3<br/>HTTP 分帧"]
+        GRPC["courierust_grpc<br/>protobuf · 元数据 · 状态码"]
         QP["courierust_h3::qpack<br/>QPACK 字段段"]
         WS["courierust_ws<br/>RFC 6455 会话"]
         TLSc["courierust_tls<br/>TLS 1.2/1.3 + X.509"]
@@ -59,6 +66,8 @@ flowchart LR
         NS["netstack/<br/>用户态 TCP/IP"]
     end
 
+    H1 --> OB
+    GRPC --> OB
     QC --> QRT
     TLSc --> T13 --> REAL
     WS --> WSM
@@ -66,7 +75,7 @@ flowchart LR
     POOL -.-> CT
 ```
 
-准则：**一个职责只保留一份实现**——第二套 RFC 6455 状态机、第二份 QPACK 编解码或第二份 base64 都是缺陷。
+指定解析器的订阅下载先完成双栈拨号，再将已连接套接字交给 Courierust HTTP/1.1。常规直连下载可使用连接池和 HTTP/2。两条路径共享重定向及正文大小限制。
 
 ## 同步并发模型
 
@@ -94,17 +103,23 @@ flowchart LR
         WS["WebSocket /ws?token=..."]
         RUST["api::*<br/>(Rust 直接调用)"]
     end
-    DISPATCH["rpc::dispatch(method, args)<br/>参数全部在边界校验"]
+    TRUSTED["dispatch_trusted"]
+    WEB["dispatch"]
+    DISPATCH["dispatch_with_context<br/>检查调用权限和参数"]
+    API["api::*"]
     ENGINE["引擎各模块"]
-    CA --> DISPATCH
-    CB --> DISPATCH
-    HTTP --> DISPATCH
-    WS --> DISPATCH
-    RUST --> DISPATCH
-    DISPATCH --> ENGINE
+    CA --> TRUSTED
+    CB --> TRUSTED
+    HTTP --> WEB
+    WS --> WEB
+    TRUSTED --> DISPATCH
+    WEB --> DISPATCH
+    DISPATCH --> API
+    RUST --> API
+    API --> ENGINE
 ```
 
-设计要点：**所有传输共享同一个分发表**，新增一个方法只需改 `rpc/mod.rs` 的 `dispatch` 一处，FFI/HTTP/WS/Rust 全部自动可用；`CORDUIT_METHODS` 常量让客户端可以动态发现支持的方法。
+FFI 和网络请求复用[分发表](../src/rpc/mod.rs)。网络入口拒绝操作进程内 VPN 描述符和套接字保护回调。Rust 宿主可直接调用类型化 API。扩展接口时须同步更新分发表、`CORDUIT_METHODS` 及[方法参考](Methods-Reference.md)。
 
 ## 一次请求的生命周期
 
@@ -112,16 +127,16 @@ flowchart LR
 sequenceDiagram
     participant Client as 客户端（curl / JS / Dart / Rust）
     participant T as 传输层（FFI / HTTP / WS）
-    participant D as rpc::dispatch
+    participant D as rpc::dispatch_with_context
     participant A as api::*
     participant E as 引擎（Corduit / ProxyManager）
 
-    Client->>T: {"method":"start_corduit","params":{"config_json":"..."}}
-    T->>D: 反序列化 + 鉴权（FFI 走 rustbinary，HTTP/WS 走 JSON + token）
-    D->>A: 校验参数类型（Args::string/u16/...）
-    A->>E: 调用类型化 API
-    E-->>A: Result<T>
-    A-->>D: nextjson::to_value(result)
+    Client->>T: {"method":"get_dns_stats"}
+    T->>D: FFI 解码 JSON 或 RustBinary，网络入口校验 token 并解码 JSON
+    D->>A: 验证调用权限和参数，调用 get_dns_stats
+    A->>E: 读取当前解析器的计数器快照
+    E-->>A: 可用的解析统计
+    A-->>D: DnsStatsDto
     D-->>T: Ok(Value) / Err(String)
     T-->>Client: {"code":0,"data":...} 或 {"code":1,"error":"..."}
 ```

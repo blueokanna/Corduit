@@ -19,9 +19,7 @@
 //!
 //! * every block type (raw, RLE, compressed), single- and four-stream Huffman
 //!   literals, FSE-coded trees, predefined/RLE/repeated sequence tables;
-//! * frames with or without a declared content size, with or without a checksum
-//!   (the checksum is skipped, not verified — it protects the transport, and the
-//!   rule-set loader already validates what it decodes onto);
+//! * frames with or without a declared content size and optional XXH64 checksums;
 //! * skippable frames, which contribute nothing.
 //!
 //! ## What is refused
@@ -55,10 +53,13 @@ const FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 #[cfg(test)]
 pub(crate) const FRAME_MAGIC_FOR_TEST: [u8; 4] = FRAME_MAGIC;
 
-/// Skippable frames are `0x184D2A50..=0x184D2A5F`, which in little-endian bytes
-/// is a fixed three-byte prefix and a high nibble of `0x1`.
-const SKIPPABLE_PREFIX: [u8; 3] = [0x50, 0x2A, 0x4D];
-const SKIPPABLE_NIBBLE: u8 = 0x10;
+fn is_skippable(magic: &[u8]) -> bool {
+    matches!(magic, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..])
+}
+
+pub(super) fn starts_with_frame(bytes: &[u8]) -> bool {
+    bytes.starts_with(&FRAME_MAGIC) || is_skippable(bytes)
+}
 
 /// Largest number of symbols any table in the format can address.
 const MAX_SYMBOLS: usize = 256;
@@ -671,6 +672,8 @@ struct Sequence {
 /// State that a frame carries between its blocks.
 #[derive(Default)]
 struct FrameState {
+    start: usize,
+    window: u64,
     literals: Option<HuffTable>,
     literal_length: Option<std::sync::Arc<FseTable>>,
     offset: Option<std::sync::Arc<FseTable>>,
@@ -707,7 +710,7 @@ pub fn decompress(input: &[u8], limit: usize) -> Result<Vec<u8>> {
 
     while cursor.remaining() >= 4 {
         let magic = cursor.take(4)?;
-        if magic[..3] == SKIPPABLE_PREFIX && (magic[3] & 0xF0) == SKIPPABLE_NIBBLE {
+        if is_skippable(magic) {
             let length = cursor.u32_le()? as usize;
             cursor.skip(length)?;
             continue;
@@ -743,15 +746,14 @@ fn decompress_frame(input: &mut Input<'_>, out: &mut Vec<u8>, limit: usize) -> R
     };
     let content_size_flag = descriptor >> 6;
 
-    if !single_segment {
+    let window = if single_segment {
+        None
+    } else {
         let window_descriptor = input.u8()?;
-        let window_log = u32::from(window_descriptor >> 3) + 10;
-        if window_log > 31 {
-            return Err(corrupt("window size out of range"));
-        }
-    }
-    if dict_id_size > 0 {
-        input.skip(dict_id_size)?;
+        let base = 1_u64 << (u32::from(window_descriptor >> 3) + 10);
+        Some(base + (base / 8) * u64::from(window_descriptor & 7))
+    };
+    if input.take(dict_id_size)?.iter().any(|&byte| byte != 0) {
         return Err(corrupt("frame requires a dictionary"));
     }
     let content_size = match content_size_flag {
@@ -776,10 +778,11 @@ fn decompress_frame(input: &mut Input<'_>, out: &mut Vec<u8>, limit: usize) -> R
     }
 
     let mut state = FrameState {
+        start: out.len(),
+        window: window.or(content_size).unwrap_or(0),
         repeat_offsets: [1, 4, 8],
         ..FrameState::default()
     };
-    let frame_start = out.len();
 
     loop {
         let header = input.take(3)?;
@@ -818,11 +821,16 @@ fn decompress_frame(input: &mut Input<'_>, out: &mut Vec<u8>, limit: usize) -> R
         }
     }
 
+    let decoded = &out[state.start..];
     if checksum {
-        input.skip(4)?;
+        let expected = input.u32_le()?;
+        let actual = xxhash_rust::xxh64::xxh64(decoded, 0) as u32;
+        if actual != expected {
+            return Err(corrupt("frame checksum mismatch"));
+        }
     }
     if let Some(size) = content_size
-        && out.len() - frame_start != size as usize
+        && decoded.len() != size as usize
     {
         return Err(corrupt(
             "decoded size does not match the declared content size",
@@ -1097,8 +1105,8 @@ fn execute_sequences(
         literal_position = literal_end;
 
         let offset = resolve_offset(sequence, state)?;
-        if offset == 0 || offset > out.len() {
-            return Err(corrupt("match offset points before the decoded data"));
+        if offset == 0 || offset > out.len() - state.start || offset as u64 > state.window {
+            return Err(corrupt("match offset outside the frame window"));
         }
         if out.len() + sequence.match_length > limit {
             return Err(corrupt("output would exceed the limit"));
@@ -1266,6 +1274,40 @@ mod tests {
     fn a_foreign_payload_is_refused() {
         assert!(decompress(b"not a frame at all", 1024).is_err());
         assert!(decompress(&[], 1024).is_err());
+    }
+
+    #[test]
+    fn checksummed_frame_rejects_corruption() {
+        let mut frame = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x24, 5, 0x29, 0, 0, b'h', b'e', b'l', b'l', b'o', 0xa3, 0x6d,
+            0x9f, 0x88,
+        ];
+        assert_eq!(decompress(&frame, 1024).unwrap(), b"hello");
+        let concatenated = [frame.as_slice(), frame.as_slice()].concat();
+        assert_eq!(decompress(&concatenated, 1024).unwrap(), b"hellohello");
+        frame[9] = b'j';
+        assert!(
+            decompress(&frame, 1024)
+                .unwrap_err()
+                .to_string()
+                .contains("checksum mismatch")
+        );
+    }
+
+    #[test]
+    fn sequence_cannot_use_data_from_an_earlier_frame() {
+        let mut output = b"hello".to_vec();
+        let mut second_frame = FrameState {
+            start: output.len(),
+            window: 1024,
+            ..FrameState::default()
+        };
+        let sequence = Sequence {
+            literal_length: 0,
+            match_length: 3,
+            offset_value: 4,
+        };
+        assert!(execute_sequences(&mut output, b"", &[sequence], &mut second_frame, 1024).is_err());
     }
 
     #[test]

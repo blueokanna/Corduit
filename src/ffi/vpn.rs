@@ -1,0 +1,98 @@
+//! In-process host interfaces. Packet bytes and function pointers never pass through RPC.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+use crate::api::unix_tun;
+
+/// Start a Network Extension packet flow after the local inbound is ready.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn corduit_packet_flow_start(mode: i32, mtu: u16) -> u64 {
+    std::panic::catch_unwind(|| {
+        unix_tun::start_packet_flow(mode, mtu).unwrap_or_else(|error| {
+            tracing::error!(%error, "Could not start packet flow");
+            0
+        })
+    })
+    .unwrap_or(0)
+}
+
+/// Submit one IP packet without the utun address-family prefix.
+///
+/// # Safety
+/// `data` must remain readable for `len` bytes until this call returns.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn corduit_packet_flow_submit(id: u64, data: *const u8, len: usize) -> i32 {
+    if id == 0
+        || data.is_null()
+        || len == 0
+        || len > crate::netstack::packet_queue::MAX_PACKET_BYTES
+    {
+        return -1;
+    }
+    std::panic::catch_unwind(|| {
+        let Some(flow) = unix_tun::packet_flow(id) else {
+            return -1;
+        };
+        // SAFETY: The caller lends a complete packet for this call only.
+        let packet = unsafe { std::slice::from_raw_parts(data, len) };
+        flow.submit(packet).map_or(-1, i32::from)
+    })
+    .unwrap_or(-1)
+}
+
+/// Read a raw IP reply on a dedicated host queue. A zero timeout polls once.
+///
+/// # Safety
+/// `out` must point to at least `capacity` writable bytes exclusively owned by the caller.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn corduit_packet_flow_read(
+    id: u64,
+    out: *mut u8,
+    capacity: usize,
+    timeout_ms: u32,
+) -> i32 {
+    if id == 0 || out.is_null() || capacity < crate::netstack::packet_queue::MAX_PACKET_BYTES {
+        return -1;
+    }
+    std::panic::catch_unwind(|| {
+        let Some(flow) = unix_tun::packet_flow(id) else {
+            return -1;
+        };
+        let timeout = std::time::Duration::from_millis(u64::from(timeout_ms.min(1000)));
+        match flow.receive(timeout) {
+            Ok(Some(packet)) if !packet.is_empty() && packet.len() <= capacity => {
+                // SAFETY: The bounded queue owns its packet separately from the host buffer.
+                unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), out, packet.len()) };
+                packet.len() as i32
+            }
+            Ok(None) => 0,
+            _ => -1,
+        }
+    })
+    .unwrap_or(-1)
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn corduit_packet_flow_stop(id: u64) -> i32 {
+    std::panic::catch_unwind(|| unix_tun::stop_packet_flow(id).map_or(-1, |()| 0)).unwrap_or(-1)
+}
+
+/// Report the result of the host's process-wide exemption. This does not request it.
+#[cfg(target_env = "ohos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn corduit_ohos_process_protected(protected: bool) {
+    let _ = std::panic::catch_unwind(|| crate::api::set_ohos_process_protected(protected));
+}
+
+/// Register a synchronous VpnExtensionAbility socket protector or clear it with null.
+/// The host must keep the callback loaded until all calls have returned.
+#[cfg(target_env = "ohos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn corduit_ohos_set_protector(protect: Option<extern "C" fn(i32) -> bool>) {
+    let _ = std::panic::catch_unwind(|| match protect {
+        Some(protect) => crate::netstack::set_protect_callback(move |fd| protect(fd)),
+        None => crate::netstack::clear_protect_callback(),
+    });
+}

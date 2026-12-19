@@ -114,6 +114,15 @@ impl Write for TlsStream {
 }
 
 impl crate::common::stream::SyncStream for TlsStream {
+    #[cfg(any(unix, windows))]
+    fn poll_source(&self) -> Option<crate::common::stream::PollSource> {
+        Some(crate::common::stream::PollSource(self.socket.clone()))
+    }
+
+    fn negotiated_protocol(&self) -> Option<Vec<u8>> {
+        self.alpn()
+    }
+
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match how {
             Shutdown::Write | Shutdown::Both => self.close_notify(),

@@ -197,9 +197,22 @@ where
         Some(v)
     }
 
+    /// Inspect the next eviction candidate without changing recency.
+    pub(crate) fn peek_lru(&self) -> Option<(&K, &V)> {
+        let slot = &self.slots[self.tail?];
+        Some((slot.key.as_ref()?, slot.value.as_ref()?))
+    }
+
     /// Remove and return the least-recently-used entry, if any.
     pub fn pop_lru(&mut self) -> Option<(K, V)> {
-        let idx = self.tail?;
+        self.pop_lru_where(|_| true)
+    }
+
+    pub(crate) fn pop_lru_where(&mut self, eligible: impl Fn(&V) -> bool) -> Option<(K, V)> {
+        let mut idx = self.tail?;
+        while !eligible(self.slots[idx].value.as_ref()?) {
+            idx = self.slots[idx].prev?;
+        }
         // Same ordering as `evict_lru`: take the slot's owned data out, then
         // unlink/recycle, then drop the map's canonical key.
         let k = self.slots[idx].key.take().expect("live slot owns a key");

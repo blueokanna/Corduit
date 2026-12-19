@@ -1,0 +1,58 @@
+#ifndef CORDUIT_VPN_H
+#define CORDUIT_VPN_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Initialize the in-process bridge once before starting the engine. */
+void corduit_init(void);
+
+/* Invoke engine and descriptor methods with NUL-terminated UTF-8 strings.
+ * args_json can be NULL for methods without parameters. Free data exactly once
+ * on both success (code 0, JSON) and failure (nonzero code, plain text). */
+typedef struct {
+    int32_t code;
+    char *data;
+} CorduitResponse;
+CorduitResponse corduit_call(const char *method, const char *args_json);
+void corduit_string_free(char *data);
+
+#ifdef __APPLE__
+#define CORDUIT_PACKET_FLOW_BUFFER_SIZE 65535
+/* One extension owns the process engine. Serialize lifecycle calls. Start the
+ * loopback inbound via corduit_call("start_proxy_from_yaml", {"yaml_config":...})
+ * and apply NEPacketTunnelNetworkSettings before opening the packet flow.
+ * Modes 0, 1, 2 and 3 select profile, global, direct and rule routing.
+ * Start returns a session ID, or zero on failure. Match the host MTU (>=1280).
+ * Stop the flow and drain its reader before calling stop_proxy. Also stop_proxy
+ * after a failed engine start, which may have partially installed the engine. */
+uint64_t corduit_packet_flow_start(int32_t mode, uint16_t mtu);
+/* Pass one raw IP packet from readPackets. Returns 1 for accepted, 0 for a full
+ * queue, or -1 for invalid input or a closed session. The bytes are borrowed. */
+int32_t corduit_packet_flow_submit(uint64_t id, const uint8_t *data, size_t len);
+/* Use one reader and a reusable buffer of at least 65535 bytes. Returns the IP
+ * packet length, 0 on timeout (capped at 1000 ms), or -1 on error or shutdown.
+ * Pass AF_INET or AF_INET6 to writePackets based on the IP version nibble. */
+int32_t corduit_packet_flow_read(uint64_t id, uint8_t *out, size_t capacity, uint32_t timeout_ms);
+/* Returns 0 on success. A stale session ID returns -1 and leaves the new flow intact. */
+int32_t corduit_packet_flow_stop(uint64_t id);
+#endif
+
+#ifdef __OHOS__
+/* Report true only after protectProcessNet succeeds. Otherwise install a
+ * thread-safe synchronous protect callback before starting the VPN. The fd is
+ * borrowed. The callback must never close it or re-enter the registration API.
+ * Stop the engine and unregister with NULL before unloading callback code. */
+void corduit_ohos_process_protected(bool protected_process);
+void corduit_ohos_set_protector(bool (*protect)(int32_t fd));
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+#endif

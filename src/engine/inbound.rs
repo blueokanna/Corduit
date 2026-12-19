@@ -10,7 +10,9 @@ mod auth;
 mod forward;
 mod http;
 mod mixed;
+pub(crate) mod sniff;
 mod socks5;
+pub(crate) mod tun_tcp_hint;
 
 pub use auth::InboundAuth;
 

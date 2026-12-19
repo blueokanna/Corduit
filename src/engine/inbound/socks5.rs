@@ -10,9 +10,8 @@
 //! * [`MixedInbound`](super::mixed::MixedInbound) sniffs the first byte of
 //!   every connection and forwards SOCKS5 traffic here.
 //!
-//! Relays run on the connection's own thread (bounded by the listener's
-//! connection budget), because a relay blocks for as long as the session
-//! lives — the UDP relay owns a small worker pool for the same reason.
+//! A DIRECT TCP tunnel can move to a shared worker after the handshake.
+//! Its listener permit remains held until the tunnel closes.
 //!
 //! `UDP ASSOCIATE` submits incoming datagrams to that pool and frames every
 //! reply back to the client, whether it arrives from the synchronous one-shot
@@ -20,14 +19,15 @@
 //! the TCP control connection may use its relay socket (source-IP check), so
 //! the bound UDP port is never an open relay.
 
-use crate::common::listener::ConnectionListener;
+use crate::common::listener::{Accepted, ConnectionListener};
 use crate::engine::config::InboundConfig;
 use crate::engine::connection_tracker::{
     TrackedConnection, fill_destination_ip_in_background, global_tracker,
 };
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::{InboundAuth, SOCKS5_AUTH_USERPASS, socks5_userpass};
-use crate::engine::inbound::{InboundListener, bind_tcp_listener};
+use crate::engine::inbound::tun_tcp_hint::TunTcpHint;
+use crate::engine::inbound::{InboundListener, bind_tcp_listener, sniff};
 use crate::engine::outbound::{OutboundManager, TargetAddr, UdpReplySink};
 use crate::engine::routing::{InboundContext, Network, RouteRequest, Router};
 use parking_lot::Mutex;
@@ -92,21 +92,20 @@ enum Socks5Addr {
 /// `kind` labels the connection in the traffic tracker (`socks5` / `mixed`)
 /// and `listen_port` is the inbound's own port; both travel into the routing
 /// request so `in-name` / `in-type` / `in-port` rules see where the
-/// connection arrived. Returns after the relay finishes; the caller owns the
-/// socket until then.
+/// connection arrived.
 pub(crate) fn serve_connection(
-    mut stream: TcpStream,
-    peer_addr: SocketAddr,
+    mut client: Accepted,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     auth: Arc<InboundAuth>,
     kind: &'static str,
     listen_port: u16,
 ) -> Result<()> {
+    let stream = &mut client.stream;
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
 
-    let user = match perform_handshake(&mut stream, &auth)? {
+    let user = match perform_handshake(stream, &auth)? {
         Greeting::Accepted { user } => user,
         Greeting::Rejected => {
             return Err(Error::protocol_with_info(
@@ -115,7 +114,7 @@ pub(crate) fn serve_connection(
             ));
         }
     };
-    let (target_addr, target_port, command) = read_request(&mut stream)?;
+    let (target_addr, target_port, command) = read_request(stream)?;
 
     let inbound = InboundContext {
         name: Some(kind),
@@ -126,8 +125,7 @@ pub(crate) fn serve_connection(
 
     match command {
         SOCKS5_CMD_CONNECT => handle_connect(
-            stream,
-            peer_addr,
+            client,
             target_addr,
             target_port,
             router,
@@ -135,8 +133,8 @@ pub(crate) fn serve_connection(
             inbound,
         ),
         SOCKS5_CMD_UDP_ASSOCIATE => handle_udp_associate(
-            stream,
-            peer_addr,
+            client.stream,
+            client.peer,
             declared_udp_peer(&target_addr, target_port),
             router,
             outbound_manager,
@@ -145,7 +143,7 @@ pub(crate) fn serve_connection(
             user,
         ),
         _ => {
-            send_reply(&mut stream, SOCKS5_REPLY_UNSUPPORTED)?;
+            send_reply(stream, SOCKS5_REPLY_UNSUPPORTED)?;
             Err(Error::protocol_with_info(
                 "Unsupported SOCKS5 command",
                 "SOCKS5",
@@ -279,8 +277,11 @@ fn read_port(stream: &mut TcpStream) -> Result<u16> {
 
 /// Relay a `CONNECT` request through the matched outbound.
 fn handle_connect(
-    mut stream: TcpStream,
-    peer_addr: SocketAddr,
+    Accepted {
+        mut stream,
+        peer: peer_addr,
+        slot,
+    }: Accepted,
     target_addr: Socks5Addr,
     target_port: u16,
     router: Arc<Router>,
@@ -290,44 +291,61 @@ fn handle_connect(
     // The traffic list labels a connection the way its inbound does, and that
     // name is the same one `in-name` rules read out of the request.
     let kind = inbound.name.unwrap_or("SOCKS5");
-    let (domain, ip) = match &target_addr {
-        Socks5Addr::Domain(domain) => (Some(domain.clone()), None),
-        Socks5Addr::Ipv4(ip) => (None, Some(IpAddr::V4(*ip))),
-        Socks5Addr::Ipv6(ip) => (None, Some(IpAddr::V6(*ip))),
+    let target = match target_addr {
+        Socks5Addr::Domain(domain) => match domain.parse::<IpAddr>() {
+            Ok(ip) => TargetAddr::new_ip(SocketAddr::new(ip, target_port)),
+            Err(_) => TargetAddr::new_domain(domain, target_port),
+        },
+        Socks5Addr::Ipv4(ip) => TargetAddr::new_ip((ip, target_port).into()),
+        Socks5Addr::Ipv6(ip) => TargetAddr::new_ip((ip, target_port).into()),
     };
-    let target = match &target_addr {
-        Socks5Addr::Domain(domain) => TargetAddr::new_domain(domain.clone(), target_port),
-        Socks5Addr::Ipv4(ip) => TargetAddr::new_ip(SocketAddr::new(IpAddr::V4(*ip), target_port)),
-        Socks5Addr::Ipv6(ip) => TargetAddr::new_ip(SocketAddr::new(IpAddr::V6(*ip), target_port)),
+    let (domain, ip) = match &target {
+        TargetAddr::Domain(domain, _) => (Some(domain.as_str()), None),
+        TargetAddr::Ip(address) => (None, Some(address.ip())),
     };
 
-    // The full request rather than the domain/address convenience wrapper:
-    // the peer address is what `src-ip` / `src-port` rules match, the
-    // transport is what `network` rules match, and the inbound carries what
-    // the `in-*` rules match.
-    let decision = router.route(&RouteRequest {
-        domain: domain.as_deref(),
-        dst_ip: ip,
-        dst_port: Some(target_port),
-        src_ip: Some(peer_addr.ip()),
-        src_port: Some(peer_addr.port()),
-        network: Network::Tcp,
-        inbound,
-        ..RouteRequest::default()
-    });
+    let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let mut replied = false;
+    let hint = match &target {
+        TargetAddr::Ip(address) if router.should_sniff(address.ip()) => {
+            let observed = TunTcpHint::take(&stream, *address);
+            // The client can wait for this reply before sending its prologue.
+            send_reply_with_addr(&mut stream, SOCKS5_REPLY_SUCCESS, unspecified)?;
+            replied = true;
+            sniff::peek_name(&stream).or(observed)
+        }
+        _ => None,
+    };
+
+    let decision = router.route_with_hint(
+        &RouteRequest {
+            domain,
+            dst_ip: ip,
+            dst_port: Some(target_port),
+            src_ip: Some(peer_addr.ip()),
+            src_port: Some(peer_addr.port()),
+            network: Network::Tcp,
+            inbound,
+            ..RouteRequest::default()
+        },
+        hint.as_deref(),
+    );
     let outbound_tag = decision.outbound;
     tracing::info!("SOCKS5 CONNECT {target} -> {outbound_tag} (from {peer_addr})");
 
     let Some(outbound) = outbound_manager.get_proxy(&outbound_tag) else {
         tracing::error!("Outbound '{}' not found", outbound_tag);
-        send_reply(&mut stream, SOCKS5_REPLY_FAILURE)?;
+        if !replied {
+            send_reply(&mut stream, SOCKS5_REPLY_FAILURE)?;
+        }
         return Err(Error::config(format!(
             "Outbound '{outbound_tag}' not found"
         )));
     };
 
-    let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-    send_reply_with_addr(&mut stream, SOCKS5_REPLY_SUCCESS, unspecified)?;
+    if !replied {
+        send_reply_with_addr(&mut stream, SOCKS5_REPLY_SUCCESS, unspecified)?;
+    }
 
     // A literal destination is its own display address; a name is resolved
     // behind the relay, never in front of it — a lookup here used to sit
@@ -364,12 +382,14 @@ fn handle_connect(
     let _ = stream.set_read_timeout(Some(RELAY_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RELAY_TIMEOUT));
 
-    let result = outbound.relay_tcp_with_connection(
-        Box::new(stream),
-        target.clone(),
-        Some(Arc::clone(&tracked)),
+    let result = crate::engine::outbound::relay_inbound(
+        outbound.as_ref(),
+        stream,
+        slot,
+        &target,
+        tracker,
+        tracked,
     );
-    tracker.untrack(&tracked.id);
     if let Err(e) = result {
         if e.to_string().contains("cancel") {
             tracing::debug!(
@@ -388,12 +408,6 @@ fn handle_connect(
     }
     Ok(())
 }
-
-/// How often the UDP relay wakes to look at its cancellation token and at
-/// its idle deadline. Short enough that closing the control connection
-/// tears the association down within a quarter second; long enough that an
-/// idle association costs four wakeups per second.
-const UDP_RELAY_POLL: Duration = Duration::from_millis(250);
 
 /// `UDP ASSOCIATE`: bind a relay socket, tell the client where it is, and
 /// keep the association alive for as long as the TCP control connection is.
@@ -418,10 +432,10 @@ fn handle_udp_associate(
         user: user.map(Arc::from),
     };
 
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-    let udp_socket = crate::common::socket::udp_bind(bind_addr, UDP_RELAY_POLL)
+    let mut bind_addr = stream.local_addr().map_err(Error::from)?;
+    bind_addr.set_port(0);
+    let udp_socket = crate::common::socket::udp_bind(bind_addr, UDP_SESSION_TIMEOUT)
         .map_err(|e| Error::network(format!("Failed to bind UDP relay socket: {e}")))?;
-    let _ = udp_socket.set_write_timeout(Some(UDP_SESSION_TIMEOUT));
     let local_addr = udp_socket
         .local_addr()
         .map_err(|e| Error::network(format!("Failed to read UDP relay address: {e}")))?;
@@ -429,60 +443,15 @@ fn handle_udp_associate(
     tracing::info!("UDP relay listening on {local_addr} for {peer_addr}");
     send_reply_with_addr(&mut stream, SOCKS5_REPLY_SUCCESS, local_addr)?;
 
-    let cancel = crate::common::cancel::CancellationToken::new();
-    let relay_cancel = cancel.clone();
-    let relay_thread = std::thread::Builder::new()
-        .name("corduit-socks5-udp".into())
-        .spawn(move || {
-            if let Err(e) = run_udp_relay(
-                udp_socket,
-                peer_addr,
-                declared_peer,
-                router,
-                outbound_manager,
-                relay_cancel,
-                inbound,
-            ) {
-                tracing::debug!("UDP relay error for {peer_addr}: {e}");
-            }
-        })
-        .map_err(|e| Error::network(format!("Failed to spawn UDP relay thread: {e}")))?;
-
-    let _ = stream.set_read_timeout(Some(RELAY_TIMEOUT));
-    let mut byte = [0u8; 1];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => {
-                tracing::debug!("UDP ASSOCIATE control connection from {peer_addr} failed: {e}");
-                break;
-            }
-        }
-    }
-
-    cancel.cancel();
-    let _ = relay_thread.join();
-    tracing::info!("UDP ASSOCIATE with {peer_addr} ended");
-    Ok(())
-}
-
-/// Wait out a failed receive before trying again.
-///
-/// The pause is what keeps the receive loop from becoming a spin; the token
-/// check keeps shutdown prompt when the association is being torn down.
-fn pause_before_retry(cancel: &crate::common::cancel::CancellationToken) {
-    if !cancel.is_cancelled() {
-        std::thread::sleep(UDP_RELAY_ERROR_PAUSE);
-    }
+    run_udp_relay(
+        udp_socket,
+        peer_addr,
+        declared_peer,
+        router,
+        outbound_manager,
+        stream,
+        inbound,
+    )
 }
 
 /// Identity of the inbound one UDP association belongs to.
@@ -541,50 +510,60 @@ fn run_udp_relay(
     declared_peer: Option<SocketAddr>,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
-    cancel: crate::common::cancel::CancellationToken,
+    mut control: TcpStream,
     inbound: UdpInboundIdentity,
 ) -> Result<()> {
-    let reply_socket = udp_socket
-        .try_clone()
-        .map_err(|e| Error::network(format!("Failed to clone the UDP relay socket: {e}")))?;
-    let sink = UdpReplySink::new(move |target, payload| {
-        let packet = build_udp_reply(target, payload);
-        if let Err(e) = reply_socket.send_to(&packet, client_addr) {
-            tracing::debug!("Failed to send UDP reply to {client_addr}: {e}");
-        }
-    });
-
-    let pool = UdpRelayPool::new();
-    let mut buf = vec![0u8; 65535];
+    use std::io::ErrorKind;
+    control.set_nonblocking(true)?;
+    udp_socket.set_nonblocking(true)?;
+    #[cfg(any(unix, windows))]
+    let (mut poll, stream, data) = {
+        use crate::common::readiness::{Events, PollSet};
+        let mut poll = PollSet::default();
+        let read = Events {
+            read: true,
+            write: false,
+        };
+        let stream = poll.watch(&control, read);
+        let data = poll.watch(&udp_socket, read);
+        (poll, stream, data)
+    };
+    let udp_socket = Arc::new(udp_socket);
+    let mut pool = None;
     let mut consecutive_errors = 0u32;
     let mut pinned_peer = declared_peer;
     let mut last_activity = Instant::now();
 
-    while !cancel.is_cancelled() {
-        let (len, src_addr) = match udp_socket.recv_from(&mut buf) {
+    while last_activity.elapsed() < UDP_SESSION_TIMEOUT {
+        #[cfg(any(unix, windows))]
+        let (control_ready, data_ready) = {
+            match poll.poll(UDP_SESSION_TIMEOUT.saturating_sub(last_activity.elapsed())) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                result => result?,
+            }
+            (poll.ready(stream).read, poll.ready(data).read)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let (control_ready, data_ready) = (true, true);
+        if control_ready {
+            match control.read(&mut [0; 256]) {
+                Ok(0) => break,
+                Ok(_) => (),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
+                Err(_) => break,
+            }
+        }
+        if !data_ready {
+            continue;
+        }
+        let (buf, src_addr) = match crate::common::datagram::recv_from_ready(&udp_socket) {
             Ok(result) => {
                 consecutive_errors = 0;
                 result
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                // The socket wakes every `UDP_RELAY_POLL`; a session that
-                // has been silent for the idle timeout folds right here, so
-                // a killed control connection never pins a worker thread
-                // for the whole 300 s budget.
-                if last_activity.elapsed() >= UDP_SESSION_TIMEOUT {
-                    tracing::debug!("UDP association for {client_addr} idle-expired");
-                    break;
-                }
-                if e.kind() != std::io::ErrorKind::TimedOut {
-                    pause_before_retry(&cancel);
-                }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                #[cfg(not(any(unix, windows)))]
+                std::thread::sleep(UDP_RELAY_ERROR_PAUSE);
                 continue;
             }
             Err(e) => {
@@ -597,7 +576,7 @@ fn run_udp_relay(
                     break;
                 }
                 tracing::debug!("UDP relay receive error: {e}");
-                pause_before_retry(&cancel);
+                std::thread::sleep(UDP_RELAY_ERROR_PAUSE);
                 continue;
             }
         };
@@ -608,19 +587,16 @@ fn run_udp_relay(
             );
             continue;
         }
-        match pinned_peer {
-            Some(expected) if expected != src_addr => {
-                tracing::debug!(
-                    "Dropping UDP datagram from {src_addr} (association peer is {expected})"
-                );
-                continue;
-            }
-            Some(_) => {}
-            None => pinned_peer = Some(src_addr),
+        if let Some(expected) = pinned_peer
+            && expected != src_addr
+        {
+            tracing::debug!(
+                "Dropping UDP datagram from {src_addr} (association peer is {expected})"
+            );
+            continue;
         }
-        last_activity = Instant::now();
-
-        if len < 10 {
+        let len = buf.len();
+        if len < 5 || buf[..2] != [0, 0] {
             continue;
         }
         if buf[2] != 0 {
@@ -639,7 +615,7 @@ fn run_udp_relay(
             }
             0x03 => {
                 let domain_len = buf[4] as usize;
-                if len < 7 + domain_len {
+                if domain_len == 0 || len < 7 + domain_len {
                     continue;
                 }
                 let Ok(domain) = String::from_utf8(buf[5..5 + domain_len].to_vec()) else {
@@ -666,63 +642,60 @@ fn run_udp_relay(
         };
 
         let payload = &buf[header_len..len];
-        if payload.is_empty() {
-            continue;
-        }
-
+        last_activity = Instant::now();
+        pinned_peer = Some(src_addr);
+        let pool = pool.get_or_insert_with(|| {
+            let reply_socket = Arc::clone(&udp_socket);
+            let sink = UdpReplySink::new(move |target, payload| {
+                let packet = build_udp_reply(target, payload);
+                if let Err(e) = reply_socket.send_to(&packet, src_addr) {
+                    tracing::debug!("Failed to send UDP reply to {src_addr}: {e}");
+                }
+            });
+            UdpRelayPool::new(UdpAssociation {
+                client: src_addr,
+                router: Arc::clone(&router),
+                outbound_manager: Arc::clone(&outbound_manager),
+                sink,
+                inbound: inbound.clone(),
+            })
+        });
         pool.submit(UdpRelayJob {
             target,
-            payload: payload.to_vec(),
-            client: src_addr,
-            router: Arc::clone(&router),
-            outbound_manager: Arc::clone(&outbound_manager),
-            sink: Arc::clone(&sink),
-            inbound_name: inbound.name,
-            inbound_type: "SOCKS5",
-            inbound_port: inbound.port,
-            inbound_user: inbound.user.clone(),
+            payload: crate::common::datagram::Frame::copy_from(payload),
         });
     }
     Ok(())
 }
 
-/// One datagram waiting for a relay worker.
-///
-/// Everything the worker needs travels with the job, so the receive loop
-/// never touches the router and never blocks on a name lookup.
 struct UdpRelayJob {
     target: TargetAddr,
-    payload: Vec<u8>,
-    /// Address the datagram arrived from; the source metadata rules may use.
+    payload: crate::common::datagram::Frame,
+}
+
+struct UdpAssociation {
     client: SocketAddr,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     sink: Arc<UdpReplySink>,
-    /// Inbound the association was opened on, for the `in-*` rules.
-    inbound_name: &'static str,
-    inbound_type: &'static str,
-    inbound_port: u16,
-    /// Shared rather than cloned per datagram: a datagram must not allocate
-    /// just to say who sent it.
-    inbound_user: Option<Arc<str>>,
+    inbound: UdpInboundIdentity,
 }
 
 /// Bounded worker pool owned by one UDP association.
 ///
-/// Workers are started on demand and end with the association: when the
-/// relay loop returns, the sender is dropped, every parked worker wakes on
-/// the disconnect and exits. An idle association therefore costs one parked
-/// thread once traffic has flowed, and nothing at all before that.
+/// The first valid datagram establishes the endpoint and allocates the queue.
 struct UdpRelayPool {
+    association: Arc<UdpAssociation>,
     sender: SyncSender<UdpRelayJob>,
     receiver: Arc<Mutex<Receiver<UdpRelayJob>>>,
     workers: Arc<AtomicUsize>,
 }
 
 impl UdpRelayPool {
-    fn new() -> Self {
+    fn new(association: UdpAssociation) -> Self {
         let (sender, receiver) = mpsc::sync_channel(UDP_RELAY_QUEUE);
         Self {
+            association: Arc::new(association),
             sender,
             receiver: Arc::new(Mutex::new(receiver)),
             workers: Arc::new(AtomicUsize::new(0)),
@@ -758,6 +731,7 @@ impl UdpRelayPool {
             return false;
         }
 
+        let association = Arc::clone(&self.association);
         let receiver = Arc::clone(&self.receiver);
         let workers = Arc::clone(&self.workers);
         let spawned = std::thread::Builder::new()
@@ -770,7 +744,7 @@ impl UdpRelayPool {
                         guard.recv()
                     };
                     match job {
-                        Ok(job) => relay_udp_datagram(job),
+                        Ok(job) => relay_udp_datagram(&association, job),
                         Err(_) => break,
                     }
                 }
@@ -788,30 +762,30 @@ impl UdpRelayPool {
 }
 
 /// Route one datagram and hand it to the outbound the rules selected.
-fn relay_udp_datagram(job: UdpRelayJob) {
+fn relay_udp_datagram(association: &UdpAssociation, job: UdpRelayJob) {
     let (domain, ip) = match &job.target {
         TargetAddr::Domain(domain, _) => (Some(domain.as_str()), None),
         TargetAddr::Ip(addr) => (None, Some(addr.ip())),
     };
-    let decision = job.router.route(&RouteRequest {
+    let decision = association.router.route(&RouteRequest {
         domain,
         dst_ip: ip,
         dst_port: Some(job.target.port()),
-        src_ip: Some(job.client.ip()),
-        src_port: Some(job.client.port()),
+        src_ip: Some(association.client.ip()),
+        src_port: Some(association.client.port()),
         network: Network::Udp,
         // `in-type` on UDP is always `SOCKS5`: a UDP association is only
         // reachable through it, whatever `kind` labels the connection list.
         inbound: InboundContext {
-            name: Some(job.inbound_name),
-            inbound_type: Some(job.inbound_type),
-            user: job.inbound_user.as_deref(),
-            port: Some(job.inbound_port),
+            name: Some(association.inbound.name),
+            inbound_type: Some("SOCKS5"),
+            user: association.inbound.user.as_deref(),
+            port: Some(association.inbound.port),
         },
         ..RouteRequest::default()
     });
 
-    let Some(outbound) = job.outbound_manager.get_proxy(&decision.outbound) else {
+    let Some(outbound) = association.outbound_manager.get_proxy(&decision.outbound) else {
         tracing::warn!("Outbound '{}' not found for UDP", decision.outbound);
         return;
     };
@@ -820,14 +794,19 @@ fn relay_udp_datagram(job: UdpRelayJob) {
         return;
     }
 
-    if let Err(e) = outbound.udp_submit(&job.target, &job.payload, &job.sink) {
+    if let Err(e) = outbound.udp_submit(&job.target, &job.payload, &association.sink) {
         tracing::debug!("UDP relay error via '{}': {}", outbound.tag(), e);
     }
 }
 
 /// Wrap an outbound reply in the SOCKS5 UDP response envelope.
-fn build_udp_reply(target: &TargetAddr, payload: &[u8]) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(payload.len() + 22);
+fn build_udp_reply(target: &TargetAddr, payload: &[u8]) -> crate::common::datagram::Frame {
+    let header_len = match target {
+        TargetAddr::Ip(addr) if addr.is_ipv4() => 10,
+        TargetAddr::Ip(_) => 22,
+        TargetAddr::Domain(name, _) => 7 + name.len().min(u8::MAX as usize),
+    };
+    let mut packet = crate::common::datagram::Frame::with_capacity(payload.len() + header_len);
     packet.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV, FRAG
     match target {
         TargetAddr::Ip(addr) => {
@@ -939,13 +918,13 @@ impl Socks5Inbound {
 
         let mut server = ConnectionListener::new(listener, addr, MAX_CONNECTIONS);
         server
-            .start("corduit-socks5-conn", move |stream, peer| {
+            .start_owned("corduit-socks5-conn", move |client| {
                 if !*ready.read() {
                     return;
                 }
+                let peer = client.peer;
                 if let Err(e) = serve_connection(
-                    stream,
-                    peer,
+                    client,
                     Arc::clone(&router),
                     Arc::clone(&outbound_manager),
                     Arc::clone(&auth),
@@ -1055,6 +1034,108 @@ mod tests {
     }
 
     #[test]
+    fn sniffed_or_dns_observed_name_selects_socks_route_and_preserves_ip_and_payload() {
+        use crate::engine::config::{Config, OutboundConfig, OutboundType, RuleConfig, RuleType};
+        use crate::engine::routing::{proxy_mode, tests::ModeGuard};
+        use std::net::Shutdown;
+
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Arc::new(parking_lot::RwLock::new(Config {
+            outbounds: vec![
+                OutboundConfig {
+                    outbound_type: OutboundType::Reject,
+                    tag: "reject".into(),
+                    server: None,
+                    port: None,
+                    options: Default::default(),
+                },
+                OutboundConfig {
+                    outbound_type: OutboundType::Socks5,
+                    tag: "via-hint".into(),
+                    server: Some("127.0.0.1".into()),
+                    port: Some(upstream.local_addr().unwrap().port()),
+                    options: Default::default(),
+                },
+            ],
+            rules: vec![RuleConfig {
+                rule_type: RuleType::Domain,
+                payload: "service.example".into(),
+                outbound: "via-hint".into(),
+                ..RuleConfig::default()
+            }],
+            ..Config::default()
+        }));
+        let router = Arc::new(Router::new_with_providers(Arc::clone(&config), Vec::new()).unwrap());
+        let outbounds = Arc::new(OutboundManager::new_with_providers(config, Vec::new()).unwrap());
+        let target = "203.0.113.8:8080".parse().unwrap();
+        let request = [5, 1, 0, 1, 203, 0, 113, 8, 0x1f, 0x90];
+        for (payload, dns_hint) in [
+            (
+                b"POST / HTTP/1.1\r\nHost: service.example\r\nContent-Length: 3\r\n\r\nabc"
+                    .as_slice(),
+                None,
+            ),
+            (b"\x01binary packet".as_slice(), Some("service.example")),
+        ] {
+            let (server, mut client) = socket_pair();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let hint = dns_hint.and_then(|name| TunTcpHint::register(&client, target, name.into()));
+            let in_router = Arc::clone(&router);
+            let in_outbounds = Arc::clone(&outbounds);
+            let inbound = std::thread::spawn(move || {
+                serve_connection(
+                    Accepted::for_test(server),
+                    in_router,
+                    in_outbounds,
+                    Arc::new(InboundAuth::default()),
+                    "socks5",
+                    7890,
+                )
+                .unwrap();
+            });
+            let upstream = upstream.try_clone().unwrap();
+            let origin = std::thread::spawn(move || {
+                let (mut stream, _) = upstream.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                stream.write_all(&[5, 0]).unwrap();
+                let mut actual = [0; 10];
+                stream.read_exact(&mut actual).unwrap();
+                assert_eq!(actual, request);
+                stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                let mut actual = vec![0; payload.len()];
+                stream.read_exact(&mut actual).unwrap();
+                assert_eq!(actual, payload);
+                stream.write_all(b"ok").unwrap();
+            });
+
+            client.write_all(&[5, 1, 0]).unwrap();
+            let mut greeting = [0; 2];
+            client.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 0]);
+            client.write_all(&request).unwrap();
+            let mut reply = [0; 10];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply[..2], &[5, 0]);
+            drop(hint);
+            client.write_all(payload).unwrap();
+            let mut reply = [0; 2];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"ok");
+            client.shutdown(Shutdown::Write).unwrap();
+            origin.join().unwrap();
+            inbound.join().unwrap();
+        }
+    }
+
+    #[test]
     fn a_non_zero_reserved_byte_is_refused() {
         let (mut server, mut client) = socket_pair();
         client
@@ -1110,6 +1191,86 @@ mod tests {
         assert_eq!(&reply[..4], &[0x05, 0x00, 0x00, 0x01]);
         assert_eq!(&reply[4..8], &[127, 0, 0, 1]);
         assert_eq!(u16::from_be_bytes([reply[8], reply[9]]), 1080);
+    }
+
+    #[test]
+    fn udp_reply_uses_the_pinned_datagram_port_and_rejects_another_sender() {
+        use crate::engine::config::Config;
+        use crate::engine::routing::{proxy_mode, tests::ModeGuard};
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let config: Config = nextjson::from_str(
+            r#"{
+            "outbounds":[{"type":"direct","tag":"DIRECT"}],
+            "rules":[{"type":"match","outbound":"DIRECT"}]
+        }"#,
+        )
+        .unwrap();
+        let config = Arc::new(parking_lot::RwLock::new(config));
+        let router = Arc::new(Router::new_with_providers(config.clone(), Vec::new()).unwrap());
+        let manager = Arc::new(OutboundManager::new_with_providers(config, Vec::new()).unwrap());
+        let socket = || {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+        };
+        let control = socket();
+        let client = socket();
+        let relay = socket();
+        let destination = socket();
+        let endpoint = relay.local_addr().unwrap();
+        let control_addr = control.local_addr().unwrap();
+        let (stream, client_control) = socket_pair();
+        let (done, closed) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = run_udp_relay(
+                relay,
+                control_addr,
+                None,
+                router,
+                manager,
+                stream,
+                UdpInboundIdentity {
+                    name: "test",
+                    port: endpoint.port(),
+                    user: None,
+                },
+            );
+            done.send(()).unwrap();
+            result
+        });
+        let target = TargetAddr::Ip(destination.local_addr().unwrap());
+        let mut malformed = build_udp_reply(&target, b"bad");
+        malformed[0] = 1;
+        control.send_to(&malformed, endpoint).unwrap();
+        control
+            .send_to(&[0, 0, 0, 3, 0, 0, 53, 1, 2, 3], endpoint)
+            .unwrap();
+        let round_trip = || {
+            let request = build_udp_reply(&target, b"ping");
+            client.send_to(&request, endpoint).unwrap();
+            let mut bytes = [0u8; 128];
+            let (len, source) = destination.recv_from(&mut bytes).unwrap();
+            assert_eq!(&bytes[..len], b"ping");
+            destination.send_to(b"pong", source).unwrap();
+            let (len, peer) = client.recv_from(&mut bytes).unwrap();
+            assert_eq!(peer, endpoint);
+            assert_eq!(&bytes[..len], &build_udp_reply(&target, b"pong")[..]);
+        };
+        round_trip();
+        control
+            .send_to(&build_udp_reply(&target, b"other"), endpoint)
+            .unwrap();
+        round_trip();
+        client
+            .send_to(&build_udp_reply(&target, &[]), endpoint)
+            .unwrap();
+        let mut bytes = [0; 32];
+        assert_eq!(destination.recv_from(&mut bytes).unwrap().0, 0);
+        drop(client_control);
+        closed.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap().unwrap();
     }
 
     #[test]

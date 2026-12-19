@@ -28,7 +28,7 @@ impl ConfigValidator {
     }
 
     /// Validate general configuration
-    fn validate_general(general: &GeneralConfig) -> Result<()> {
+    pub(super) fn validate_general(general: &GeneralConfig) -> Result<()> {
         for (label, port) in [
             ("socks_port", general.socks_port),
             ("mixed_port", general.mixed_port),
@@ -76,44 +76,39 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Validate DNS configuration
-    /// Validate the DNS section.
-    ///
-    /// Checked whether or not the section is enabled, because a syntax error is
-    /// a syntax error: a profile that carries a mistyped `fake-ip-range` has a
-    /// bug its author cannot see while the setting is inert, and it becomes a
-    /// mystery the day the feature is switched on.
-    fn validate_dns(dns: &DnsConfig) -> Result<()> {
-        if dns.enable && dns.listen.trim().is_empty() {
-            return Err(Error::config("DNS listen address cannot be empty"));
-        }
-        if dns.enable {
-            dns.listen
-                .trim()
-                .parse::<std::net::SocketAddr>()
-                .map_err(|error| {
-                    Error::config(format!(
-                        "dns.listen '{}' is not an address: {error}",
-                        dns.listen
-                    ))
-                })?;
-        }
+    /// The engine uses upstreams even when the client-facing listener is off.
+    pub(super) fn validate_dns(dns: &DnsConfig) -> Result<()> {
+        Self::validate_dns_upstreams(dns)?;
+        Self::validate_dns_settings(dns)
+    }
 
-        for (label, servers) in [
-            ("nameservers", &dns.nameservers),
-            ("fallback", &dns.fallback),
-            ("default-nameserver", &dns.default_nameserver),
-        ] {
-            for server in servers.iter() {
-                let upstream = crate::dns::upstream::Upstream::parse(server).map_err(|error| {
-                    Error::config(format!("dns.{label} entry '{server}': {error}"))
-                })?;
+    pub(super) fn validate_dns_upstreams(dns: &DnsConfig) -> Result<()> {
+        let mut needs_bootstrap = false;
+        let mut has_bootstrap = false;
+        let mut check_group = |label: &str, servers: &[String], policy: bool| -> Result<bool> {
+            let mut tunneled = None;
+            for (index, server) in servers.iter().enumerate() {
+                let upstream = crate::dns::Upstream::parse(server)
+                    .map_err(|error| Error::config(format!("dns.{label}[{index}]: {error}")))?;
                 if label == "default-nameserver" && upstream.needs_bootstrap() {
                     return Err(Error::config(format!(
-                        "dns.default-nameserver '{server}' must use an IP literal"
+                        "dns.default-nameserver[{index}] must use an IP literal"
                     )));
                 }
+                needs_bootstrap |= upstream.needs_bootstrap();
+                has_bootstrap |= !policy && upstream.is_literal();
+                let tunnel = upstream.protocol() == crate::dns::UpstreamProtocol::Masque;
+                if tunneled.replace(tunnel).is_some_and(|old| old != tunnel) {
+                    return Err(Error::config(format!("dns.{label}[{index}]: MASQUE cannot share a group with direct DNS")));
+                }
             }
+            Ok(tunneled.unwrap_or(false))
+        };
+        let tunneled = check_group("nameservers", &dns.nameservers, false)?;
+        let fallback_tunneled = check_group("fallback", &dns.fallback, false)?;
+        check_group("default-nameserver", &dns.default_nameserver, false)?;
+        if tunneled && !dns.fallback.is_empty() && !fallback_tunneled {
+            return Err(Error::config("dns.fallback must use MASQUE with a MASQUE default group"));
         }
 
         for (suffix, servers) in &dns.nameserver_policy {
@@ -122,46 +117,51 @@ impl ConfigValidator {
                     "dns.nameserver-policy contains an empty key".to_string(),
                 ));
             }
-            if servers.is_empty() {
-                return Err(Error::config(format!(
-                    "dns.nameserver-policy['{suffix}'] has no servers"
-                )));
-            }
             recurse_x::routing::NameserverPolicy::new(&[(suffix.clone(), 2)])
-                .map_err(|error| Error::config(format!("dns.nameserver-policy: {error}")))?;
-            for server in servers {
-                crate::dns::upstream::Upstream::parse(server).map_err(|error| {
-                    Error::config(format!("dns.nameserver-policy['{suffix}']: {error}"))
-                })?;
+                .map_err(|_| Error::config("dns.nameserver-policy contains an invalid pattern"))?;
+            if servers.is_empty() {
+                return Err(Error::config(
+                    "dns.nameserver-policy contains an empty group",
+                ));
             }
+            check_group(&format!("nameserver-policy['{suffix}']"), servers, true)?;
         }
+        if dns.dnssec && needs_bootstrap && !has_bootstrap {
+            return Err(Error::config("dns.dnssec requires a literal bootstrap server for named upstreams"));
+        }
+        if (dns.dnssec || dns.persist.is_some()) && dns.nameservers.is_empty() && dns.nameserver_policy.is_empty() {
+            return Err(Error::config("DNSSEC and persistence require at least one forwarding group"));
+        }
+        crate::dns::engine_resolver::trust_anchors(dns.dnssec, dns.dnssec_trust_anchors.as_deref()).map_err(Error::config)?;
+        if let Some(cache) = &dns.persist {
+            cache.validate().map_err(Error::config)?;
+        }
+        Ok(())
+    }
 
+    pub(super) fn validate_dns_settings(dns: &DnsConfig) -> Result<()> {
+        if dns.enable {
+            dns.listen
+                .trim()
+                .parse::<std::net::SocketAddr>()
+                .map_err(|error| Error::config(format!("dns.listen: {error}")))?;
+        }
         for pattern in &dns.fallback_filter.domain {
             recurse_x::pattern::DomainPattern::parse(pattern).map_err(|error| {
                 Error::config(format!("dns.fallback-filter.domain '{pattern}': {error}"))
             })?;
         }
 
-        // The fake-IP pool is an IPv4 pool: the stack hands out an `Ipv4Addr`,
-        // so an IPv6 range here is not a preference, it is unusable.
-        let pool = dns.fake_ip_network().map_err(Error::config)?;
-        if !matches!(pool, ipnet::IpNet::V4(_)) {
-            return Err(Error::config(format!(
-                "dns.fake-ip-range '{}' must be IPv4; the fake-IP pool hands out IPv4 addresses",
-                dns.fake_ip_range
-            )));
-        }
+        crate::netstack::solidtcp::FakeIpConfig::from_cidr(&dns.fake_ip_range)
+            .map_err(|error| Error::config(format!("dns.{error}")))?;
 
         for entry in &dns.fake_ip_filter {
-            if entry.trim().is_empty() {
-                return Err(Error::config(
-                    "dns.fake-ip-filter contains an empty suffix".to_string(),
-                ));
-            }
+            recurse_x::pattern::DomainPattern::parse(entry)
+                .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?;
         }
 
         for network in &dns.fallback_filter.ipcidr {
-            if network.trim().parse::<ipnet::IpNet>().is_err() {
+            if !network.contains('/') || recurse_x::cidr::IpCidr::parse(network.trim()).is_none() {
                 return Err(Error::config(format!(
                     "dns.fallback-filter.ipcidr '{network}' is not a CIDR"
                 )));
@@ -169,24 +169,28 @@ impl ConfigValidator {
         }
 
         for (host, address) in &dns.hosts {
-            if host.trim().is_empty() {
+            use recurse_x::pattern::DomainPattern;
+            if !matches!(DomainPattern::parse(host), Ok(pattern) if pattern != DomainPattern::Any)
+                || address.trim().parse::<std::net::IpAddr>().is_err()
+            {
                 return Err(Error::config(
-                    "dns.hosts contains an empty host name".to_string(),
+                    "dns.hosts requires a specific domain pattern and an IP literal",
                 ));
-            }
-            // A value that is not an IP literal is deliberately accepted rather
-            // than rejected: this dialect allows aliasing one name to another
-            // here, and refusing to load a whole profile over an entry
-            // this build cannot use would be a worse outcome than ignoring it.
-            // The consumer warns about the entries it skips.
-            if address.trim().is_empty() {
-                return Err(Error::config(format!("dns.hosts['{host}'] has no value")));
             }
         }
 
-        if dns.cache_size == 0 {
+        if !(1..=65_536).contains(&dns.cache_size) {
+            return Err(Error::config("dns.cache-size must be in 1..65536"));
+        }
+        if !(1..=60_000).contains(&dns.query_budget_ms) {
+            return Err(Error::config("dns.query-budget-ms must be in 1..60000"));
+        }
+        if dns.max_ttl_cap > 604_800
+            || dns.negative_ttl_cap > 300
+            || dns.stale_window_secs > 259_200
+        {
             return Err(Error::config(
-                "dns.cache-size must be at least 1".to_string(),
+                "DNS cache TTL or stale window exceeds its limit",
             ));
         }
 
@@ -311,6 +315,21 @@ impl ConfigValidator {
                 | OutboundType::ShadowTls
                 | OutboundType::Naive => {
                     Self::require_outbound_endpoint(outbound)?;
+                    if matches!(
+                        outbound.outbound_type,
+                        OutboundType::Vless | OutboundType::Vmess | OutboundType::Trojan
+                    ) {
+                        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                            crate::engine::outbound::build_outbound_proxy(outbound)
+                        })
+                        .map_err(|_| {
+                            Error::config(format!(
+                                "Invalid {} configuration for outbound '{}'",
+                                outbound.outbound_type.as_str().to_ascii_uppercase(),
+                                outbound.tag
+                            ))
+                        })?;
+                    }
                 }
                 // Proxy group types don't need server/port
                 OutboundType::Selector
@@ -436,8 +455,9 @@ impl ConfigValidator {
             }
 
             let members = outbound.group_list("outbounds")?;
+            let sources = outbound.group_list("use")?;
 
-            if members.is_empty() {
+            if members.is_empty() && sources.is_empty() {
                 return Err(Error::config(format!(
                     "Proxy group '{}' must reference at least one outbound",
                     outbound.tag
@@ -465,7 +485,7 @@ impl ConfigValidator {
             }
 
             // A group's `use:` option must reference a declared proxy provider.
-            for use_name in outbound.group_list("use")? {
+            for use_name in sources {
                 if !provider_names.contains(use_name.as_str()) {
                     return Err(Error::config(format!(
                         "Proxy group '{}' references unknown proxy provider: {}",
@@ -486,7 +506,7 @@ impl ConfigValidator {
 
     // The data plane follows group membership recursively, so bound both the
     // validation walk and the longest path through the compiled group graph.
-    fn validate_group_depth<'a>(
+    pub(super) fn validate_group_depth<'a>(
         tag: &'a str,
         groups: &'a HashMap<&str, Vec<String>>,
         depths: &mut HashMap<&'a str, usize>,
@@ -566,8 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unusable_fake_ip_ranges_before_tun_startup() {
+        for range in ["198.18.0.0/15", "198.18.0.0/25", "fd00::/64"] {
+            let dns = DnsConfig {
+                fake_ip_range: range.into(),
+                ..DnsConfig::default()
+            };
+            let error = ConfigValidator::validate_dns(&dns).unwrap_err().to_string();
+            assert!(error.contains(range), "{error}");
+        }
+    }
+
+    #[test]
     fn malformed_dns_upstreams_are_rejected_before_startup() {
-        for server in ["", "garbage server", "udp://127.0.0.1:0", "ftp://dns.test"] {
+        for server in [
+            "",
+            "garbage server",
+            "udp://127.0.0.1:0",
+            "ftp://dns.test",
+            "https://dns.test:65536/dns-query?token=private-token",
+            "https://[2001:db8::1]/private-token#bad..name",
+        ] {
             for field in [
                 "nameservers",
                 "fallback",
@@ -586,8 +625,25 @@ mod tests {
                 }
                 let error = ConfigValidator::validate_dns(&dns).unwrap_err().to_string();
                 assert!(error.contains(field), "{field}, {server}: {error}");
+                assert!(!error.contains("private-token"));
             }
         }
+    }
+
+    #[test]
+    fn invalid_hosts_and_fake_ip_exceptions_fail_before_installation() {
+        for (host, ip) in [("*", "::1"), ("bad..test", "::1"), ("a.test", "b.test")] {
+            let dns = DnsConfig {
+                hosts: [(host.into(), ip.into())].into(),
+                ..Default::default()
+            };
+            assert!(ConfigValidator::validate_dns(&dns).is_err());
+        }
+        let dns = DnsConfig {
+            fake_ip_filter: vec!["time.*..test".into()],
+            ..Default::default()
+        };
+        assert!(ConfigValidator::validate_dns(&dns).is_err());
     }
 
     #[test]

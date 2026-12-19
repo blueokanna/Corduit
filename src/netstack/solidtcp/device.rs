@@ -24,7 +24,7 @@ pub struct DeviceConfig {
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
-            mtu: 1500,
+            mtu: super::packet::DEFAULT_MTU,
             read_buffer_size: 65535,
             write_queue_size: 4096,
             name: "tun0".to_string(),
@@ -231,9 +231,6 @@ pub mod android {
 
     impl VirtualDeviceTrait for AndroidTunDevice {
         fn read_packet(&self, buf: &mut [u8]) -> Result<usize> {
-            // The TUN fd is owned once by this device; read through it
-            // directly instead of wrapping it in a fresh `File` per call
-            // (which would be both wasteful and an unsafe ownership dance).
             let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n < 0 {
                 self.stats.record_read_error();

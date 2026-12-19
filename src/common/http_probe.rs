@@ -25,10 +25,8 @@ impl HttpProbe {
         if url.len() > MAX_STATUS_LINE || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
             return Err(Error::config("Invalid HTTP probe URL"));
         }
-        let url = Url::parse(url).map_err(|e| Error::config(format!("Invalid test URL: {e}")))?;
-        if url.userinfo.is_some() {
-            return Err(Error::config("Probe URLs must not contain credentials"));
-        }
+        let url = super::http::parse_url(url)
+            .map_err(|e| Error::config(format!("Invalid test URL: {e}")))?;
         let start = Instant::now();
         let deadline = start
             .checked_add(timeout)

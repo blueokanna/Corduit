@@ -37,6 +37,16 @@ jobs:
 
       - name: Test all features
         run: cargo test --locked --workspace --all-features
+
+      - name: Linux dual-stack TUN in an isolated network namespace
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          test -c /dev/net/tun
+          binary=$(cargo test --locked --all-features --test linux_tun --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "linux_tun" and .executable != null) | .executable')
+          sudo timeout 60s unshare --net -- "$binary" --ignored --exact global_capture_and_teardown --nocapture
+
       - name: Examples (offline smoke tests)
         run: |
           cargo run --locked --example minimal
@@ -142,6 +152,18 @@ jobs:
 
       - name: Check (iOS)
         run: cargo check --locked --workspace --target aarch64-apple-ios
+
+  harmonyos:
+    name: HarmonyOS (aarch64-unknown-linux-ohos)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos
+      - uses: Swatinem/rust-cache@v2
+      - name: Check HarmonyOS engine and VPN tests
+        run: cargo check --locked --all-features --lib --tests --target aarch64-unknown-linux-ohos
 
   # ---- Lints: keep the tree warning-free -----------------------------------
   lint:

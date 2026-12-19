@@ -24,9 +24,8 @@
 //!   client an address nothing can reverse would be strictly worse than one that
 //!   answers with the real address. `enhanced-mode: fake-ip` therefore belongs
 //!   to `netstack`, and the engine says so when a profile sets both.
-//! - **DNSSEC.** RecurseX 0.2.6 has local RSA/SHA-256 verification, not a
-//!   root-anchored validation chain. Neither local success nor an upstream
-//!   AD bit is represented as complete DNSSEC authentication here.
+//! - **Upstream AD trust.** With `dns.dnssec`, RecurseX authenticates the chain
+//!   locally and handles client CD, DO and AD flags.
 //! - **Public recursion.** Loopback clients are allowed by default. The engine's
 //!   explicit allow-lan setting adds private and link-local client ranges;
 //!   binding a wildcard address alone never opens recursion.
@@ -65,9 +64,15 @@ fn server_config(allow_lan: bool) -> ServerConfig {
     }
 }
 
+struct Maintenance {
+    resolver: Arc<Resolver>,
+    worker: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
 /// A running client-facing DNS listener.
 pub struct DnsServer {
     server: Arc<Server>,
+    maintenance: Option<Maintenance>,
     /// The addresses it actually bound, in the order it bound them.
     ///
     /// Recorded rather than assumed: a configured port of `0` is resolved by the
@@ -84,6 +89,22 @@ impl DnsServer {
     /// hands out truncation with nowhere to go — so there is no knob for it.
     pub fn start(resolver: Arc<Resolver>, listen: SocketAddr) -> std::io::Result<Self> {
         Self::start_with_lan_access(resolver, listen, false)
+    }
+
+    /// Only the engine owns its resolver. A caller-supplied resolver can be
+    /// shared between listeners, so those listeners do not control its workers.
+    pub(crate) fn start_managed(
+        resolver: Arc<Resolver>,
+        listen: SocketAddr,
+        allow_lan: bool,
+    ) -> std::io::Result<Self> {
+        let mut listener = Self::start_with_lan_access(resolver.clone(), listen, allow_lan)?;
+        let worker = resolver.spawn_maintenance();
+        listener.maintenance = Some(Maintenance {
+            resolver,
+            worker: parking_lot::Mutex::new(Some(worker)),
+        });
+        Ok(listener)
     }
 
     /// Start with the profile's explicit LAN permission. Public client ranges
@@ -118,7 +139,11 @@ impl DnsServer {
                             .collect::<Vec<_>>()
                             .join(" / ")
                     );
-                    return Ok(Self { server, bound });
+                    return Ok(Self {
+                        server,
+                        bound,
+                        maintenance: None,
+                    });
                 }
                 Err(error) => {
                     server.shutdown();
@@ -153,6 +178,13 @@ impl DnsServer {
     /// Stop and wait for every loop to exit.
     pub fn stop(&self) {
         self.server.shutdown();
+        if let Some(maintenance) = &self.maintenance {
+            maintenance.resolver.shutdown();
+            let handle = maintenance.worker.lock().take();
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+        }
         self.server.join();
         info!("DNS listener stopped");
     }
@@ -166,6 +198,9 @@ impl Drop for DnsServer {
     /// without the join. [`DnsServer::stop`] is what an orderly shutdown calls.
     fn drop(&mut self) {
         self.server.shutdown();
+        if let Some(maintenance) = &self.maintenance {
+            maintenance.resolver.shutdown();
+        }
     }
 }
 
@@ -235,6 +270,42 @@ mod tests {
             .expect("the listener binds a loopback port")
     }
 
+    #[test]
+    fn listener_only_stops_its_own_maintenance() {
+        let resolver = client_resolver(EngineDnsSettings {
+            nameservers: vec!["127.0.0.1:53".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        DnsServer::start(resolver.clone(), addr).unwrap().stop();
+        assert!(!resolver.is_shutting_down());
+        let server = DnsServer::start_managed(resolver.clone(), addr, false).unwrap();
+        server.stop();
+        server.stop();
+        assert!(resolver.is_shutting_down());
+    }
+
+    #[test]
+    fn managed_listener_starts_maintenance_after_binding_and_signals_on_drop() {
+        let resolver = client_resolver(EngineDnsSettings {
+            nameservers: vec!["127.0.0.1:53".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(
+            DnsServer::start_managed(resolver.clone(), occupied.local_addr().unwrap(), false)
+                .is_err()
+        );
+        assert!(!resolver.is_shutting_down());
+        let server =
+            DnsServer::start_managed(resolver.clone(), "127.0.0.1:0".parse().unwrap(), false)
+                .unwrap();
+        drop(server);
+        assert!(resolver.is_shutting_down());
+    }
+
     /// The profile's `hosts` pin answers over both transports.
     ///
     /// The pin is what proves the answer came from the listener rather than from
@@ -274,6 +345,31 @@ mod tests {
 
         assert_eq!(server.shed(), 0, "nothing should have been dropped");
         server.stop();
+    }
+
+    #[test]
+    fn localhost_pin_does_not_send_subdomains_upstream_or_merge_with_the_default() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        for (pattern, child) in [("localhost", 1), ("*.LOCALHOST.", 42)] {
+            let server = listener(EngineDnsSettings {
+                nameservers: vec![upstream.local_addr().unwrap().to_string()],
+                hosts: HashMap::from([(pattern.into(), [127, 0, 0, 42].into())]),
+                query_budget_ms: 300,
+                ..Default::default()
+            });
+            for (host, last) in [("localhost", 42), ("app.localhost", child)] {
+                let packet = ask_udp(server.bound()[0], &query_for(host));
+                let reply = Message::parse(&packet).unwrap();
+                assert_eq!(reply.answers.len(), 1, "{pattern} / {host}");
+                assert_eq!(reply.answers[0].rdata, RData::A([127, 0, 0, last].into()));
+            }
+            server.stop();
+        }
+        assert_eq!(
+            upstream.recv_from(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     /// `nameserver-policy` reaches a listener the same way it reaches the

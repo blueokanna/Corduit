@@ -336,7 +336,7 @@ proptest! {
     /// **Validates: Requirements 8.1-8.5**
     #[test]
     fn test_proxy_provider_yaml_parsing(
-        proxy_names in prop::collection::vec("[a-z]{3,10}", 1..5)
+        proxy_names in prop::collection::btree_set("node-[a-z]{3,10}", 1..5)
     ) {
         let config = ProxyProviderConfig {
             name: "test".to_string(),
@@ -349,28 +349,19 @@ proptest! {
 
         let provider = ProxyProvider::new(config);
 
-        let proxies_json: Vec<String> = proxy_names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                format!(
-                    r#"{{"type": "socks5", "tag": "{}", "server": "127.0.0.1", "port": {}}}"#,
-                    name,
-                    1080 + i
-                )
-            })
-            .collect();
-
-        let json_content = format!(r#"{{"proxies": [{}]}}"#, proxies_json.join(", "));
-
-        let result = provider.parse_proxies(&json_content);
+        let mut yaml = String::from("proxies:\n");
+        for (i, name) in proxy_names.iter().enumerate() {
+            yaml.push_str(&format!("  - {{type: socks5, name: {name}, server: 127.0.0.1, port: {}}}\n", 1080 + i));
+        }
+        let result = provider.parse_proxies(&yaml);
         prop_assert!(result.is_ok(), "Parsing should succeed: {:?}", result.err());
 
         let configs = result.unwrap();
         prop_assert_eq!(configs.len(), proxy_names.len(), "Should parse all proxies");
 
-        for (i, config) in configs.iter().enumerate() {
-            prop_assert_eq!(&config.tag, &proxy_names[i]);
+        for (i, (config, name)) in configs.iter().zip(&proxy_names).enumerate() {
+            prop_assert_eq!(&config.tag, name);
+            prop_assert_eq!(config.port, Some(1080 + i as u16));
             prop_assert_eq!(config.outbound_type, OutboundType::Socks5);
         }
     }

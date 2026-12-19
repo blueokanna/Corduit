@@ -8,8 +8,12 @@
 //! | `select` | the user's choice, and nothing else |
 //! | `url-test` | the lowest measured HTTP latency |
 //! | `fallback` | the first member that is alive, in configured order |
-//! | `load-balance` | rotation across the members that are alive |
+//! | `load-balance` | rotation, hashing or adaptive `smart` selection |
 //! | `relay` | chaining, which is not a choice at all |
+//!
+//! With `strategy: smart`, `urls` accepts one to eight HTTP(S) probe URLs and
+//! supersedes `url`. Literal IPv4 and IPv6 probes inform their own families.
+//! Domain probes stay independent of DNS resolution by the selected proxy.
 //!
 //! Treating them as one policy — "use the first member, or whatever the user
 //! picked" — is the single most consequential shortcut available here, because
@@ -40,12 +44,13 @@
 //! owns the stream cannot offer per-connection failover; it would have to lend
 //! the stream and hand it back on failure.
 //!
-//! What is implemented instead is the part that does work: a failed relay
-//! retires that member, so the *next* connection avoids it. Combined with
-//! health-driven selection that covers the realistic failure mode — a node that
-//! goes away and stays away — without lying about what a single connection can
-//! survive.
+//! A failed relay informs future selections. Smart backs off for the affected
+//! destination and transport, while periodic probes maintain group-wide health.
+//! Each TCP stream and each UDP submission is passed to one member at most.
 
+mod smart;
+
+use self::smart::{Route, Smart};
 use crate::common::cancel::CancellationToken;
 use crate::common::stream::BoxStream;
 use crate::engine::config::{OutboundConfig, OutboundType};
@@ -98,6 +103,8 @@ enum BalanceKey {
     /// Like consistent hashing, keyed on destination *and* port, which pins a
     /// service's flows together instead of only its hostname.
     StickySessions,
+    /// Combine probe quality, active relays and destination-specific failures.
+    Smart,
 }
 
 impl BalanceKey {
@@ -108,6 +115,7 @@ impl BalanceKey {
             "round-robin" | "round_robin" | "roundrobin" | "rr" => Some(Self::RoundRobin),
             "consistent-hashing" | "consistent_hashing" | "ch" => Some(Self::ConsistentHashing),
             "sticky-sessions" | "sticky_sessions" | "sticky" => Some(Self::StickySessions),
+            "smart" => Some(Self::Smart),
             _ => None,
         }
     }
@@ -119,9 +127,13 @@ impl BalanceKey {
 /// sharing a TLD do not share a node, and stable across processes, which is what
 /// makes the mapping reproducible for the operator reading the logs.
 fn fnv1a(bytes: &[u8]) -> u64 {
+    hash_bytes(bytes.iter().copied())
+}
+
+fn hash_bytes(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in bytes {
-        hash ^= u64::from(*byte);
+        hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
     hash
@@ -137,7 +149,7 @@ pub enum GroupStrategy {
     UrlTest,
     /// The first member that is alive, in configured order.
     Fallback,
-    /// Alive members in rotation.
+    /// Members selected by the configured load-balancing strategy.
     LoadBalance,
     /// Members chained, in order, into one tunnel.
     Relay,
@@ -199,6 +211,7 @@ pub struct GroupOutbound {
     sticky: RwLock<Option<String>>,
     /// How `load-balance` picks a member.
     balance: BalanceKey,
+    smart: Option<Box<Smart>>,
     test_url: String,
     test_timeout: Duration,
     probe_interval: Duration,
@@ -208,6 +221,21 @@ pub struct GroupOutbound {
 }
 
 impl GroupOutbound {
+    pub(super) fn configured_members(config: &OutboundConfig) -> Result<Vec<String>> {
+        let mut members = config.group_list("outbounds")?;
+        if config.outbound_type == OutboundType::Loadbalance
+            && option_string(config, "strategy")
+                .as_deref()
+                .and_then(BalanceKey::parse)
+                == Some(BalanceKey::Smart)
+        {
+            // A repeated tag must not give a failed proxy a second identity.
+            let mut seen = std::collections::HashSet::new();
+            members.retain(|tag| seen.insert(tag.clone()));
+        }
+        Ok(members)
+    }
+
     /// Build a group from its configuration.
     ///
     /// The strategy comes from the outbound type, which is why this cannot be a
@@ -222,7 +250,7 @@ impl GroupOutbound {
                 ))
             })?;
 
-        let members = config.group_list("outbounds")?;
+        let members = Self::configured_members(&config)?;
 
         if members.is_empty() {
             // A group with no members cannot decide anything. Failing here is
@@ -263,12 +291,22 @@ impl GroupOutbound {
                 tracing::warn!(
                     "Proxy group '{}' asks for load-balance strategy '{value}', which this build \
                      does not implement; rotating round-robin instead. Supported: round-robin, \
-                     consistent-hashing, sticky-sessions",
+                     consistent-hashing, sticky-sessions, smart",
                     config.tag
                 );
                 BalanceKey::default()
             }),
             None => BalanceKey::default(),
+        };
+        let smart = if strategy == GroupStrategy::LoadBalance && balance == BalanceKey::Smart {
+            Some(Box::new(Smart::new(
+                &config,
+                &test_url,
+                test_timeout,
+                members.len(),
+            )?))
+        } else {
+            None
         };
 
         tracing::info!(
@@ -289,6 +327,7 @@ impl GroupOutbound {
             tolerance,
             sticky: RwLock::new(None),
             balance,
+            smart,
             test_url,
             test_timeout,
             probe_interval: probe_interval.max(Duration::from_secs(1)),
@@ -356,19 +395,10 @@ impl GroupOutbound {
         outcome: &Result<()>,
         connection: Option<&crate::engine::connection_tracker::TrackedConnection>,
     ) {
-        if connection.is_some_and(|c| c.cancellation_token().is_cancelled()) {
-            return;
-        }
-        if connection.is_some_and(|c| c.get_download() > 0) || outcome.is_ok() {
-            self.record_success(tag, None);
-        } else if !matches!(
-            outcome,
-            Err(Error::Dns { .. }
-                | Error::Config { .. }
-                | Error::Routing { .. }
-                | Error::ResourceExhausted { .. })
-        ) {
-            self.record_failure(tag);
+        match relay_success(outcome, connection) {
+            Some(true) => self.record_success(tag, None),
+            Some(false) => self.record_failure(tag),
+            None => {}
         }
     }
 
@@ -413,8 +443,7 @@ impl GroupOutbound {
 
     /// The member that would serve `target`.
     ///
-    /// Only `load-balance` needs the destination — it hashes it — so every other
-    /// policy takes the `None` path and answers exactly what it answered before.
+    /// Only the hashing and Smart load-balancing strategies use the target.
     fn primary_for(&self, target: Option<&TargetAddr>) -> Result<String> {
         match self.strategy {
             GroupStrategy::Select => self
@@ -447,6 +476,11 @@ impl GroupOutbound {
     /// connections on one node — a login that must hit the same egress twice, or a
     /// streaming session whose chunks would otherwise leave from three countries.
     fn balanced_member(&self, target: Option<&TargetAddr>) -> Result<String> {
+        if let Some(smart) = &self.smart {
+            let route = target.map(|target| Route::new(target, false));
+            let (index, _) = smart.choose(self, route, std::time::Instant::now())?;
+            return Ok(self.members[index].clone());
+        }
         let available = self.available_members();
         if available.is_empty() {
             return Err(self.empty_group_error());
@@ -512,6 +546,29 @@ impl GroupOutbound {
         Some(elected)
     }
 
+    fn with_udp<T>(
+        &self,
+        target: &TargetAddr,
+        waits_for_reply: bool,
+        send: impl FnOnce(&dyn OutboundProxy) -> Result<T>,
+    ) -> Result<T> {
+        let Some(smart) = &self.smart else {
+            return send(self.resolved_for(Some(target))?.as_ref());
+        };
+        let route = Route::new(target, true);
+        let (index, proxy) = smart.choose(self, Some(route), std::time::Instant::now())?;
+        let outcome = send(proxy.as_ref());
+        if let Some(success) = relay_success(&outcome, None) {
+            let now = std::time::Instant::now();
+            if success && !waits_for_reply {
+                smart.submitted(index, route, now);
+            } else {
+                smart.report(index, route, success, now);
+            }
+        }
+        outcome
+    }
+
     fn empty_group_error(&self) -> Error {
         Error::config(format!(
             "Proxy group '{}' has no selectable member",
@@ -543,7 +600,15 @@ impl GroupOutbound {
     /// Exposed so a caller can force a refresh (a "test all" button, or a first
     /// connection through a group whose prober has not run yet).
     pub fn probe_all(&self) {
-        let members = self.members.clone();
+        let _round = if let Some(smart) = &self.smart {
+            let Some(guard) = smart.probing.try_lock() else {
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        let members = &self.members;
         let workers = MAX_PROBE_CONCURRENCY.min(members.len());
         if workers == 0 {
             return;
@@ -567,7 +632,14 @@ impl GroupOutbound {
                                 .push((tag.clone(), Err(Error::config("not in registry"))));
                             continue;
                         };
-                        let measured = proxy.test_http_latency(&self.test_url, self.test_timeout);
+                        let measured = if let Some(smart) = &self.smart {
+                            let Some(result) = smart.probe(self, index, proxy.as_ref()) else {
+                                break;
+                            };
+                            result
+                        } else {
+                            proxy.test_http_latency(&self.test_url, self.test_timeout)
+                        };
                         results.lock().push((tag.clone(), measured));
                     }
                 });
@@ -663,6 +735,10 @@ impl std::fmt::Debug for GroupOutbound {
 }
 
 impl OutboundProxy for GroupOutbound {
+    fn group_members(&self) -> Option<&[String]> {
+        Some(self.members())
+    }
+
     fn connect(&self) -> Result<()> {
         Ok(())
     }
@@ -680,6 +756,12 @@ impl OutboundProxy for GroupOutbound {
     }
 
     fn supports_udp(&self) -> bool {
+        if self.smart.is_some() {
+            return self
+                .members
+                .iter()
+                .any(|tag| self.find(tag).is_some_and(|proxy| proxy.supports_udp()));
+        }
         self.resolved()
             .map(|proxy| proxy.supports_udp())
             .unwrap_or(false)
@@ -695,6 +777,16 @@ impl OutboundProxy for GroupOutbound {
         target: TargetAddr,
         connection: Option<Arc<crate::engine::connection_tracker::TrackedConnection>>,
     ) -> Result<()> {
+        if let Some(smart) = &self.smart {
+            let route = Route::new(&target, false);
+            let (index, proxy) = smart.choose(self, Some(route), std::time::Instant::now())?;
+            let _active = smart.start_relay(index);
+            let outcome = proxy.relay_tcp_with_connection(inbound, target, connection.clone());
+            if let Some(success) = relay_success(&outcome, connection.as_deref()) {
+                smart.report(index, route, success, std::time::Instant::now());
+            }
+            return outcome;
+        }
         let tag = self.primary_for(Some(&target))?;
         let proxy = self.find(&tag).ok_or_else(|| {
             Error::config(format!(
@@ -709,21 +801,40 @@ impl OutboundProxy for GroupOutbound {
     }
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        let proxy = self.resolved_for(Some(target))?;
-        proxy.relay_udp_packet(target, data)
+        self.with_udp(target, true, |proxy| proxy.relay_udp_packet(target, data))
     }
 
     /// Delegated so a member's session-based UDP path is used when the group
     /// is what the rules selected; the default implementation here would fall
     /// back to the member's blocking one-shot relay instead.
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
-        let proxy = self.resolved_for(Some(target))?;
-        proxy.udp_submit(target, data, sink)
+        self.with_udp(target, false, |proxy| proxy.udp_submit(target, data, sink))
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
         let proxy = self.resolved()?;
         proxy.test_http_latency(test_url, timeout)
+    }
+}
+
+fn relay_success<T>(
+    outcome: &Result<T>,
+    connection: Option<&crate::engine::connection_tracker::TrackedConnection>,
+) -> Option<bool> {
+    if connection.is_some_and(|c| c.cancellation_token().is_cancelled()) {
+        return None;
+    }
+    if connection.is_some_and(|c| c.get_download() > 0) || outcome.is_ok() {
+        return Some(true);
+    }
+    match outcome {
+        Err(
+            Error::Dns { .. }
+            | Error::Config { .. }
+            | Error::Routing { .. }
+            | Error::ResourceExhausted { .. },
+        ) => None,
+        _ => Some(false),
     }
 }
 
@@ -1059,7 +1170,7 @@ mod tests {
             nextjson::from_str(r#"{"name":"feed","type":"file"}"#).unwrap();
         provider.path = Some(path.to_str().unwrap().to_owned());
         let mut file = std::fs::File::create_new(&path).unwrap();
-        file.write_all(br#"[{"type":"direct","tag":"B"},{"type":"direct","tag":"C"}]"#)
+        file.write_all(br#"[{"type":"http","tag":"B","server":"b.test","port":80},{"type":"http","tag":"C","server":"c.test","port":80}]"#)
             .unwrap();
         drop(file);
         let providers = ProxyProviderManager::new();
@@ -1072,7 +1183,7 @@ mod tests {
                 r#"{{"type":"selector","tag":"G","outbounds":"[\"A\",\"B\"]","use":{feed}}}"#
             ))
             .unwrap();
-            OutboundManager::expand_provider_use(&mut config, &providers).unwrap();
+            OutboundManager::expand_provider_use(&mut config, &providers.snapshot()).unwrap();
             assert_eq!(config.group_list("outbounds").unwrap(), ["A", "B", "C"]);
         }
     }

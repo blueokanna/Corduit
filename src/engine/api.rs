@@ -256,7 +256,7 @@ fn update_config(state: &ApiState, body: String) -> Response<Body> {
             );
         }
     };
-    match state.proxy_manager.reload(request.config) {
+    match crate::api::reload_dashboard(&state.proxy_manager, request.config) {
         Ok(()) => json_response(
             StatusCode::OK,
             &ApiResponse::success("Configuration updated successfully".to_string()),

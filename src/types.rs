@@ -1,3 +1,7 @@
+use crate::dns::engine_resolver::{
+    default_max_ttl_cap, default_negative_ttl_cap, default_query_budget_ms,
+    default_stale_window_secs,
+};
 use nextjson::{NsonDeserialize, NsonSerialize};
 
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
@@ -73,6 +77,20 @@ pub struct DnsConfig {
     /// Forward-cache capacity. `None` keeps the engine default.
     #[njson(default)]
     pub cache_size: Option<usize>,
+    #[njson(default)]
+    pub query_budget_ms: Option<u64>,
+    #[njson(default)]
+    pub max_ttl_cap: Option<u32>,
+    #[njson(default)]
+    pub negative_ttl_cap: Option<u32>,
+    #[njson(default)]
+    pub stale_window_secs: Option<u32>,
+    #[njson(default)]
+    pub dnssec: bool,
+    #[njson(default, alias = "dnssec-trust-anchors")]
+    pub dnssec_trust_anchors: Option<Vec<crate::dns::DnssecTrustAnchor>>,
+    #[njson(default)]
+    pub persist: Option<crate::dns::DnsPersistence>,
 }
 
 /// `fallback-filter` for FFI.
@@ -238,6 +256,7 @@ pub struct ActiveConnection {
 pub struct TunStatus {
     pub enabled: bool,
     pub interface_name: Option<String>,
+    /// Configured interface MTU, when Corduit owns the interface settings.
     pub mtu: Option<u32>,
     pub error: Option<String>,
 }
@@ -387,6 +406,20 @@ pub struct DnsConfigDto {
     pub use_hosts: bool,
     #[njson(default)]
     pub cache_size: usize,
+    #[njson(default = "default_query_budget_ms")]
+    pub query_budget_ms: u64,
+    #[njson(default = "default_max_ttl_cap")]
+    pub max_ttl_cap: u32,
+    #[njson(default = "default_negative_ttl_cap")]
+    pub negative_ttl_cap: u32,
+    #[njson(default = "default_stale_window_secs")]
+    pub stale_window_secs: u32,
+    #[njson(default)]
+    pub dnssec: bool,
+    #[njson(default)]
+    pub dnssec_trust_anchors: Option<Vec<crate::dns::DnssecTrustAnchor>>,
+    #[njson(default)]
+    pub persist: Option<crate::dns::DnsPersistence>,
 }
 
 // ============== From Trait Implementations for DTO Types ==============
@@ -563,6 +596,13 @@ impl DnsConfigDto {
             host_count: 0,
             use_hosts: true,
             cache_size: 4096,
+            query_budget_ms: default_query_budget_ms(),
+            max_ttl_cap: default_max_ttl_cap(),
+            negative_ttl_cap: default_negative_ttl_cap(),
+            stale_window_secs: default_stale_window_secs(),
+            dnssec: false,
+            dnssec_trust_anchors: None,
+            persist: None,
         }
     }
 }
@@ -584,6 +624,13 @@ impl Default for DnsConfigDto {
             host_count: 0,
             use_hosts: true,
             cache_size: 4096,
+            query_budget_ms: default_query_budget_ms(),
+            max_ttl_cap: default_max_ttl_cap(),
+            negative_ttl_cap: default_negative_ttl_cap(),
+            stale_window_secs: default_stale_window_secs(),
+            dnssec: false,
+            dnssec_trust_anchors: None,
+            persist: None,
         }
     }
 }
@@ -693,6 +740,52 @@ impl DnsConfigDto {
             host_count: config.hosts.len(),
             use_hosts: config.use_hosts,
             cache_size: config.cache_size,
+            query_budget_ms: config.query_budget_ms,
+            max_ttl_cap: config.max_ttl_cap,
+            negative_ttl_cap: config.negative_ttl_cap,
+            stale_window_secs: config.stale_window_secs,
+            dnssec: config.dnssec,
+            dnssec_trust_anchors: config.dnssec_trust_anchors.clone(),
+            persist: config.persist.clone(),
+        }
+    }
+}
+
+/// RecurseX counters for the current profile, excluding clients of the standalone listener.
+#[derive(Debug, Clone, NsonSerialize)]
+pub struct DnsStatsDto {
+    pub configured: bool,
+    pub primary: Option<ResolverStatsDto>,
+    pub fallback: Option<ResolverStatsDto>,
+}
+
+#[derive(Debug, Clone, NsonSerialize)]
+pub struct ResolverStatsDto {
+    pub queries: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub served_stale: u64,
+    pub prefetches: u64,
+    pub coalesced: u64,
+    pub policy_routed: u64,
+    pub fallback_triggered: u64,
+    pub failure_cache_hits: u64,
+    pub avg_resolve_us: u64,
+}
+
+impl From<recurse_x::stats::StatsSnapshot> for ResolverStatsDto {
+    fn from(stats: recurse_x::stats::StatsSnapshot) -> Self {
+        Self {
+            queries: stats.queries,
+            cache_hits: stats.cache_hits,
+            cache_misses: stats.cache_misses,
+            served_stale: stats.served_stale,
+            prefetches: stats.prefetches,
+            coalesced: stats.coalesced,
+            policy_routed: stats.policy_routed,
+            fallback_triggered: stats.fallback_triggered,
+            failure_cache_hits: stats.failure_cache_hits,
+            avg_resolve_us: stats.avg_resolve_us,
         }
     }
 }

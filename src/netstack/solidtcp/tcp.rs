@@ -1,17 +1,20 @@
 //! TCP connection management
 
 use super::send::{Segment, SendQueue};
+use super::stack::tcp_relay::Signal;
+use super::stats::StackStats;
 use crate::netstack::solidtcp::error::Result;
 use crate::netstack::solidtcp::nat::NatKey;
 use crate::netstack::solidtcp::packet::{DEFAULT_MSS_V4, DEFAULT_MSS_V6, TcpInfo};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, IoSlice, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, trace};
 
 /// The largest receive window a TCP header can carry.
 ///
@@ -19,6 +22,29 @@ use tracing::{debug, info, trace, warn};
 /// truncated on the wire: the window we compute and the window the peer acts
 /// on would disagree, and nothing would report the difference.
 pub const MAX_RECV_WINDOW: u16 = 65535;
+const MAX_OUT_OF_ORDER_SEGMENTS: usize = 128;
+const MAX_PROXY_CHUNKS: usize = 128;
+
+#[derive(Default)]
+struct ProxyQueue {
+    bytes: AtomicUsize,
+    chunks: AtomicUsize,
+    alive: AtomicBool,
+}
+
+impl ProxyQueue {
+    fn submit(&self, tx: &mpsc::Sender<Vec<u8>>, data: Vec<u8>) -> bool {
+        let len = data.len();
+        self.bytes.fetch_add(len, Ordering::Relaxed);
+        self.chunks.fetch_add(1, Ordering::Relaxed);
+        if tx.send(data).is_err() {
+            self.bytes.fetch_sub(len, Ordering::Relaxed);
+            self.chunks.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+}
 
 /// What the proxy writer owns on a connection's behalf.
 ///
@@ -36,22 +62,31 @@ pub const MAX_RECV_WINDOW: u16 = 65535;
 /// hand its bytes back to the window, or the connection would sit at a window
 /// of zero for the rest of its life.
 pub struct ProxyWriter {
-    inflight: Arc<AtomicUsize>,
-    alive: Arc<AtomicBool>,
+    queue: Arc<ProxyQueue>,
     held: usize,
 }
 
 impl ProxyWriter {
-    fn new(inflight: Arc<AtomicUsize>, alive: Arc<AtomicBool>) -> Self {
-        Self {
-            inflight,
-            alive,
-            held: 0,
-        }
+    /// Register one dequeued chunk until its bytes have been written.
+    pub fn take(&mut self, bytes: usize) {
+        self.take_batch(bytes, 1);
     }
 
-    /// Record bytes taken off the channel that are not on the wire yet.
-    pub fn take(&mut self, bytes: usize) {
+    /// Register `chunks` dequeued messages containing `bytes` bytes in total.
+    pub fn take_batch(&mut self, bytes: usize, chunks: usize) {
+        let available = self
+            .queue
+            .bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.held);
+        if bytes == 0
+            || bytes > available
+            || chunks == 0
+            || chunks > self.queue.chunks.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        self.queue.chunks.fetch_sub(chunks, Ordering::Relaxed);
         self.held += bytes;
     }
 
@@ -68,7 +103,7 @@ impl ProxyWriter {
 
     fn release_held(&mut self) {
         if self.held > 0 {
-            self.inflight.fetch_sub(self.held, Ordering::Relaxed);
+            self.queue.bytes.fetch_sub(self.held, Ordering::Relaxed);
             self.held = 0;
         }
     }
@@ -77,7 +112,7 @@ impl ProxyWriter {
 impl Drop for ProxyWriter {
     fn drop(&mut self) {
         self.release_held();
-        self.alive.store(false, Ordering::Release);
+        self.queue.alive.store(false, Ordering::Release);
     }
 }
 
@@ -134,12 +169,12 @@ impl Default for TcpConfig {
         Self {
             recv_window: 65535,
             mss: 1360,
-            idle_timeout: Duration::from_secs(300),
+            idle_timeout: Duration::from_secs(90),
             connect_timeout: Duration::from_secs(30),
             time_wait: Duration::from_secs(10),
-            websocket_timeout: Duration::from_secs(3600),
-            max_recv_buffer: 1024 * 1024,
-            max_send_buffer: 1024 * 1024,
+            websocket_timeout: Duration::from_secs(90),
+            max_recv_buffer: 128 * 1024,
+            max_send_buffer: 80 * 1024,
         }
     }
 }
@@ -153,7 +188,7 @@ pub struct TcpConnection {
     rcv_nxt: u32,
     mss: u16,
     config: TcpConfig,
-    recv_buf: VecDeque<u8>,
+    relay: Option<Arc<Signal>>,
     sender: SendQueue,
     reader_thread: Option<std::thread::Thread>,
     last_active: Instant,
@@ -168,6 +203,7 @@ pub struct TcpConnection {
     max_ooo_size: usize,
     ooo_size: usize,
     is_websocket: bool,
+    upgrade_prefix: [u8; 2],
     recv_window: u32,
     /// The window value last put on the wire.
     ///
@@ -177,21 +213,11 @@ pub struct TcpConnection {
     /// without this the flow would resume only when its retransmission timer
     /// expired.
     last_advertised: u32,
-    /// Bytes handed to the proxy writer but not yet written to the proxy.
-    ///
-    /// The relay between this stack and the proxy socket is a queue, and a
-    /// queue nobody counts is not flow control. `recv_buf` is drained into the
-    /// channel inside the same call that fills it, so it is empty whenever the
-    /// window is recomputed — meaning the three buffers above could all read
-    /// zero while the proxy was megabytes behind. Shared with the writer
-    /// thread, which releases each chunk once it is on the wire.
-    proxy_inflight: Arc<AtomicUsize>,
-    /// Cleared by the proxy writer as it exits. A connection that is up but
-    /// whose writer is gone can neither deliver nor keep what the peer sends,
-    /// so it has to stop accepting rather than acknowledge and discard.
-    proxy_alive: Arc<AtomicBool>,
+    /// Accounting for embedders that supply a channel through `set_proxy_tx`.
+    /// Native socket relays consume the ring directly.
+    proxy: Option<Arc<ProxyQueue>>,
     /// Set when a send to the writer's channel fails. Redundant with
-    /// `proxy_alive` except for the instant between the channel being dropped
+    /// `proxy.alive` except for the instant between the channel being dropped
     /// and the writer's guard running, which is exactly the window in which a
     /// segment would otherwise be accepted and thrown away.
     proxy_dead: bool,
@@ -218,7 +244,7 @@ impl TcpConnection {
             .min(config.mss)
             .min(fallback_mss)
             .max(1);
-        let is_websocket = false;
+        let window = usize::from(config.recv_window).min(config.max_recv_buffer) as u32;
 
         Self {
             key,
@@ -230,7 +256,7 @@ impl TcpConnection {
             sender: SendQueue::new(iss.wrapping_add(1), config.max_send_buffer),
             reader_thread: None,
             config,
-            recv_buf: VecDeque::new(),
+            relay: None,
             last_active: Instant::now(),
             bytes_tx: 0,
             bytes_rx: 0,
@@ -242,11 +268,11 @@ impl TcpConnection {
             ooo_segments: BTreeMap::new(),
             max_ooo_size: 512 * 1024,
             ooo_size: 0,
-            is_websocket,
-            recv_window: MAX_RECV_WINDOW as u32,
-            last_advertised: MAX_RECV_WINDOW as u32,
-            proxy_inflight: Arc::new(AtomicUsize::new(0)),
-            proxy_alive: Arc::new(AtomicBool::new(false)),
+            is_websocket: false,
+            upgrade_prefix: [0; 2],
+            recv_window: window,
+            last_advertised: window,
+            proxy: None,
             proxy_dead: false,
             dup_ack_count: 0,
         }
@@ -269,10 +295,12 @@ impl TcpConnection {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
         self.proxy_tx.take();
-        self.proxy_alive.store(false, Ordering::Release);
-        self.recv_buf = VecDeque::new();
+        if let Some(proxy) = &self.proxy {
+            proxy.alive.store(false, Ordering::Release);
+        }
         self.sender.clear();
         self.wake_reader();
+        self.relay = None;
         self.pending_data = VecDeque::new();
         self.ooo_segments.clear();
         self.ooo_size = 0;
@@ -300,11 +328,14 @@ impl TcpConnection {
     /// so does what the proxy writer has taken but not written — leaving that
     /// out is what let a slow proxy grow the queue without limit.
     pub fn queued_bytes(&self) -> usize {
-        self.recv_buf
+        self.pending_data
             .len()
-            .saturating_add(self.pending_data.len())
             .saturating_add(self.ooo_size)
-            .saturating_add(self.proxy_inflight.load(Ordering::Relaxed))
+            .saturating_add(
+                self.proxy
+                    .as_ref()
+                    .map_or(0, |p| p.bytes.load(Ordering::Relaxed)),
+            )
     }
 
     /// Whether the flow can still carry anything.
@@ -313,27 +344,46 @@ impl TcpConnection {
     /// until the SOCKS5 handshake finishes. A connection whose writer has
     /// exited is, and so is one whose channel rejected a send.
     fn proxy_is_gone(&self) -> bool {
-        self.proxy_dead || (self.proxy_tx.is_some() && !self.proxy_alive.load(Ordering::Acquire))
+        self.proxy_dead || (self.proxy_tx.is_some() && !self.writer_alive())
+    }
+
+    fn writer_alive(&self) -> bool {
+        self.proxy
+            .as_ref()
+            .is_some_and(|p| p.alive.load(Ordering::Acquire))
+    }
+
+    fn chunks_full(&self) -> bool {
+        self.proxy
+            .as_ref()
+            .is_some_and(|p| p.chunks.load(Ordering::Relaxed) >= MAX_PROXY_CHUNKS)
     }
 
     /// Whether one more segment of `len` bytes fits in the queued-data budget.
     fn has_room_for(&self, len: usize) -> bool {
         !self.proxy_is_gone()
+            && !self.chunks_full()
             && self.queued_bytes().saturating_add(len) <= self.config.max_recv_buffer
     }
 
     /// The segment size to round windows to, never zero.
     fn segment_size(&self) -> usize {
-        (self.mss as usize).max(1)
+        usize::from(self.mss)
+            .min(self.config.max_recv_buffer)
+            .min(usize::from(self.config.recv_window))
+            .max(1)
     }
 
     fn update_recv_window(&mut self) {
-        let available = self
-            .config
-            .max_recv_buffer
-            .saturating_sub(self.queued_bytes());
+        let available = if self.chunks_full() {
+            0
+        } else {
+            self.config
+                .max_recv_buffer
+                .saturating_sub(self.queued_bytes())
+        };
         let segment = self.segment_size();
-        let window = (available / segment * segment).min(MAX_RECV_WINDOW as usize);
+        let window = (available / segment * segment).min(usize::from(self.config.recv_window));
         self.recv_window = window as u32;
         self.last_advertised = self.recv_window;
     }
@@ -349,6 +399,31 @@ impl TcpConnection {
         was_closed && self.recv_window >= self.segment_size() as u32
     }
 
+    pub(super) fn reopen_window(&mut self) -> Option<Result<Vec<u8>>> {
+        use super::packet::{TcpFlags, build_tcp};
+        if self.last_advertised != 0
+            || !matches!(
+                self.state,
+                TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+            )
+            || !self.window_update_due()
+        {
+            return None;
+        }
+        Some(build_tcp(
+            self.key.dst.ip(),
+            self.key.src.ip(),
+            self.key.dst.port(),
+            self.key.src.port(),
+            self.snd_nxt,
+            self.rcv_nxt,
+            TcpFlags::ack_only(),
+            self.recv_window as u16,
+            &[],
+            None,
+        ))
+    }
+
     pub fn state(&self) -> TcpState {
         self.state
     }
@@ -359,6 +434,53 @@ impl TcpConnection {
         matches!(self.state, TcpState::Closed | TcpState::TimeWait)
     }
 
+    /// In-order bytes still owned by the flow, and whether the peer sent FIN.
+    pub(super) fn pending_client_data(&mut self) -> (&[u8], bool) {
+        (self.pending_data.make_contiguous(), self.fin_recv)
+    }
+
+    pub(super) fn consume_upload(&mut self, n: usize) {
+        self.pending_data.drain(..n);
+    }
+
+    pub(super) fn attach_relay(&mut self, signal: Arc<Signal>) {
+        self.reader_thread = None;
+        self.proxy_socket = None;
+        self.relay = Some(signal);
+    }
+
+    pub(super) fn upload_ready(&self) -> bool {
+        !self.pending_data.is_empty()
+    }
+
+    pub(super) fn upload_finished(&self) -> bool {
+        self.fin_recv && self.pending_data.is_empty()
+    }
+
+    pub(super) fn write_upload(&mut self, socket: &mut impl Write) -> io::Result<usize> {
+        const LIMIT: usize = 16 * 1024;
+        let (front, back) = self.pending_data.as_slices();
+        let front = &front[..front.len().min(LIMIT)];
+        let back = &back[..back.len().min(LIMIT - front.len())];
+        let n = if back.is_empty() {
+            socket.write(front)?
+        } else {
+            socket.write_vectored(&[IoSlice::new(front), IoSlice::new(back)])?
+        };
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.consume_upload(n);
+        Ok(n)
+    }
+
+    fn release_idle_storage(&mut self) {
+        if self.pending_data.is_empty() {
+            self.pending_data = VecDeque::new();
+        }
+        self.sender.release_idle_storage();
+    }
+
     /// Attach the proxy writer's channel, flushing anything buffered while it
     /// was being set up.
     ///
@@ -367,22 +489,12 @@ impl TcpConnection {
     /// window reflects what is still queued rather than what is acknowledged.
     pub fn set_proxy_tx(&mut self, tx: mpsc::Sender<Vec<u8>>) -> ProxyWriter {
         self.proxy_tx = (!self.fin_recv).then(|| tx.clone());
-        if !self.pending_data.is_empty() {
-            let data: Vec<u8> = self.pending_data.drain(..).collect();
-            let len = data.len();
-            info!("Flushing {} bytes of pending data to proxy", len);
-            self.proxy_inflight.fetch_add(len, Ordering::Relaxed);
-            if tx.send(data).is_err() {
-                self.proxy_inflight.fetch_sub(len, Ordering::Relaxed);
-                self.proxy_dead = true;
-                warn!("Proxy channel closed while flushing {} bytes", len);
-            }
-        }
-        self.proxy_alive.store(true, Ordering::Release);
-        ProxyWriter::new(
-            Arc::clone(&self.proxy_inflight),
-            Arc::clone(&self.proxy_alive),
-        )
+        let queue = Arc::<ProxyQueue>::default();
+        queue.alive.store(true, Ordering::Release);
+        self.proxy_dead = !self.pending_data.is_empty()
+            && !queue.submit(&tx, std::mem::take(&mut self.pending_data).into());
+        self.proxy = Some(Arc::clone(&queue));
+        ProxyWriter { queue, held: 0 }
     }
 
     pub fn snd_nxt(&self) -> u32 {
@@ -446,6 +558,9 @@ impl TcpConnection {
         let mut action = TcpAction::None;
         if !payload.is_empty() {
             action = self.process_data(seg.seq, payload)?;
+            if action == TcpAction::SendRst {
+                return Ok(action);
+            }
         }
         if seg.flags.fin {
             if seg.seq.wrapping_add(payload.len() as u32) == self.rcv_nxt {
@@ -470,6 +585,9 @@ impl TcpConnection {
         } else {
             self.process_data(seg.seq, payload)?
         };
+        if action == TcpAction::SendRst {
+            return Ok(action);
+        }
         let fin_acked = seg.flags.ack && seg.ack == self.snd_nxt && self.sender.fin_sent();
         if fin_acked {
             self.snd_una = seg.ack;
@@ -498,6 +616,9 @@ impl TcpConnection {
         } else {
             self.process_data(seg.seq, payload)?
         };
+        if action == TcpAction::SendRst {
+            return Ok(action);
+        }
         if seg.flags.fin {
             if seg.seq.wrapping_add(payload.len() as u32) == self.rcv_nxt {
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
@@ -579,58 +700,48 @@ impl TcpConnection {
             return Ok(TcpAction::SendAck);
         }
 
-        if seq == self.rcv_nxt {
-            if !self.has_room_for(data.len()) {
-                trace!(
-                    "Refusing {} bytes: queued {} of {} (backpressure)",
-                    data.len(),
-                    self.queued_bytes(),
-                    self.config.max_recv_buffer
-                );
+        if self.seq_before_or_eq(seq, self.rcv_nxt) {
+            let skip = self.rcv_nxt.wrapping_sub(seq) as usize;
+            let Some(fresh) = data.get(skip..) else {
                 return Ok(TcpAction::SendAck);
+            };
+            if !self.has_room_for(fresh.len()) {
+                // A retransmission can fill the gap and replace queued bytes in one segment.
+                // Credit only the prefixes that delivery will immediately consume.
+                let covered = self
+                    .ooo_segments
+                    .iter()
+                    .map(|(&start, bytes)| {
+                        let offset = start.wrapping_sub(self.rcv_nxt) as usize;
+                        fresh.len().saturating_sub(offset).min(bytes.len())
+                    })
+                    .sum::<usize>();
+                if !self.has_room_for(fresh.len().saturating_sub(covered)) {
+                    return Ok(TcpAction::SendAck);
+                }
             }
             self.dup_ack_count = 0;
-            self.recv_buf.extend(data);
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(data.len() as u32);
-            self.bytes_rx += data.len() as u64;
+            self.append_upload(fresh);
             self.try_deliver_ooo_segments();
-            let d: Vec<u8> = self.recv_buf.drain(..).collect();
-            if !d.is_empty() {
-                self.deliver_to_proxy(d);
+            if let (Some(tx), Some(queue)) = (&self.proxy_tx, &self.proxy) {
+                if !queue.submit(tx, std::mem::take(&mut self.pending_data).into()) {
+                    self.proxy_dead = true;
+                    return Ok(TcpAction::SendRst);
+                }
+            } else {
+                self.wake_reader();
             }
             self.update_recv_window();
             return Ok(TcpAction::SendAck);
         }
 
-        if self.seq_before(seq, self.rcv_nxt) && self.seq_after(seq_end, self.rcv_nxt) {
-            let skip = self.rcv_nxt.wrapping_sub(seq) as usize;
-            if skip < data.len() {
-                let new_data = &data[skip..];
-                trace!(
-                    "Partial retransmission: seq={}, skip={}, new_len={}",
-                    seq,
-                    skip,
-                    new_data.len()
-                );
-                if !self.has_room_for(new_data.len()) {
-                    return Ok(TcpAction::SendAck);
-                }
-                self.recv_buf.extend(new_data);
-                self.rcv_nxt = self.rcv_nxt.wrapping_add(new_data.len() as u32);
-                self.bytes_rx += new_data.len() as u64;
-                self.try_deliver_ooo_segments();
-                let d: Vec<u8> = self.recv_buf.drain(..).collect();
-                if !d.is_empty() {
-                    self.deliver_to_proxy(d);
-                }
-                self.update_recv_window();
-            }
-            return Ok(TcpAction::SendAck);
-        }
-
         if self.seq_after(seq, self.rcv_nxt) {
-            self.dup_ack_count += 1;
-            if self.ooo_size + data.len() <= self.max_ooo_size {
+            self.dup_ack_count = self.dup_ack_count.saturating_add(1);
+            // Leave room for the missing in-order segment and bound segment metadata.
+            if self.ooo_segments.len() < MAX_OUT_OF_ORDER_SEGMENTS
+                && self.ooo_size + data.len() <= self.max_ooo_size
+                && self.has_room_for(data.len().saturating_add(self.segment_size()))
+            {
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     self.ooo_segments.entry(seq)
                 {
@@ -643,9 +754,10 @@ impl TcpConnection {
                     );
                     entry.insert(data.to_vec());
                     self.ooo_size += data.len();
+                    self.update_recv_window();
                 }
             } else {
-                warn!(
+                trace!(
                     "OOO buffer full ({} bytes), dropping segment: seq={}, len={}",
                     self.ooo_size,
                     seq,
@@ -660,6 +772,9 @@ impl TcpConnection {
     fn try_deliver_ooo_segments(&mut self) {
         loop {
             let next_seq = self.rcv_nxt;
+            if self.ooo_segments.is_empty() {
+                break;
+            }
             if let Some(data) = self.ooo_segments.remove(&next_seq) {
                 debug!(
                     "Delivering OOO segment: seq={}, len={}",
@@ -667,21 +782,14 @@ impl TcpConnection {
                     data.len()
                 );
                 self.ooo_size -= data.len();
-                self.recv_buf.extend(&data);
-                self.rcv_nxt = self.rcv_nxt.wrapping_add(data.len() as u32);
-                self.bytes_rx += data.len() as u64;
+                self.append_upload(&data);
             } else {
                 let mut found = None;
                 for (&seg_seq, seg_data) in self.ooo_segments.iter() {
-                    let seg_end = seg_seq.wrapping_add(seg_data.len() as u32);
-                    if self.seq_before_or_eq(seg_seq, self.rcv_nxt)
-                        && self.seq_after(seg_end, self.rcv_nxt)
-                    {
+                    if self.seq_before(seg_seq, self.rcv_nxt) {
                         let skip = self.rcv_nxt.wrapping_sub(seg_seq) as usize;
-                        if skip < seg_data.len() {
-                            found = Some((seg_seq, skip));
-                            break;
-                        }
+                        found = Some((seg_seq, skip.min(seg_data.len())));
+                        break;
                     }
                 }
 
@@ -696,9 +804,7 @@ impl TcpConnection {
                         new_data.len()
                     );
                     self.ooo_size -= data.len();
-                    self.recv_buf.extend(new_data);
-                    self.rcv_nxt = self.rcv_nxt.wrapping_add(new_data.len() as u32);
-                    self.bytes_rx += new_data.len() as u64;
+                    self.append_upload(new_data);
                     continue;
                 }
                 break;
@@ -706,34 +812,40 @@ impl TcpConnection {
         }
     }
 
-    /// Hand data to the proxy writer.
-    ///
-    /// Infallible by construction: [`has_room_for`](Self::has_room_for) gates
-    /// admission, so there is always room, and the bytes stay on the books as
-    /// in-flight until the writer reports them written.
-    fn deliver_to_proxy(&mut self, data: Vec<u8>) {
-        if data.is_empty() {
-            return;
+    fn append_upload(&mut self, data: &[u8]) {
+        let needed = self.pending_data.len() + data.len();
+        if needed > self.pending_data.capacity() {
+            let capacity = needed
+                .max(self.pending_data.capacity().saturating_mul(2))
+                .min(self.config.max_recv_buffer);
+            self.pending_data
+                .reserve_exact(capacity - self.pending_data.len());
         }
-
-        let Some(tx) = self.proxy_tx.clone() else {
-            debug!("Buffering {} bytes (proxy not ready)", data.len());
-            self.pending_data.extend(data);
-            return;
-        };
-
-        let data_len = data.len();
-        self.proxy_inflight.fetch_add(data_len, Ordering::Relaxed);
-        match tx.send(data) {
-            Ok(()) => trace!("Sending {} bytes to proxy", data_len),
-            Err(_) => {
-                self.proxy_inflight.fetch_sub(data_len, Ordering::Relaxed);
-                self.proxy_dead = true;
-                warn!(
-                    "Proxy channel closed, {} bytes cannot be delivered; \
-                     resetting {:?}",
-                    data_len, self.key
-                );
+        self.pending_data.extend(data);
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(data.len() as u32);
+        let previous = self.bytes_rx;
+        self.bytes_rx += data.len() as u64;
+        if !self.is_websocket && previous < 512 {
+            // The relay may already have drained the start of a split header.
+            let prefix = &data[..data.len().min(512 - previous as usize)];
+            for (i, header) in [b"upgrade: websocket".as_slice(), b"connection: upgrade"]
+                .into_iter()
+                .enumerate()
+            {
+                let mut matched = self.upgrade_prefix[i] as usize;
+                for byte in prefix {
+                    let byte = byte.to_ascii_lowercase();
+                    matched = if byte == header[matched] {
+                        matched + 1
+                    } else {
+                        usize::from(byte == header[0])
+                    };
+                    if matched == header.len() {
+                        self.set_websocket(true);
+                        return;
+                    }
+                }
+                self.upgrade_prefix[i] = matched as u8;
             }
         }
     }
@@ -752,7 +864,7 @@ impl TcpConnection {
 
     pub(super) fn reader_finished(&self) -> bool {
         self.state == TcpState::Closed
-            || (self.state == TcpState::TimeWait && !self.proxy_alive.load(Ordering::Acquire))
+            || (self.state == TcpState::TimeWait && !self.writer_alive() && !self.upload_ready())
     }
 
     pub(super) fn register_reader(&mut self) {
@@ -760,7 +872,9 @@ impl TcpConnection {
     }
 
     fn wake_reader(&self) {
-        if let Some(reader) = &self.reader_thread {
+        if let Some(relay) = &self.relay {
+            relay.notify();
+        } else if let Some(reader) = &self.reader_thread {
             reader.unpark();
         }
     }
@@ -771,17 +885,47 @@ impl TcpConnection {
     pub(super) fn can_read_proxy(&self) -> bool {
         matches!(self.state, TcpState::Established | TcpState::CloseWait) && self.sender.can_read()
     }
-    pub(super) fn has_unacknowledged_data(&self) -> bool {
-        self.sender.outstanding()
+    pub(super) fn response_deadline(&self) -> Option<Instant> {
+        self.sender.deadline()
     }
     pub(super) fn enqueue_response(&mut self, data: &[u8]) -> bool {
-        self.sender.enqueue(data)
+        if !self.sender.enqueue(data) {
+            return false;
+        }
+        if !data.is_empty() {
+            self.last_active = Instant::now();
+        }
+        true
     }
     pub(super) fn finish_response(&mut self) {
         self.sender.finish();
     }
 
-    pub(super) fn next_response_segment(&mut self, now: Instant) -> Option<Segment> {
+    pub(super) fn next_response_packet(&mut self, now: Instant) -> Option<Result<Vec<u8>>> {
+        use super::packet::{TcpFlags, build_tcp_parts};
+        let segment = self.next_response_segment(now)?;
+        let flags = if segment.fin {
+            TcpFlags::fin_ack()
+        } else if segment.len == 0 {
+            TcpFlags::ack_only()
+        } else {
+            TcpFlags::psh_ack()
+        };
+        Some(build_tcp_parts(
+            self.key.dst.ip(),
+            self.key.src.ip(),
+            self.key.dst.port(),
+            self.key.src.port(),
+            segment.seq,
+            self.rcv_nxt(),
+            flags,
+            self.recv_window() as u16,
+            self.sender.payload(&segment),
+            None,
+        ))
+    }
+
+    fn next_response_segment(&mut self, now: Instant) -> Option<Segment> {
         let packet = self.sender.next_segment(now, self.mss.max(1) as usize)?;
         let previous = self.snd_nxt;
         self.snd_nxt = self.sender.next_sequence();
@@ -833,6 +977,7 @@ impl TcpConnection {
 
 /// TCP connection manager
 pub struct TcpManager {
+    stats: Arc<StackStats>,
     connections: DashMap<NatKey, Arc<RwLock<TcpConnection>>>,
     /// Applied to every connection the manager opens.
     config: TcpConfig,
@@ -844,7 +989,12 @@ impl TcpManager {
     }
 
     pub fn with_config(config: TcpConfig) -> Self {
+        Self::with_stats(config, Arc::default())
+    }
+
+    pub(super) fn with_stats(config: TcpConfig, stats: Arc<StackStats>) -> Self {
         Self {
+            stats,
             connections: DashMap::new(),
             config,
         }
@@ -857,24 +1007,34 @@ impl TcpManager {
         tcp_info: &TcpInfo,
         domain: Option<String>,
     ) -> Result<Arc<RwLock<TcpConnection>>> {
+        Ok(self.open_on_syn(src, dst, tcp_info, domain).0)
+    }
+
+    /// Separate retransmitted SYNs from the SYN that owns the proxy worker.
+    pub(super) fn open_on_syn(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        tcp_info: &TcpInfo,
+        domain: Option<String>,
+    ) -> (Arc<RwLock<TcpConnection>>, bool) {
         let key = NatKey::new(src, dst);
-
-        if let Some(conn) = self.connections.get(&key) {
-            return Ok(conn.clone());
+        match self.connections.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => (Arc::clone(entry.get()), false),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let conn = Arc::new(RwLock::new(TcpConnection::new_passive(
+                    key,
+                    tcp_info.seq,
+                    tcp_info.mss,
+                    domain,
+                    self.config.clone(),
+                )));
+                self.stats.record_tcp_connection();
+                entry.insert(Arc::clone(&conn));
+                trace!("TCP connection created: {} -> {}", src, dst);
+                (conn, true)
+            }
         }
-
-        let conn = TcpConnection::new_passive(
-            key,
-            tcp_info.seq,
-            tcp_info.mss,
-            domain,
-            self.config.clone(),
-        );
-        let conn = Arc::new(RwLock::new(conn));
-        self.connections.insert(key, conn.clone());
-
-        trace!("TCP connection created: {} -> {}", src, dst);
-        Ok(conn)
     }
 
     pub fn get_connection(
@@ -889,22 +1049,42 @@ impl TcpManager {
     pub fn remove_connection(&self, src: SocketAddr, dst: SocketAddr) {
         let key = NatKey::new(src, dst);
         if let Some((_, connection)) = self.connections.remove(&key) {
+            self.stats.record_tcp_closed();
             connection.write().abort();
         }
         trace!("TCP connection removed: {} -> {}", src, dst);
     }
 
     pub fn remove_if_current(&self, key: NatKey, expected: &Arc<RwLock<TcpConnection>>) {
-        if let Some((_, connection)) = self
+        self.discard_if_current(key, expected);
+    }
+
+    pub(super) fn discard_if_current(
+        &self,
+        key: NatKey,
+        expected: &Arc<RwLock<TcpConnection>>,
+    ) -> bool {
+        let Some((_, connection)) = self
             .connections
             .remove_if(&key, |_, current| Arc::ptr_eq(current, expected))
-        {
-            connection.write().abort();
-        }
+        else {
+            return false;
+        };
+        self.stats.record_tcp_closed();
+        connection.write().abort();
+        true
     }
 
     pub fn connection_count(&self) -> usize {
         self.connections.len()
+    }
+
+    pub(super) fn abort_all(&self) {
+        let connections: Vec<_> = self.iter().collect();
+        for connection in connections {
+            let key = connection.read().key;
+            self.remove_if_current(key, &connection);
+        }
     }
 
     pub fn cleanup(&self) {
@@ -913,7 +1093,16 @@ impl TcpManager {
             .iter()
             .filter(|entry| {
                 let conn = entry.read();
-                conn.reader_finished() || conn.is_timed_out()
+                if conn.reader_finished() || conn.is_timed_out() {
+                    return true;
+                }
+                if conn.last_active.elapsed() >= Duration::from_secs(5) {
+                    drop(conn);
+                    if let Some(mut idle) = entry.try_write() {
+                        idle.release_idle_storage();
+                    }
+                }
+                false
             })
             .map(|entry| *entry.key())
             .collect();
@@ -923,6 +1112,7 @@ impl TcpManager {
                 let connection = connection.read();
                 connection.reader_finished() || connection.is_timed_out()
             }) {
+                self.stats.record_tcp_closed();
                 connection.write().abort();
             }
             trace!("TCP connection cleaned up: {:?}", key);
@@ -944,6 +1134,21 @@ impl Default for TcpManager {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn out_of_order_segment_metadata_is_bounded() {
+        let mut connection = TcpConnection::new_passive(key(), 1, None, None, TcpConfig::default());
+        let first = connection.rcv_nxt();
+        for offset in 1..=MAX_OUT_OF_ORDER_SEGMENTS as u32 + 1 {
+            connection
+                .process_data(first.wrapping_add(offset), b"x")
+                .unwrap();
+        }
+        assert_eq!(connection.ooo_segments.len(), MAX_OUT_OF_ORDER_SEGMENTS);
+        connection.process_data(first, b"x").unwrap();
+        assert!(connection.ooo_segments.is_empty());
+        assert_eq!(connection.pending_data.len(), MAX_OUT_OF_ORDER_SEGMENTS + 1);
+    }
 
     #[test]
     fn removing_a_flow_interrupts_reader_and_writer_even_with_external_owners() {
@@ -1122,6 +1327,92 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_retransmissions_release_fully_covered_segments_across_wrap() {
+        let (mut conn, rx, mut writer) = stalled_proxy(BUDGET);
+        let seq = u32::MAX - 2;
+        conn.rcv_nxt = seq;
+        conn.process_data(seq.wrapping_add(2), b"cd").unwrap();
+        conn.process_data(seq.wrapping_add(4), b"efgh").unwrap();
+        conn.process_data(seq, b"abcdef").unwrap();
+        assert_eq!(conn.rcv_nxt(), seq.wrapping_add(8));
+        assert_eq!(rx.try_recv().unwrap(), b"abcdefgh");
+        writer.take(8);
+        writer.written();
+        assert_eq!(conn.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn upload_ring_preserves_wrapped_data_across_short_and_blocked_writes() {
+        let mut conn = TcpConnection::new_passive(key(), 1, Some(2), None, config(8));
+        conn.state = TcpState::Established;
+        conn.process_data(2, b"abcdefgh").unwrap();
+        assert_eq!(conn.recv_window(), 0);
+        let mut first = [0; 5];
+        conn.write_upload(&mut &mut first[..]).unwrap();
+        assert_eq!(&first, b"abcde");
+        assert!(conn.reopen_window().unwrap().is_ok());
+        conn.process_data(10, b"ijklm").unwrap();
+        assert_eq!(conn.pending_data.as_slices(), (&b"fgh"[..], &b"ijklm"[..]));
+        struct Blocked;
+        impl Write for Blocked {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            conn.write_upload(&mut Blocked).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(conn.queued_bytes(), 8);
+        let mut out = Vec::new();
+        while conn.upload_ready() {
+            conn.write_upload(&mut out).unwrap();
+        }
+        assert_eq!(out, b"fghijklm");
+        assert_eq!(conn.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn invalid_writer_credits_cannot_wrap_counters() {
+        let (mut conn, rx, mut writer) = stalled_proxy(BUDGET);
+        conn.process_data(conn.rcv_nxt(), b"abc").unwrap();
+        writer.take_batch(3, 2);
+        writer.take(usize::MAX);
+        writer.written();
+        assert_eq!(conn.queued_bytes(), 3);
+        assert_eq!(drain_to_proxy(&rx, &mut writer), 3);
+        assert!(conn.has_room_for(BUDGET));
+    }
+
+    #[test]
+    fn tiny_segments_close_the_window_before_exhausting_the_byte_budget() {
+        let (mut conn, rx, mut writer) = stalled_proxy(BUDGET);
+        conn.state = TcpState::Established;
+        for _ in 0..MAX_PROXY_CHUNKS {
+            conn.process_data(conn.rcv_nxt(), b"x").unwrap();
+        }
+        let next = conn.rcv_nxt();
+        conn.process_data(next, b"y").unwrap();
+        assert_eq!(conn.rcv_nxt(), next);
+        assert_eq!(conn.recv_window(), 0);
+        assert!(conn.queued_bytes() < BUDGET);
+        assert_eq!(drain_to_proxy(&rx, &mut writer), MAX_PROXY_CHUNKS);
+        let packet = conn.reopen_window().unwrap().unwrap();
+        use crate::netstack::solidtcp::packet::{TransportInfo, parse_packet};
+        let TransportInfo::Tcp(update) = parse_packet(&packet).unwrap().transport else {
+            panic!()
+        };
+        assert!(update.flags.ack && update.window > 0);
+        assert_eq!(update.ack, next);
+        assert!(conn.reopen_window().is_none());
+        conn.process_data(next, b"y").unwrap();
+        assert_eq!(rx.try_recv().unwrap(), b"y");
+    }
+
+    #[test]
     fn the_window_shrinks_by_what_the_proxy_has_not_written() {
         let (mut conn, _rx, mut writer) = stalled_proxy(BUDGET);
         conn.update_recv_window();
@@ -1140,11 +1431,11 @@ mod tests {
             seq = conn.rcv_nxt();
         }
 
-        assert!(conn.recv_buf.is_empty());
+        assert!(conn.pending_data.is_empty());
         assert_eq!(conn.queued_bytes(), 2 * SEGMENT);
         assert_eq!(conn.recv_window() as usize, BUDGET - 2 * SEGMENT);
 
-        writer.take(2 * SEGMENT);
+        writer.take_batch(2 * SEGMENT, 2);
         writer.written();
         conn.update_recv_window();
         assert_eq!(conn.recv_window() as usize, BUDGET);
@@ -1210,6 +1501,79 @@ mod tests {
     }
 
     #[test]
+    fn websocket_probe_is_bounded_by_stream_offset_across_uploads() {
+        let mut conn = TcpConnection::new_passive(key(), THEIR_ISN, None, None, config(BUDGET));
+        let mut request = b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n".to_vec();
+        request.resize(1200, b'x');
+        conn.process_data(conn.rcv_nxt(), &request).unwrap();
+        assert!(conn.is_websocket());
+        for header in [b"Upgrade: WebSocket".as_slice(), b"Connection: Upgrade"] {
+            let mut conn = TcpConnection::new_passive(key(), THEIR_ISN, None, None, config(BUDGET));
+            for byte in header {
+                conn.process_data(conn.rcv_nxt(), &[*byte]).unwrap();
+                conn.write_upload(&mut io::sink()).unwrap();
+            }
+            assert!(conn.is_websocket());
+        }
+        let mut conn = TcpConnection::new_passive(key(), THEIR_ISN, None, None, config(BUDGET));
+        conn.process_data(conn.rcv_nxt(), &[b'x'; 510]).unwrap();
+        conn.write_upload(&mut io::sink()).unwrap();
+        conn.process_data(conn.rcv_nxt(), &request).unwrap();
+        assert!(!conn.is_websocket());
+    }
+
+    #[test]
+    fn a_small_receive_budget_reopens_after_draining() {
+        let mut conn = TcpConnection::new_passive(key(), THEIR_ISN, None, None, config(8));
+        conn.state = TcpState::Established;
+        assert_eq!(conn.recv_window(), 8);
+        conn.process_data(conn.rcv_nxt(), b"abcdefgh").unwrap();
+        assert_eq!(conn.recv_window(), 0);
+        conn.write_upload(&mut io::sink()).unwrap();
+        assert!(conn.reopen_window().is_some());
+        assert_eq!(conn.recv_window(), 8);
+    }
+
+    #[test]
+    fn an_overlapping_retransmission_fits_the_remaining_budget_across_wrap() {
+        let mut conn = TcpConnection::new_passive(key(), u32::MAX - 3, Some(2), None, config(8));
+        let start = conn.rcv_nxt();
+        conn.process_data(start.wrapping_add(2), b"cdefgh").unwrap();
+        assert_eq!(conn.recv_window(), 2);
+        conn.process_data(start, b"abcdef").unwrap();
+        assert_eq!(conn.rcv_nxt(), start.wrapping_add(8));
+        assert_eq!(conn.queued_bytes(), 8);
+        assert_eq!(conn.pending_client_data().0, b"abcdefgh");
+        assert_eq!(conn.recv_window(), 0);
+    }
+
+    #[test]
+    fn fin_cannot_mask_a_failed_upload() {
+        for state in [
+            TcpState::Established,
+            TcpState::FinWait1,
+            TcpState::FinWait2,
+        ] {
+            let (mut conn, _rx, writer) = stalled_proxy(BUDGET);
+            conn.state = state;
+            drop(writer);
+            let segment = TcpInfo {
+                src_port: 40100,
+                dst_port: 443,
+                seq: conn.rcv_nxt(),
+                ack: conn.snd_nxt(),
+                flags: super::super::packet::TcpFlags::fin_ack(),
+                window: 4096,
+                mss: None,
+                payload_len: 1,
+            };
+            assert_eq!(conn.process(&segment, b"x").unwrap(), TcpAction::SendRst);
+            assert_eq!(conn.rcv_nxt(), segment.seq);
+            assert!(conn.is_closed());
+        }
+    }
+
+    #[test]
     fn a_stopped_writer_resets_the_flow_instead_of_acknowledging_into_a_hole() {
         let (mut conn, _rx, writer) = stalled_proxy(BUDGET);
         drop(writer);
@@ -1224,14 +1588,14 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_that_rejects_a_send_resets_the_next_segment() {
+    fn a_channel_that_rejects_a_send_resets_without_acknowledging_it() {
         let (mut conn, rx, _writer) = stalled_proxy(BUDGET);
         drop(rx);
 
         assert_eq!(
             conn.process_data(conn.rcv_nxt(), &vec![0u8; SEGMENT])
                 .unwrap(),
-            TcpAction::SendAck
+            TcpAction::SendRst
         );
         assert!(conn.proxy_dead);
         assert_eq!(

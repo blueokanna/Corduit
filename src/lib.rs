@@ -122,65 +122,48 @@ pub use types::*;
 pub use engine::Corduit;
 
 #[cfg(feature = "std")]
-static CORDUIT_INSTANCE: once_cell::sync::Lazy<Arc<parking_lot::RwLock<Option<Corduit>>>> =
-    once_cell::sync::Lazy::new(|| Arc::new(parking_lot::RwLock::new(None)));
+static CORDUIT_INSTANCE: std::sync::LazyLock<Arc<parking_lot::RwLock<Option<Corduit>>>> =
+    std::sync::LazyLock::new(|| Arc::new(parking_lot::RwLock::new(None)));
 
 #[cfg(feature = "std")]
-pub(crate) static TUN_LIFECYCLE_LOCK: once_cell::sync::Lazy<parking_lot::Mutex<()>> =
-    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(()));
+pub(crate) static TUN_LIFECYCLE_LOCK: std::sync::LazyLock<parking_lot::Mutex<()>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(()));
 
 #[cfg(all(feature = "std", target_os = "android"))]
-static ANDROID_VPN_PROCESSOR: once_cell::sync::Lazy<
+static ANDROID_VPN_PROCESSOR: std::sync::LazyLock<
     Arc<parking_lot::RwLock<Option<Arc<crate::netstack::AndroidVpnProcessor>>>>,
-> = once_cell::sync::Lazy::new(|| Arc::new(parking_lot::RwLock::new(None)));
+> = std::sync::LazyLock::new(|| Arc::new(parking_lot::RwLock::new(None)));
 
 #[cfg(all(feature = "std", target_os = "android"))]
-static ANDROID_TUN_DEVICE: once_cell::sync::Lazy<
+static ANDROID_TUN_DEVICE: std::sync::LazyLock<
     parking_lot::Mutex<Option<crate::netstack::TunDevice>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
 
 #[cfg(all(feature = "std", target_os = "android"))]
-static ANDROID_PACKET_TASK: once_cell::sync::Lazy<
+static ANDROID_PACKET_TASK: std::sync::LazyLock<
     parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
 
 /// Global Windows VPN processor for stats tracking
 #[cfg(all(feature = "std", windows))]
-static WINDOWS_VPN_PROCESSOR: once_cell::sync::Lazy<
+static WINDOWS_VPN_PROCESSOR: std::sync::LazyLock<
     Arc<parking_lot::RwLock<Option<Arc<crate::netstack::WindowsVpnProcessor>>>>,
-> = once_cell::sync::Lazy::new(|| Arc::new(parking_lot::RwLock::new(None)));
+> = std::sync::LazyLock::new(|| Arc::new(parking_lot::RwLock::new(None)));
 
 /// Global Windows route manager
 #[cfg(all(feature = "std", windows))]
-static WINDOWS_ROUTE_MANAGER: once_cell::sync::Lazy<
+static WINDOWS_ROUTE_MANAGER: std::sync::LazyLock<
     Arc<parking_lot::RwLock<Option<crate::netstack::WindowsRouteManager>>>,
-> = once_cell::sync::Lazy::new(|| Arc::new(parking_lot::RwLock::new(None)));
+> = std::sync::LazyLock::new(|| Arc::new(parking_lot::RwLock::new(None)));
 
 /// Global Windows TUN device
 #[cfg(all(feature = "std", windows))]
-static WINDOWS_TUN_DEVICE: once_cell::sync::Lazy<
+static WINDOWS_TUN_DEVICE: std::sync::LazyLock<
     Arc<parking_lot::RwLock<Option<crate::netstack::TunDevice>>>,
-> = once_cell::sync::Lazy::new(|| Arc::new(parking_lot::RwLock::new(None)));
+> = std::sync::LazyLock::new(|| Arc::new(parking_lot::RwLock::new(None)));
 
 #[cfg(all(feature = "std", target_os = "linux"))]
-static LINUX_VPN_PROCESSOR: once_cell::sync::Lazy<
-    parking_lot::RwLock<Option<Arc<crate::netstack::TunPacketProcessor>>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::RwLock::new(None));
-
-#[cfg(all(feature = "std", target_os = "linux"))]
-static LINUX_TUN_DEVICE: once_cell::sync::Lazy<
-    parking_lot::Mutex<Option<crate::netstack::TunDevice>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
-
-#[cfg(all(feature = "std", target_os = "linux"))]
-static LINUX_ROUTE_MANAGER: once_cell::sync::Lazy<
-    parking_lot::Mutex<Option<crate::netstack::RouteManager>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
-
-#[cfg(all(feature = "std", target_os = "linux"))]
-static LINUX_PACKET_TASK: once_cell::sync::Lazy<
-    parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
+use api::unix_tun::RUNTIME as UNIX_TUN;
 
 /// Set the global Android VPN processor
 #[cfg(all(feature = "std", target_os = "android"))]
@@ -225,116 +208,102 @@ pub fn take_android_packet_task() -> Option<std::thread::JoinHandle<()>> {
     ANDROID_PACKET_TASK.lock().take()
 }
 
-/// Global OHOS VPN processor for stats tracking
-#[cfg(all(feature = "std", target_env = "ohos"))]
-static OHOS_VPN_PROCESSOR: once_cell::sync::Lazy<
-    parking_lot::RwLock<Option<Arc<crate::netstack::TunPacketProcessor>>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::RwLock::new(None));
-
-#[cfg(all(feature = "std", target_env = "ohos"))]
-static OHOS_TUN_DEVICE: once_cell::sync::Lazy<
-    parking_lot::Mutex<Option<crate::netstack::TunDevice>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
-
-#[cfg(all(feature = "std", target_env = "ohos"))]
-static OHOS_PACKET_TASK: once_cell::sync::Lazy<
-    parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
-
 #[cfg(all(feature = "std", target_env = "ohos"))]
 pub fn set_ohos_vpn_processor(processor: Arc<crate::netstack::TunPacketProcessor>) {
-    *OHOS_VPN_PROCESSOR.write() = Some(processor);
+    UNIX_TUN.lock().processor = Some(processor);
     tracing::info!("OHOS VPN processor stored globally for stats tracking");
 }
 
 #[cfg(all(feature = "std", target_env = "ohos"))]
 pub fn clear_ohos_vpn_processor() {
-    *OHOS_VPN_PROCESSOR.write() = None;
+    UNIX_TUN.lock().processor = None;
     tracing::info!("OHOS VPN processor cleared");
 }
 
 #[cfg(all(feature = "std", target_env = "ohos"))]
 pub fn get_ohos_vpn_processor() -> Option<Arc<crate::netstack::TunPacketProcessor>> {
-    OHOS_VPN_PROCESSOR.read().clone()
+    UNIX_TUN.lock().processor.clone()
 }
 
 #[cfg(all(feature = "std", target_env = "ohos"))]
 pub fn set_ohos_tun_device(device: crate::netstack::TunDevice) {
-    *OHOS_TUN_DEVICE.lock() = Some(device);
+    UNIX_TUN.lock().device = Some(device);
 }
 
 #[cfg(all(feature = "std", target_env = "ohos"))]
 pub fn take_ohos_tun_device() -> Option<crate::netstack::TunDevice> {
-    OHOS_TUN_DEVICE.lock().take()
+    UNIX_TUN.lock().device.take()
 }
 
 #[cfg(all(feature = "std", target_env = "ohos"))]
 pub fn set_ohos_packet_task(task: std::thread::JoinHandle<()>) {
-    *OHOS_PACKET_TASK.lock() = Some(task);
+    UNIX_TUN.lock().task = Some(task);
 }
 
 #[cfg(all(feature = "std", target_env = "ohos"))]
 pub fn take_ohos_packet_task() -> Option<std::thread::JoinHandle<()>> {
-    OHOS_PACKET_TASK.lock().take()
+    UNIX_TUN.lock().task.take()
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn set_linux_vpn_processor(processor: Arc<crate::netstack::TunPacketProcessor>) {
-    *LINUX_VPN_PROCESSOR.write() = Some(processor);
+    UNIX_TUN.lock().processor = Some(processor);
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn get_linux_vpn_processor() -> Option<Arc<crate::netstack::TunPacketProcessor>> {
-    LINUX_VPN_PROCESSOR.read().clone()
+    UNIX_TUN.lock().processor.clone()
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn take_linux_vpn_processor() -> Option<Arc<crate::netstack::TunPacketProcessor>> {
-    LINUX_VPN_PROCESSOR.write().take()
+    UNIX_TUN.lock().processor.take()
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn set_linux_tun_device(device: crate::netstack::TunDevice) {
-    *LINUX_TUN_DEVICE.lock() = Some(device);
+    UNIX_TUN.lock().device = Some(device);
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn take_linux_tun_device() -> Option<crate::netstack::TunDevice> {
-    LINUX_TUN_DEVICE.lock().take()
+    UNIX_TUN.lock().device.take()
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn linux_tun_device_is_running() -> bool {
-    LINUX_TUN_DEVICE
+    UNIX_TUN
         .lock()
+        .device
         .as_ref()
         .is_some_and(crate::netstack::TunDevice::is_running)
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn set_linux_route_manager(manager: crate::netstack::RouteManager) {
-    *LINUX_ROUTE_MANAGER.lock() = Some(manager);
+    UNIX_TUN.lock().routes = Some(manager);
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn take_linux_route_manager() -> Option<crate::netstack::RouteManager> {
-    LINUX_ROUTE_MANAGER.lock().take()
+    UNIX_TUN.lock().routes.take()
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn set_linux_packet_task(task: std::thread::JoinHandle<()>) {
-    *LINUX_PACKET_TASK.lock() = Some(task);
+    UNIX_TUN.lock().task = Some(task);
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn take_linux_packet_task() -> Option<std::thread::JoinHandle<()>> {
-    LINUX_PACKET_TASK.lock().take()
+    UNIX_TUN.lock().task.take()
 }
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn linux_packet_task_is_running() -> bool {
-    LINUX_PACKET_TASK
+    UNIX_TUN
         .lock()
+        .task
         .as_ref()
         .is_some_and(|task| !task.is_finished())
 }

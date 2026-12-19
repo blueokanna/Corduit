@@ -10,7 +10,7 @@
 //! The sniff *peeks* the byte instead of consuming it, so the protocol
 //! handler sees the connection from its first byte.
 
-use crate::common::listener::ConnectionListener;
+use crate::common::listener::{Accepted, ConnectionListener};
 use crate::engine::config::InboundConfig;
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::InboundAuth;
@@ -22,7 +22,6 @@ use crate::engine::outbound::OutboundManager;
 use crate::engine::routing::Router;
 use courierust::courierust_server::ServerConfig;
 use parking_lot::Mutex;
-use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,7 +38,6 @@ pub struct MixedInbound {
     outbound_manager: Arc<OutboundManager>,
     auth: Arc<InboundAuth>,
     ready: Arc<parking_lot::RwLock<bool>>,
-    /// The accept loop; each connection is served on its own thread.
     server: Mutex<Option<ConnectionListener>>,
 }
 
@@ -98,13 +96,13 @@ impl MixedInbound {
 
         let mut server = ConnectionListener::new(listener, addr, PROXY_MAX_CONNECTIONS);
         server
-            .start("corduit-mixed-conn", move |stream, peer| {
+            .start_owned("corduit-mixed-conn", move |client| {
                 if !*ready.read() {
                     return;
                 }
+                let peer = client.peer;
                 if let Err(e) = dispatch(
-                    stream,
-                    peer,
+                    client,
                     &router,
                     &outbound_manager,
                     &auth,
@@ -138,16 +136,16 @@ impl MixedInbound {
 }
 
 /// Send one accepted connection to the protocol its first byte announces.
-#[allow(clippy::too_many_arguments)]
 fn dispatch(
-    stream: TcpStream,
-    peer: SocketAddr,
+    client: Accepted,
     router: &Arc<Router>,
     outbound_manager: &Arc<OutboundManager>,
     auth: &Arc<InboundAuth>,
     handler: &Arc<HttpProxyHandler>,
     server_config: &Arc<ServerConfig>,
 ) -> Result<()> {
+    let peer = client.peer;
+    let stream = &client.stream;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(SNIFF_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SNIFF_TIMEOUT));
@@ -163,8 +161,7 @@ fn dispatch(
     if first[0] == SOCKS5_VERSION {
         tracing::debug!("Detected SOCKS5 protocol from {peer}");
         super::socks5::serve_connection(
-            stream,
-            peer,
+            client,
             Arc::clone(router),
             Arc::clone(outbound_manager),
             Arc::clone(auth),
@@ -173,7 +170,7 @@ fn dispatch(
         )
     } else {
         tracing::debug!("Detected HTTP protocol from {peer}");
-        serve_proxy_connection(stream, handler, server_config)
+        serve_proxy_connection(client, handler, server_config)
             .map_err(|e| Error::network(format!("HTTP connection from {peer} failed: {e}")))
     }
 }

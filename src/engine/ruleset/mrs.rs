@@ -1,9 +1,8 @@
-//! The other family's binary rule set (`.mrs`, version 1).
+//! Mihomo binary rule sets (`.mrs`, container version 1).
 //!
-//! A `.mrs` file is **one zstd frame**. The container magic and everything after
-//! it live inside the compressed stream, which is why recognising this format
-//! cannot be done by peeking at bytes — the file starts with the zstd magic and
-//! nothing else.
+//! A `.mrs` file carries its container header and rules in a zstd stream.
+//! The frame header identifies zstd. The `MRS` signature is checked after
+//! decompression.
 //!
 //! ```text
 //! zstd frame → {
@@ -61,7 +60,7 @@ const BEHAVIOR_IP_CIDR: u8 = 1;
 
 /// Decode a `.mrs` payload into one executable rule.
 pub fn decode(bytes: &[u8]) -> Result<Vec<HeadlessRule>> {
-    if !bytes.starts_with(&ZSTD_MAGIC) {
+    if !super::zstd::starts_with_frame(bytes) {
         return Err(Error::config(
             "Binary rule set does not start with the zstd magic, so it is not a .mrs payload",
         ));
@@ -129,6 +128,9 @@ fn parse(payload: &[u8]) -> Result<Vec<HeadlessRule>> {
         }
     };
 
+    if !reader.is_exhausted() {
+        return Err(Error::config("MRS rule set has bytes after its rule data"));
+    }
     Ok(vec![rule])
 }
 

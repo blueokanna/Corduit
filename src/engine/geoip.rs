@@ -134,6 +134,18 @@ pub trait CountryMatcher: Send + Sync {
     /// Whether `domain` belongs to the geosite category `tag`.
     fn matches_geosite(&self, tag: &str, domain: &str) -> bool;
 
+    /// Custom country matchers may supply records without a file-backed index.
+    fn validate_geoip(&self, _code: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Check category availability before publishing a routing table.
+    fn validate_geosite(&self, tag: &str) -> Result<()> {
+        Err(Error::config(format!(
+            "Cannot verify GEOSITE category '{tag}'"
+        )))
+    }
+
     /// Install a Geo database file, deciding its kind from its content.
     fn load_database(&self, path: &str) -> Result<()>;
 
@@ -296,10 +308,8 @@ impl GeoIpManager {
     /// * the path registered through [`set_default_geosite_path`], otherwise
     ///   `CORDUIT_GEOSITE_DB`, otherwise `geosite.dat` next to the executable.
     ///
-    /// A database that is absent is a normal, recoverable state: `GEOIP` and
-    /// `GEOSITE` rules simply miss and fall through to the next rule. A database
-    /// that is present but unreadable is a warning naming the file, because that
-    /// one is a mistake worth seeing.
+    /// Database discovery is optional. Before activation, the router verifies
+    /// each GEOSITE category used by the profile against the loaded index.
     pub fn from_embedded_country_database() -> Self {
         let mut database = GeoIpDatabase::new();
         let mut found_any = false;
@@ -347,7 +357,7 @@ impl GeoIpManager {
         if !found_any && !GEOIP_MISSING_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             tracing::warn!(
                 "No Geo database found (looked for Country.mmdb, geoip.dat and geosite.dat next to \
-                 the executable); GEOIP and GEOSITE rules will not match. Set CORDUIT_GEOIP_DB / \
+                 the executable). External GEOIP and GEOSITE rules require these files. Set CORDUIT_GEOIP_DB / \
                  CORDUIT_GEOSITE_DB or call set_default_database_path to enable them"
             );
         }
@@ -419,6 +429,44 @@ impl GeoIpManager {
 }
 
 impl CountryMatcher for GeoIpManager {
+    fn validate_geoip(&self, code: &str) -> Result<()> {
+        if code.eq_ignore_ascii_case("LAN") || code.eq_ignore_ascii_case("PRIVATE") {
+            return Ok(());
+        }
+        let database = self.database.read();
+        if let Some(index) = database.geo().ip()
+            && let Some(category) = index.compiled(code)
+        {
+            if category.is_empty() || !category.rejected().is_empty() {
+                return Err(Error::config(format!(
+                    "Empty or incomplete GEOIP category '{code}'"
+                )));
+            }
+            return Ok(());
+        }
+        if database.has_mmdb() && CountryCode::parse(code).is_some() {
+            return Ok(());
+        }
+        Err(Error::config(format!(
+            "No address database for GEOIP '{code}'. Set CORDUIT_GEOIP_DB before starting the engine"
+        )))
+    }
+
+    fn validate_geosite(&self, tag: &str) -> Result<()> {
+        let site = self.database.read().geo().site().ok_or_else(|| {
+            Error::config(format!("GEOSITE '{tag}' requires geosite.dat. Set CORDUIT_GEOSITE_DB before starting the engine"))
+        })?;
+        let category = site.compiled(tag).ok_or_else(|| {
+            Error::config(format!("Missing or unreadable GEOSITE category '{tag}'"))
+        })?;
+        if category.is_empty() || !category.rejected().is_empty() {
+            return Err(Error::config(format!(
+                "Empty or incomplete GEOSITE category '{tag}'"
+            )));
+        }
+        Ok(())
+    }
+
     fn matches_country(&self, country_code: &str, ip: IpAddr) -> bool {
         self.matches_country(country_code, ip)
     }
@@ -513,6 +561,15 @@ pub(crate) fn is_non_routable(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn only_local_geoip_categories_work_without_an_address_database() {
+        let db = GeoIpManager::new();
+        db.validate_geoip("lan").unwrap();
+        db.validate_geoip("PRIVATE").unwrap();
+        assert!(db.validate_geoip("CN").is_err());
+        assert!(db.validate_geosite("cn").is_err());
+    }
 
     #[test]
     fn test_private_ipv4() {

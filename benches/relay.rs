@@ -1,0 +1,331 @@
+//! Loopback SOCKS5 benchmark. Only the proxy process is sampled for memory.
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const CONNECTIONS: usize = 128;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const CHUNK: usize = 64 * 1024;
+const CHUNKS: usize = 4096;
+const PARALLEL: usize = 8;
+
+fn serve(port: u16) {
+    let profile = format!(
+        r#"{{
+            "general": {{"mode":"direct", "log_level":"warn"}},
+            "inbounds": [{{"type":"socks5", "tag":"bench", "listen":"127.0.0.1", "port":{port}}}],
+            "outbounds": [{{"type":"direct", "tag":"DIRECT"}}],
+            "rules": [{{"type":"match", "outbound":"DIRECT"}}]
+        }}"#
+    );
+    let engine = corduit::Corduit::new(nextjson::from_str(&profile).unwrap()).unwrap();
+    engine.start().unwrap();
+    let _ = io::stdin().read(&mut [0]);
+    engine.stop().unwrap();
+}
+
+struct Proxy(Child);
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let start = Instant::now();
+        while let Ok(None) = self.0.try_wait() {
+            if start.elapsed() > IO_TIMEOUT {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                eprintln!("proxy shutdown timed out");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn start_proxy() -> (SocketAddr, u32, Option<Proxy>) {
+    if let Ok(addr) = std::env::var("CORDUIT_BENCH_PROXY") {
+        let addr: SocketAddr = addr.parse().expect("SOCKS5 socket address");
+        assert!(
+            addr.ip().is_loopback(),
+            "only loopback proxies are supported"
+        );
+        let pid = std::env::var("CORDUIT_BENCH_PID").expect("proxy process ID");
+        return (addr, pid.parse().unwrap(), None);
+    }
+    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut proxy = Proxy(
+        Command::new(std::env::current_exe().unwrap())
+            .arg("--serve")
+            .arg(addr.port().to_string())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    loop {
+        assert!(proxy.0.try_wait().unwrap().is_none(), "proxy exited early");
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            return (addr, proxy.0.id(), Some(proxy));
+        }
+        assert!(start.elapsed() < IO_TIMEOUT, "proxy startup timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct Sample {
+    rss: u64,
+    cpu_ms: u64,
+    #[cfg(windows)]
+    private: u64,
+}
+
+#[cfg(not(target_os = "ios"))]
+fn sample(pid: u32) -> Sample {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(pid);
+    let mut sys = System::new().unwrap();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .with_memory()
+            .with_cpu()
+            .without_tasks(),
+    );
+    let process = sys.process(pid).expect("proxy process");
+    let rss = process.memory();
+    assert_ne!(rss, 0, "proxy memory is unavailable");
+    Sample {
+        rss,
+        cpu_ms: process.accumulated_cpu_time(),
+        // sysinfo's Windows implementation reports PrivateUsage here.
+        #[cfg(windows)]
+        private: process.virtual_memory(),
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn sample(_: u32) -> Sample {
+    panic!("this benchmark requires a desktop host")
+}
+
+fn tunnel(proxy: SocketAddr, target: &TcpListener) -> (TcpStream, TcpStream) {
+    let mut client = TcpStream::connect_timeout(&proxy, IO_TIMEOUT).unwrap();
+    client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    client.write_all(&[5, 1, 0]).unwrap();
+    let mut hello = [0; 2];
+    client.read_exact(&mut hello).unwrap();
+    assert_eq!(hello, [5, 0]);
+    let [hi, lo] = target.local_addr().unwrap().port().to_be_bytes();
+    client
+        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, hi, lo])
+        .unwrap();
+    let mut reply = [0; 4];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(reply[..3], [5, 0, 0]);
+    let count = match reply[3] {
+        1 => 6,
+        4 => 18,
+        3 => {
+            let mut len = [0];
+            client.read_exact(&mut len).unwrap();
+            usize::from(len[0]) + 2
+        }
+        _ => panic!("invalid SOCKS5 address type"),
+    };
+    client.read_exact(&mut [0; 257][..count]).unwrap();
+    client.write_all(&[0xa5]).unwrap();
+    let start = Instant::now();
+    let mut server = loop {
+        match target.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < IO_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("failed to accept proxy connection: {e}"),
+        }
+    };
+    server.set_nonblocking(false).unwrap();
+    server.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    server.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    let mut byte = [0];
+    server.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [0xa5]);
+    server.write_all(&[0x5a]).unwrap();
+    client.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [0x5a]);
+    (client, server)
+}
+
+fn round_trip_us(mut client: &TcpStream, mut server: &TcpStream) -> [f64; 3] {
+    client.set_nodelay(true).unwrap();
+    server.set_nodelay(true).unwrap();
+    let mut times = [Duration::ZERO; 512];
+    for i in 0..(32 + times.len()) {
+        let mut byte = [0];
+        let expected = [i as u8];
+        let start = Instant::now();
+        client.write_all(&expected).unwrap();
+        server.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, expected);
+        server.write_all(&byte).unwrap();
+        client.read_exact(&mut byte).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(byte, expected);
+        if i >= 32 {
+            times[i - 32] = elapsed;
+        }
+    }
+    times.sort_unstable();
+    [50, 95, 99].map(|p| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6)
+}
+
+fn transfer(mut from: &TcpStream, mut to: &TcpStream, marker: u8, chunks: usize) -> f64 {
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut data = vec![0; CHUNK];
+            for index in 0..chunks {
+                data.fill(index as u8 ^ marker);
+                from.write_all(&data).unwrap();
+            }
+        });
+        let mut data = vec![0; CHUNK];
+        let mut expected = vec![0; CHUNK];
+        for index in 0..chunks {
+            to.read_exact(&mut data).unwrap();
+            expected.fill(index as u8 ^ marker);
+            assert!(data == expected, "corrupt payload in chunk {index}");
+        }
+    });
+    (CHUNK * chunks) as f64 / 1048576.0 / started.elapsed().as_secs_f64()
+}
+
+mod relay {
+    pub(super) mod dns;
+    pub(super) mod solidtcp;
+}
+
+fn checkpoint(stream: &mut TcpStream, id: u8) {
+    stream.write_all(&[id]).unwrap();
+    let mut response = [0];
+    stream.read_exact(&mut response).unwrap();
+    assert_eq!(response, [id]);
+}
+
+fn configure(stream: &TcpStream) {
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    stream.set_nodelay(true).unwrap();
+}
+
+fn accept(listener: &TcpListener) -> TcpStream {
+    let start = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                configure(&stream);
+                return stream;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < IO_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("loopback accept failed: {e}"),
+        }
+    }
+}
+
+fn start_child(mode: &str) -> (Proxy, TcpListener, TcpStream) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = Proxy(
+        Command::new(std::env::current_exe().unwrap())
+            .arg(mode)
+            .arg(listener.local_addr().unwrap().to_string())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let control = accept(&listener);
+    (child, listener, control)
+}
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--serve") => return serve(std::env::args().nth(2).unwrap().parse().unwrap()),
+        Some("--solidtcp-child") => {
+            return relay::solidtcp::child(std::env::args().nth(2).unwrap().parse().unwrap());
+        }
+        Some("--solidtcp") => return relay::solidtcp::run(),
+        Some("--tun-dns-child") => {
+            return relay::dns::child(std::env::args().nth(2).unwrap().parse().unwrap());
+        }
+        Some("--tun-dns") => return relay::dns::run(),
+        _ => (),
+    }
+    let (addr, pid, _proxy) = start_proxy();
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    target.set_nonblocking(true).unwrap();
+    let mut connections = vec![tunnel(addr, &target)];
+    std::thread::sleep(Duration::from_secs(1));
+    let warm = sample(pid);
+    connections.extend((1..CONNECTIONS).map(|_| tunnel(addr, &target)));
+    std::thread::sleep(Duration::from_secs(1));
+    let idle = sample(pid);
+    let (client, server) = &connections[0];
+    let up = transfer(client, server, 0, CHUNKS);
+    let down = transfer(server, client, 255, CHUNKS);
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| transfer(client, server, 0, CHUNKS));
+        transfer(server, client, 255, CHUNKS);
+    });
+    let duplex = (2 * CHUNK * CHUNKS) as f64 / 1048576.0 / start.elapsed().as_secs_f64();
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        for (i, (client, server)) in connections.iter().take(PARALLEL).enumerate() {
+            scope.spawn(move || transfer(server, client, i as u8, CHUNKS / PARALLEL));
+        }
+    });
+    let parallel = (CHUNK * CHUNKS) as f64 / 1048576.0 / start.elapsed().as_secs_f64();
+    let loaded = sample(pid);
+    let cpu_ms = loaded
+        .cpu_ms
+        .checked_sub(idle.cpu_ms)
+        .expect("proxy CPU clock regressed");
+    let gib = (CHUNK * CHUNKS * 5) as f64 / 1_073_741_824.0;
+    // Keep latency probes outside the CPU interval, on a tunnel unused by bulk transfers.
+    let (client, server) = &connections[PARALLEL];
+    let [p50, p95, p99] = round_trip_us(client, server);
+    drop(connections);
+    std::thread::sleep(Duration::from_secs(4));
+    let closed = sample(pid);
+    #[cfg(windows)]
+    print!(
+        "warm_private={} idle_private={} delta_private={} loaded_private={} closed_private={} ",
+        warm.private,
+        idle.private,
+        i128::from(idle.private) - i128::from(warm.private),
+        loaded.private,
+        closed.private
+    );
+    print!(
+        "rtt_p50_us={p50:.1} rtt_p95_us={p95:.1} rtt_p99_us={p99:.1} loaded_rss={} cpu_ms={cpu_ms} cpu_ms_per_GiB={:.1} ",
+        loaded.rss,
+        cpu_ms as f64 / gib
+    );
+    println!(
+        "connections={CONNECTIONS} warm_rss={} idle_rss={} delta_bytes={} closed_rss={} upload_MiB_s={up:.1} download_MiB_s={down:.1} duplex_MiB_s={duplex:.1} parallel_downloads={PARALLEL} parallel_MiB_s={parallel:.1}",
+        warm.rss,
+        idle.rss,
+        i128::from(idle.rss) - i128::from(warm.rss),
+        closed.rss
+    );
+}

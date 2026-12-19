@@ -1,12 +1,6 @@
 # 规则引擎（Rules）
 
-规则引擎解决一个问题：**一条连接该走哪个出站**。它由三部分组成：
-
-1. **模式（mode）**：global / direct / rule，决定整体策略；
-2. **规则表（rules）**：从上到下第一条命中生效，先匹配先赢；
-3. **规则集与代理订阅（rule-provider / proxy-provider）**：把外部维护的规则和节点列表拉进来，不必全部手写。
-
-这篇文章按「先模式、再规则、再 provider、最后第三方规则集对照」的顺序讲清楚，每个行为都对应真实代码，不含示例性虚构。
+引擎按运行模式、目标地址及规则顺序选择出站。规则集提供匹配条件，节点订阅向策略组提供成员。原生配置和 Clash 风格配置的字段映射及离线校验见[配置参考](Configuration.md)。
 
 ---
 
@@ -25,16 +19,16 @@
 
 | 模式 | 行为 |
 |---|---|
-| `global` | 全部流量走**代理组**：第一个 `selector` / `url-test` / `fallback` / `load-balance` 组；若一个组都没有，走第一个非 `direct`/`reject` 的普通出站；再没有就 `DIRECT` |
-| `direct` | 全部流量走直连出站（配置里第一个 `direct` 出站的 tag；没有则 `DIRECT`） |
-| `rule` | 按规则表顺序匹配；第一条命中即返回其 `outbound`；全部不命中走默认出站 |
+| `global` | 本地目标直连。其他目标优先使用 `GLOBAL`，其次为首个选择、测速、回退或负载均衡组，再查找首个普通代理节点。无可用全局出站时拒绝连接 |
+| `direct` | 使用配置中第一个 `direct` 出站 |
+| `rule` | 按顺序选择首个命中的规则，未命中时使用默认出站。本地目标保留命中的直连或拒绝动作，其他动作改为直连 |
 
 **默认出站**（`resolve_default_outbounds`，每次配置解析时算好，请求时不扫描）：
 - `default`：配置里第一个出站；
 - `direct`：第一个 `direct` 类型出站，否则字符串 `DIRECT`；
-- `global`：如上（代理组 → 非直连非拒绝出站）。
+- `global` 按上表中的优先级选择。
 
-> 一个容易踩的坑：`rule` 模式下，如果**规则表为空**，引擎会启用「大陆自动直连」兜底（见 2.4 节）。一旦你配置了任何规则，就严格按顺序匹配，不再有内置捷径——兜底只在「一条规则都没有」这一种情况下存在，这是刻意的设计。
+`rule` 模式仅在规则表为空时启用第 2.4 节的自动直连策略。本地目标依据原始 IP 或本地主机名判定，嗅探到的域名不会覆盖 IP 目标的本地属性。
 
 ---
 
@@ -81,12 +75,9 @@
 1. 先用已有 IP 试一次；
 2. 只有域名时，解析出全部 IP，**逐个**拿去做 geoip/ip-cidr 匹配，任一命中即命中。
 
-解析有明确的上限与缓存，不会因为 DNS 拖慢请求：
+路由为地址查询预留 **3 秒**。超时后该地址条件不命中，后续规则仍按顺序执行。A 和 AAAA 使用同一份引擎解析器快照，任一地址族都可命中 IP 规则。
 
-- 解析超时 **3 秒**（超时按「未命中」处理，继续走域名规则）；
-- 结果缓存 **300 秒**、容量 4096 条；
-- 解析失败的负缓存 **30 秒**，避免把坏域名反复打爆上游。
-- 解析走的是**当前 profile 的引擎 DNS**（`nameservers` / `nameserver-policy` / `default-nameserver`），只有引擎没有可用解析器时才退回系统解析器。规则看到的地址必须就是连接将要使用的地址：否则 `geoip` / `ip-cidr` 可能按一个答案判定、而拨号用的是另一个，两者恰好会在「profile 特意配了 DNS」时不一致。IPv4 与 IPv6 **都会**被问到——一条 IP 规则可能匹配到任一族的地址。
+RecurseX 管理正负缓存和过期应答。路由层不再另存固定时长的结果。命中 `nameserver-policy` 后，上游失败、NXDOMAIN 或 NODATA 都不会触发系统解析。仅配置分域上游时，未命中策略的查询在本地失败。没有上游或策略组时，先查启用的静态映射，再按 TUN 状态选择物理 DNS 或系统解析器。参数范围见[配置参考](Configuration.md)。
 
 ### 2.3 Geo 数据库：`geosite` / `geoip` / `mmdb`
 
@@ -106,7 +97,9 @@
 2. 环境变量 —— `CORDUIT_GEOIP_DB`、`CORDUIT_GEOSITE_DB`；
 3. 可执行文件同目录 —— `Country.mmdb`、`geoip.dat`、`geosite.dat`。
 
-运行期也能换：`Router::load_geoip_database(path)` 接受任意三种格式（按内容分派），`Router::load_geosite_database(path)` 只接受 geosite。文件**缺失**是正常状态（`GEOIP`/`GEOSITE` 规则顺延到下一条），文件**存在但读不动**会记警告并点名文件——后者是配置错误，值得看见。
+离线导入只校验规则语法与引用。使用内置 Geo 管理器时，启动与重载会递归检查 `AND`、`OR`、`NOT` 内的 `GEOSITE` 和 `GEOIP` 规则。引用的 `GEOSITE` 分类缺失、为空、无法解码或存在被拒绝的条目，都会导致配置校验失败。重载失败时保留原路由表。同名 `rule-provider` 不能满足 `GEOSITE` 依赖，引用自定义规则集应使用 `RULE-SET`。
+
+`GEOIP,LAN` 和 `GEOIP,PRIVATE` 使用内置特殊用途地址表。其他标签需要完整可用的 `geoip.dat` 分类，或已加载的 MMDB 与可解析的国家或地区代码。MMDB 可用性检查无法证明特定代码一定存在对应记录。运行期可使用 `Router::load_geoip_database(path)` 加载上述三种格式，`Router::load_geosite_database(path)` 仅接受域名分类库。
 
 `GEOIP` 的判定顺序（`GeoIpDatabase::matches_country`）：
 
@@ -116,7 +109,30 @@
 
 只装 `geoip.dat` 的社区系 profile 因此不需要 mmdb；只装 mmdb 的 sing-box 系 profile 也照旧工作。
 
-`GEOSITE` 的语义与 v2ray / Mihomo 一致：
+### geosite-providers
+
+需要沿用自定义分类名时，可在 Clash 风格配置中使用 Corduit 扩展 `geosite-providers`。以下片段将 `GEOSITE,work` 显式绑定到本地 `domain` 规则集。宿主须提供该文件。
+
+```yaml
+rule-providers:
+  corporate:
+    type: file
+    behavior: domain
+    path: corporate.mrs
+geosite-providers:
+  work: corporate
+rules:
+  - 'AND,((GEOSITE,work),(NETWORK,tcp)),DIRECT'
+  - MATCH,REJECT
+```
+
+导入器按分类名精确匹配，将命中的条件编译为 `RULE-SET,corporate`，保留逻辑层级、规则顺序与目标。未声明的规则集、非 `domain` 类型以及带 `@` 或 `!` 的映射分类会使导入失败。未映射的分类继续使用 GeoSite 数据库。导出原生配置时保留编译后的条件，编辑器应另存原始订阅以便修改映射。
+
+`DOMAIN-REGEX` 支持 `{1,3}` 等含逗号的量词。逻辑规则内的转义括号和字符类中的括号不改变嵌套层级。YAML 中建议使用单引号保留反斜杠。
+
+### GeoSite 条目
+
+Corduit 对 `GEOSITE` 条目的匹配方式如下。
 
 | `Domain.Type` | 语义 |
 |---|---|
@@ -124,13 +140,7 @@
 | `Full`(3) | 精确 |
 | `Regex`(1) | 整域名正则，大小写不敏感 |
 
-**为什么它不会「加载即卡顿」**：社区 `geosite.dat` 通常有一千多个分类、上百万条域名，全量编译要几秒和几百 MB，而一个 profile 往往只点十几个分类。所以引擎加载时**只建索引**（每个分类一条「名字 + 字节区间」，零拷贝保留原文件），**第一次被规则用到时才解码那一个分类**并缓存：无用分类常驻开销是名字加十六字节，热分类只编译一次（`RwLock<HashMap<.., Arc<..>>>`，并发首次访问也只会编译一次）。
-
-分类内部用**压缩前缀树**（`ruleset/succinct.rs`）：域名按字符倒序插入，同 TLD 共享路径；查询是一次遍历、每字节两次 O(1) 位图运算（rank/select），内存约为 `HashSet<String>` 的十分之一。这套结构就是 sing-box `.srs` 里那份，geosite 与二进制规则集共用同一实现，语义不可能漂移。
-
-地址侧用**合并后的区间数组**二分（`geo/ipset.rs`）：`geoip:cn` 的几千条 CIDR 合并成区间，一次查询 log(n) 次比较、无分配。指针式 32 层 trie 是插入型工作负载的教科书答案；只建一次、读几百万次的集合，排序区间数组在内存和缓存上都更合适——这是权衡，不是偏好，代码注释里写的是同一句话。
-
-分类名或国家码写错（`geosite:netflex`、`GEOIP:CNX`）**不会静默**：第一次查不到就在日志里点名「该分类不在数据库里，规则永远不会命中」，且只报一次。
+数据库加载时建立分类名称和字节区间索引。路由表生效前编译并缓存规则引用的分类，未引用的分类保留索引。域名使用倒序压缩前缀树，多个域名可共享后缀路径。IP 集合在构建时合并重叠区间，匹配时通过二分查找定位目标地址。
 
 ### 2.4 大陆自动直连兜底
 
@@ -169,7 +179,7 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 }
 ```
 
-字段与约束（`api.rs::configure_rule_providers` 一次性校验，不合格直接拒绝加载）：
+导入时检查以下字段。
 
 | 字段 | 说明 |
 |---|---|
@@ -179,21 +189,27 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 | `interval` | 自动更新间隔（秒），**最小 60**，小于 60 拒绝 |
 | `url` / `path` | 数据来源 |
 
-`behavior` 决定内容解释方式（`rule_provider.rs::parse_rules`）：
+`behavior` 决定 Mihomo 文本及 YAML/JSON `payload` 列表的解析方式。
 
-| behavior | 内容格式 | 典型文件 |
-|---|---|---|
-| `domain` | `payload:` 列表或逐行纯域名；支持 `keyword:` 前缀、`regexp:`/`regex:` 前缀、`full:` 精确前缀、`+`/`.` 前缀；默认按**后缀**处理 | 常见的 `proxy.txt`、`direct.txt`、`apple.txt`、`google.txt` 等域名列表 |
-| `ip-cidr` | `payload:` 列表或逐行 CIDR | `telegramcidr.txt`、`cncidr.txt`、`lancidr.txt` |
-| `classical` | 完整的规则行：`DOMAIN,xxx`、`DOMAIN-SUFFIX,xxx`、`DOMAIN-KEYWORD,xxx`、`DOMAIN-REGEX,xxx`、`IP-CIDR,xxx`、`IP-CIDR6,xxx`、`SRC-IP-CIDR,xxx`、`PROCESS-NAME,xxx` | 混合规则文件 |
+| behavior | 支持的条目 |
+|---|---|
+| `domain` | `example.com` 精确匹配，`.example.com` 匹配子域，`+.example.com` 匹配根域及子域，`*` 匹配单个标签。Corduit 还支持 `full:`、`keyword:`、`regexp:` / `regex:`。 |
+| `ip-cidr` | IPv4 和 IPv6 CIDR。 |
+| `classical` | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`PROCESS-NAME`、`PROCESS-NAME-REGEX`、`PROCESS-PATH`、`PROCESS-PATH-REGEX`、`SRC-PORT`、`DST-PORT`、`NETWORK`，以及嵌套 `AND`、`OR`、`NOT`。IP CIDR 支持 `src` 和 `no-resolve` 参数。 |
 
-结构化规则文件使用带 `payload` 数组的对象，例如 `{"payload":["example.com","+.example.org"]}`。每项都必须是去掉首尾空白后仍有内容的字符串。JSON 对象的键名在解码后必须唯一，重复的 `payload` 会导致加载失败。
+Classical 逻辑使用 `AND,((DOMAIN,example.com),(NOT,((NETWORK,udp))))` 这样的格式。每个子规则带括号，`NOT` 只接受一个子规则。载入时会拒绝空组、非法分隔符及超过 100 层或 4096 个节点的逻辑规则。`DOMAIN-WILDCARD` 匹配整个域名，模式限 4096 字节，`*` 匹配零个或多个字节，`?` 匹配一个字节。`PROCESS-NAME-REGEX` 默认忽略大小写，使用 Rust `regex` 语法，Mihomo 的 .NET 正则扩展（例如环视、反向引用）不受支持。
 
-加载细节：
+Classical 仍不支持 `GEOSITE`、`GEOIP`、`SRC-GEOIP`、`IP-ASN`、`SRC-IP-ASN`、`IP-SUFFIX`、`SRC-IP-SUFFIX`、`IN-PORT`、`IN-TYPE`、`IN-NAME`、`IN-USER`、`REMATCH-NAME`、`DSCP`、`UID`、`PROCESS-NAME-WILDCARD`、`PROCESS-PATH-WILDCARD`、`MATCH`、`RULE-SET` 或 `SUB-RULE`。逻辑子规则中的括号须按 Mihomo 的原始字符规则成对出现。含可解析目标 CIDR 的规则集仍由 Corduit 路由器在匹配前统一解析，逻辑分支的顺序不控制 DNS 请求。
 
-- 内容为空 → 报错（宁可不加载，也不留一个空集让流量漏过）；
-- `http` 拉取失败时自动回退到本地缓存（`%TEMP%/corduit/rule-providers/<name>.rules`），缓存也没有才报错；
-- 规则在启动时加载，之后由后台 **ProviderUpdater** 按 `interval` 自动刷新（见第 6 节）。
+裸域名现在按 Mihomo 语义精确匹配。需要原来的后缀匹配时，将 `example.com` 改成 `+.example.com`。
+
+规则集按文件内容自动识别。sing-box 源格式 JSON（`{"version":5,"rules":[...]}`）、SRS 二进制格式（均支持版本 1–5）以及 Mihomo MRS 二进制 v1 的 `domain` 和 `ipcidr` 规则都由内容本身决定匹配条件。
+
+sing-box 规则支持域名、源/目标 CIDR、源/目标端口及范围、TCP/UDP、进程名称、进程路径及路径正则，以及 `and`、`or` 和 `invert`。DNS 查询类型、Android 软件包、Wi-Fi、网络接口及 AdGuard 条件会被拒绝。Mihomo classical 支持表中列出的规则类型。MRS 会验证帧中声明的 Zstandard 校验和，携带非零字典 ID 的帧会被拒绝。两种格式均通过 Corduit 的 `file` / `http` provider 加载。
+
+`payload` 数组中每项均须为非空字符串，例如 `{"payload":["example.com","+.example.org"]}`。JSON 和 YAML 均拒绝重复键及 `payload` 之外的字段。sing-box 源格式使用独立的 `version` 和 `rules` 解析路径。规则文本最多 32 MiB，二进制输入和解压结果各限 64 MiB。
+
+HTTP 规则集按名称、`behavior` 和完整 URL 计算 SHA-256，字段间用零字节分隔。缓存位于系统临时目录下的 `corduit/rule-providers/<摘要>.rules`，旧版按名称保存的缓存不再复用。启动时加载规则，后续由 `ProviderUpdater` 按 `interval` 刷新。
 
 例如，`{ "type": "rule-set", "payload": "proxy", "outbound": "PROXY" }` 引用名为 `proxy` 的规则集。启动和重载时，内核会检查所有 `rule-set` 引用，包括 `and`、`or`、`not` 嵌套的子规则。如果名称未在 `rule_providers` 中声明，内核会返回 `Rule references missing provider`。`geosite` 分类由 Geo 数据库提供，无需声明同名规则集。
 
@@ -215,24 +231,21 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 }
 ```
 
-字段与约束（`api.rs::configure_proxy_providers` 校验，规则和 rule-provider 一致）：
+节点订阅的配置约束如下。
 
 - `type` `http`/`file`；`http` 必须 https，`file` 必须配 `path`；
 - `interval` ≥ 60 秒；
 - `health_check`：可选，`enable`/`url`/`interval`/`timeout`（毫秒）/`lazy`。
 
-订阅内容两种格式都认（`proxy_provider.rs::parse_proxies`）：
+节点订阅最多 16 MiB。JSON 支持 `proxies` 对象或顶层数组，YAML 支持锚点和浅合并，TOML 可使用 `[[proxies]]` 或 `proxies = [...]`。JSON 对象的结构如下。
 
 ```json
-{ "proxies": [ { "type": "ss", "tag": "jp-01", "server": "...", "port": 8388, "password": "...", "cipher": "aes-256-gcm" } ] }
+{ "proxies": [ { "type": "ss", "name": "jp-01", "server": "edge.example.org", "port": 8388, "password": "replace-before-use", "cipher": "aes-256-gcm" } ] }
 ```
 
-或直接是裸数组 `[ { ... }, ... ]`。条目创建是**宽容的**：单条坏节点只记警告跳过，不会让整个订阅加载失败；但整个内容解析失败会报错。
+内核逐项校验并构建节点。空订阅、无效节点、未知选项、重复名称、保留名称和策略组条目都会使本次更新失败。订阅不能覆盖静态出站、策略组或其他订阅的节点。
 
-加载出的节点会注册进**共享出站注册表**（按 tag），所以：
-
-- 代理组可以直接在 `outbounds` 里引用订阅节点的 tag；
-- 也可以更省事，用 `use` 把整个 provider 的节点全部展开进组：
+严格导入时，`outbounds` 引用静态成员，`use` 引用订阅。展开时先保留显式成员，再按订阅和节点的声明顺序追加成员。定时刷新和强制刷新均同步更新注册表与组成员。
 
 ```json
 {
@@ -251,7 +264,7 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 
 - **规则集**会复用配置未变的已加载实例，后台仍按 `interval` 刷新。内核在新规则集加载成功后整体替换集合，移除已删除的来源。
 - **代理订阅**会先构建完整的出站注册表，再替换旧表。
-- **HTTP 缓存**按订阅分别更新。下载的代理配置通过解码、规则集通过编译后，才会替换相应的缓存文件。其他订阅随后加载失败时，已成功写入的缓存不会回滚。
+- **下载与缓存**按订阅独立处理。启动或重载使用待安装配置的 DNS，定时刷新使用活动解析器。每次先联网，只有尚无运行快照且请求失败或返回非 2xx 状态时，才尝试读取并验证缓存。成功响应中的无效配置会直接报错。刷新失败时保留旧快照。节点全部构造成功或规则集编译通过后才替换对应缓存。其他订阅随后加载失败时，已写入的缓存不会回滚。
 - **监听器**仅在运行时重新绑定。若新端口启动失败，内核会关闭本次已启动的监听器并尝试恢复旧监听器。若旧端口也无法重新绑定，错误信息会同时说明两次失败。重载已停止的内核不会启动监听器。
 
 ### 4.4 二进制与数据库载荷（`.srs` / `.mrs` / `.dat` / `.mmdb`）
@@ -353,50 +366,47 @@ payload         域集 / 地址集
 2. 规则集：按各自的 `interval` 刷新；
 3. 健康检查：对启用了 `health_check` 的代理订阅跑延迟探测。
 
-tick 由 `mpsc::Receiver::recv_timeout` 兼任间隔睡眠与停机信号（二者同一个等待，不空转）；`stop` 时发送停机信号，线程走完当前轮即退出。代理订阅/规则集由引擎组件持有共享 `Arc`，所以刷新直接作用于正在用的节点和规则，不用重载配置。
+每次启动更新线程时创建独立的取消令牌。`stop` 唤醒等待中的线程，已开始的读写可继续完成。重启后旧线程的退出不会清除新线程的运行状态。刷新成功后，订阅节点和规则集直接应用到运行中的引擎。类型化配置若在组内显式列出某个订阅节点，移除该节点的刷新会被拒绝。允许成员随订阅变化时应使用 `use`。
 
 ---
 
 ## 7. 策略组：选择、健康检查与防抖
 
-`selector` / `url-test` / `fallback` / `load-balance` / `relay` 五种组（`engine/outbound/group.rs`）共用一套健康表，但选择策略完全不同：
+严格配置导入支持以下四类策略组。
 
 | 组类型 | 每次选谁 | 关键选项 |
 |---|---|---|
 | `selector` | 用户手选的那个（没有则第一个成员）；健康状态只上报不干预 | — |
 | `url-test` | 实测延迟最低的可用成员，带 **tolerance 防抖** | `url`（默认 `http://www.gstatic.com/generate_204`）、`interval`（秒）、`timeout`（毫秒）、`tolerance`（毫秒，默认 **50**） |
 | `fallback` | 按配置顺序第一个可用成员 | `url`、`interval`、`timeout` |
-| `load-balance` | 按 `strategy` 轮询或按目标地址哈希 | `strategy`：`round-robin`（默认）/ `consistent-hashing` / `sticky-sessions` |
-| `relay` | 第一个成员（链式转发未实现，启动时明确告警） | — |
+| `load-balance` | 由 `strategy` 决定 | `round-robin`（默认）、`consistent-hashing`、`sticky-sessions`、`smart` |
 
-**为什么 `tolerance` 是默认 50 ms 而不是 0**：两条线路差 1 ms 就换，等于每一轮探测都换一次，而每次切换都要让客户端重新握手。低于容差不动，只有「明显更好」才切；要贴地跟随就把 `tolerance` 显式设成 `0`。
+`url-test` 默认保留 50 ms 切换容差，以减少延迟接近时的反复切换。设置 `tolerance: 0` 可关闭该容差。
 
-**`load-balance` 的三种策略**：
+`load-balance` 默认按连接轮转。`consistent-hashing` 对目标主机名做 FNV-1a 哈希，`sticky-sessions` 还将目标端口计入哈希键。可用成员变化时，命中结果可能改变。严格导入拒绝未知的 `strategy` 值。
 
-- `round-robin`：连接数轮转，不关心目标；
-- `consistent-hashing`：按目标主机名做 FNV-1a 哈希取模，**同一目标永远落在同一个成员**——需要同一站点的多条连接走同一出口时才用（一次登录、一次流媒体的分片下载）；
-- `sticky-sessions`：哈希键加上目标端口，把「同一目标 + 同一端口」的服务流钉在一起。
+### Smart 自适应选择
 
-没有目标可哈希的调用（健康探测、API 查询）会自动退回轮转，不会把这类调用全压在第一个成员上。写错的 `strategy` 值会记一条警告并退回轮转，而不是让整组不可用。
+原生配置使用 `load-balance` 和 `strategy: smart`。Clash 风格配置还可使用 `type: smart`，此时不能再指定 `strategy`。`url` 或 `urls` 可配置 1 至 8 个不同的 HTTP(S) 探测目标。同一成员的探测按顺序执行。选路优先使用主机和端口均匹配的样本，随后使用同一地址族的样本，缺少对应数据时使用全部探测结果。IPv4 映射 IPv6 地址按 IPv4 归类。远端 DNS 解析的最终地址族可能不可见。
 
-**健康检查的细节**：
+最近一轮探测超过三个探测周期且超过 30 秒时，该成员按无样本处理，下一轮重新计算平滑延迟和抖动。同一传输在 30 秒内对同族多个不同 IP 失败时，该地址族暂时降级。复用 UDP 路径前重新检查成员健康、样本时效、地址族和目标退避。异步提交只更新路径选择，不消除失败记录。
 
-- 探测在本组内**并发**进行，并发度上限 8（`MAX_PROBE_CONCURRENCY`）：两百个节点既不会同时开两百个 socket，也不会排队等两百个超时；
-- **连续 2 次**失败才把成员下线（`FAILURES_BEFORE_DEAD`），一次抖动不会踢掉节点；探测成功立刻恢复；
-- 所有成员都被判定下线时，**退回完整成员列表**按策略选：全组看起来都死，更可能是探测链路出问题而不是真的全挂，此时拒绝路由等于把监测故障放大成断网；
-- `selector` 不启动探测线程：用户的选择就是答案，测了也没人读。
+候选成员先按可用性、近期失败和服务质量排序，再比较平滑延迟、抖动与活跃 TCP 负载。特定目标失败后，该成员对该目标退避 5 秒，重复失败最长退避 60 秒。失败历史最多保留 2,048 项。UDP 仅选支持 UDP 的成员，最多缓存 1,024 项目标选择，60 秒内可复用。异步提交成功只能说明出站已接收数据，无法确认目标已应答。
+
+### 健康检查
+
+- 组内最多同时探测 8 个成员。成员连续两次探测失败后标记为不可用，探测成功后恢复。手动选择组不启动探测线程。
+- 全组探测失败时，仍可在组内按策略选择。Smart 继续排除处于目标退避期的路径和不支持当前传输的成员。没有可选成员时返回错误，不会隐式直连。
 
 ---
 
-## 8. 已知边界（写清楚，不掩饰）
-
-这一节列的都是**故意没做**或**只做了一半**的东西，以及每一条的确切后果和可行替代。功能清单里没有的，就是真没有。
+## 8. 兼容性与限制
 
 | 能力 | 现状 | 后果 | 替代 |
 |---|---|---|---|
 | sing-box `.srs` 里的客户端条件 | 识别并**拒绝整份规则集**（见 4.4） | 带 `wifi_ssid`、`package_name` 等的 `.srs` 不能加载 | 换一份不含这些条件的导出 |
 | Mihomo `SUB-RULE` | **未实现**，`type` 会被当成未知规则类型拒绝 | 依赖 `sub-rules:` 段的 profile 不能直接搬 | 把子规则展开成独立的 `rule-provider` + `rule-set` 规则（语义等价，只是不共享命名空间） |
-| 流量嗅探（TLS ClientHello SNI / HTTP Host 回捞） | **未实现** | 域名来源只有 DNS 侧（redir-host 应答、TUN 的 fake-IP 映射）。客户端**直接用 IP 连接**时，域名规则（含 `geosite`、`domain-*`、后缀型 `rule-set`）一律无法命中，只能落到 IP 规则或 `match` | 打开 `dns.enable` 走 fake-IP / redir-host，让域名在 DNS 阶段被记住；对 IP 字面量连接，用 `ip-cidr` / `geoip` 兜底 |
+| TCP 域名探测 | 在 150 毫秒内检查最多 16 KiB 的 TLS ClientHello 或 HTTP 请求头 | 真实 IP 保留拨号地址。可分配 Fake-IP 缺少映射时，提取非本地域名并保留原端口，失败则重置连接 | 加密的内层名称及 UDP 依赖 DNS 映射或 IP 规则 |
 | `DOMAIN-KEYWORD` 规模 | 逐条子串扫描，O(关键词数) | 上千条关键词的集合会拖慢每条连接 | 先用精确/后缀表达，关键词只留少量；或用 `domain-regex` 合成一条（正则内部是自动机） |
-| `relay` 组 | 只走第一个成员，启动时告警 | 链式转发不可用 | 用 `selector` / `url-test` 组 |
+| `relay` 组 | 严格导入时拒绝 | 不支持多跳链式转发 | 需要单跳选择时可使用 `selector` 或 `url-test` |
 | `IP-ASN` / `IP-SUFFIX` / `UID` / `DSCP` / `REMATCH-NAME` | 未实现（Mihomo 的规则类型） | 这些 `type` 会被拒绝 | 无等价物；不要把它们写进 profile |

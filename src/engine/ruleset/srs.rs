@@ -31,11 +31,12 @@
 use super::reader::Reader;
 use super::succinct::DomainMatcher;
 use super::{
-    HeadlessRule, LogicalMode, MAX_DECODED_BYTES, Transport, compile_regex, parse_port_ranges,
+    HeadlessRule, LogicalMode, MAX_DECODED_BYTES, MAX_LOGICAL_DEPTH, RuleBudget, Transport,
+    compile_regex, parse_port_ranges,
 };
 use crate::engine::error::{Error, Result};
 use crate::engine::geo::ipset::IpRangeSet;
-use std::io::Read;
+use flate2::{Decompress, FlushDecompress, Status};
 
 /// Magic that starts the file: `SRS`.
 pub const MAGIC: [u8; 3] = [0x53, 0x52, 0x53];
@@ -50,9 +51,6 @@ pub const MIN_VERSION: u8 = 1;
 /// is why one decoder covers all of them and why an unknown item type is the
 /// real version check.
 pub const MAX_VERSION: u8 = 5;
-
-/// Nesting limit for logical rules, matching the writer's own bound.
-const MAX_LOGICAL_DEPTH: usize = 100;
 
 /// Rule kind: a list of conditions.
 const RULE_DEFAULT: u8 = 0;
@@ -87,6 +85,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<HeadlessRule>> {
     let count = reader.count(1)?;
     let mut rules = Vec::with_capacity(count.min(4096));
     let mut budget = RuleBudget::default();
+    budget.spend_entries(count)?;
     for index in 0..count {
         let rule = read_rule(&mut reader, 0, &mut budget).map_err(|error| {
             Error::config(format!(
@@ -94,6 +93,11 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<HeadlessRule>> {
             ))
         })?;
         rules.push(rule);
+    }
+    if !reader.is_exhausted() {
+        return Err(Error::config(
+            "Sing-box rule set has bytes after the final rule",
+        ));
     }
     Ok(rules)
 }
@@ -105,58 +109,33 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<HeadlessRule>> {
 /// [`MAX_DECODED_BYTES`] is not a rule set.
 fn inflate(compressed: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
-    decoder
-        .by_ref()
-        .take(MAX_DECODED_BYTES as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|error| {
-            Error::config(format!(
-                "Sing-box rule set body is not a valid zlib stream: {error}"
-            ))
-        })?;
-    if out.len() > MAX_DECODED_BYTES {
-        return Err(Error::config(format!(
-            "Sing-box rule set expands past the {} MiB limit",
-            MAX_DECODED_BYTES / (1024 * 1024)
-        )));
-    }
-    Ok(out)
-}
-
-/// Decode one rule, default or logical.
-/// How many expensive entries a rule set has spent so far.
-///
-/// Domains are bounded by the decoded bytes, but a regular expression costs at
-/// compile time and a keyword costs a scan per connection, so both are counted
-/// against their own ceiling while the file is read rather than after it is built.
-#[derive(Default)]
-struct RuleBudget {
-    regexes: usize,
-    keywords: usize,
-}
-
-impl RuleBudget {
-    fn spend_regexes(&mut self, count: usize) -> Result<()> {
-        self.regexes = self.regexes.saturating_add(count);
-        if self.regexes > super::MAX_RULE_SET_REGEXES {
+    let mut decoder = Decompress::new(true);
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        let consumed = decoder.total_in() as usize;
+        let produced = decoder.total_out() as usize;
+        let status = decoder
+            .decompress(&compressed[consumed..], &mut chunk, FlushDecompress::None)
+            .map_err(|error| Error::config(format!("Invalid sing-box zlib stream: {error}")))?;
+        let written = decoder.total_out() as usize - produced;
+        if produced + written > MAX_DECODED_BYTES {
             return Err(Error::config(format!(
-                "Rule set declares more than {} regular expressions, the ceiling for one set",
-                super::MAX_RULE_SET_REGEXES
+                "Sing-box rule set expands past the {} MiB limit",
+                MAX_DECODED_BYTES / (1024 * 1024)
             )));
         }
-        Ok(())
-    }
-
-    fn spend_keywords(&mut self, count: usize) -> Result<()> {
-        self.keywords = self.keywords.saturating_add(count);
-        if self.keywords > super::MAX_RULE_SET_KEYWORDS {
-            return Err(Error::config(format!(
-                "Rule set declares more than {} domain keywords, the ceiling for one set",
-                super::MAX_RULE_SET_KEYWORDS
-            )));
+        out.extend_from_slice(&chunk[..written]);
+        if status == Status::StreamEnd {
+            if decoder.total_in() as usize != compressed.len() {
+                return Err(Error::config(
+                    "Sing-box rule set has bytes after its zlib stream",
+                ));
+            }
+            return Ok(out);
         }
-        Ok(())
+        if written == 0 && decoder.total_in() as usize == consumed {
+            return Err(Error::config("Sing-box rule set zlib stream is truncated"));
+        }
     }
 }
 
@@ -182,67 +161,75 @@ fn read_rule(
 /// Decode a default rule: `(item, payload)*`, `0xFF`, invert.
 fn read_default_rule(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<HeadlessRule> {
     let mut rule = HeadlessRule::default();
-    let mut conditions = 0usize;
+    let mut seen = [false; 256];
     loop {
         let item = reader.u8()?;
         if item == ITEM_FINAL {
             rule.invert = reader.bool()?;
-            if conditions == 0 {
+            if rule.condition_count() == 0 {
                 return Err(Error::config(
                     "Rule set rule has no conditions, so it would match every connection",
                 ));
             }
             return Ok(rule);
         }
-        conditions += 1;
+        if std::mem::replace(&mut seen[usize::from(item)], true) {
+            return Err(Error::config(format!(
+                "Duplicate sing-box rule condition (item {item})"
+            )));
+        }
         match item {
             ITEM_NETWORK => {
-                rule.network = read_network(reader)?;
+                rule.network = read_network(reader, budget)?;
             }
             ITEM_DOMAIN => {
                 let domains = DomainMatcher::read(reader)?;
-                if domains.is_empty() {
+                let count = domains.len();
+                budget.spend_entries(count)?;
+                if count == 0 {
                     return Err(Error::config("Rule set domain condition is empty"));
                 }
                 rule.domains = Some(super::DomainCondition::Marked(domains));
             }
             ITEM_DOMAIN_KEYWORD => {
-                rule.domain_keywords = read_strings(reader)?;
+                rule.domain_keywords = read_strings(reader, budget)?;
                 budget.spend_keywords(rule.domain_keywords.len())?;
             }
             ITEM_DOMAIN_REGEX => {
-                let patterns = read_strings(reader)?;
+                let patterns = read_strings(reader, budget)?;
                 budget.spend_regexes(patterns.len())?;
                 for pattern in patterns {
                     rule.domain_regexes.push(compile_regex(&pattern)?);
                 }
             }
             ITEM_SOURCE_IP_CIDR => {
-                rule.src_ip_cidr = Some(read_ip_set(reader)?);
+                rule.src_ip_cidr = Some(read_ip_set(reader, budget)?);
             }
             ITEM_IP_CIDR => {
-                rule.ip_cidr = Some(read_ip_set(reader)?);
+                rule.ip_cidr = Some(read_ip_set(reader, budget)?);
             }
             ITEM_SOURCE_PORT => {
-                rule.src_ports = read_port_list(reader)?;
+                rule.src_ports.extend(read_port_list(reader, budget)?);
             }
             ITEM_SOURCE_PORT_RANGE => {
-                rule.src_ports = parse_port_ranges(read_strings(reader)?)?;
+                rule.src_ports
+                    .extend(parse_port_ranges(read_strings(reader, budget)?)?);
             }
             ITEM_PORT => {
-                rule.ports = read_port_list(reader)?;
+                rule.ports.extend(read_port_list(reader, budget)?);
             }
             ITEM_PORT_RANGE => {
-                rule.ports = parse_port_ranges(read_strings(reader)?)?;
+                rule.ports
+                    .extend(parse_port_ranges(read_strings(reader, budget)?)?);
             }
             ITEM_PROCESS_NAME => {
-                rule.process_names = read_strings(reader)?;
+                rule.process_names = read_strings(reader, budget)?;
             }
             ITEM_PROCESS_PATH => {
-                rule.process_paths = read_strings(reader)?;
+                rule.process_paths = read_strings(reader, budget)?;
             }
             ITEM_PROCESS_PATH_REGEX => {
-                let patterns = read_strings(reader)?;
+                let patterns = read_strings(reader, budget)?;
                 budget.spend_regexes(patterns.len())?;
                 for pattern in patterns {
                     rule.process_path_regexes.push(compile_regex(&pattern)?);
@@ -279,6 +266,7 @@ fn read_logical_rule(
     if count == 0 {
         return Err(Error::config("Logical rule has no child rules"));
     }
+    budget.spend_entries(count)?;
     let mut children = Vec::with_capacity(count.min(64));
     for _ in 0..count {
         children.push(read_rule(reader, depth + 1, budget)?);
@@ -292,9 +280,9 @@ fn read_logical_rule(
 }
 
 /// `network` item: one or more of `tcp` / `udp`.
-fn read_network(reader: &mut Reader<'_>) -> Result<Vec<Transport>> {
+fn read_network(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<Vec<Transport>> {
     let mut networks = Vec::new();
-    for value in read_strings(reader)? {
+    for value in read_strings(reader, budget)? {
         let transport = Transport::parse(&value).ok_or_else(|| {
             Error::config(format!(
                 "Rule set network '{value}' is neither 'tcp' nor 'udp'"
@@ -311,18 +299,26 @@ fn read_network(reader: &mut Reader<'_>) -> Result<Vec<Transport>> {
 }
 
 /// A length-prefixed list of UTF-8 strings.
-fn read_strings(reader: &mut Reader<'_>) -> Result<Vec<Box<str>>> {
+fn read_strings(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<Vec<Box<str>>> {
     let count = reader.count(1)?;
+    budget.spend_entries(count)?;
     let mut values = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
-        values.push(reader.string()?.into());
+        let value = reader.string()?;
+        if value.trim().is_empty() {
+            return Err(Error::config(
+                "Sing-box rule contains an empty string condition",
+            ));
+        }
+        values.push(value.into());
     }
     Ok(values)
 }
 
 /// A list of single ports.
-fn read_port_list(reader: &mut Reader<'_>) -> Result<Vec<(u16, u16)>> {
+fn read_port_list(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<Vec<(u16, u16)>> {
     let count = reader.count(2)?;
+    budget.spend_entries(count)?;
     let mut ranges = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
         let port = reader.u16_be()?;
@@ -332,7 +328,7 @@ fn read_port_list(reader: &mut Reader<'_>) -> Result<Vec<(u16, u16)>> {
 }
 
 /// An address set: version byte `1`, `u64` count, then inclusive ranges.
-fn read_ip_set(reader: &mut Reader<'_>) -> Result<IpRangeSet> {
+fn read_ip_set(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<IpRangeSet> {
     let version = reader.u8()?;
     if version != 1 {
         return Err(Error::config(format!(
@@ -349,6 +345,7 @@ fn read_ip_set(reader: &mut Reader<'_>) -> Result<IpRangeSet> {
             reader.remaining()
         )));
     }
+    budget.spend_entries(count as usize)?;
     let mut set = IpRangeSet::new();
     for _ in 0..count {
         let from = read_ip_set_bound(reader)?;
@@ -358,7 +355,7 @@ fn read_ip_set(reader: &mut Reader<'_>) -> Result<IpRangeSet> {
         })?;
     }
     set.finish();
-    if set.is_empty() && count > 0 {
+    if set.is_empty() {
         return Err(Error::config("Rule set address set decoded to nothing"));
     }
     Ok(set)
@@ -545,6 +542,62 @@ mod tests {
             ..matching
         }));
         assert!(set.wants_dst_ip());
+    }
+
+    #[test]
+    fn sing_box_combines_destination_alternatives_and_preserves_both_port_forms() {
+        let mut body = vec![1, RULE_DEFAULT, ITEM_DOMAIN];
+        DomainMatcher::build(
+            ["exact.test".into(), "b\u{fc}cher.test".into()],
+            [".suffix.test".into()],
+        )
+        .write_for_test(&mut body);
+        body.extend([ITEM_DOMAIN_KEYWORD, 1]);
+        push_string(&mut body, "keyword");
+        body.extend([ITEM_PORT, 1]);
+        body.extend(443u16.to_be_bytes());
+        body.extend([ITEM_PORT_RANGE, 1]);
+        push_string(&mut body, ":10");
+        body.extend([ITEM_SOURCE_PORT_RANGE, 1]);
+        push_string(&mut body, "8000:");
+        body.extend([ITEM_SOURCE_PORT, 1]);
+        body.extend(53u16.to_be_bytes());
+        finish_default(&mut body, false);
+        let rules = decode(&wrap(5, &body)).unwrap();
+        for (domain, dst, src, matches) in [
+            ("exact.test", 443, 53, true),
+            ("b\u{fc}cher.test", 443, 53, true),
+            ("a.suffix.test", 10, 8000, true),
+            ("mykeyword.test", 443, 8001, true),
+            ("suffix.test", 443, 53, false),
+            ("other.test", 10, 53, false),
+            ("exact.test", 11, 53, false),
+            ("exact.test", 443, 7999, false),
+        ] {
+            assert_eq!(
+                rules[0].matches(&RuleSetInput {
+                    domain: Some(domain),
+                    dst_port: Some(dst),
+                    src_port: Some(src),
+                    ..RuleSetInput::default()
+                }),
+                matches,
+                "{domain} {dst} {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_zlib_trailers_and_trailing_bytes() {
+        let mut body = domain_rule_payload("example.test");
+        let mut payload = wrap(5, &body);
+        payload.pop();
+        assert!(decode(&payload).is_err());
+        let mut payload = wrap(5, &body);
+        payload.push(0);
+        assert!(decode(&payload).is_err());
+        body.push(0);
+        assert!(decode(&wrap(5, &body)).is_err());
     }
 
     #[test]

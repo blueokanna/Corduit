@@ -1,48 +1,29 @@
 //! DIRECT outbound: connect straight to the target.
 //!
-//! No upstream proxy 鈥?this is the baseline every other outbound is compared
-//! against. TCP relays run two dedicated copy threads (see
-//! [`relay_bidirectional_with_connection`]); UDP keeps one session per
-//! destination: a connected socket plus a reader thread, so a datagram whose
-//! peer has nothing to say (QUIC is full of them) cannot stall the flow.
+//! TCP uses the common bidirectional relay. Each UDP association gets a
+//! connected socket and a reply reader per destination.
 
+use super::udp_sessions::SessionSink;
+use super::udp_sessions::UdpSessions;
 use crate::common::cancel::CancellationToken;
 use crate::engine::config::OutboundConfig;
-use crate::engine::connection_tracker::ConnectionTracker;
+use crate::engine::connection_tracker::{
+    ConnectionHandle, ConnectionTracker, TrackedConnection, global_tracker,
+};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
-use std::collections::HashMap;
-
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a DIRECT UDP session may stay silent before it folds.
 const DIRECT_UDP_SESSION_IDLE: Duration = Duration::from_secs(120);
 /// Read timeout of the session reader between liveness checks.
 const DIRECT_UDP_POLL: Duration = Duration::from_secs(30);
-/// Hard cap on concurrently live UDP sessions (one thread + one socket each).
-/// Beyond it new flows fail fast instead of exhausting threads and fds.
-const MAX_UDP_SESSIONS: usize = 1024;
 
 pub struct DirectOutbound {
     config: OutboundConfig,
-    /// One session per (client association, destination); see
-    /// [`DirectUdpSession`].
-    udp_sessions: parking_lot::Mutex<HashMap<(usize, String), Arc<DirectUdpSession>>>,
-    /// Sessions whose reader thread has not exited yet.
-    live_udp_sessions: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-/// Decrements the live-session count when a reader thread (or a failed
-/// spawn) drops it.
-struct LiveSessionGuard(Arc<std::sync::atomic::AtomicUsize>);
-
-impl Drop for LiveSessionGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+    udp_sessions: UdpSessions<DirectUdpSession>,
 }
 
 impl OutboundProxy for DirectOutbound {
@@ -65,6 +46,10 @@ impl OutboundProxy for DirectOutbound {
         None
     }
 
+    fn as_direct(&self) -> Option<&DirectOutbound> {
+        Some(self)
+    }
+
     fn supports_udp(&self) -> bool {
         true
     }
@@ -72,31 +57,33 @@ impl OutboundProxy for DirectOutbound {
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
         let timeout = Duration::from_secs(5);
 
-        let target_addr = match target {
-            TargetAddr::Ip(addr) => *addr,
-            TargetAddr::Domain(domain, port) => {
-                crate::common::socket::resolve_host(domain, *port, timeout)
-                    .map_err(|e| Error::network(format!("Failed to resolve {}: {}", domain, e)))?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| Error::network(format!("No address found for {}", domain)))?
-            }
-        };
-
-        crate::common::socket::udp_exchange(&target_addr, data, timeout, None).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::TimedOut {
-                Error::network("UDP response timeout")
-            } else {
-                Error::network(format!("Failed to exchange UDP packet: {}", e))
-            }
-        })
+        let start = Instant::now();
+        let socket = Self::connect_udp(target, timeout, timeout)?;
+        let remaining = timeout
+            .checked_sub(start.elapsed())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| Error::network("UDP setup timed out"))?;
+        socket.set_read_timeout(Some(remaining))?;
+        socket.send(data)?;
+        let mut buf = [0; 65536];
+        crate::common::socket::recv_udp_timeout(&socket, &mut buf, remaining)
+            .map(|n| buf[..n].to_vec())
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    Error::network("UDP response timeout")
+                } else {
+                    Error::network(format!("Failed to exchange UDP packet: {}", e))
+                }
+            })
     }
 
     /// Session-based submission; replies stream back through `sink`.
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
-        let session = self.udp_session(sink, target)?;
-        session.register_sink(sink);
-        session.send(data)
+        self.udp_sessions
+            .get_or_open(sink, target, "corduit-direct-udp", || {
+                Ok((Self::open_udp(sink, target)?, pump_direct_udp_replies))
+            })?
+            .send(data)
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
@@ -124,27 +111,7 @@ impl OutboundProxy for DirectOutbound {
         target: TargetAddr,
         connection: Option<Arc<crate::engine::connection_tracker::TrackedConnection>>,
     ) -> Result<()> {
-        use crate::engine::connection_tracker::global_tracker;
-
-        let target_str = target.to_string();
-        let outbound = match target {
-            TargetAddr::Ip(addr) => crate::common::socket::connect(&addr, Duration::from_secs(30)),
-            TargetAddr::Domain(domain, port) => {
-                crate::common::socket::connect_host(&domain, port, Duration::from_secs(30))
-            }
-        }
-        .map_err(|e| Error::network(format!("Direct connect to {} failed: {}", target_str, e)))?;
-
-        // Disable Nagle's algorithm
-        outbound.set_nodelay(true).ok();
-        outbound
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .ok();
-        outbound
-            .set_write_timeout(Some(Duration::from_secs(60)))
-            .ok();
-
-        tracing::debug!("Direct connection to {} established", target_str);
+        let outbound = self.open_tcp(&target)?;
 
         let tracker = global_tracker();
         let token = crate::engine::connection_tracker::cancellation_for(connection.as_ref());
@@ -163,105 +130,72 @@ impl DirectOutbound {
     pub fn new(config: OutboundConfig) -> Self {
         Self {
             config,
-            udp_sessions: parking_lot::Mutex::new(HashMap::new()),
-            live_udp_sessions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            udp_sessions: UdpSessions::new(),
         }
     }
 
-    /// The live session for `(sink, target)`, created on first use.
-    ///
-    /// The sink identifies one UDP association: a session is never shared
-    /// between associations, so replies from the destination reach exactly
-    /// the client that sent the matching datagrams. (Keying sessions by
-    /// destination alone would fan every reply out to every association.)
-    fn udp_session(
-        &self,
-        sink: &Arc<UdpReplySink>,
-        target: &TargetAddr,
-    ) -> Result<Arc<DirectUdpSession>> {
-        let key = (Arc::as_ptr(sink) as usize, target.to_string());
-        if let Some(existing) = self.udp_sessions.lock().get(&key)
-            && existing.alive.load(Ordering::Acquire)
-        {
-            return Ok(Arc::clone(existing));
-        }
-
-        if self.live_udp_sessions.load(Ordering::Acquire) >= MAX_UDP_SESSIONS {
-            return Err(Error::network(format!(
-                "DIRECT UDP session limit reached ({MAX_UDP_SESSIONS})"
-            )));
-        }
-
-        let resolved = match target {
-            TargetAddr::Ip(addr) => *addr,
-            TargetAddr::Domain(domain, port) => {
-                crate::common::socket::resolve_host(domain, *port, Duration::from_secs(10))
-                    .map_err(|e| Error::network(format!("Failed to resolve {domain}: {e}")))?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| Error::network(format!("No address found for {domain}")))?
+    fn open_tcp(&self, target: &TargetAddr) -> Result<std::net::TcpStream> {
+        let timeout = Duration::from_secs(30);
+        let socket = match target {
+            TargetAddr::Ip(addr) => crate::common::socket::connect(addr, timeout),
+            TargetAddr::Domain(host, port) => {
+                crate::common::socket::connect_host(host, *port, timeout)
             }
+        }
+        .map_err(|e| Error::network(format!("Direct connect to {target} failed: {e}")))?;
+        tracing::debug!("Direct connection to {target} established");
+        Ok(socket)
+    }
+
+    fn connect_udp(target: &TargetAddr, timeout: Duration, poll: Duration) -> Result<UdpSocket> {
+        let connect = |addr: &std::net::SocketAddr| -> std::io::Result<UdpSocket> {
+            let socket =
+                crate::common::socket::udp_bind_for(([0; 4], 0).into(), poll, Some(addr.ip()))?;
+            socket.connect(addr)?;
+            Ok(socket)
         };
+        match target {
+            TargetAddr::Ip(addr) => Ok(connect(addr)?),
+            TargetAddr::Domain(domain, port) => {
+                let addresses = crate::common::socket::resolve_host(domain, *port, timeout)?;
+                // Only retry local socket setup. Once sent, a datagram cannot be replayed safely.
+                let mut last = std::io::ErrorKind::NotFound.into();
+                for addr in &addresses {
+                    match connect(addr) {
+                        Ok(socket) => return Ok(socket),
+                        Err(error) => last = error,
+                    }
+                }
+                Err(Error::network(format!("No UDP route for {domain}: {last}")))
+            }
+        }
+    }
 
-        let socket = crate::common::socket::udp_bind_for(
-            "0.0.0.0:0".parse().unwrap(),
-            DIRECT_UDP_POLL,
-            Some(resolved.ip()),
-        )
-        .map_err(|e| Error::network(format!("Failed to bind UDP socket: {e}")))?;
-        socket
-            .connect(resolved)
-            .map_err(|e| Error::network(format!("Failed to connect UDP socket: {e}")))?;
+    fn open_udp(sink: &Arc<UdpReplySink>, target: &TargetAddr) -> Result<DirectUdpSession> {
+        let socket = Self::connect_udp(target, Duration::from_secs(10), DIRECT_UDP_POLL)?;
 
-        let session = Arc::new(DirectUdpSession {
+        Ok(DirectUdpSession {
             socket,
-            sinks: parking_lot::Mutex::new(Vec::new()),
+            sink: SessionSink::new(sink),
             last_active: parking_lot::Mutex::new(Instant::now()),
-            alive: AtomicBool::new(true),
             target: target.clone(),
-        });
-
-        let reader_session = Arc::clone(&session);
-        self.live_udp_sessions.fetch_add(1, Ordering::AcqRel);
-        let guard = LiveSessionGuard(Arc::clone(&self.live_udp_sessions));
-        std::thread::Builder::new()
-            .name("corduit-direct-udp".into())
-            .spawn(move || {
-                let _guard = guard;
-                pump_direct_udp_replies(reader_session);
-            })
-            .map_err(|e| Error::network(format!("Failed to spawn the UDP reader: {e}")))?;
-
-        let mut sessions = self.udp_sessions.lock();
-        sessions.retain(|_, session| session.alive.load(Ordering::Acquire));
-        sessions.insert(key, Arc::clone(&session));
-        Ok(session)
+        })
     }
 }
 
 /// One long-lived DIRECT UDP flow to one destination.
 struct DirectUdpSession {
     socket: UdpSocket,
-    sinks: parking_lot::Mutex<Vec<Weak<UdpReplySink>>>,
+    sink: SessionSink,
     last_active: parking_lot::Mutex<Instant>,
-    alive: AtomicBool,
     target: TargetAddr,
 }
 
 impl DirectUdpSession {
-    fn register_sink(&self, sink: &Arc<UdpReplySink>) {
-        let mut sinks = self.sinks.lock();
-        let pointer = Arc::as_ptr(sink);
-        sinks.retain(|existing| existing.strong_count() > 0);
-        if !sinks
-            .iter()
-            .any(|existing| std::ptr::eq(existing.as_ptr(), pointer))
-        {
-            sinks.push(Arc::downgrade(sink));
-        }
-    }
-
     fn send(&self, data: &[u8]) -> Result<()> {
+        if !self.sink.active() {
+            return Err(Error::network("DIRECT UDP association closed"));
+        }
         self.socket
             .send(data)
             .map_err(|e| Error::network(format!("UDP send failed: {e}")))?;
@@ -271,28 +205,23 @@ impl DirectUdpSession {
 }
 
 fn pump_direct_udp_replies(session: Arc<DirectUdpSession>) {
-    let mut buf = vec![0u8; 65535];
-    loop {
-        match crate::common::socket::recv_udp_timeout(&session.socket, &mut buf, DIRECT_UDP_POLL) {
-            Ok(len) => {
-                *session.last_active.lock() = Instant::now();
-                let sinks: Vec<Arc<UdpReplySink>> = {
-                    let mut guard = session.sinks.lock();
-                    let mut live = Vec::with_capacity(guard.len());
-                    guard.retain(|weak| match weak.upgrade() {
-                        Some(sink) => {
-                            live.push(sink);
-                            true
-                        }
-                        None => false,
-                    });
-                    live
+    while session.sink.active() {
+        match crate::common::datagram::recv(&session.socket, DIRECT_UDP_POLL) {
+            Ok(packet) => {
+                let Some(sink) = session.sink.upgrade() else {
+                    break;
                 };
-                for sink in sinks {
-                    sink.deliver_direct(&session.target, &buf[..len]);
-                }
+                *session.last_active.lock() = Instant::now();
+                sink.deliver_direct(&session.target, &packet);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
                 if session.last_active.lock().elapsed() >= DIRECT_UDP_SESSION_IDLE {
                     break;
                 }
@@ -303,28 +232,43 @@ fn pump_direct_udp_replies(session: Arc<DirectUdpSession>) {
             }
         }
     }
-    session.alive.store(false, Ordering::Release);
+}
+
+pub(crate) fn relay_inbound(
+    outbound: &dyn OutboundProxy,
+    client: std::net::TcpStream,
+    slot: crate::common::listener::Slot,
+    target: &TargetAddr,
+    tracker: Arc<ConnectionTracker>,
+    tracked: Arc<TrackedConnection>,
+) -> Result<()> {
+    let _lifetime = (
+        ConnectionHandle::new(tracker.clone(), tracked.clone()),
+        slot,
+    );
+    #[cfg(any(unix, windows))]
+    if let Some(direct) = outbound.as_direct() {
+        let token = tracked.cancellation_token();
+        if token.is_cancelled() {
+            return Err(Error::network("relay cancelled"));
+        }
+        let server = direct.open_tcp(target)?;
+        return crate::common::stream::handoff_tcp(
+            [client, server],
+            token,
+            accounting(tracker, Some(tracked), true),
+            _lifetime,
+        )
+        .map_err(|e| Error::network(format!("DIRECT relay failed: {e}")));
+    }
+    outbound.relay_tcp_with_connection(Box::new(client), target.clone(), Some(tracked))
 }
 
 /// Bidirectional relay between two owned streams with traffic statistics and
 /// optional connection tracking.
 ///
-/// One spawned copy thread plus one direction on the caller's thread; EOF
-/// half-closes the opposite peer. `a` is the client side (upload), `b` the
-/// upstream side (download). Threads need `'static` streams, so both
-/// transports are owned (boxed) and shared behind mutexes; each operation
-/// locks exactly one stream, which keeps the cross-direction relay
-/// deadlock-free by construction.
-///
-/// # Lock fairness
-///
-/// `std::sync::Mutex` handoff is not fair, so an idle direction that polls
-/// its source stream with a short read timeout would otherwise starve the
-/// opposite direction's writes for seconds (seen on Linux: a 13-byte echo
-/// took 2.1 s). When a poll comes back idle (`WouldBlock`/`TimedOut`) each
-/// thread therefore drops the source stream's lock and yields for
-/// [`RELAY_POLL_YIELD`](crate::common::stream::RELAY_POLL_YIELD) so the other
-/// direction can write through within a bounded time.
+/// `a` is the client side and `b` the upstream. The [relay](crate::common::stream::relay_with)
+/// chooses the I/O strategy and propagates half-closes in both directions.
 pub fn relay_bidirectional_with_connection(
     a: crate::common::stream::BoxStream,
     b: crate::common::stream::BoxStream,
@@ -343,12 +287,28 @@ fn relay_classified(
     token: CancellationToken,
     direct: bool,
 ) -> Result<()> {
+    if token.is_cancelled() {
+        return Err(Error::network("relay cancelled"));
+    }
+    let accounting = accounting(tracker, connection, direct);
+    match crate::common::stream::relay_with(a, b, token.clone(), accounting) {
+        Ok(_) => Ok(()),
+        Err(_) if token.is_cancelled() => Err(Error::network("relay cancelled")),
+        Err(error) if is_relay_teardown(&error) => Ok(()),
+        Err(error) => Err(Error::network(format!("Relay error: {error}"))),
+    }
+}
+
+fn accounting(
+    tracker: Arc<ConnectionTracker>,
+    connection: Option<Arc<TrackedConnection>>,
+    direct: bool,
+) -> crate::common::stream::RelayAccounting {
     let upload_tracker = Arc::clone(&tracker);
     let upload_connection = connection.clone();
-    let download_tracker = Arc::clone(&tracker);
+    let download_tracker = tracker;
     let download_connection = connection;
-
-    let accounting = crate::common::stream::RelayAccounting {
+    crate::common::stream::RelayAccounting {
         upstream: Some(Arc::new(move |bytes| {
             if direct {
                 upload_tracker.add_direct_upload(bytes);
@@ -369,24 +329,6 @@ fn relay_classified(
                 tracked.add_download(bytes);
             }
         })),
-    };
-
-    if token.is_cancelled() {
-        return Err(Error::network("relay cancelled"));
-    }
-
-    match crate::common::stream::relay_with(a, b, token.clone(), accounting) {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            if token.is_cancelled() {
-                return Err(Error::network("relay cancelled"));
-            }
-            if is_relay_teardown(&error) {
-                Ok(())
-            } else {
-                Err(Error::network(format!("Relay error: {error}")))
-            }
-        }
     }
 }
 
@@ -406,6 +348,94 @@ fn is_relay_teardown(error: &std::io::Error) -> bool {
 mod relay_error_tests {
     use super::is_relay_teardown;
     use std::io::{Error, ErrorKind};
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn handed_off_tunnels_keep_permits_and_account_independently() {
+        use super::{ConnectionTracker, TargetAddr, TrackedConnection, relay_inbound};
+        use crate::common::listener::ConnectionListener;
+        use crate::engine::outbound::build_outbound_proxy;
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = TargetAddr::Ip(origin.local_addr().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut listener = ConnectionListener::new(listener, addr, 2);
+        let tracker = Arc::new(ConnectionTracker::new());
+        let counters = tracker.clone();
+        let config = nextjson::from_str(r#"{"type":"direct","tag":"DIRECT"}"#).unwrap();
+        let direct = build_outbound_proxy(&config).unwrap().unwrap();
+        let (send, received) = mpsc::channel();
+        listener
+            .start_owned("test-handoff", move |client| {
+                let tracked = counters.track(TrackedConnection::new(
+                    "test".into(),
+                    "DIRECT".into(),
+                    target.host(),
+                    target.port(),
+                    "SOCKS5".into(),
+                    "tcp".into(),
+                    String::new(),
+                    String::new(),
+                ));
+                let id = tracked.id.clone();
+                relay_inbound(
+                    direct.as_ref(),
+                    client.stream,
+                    client.slot,
+                    &target,
+                    counters.clone(),
+                    tracked,
+                )
+                .unwrap();
+                send.send(id).unwrap();
+            })
+            .unwrap();
+        let timeout = Duration::from_secs(3);
+        let connect = || {
+            let client = TcpStream::connect(addr).unwrap();
+            let id = received.recv_timeout(timeout).unwrap();
+            let server = origin.accept().unwrap().0;
+            for peer in [&client, &server] {
+                peer.set_read_timeout(Some(timeout)).unwrap();
+            }
+            (id, client, server)
+        };
+        let (first, _a, _b) = connect();
+        let (second, mut client, mut server) = connect();
+        client.write_all(b"abc").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut request = Vec::new();
+        server.read_to_end(&mut request).unwrap();
+        assert_eq!(request, b"abc");
+        assert_eq!(listener.active(), 2);
+        assert_eq!(tracker.active_count(), 2);
+        let _third = TcpStream::connect(addr).unwrap();
+        assert!(matches!(
+            received.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(tracker.close_connection(&first));
+        let third = received.recv_timeout(timeout).unwrap();
+        assert!(tracker.get(&second).is_some());
+        server.write_all(b"response").unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert_eq!(response, b"response");
+        assert!(tracker.close_connection(&third));
+        let start = Instant::now();
+        while listener.active() != 0 && start.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(listener.active(), 0);
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.route_totals(), (3, 8, 0, 0));
+    }
 
     #[test]
     fn protocol_errors_are_not_hidden_by_connection_keywords() {

@@ -10,29 +10,19 @@
 //! | `https://dns.google/dns-query` | DoH |
 //! | `h3://dns.google/dns-query` | DoH3 |
 //! | `quic://dns.adguard.com` | DoQ |
+//! | `masque://192.0.2.1/192.0.2.53:53#proxy.example` | DNS via CONNECT-UDP |
 //!
-//! RecurseX accepts almost the same grammar, with two differences that this
-//! module exists to bridge:
-//!
-//! 1. **The address must be an IP literal.** `https://dns.google/dns-query`
-//!    cannot be handed over as written, because RecurseX refuses to depend on
-//!    whatever `/etc/resolv.conf` happens to say — and it is right to, since it
-//!    is the thing that is supposed to work when that file does not. Corduit
-//!    resolves the hostname first (see [`crate::dns::engine_resolver`]) and
-//!    renders `https://8.8.8.8:443/dns-query#dns.google`.
-//! 2. **The encrypted transports need a name.** Verifying a certificate
-//!    against an address is not an identity check, so RecurseX demands an
-//!    explicit `#name`. A profile that omits it gets the host back as the name
-//!    — which is what the previous implementation sent as SNI, so nothing that
-//!    used to work stops working, but the operator should write the name.
-//!
-//! Nothing here does I/O. Parsing and rendering are pure, so the whole grammar
-//! is testable without a socket.
+//! [`crate::dns::engine_resolver`] resolves each upstream hostname before
+//! building one RecurseX forwarder per address. An explicit `#name` sets the
+//! TLS verification identity. Otherwise the identity is the configured host.
+//! An IP identity must match the pinned address. No parsing step performs I/O.
 
 use std::fmt;
 use std::net::IpAddr;
 
 use recurse_x::Error;
+use recurse_x::forward::Forwarder;
+use recurse_x::upstream::{Endpoint, Proto};
 
 /// The transport an upstream string names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +39,8 @@ pub enum UpstreamProtocol {
     Http3,
     /// DNS over QUIC (RFC 9250).
     Quic,
+    /// DNS through an authenticated CONNECT-UDP proxy (RFC 9298).
+    Masque,
 }
 
 impl UpstreamProtocol {
@@ -61,6 +53,7 @@ impl UpstreamProtocol {
             UpstreamProtocol::Https => "https",
             UpstreamProtocol::Http3 => "h3",
             UpstreamProtocol::Quic => "quic",
+            UpstreamProtocol::Masque => "masque",
         }
     }
 
@@ -69,7 +62,7 @@ impl UpstreamProtocol {
         match self {
             UpstreamProtocol::Udp | UpstreamProtocol::Tcp => 53,
             UpstreamProtocol::Tls | UpstreamProtocol::Quic => 853,
-            UpstreamProtocol::Https | UpstreamProtocol::Http3 => 443,
+            UpstreamProtocol::Https | UpstreamProtocol::Http3 | UpstreamProtocol::Masque => 443,
         }
     }
 
@@ -81,7 +74,7 @@ impl UpstreamProtocol {
 
     /// Whether the scheme carries a URI path.
     pub fn takes_path(self) -> bool {
-        matches!(self, UpstreamProtocol::Https | UpstreamProtocol::Http3)
+        matches!(self, Self::Https | Self::Http3 | Self::Masque)
     }
 
     fn from_scheme(scheme: &str) -> Option<Self> {
@@ -92,6 +85,7 @@ impl UpstreamProtocol {
             "https" => UpstreamProtocol::Https,
             "h3" => UpstreamProtocol::Http3,
             "quic" => UpstreamProtocol::Quic,
+            "masque" => UpstreamProtocol::Masque,
             _ => return None,
         })
     }
@@ -104,7 +98,7 @@ impl fmt::Display for UpstreamProtocol {
 }
 
 /// One upstream server, split into the pieces this crate reasons about.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Upstream {
     protocol: UpstreamProtocol,
     host: String,
@@ -126,69 +120,92 @@ impl Upstream {
         }
 
         let (rest, tls_name) = match s.split_once('#') {
-            Some((rest, name)) => {
-                let name = name.trim();
-                if name.is_empty() {
-                    return Err(Error::config(format!(
-                        "upstream {s:?}: the '#' fragment is empty; remove the '#' or name \
-                         the TLS identity"
-                    )));
-                }
-                (rest.trim(), Some(name.to_string()))
-            }
+            Some((rest, name)) if is_plausible_host(name) => (rest, Some(name.to_owned())),
+            Some(_) => return Err(Error::config("invalid upstream TLS identity")),
             None => (s, None),
         };
-
-        let (scheme, rest) = match rest.split_once("://") {
-            Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
-            None => ("udp".to_string(), rest),
+        let (protocol, rest) = match rest.split_once("://") {
+            Some((scheme, rest)) => (
+                UpstreamProtocol::from_scheme(&scheme.to_ascii_lowercase())
+                    .ok_or_else(|| Error::config("unsupported DNS upstream scheme"))?,
+                rest,
+            ),
+            None => (UpstreamProtocol::Udp, rest),
         };
-        let protocol = UpstreamProtocol::from_scheme(&scheme).ok_or_else(|| {
-            Error::config(format!(
-                "upstream {s:?}: unknown scheme {scheme:?} (expected udp, tcp, tls, https, \
-                 h3 or quic)"
-            ))
-        })?;
-
-        let (authority, path) = match rest.split_once('/') {
-            Some((authority, path)) => {
-                if !protocol.takes_path() {
-                    return Err(Error::config(format!(
-                        "upstream {s:?}: {scheme}:// takes no path"
-                    )));
-                }
-                (authority, Some(format!("/{path}")))
-            }
+        if !protocol.is_encrypted() && tls_name.is_some() {
+            return Err(Error::config("plain DNS cannot specify a TLS identity"));
+        }
+        let (authority, path) = match rest.find('/') {
+            Some(i) if protocol.takes_path() => (&rest[..i], Some(rest[i..].to_owned())),
+            Some(_) => return Err(Error::config("unexpected DNS upstream path")),
             None => (rest, None),
         };
-
-        let (host, port) = split_authority(authority).ok_or_else(|| {
-            Error::config(format!("upstream {s:?}: {authority:?} is not an address"))
-        })?;
-        if !is_plausible_host(&host) {
-            return Err(Error::config(format!(
-                "upstream {s:?}: {host:?} is neither an IP literal nor a hostname"
-            )));
+        let (host, port) = split_authority(authority)
+            .ok_or_else(|| Error::config("invalid DNS upstream address or port"))?;
+        if !is_plausible_host(host) {
+            return Err(Error::config("invalid DNS upstream hostname or IP literal"));
         }
-        let port = port.unwrap_or_else(|| protocol.default_port());
-        if port == 0 {
-            return Err(Error::config(format!(
-                "upstream {s:?}: port 0 is not a port"
-            )));
-        }
-        if !protocol.is_encrypted() && tls_name.is_some() {
-            return Err(Error::config(format!(
-                "upstream {s:?}: a plain {scheme}:// upstream carries no TLS identity"
-            )));
-        }
-
-        Ok(Self {
+        let upstream = Self {
             protocol,
-            host,
-            port,
+            host: host.to_owned(),
+            port: port.unwrap_or_else(|| protocol.default_port()),
             path,
             tls_name,
-        })
+        };
+        // Only an IP identity needs an address for offline validation. Check
+        // it again against every actual bootstrap result before publication.
+        let address = host
+            .parse()
+            .ok()
+            .or_else(|| upstream.tls_name()?.parse().ok())
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        upstream.forwarder(address)?;
+        Ok(upstream)
+    }
+
+    pub(super) fn forwarder(&self, address: IpAddr) -> recurse_x::Result<Forwarder> {
+        let proto = match self.protocol {
+            UpstreamProtocol::Udp => Proto::Udp,
+            UpstreamProtocol::Tcp => Proto::Tcp,
+            UpstreamProtocol::Tls => Proto::Tls,
+            UpstreamProtocol::Https => Proto::DoH,
+            UpstreamProtocol::Http3 => Proto::DoH3,
+            UpstreamProtocol::Quic => Proto::DoQ,
+            UpstreamProtocol::Masque => {
+                let proxy = self.host.parse::<IpAddr>().map_err(|_| Error::config("MASQUE proxy must be an IP literal"))?;
+                let identity = self.tls_name.as_deref().ok_or_else(|| Error::config("MASQUE requires an explicit TLS identity"))?;
+                let target = self.path().and_then(|path| path.strip_prefix('/'))
+                    .filter(|target| !target.contains('%'))
+                    .and_then(|target| target.parse::<std::net::SocketAddr>().ok())
+                    .ok_or_else(|| Error::config("MASQUE requires a numeric DNS target and port"))?;
+                if proxy != address || !unicast(proxy) || !unicast(target.ip()) || target.port() == 0 {
+                    return Err(Error::config("invalid MASQUE proxy or DNS target"));
+                }
+                let forwarder = Forwarder::masque((proxy, self.port).into(), identity, target);
+                forwarder.validate().map_err(|_| Error::config("invalid MASQUE endpoint or TLS identity"))?;
+                return Ok(forwarder);
+            }
+        };
+        let endpoint = Endpoint::new(address, self.port, proto);
+        let mut forwarder = match self.tls_name() {
+            Some(name) => {
+                if proto == Proto::DoQ
+                    && (name.contains('_') || name.parse::<IpAddr>().is_ok_and(|ip| ip != address))
+                {
+                    return Err(Error::config("invalid DoQ server identity"));
+                }
+                Forwarder::encrypted(endpoint, name)
+            }
+            None => Forwarder::plain(endpoint),
+        };
+        // RecurseX treats a bare slash as the default /dns-query endpoint.
+        if let Some(path) = self.path().filter(|path| *path != "/") {
+            forwarder = forwarder.with_path(path);
+        }
+        forwarder.validate().map_err(|_| {
+            Error::config("invalid DNS transport, TLS identity or DoH path for this endpoint")
+        })?;
+        Ok(forwarder)
     }
 
     /// The transport.
@@ -214,10 +231,7 @@ impl Upstream {
     /// The identity a certificate is verified against — `Some` exactly when the
     /// transport is encrypted.
     ///
-    /// Falls back to the configured host when the profile wrote no `#name`.
-    /// That is the previous behaviour (the host *was* the SNI), so a profile
-    /// that predates this field keeps working; it is not an endorsement of
-    /// verifying a certificate against an address.
+    /// Defaults to the configured host when the profile omits `#name`.
     pub fn tls_name(&self) -> Option<&str> {
         if self.protocol.is_encrypted() {
             Some(self.tls_name.as_deref().unwrap_or(&self.host))
@@ -244,9 +258,8 @@ impl Upstream {
     /// Render the string RecurseX's config parser accepts, with the host
     /// replaced by `address`.
     ///
-    /// `address` must be supplied exactly when [`Upstream::needs_bootstrap`]
-    /// is `true`; it is ignored otherwise, so a literal host can be rendered
-    /// without a lookup having happened.
+    /// Supply the bootstrap result for a hostname or `None` to retain the
+    /// configured host. The resulting string may contain credentials.
     pub fn render(&self, address: Option<IpAddr>) -> String {
         match address {
             Some(ip) => self.render_host(&bracket(ip)),
@@ -272,6 +285,11 @@ impl Upstream {
     }
 }
 
+fn unicast(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_unspecified() && !ip.is_multicast() && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+}
+
 /// An IPv6 literal must be bracketed, or its last colon reads as a port
 /// separator — so an unbracketed one is not a cosmetic problem but a different
 /// server: `2001:db8::1` with the default port renders as
@@ -293,11 +311,17 @@ fn bracket_or_host(host: &str) -> String {
     }
 }
 
+impl fmt::Debug for Upstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Upstream")
+            .field("protocol", &self.protocol)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Display for Upstream {
-    /// The upstream in the spelling RecurseX accepts.
-    ///
-    /// Safe to put in a log line even when the host is a name that has not been
-    /// resolved yet, which is the case this is mostly used in.
+    /// Full configuration text. DoH paths may carry credentials.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.render_host(&bracket_or_host(&self.host)))
     }
@@ -311,57 +335,45 @@ impl fmt::Display for Upstream {
 /// The accepted set is deliberately narrow: the characters a hostname may
 /// carry in practice.
 fn is_plausible_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    host.parse::<IpAddr>().is_ok()
+        || (host.len() <= 253
+            && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }))
 }
 
 /// Split `host[:port]` or `host@port`, tolerating a bracketed IPv6 literal.
-///
-/// Returns `None` only when there is no host at all — an unparseable host is
-/// returned as written, because deciding whether it is a name or a typo is the
-/// caller's job.
-fn split_authority(authority: &str) -> Option<(String, Option<u16>)> {
-    let authority = authority.trim();
-    if authority.is_empty() {
-        return None;
-    }
-
+fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    let port = |text: &str| {
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse::<u16>().ok().filter(|&value| value != 0)
+    };
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
-        let port = match tail {
-            "" => None,
-            tail => Some(
-                tail.strip_prefix(':')
-                    .or_else(|| tail.strip_prefix('@'))?
-                    .parse()
-                    .ok()?,
-            ),
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        return match tail {
+            "" => Some((host, None)),
+            _ => Some((host, Some(port(tail.strip_prefix([':', '@'])?)?))),
         };
-        return Some((host.to_string(), port));
     }
-
-    // Unbound's spelling (`1.1.1.1@853`). `@` cannot appear inside an address,
-    // so unlike a bare colon it is unambiguous.
-    if let Some((host, port)) = authority.rsplit_once('@') {
-        return Some((host.to_string(), Some(port.parse().ok()?)));
+    if let Some((host, text)) = authority.rsplit_once('@') {
+        return Some((host, Some(port(text)?)));
     }
-
-    // A bare IPv6 literal has more than one colon; none of them is a port.
-    if authority.matches(':').count() > 1 {
-        return Some((authority.to_string(), None));
+    // An unbracketed IPv6 literal has no port suffix.
+    if let Some((host, text)) = authority.rsplit_once(':')
+        && !host.contains(':')
+    {
+        return Some((host, Some(port(text)?)));
     }
-    match authority.rsplit_once(':') {
-        Some((host, port)) => match port.parse::<u16>() {
-            Ok(port) => Some((host.to_string(), Some(port))),
-            Err(_) => Some((authority.to_string(), None)),
-        },
-        None => Some((authority.to_string(), None)),
-    }
+    Some((authority, None))
 }
 
 #[cfg(test)]
@@ -448,10 +460,17 @@ mod tests {
             ("https://dns.google/dns-query", Some("8.8.8.8")),
             ("https://1.1.1.1/dns-query#one.one.one.one", None),
             ("https://dns.google", Some("8.8.8.8")),
+            ("https://dns.test/", Some("192.0.2.53")),
+            (
+                "https://dns.test/custom?client=abc#tls.test",
+                Some("2001:db8::53"),
+            ),
             ("h3://dns.google/dns-query", Some("8.8.8.8")),
             ("quic://dns.adguard.com", Some("94.140.14.14")),
             ("tls://[2001:db8::1]:853#dns.example", None),
             ("https://[2001:db8::1]/dns-query#dns.example", None),
+            ("masque://[2001:db8::5]/[2001:db8::53]:5353#proxy.test", None),
+            ("masque://192.0.2.4:9443/192.0.2.53:53#proxy.test", None),
         ];
 
         for (input, address) in cases {
@@ -461,9 +480,14 @@ mod tests {
                 upstream.render(address.map(|a| a.parse().unwrap())),
                 rendered
             );
-            recurse_x::config::parse_upstream(&rendered).unwrap_or_else(|e| {
+            let expected = recurse_x::config::parse_upstream(&rendered).unwrap_or_else(|e| {
                 panic!("{input:?} rendered as {rendered:?}, which RecurseX rejects: {e}")
             });
+            let actual = upstream.forwarder(expected.endpoint.ip).unwrap();
+            assert_eq!(actual.endpoint, expected.endpoint);
+            assert_eq!(actual.host, expected.host);
+            assert_eq!(actual.path, expected.path);
+            assert_eq!(actual.target, expected.target);
         }
     }
 
@@ -514,6 +538,46 @@ mod tests {
         // ...and a plain transport has no identity at all.
         assert_eq!(parsed("1.1.1.1").tls_name(), None);
         assert_eq!(parsed("tcp://1.1.1.1").tls_name(), None);
+    }
+
+    #[test]
+    fn rejects_invalid_endpoints_before_bootstrap_without_echoing_doh_secrets() {
+        for invalid in [
+            "https://dns.test:abc/private-token",
+            "dns.test:",
+            "masque://proxy.test/192.0.2.53:53#proxy.test",
+            "masque://192.0.2.1/192.0.2.53:53",
+            "masque://192.0.2.1/192.0.2.53:0#proxy.test",
+            "masque://192.0.2.1/224.0.0.1:53#proxy.test",
+            "masque://192.0.2.1/[fe80::1%2]:53#proxy.test",
+            "masque://192.0.2.1/dns.test:53#proxy.test",
+            "masque://192.0.2.1/192.0.2.53:53#192.0.2.2",
+            "masque://192.0.2.1/192.0.2.53:53?private-token#proxy.test",
+            "tcp://dns.test:65536",
+            "udp://dns.test@+53",
+            "tcp://[dns.test]:53",
+            "2001:db8:::53",
+            "dns..test",
+            "https://private-token@dns.test/dns-query",
+            "https://user:private-token@dns.test/dns-query",
+            &format!("{}.test", "x".repeat(64)),
+            "https://dns.test/path with spaces",
+            "h3://dns.test/path\\segment",
+            "https://dns.test/path\r\nX-Header: private-token",
+            "tls://1.1.1.1#1.0.0.1",
+            "quic://dns.test#bad#identity",
+            "tls://dns.test#bad..test",
+            &format!("https://dns.test/{}", "x".repeat(8192)),
+        ] {
+            let err = Upstream::parse(invalid).expect_err("invalid upstream");
+            assert!(!err.to_string().contains("private-token"));
+        }
+        let upstream = parsed("https://dns.test/private-token/dns-query?id=private-token");
+        assert!(!format!("{upstream:?}").contains("private-token"));
+        assert_eq!(
+            upstream.path(),
+            Some("/private-token/dns-query?id=private-token")
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::netstack::solidtcp::error::{Result, SolidTcpError};
 use smoltcp::wire::{IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-pub const DEFAULT_MTU: usize = 1500;
+pub const DEFAULT_MTU: usize = crate::netstack::DEFAULT_TUN_MTU as usize;
 pub const DEFAULT_MSS_V4: u16 = 1360;
 pub const DEFAULT_MSS_V6: u16 = 1340;
 
@@ -145,8 +145,9 @@ impl ParsedPacket {
         matches!(&self.transport, TransportInfo::Tcp(t) if t.flags.syn && !t.flags.ack)
     }
 
+    /// Conventional UDP/53 only. Configurable TUN interception is decided by the stack.
     pub fn is_dns(&self) -> bool {
-        matches!(&self.transport, TransportInfo::Udp(u) if u.dst_port == 53)
+        matches!(&self.transport, TransportInfo::Udp(u) if u.dst_port == super::dns::DEFAULT_DNS_PORT)
     }
 }
 
@@ -172,6 +173,11 @@ fn parse_ipv4(data: &[u8]) -> Result<ParsedPacket> {
         .map_err(|e| SolidTcpError::InvalidPacket(format!("IPv4: {}", e)))?;
 
     let ihl = ((data[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt.more_frags() || pkt.frag_offset() != 0 {
+        return Err(SolidTcpError::InvalidPacket(
+            "Invalid or fragmented IPv4 datagram".into(),
+        ));
+    }
     let payload = pkt.payload();
     let protocol = pkt.next_header();
 
@@ -195,23 +201,88 @@ fn parse_ipv6(data: &[u8]) -> Result<ParsedPacket> {
     let pkt = Ipv6Packet::new_checked(data)
         .map_err(|e| SolidTcpError::InvalidPacket(format!("IPv6: {}", e)))?;
 
-    let payload = pkt.payload();
-    let protocol = pkt.next_header();
-
-    let src = pkt.src_addr();
-    let dst = pkt.dst_addr();
-
+    let mut payload = pkt.payload();
+    let mut next = u8::from(pkt.next_header());
+    let mut offset = 40;
+    let mut fragment = false;
+    let mut routing = false;
+    let mut destinations = 0;
+    // RFC 8200 permits Hop-by-Hop only at the start and Destination Options twice.
+    while matches!(next, 0 | 43 | 44 | 60) {
+        if payload.len() < 8 || (next == 0 && offset != 40) {
+            return Err(SolidTcpError::InvalidPacket(
+                "Invalid IPv6 extension chain".into(),
+            ));
+        }
+        let len = if next == 44 {
+            // Atomic fragments carry a complete transport datagram (RFC 6946).
+            if fragment || u16::from_be_bytes([payload[2], payload[3]]) & 0xfff9 != 0 {
+                return Err(SolidTcpError::InvalidPacket(
+                    "IPv6 fragment requires reassembly".into(),
+                ));
+            }
+            fragment = true;
+            8
+        } else {
+            let len = (usize::from(payload[1]) + 1) * 8;
+            if len > payload.len() {
+                return Err(SolidTcpError::InvalidPacket(
+                    "Truncated IPv6 extension".into(),
+                ));
+            }
+            if next == 43 {
+                if payload[3] != 0 || routing || fragment {
+                    return Err(SolidTcpError::InvalidPacket(
+                        "Unsupported IPv6 routing header".into(),
+                    ));
+                }
+                routing = true;
+            } else {
+                if next == 60 {
+                    destinations += 1;
+                    if destinations > 2 {
+                        return Err(SolidTcpError::InvalidPacket(
+                            "Too many IPv6 destination headers".into(),
+                        ));
+                    }
+                }
+                validate_ipv6_options(&payload[2..len])?;
+            }
+            len
+        };
+        next = payload[0];
+        offset += len;
+        payload = &payload[len..];
+    }
+    let protocol = IpProtocol::from(next);
     let transport = parse_transport(protocol, payload)?;
 
     Ok(ParsedPacket {
         version: IpVersion::Ipv6,
-        src_addr: IpAddr::V6(src),
-        dst_addr: IpAddr::V6(dst),
+        src_addr: IpAddr::V6(pkt.src_addr()),
+        dst_addr: IpAddr::V6(pkt.dst_addr()),
         protocol,
-        payload_offset: 40,
+        payload_offset: offset,
         payload_len: payload.len(),
         transport,
     })
+}
+
+fn validate_ipv6_options(mut options: &[u8]) -> Result<()> {
+    while let Some((&kind, rest)) = options.split_first() {
+        if kind == 0 {
+            options = rest;
+            continue;
+        }
+        // Only unknown options with action bits 00 can be skipped.
+        if kind & 0xc0 != 0 || rest.is_empty() || usize::from(rest[0]) >= rest.len() {
+            return Err(SolidTcpError::InvalidPacket(
+                "Invalid or mandatory IPv6 option".into(),
+            ));
+        }
+        options = &rest[1 + usize::from(rest[0])..];
+    }
+    Ok(())
 }
 
 fn parse_transport(protocol: IpProtocol, payload: &[u8]) -> Result<TransportInfo> {
@@ -230,25 +301,24 @@ fn parse_tcp(data: &[u8]) -> Result<TransportInfo> {
     let header_len = pkt.header_len() as usize;
     let mut mss = None;
 
-    // Parse options for MSS
-    if header_len > 20 && data.len() >= header_len {
-        let opts = &data[20..header_len];
-        let mut i = 0;
-        while i < opts.len() {
-            match opts[i] {
-                0 => break,
-                1 => i += 1,
-                2 if i + 4 <= opts.len() => {
-                    mss = Some(u16::from_be_bytes([opts[i + 2], opts[i + 3]]));
-                    i += 4;
+    let mut options = data
+        .get(20..header_len)
+        .ok_or_else(|| SolidTcpError::InvalidPacket("Invalid TCP header length".into()))?;
+    while let Some(&kind) = options.first() {
+        match kind {
+            0 => break,
+            1 => options = &options[1..],
+            _ => {
+                let len = usize::from(options.get(1).copied().unwrap_or(0));
+                if len < 2 || len > options.len() || (kind == 2 && len != 4) {
+                    return Err(SolidTcpError::InvalidPacket(
+                        "Invalid TCP option length".into(),
+                    ));
                 }
-                _ => {
-                    if i + 1 < opts.len() && opts[i + 1] > 0 {
-                        i += opts[i + 1] as usize;
-                    } else {
-                        break;
-                    }
+                if kind == 2 {
+                    mss = Some(u16::from_be_bytes([options[2], options[3]]));
                 }
+                options = &options[len..];
             }
         }
     }
@@ -296,14 +366,41 @@ pub fn build_ipv4_tcp(
     payload: &[u8],
     mss: Option<u16>,
 ) -> Vec<u8> {
+    build_ipv4_tcp_parts(
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        window,
+        [payload, &[]],
+        mss,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ipv4_tcp_parts(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: TcpFlags,
+    window: u16,
+    payload: [&[u8]; 2],
+    mss: Option<u16>,
+) -> Vec<u8> {
     use std::sync::atomic::{AtomicU16, Ordering};
     static IP_ID: AtomicU16 = AtomicU16::new(1);
 
     let tcp_opts_len = if flags.syn && mss.is_some() { 4 } else { 0 };
     let tcp_hdr_len = 20 + tcp_opts_len;
-    let total_len = 20 + tcp_hdr_len + payload.len();
-
-    let mut pkt = vec![0u8; total_len];
+    let total_len = 20 + tcp_hdr_len + payload[0].len() + payload[1].len();
+    let mut pkt = Vec::with_capacity(total_len);
+    pkt.resize(20 + tcp_hdr_len, 0);
 
     // IPv4 header
     pkt[0] = 0x45;
@@ -340,11 +437,8 @@ pub fn build_ipv4_tcp(
         pkt[tcp_start + 22..tcp_start + 24].copy_from_slice(&mss_val.to_be_bytes());
     }
 
-    let payload_start = tcp_start + tcp_hdr_len;
-    if !payload.is_empty() {
-        pkt[payload_start..payload_start + payload.len()].copy_from_slice(payload);
-    }
-
+    pkt.extend_from_slice(payload[0]);
+    pkt.extend_from_slice(payload[1]);
     let tcp_cksum = tcp_checksum(&src_ip.octets(), &dst_ip.octets(), &pkt[tcp_start..]);
     pkt[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_cksum.to_be_bytes());
 
@@ -369,15 +463,42 @@ pub fn build_ipv6_tcp(
     payload: &[u8],
     mss: Option<u16>,
 ) -> Vec<u8> {
+    build_ipv6_tcp_parts(
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        window,
+        [payload, &[]],
+        mss,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ipv6_tcp_parts(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: TcpFlags,
+    window: u16,
+    payload: [&[u8]; 2],
+    mss: Option<u16>,
+) -> Vec<u8> {
     let tcp_opts_len = if flags.syn && mss.is_some() { 4 } else { 0 };
     let tcp_hdr_len = 20 + tcp_opts_len;
-    let total_len = 40 + tcp_hdr_len + payload.len();
-
-    let mut pkt = vec![0u8; total_len];
+    let tcp_len = tcp_hdr_len + payload[0].len() + payload[1].len();
+    let mut pkt = Vec::with_capacity(40 + tcp_len);
+    pkt.resize(40 + tcp_hdr_len, 0);
 
     // IPv6 header
     pkt[0] = 0x60;
-    pkt[4..6].copy_from_slice(&((tcp_hdr_len + payload.len()) as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
     pkt[6] = 6;
     pkt[7] = 64;
     pkt[8..24].copy_from_slice(&src_ip.octets());
@@ -401,11 +522,8 @@ pub fn build_ipv6_tcp(
         pkt[tcp_start + 22..tcp_start + 24].copy_from_slice(&mss_val.to_be_bytes());
     }
 
-    let payload_start = tcp_start + tcp_hdr_len;
-    if !payload.is_empty() {
-        pkt[payload_start..payload_start + payload.len()].copy_from_slice(payload);
-    }
-
+    pkt.extend_from_slice(payload[0]);
+    pkt.extend_from_slice(payload[1]);
     let tcp_cksum = transport_checksum(&src_ip.octets(), &dst_ip.octets(), 6, &pkt[tcp_start..]);
     pkt[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_cksum.to_be_bytes());
 
@@ -465,11 +583,38 @@ pub fn build_tcp(
     payload: &[u8],
     mss: Option<u16>,
 ) -> Result<Vec<u8>> {
+    build_tcp_parts(
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        window,
+        [payload, &[]],
+        mss,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_tcp_parts(
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: TcpFlags,
+    window: u16,
+    payload: [&[u8]; 2],
+    mss: Option<u16>,
+) -> Result<Vec<u8>> {
     match (src_ip, dst_ip) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => Ok(build_ipv4_tcp(
+        (IpAddr::V4(src), IpAddr::V4(dst)) => Ok(build_ipv4_tcp_parts(
             src, dst, src_port, dst_port, seq, ack, flags, window, payload, mss,
         )),
-        (IpAddr::V6(src), IpAddr::V6(dst)) => Ok(build_ipv6_tcp(
+        (IpAddr::V6(src), IpAddr::V6(dst)) => Ok(build_ipv6_tcp_parts(
             src, dst, src_port, dst_port, seq, ack, flags, window, payload, mss,
         )),
         _ => Err(SolidTcpError::Unsupported(
@@ -709,6 +854,69 @@ mod tests {
     /// a checksum smoltcp accepts — the receiver is a real host's stack, not
     /// our parser.
     #[test]
+    fn ipv6_extensions_preserve_transport_offsets_and_reject_incomplete_datagrams() {
+        let mut packet = build_ipv6_udp(v6("2001:db8::1"), v6("2001:db8::2"), 1234, 53, b"query");
+        packet[6] = 0;
+        packet.splice(
+            40..40,
+            [
+                44, 0, 1, 4, 0, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 1, 17, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        );
+        let len = (packet.len() - 40) as u16;
+        packet[4..6].copy_from_slice(&len.to_be_bytes());
+        let parsed = parse_packet(&packet).unwrap();
+        assert!(parsed.is_dns());
+        assert_eq!(
+            &packet[parsed.payload_offset + 8..parsed.payload_offset + parsed.payload_len],
+            b"query"
+        );
+        for (index, value) in [
+            (40, 0),
+            (41, 255),
+            (42, 0x80),
+            (43, 5),
+            (51, 1),
+            (51, 8),
+            (56, 44),
+        ] {
+            let mut bad = packet.clone();
+            bad[index] = value;
+            assert!(parse_packet(&bad).is_err(), "byte {index} = {value}");
+        }
+    }
+
+    #[test]
+    fn ipv4_fragments_and_malformed_tcp_options_are_not_forwarded() {
+        let packet = build_ipv4_tcp(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            1234,
+            443,
+            1,
+            0,
+            TcpFlags::syn_only(),
+            4096,
+            &[],
+            Some(1360),
+        );
+        assert!(parse_packet(&packet).is_ok());
+        for (index, value) in [
+            (0, 0x44),
+            (6, 0x20),
+            (7, 1),
+            (41, 0),
+            (41, 1),
+            (41, 3),
+            (41, 5),
+        ] {
+            let mut bad = packet.clone();
+            bad[index] = value;
+            assert!(parse_packet(&bad).is_err(), "byte {index} = {value}");
+        }
+    }
+
+    #[test]
     fn ipv6_tcp_round_trips_with_a_valid_checksum() {
         let (src, dst) = v6_src_dst();
         let payload = b"MSS probe";
@@ -818,6 +1026,48 @@ mod tests {
 
     /// The dispatchers pick the family from the addresses; a mixed pair is a
     /// caller bug and must not be silently turned into a v4 packet.
+    #[test]
+    fn split_payload_matches_a_contiguous_segment_at_odd_boundaries() {
+        for (src, dst) in [v4_src_dst(), v6_src_dst()] {
+            let flags = TcpFlags::psh_ack();
+            let whole = build_tcp(
+                src,
+                dst,
+                443,
+                1234,
+                u32::MAX,
+                42,
+                flags,
+                8192,
+                b"abcdefghijk",
+                None,
+            )
+            .unwrap();
+            let split = build_tcp_parts(
+                src,
+                dst,
+                443,
+                1234,
+                u32::MAX,
+                42,
+                flags,
+                8192,
+                [b"abc", b"defghijk"],
+                None,
+            )
+            .unwrap();
+            let header = if src.is_ipv4() {
+                assert_eq!(checksum(&split[..20]), 0);
+                20 // Each IPv4 packet has a distinct IP ID.
+            } else {
+                assert_eq!(&split[..40], &whole[..40]);
+                40
+            };
+            assert_eq!(&split[header..], &whole[header..]);
+            assert_eq!(&split[header + 20..], b"abcdefghijk");
+        }
+    }
+
     #[test]
     fn family_dispatch_and_mixed_pairs() {
         let (v4_src, v4_dst) = v4_src_dst();

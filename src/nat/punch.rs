@@ -266,7 +266,12 @@ pub fn punch_udp(plan: &UdpPunchPlan) -> Result<UdpPunchOutcome, NatError> {
             detail: "a punch needs at least one target address".into(),
         });
     }
-    let socket = crate::common::socket::udp_bind(plan.local, plan.probe_interval)?;
+    let destination = plan
+        .targets
+        .iter()
+        .find(|target| !target.ip().is_loopback())
+        .map(SocketAddr::ip);
+    let socket = crate::common::socket::udp_bind_for(plan.local, plan.probe_interval, destination)?;
     punch_udp_on(socket, plan)
 }
 

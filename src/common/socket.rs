@@ -62,8 +62,12 @@ pub fn protect_outbound_fd(fd: i32) -> io::Result<()> {
     #[cfg(target_os = "android")]
     let vpn_active = crate::netstack::get_android_vpn_fd() >= 0;
     #[cfg(target_env = "ohos")]
-    let vpn_active =
-        crate::netstack::get_ohos_vpn_fd() >= 0 && !crate::netstack::is_ohos_process_protected();
+    let vpn_active = {
+        if crate::netstack::is_ohos_process_protected() {
+            return Ok(());
+        }
+        crate::netstack::get_ohos_vpn_fd() >= 0
+    };
 
     if (vpn_active || crate::netstack::has_protect_callback())
         && !crate::netstack::protect_socket(fd)
@@ -82,30 +86,22 @@ pub fn protect_outbound_fd(_fd: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// Interface the engine's own sockets are pinned to while a TUN route table
-/// is in place.
-///
-/// The Windows data path captures every route into the Wintun adapter, which
-/// includes the engine's own dials: a DIRECT connection would enter the TUN,
-/// be routed back to the engine and dial again, forever. Pinning each outbound
-/// socket to the physical interface — the same mechanism sing-box and mihomo
-/// use — is what lets the engine's traffic bypass the tunnel it installed.
-/// `0` means "not pinned", which is the state outside TUN mode.
+/// Publish IPv4 and IPv6 egress together. Zero leaves that family unpinned.
 #[cfg(windows)]
-static OUTBOUND_INTERFACE_INDEX: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+static OUTBOUND_INTERFACES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Pin (or unpin) outbound sockets to one interface index.
-///
-/// Called by the Windows route manager right before it installs capture
-/// routes and right after it removes them, so the pin exists exactly while
-/// the tunnel does. A no-op elsewhere.
 #[cfg(windows)]
-pub fn set_outbound_interface_index(index: Option<u32>) {
-    let index = index.unwrap_or(0);
-    if OUTBOUND_INTERFACE_INDEX.swap(index, std::sync::atomic::Ordering::SeqCst) != index {
+pub(crate) fn set_outbound_interfaces(v4: Option<u32>, v6: Option<u32>) {
+    let pair = u64::from(v4.unwrap_or(0)) | (u64::from(v6.unwrap_or(0)) << 32);
+    if OUTBOUND_INTERFACES.swap(pair, Ordering::AcqRel) != pair {
         courierust::courierust_net::outbound::network_changed();
     }
+}
+
+/// Pin both address families to the same interface, or clear both pins.
+#[cfg(windows)]
+pub fn set_outbound_interface_index(index: Option<u32>) {
+    set_outbound_interfaces(index, index);
 }
 
 /// See [`set_outbound_interface_index`]; no-op on non-Windows platforms.
@@ -113,8 +109,13 @@ pub fn set_outbound_interface_index(index: Option<u32>) {
 pub fn set_outbound_interface_index(_index: Option<u32>) {}
 
 #[cfg(windows)]
-fn outbound_interface_index() -> Option<u32> {
-    let index = OUTBOUND_INTERFACE_INDEX.load(std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn outbound_interface_index(ipv6: bool) -> Option<u32> {
+    let pair = OUTBOUND_INTERFACES.load(Ordering::Acquire);
+    let index = if ipv6 {
+        (pair >> 32) as u32
+    } else {
+        pair as u32
+    };
     (index != 0).then_some(index)
 }
 
@@ -142,14 +143,13 @@ fn apply_outbound_interface_raw(
     const IPPROTO_IP: libc::c_int = 0;
     const IPPROTO_IPV6: libc::c_int = 41;
 
-    let Some(index) = outbound_interface_index() else {
-        return Ok(());
-    };
     if destination.is_loopback() {
         return Ok(());
     }
-
     let ipv6 = destination.is_ipv6();
+    let Some(index) = outbound_interface_index(ipv6) else {
+        return Ok(());
+    };
     let value = if ipv6 { index } else { index.to_be() };
     let level = if ipv6 { IPPROTO_IPV6 } else { IPPROTO_IP };
     let result = unsafe {
@@ -177,8 +177,27 @@ fn apply_outbound_interface(
     apply_outbound_interface_raw(sock.as_raw_socket(), destination)
 }
 
-/// See [`apply_outbound_interface_raw`]; no-op on non-Windows platforms.
-#[cfg(not(windows))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+mod desktop;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+use desktop::apply_outbound_interface;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub(crate) use desktop::{clear_egress, install_egress};
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+)))]
 fn apply_outbound_interface(
     _sock: &socket2::Socket,
     _destination: std::net::IpAddr,
@@ -200,9 +219,22 @@ pub fn pin_outbound_udp_socket(udp: &std::net::UdpSocket, destination: std::net:
     }
 }
 
-/// See [`pin_outbound_udp_socket`]; a no-op off Windows.
-#[cfg(not(windows))]
-pub fn pin_outbound_udp_socket(_udp: &std::net::UdpSocket, _destination: std::net::IpAddr) {}
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub fn pin_outbound_udp_socket(udp: &UdpSocket, destination: IpAddr) {
+    if let Err(error) = apply_outbound_interface(&socket2::SockRef::from(udp), destination) {
+        tracing::warn!("Cannot pin outbound UDP socket: {error}");
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+)))]
+pub fn pin_outbound_udp_socket(_udp: &UdpSocket, _destination: IpAddr) {}
 
 /// Exempt a `socket2` socket from the engine's own tunnel.
 fn protect_socket2(sock: &socket2::Socket) -> io::Result<()> {
@@ -222,6 +254,16 @@ fn protect_socket2(sock: &socket2::Socket) -> io::Result<()> {
 /// `connect_timeout`), so a black-holed peer cannot hang the caller past
 /// the budget — the classic failure mode of a plain blocking `connect`.
 pub fn connect(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    let addr = &match addr {
+        SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() => {
+            SocketAddr::new(addr.ip().to_canonical(), addr.port())
+        }
+        _ => *addr,
+    };
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -233,7 +275,26 @@ pub fn connect(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     sock.connect_timeout(&(*addr).into(), timeout)?;
     let stream: TcpStream = sock.into();
     stream.set_nodelay(true)?;
+    enable_tcp_keepalive(&stream);
     Ok(stream)
+}
+
+/// Start keepalive probes before the relay's idle deadline on supported sockets.
+pub(crate) fn enable_tcp_keepalive(stream: &TcpStream) {
+    let probe = socket2::TcpKeepalive::new().with_time(Duration::from_secs(45));
+    #[cfg(any(
+        windows,
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+    ))]
+    let probe = probe.with_interval(Duration::from_secs(15)).with_retries(3);
+    if let Err(error) = socket2::SockRef::from(stream).set_tcp_keepalive(&probe) {
+        tracing::debug!(%error, "could not configure TCP keepalive");
+    }
 }
 
 /// Resolve `host:port` and connect to the first reachable address within
@@ -245,6 +306,19 @@ pub fn connect(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
 /// answer NXDOMAIN — or worse, a decoy address — for them.
 pub fn connect_host(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     connect_host_with(host, port, timeout, resolve_host)
+}
+
+pub(super) fn connect_with_resolver(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    resolver: Option<std::sync::Arc<crate::dns::engine_resolver::EngineResolver>>,
+) -> io::Result<TcpStream> {
+    connect_host_with(host, port, timeout, |host, port, timeout| {
+        resolve_host_with(host, port, timeout, move |name, port| {
+            resolver.map(|resolver| resolver.resolve(name, port))
+        })
+    })
 }
 
 fn connect_host_with(
@@ -294,11 +368,23 @@ fn connect_host_with(
     Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no addresses")))
 }
 
-/// Race the first `MAX_CONCURRENT_DIALS` candidates and keep the first success.
-///
-/// The losing sockets are abandoned rather than waited for: their threads end
-/// when their own connect completes or times out, which is bounded by `timeout`.
-/// Waiting for them would give back exactly the latency this exists to remove.
+/// Preserve resolver preference within each family. Include the other family
+/// in the first pair even when the resolver groups all A records together.
+fn dial_order(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut ordered = Vec::with_capacity(addrs.len());
+    let first_v6 = addrs[0].ip().to_canonical().is_ipv6();
+    let preferred = |addr: &&SocketAddr| addr.ip().to_canonical().is_ipv6() == first_v6;
+    let mut first = addrs.iter().filter(preferred);
+    let mut second = addrs.iter().filter(|addr| !preferred(addr));
+    while ordered.len() < addrs.len() {
+        ordered.extend(first.next());
+        ordered.extend(second.next());
+    }
+    ordered
+}
+
+/// Keep at most four workers per race. Each worker tries a disjoint lane of
+/// candidates under the original deadline, reserving time for later addresses.
 fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
     if addrs.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no addresses"));
@@ -314,21 +400,36 @@ fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStrea
     let (tx, rx) = mpsc::channel();
     let attempts = addrs.len().min(MAX_CONCURRENT_DIALS);
 
-    for addr in addrs.iter().copied().take(attempts) {
+    let addresses = std::sync::Arc::new(dial_order(addrs));
+    let won = std::sync::Arc::new(AtomicBool::new(false));
+    for lane in 0..attempts {
+        let addresses = addresses.clone();
+        let won = won.clone();
         let result_tx = tx.clone();
         let spawned = std::thread::Builder::new()
             .name("corduit-connect".into())
             .spawn(move || {
-                let remaining = timeout.saturating_sub(started.elapsed());
-                let result = if remaining.is_zero() {
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "TCP dial timed out",
-                    ))
-                } else {
-                    connect(&addr, remaining)
-                };
-                let _ = result_tx.send(result);
+                let mut candidates = addresses[lane..].iter().step_by(attempts);
+                let mut last = io::ErrorKind::TimedOut.into();
+                while let Some(addr) = candidates.next() {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    let budget = remaining / (candidates.len() + 1) as u32;
+                    if budget.is_zero() {
+                        last = io::ErrorKind::TimedOut.into();
+                        break;
+                    }
+                    match connect(addr, budget) {
+                        Ok(stream) => {
+                            if !won.swap(true, Ordering::AcqRel) {
+                                let _ = result_tx.send(Ok(stream));
+                            }
+                            return;
+                        }
+                        Err(_) if won.load(Ordering::Acquire) => return,
+                        Err(error) => last = error,
+                    }
+                }
+                let _ = result_tx.send(Err(last));
             });
         if let Err(error) = spawned {
             let _ = tx.send(Err(error));
@@ -421,7 +522,7 @@ fn resolve_host_with(
     host: &str,
     port: u16,
     timeout: Duration,
-    engine: AddressLookup,
+    engine: impl FnOnce(&str, u16) -> Option<io::Result<Vec<SocketAddr>>> + Send + 'static,
 ) -> io::Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
@@ -451,6 +552,9 @@ fn resolve_host_with(
 /// instead, queried directly from a pinned socket so the exchange never
 /// touches the tunnel. With no tunnel up this is plain `to_socket_addrs`.
 fn resolve_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if let Some(loopback) = crate::dns::pattern::localhost_addresses(host) {
+        return Ok(loopback.map(|ip| SocketAddr::new(ip, port)).to_vec());
+    }
     if crate::dns::trusted::is_active() {
         let addresses = crate::dns::trusted::resolve_any(host)?;
         if addresses.is_empty() {
@@ -470,7 +574,10 @@ fn resolve_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 }
 
 /// As [`resolve_system`], without a port: the address list a rule matches on.
-fn resolve_system_ips(host: &str) -> io::Result<Vec<IpAddr>> {
+pub(crate) fn resolve_system_ips(host: &str) -> io::Result<Vec<IpAddr>> {
+    if let Some(loopback) = crate::dns::pattern::localhost_addresses(host) {
+        return Ok(loopback.to_vec());
+    }
     if crate::dns::trusted::is_active() {
         return crate::dns::trusted::resolve_any(host);
     }
@@ -494,80 +601,19 @@ fn resolve_system_ips(host: &str) -> io::Result<Vec<IpAddr>> {
 /// Both families are asked for because a rule matches against all of them. The
 /// system resolver is used only when no engine resolver is configured.
 pub fn resolve_host_all(host: &str, timeout: Duration) -> io::Result<Vec<IpAddr>> {
-    resolve_host_all_with(host, timeout, crate::dns::engine_resolver::resolve_ips)
+    resolve_host_all_with(host, timeout, crate::dns::engine_resolver::resolve)
 }
-
-/// The engine lookup, as a value.
-///
-/// A function pointer rather than a direct call, so the ordering rule below can
-/// be tested without installing a process-wide resolver — and so that the rule
-/// reads as a parameter instead of being buried in a call.
-type EngineLookup = fn(&str, bool) -> Option<io::Result<Vec<IpAddr>>>;
 
 fn resolve_host_all_with(
     host: &str,
     timeout: Duration,
-    engine: EngineLookup,
+    engine: AddressLookup,
 ) -> io::Result<Vec<IpAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![ip]);
-    }
-    let host_owned = host.to_owned();
-    bounded_lookup(host, timeout, move || {
-        engine_then_system(&host_owned, engine)
-    })
-}
-
-/// Use engine DNS exclusively when configured; use OS DNS only without it.
-///
-/// The two families are asked for at the same time. They are independent
-/// queries, each with its own budget inside the resolver, and probing them
-/// one after the other would double the worst-case latency of every
-/// dual-stack name — which is the common case.
-fn engine_then_system(host: &str, engine: EngineLookup) -> io::Result<Vec<IpAddr>> {
-    let (v4, v6) = std::thread::scope(|scope| {
-        let v4 = scope.spawn(|| engine(host, false));
-        let v6 = scope.spawn(|| engine(host, true));
-        (
-            v4.join()
-                .unwrap_or_else(|_| Some(Err(io::Error::other("IPv4 DNS worker panicked")))),
-            v6.join()
-                .unwrap_or_else(|_| Some(Err(io::Error::other("IPv6 DNS worker panicked")))),
-        )
-    });
-
-    let mut found: Vec<IpAddr> = Vec::new();
-    let mut configured = false;
-    for outcome in [v4, v6] {
-        match outcome {
-            Some(Ok(addresses)) => {
-                configured = true;
-                extend_unique(&mut found, addresses);
-            }
-            Some(Err(error)) => {
-                configured = true;
-                tracing::debug!("engine DNS could not resolve {host}: {error}");
-            }
-            None => {}
-        }
-    }
-    if !found.is_empty() {
-        return Ok(found);
-    }
-    if configured {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "configured DNS returned no acceptable address for '{host}'; system fallback is disabled"
-            ),
-        ));
-    }
-
-    let mut addresses: Vec<IpAddr> = Vec::new();
-    for address in resolve_system_ips(host)? {
-        extend_unique(&mut addresses, [address]);
-    }
-    Ok(addresses)
+    // A single engine lookup pins both families to the same resolver across reloads.
+    let sockets = resolve_host_with(host, 0, timeout, engine)?;
+    let mut ips = Vec::with_capacity(sockets.len());
+    extend_unique(&mut ips, sockets.into_iter().map(|s| s.ip()));
+    Ok(ips)
 }
 
 /// Append `items`, skipping anything already present.
@@ -582,13 +628,14 @@ fn extend_unique(into: &mut Vec<IpAddr>, items: impl IntoIterator<Item = IpAddr>
     }
 }
 
-/// Apply TCP options: nodelay and read/write timeouts.
+/// Apply TCP options: nodelay, keepalive and read/write timeouts.
 pub fn configure(
     stream: &TcpStream,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    enable_tcp_keepalive(stream);
     stream.set_read_timeout(read_timeout)?;
     stream.set_write_timeout(write_timeout)?;
     Ok(())
@@ -617,6 +664,18 @@ pub fn udp_bind_for(
     read_timeout: Duration,
     destination: Option<IpAddr>,
 ) -> io::Result<UdpSocket> {
+    // DIRECT and some transports supply an IPv4 wildcard even for IPv6 peers.
+    // The caller still passes the original (possibly mapped) address to connect.
+    let bind = match destination {
+        Some(peer) if bind.ip().is_unspecified() && bind.is_ipv6() != peer.is_ipv6() => {
+            if peer.is_ipv6() {
+                SocketAddr::from(([0u16; 8], bind.port()))
+            } else {
+                SocketAddr::from(([0u8; 4], bind.port()))
+            }
+        }
+        _ => bind,
+    };
     let domain = if bind.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -625,6 +684,9 @@ pub fn udp_bind_for(
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     protect_socket2(&sock)?;
     if let Some(addr) = destination {
+        if addr.is_ipv6() && addr.to_canonical().is_ipv4() && bind.is_ipv6() {
+            sock.set_only_v6(false)?;
+        }
         apply_outbound_interface(&sock, addr)?;
     }
     sock.set_reuse_address(true)?;
@@ -690,6 +752,31 @@ pub fn recv_udp_timeout(sock: &UdpSocket, buf: &mut [u8], timeout: Duration) -> 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn udp_wildcard_follows_the_peer_and_preserves_mapped_addresses() {
+        use std::net::{SocketAddr, UdpSocket};
+        let timeout = std::time::Duration::from_secs(2);
+        for (local, server, peer) in [
+            ("0.0.0.0:0", "[::1]:0", "::1"),
+            ("0.0.0.0:0", "127.0.0.1:0", "::ffff:127.0.0.1"),
+            ("[::]:0", "127.0.0.1:0", "127.0.0.1"),
+        ] {
+            let server = UdpSocket::bind(server).unwrap();
+            server.set_read_timeout(Some(timeout)).unwrap();
+            let peer = SocketAddr::new(peer.parse().unwrap(), server.local_addr().unwrap().port());
+            let client =
+                super::udp_bind_for(local.parse().unwrap(), timeout, Some(peer.ip())).unwrap();
+            client.connect(peer).unwrap();
+            client.send(b"ping").unwrap();
+            let mut buf = [0; 4];
+            let (len, source) = server.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..len], b"ping");
+            server.send_to(b"pong", source).unwrap();
+            assert_eq!(client.recv(&mut buf).unwrap(), 4);
+            assert_eq!(&buf, b"pong");
+        }
+    }
+
+    #[test]
     fn dns_time_is_charged_to_the_connection_deadline() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -714,6 +801,13 @@ mod tests {
     use std::net::TcpListener;
 
     const DIAL_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn connect_enables_tcp_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = connect(&listener.local_addr().unwrap(), DIAL_TEST_TIMEOUT).unwrap();
+        assert!(socket2::SockRef::from(&socket).keepalive().unwrap());
+    }
 
     #[test]
     fn connect_timeout_fails_fast() {
@@ -827,6 +921,21 @@ mod tests {
             assert_eq!(peer.read(&mut [0]).expect("dial closes"), 0);
         }
         assert_no_dial(&listeners[MAX_CONCURRENT_DIALS]);
+    }
+
+    #[test]
+    fn racing_tries_later_addresses_and_keeps_both_families_in_the_first_pair() {
+        let listener = dial_listener();
+        let live = listener.local_addr().unwrap();
+        let mut addresses = vec![SocketAddr::from(([127, 0, 0, 1], 0)); MAX_CONCURRENT_DIALS];
+        addresses.push(live);
+        let winner = connect_first(&addresses, DIAL_TEST_TIMEOUT).unwrap();
+        assert_eq!(winner.peer_addr().unwrap(), live);
+        let v6 = "[::1]:443".parse().unwrap();
+        addresses.push(v6);
+        assert_eq!(dial_order(&addresses)[1], v6);
+        addresses.reverse();
+        assert_eq!(dial_order(&addresses)[..2], [v6, live]);
     }
 
     #[test]
@@ -973,20 +1082,18 @@ mod tests {
     /// one test below reads it, and it resets before use.
     static ENGINE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    fn engine_answers(_host: &str, want_v6: bool) -> Option<io::Result<Vec<IpAddr>>> {
+    fn engine_answers(_host: &str, port: u16) -> Option<io::Result<Vec<SocketAddr>>> {
         ENGINE_CALLS.fetch_add(1, Ordering::SeqCst);
-        Some(Ok(if want_v6 {
-            vec![ip("2001:db8::7")]
-        } else {
-            vec![ip("10.9.8.7")]
-        }))
+        Some(Ok(["10.9.8.7", "2001:db8::7", "10.9.8.7"]
+            .map(|s| SocketAddr::new(ip(s), port))
+            .to_vec()))
     }
 
-    fn engine_absent(_host: &str, _want_v6: bool) -> Option<io::Result<Vec<IpAddr>>> {
+    fn engine_absent(_host: &str, _port: u16) -> Option<io::Result<Vec<SocketAddr>>> {
         None
     }
 
-    fn engine_must_not_be_asked(_host: &str, _want_v6: bool) -> Option<io::Result<Vec<IpAddr>>> {
+    fn engine_must_not_be_asked(_host: &str, _port: u16) -> Option<io::Result<Vec<SocketAddr>>> {
         panic!("a literal must never reach a resolver")
     }
 
@@ -1006,8 +1113,8 @@ mod tests {
         );
         assert_eq!(
             ENGINE_CALLS.load(Ordering::SeqCst),
-            2,
-            "an IPv6 address the rule could have matched must not be skipped"
+            1,
+            "both families must come from the same engine call"
         );
     }
 
@@ -1047,22 +1154,28 @@ mod tests {
 
     #[test]
     fn configured_dns_failures_cannot_escape_via_localhost_os_resolution() {
-        let empty: EngineLookup = |_, _| Some(Ok(Vec::new()));
-        let failed: EngineLookup = |_, _| Some(Err(io::Error::other("policy denied")));
-        let panicked: EngineLookup = |_, _| panic!("resolver worker failed");
+        let empty: AddressLookup = |_, _| Some(Ok(Vec::new()));
+        let failed: AddressLookup = |_, _| Some(Err(io::Error::other("policy denied")));
+        let panicked: AddressLookup = |_, _| panic!("resolver worker failed");
         for engine in [empty, failed, panicked] {
-            let error = resolve_host_all_with("localhost", Duration::from_secs(2), engine)
+            resolve_host_all_with("localhost", Duration::from_secs(2), engine)
                 .expect_err("configured DNS must not be bypassed by the OS resolver");
-            assert!(error.to_string().contains("system fallback is disabled"));
         }
     }
 
     #[test]
-    fn without_engine_dns_the_system_resolver_answers() {
-        let addresses = resolve_host_all_with("localhost", Duration::from_secs(5), engine_absent)
-            .expect("localhost resolves");
-        assert!(!addresses.is_empty());
-        assert!(addresses.iter().all(|address| address.is_loopback()));
+    fn localhost_subdomains_stay_on_loopback_without_engine_dns() {
+        let host = "Preview.LocalHost.";
+        let addresses = resolve_host_all_with(host, Duration::from_secs(5), engine_absent).unwrap();
+        assert_eq!(addresses, [ip("127.0.0.1"), ip("::1")]);
+        let sockets = resolve_host_with(host, 8080, Duration::from_secs(5), |_, _| None).unwrap();
+        assert_eq!(
+            sockets,
+            [
+                "127.0.0.1:8080".parse::<SocketAddr>().unwrap(),
+                "[::1]:8080".parse().unwrap()
+            ]
+        );
     }
 
     /// A name nothing can resolve is an error, not an empty success: the router

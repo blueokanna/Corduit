@@ -1,0 +1,523 @@
+use super::*;
+use crate::engine::outbound::{GroupOutbound, build_outbound_proxy};
+use OutboundType::*;
+
+pub(super) fn read(root: &mut Map, clash: bool) -> Result<(Vec<OutboundConfig>, Option<usize>)> {
+    let mut nodes = Vec::new();
+    let mut count = None;
+    for key in if clash {
+        &["proxies", "proxy-groups"][..]
+    } else {
+        &["outbounds"][..]
+    } {
+        let group = *key == "proxy-groups";
+        if group {
+            count = Some(nodes.len());
+        }
+        for (i, value) in array(root, key)?.into_iter().enumerate() {
+            let path = format!("{key}[{i}]");
+            let node = parse_node(object(value, &path)?, &path, clash, group)?;
+            nodes.push(node);
+        }
+    }
+    if clash {
+        for (tag, outbound_type) in [("DIRECT", Direct), ("REJECT", Reject)] {
+            nodes.push(OutboundConfig {
+                tag: tag.into(),
+                outbound_type,
+                server: None,
+                port: None,
+                options: HashMap::new(),
+            });
+        }
+    }
+    Ok((nodes, count))
+}
+
+fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<OutboundConfig> {
+    if clash {
+        if map.contains_key("tag") || map.contains_key("outbounds") {
+            return Err(invalid(path, "mixed profile dialects"));
+        }
+        rename(&mut map, "name", "tag", path)?;
+        if group {
+            rename(&mut map, "proxies", "outbounds", path)?;
+        }
+        if let Some(Value::String(ty)) = map.get_mut("type") {
+            ty.make_ascii_lowercase();
+            if group && ty == "smart" {
+                *ty = "load-balance".into();
+                if map
+                    .insert("strategy".into(), Value::from("smart"))
+                    .is_some()
+                {
+                    return Err(invalid(path, "smart group already defines its strategy"));
+                }
+            }
+        }
+    }
+    let ty = map
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(OutboundType::parse)
+        .ok_or_else(|| invalid(&format!("{path}.type"), "unknown outbound type"))?;
+    if clash && (group != ty.is_group() || matches!(ty, Direct | Reject)) {
+        return Err(invalid(
+            &format!("{path}.type"),
+            "unexpected node or group type",
+        ));
+    }
+    if !map.get("tag").is_some_and(Value::is_string) {
+        let name = if clash { "name" } else { "tag" };
+        return Err(invalid(
+            &format!("{path}.{name}"),
+            "missing or invalid name",
+        ));
+    }
+    if let Some(port) = map.get("port")
+        && !port.is_null()
+        && !port.as_u64().is_some_and(|p| (1..=65535).contains(&p))
+    {
+        return Err(invalid(&format!("{path}.port"), "expected port 1..65535"));
+    }
+    if matches!(ty, Vless | Vmess | Trojan) {
+        for (alias, key) in [
+            ("xhttpSettings", "xhttp-opts"),
+            ("grpcSettings", "grpc-opts"),
+            ("wsSettings", "ws-opts"),
+        ] {
+            rename(&mut map, alias, key, path)?;
+        }
+    }
+    if clash && matches!(ty, Vless | Vmess | Trojan) {
+        rename(&mut map, "client-fingerprint", "fingerprint", path)?;
+        if let Some(value) = map.remove("reality-opts") {
+            let location = format!("{path}.reality-opts");
+            let settings = object(value, &location)?;
+            if map.contains_key("security") || !settings.contains_key("public-key") {
+                return Err(invalid(
+                    &location,
+                    "conflicting security or missing public key",
+                ));
+            }
+            for (key, value) in settings {
+                if !matches!(key.as_str(), "public-key" | "short-id") {
+                    return Err(unknown(&location, &key));
+                }
+                if map.insert(key, value).is_some() {
+                    return Err(invalid(&location, "duplicate REALITY option"));
+                }
+            }
+            map.insert("security".into(), Value::from("reality"));
+        }
+    }
+    let node: OutboundConfig = decode(Value::Object(map), path)?;
+    if clash && matches!(node.tag.to_ascii_uppercase().as_str(), "DIRECT" | "REJECT") {
+        return Err(invalid(&format!("{path}.name"), "reserved builtin name"));
+    }
+    Ok(node)
+}
+
+fn check_endpoint(node: &OutboundConfig, p: &str) -> Result<()> {
+    if let Some(feature) = node.outbound_type.disabled_feature() {
+        return Err(invalid(
+            &format!("{p}.type"),
+            &format!("requires feature {feature}"),
+        ));
+    }
+    if node.outbound_type.is_group() || matches!(node.outbound_type, Direct | Reject) {
+        if node.server.is_some() || node.port.is_some() {
+            return Err(invalid(p, "unexpected endpoint"));
+        }
+    } else {
+        if node.server.as_deref().is_none_or(|s| {
+            s.is_empty() || s.contains(char::is_whitespace) || s.contains(['/', '@', '\0'])
+        }) {
+            return Err(invalid(&format!("{p}.server"), "invalid server"));
+        }
+        if node.port.unwrap_or(0) == 0 {
+            return Err(invalid(&format!("{p}.port"), "missing or invalid port"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn provider_nodes(input: &str) -> Result<Vec<OutboundConfig>> {
+    let values = match codec::subscription(input)? {
+        Value::Array(values) => values,
+        Value::Object(mut root) if root.len() == 1 && root.contains_key("proxies") => {
+            array(&mut root, "proxies")?
+        }
+        _ => return Err(invalid("$", "expected a proxy array or a proxies document")),
+    };
+    if values.is_empty() {
+        return Err(invalid("proxies", "empty proxy subscription"));
+    }
+    let mut tags = HashSet::new();
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let path = format!("proxies[{i}]");
+            let map = object(value, &path)?;
+            let clash = map.contains_key("name");
+            let node = parse_node(map, &path, clash, false)?;
+            if node.outbound_type.is_group() || matches!(node.outbound_type, Direct | Reject) {
+                return Err(invalid(&path, "expected an outbound proxy"));
+            }
+            if node.tag.trim().is_empty()
+                || node.tag.contains(['\r', '\n', '\0'])
+                || matches!(node.tag.to_ascii_uppercase().as_str(), "DIRECT" | "REJECT")
+                || !tags.insert(node.tag.clone())
+            {
+                return Err(invalid(&path, "invalid, reserved or duplicate proxy name"));
+            }
+            check_endpoint(&node, &path)?;
+            options(&node, &path)?;
+            Ok(node)
+        })
+        .collect()
+}
+
+pub(super) fn validate(profile: &ImportedConfig, clash: Option<usize>) -> Result<HashSet<&str>> {
+    let path = |i| match clash {
+        Some(n) if i >= n => format!("proxy-groups[{}]", i - n),
+        Some(_) => format!("proxies[{i}]"),
+        None => format!("outbounds[{i}]"),
+    };
+    let providers: HashSet<_> = profile
+        .proxy_providers
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    let nodes = &profile.config.outbounds;
+    let mut tags = HashSet::new();
+    for (i, node) in nodes.iter().enumerate() {
+        if node.tag.trim().is_empty()
+            || node.tag.contains(['\r', '\n', '\0'])
+            || !tags.insert(node.tag.as_str())
+        {
+            return Err(invalid(&path(i), "empty or duplicate outbound name"));
+        }
+    }
+    let mut groups = HashMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let p = path(i);
+        check_endpoint(node, &p)?;
+        if node.outbound_type.is_group() {
+            let mut members = Vec::new();
+            let mut has_provider = false;
+            for (key, names) in [("outbounds", &tags), ("use", &providers)] {
+                let label = if clash.is_some() && key == "outbounds" {
+                    "proxies"
+                } else {
+                    key
+                };
+                if let Some(value) = node.options.get(key) {
+                    if let Some(items) = value.as_array() {
+                        if let Some(j) = items.iter().position(|item| !item.is_string()) {
+                            return Err(invalid(&format!("{p}.{label}[{j}]"), "expected a name"));
+                        }
+                    } else if clash.is_some() {
+                        return Err(invalid(&format!("{p}.{label}"), "expected an array"));
+                    }
+                }
+                let list = node
+                    .group_list(key)
+                    .map_err(|_| invalid(&format!("{p}.{label}"), "expected string array"))?;
+                for (j, name) in list.iter().enumerate() {
+                    if !names.contains(name.as_str()) {
+                        return Err(invalid(&format!("{p}.{label}[{j}]"), "unknown reference"));
+                    }
+                }
+                if key == "outbounds" {
+                    members = list;
+                } else {
+                    has_provider = !list.is_empty();
+                }
+            }
+            if members.is_empty() && !has_provider {
+                return Err(invalid(&p, "empty proxy group"));
+            }
+            group(node, &p)?;
+            groups.insert(node.tag.as_str(), members);
+        } else {
+            options(node, &p)?;
+            build_outbound_proxy(node).map_err(|_| {
+                if node.outbound_type == Vless {
+                    invalid(
+                        &p,
+                        &format!("invalid VLESS configuration for outbound '{}'", node.tag),
+                    )
+                } else {
+                    invalid(&p, "invalid protocol settings or credentials")
+                }
+            })?;
+        }
+    }
+    let mut depths = HashMap::new();
+    let mut visiting = HashSet::new();
+    for (i, node) in nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.outbound_type.is_group())
+    {
+        validator::ConfigValidator::validate_group_depth(
+            &node.tag,
+            &groups,
+            &mut depths,
+            &mut visiting,
+        )
+        .map_err(|_| invalid(&path(i), "group cycle or nesting exceeds 32 levels"))?;
+    }
+    if !nodes.iter().any(|n| n.outbound_type == Direct) {
+        return Err(invalid("outbounds", "missing direct outbound"));
+    }
+    Ok(tags)
+}
+
+fn group(node: &OutboundConfig, path: &str) -> Result<()> {
+    if node.outbound_type == Relay {
+        return Err(invalid(path, "relay chaining is unsupported"));
+    }
+    let strategy = node
+        .options
+        .get("strategy")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    for (key, v) in &node.options {
+        let valid = match key.as_str() {
+            "use" | "outbounds" => true,
+            "strategy" => {
+                node.outbound_type == Loadbalance
+                    && matches!(
+                        strategy.as_str(),
+                        "smart"
+                            | "round-robin"
+                            | "round_robin"
+                            | "roundrobin"
+                            | "rr"
+                            | "consistent-hashing"
+                            | "consistent_hashing"
+                            | "ch"
+                            | "sticky-sessions"
+                            | "sticky_sessions"
+                            | "sticky"
+                    )
+            }
+            "url" => v.as_str().is_some_and(|s| providers::url(s, false)),
+            "urls" => {
+                strategy == "smart"
+                    && v.as_array().is_some_and(|urls| {
+                        (1..=8).contains(&urls.len())
+                            && urls
+                                .iter()
+                                .all(|u| u.as_str().is_some_and(|s| providers::url(s, false)))
+                    })
+            }
+            "tolerance" => v.as_u64().is_some(),
+            "timeout" | "interval" => v.as_u64().is_some_and(|n| n > 0),
+            _ => return Err(unknown(path, key)),
+        };
+        if !valid {
+            return Err(invalid(&format!("{path}.{key}"), "invalid group option"));
+        }
+    }
+    if !node.group_list("outbounds")?.is_empty() {
+        GroupOutbound::new(node.clone(), Default::default())
+            .map_err(|_| invalid(path, "invalid group configuration"))?;
+    }
+    Ok(())
+}
+
+fn nested(value: &Value, path: &str, allowed: &str) -> Result<()> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| invalid(path, "expected an options object"))?;
+    for (key, v) in map.iter() {
+        if !allowed.split_ascii_whitespace().any(|k| k == key) {
+            return Err(unknown(path, key));
+        }
+        let valid = match key {
+            "headers" => v.as_object().is_some_and(|h| {
+                h.iter().all(|(k, v)| {
+                    !k.is_empty() && !k.contains(['\n', '\r', ':']) && text(v, path).is_ok()
+                })
+            }),
+            "tls" | "skip-cert-verify" | "mux" | "v2ray-http-upgrade" => v.is_bool(),
+            "version" => v.as_u64() == Some(3) || v.as_str() == Some("3"),
+            _ => text(v, path).is_ok(),
+        };
+        if !valid {
+            return Err(invalid(&format!("{path}.{key}"), "invalid nested option"));
+        }
+    }
+    Ok(())
+}
+
+fn options(node: &OutboundConfig, path: &str) -> Result<()> {
+    let allowed = match node.outbound_type {
+        Direct | Reject => "",
+        Socks5 => "username password",
+        Socks4 => "user-id username version udp",
+        Http => "username password tls security sni skip-cert-verify alpn fingerprint",
+        Shadowsocks => "cipher method password udp plugin plugin-opts",
+        ShadowsocksR => {
+            "cipher method password protocol obfs obfs-host obfs_host protocol-param protocol_param"
+        }
+        Snell => "psk password version obfs obfs-host obfs-uri reuse client-id client_id user-id",
+        Vless => {
+            "uuid flow network transport xhttp-opts grpc-opts ws-opts tls sni servername server-name server_name encryption skip-cert-verify alpn udp security fingerprint public-key short-id"
+        }
+        Vmess => {
+            "uuid alterId alter-id cipher network transport ws-opts grpc-opts xhttp-opts tls sni servername server-name server_name skip-cert-verify alpn udp security fingerprint public-key short-id mldsa65-verify spider-x"
+        }
+        Trojan => {
+            "password network transport ws-opts grpc-opts xhttp-opts tls sni servername server-name server_name skip-cert-verify alpn udp security fingerprint public-key short-id mldsa65-verify spider-x"
+        }
+        Naive => "username user password tls sni server-name skip-cert-verify insecure alpn",
+        Wireguard => {
+            "private-key privateKey public-key publicKey peer-public-key preshared-key presharedKey local-address localAddress mtu"
+        }
+        Tuic => {
+            "uuid password alpn sni skip-cert-verify disable-sni congestion-controller congestion_control udp-relay-mode reduce-rtt zero-rtt-handshake heartbeat-interval"
+        }
+        Hysteria => {
+            "auth auth-str password obfs disable-mtu-discovery alpn sni skip-cert-verify up up-mbps down down-mbps"
+        }
+        Hysteria2 => {
+            "password auth obfs obfs-password sni skip-cert-verify alpn up down disable-mtu-discovery"
+        }
+        ShadowTls => {
+            "password version sni server-name tls-host fingerprint client-fingerprint alpn insecure skip-cert-verify tls-insecure"
+        }
+        _ => return Err(invalid(path, "unexpected group")),
+    };
+    let opts = &node.options;
+    let string = |key: &str| {
+        opts.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let security = string("security");
+    let tls = opts.get("tls").and_then(Value::as_bool).unwrap_or(
+        !matches!(node.outbound_type, Http | Vmess)
+            || (node.outbound_type == Http && security == "tls"),
+    );
+    for aliases in [
+        "cipher method",
+        "alterId alter-id",
+        "username user",
+        "psk password auth auth-str",
+        "obfs-host obfs_host",
+        "protocol-param protocol_param",
+        "private-key privateKey",
+        "public-key publicKey peer-public-key",
+        "preshared-key presharedKey",
+        "local-address localAddress",
+        "congestion-controller congestion_control",
+        "up up-mbps",
+        "down down-mbps",
+        "skip-cert-verify insecure tls-insecure",
+        "fingerprint client-fingerprint",
+    ] {
+        if let Some(key) = aliases
+            .split_whitespace()
+            .filter(|k| opts.contains_key(*k))
+            .nth(1)
+        {
+            return Err(invalid(&format!("{path}.{key}"), "conflicting aliases"));
+        }
+    }
+    for (key, v) in opts {
+        if !allowed.split_ascii_whitespace().any(|k| k == key) {
+            return Err(unknown(path, key));
+        }
+        let valid = match key.as_str() {
+            "security" => {
+                tls && (security == "tls" || (security == "reality" && node.outbound_type != Http))
+            }
+            "public-key" | "short-id" | "mldsa65-verify" | "spider-x"
+                if node.outbound_type != Wireguard =>
+            {
+                security == "reality" && v.is_string()
+            }
+            "sni" | "servername" | "fingerprint" => tls && text(v, path).is_ok(),
+            "skip-cert-verify" => v.is_bool() && (tls || v.as_bool() == Some(false)),
+            "tls" | "insecure" | "tls-insecure" | "disable-sni" => v.is_bool(),
+            "udp" => {
+                v.is_bool()
+                    && (v.as_bool() == Some(false)
+                        || (node.outbound_type != Socks4 && !opts.contains_key("plugin")))
+            }
+            "reuse" | "disable-mtu-discovery" | "reduce-rtt" | "zero-rtt-handshake" => {
+                v.as_bool() == Some(false)
+            }
+            "alterId" | "alter-id" => v.as_u64().is_some_and(|n| n <= u16::MAX as u64),
+            "mtu" => v.as_u64().is_some_and(|n| (1..=65535).contains(&n)),
+            "local-address" | "localAddress" => v.as_str().is_some_and(|s| {
+                s.parse::<std::net::IpAddr>().is_ok() || s.parse::<ipnet::IpNet>().is_ok()
+            }),
+            "heartbeat-interval" => v.as_u64().is_some_and(|n| n > 0),
+            "udp-relay-mode" => matches!(string(key).as_str(), "native" | "quic"),
+            "congestion-controller" | "congestion_control" => matches!(
+                string(key).as_str(),
+                "cubic" | "new-reno" | "newreno" | "bbr"
+            ),
+            "obfs" if node.outbound_type == Hysteria2 => {
+                string(key) == "salamander" && opts.contains_key("obfs-password")
+            }
+            "obfs-password" => opts.contains_key("obfs") && text(v, path).is_ok(),
+            "up" | "up-mbps" | "down" | "down-mbps" => {
+                v.as_u64().is_some_and(|n| n <= u32::MAX as u64)
+            }
+            "version" if node.outbound_type == Snell => v.as_u64().is_some(),
+            "alpn" if !matches!(node.outbound_type, ShadowTls | Hysteria) => {
+                tls && v
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty() && a.iter().all(|p| text(p, path).is_ok()))
+            }
+            "transport" => v.is_object() || v.is_string(),
+            "plugin" => text(v, path).is_ok(),
+            "plugin-opts" => {
+                let keys = match string("plugin").as_str() {
+                    "obfs" | "obfs-local" | "simple-obfs" => "mode host uri path method",
+                    "v2ray-plugin" => {
+                        "mode host path headers tls skip-cert-verify sni mux v2ray-http-upgrade"
+                    }
+                    "shadow-tls" => "host password version",
+                    _ => {
+                        return Err(invalid(
+                            &format!("{path}.plugin"),
+                            "missing or unsupported plugin",
+                        ));
+                    }
+                };
+                nested(v, &format!("{path}.{key}"), keys)?;
+                true
+            }
+            "xhttp-opts" | "grpc-opts" | "ws-opts" => v.is_object(),
+            "flow" => v.as_str() == Some(""),
+            "cipher" if node.outbound_type == Vmess => v.as_str().is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "auto"
+                        | "aes-128-gcm"
+                        | "aes128gcm"
+                        | "chacha20-poly1305"
+                        | "chacha20poly1305"
+                        | "none"
+                        | "zero"
+                )
+            }),
+            _ => v.is_string(),
+        };
+        if !valid {
+            return Err(invalid(&format!("{path}.{key}"), "invalid protocol option"));
+        }
+    }
+    Ok(())
+}

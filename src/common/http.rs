@@ -1,36 +1,22 @@
-//! HTTP client built on `courierust` (replacing `hyper` + `rustls`).
-//!
-//! Corduit's HTTP needs are deliberately small — fetch a whole body with a
-//! timeout, follow redirects, optionally route through a plain HTTP proxy
-//! (CONNECT tunnel) — and courierust covers them natively:
-//!
-//! * The direct path uses [`courierust::courierust_client::Client`], a
-//!   synchronous, self-contained HTTP/1.1 + HTTP/2 client with its own
-//!   connection pool, redirect handling, bounded bodies and TLS 1.2/1.3
-//!   (system roots loaded by [`crate::common::roots`]).
-//! * The proxy path establishes a CONNECT tunnel through the proxy with raw
-//!   bytes, then speaks HTTP/1.1 over it using courierust's public H/1 codec
-//!   ([`courierust::courierust_h1`]) — TLS on top of the tunnel uses
-//!   [`courierust::courierust_tls::TlsConnector`].
-//!
-//! The whole client is synchronous: callers run it on the work-stealing
-//! pool (or a relay thread) and the per-request timeout bounds the call.
+//! Courierust HTTP transport. With a profile or a captured physical network,
+//! resolve each origin in Corduit and pass the connected socket to Courierust.
+//! Its pooled client resolves hostnames through the OS, so it is used only
+//! when there is no DNS override. CONNECT leaves resolution to the proxy.
 
+use crate::dns::engine_resolver::{self, EngineResolver};
+use courierust::courierust_body::Body;
+use courierust::courierust_client::h1::H1Connection;
 use courierust::courierust_client::{Client, ClientConfig, TlsSettings};
 use courierust::courierust_error::{Error as CourierError, ErrorKind as CourierErrorKind};
-use courierust::courierust_h1 as h1;
 use courierust::courierust_http::uri::Url;
-use courierust::courierust_http::{
-    HeaderMap, HeaderName, HeaderValue, Method, PathAndQuery, StatusCode, Version,
-};
-use courierust::courierust_io::{BufReader, Read as CRead, Write as CWrite};
+use courierust::courierust_http::{HeaderMap, Method, Request, Response};
 use courierust::courierust_tls::{TlsConnector, TlsVersion};
 use std::fmt;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::common::roots::system_root_store;
+use crate::common::roots::{TlsCache, system_root_store};
 
 /// Upper bound for a single response body (64 MiB). Subscription files and
 /// rule sets are small; this only guards against a hostile server streaming
@@ -132,6 +118,10 @@ impl HttpResponse {
         &self.body
     }
 
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.body
+    }
+
     /// Consume the response and return the body as `String`.
     pub fn text(self) -> Result<String, HttpError> {
         String::from_utf8(self.body)
@@ -146,7 +136,7 @@ impl HttpResponse {
 pub struct HttpClient {
     timeout: Duration,
     proxy: Option<SocketAddr>,
-    client: Client,
+    client: TlsCache<Client>,
 }
 
 impl fmt::Debug for HttpClient {
@@ -171,13 +161,35 @@ impl HttpClient {
         Self {
             timeout: Duration::from_secs(30),
             proxy: None,
-            client: build_client(Duration::from_secs(30)),
+            client: TlsCache::new(),
         }
+    }
+
+    pub(crate) fn download(
+        url: &str,
+        max_body: usize,
+        timeout: Duration,
+        resolver: Option<Arc<EngineResolver>>,
+    ) -> Result<HttpResponse, HttpError> {
+        socket_get(
+            url,
+            timeout,
+            max_body.min(MAX_BODY_BYTES),
+            |origin, deadline| {
+                super::socket::connect_with_resolver(
+                    &origin.host,
+                    origin.port,
+                    remaining(deadline)?,
+                    resolver.clone(),
+                )
+                .map_err(|error| HttpError::Connect(error.to_string()))
+            },
+        )
     }
 
     /// Set the per-request timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.client = build_client(timeout);
+        self.client = TlsCache::new();
         self.timeout = timeout;
         self
     }
@@ -195,43 +207,56 @@ impl HttpClient {
 
     /// Perform a GET request, following up to `MAX_REDIRECTS` redirects.
     pub fn get_bytes(&self, url: &str) -> Result<HttpResponse, HttpError> {
-        let url = url.to_string();
-        let proxy = self.proxy;
-        let client = self.client.clone();
-        let timeout = self.timeout;
-        match proxy {
-            Some(proxy) => proxy_get(&client, &url, proxy, timeout),
-            None => direct_get(&client, &url, timeout),
+        if let Some(proxy) = self.proxy {
+            return socket_get(url, self.timeout, MAX_BODY_BYTES, |origin, deadline| {
+                let mut tcp = super::socket::connect(&proxy, remaining(deadline)?)
+                    .map_err(|e| HttpError::Proxy(format!("connect to {proxy}: {e}")))?;
+                establish_connect_tunnel(&mut tcp, &origin.host, origin.port, deadline)?;
+                Ok(tcp)
+            });
         }
+        let resolver = engine_resolver::resolver();
+        if resolver.is_some() || crate::dns::trusted::is_active() {
+            return Self::download(url, MAX_BODY_BYTES, self.timeout, resolver);
+        }
+        follow_redirects(url, self.timeout, |current, deadline| {
+            let client = self.client.current(|now| build_client(self.timeout, now));
+            let request = Request::new(Method::GET, current.path_and_query.clone());
+            let response = client.execute_built(
+                &current.to_string(),
+                request,
+                Default::default(),
+                Some(remaining(deadline)?),
+            )?;
+            collect_response(response, MAX_BODY_BYTES)
+        })
     }
 }
 
-fn validate_scheme(scheme: &str) -> Result<(), HttpError> {
-    match scheme {
-        "http" | "https" => Ok(()),
-        other => Err(HttpError::InvalidUrl(format!(
-            "unsupported scheme '{other}'"
-        ))),
+pub(crate) fn parse_url(input: &str) -> Result<Url, HttpError> {
+    if input.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+        return Err(HttpError::InvalidUrl("unsafe URL character".into()));
     }
+    let url = Url::parse(input).map_err(|_| HttpError::InvalidUrl("invalid HTTP URL".into()))?;
+    if url.userinfo.is_some() || url.port == 0 || url.host.is_empty() {
+        return Err(HttpError::InvalidUrl("invalid HTTP authority".into()));
+    }
+    Ok(url)
 }
 
-/// Unix seconds for certificate validity checks.
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+fn remaining(deadline: Instant) -> Result<Duration, HttpError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(HttpError::Timeout)
 }
 
-/// Build the courierust client used for direct requests. TLS trusts the
-/// system root store and prefers HTTP/2 (ALPN `h2`, falling back to
-/// `http/1.1`).
-fn build_client(timeout: Duration) -> Client {
+fn build_client(timeout: Duration, now: i64) -> Client {
     let tls = TlsSettings {
         roots: system_root_store().clone(),
         verify: true,
         alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        now: unix_now(),
+        now,
         min_version: TlsVersion::Tls12,
         max_version: TlsVersion::Tls13,
         identity: None,
@@ -239,7 +264,7 @@ fn build_client(timeout: Duration) -> Client {
     };
     Client::with_config(ClientConfig {
         http2: true,
-        max_redirects: MAX_REDIRECTS as usize,
+        max_redirects: 0,
         max_body: MAX_BODY_BYTES,
         max_header_list: MAX_HEAD_BYTES,
         connect_timeout: Some(timeout),
@@ -250,63 +275,80 @@ fn build_client(timeout: Duration) -> Client {
     })
 }
 
-/// Shared TLS connector for the proxy path (its resumption-session store
-/// survives across requests, so repeat visits to the same host resume).
-pub(crate) fn shared_tls_connector() -> &'static TlsConnector {
-    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
-    CONNECTOR.get_or_init(|| {
-        TlsConnector::new(courierust::courierust_tls::ClientConfig {
-            roots: system_root_store().clone(),
-            verify: true,
-            alpn: vec![b"http/1.1".to_vec()],
-            now: unix_now(),
-            min_version: TlsVersion::Tls12,
-            max_version: TlsVersion::Tls13,
-            identity: None,
-            profile: None,
-        })
+pub(crate) fn shared_tls_connector() -> Arc<TlsConnector> {
+    static CONNECTOR: TlsCache<Arc<TlsConnector>> = TlsCache::new();
+    CONNECTOR.current(|now| {
+        Arc::new(TlsConnector::new(
+            courierust::courierust_tls::ClientConfig {
+                roots: system_root_store().clone(),
+                verify: true,
+                alpn: vec![b"http/1.1".to_vec()],
+                now,
+                min_version: TlsVersion::Tls12,
+                max_version: TlsVersion::Tls13,
+                identity: None,
+                profile: None,
+            },
+        ))
     })
 }
 
-/// Direct path: courierust handles connect, TLS, HTTP/1.1+HTTP/2 and
-/// redirects. The whole body is materialized with a hard cap.
-fn direct_get(client: &Client, url: &str, _timeout: Duration) -> Result<HttpResponse, HttpError> {
-    let parsed = Url::parse(url).map_err(|e| HttpError::InvalidUrl(e.to_string()))?;
-    validate_scheme(&parsed.scheme)?;
-
-    let req = courierust::courierust_http::Request::new(Method::GET, "/");
-    let resp = client.execute(url, req).map_err(HttpError::from)?;
-
+fn collect_response(resp: Response<Body>, max_body: usize) -> Result<HttpResponse, HttpError> {
     let status = resp.status.as_u16();
     let body = resp
         .body
-        .collect_limited(MAX_BODY_BYTES)
+        .collect_limited(max_body)
         .map_err(HttpError::from)?;
 
     Ok(HttpResponse {
         status,
         headers: resp.headers,
-        body: body.to_vec(),
+        body: body.into_vec(),
     })
 }
 
-/// Proxy path: CONNECT tunnel, optional TLS, then an HTTP/1.1 GET spoken
-/// with courierust's public codec. Redirects are followed up to
-/// `MAX_REDIRECTS` hops; every hop re-establishes the tunnel, so a redirect
-/// to another origin can never reuse a connection built for the previous
-/// one.
-fn proxy_get(
-    _client: &Client,
+fn socket_get(
     url: &str,
-    proxy: SocketAddr,
     timeout: Duration,
+    max_body: usize,
+    dial: impl Fn(&Url, Instant) -> Result<TcpStream, HttpError>,
 ) -> Result<HttpResponse, HttpError> {
-    let mut current = Url::parse(url).map_err(|e| HttpError::InvalidUrl(e.to_string()))?;
-    validate_scheme(&current.scheme)?;
+    follow_redirects(url, timeout, |current, deadline| {
+        let stream = dial(current, deadline)?;
+        let tls = (current.scheme == "https").then(shared_tls_connector);
+        let timeout = remaining(deadline)?;
+        let config = ClientConfig {
+            max_body,
+            max_header_list: MAX_HEAD_BYTES,
+            read_timeout: Some(timeout),
+            handshake_timeout: Some(timeout),
+            ..ClientConfig::default()
+        };
+        let mut connection =
+            H1Connection::from_socket(stream, tls.as_deref(), &current.host, &config)?;
+        connection.set_read_deadline(Some(remaining(deadline)?))?;
+        let request = Request::new(Method::GET, current.path_and_query.clone());
+        collect_response(
+            connection.send(&request, &config, &current.authority(), false)?,
+            max_body,
+        )
+    })
+}
 
+fn follow_redirects(
+    url: &str,
+    timeout: Duration,
+    mut send: impl FnMut(&Url, Instant) -> Result<HttpResponse, HttpError>,
+) -> Result<HttpResponse, HttpError> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(HttpError::Timeout)?;
+    let mut current = parse_url(url)?;
     for _ in 0..=MAX_REDIRECTS {
-        let response = proxy_get_once(&current, proxy, timeout)?;
-        let redirect = (300..400).contains(&response.status) && response.status != 304;
+        remaining(deadline)?;
+        let response = send(&current, deadline)?;
+        remaining(deadline)?;
+        let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
         if !redirect {
             return Ok(response);
         }
@@ -321,32 +363,14 @@ fn proxy_get(
                 ))
             })?;
         let next = resolve_location(&current, location)?;
-        validate_scheme(&next.scheme)?;
+        if current.scheme == "https" && next.scheme != "https" {
+            return Err(HttpError::InvalidUrl(
+                "HTTPS redirect to insecure origin".into(),
+            ));
+        }
         current = next;
     }
     Err(HttpError::TooManyRedirects)
-}
-
-/// One proxy-path request over a freshly established CONNECT tunnel.
-fn proxy_get_once(
-    parsed: &Url,
-    proxy: SocketAddr,
-    timeout: Duration,
-) -> Result<HttpResponse, HttpError> {
-    let mut tcp = TcpStream::connect_timeout(&proxy, timeout)
-        .map_err(|e| HttpError::Proxy(format!("connect to {proxy}: {e}")))?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
-    establish_connect_tunnel(&mut tcp, &parsed.host, parsed.port)?;
-
-    if parsed.scheme == "https" {
-        let mut tls = shared_tls_connector()
-            .connect(&parsed.host, &tcp, &tcp)
-            .map_err(|e| HttpError::Tls(e.to_string()))?;
-        h1_get_once(&mut tls, parsed, timeout)
-    } else {
-        h1_get_once(&mut &tcp, parsed, timeout)
-    }
 }
 
 /// Resolve a `Location` header against the URL it arrived with — the four
@@ -356,10 +380,20 @@ fn resolve_location(base: &Url, location: &str) -> Result<Url, HttpError> {
     if location.is_empty() {
         return Err(HttpError::InvalidUrl("empty Location header".into()));
     }
-    let absolute = if location.contains("://") {
+    let first = location.split(['/', '?', '#']).next().unwrap_or_default();
+    let absolute = if first.contains(':') {
         location.to_string()
     } else if let Some(scheme_relative) = location.strip_prefix("//") {
         format!("{}://{scheme_relative}", base.scheme)
+    } else if location.starts_with('#') {
+        return Ok(base.clone());
+    } else if location.starts_with('?') {
+        format!(
+            "{}://{}{}{location}",
+            base.scheme,
+            base.authority(),
+            base.path_and_query.path()
+        )
     } else if location.starts_with('/') {
         format!("{}://{}{}", base.scheme, base.authority(), location)
     } else {
@@ -370,136 +404,28 @@ fn resolve_location(base: &Url, location: &str) -> Result<Url, HttpError> {
         };
         format!("{}://{}{dir}{location}", base.scheme, base.authority())
     };
-    Url::parse(&absolute).map_err(|e| HttpError::InvalidUrl(format!("bad redirect target: {e}")))
-}
-
-/// Perform a single HTTP/1.1 GET over an established (possibly TLS) stream,
-/// reading the response with courierust's H/1 codec and enforcing the body
-/// and head caps. The request asks for `Connection: close`, so a server that
-/// answers without `Content-Length` delimits the body by closing.
-fn h1_get_once<S: CRead + CWrite>(
-    stream: &mut S,
-    url: &Url,
-    _timeout: Duration,
-) -> Result<HttpResponse, HttpError> {
-    // Build the request head.
-    let target = PathAndQuery::from_bytes(url.path_and_query.as_str().as_bytes())
-        .map_err(|e| HttpError::Request(format!("bad request target: {e}")))?;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        HeaderName::from_static("host"),
-        HeaderValue::from(url.authority()),
-    );
-    headers.insert(
-        HeaderName::from_static("accept"),
-        HeaderValue::from_static("*/*"),
-    );
-    headers.insert(
-        HeaderName::from_static("connection"),
-        HeaderValue::from_static("close"),
-    );
-    let mut head = Vec::new();
-    h1::write_request_head(&mut head, &Method::GET, &target, Version::HTTP_11, &headers)
-        .map_err(|e| HttpError::Request(format!("encode request head: {e}")))?;
-    write_all_bytes(stream, &head).map_err(|e| HttpError::Request(format!("send request: {e}")))?;
-    CWrite::flush(stream).map_err(|e| HttpError::Request(format!("flush request: {e}")))?;
-
-    // Read the response head.
-    let mut reader = BufReader::new(stream, 8192);
-    let status_line = reader
-        .read_until(b'\n', MAX_HEAD_BYTES)
-        .map_err(|e| HttpError::InvalidResponse(format!("read status line: {e}")))?;
-    let status_line = trim_crlf(&status_line);
-    let (status, _version) = h1::parse_status_line(status_line)
-        .map_err(|e| HttpError::InvalidResponse(format!("malformed status line: {e}")))?;
-    let resp_headers = h1::read_headers(&mut reader)
-        .map_err(|e| HttpError::InvalidResponse(format!("malformed headers: {e}")))?;
-
-    let framing = h1::body_length(&resp_headers, None, Some(status))
-        .map_err(|e| HttpError::InvalidResponse(format!("bad body framing: {e}")))?;
-
-    let body: Vec<u8> = match framing {
-        h1::BodyLen::Length(n) => {
-            if n > MAX_BODY_BYTES {
-                return Err(HttpError::BodyTooLarge);
-            }
-            reader
-                .read_exact(n)
-                .map_err(|e| HttpError::InvalidResponse(format!("read body: {e}")))?
-        }
-        h1::BodyLen::Chunked => h1::read_body_chunked(&mut reader, MAX_BODY_BYTES)
-            .map_err(|e| HttpError::InvalidResponse(format!("read chunked body: {e}")))?
-            .to_vec(),
-        h1::BodyLen::None => {
-            if status.is_informational()
-                || status == StatusCode::NO_CONTENT
-                || status == StatusCode::NOT_MODIFIED
-            {
-                Vec::new()
-            } else {
-                read_to_eof_capped(&mut reader, MAX_BODY_BYTES)?
-            }
-        }
-    };
-
-    Ok(HttpResponse {
-        status: status.as_u16(),
-        headers: resp_headers,
-        body,
-    })
-}
-
-/// Read until EOF (the peer closing the connection) with a hard cap.
-fn read_to_eof_capped<R: CRead>(
-    reader: &mut BufReader<R>,
-    max: usize,
-) -> Result<Vec<u8>, HttpError> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read_direct(&mut chunk) {
-            Ok(0) => return Ok(out),
-            Ok(n) => {
-                if out.len() + n > max {
-                    return Err(HttpError::BodyTooLarge);
+    let mut target = parse_url(&absolute)?;
+    let path = target.path_and_query.path();
+    if path.split('/').any(|part| matches!(part, "." | "..")) {
+        let mut segments = Vec::new();
+        for part in path.split('/').skip(1) {
+            match part {
+                "." => (),
+                ".." => {
+                    segments.pop();
                 }
-                out.extend_from_slice(&chunk[..n]);
+                segment => segments.push(segment),
             }
-            Err(e) if matches!(e.kind, CourierErrorKind::Timeout) => {
-                return Err(HttpError::Timeout);
-            }
-            Err(e) if matches!(e.kind, CourierErrorKind::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-            Err(e) if matches!(e.kind, CourierErrorKind::UnexpectedEof) => return Ok(out),
-            Err(e) => return Err(HttpError::InvalidResponse(format!("read body: {e}"))),
         }
-    }
-}
-
-/// Write a buffer in full, retrying partial writes (courierust's `Write`
-/// trait has no `write_all`).
-fn write_all_bytes<W: CWrite>(writer: &mut W, mut data: &[u8]) -> Result<(), CourierError> {
-    while !data.is_empty() {
-        match CWrite::write(writer, data) {
-            Ok(0) => {
-                return Err(CourierError::new(CourierErrorKind::Io));
-            }
-            Ok(n) => data = &data[n..],
-            Err(e) if matches!(e.kind, CourierErrorKind::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(e) => return Err(e),
+        if path.ends_with("/.") || path.ends_with("/..") {
+            segments.push("");
         }
+        let suffix = &target.path_and_query.as_str()[path.len()..];
+        let normalized = format!("/{}{suffix}", segments.join("/"));
+        target.path_and_query =
+            courierust::courierust_http::uri::PathAndQuery::from_bytes(normalized.as_bytes())?;
     }
-    Ok(())
-}
-
-/// Trim a trailing `\r\n` (or lone `\n`) from a read line.
-fn trim_crlf(line: &[u8]) -> &[u8] {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    line.strip_suffix(b"\r").unwrap_or(line)
+    Ok(target)
 }
 
 /// Establish a CONNECT tunnel through a plain HTTP proxy. On success the
@@ -508,11 +434,19 @@ fn establish_connect_tunnel(
     stream: &mut TcpStream,
     host: &str,
     port: u16,
+    deadline: Instant,
 ) -> Result<(), HttpError> {
     use std::io::{Read as _, Write as _};
 
-    let target = format!("{host}:{port}");
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    stream
+        .set_write_timeout(Some(remaining(deadline)?))
+        .map_err(|e| HttpError::Proxy(e.to_string()))?;
     stream
         .write_all(request.as_bytes())
         .map_err(|e| HttpError::Proxy(format!("send CONNECT: {e}")))?;
@@ -520,6 +454,9 @@ fn establish_connect_tunnel(
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
     loop {
+        stream
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|e| HttpError::Proxy(e.to_string()))?;
         let n = stream
             .read(&mut chunk)
             .map_err(|e| HttpError::Proxy(format!("read CONNECT response: {e}")))?;
@@ -529,11 +466,11 @@ fn establish_connect_tunnel(
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
         if buf.len() > MAX_CONNECT_HEAD_BYTES {
             return Err(HttpError::Proxy("oversized CONNECT response head".into()));
+        }
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
         }
     }
 
@@ -541,12 +478,10 @@ fn establish_connect_tunnel(
         .split(|b| *b == b'\n')
         .next()
         .ok_or_else(|| HttpError::Proxy("empty CONNECT response".into()))?;
-    let status_line = String::from_utf8_lossy(status_line);
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| HttpError::Proxy(format!("malformed CONNECT response: {status_line}")))?;
+    let status_line = status_line.strip_suffix(b"\r").unwrap_or(status_line);
+    let (status, _) = courierust::courierust_h1::parse_status_line(status_line)
+        .map_err(|_| HttpError::Proxy("malformed CONNECT status".into()))?;
+    let status_code = status.as_u16();
     if status_code != 200 {
         return Err(HttpError::Proxy(format!(
             "CONNECT failed with status {status_code}"
@@ -557,47 +492,75 @@ fn establish_connect_tunnel(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use courierust::courierust_http::StatusCode;
+
+    fn reply(body: &'static [u8], limit: usize, stall: bool) -> Result<HttpResponse, HttpError> {
+        framed_reply("Connection: close", body, limit, stall)
+    }
+
+    fn framed_reply(
+        headers: &'static str,
+        body: &'static [u8],
+        limit: usize,
+        stall: bool,
+    ) -> Result<HttpResponse, HttpError> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            assert!(head.starts_with(b"GET /a?x=1 HTTP/1.1\r\n"));
+            assert!(
+                String::from_utf8(head)
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("host: profile.invalid:80\r\n")
+            );
+            let mut response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n").into_bytes();
+            response.extend_from_slice(body);
+            stream.write_all(&response).unwrap();
+            if stall {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let result = socket_get(
+            "http://profile.invalid/a?x=1",
+            Duration::from_millis(500),
+            limit,
+            |_, _| Ok(TcpStream::connect(address).unwrap()),
+        );
+        drop(done);
+        peer.join().unwrap();
+        result
+    }
+
     #[test]
     fn close_delimited_body_keeps_the_final_short_read() {
-        let mut reader = BufReader::new(
-            courierust::courierust_io::SliceReader::new(b"complete body"),
-            8,
-        );
         assert_eq!(
-            read_to_eof_capped(&mut reader, 128).unwrap(),
+            reply(b"complete body", 128, false).unwrap().bytes(),
             b"complete body"
         );
-        let mut reader =
-            BufReader::new(courierust::courierust_io::SliceReader::new(b"too large"), 8);
         assert!(matches!(
-            read_to_eof_capped(&mut reader, 3),
+            reply(b"too large", 3, false),
             Err(HttpError::BodyTooLarge)
         ));
     }
 
     #[test]
     fn close_delimited_body_timeout_never_returns_partial_success() {
-        struct Partial {
-            sent: bool,
-        }
-        impl CRead for Partial {
-            fn read(&mut self, buf: &mut [u8]) -> Result<usize, CourierError> {
-                if self.sent {
-                    return Err(CourierError::new(CourierErrorKind::Timeout));
-                }
-                self.sent = true;
-                buf[0] = b'{';
-                Ok(1)
-            }
-        }
-        let mut reader = BufReader::new(Partial { sent: false }, 8);
-        assert!(matches!(
-            read_to_eof_capped(&mut reader, 128),
-            Err(HttpError::Timeout)
-        ));
+        assert!(reply(b"{", 128, true).is_err());
     }
-
-    use super::*;
 
     #[test]
     fn recognizes_redirect_codes() {
@@ -610,17 +573,16 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_schemes() {
-        assert!(validate_scheme("http").is_ok());
-        assert!(validate_scheme("https").is_ok());
-        assert!(validate_scheme("ftp").is_err());
-        assert!(validate_scheme("ws").is_err());
-    }
-
-    #[test]
-    fn trims_crlf_lines() {
-        assert_eq!(trim_crlf(b"HTTP/1.1 200 OK\r\n"), b"HTTP/1.1 200 OK");
-        assert_eq!(trim_crlf(b"HTTP/1.1 200 OK\n"), b"HTTP/1.1 200 OK");
-        assert_eq!(trim_crlf(b"HTTP/1.1 200 OK"), b"HTTP/1.1 200 OK");
+        for input in [
+            "ftp://host/",
+            "ws://host/",
+            "http://a:0/",
+            "https://user:password@a/",
+            "http://host/\r\nX:Y",
+            "http://host\\a",
+        ] {
+            assert!(parse_url(input).is_err());
+        }
     }
 
     #[test]
@@ -670,14 +632,66 @@ mod tests {
         assert_eq!(path_relative.path_and_query.as_str(), "/a/c");
 
         assert!(resolve_location(&base, "   ").is_err());
+        let query = resolve_location(&base, "?return=https://a.test/").unwrap();
+        assert_eq!(query.path_and_query.as_str(), "/a/b?return=https://a.test/");
+        let relative = resolve_location(&base, "../x/./y?q=../a").unwrap();
+        assert_eq!(relative.path_and_query.as_str(), "/x/y?q=../a");
+        assert!(resolve_location(&base, "//user@host/a").is_err());
     }
 
     #[test]
-    fn redirect_statuses_are_in_range() {
-        for status in [301u16, 302, 303, 307, 308] {
-            assert!((300..400).contains(&status) && status != 304);
+    fn redirects_share_one_deadline_and_cannot_downgrade_tls() {
+        use courierust::courierust_http::{HeaderName, HeaderValue};
+        let mut deadline = None;
+        let mut calls = 0;
+        let result = follow_redirects(
+            "https://first.test/start",
+            Duration::from_secs(2),
+            |url, limit| {
+                assert_eq!(*deadline.get_or_insert(limit), limit);
+                let location = match calls {
+                    0 => "//cdn.test/path",
+                    1 => {
+                        assert_eq!(url.host, "cdn.test");
+                        "http://other.test/"
+                    }
+                    _ => panic!("insecure redirect followed"),
+                };
+                calls += 1;
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    HeaderName::from_static("location"),
+                    HeaderValue::from_static(location),
+                );
+                Ok(HttpResponse {
+                    status: 307,
+                    headers,
+                    body: vec![],
+                })
+            },
+        );
+        assert_eq!(calls, 2);
+        assert!(matches!(result, Err(HttpError::InvalidUrl(_))));
+    }
+
+    #[test]
+    fn fixed_length_and_chunked_limits_apply_to_the_complete_body() {
+        for (header, data) in [
+            ("Content-Length: 4", b"data".as_slice()),
+            (
+                "Transfer-Encoding: chunked",
+                b"2\r\nda\r\n2\r\nta\r\n0\r\n\r\n",
+            ),
+        ] {
+            assert_eq!(
+                framed_reply(header, data, 4, false).unwrap().bytes(),
+                b"data"
+            );
+            assert!(matches!(
+                framed_reply(header, data, 3, false),
+                Err(HttpError::BodyTooLarge)
+            ));
         }
-        assert!(!(300..400).contains(&200));
     }
 
     #[test]
@@ -693,7 +707,13 @@ mod tests {
             }
         });
         let mut stream = TcpStream::connect(addr).unwrap();
-        let err = establish_connect_tunnel(&mut stream, "example.com", 443).unwrap_err();
+        let err = establish_connect_tunnel(
+            &mut stream,
+            "example.com",
+            443,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
         assert!(matches!(err, HttpError::Proxy(_)));
     }
 }

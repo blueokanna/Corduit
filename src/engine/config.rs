@@ -1,5 +1,13 @@
+mod import;
+use crate::dns::engine_resolver::{
+    default_max_ttl_cap, default_negative_ttl_cap, default_query_budget_ms,
+    default_stale_window_secs,
+};
 pub mod validator;
 mod wire;
+
+pub use import::{ImportedConfig, import_config_json, parse_clash_rule};
+pub(crate) use import::{codec, provider_nodes, split_ffi_profile};
 
 use nextjson::{NsonDeserialize, NsonSerialize};
 use std::collections::HashMap;
@@ -281,6 +289,21 @@ pub struct DnsConfig {
     /// Entries the resolver's forward cache may hold.
     #[njson(default = "default_dns_cache_size", alias = "cache_size")]
     pub cache_size: usize,
+    #[njson(default = "default_query_budget_ms", alias = "query_budget_ms")]
+    pub query_budget_ms: u64,
+    #[njson(default = "default_max_ttl_cap", alias = "max_ttl_cap")]
+    pub max_ttl_cap: u32,
+    #[njson(default = "default_negative_ttl_cap", alias = "negative_ttl_cap")]
+    pub negative_ttl_cap: u32,
+    #[njson(default = "default_stale_window_secs", alias = "stale_window_secs")]
+    pub stale_window_secs: u32,
+    /// Validate forwarded answers locally, including cached data.
+    #[njson(default)]
+    pub dnssec: bool,
+    #[njson(default, alias = "dnssec_trust_anchors")]
+    pub dnssec_trust_anchors: Option<Vec<crate::dns::DnssecTrustAnchor>>,
+    #[njson(default)]
+    pub persist: Option<crate::dns::DnsPersistence>,
 }
 
 impl DnsConfig {
@@ -294,21 +317,18 @@ impl DnsConfig {
             fallback: self.fallback.clone(),
             default_nameserver: self.default_nameserver.clone(),
             policy: self.nameserver_policy.clone(),
-            // Only IP literals are usable here; a name-to-name alias is legal
-            // in this dialect but this build does not implement one. The caller
-            // warns about what it drops rather than dropping it quietly.
             hosts: self
-                .hosts
-                .iter()
-                .filter_map(|(host, address)| {
-                    address
-                        .trim()
-                        .parse::<std::net::IpAddr>()
-                        .ok()
-                        .map(|ip| (host.clone(), ip))
-                })
+                .active_hosts()
+                .map(|(name, ip)| (name.to_owned(), ip))
                 .collect(),
             cache_size: self.cache_size,
+            query_budget_ms: self.query_budget_ms,
+            max_ttl_cap: self.max_ttl_cap,
+            negative_ttl_cap: self.negative_ttl_cap,
+            stale_window_secs: self.stale_window_secs,
+            dnssec: self.dnssec,
+            dnssec_trust_anchors: self.dnssec_trust_anchors.clone(),
+            persist: self.persist.clone(),
             geoip: self.fallback_filter.geoip,
             geoip_code: self.fallback_filter.geoip_code.clone(),
             fallback_ipcidr: self.fallback_filter.ipcidr.clone(),
@@ -328,7 +348,14 @@ impl DnsConfig {
             .map_err(|error| format!("invalid fake-ip-range '{}': {error}", self.fake_ip_range))
     }
 
-    /// Look up a static host entry, folding ASCII case the way DNS does.
+    pub(crate) fn active_hosts(&self) -> impl Iterator<Item = (&str, std::net::IpAddr)> {
+        self.hosts
+            .iter()
+            .filter(|_| self.use_hosts)
+            .filter_map(|(name, value)| Some((name.as_str(), value.trim().parse().ok()?)))
+    }
+
+    /// Look up an exact configuration key. Runtime wildcard matching uses RecurseX.
     pub fn host_entry(&self, name: &str) -> Option<&str> {
         if !self.use_hosts {
             return None;
@@ -358,6 +385,13 @@ impl Default for DnsConfig {
             hosts: std::collections::HashMap::new(),
             use_hosts: true,
             cache_size: default_dns_cache_size(),
+            query_budget_ms: default_query_budget_ms(),
+            max_ttl_cap: default_max_ttl_cap(),
+            negative_ttl_cap: default_negative_ttl_cap(),
+            stale_window_secs: default_stale_window_secs(),
+            dnssec: false,
+            dnssec_trust_anchors: None,
+            persist: None,
         }
     }
 }
@@ -774,6 +808,16 @@ mod tests {
     /// have to land on the same field. A one-sided rename here
     /// silently stops the app's DNS settings from applying at all, which is
     /// the failure this test exists to prevent.
+    #[test]
+    fn disabling_hosts_excludes_static_answers_from_both_resolvers() {
+        let mut dns = DnsConfig::default();
+        dns.hosts.insert("home.test".into(), "2001:db8::1".into());
+        assert_eq!(dns.resolver_settings().hosts.len(), 1);
+        dns.use_hosts = false;
+        assert!(dns.host_entry("home.test").is_none());
+        assert!(dns.resolver_settings().hosts.is_empty());
+    }
+
     #[test]
     fn dns_keys_accept_both_spellings() {
         let kebab: DnsConfig = nextjson::from_str(

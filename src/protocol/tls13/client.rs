@@ -492,6 +492,8 @@ pub fn connect<R: Read, W: Write>(
         negotiated_alpn,
         peer_certificate: leaf_der,
         plaintext: Vec::new(),
+        consumed: 0,
+        socket: None,
         read_buf: Vec::new(),
         closed: false,
         peer_closed: false,
@@ -515,6 +517,8 @@ pub struct Tls13Stream<R, W> {
     peer_certificate: Option<Vec<u8>>,
     /// Decrypted application data not yet handed to the caller.
     plaintext: Vec<u8>,
+    consumed: usize,
+    socket: Option<crate::common::shared_socket::SharedTcpStream>,
     /// Raw socket bytes of an incomplete record.
     read_buf: Vec<u8>,
     closed: bool,
@@ -525,6 +529,14 @@ pub struct Tls13Stream<R, W> {
 }
 
 impl<R: Read, W: Write> Tls13Stream<R, W> {
+    pub(crate) fn with_socket(
+        mut self,
+        socket: crate::common::shared_socket::SharedTcpStream,
+    ) -> Self {
+        self.socket = Some(socket);
+        self
+    }
+
     /// The negotiated cipher suite.
     pub fn suite(&self) -> u16 {
         self.suite
@@ -605,78 +617,61 @@ impl<R: Read, W: Write> Tls13Stream<R, W> {
     /// Decrypt the next application-data run into `self.plaintext`.
     ///
     /// `Ok(false)` means the peer closed cleanly (`close_notify`).
-    fn fill_plaintext(&mut self) -> Result<bool> {
+    fn fill_plaintext(&mut self) -> std::io::Result<bool> {
         loop {
             if self.read_buf.len() >= 5 {
-                let (outer, len) = parse_record_header(&self.read_buf)?;
+                let (outer, len) = parse_record_header(&self.read_buf).map_err(to_io_error)?;
                 if self.read_buf.len() >= 5 + len {
-                    let body = self.read_buf[5..5 + len].to_vec();
+                    let body = &self.read_buf[5..5 + len];
+                    let opened = match outer {
+                        CONTENT_CHANGE_CIPHER_SPEC if body == [1] => None,
+                        CONTENT_APPLICATION_DATA => {
+                            Some(self.read.open(body).map_err(to_io_error)?)
+                        }
+                        other => {
+                            return Err(to_io_error(Tls13Error::Protocol(format!(
+                                "unprotected post-handshake record type {other}"
+                            ))));
+                        }
+                    };
                     self.read_buf.drain(..5 + len);
-                    match outer {
-                        CONTENT_CHANGE_CIPHER_SPEC => continue,
+                    let Some((inner, data)) = opened else {
+                        continue;
+                    };
+                    match inner {
+                        CONTENT_APPLICATION_DATA => {
+                            if !data.is_empty() {
+                                self.plaintext = data;
+                                self.consumed = 0;
+                                return Ok(true);
+                            }
+                            continue;
+                        }
                         CONTENT_HANDSHAKE => {
-                            return Err(Tls13Error::Protocol(
-                                "unprotected handshake record after the handshake".into(),
-                            ));
+                            let mut pos = 0usize;
+                            while let Some((ty, msg_body)) = take_hs_message(&data, &mut pos) {
+                                self.on_post_handshake(msg_body, ty).map_err(to_io_error)?;
+                            }
+                            continue;
                         }
                         CONTENT_ALERT => {
-                            let (level, desc) = alert_parts(&body);
+                            let (level, desc) = alert_parts(&data);
                             if desc == 0 {
                                 self.peer_closed = true;
                                 return Ok(false);
                             }
                             if level == ALERT_FATAL {
-                                return Err(Tls13Error::Alert {
+                                return Err(to_io_error(Tls13Error::Alert {
                                     level,
                                     description: desc,
-                                });
+                                }));
                             }
                             continue;
                         }
-                        CONTENT_APPLICATION_DATA => {
-                            let (inner, data) = self.read.open(&body)?;
-                            match inner {
-                                CONTENT_APPLICATION_DATA => {
-                                    if !data.is_empty() {
-                                        self.plaintext.extend_from_slice(&data);
-                                        return Ok(true);
-                                    }
-                                    continue;
-                                }
-                                CONTENT_HANDSHAKE => {
-                                    let mut pos = 0usize;
-                                    while let Some((ty, msg_body)) =
-                                        take_hs_message(&data, &mut pos)
-                                    {
-                                        self.on_post_handshake(msg_body, ty)?;
-                                    }
-                                    continue;
-                                }
-                                CONTENT_ALERT => {
-                                    let (level, desc) = alert_parts(&data);
-                                    if desc == 0 {
-                                        self.peer_closed = true;
-                                        return Ok(false);
-                                    }
-                                    if level == ALERT_FATAL {
-                                        return Err(Tls13Error::Alert {
-                                            level,
-                                            description: desc,
-                                        });
-                                    }
-                                    continue;
-                                }
-                                other => {
-                                    return Err(Tls13Error::Protocol(format!(
-                                        "invalid inner content type {other}"
-                                    )));
-                                }
-                            }
-                        }
                         other => {
-                            return Err(Tls13Error::Protocol(format!(
-                                "unexpected record type {other}"
-                            )));
+                            return Err(to_io_error(Tls13Error::Protocol(format!(
+                                "invalid inner content type {other}"
+                            ))));
                         }
                     }
                 }
@@ -689,13 +684,14 @@ impl<R: Read, W: Write> Tls13Stream<R, W> {
                         self.peer_closed = true;
                         return Ok(false);
                     }
-                    return Err(Tls13Error::Protocol(
-                        "connection closed in the middle of a record".into(),
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "connection closed in the middle of a record",
                     ));
                 }
                 Ok(n) => self.read_buf.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Tls13Error::Io(e.to_string())),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -703,17 +699,16 @@ impl<R: Read, W: Write> Tls13Stream<R, W> {
 
 impl<R: Read, W: Write> Read for Tls13Stream<R, W> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        while self.plaintext.is_empty() {
-            if self.peer_closed {
-                return Ok(0);
-            }
-            if !self.fill_plaintext().map_err(to_io_error)? {
-                return Ok(0);
-            }
+        if buf.is_empty()
+            || (self.consumed == self.plaintext.len()
+                && (self.peer_closed || !self.fill_plaintext()?))
+        {
+            return Ok(0);
         }
-        let n = core::cmp::min(buf.len(), self.plaintext.len());
-        buf[..n].copy_from_slice(&self.plaintext[..n]);
-        self.plaintext.drain(..n);
+        let remaining = &self.plaintext[self.consumed..];
+        let n = buf.len().min(remaining.len());
+        buf[..n].copy_from_slice(&remaining[..n]);
+        self.consumed += n;
         Ok(n)
     }
 }
@@ -749,6 +744,27 @@ impl<R: Read, W: Write> Write for Tls13Stream<R, W> {
 /// any socket handles the caller can move into a relay thread. Half-close goes
 /// through the caller-supplied hook.
 impl<R: Read + Send, W: Write + Send> crate::common::stream::SyncStream for Tls13Stream<R, W> {
+    #[cfg(any(unix, windows))]
+    fn poll_source(&self) -> Option<crate::common::stream::PollSource> {
+        self.socket.as_ref().map(|socket| socket.poll_source())
+    }
+
+    fn negotiated_protocol(&self) -> Option<Vec<u8>> {
+        self.negotiated_alpn().map(<[u8]>::to_vec)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
+        self.socket
+            .as_ref()
+            .map_or(Ok(()), |socket| socket.set_read_timeout(timeout))
+    }
+
+    fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
+        self.socket
+            .as_ref()
+            .map_or(Ok(()), |socket| socket.set_write_timeout(timeout))
+    }
+
     fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
         match &self.shutdown_hook {
             Some(hook) => hook(how),

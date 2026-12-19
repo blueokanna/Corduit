@@ -32,8 +32,8 @@
 //! Inbound authentication is enforced on every request **and** every
 //! `CONNECT` tunnel (CWE-306) before anything is proxied.
 
-use crate::common::listener::ConnectionListener;
-use crate::common::stream::{BoxStream, SyncStream};
+use crate::common::listener::{Accepted, ConnectionListener, Slot};
+use crate::common::stream::SyncStream;
 use crate::engine::config::InboundConfig;
 use crate::engine::connection_tracker::{
     ConnectionHandle, TrackedConnection, fill_destination_ip_in_background, global_tracker,
@@ -41,7 +41,7 @@ use crate::engine::connection_tracker::{
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::InboundAuth;
 use crate::engine::inbound::forward;
-use crate::engine::inbound::{InboundListener, bind_tcp_listener};
+use crate::engine::inbound::{InboundListener, bind_tcp_listener, sniff};
 use crate::engine::outbound::{OutboundManager, OutboundProxy, TargetAddr};
 use crate::engine::routing::{InboundContext, RouteRequest, Router};
 use courierust::courierust_body::Body;
@@ -66,9 +66,7 @@ pub(crate) const PROXY_MAX_BODY: usize = 64 * 1024 * 1024;
 pub(crate) const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(300);
 /// Budget for the first bytes of a connection (the protocol prologue).
 pub(crate) const PROXY_PROLOGUE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Upper bound on concurrently open proxy connections: every `CONNECT`
-/// tunnel occupies a thread of its own, so this bound is what keeps a herd
-/// of idle clients from exhausting the process.
+/// Includes open tunnels after their handshakes have finished.
 pub(crate) const PROXY_MAX_CONNECTIONS: usize = 2048;
 
 /// The server configuration both proxy listeners run with.
@@ -92,7 +90,7 @@ pub(crate) fn proxy_server_config() -> ServerConfig {
 /// answer a request form courierust's parser refuses, everything else is the
 /// server's business.
 pub(crate) fn serve_proxy_connection(
-    stream: TcpStream,
+    Accepted { stream, slot, .. }: Accepted,
     handler: &HttpProxyHandler,
     config: &ServerConfig,
 ) -> std::result::Result<(), String> {
@@ -104,7 +102,7 @@ pub(crate) fn serve_proxy_connection(
         Some(head_len) => {
             let _ = stream.set_read_timeout(Some(PROXY_READ_TIMEOUT));
             let _ = stream.set_write_timeout(Some(PROXY_READ_TIMEOUT));
-            serve_connect(stream, handler, head_len)
+            serve_connect(stream, slot, handler, head_len)
         }
         None => serve_connection(stream, handler, config).map_err(|e| e.to_string()),
     }
@@ -121,7 +119,7 @@ const CONNECT_PREFIX: &[u8] = b"CONNECT ";
 /// — the server engine then reads the same bytes from the start, including
 /// anything the client pipelined behind them.
 fn peek_connect_head(stream: &TcpStream) -> std::result::Result<Option<usize>, String> {
-    let mut probe = vec![0u8; PROXY_MAX_HEAD];
+    let mut probe = vec![0u8; 2048];
     let deadline = Instant::now() + PROXY_PROLOGUE_TIMEOUT;
     let mut backoff = Duration::from_millis(2);
     loop {
@@ -138,11 +136,15 @@ fn peek_connect_head(stream: &TcpStream) -> std::result::Result<Option<usize>, S
         } else if available >= CONNECT_PREFIX.len() {
             return Ok(None);
         }
-        if available == probe.len() {
+        if available == PROXY_MAX_HEAD {
             return Err("CONNECT request head exceeds the configured limit".to_string());
         }
         if Instant::now() > deadline {
             return Err("timed out waiting for the request head".to_string());
+        }
+        if available == probe.len() {
+            probe.resize((available * 2).min(PROXY_MAX_HEAD), 0);
+            continue;
         }
         // A client that trickles its prologue must not turn this into a
         // busy loop: back off to at most one poll per 50 ms.
@@ -157,6 +159,7 @@ fn peek_connect_head(stream: &TcpStream) -> std::result::Result<Option<usize>, S
 /// behind it (a TLS `ClientHello`, typically) reaches the relay untouched.
 fn serve_connect(
     mut stream: TcpStream,
+    slot: Slot,
     handler: &HttpProxyHandler,
     head_len: usize,
 ) -> std::result::Result<(), String> {
@@ -192,24 +195,39 @@ fn serve_connect(
         );
     };
 
+    drop(headers);
+    drop(head);
     let destination = host.parse::<IpAddr>().ok();
-    let outbound_tag = {
-        let decision = handler.router.route(&RouteRequest {
-            domain: destination.is_none().then_some(&host),
-            dst_ip: destination,
-            dst_port: Some(port),
-            inbound: InboundContext {
-                name: Some(handler.kind),
-                inbound_type: Some("HTTP"),
-                user: user.as_deref(),
-                port: Some(handler.listen_port),
-            },
-            ..RouteRequest::default()
-        });
-        decision.outbound
+    let inspect = destination.is_some_and(|ip| handler.router.should_sniff(ip));
+    let hint = if inspect {
+        write_head(&mut stream, StatusCode::OK, &[])?;
+        sniff::peek_name(&stream)
+    } else {
+        None
     };
+    let outbound_tag = handler
+        .router
+        .route_with_hint(
+            &RouteRequest {
+                domain: destination.is_none().then_some(&host),
+                dst_ip: destination,
+                dst_port: Some(port),
+                inbound: InboundContext {
+                    name: Some(handler.kind),
+                    inbound_type: Some("HTTP"),
+                    user: user.as_deref(),
+                    port: Some(handler.listen_port),
+                },
+                ..RouteRequest::default()
+            },
+            hint.as_deref(),
+        )
+        .outbound;
     let Some(outbound) = handler.outbound_manager.get_proxy(&outbound_tag) else {
         tracing::error!("Outbound '{outbound_tag}' not found");
+        if inspect {
+            return Ok(());
+        }
         return write_text(
             &mut stream,
             StatusCode::BAD_GATEWAY,
@@ -218,7 +236,9 @@ fn serve_connect(
     };
 
     tracing::info!("CONNECT {host}:{port} -> {outbound_tag}");
-    write_head(&mut stream, StatusCode::OK, &[])?;
+    if !inspect {
+        write_head(&mut stream, StatusCode::OK, &[])?;
+    }
 
     ConnectRelay {
         outbound,
@@ -227,7 +247,7 @@ fn serve_connect(
         port,
         kind: handler.kind,
     }
-    .relay(Box::new(stream));
+    .relay(stream, slot);
     Ok(())
 }
 
@@ -321,9 +341,7 @@ fn write_text(
         .map_err(|e| format!("failed to write the response body: {e}"))
 }
 
-/// Relay one `CONNECT` tunnel through its outbound.
-///
-/// The blocking relay is the tunnel's whole lifetime on this thread.
+/// Route one `CONNECT` tunnel and track it through the final socket close.
 struct ConnectRelay {
     outbound: Arc<dyn OutboundProxy>,
     outbound_tag: String,
@@ -333,7 +351,7 @@ struct ConnectRelay {
 }
 
 impl ConnectRelay {
-    fn relay(&self, client: BoxStream) {
+    fn relay(&self, client: TcpStream, slot: Slot) {
         let tracker = global_tracker();
         let ip = self.host.parse::<IpAddr>().ok();
         let tracked = tracker.track(TrackedConnection::new_with_ip(
@@ -351,15 +369,18 @@ impl ConnectRelay {
             fill_destination_ip_in_background(Arc::clone(&tracked), self.host.clone(), self.port);
         }
 
-        let result = self.outbound.relay_tcp_with_connection(
+        let target = match ip {
+            Some(address) => TargetAddr::new_ip((address, self.port).into()),
+            None => TargetAddr::new_domain(self.host.clone(), self.port),
+        };
+        let result = crate::engine::outbound::relay_inbound(
+            self.outbound.as_ref(),
             client,
-            match ip {
-                Some(address) => TargetAddr::new_ip((address, self.port).into()),
-                None => TargetAddr::new_domain(self.host.clone(), self.port),
-            },
-            Some(Arc::clone(&tracked)),
+            slot,
+            &target,
+            tracker,
+            tracked,
         );
-        tracker.untrack(&tracked.id);
         if let Err(e) = result {
             tracing::warn!(
                 "CONNECT relay via '{}' to {}:{} failed: {}",
@@ -583,11 +604,12 @@ impl HttpInbound {
 
         let mut server = ConnectionListener::new(listener, addr, PROXY_MAX_CONNECTIONS);
         server
-            .start("corduit-http-conn", move |stream, peer| {
+            .start_owned("corduit-http-conn", move |client| {
                 if !*ready.read() {
                     return;
                 }
-                if let Err(e) = serve_proxy_connection(stream, &handler, &server_config) {
+                let peer = client.peer;
+                if let Err(e) = serve_proxy_connection(client, &handler, &server_config) {
                     tracing::debug!("HTTP connection from {peer} ended: {e}");
                 }
             })

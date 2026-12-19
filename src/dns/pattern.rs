@@ -1,7 +1,6 @@
 //! Domain-rule pattern matching, on the string side.
 //!
-//! A profile may write a domain rule in any of several spellings that all mean
-//! "this name and everything under it":
+//! Plain `fake-ip-filter` suffixes match the domain and all its subdomains.
 //!
 //! | Written | Means |
 //! |---|---|
@@ -10,27 +9,17 @@
 //! | `.example.com` | the same, in the leading-dot spelling |
 //! | `example.com` | the same, written bare |
 //!
-//! # Why this exists next to RecurseX's matcher
-//!
-//! RecurseX has the canonical implementation of that rule
-//! ([`recurse_x::pattern::DomainPattern`]), and the resolver's own routing uses
-//! it. It matches against a parsed [`recurse_x::Name`], which is the right
-//! currency on a path that already holds one.
-//!
-//! The client-facing responder is not that path. It is handed a name that came
-//! out of a query it has already parsed, and it matches it against a
-//! profile-supplied filter on **every intercepted packet**. Building a `Name`
-//! there — a bounds-checked parse and a heap allocation — to reach a matcher
-//! whose answer is a comparison of two byte slices would be paying for
-//! structure it does not need.
-//!
-//! So this is the string side of the same rule, and it is one function in one
-//! place rather than a copy per caller. Both spellings are pinned by tests, and
-//! [`crate::dns::engine_resolver`] and the netstack's responder read the same
-//! definition — which is the point: a rule with two definitions is a rule that
-//! will eventually have two behaviours.
+//! Bare suffixes retain Corduit's `fake-ip-filter` semantics. RecurseX
+//! [`recurse_x::pattern::DomainPattern`] treats bare names as exact in
+//! `hosts` and `nameserver-policy`. TUN uses the parsed wire name for those
+//! matches and for embedded wildcard labels.
 
-/// Normalize a `nameserver-policy` key to its bare suffix.
+/// Keep the same order for equally specific RecurseX pins in both resolvers.
+pub(crate) fn host_key(pattern: &str) -> String {
+    pattern.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Normalize a simple `fake-ip-filter` entry to its bare suffix.
 ///
 /// `"+.Example.COM."` and `"*.example.com"` and `".example.com"` all become
 /// `"example.com"`, which is what [`suffix_matches`] compares against.
@@ -80,6 +69,46 @@ pub fn suffix_matches(host: &str, suffix: &str) -> bool {
         }
     }
     false
+}
+
+pub(crate) const LOCAL_HOSTNAME_SUFFIXES: [&str; 5] =
+    ["localhost", "lan", "local", "localdomain", "home.arpa"];
+
+/// RFC 6761 section 6.3 reserves the entire localhost namespace for loopback.
+pub(crate) fn localhost_addresses(host: &str) -> Option<[std::net::IpAddr; 2]> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    (suffix_matches(host, "localhost") && is_hostname(host.strip_suffix('.').unwrap_or(host)))
+        .then(|| [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()])
+}
+
+/// Hostnames reserved for local use, including single-label machine names.
+pub(crate) fn is_local_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let local = if host.contains('.') {
+        any_suffix_matches(host, LOCAL_HOSTNAME_SUFFIXES)
+    } else {
+        // Some system resolvers accept bare integers or hex as IPv4 literals.
+        host.bytes().any(|byte| byte.is_ascii_alphabetic())
+            && !host
+                .strip_prefix("0x")
+                .or_else(|| host.strip_prefix("0X"))
+                .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    };
+    local && is_hostname(host)
+}
+
+/// Check DNS hostname syntax after removing an optional trailing root dot.
+pub(crate) fn is_hostname(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 /// Whether `host` matches any of `suffixes`, each already normalized.

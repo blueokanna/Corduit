@@ -1,5 +1,5 @@
-//! Run on Android to exercise the actual socket creation and protection path.
-#![cfg(all(feature = "std", target_os = "android"))]
+//! Exercise the actual mobile TCP and UDP protection path without changing routes.
+#![cfg(all(feature = "std", any(target_os = "android", target_env = "ohos")))]
 
 use corduit::{common::socket, netstack};
 use std::io::ErrorKind;
@@ -13,7 +13,7 @@ struct ResetVpnState;
 
 impl Drop for ResetVpnState {
     fn drop(&mut self) {
-        netstack::clear_android_vpn_fd();
+        corduit::api::clear_vpn_fd();
         netstack::clear_protect_callback();
     }
 }
@@ -24,7 +24,7 @@ fn tcp_and_udp_require_protection_while_vpn_is_active() {
     // is needed. This test owns it until the state has been cleared.
     let marker = UdpSocket::bind("127.0.0.1:0").unwrap();
     let _reset = ResetVpnState;
-    netstack::set_android_vpn_fd(marker.as_raw_fd());
+    corduit::api::set_vpn_fd(marker.as_raw_fd());
     netstack::clear_protect_callback();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -73,5 +73,25 @@ fn tcp_and_udp_require_protection_while_vpn_is_active() {
         generation
     );
     assert_denied();
-    netstack::clear_android_vpn_fd();
+    #[cfg(target_env = "ohos")]
+    {
+        let generation = courierust::courierust_net::outbound::generation();
+        netstack::set_ohos_process_protected(true);
+        assert_ne!(
+            courierust::courierust_net::outbound::generation(),
+            generation
+        );
+        let _socket = socket::udp_bind_for(bind, timeout, Some(destination.ip())).unwrap();
+        let replacement = marker.try_clone().unwrap();
+        let generation = courierust::courierust_net::outbound::generation();
+        corduit::api::set_vpn_fd(replacement.as_raw_fd());
+        assert_ne!(
+            courierust::courierust_net::outbound::generation(),
+            generation
+        );
+        assert_denied();
+        netstack::set_ohos_process_protected(true);
+        corduit::api::clear_vpn_fd();
+        assert!(!netstack::is_ohos_process_protected());
+    }
 }

@@ -1,11 +1,20 @@
 //! Main TCP/IP stack coordinator
 
+mod relay;
+mod tcp_dns;
+mod tcp_open;
+pub(super) mod tcp_relay;
+
 use crate::common::LogThrottle;
+use crate::engine::inbound::sniff::{self, Probe};
+use crate::engine::inbound::tun_tcp_hint::TunTcpHint;
 use crate::netstack::packet_queue::PacketSender;
 use crate::netstack::solidtcp::device::DeviceConfig;
-use crate::netstack::solidtcp::dns::{ClientDnsSettings, DnsHandler, DnsVerdict, FakeIpPool};
+use crate::netstack::solidtcp::dns::{
+    ClientDnsMode, ClientDnsSettings, DnsHandler, DnsVerdict, FakeIpPool, Transport,
+};
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
-use crate::netstack::solidtcp::nat::{NatConfig, NatTable};
+use crate::netstack::solidtcp::nat::{NatConfig, NatKey, NatTable};
 use crate::netstack::solidtcp::packet::{
     ParsedPacket, TcpFlags, TcpInfo, TransportInfo, build_tcp, build_udp, parse_packet,
 };
@@ -14,45 +23,25 @@ use crate::netstack::solidtcp::tcp::{
     MAX_RECV_WINDOW, TcpAction, TcpConfig, TcpConnection, TcpManager,
 };
 use crate::netstack::solidtcp::udp::{UdpConfig, UdpManager};
+#[cfg(test)]
 use bytes::BytesMut;
 use parking_lot::{Mutex, RwLock};
 use smoltcp::wire::IpProtocol;
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket as StdUdpSocket,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROXY_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// Adjust polling without discarding a response when both socket halves close.
-fn update_proxy_read_timeout(
-    stream: &TcpStream,
-    current: &mut Option<Duration>,
-    desired: Option<Duration>,
-) -> io::Result<()> {
-    if *current != desired {
-        match stream.set_read_timeout(desired) {
-            Ok(()) => *current = desired,
-            #[cfg(target_vendor = "apple")]
-            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-/// Ceiling on tunnel connections the stack will dial and hold at once.
-///
-/// One thread pair per proxied flow is the design, so a SYN flood — or an app
-/// opening connections faster than the proxy retires them — has to hit a wall
-/// inside the stack instead of the OS thread limit, which is a system-wide
-/// failure rather than a local one.
+/// Includes both pending SOCKS negotiations and established streams.
 const MAX_TUN_PROXY_CONNECTIONS: usize = 2048;
 static TUN_PROXY_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -92,43 +81,31 @@ impl Drop for ProxySlot {
 /// flow that is already gone.
 const UDP_ASSOCIATION_IDLE: Duration = Duration::from_secs(120);
 
-/// Bound on a single datagram hand-off to the relay socket.
-const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Associations opened between sweeps of the table.
-const UDP_ASSOCIATION_SWEEP_EVERY: u64 = 256;
-
-/// A live SOCKS5 UDP association.
-///
-/// A `UDP ASSOCIATE` relays to any destination — every datagram carries its
-/// own target — so one association can serve a whole flow. That is the point
-/// of holding one: the path this replaced opened a TCP connection, ran the
-/// handshake and spawned three threads for *each datagram*, which made QUIC
-/// traffic create and destroy threads faster than anything else in the stack.
 struct UdpAssociation {
-    relay_addr: SocketAddr,
     socket: StdUdpSocket,
-    _control: TcpStream,
-    alive: Arc<AtomicBool>,
+    control: TcpStream,
+}
+
+impl Drop for UdpAssociation {
+    fn drop(&mut self) {
+        let _ = self.control.shutdown(Shutdown::Both);
+    }
 }
 
 impl UdpAssociation {
-    fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
-    }
-
-    /// Frame one datagram for the relay and hand it to the socket.
-    fn send(
-        &self,
-        src_addr: SocketAddr,
+    fn frame(
         dst_addr: SocketAddr,
         domain: Option<&str>,
         payload: &[u8],
-    ) -> Result<()> {
-        let mut framed = Vec::with_capacity(payload.len() + 262);
+    ) -> crate::common::datagram::Frame {
+        let domain = domain.filter(|name| name.len() <= u8::MAX as usize);
+        let header = domain.map_or(if dst_addr.is_ipv4() { 10 } else { 22 }, |name| {
+            7 + name.len()
+        });
+        let mut framed = crate::common::datagram::Frame::with_capacity(payload.len() + header);
         framed.extend_from_slice(&[0x00, 0x00, 0x00]);
 
-        match domain.filter(|domain| domain.len() <= u8::MAX as usize) {
+        match domain {
             Some(domain) => {
                 framed.push(0x03);
                 framed.push(domain.len() as u8);
@@ -148,16 +125,13 @@ impl UdpAssociation {
         framed.extend_from_slice(&dst_addr.port().to_be_bytes());
         framed.extend_from_slice(payload);
 
-        self.socket
-            .send_to(&framed, self.relay_addr)
-            .map_err(|e| SolidTcpError::ProxyError(format!("UDP send failed: {}", e)))?;
+        framed
+    }
 
-        debug!(
-            "UDP forwarded: {} -> {} ({} bytes)",
-            src_addr,
-            dst_addr,
-            payload.len()
-        );
+    fn send(&self, frame: &[u8]) -> Result<()> {
+        if self.socket.send(frame)? != frame.len() {
+            return Err(SolidTcpError::UdpError("Partial UDP datagram write".into()));
+        }
         Ok(())
     }
 }
@@ -167,86 +141,18 @@ impl UdpAssociation {
 /// `None` when the datagram is too short or carries an address type the relay
 /// cannot have produced.
 fn socks5_udp_header_len(datagram: &[u8]) -> Option<usize> {
-    match *datagram.get(3)? {
-        0x01 => Some(10),
-        0x03 => Some(7 + *datagram.get(4)? as usize),
-        0x04 => Some(22),
-        _ => None,
+    if datagram.get(..3)? != [0, 0, 0] {
+        return None;
     }
+    let header = match *datagram.get(3)? {
+        0x01 => 10,
+        0x03 => 7 + usize::from(std::num::NonZeroU8::new(*datagram.get(4)?)?.get()),
+        0x04 => 22,
+        _ => return None,
+    };
+    (datagram.len() >= header).then_some(header)
 }
 
-/// Read replies from an association's relay socket and hand them to the TUN.
-///
-/// One thread per flow rather than one per datagram. It ends when the flow has
-/// been quiet for [`UDP_ASSOCIATION_IDLE`] or the relay fails, and it closes
-/// the control connection on the way out so the server drops its half of the
-/// association immediately.
-fn pump_udp_replies(
-    socket: StdUdpSocket,
-    control: TcpStream,
-    client: SocketAddr,
-    remote: SocketAddr,
-    tun_tx: Option<PacketSender>,
-    stats: Arc<StackStats>,
-    alive: Arc<AtomicBool>,
-) {
-    let mut buf = vec![0u8; 65535];
-
-    loop {
-        match socket.recv_from(&mut buf) {
-            Ok((n, _)) => {
-                let Some(header_len) = socks5_udp_header_len(&buf[..n]) else {
-                    debug!("UDP reply with an unusable header ({} bytes)", n);
-                    continue;
-                };
-                if n <= header_len {
-                    continue;
-                }
-                let Some(ref tx) = tun_tx else {
-                    continue;
-                };
-
-                let packet = match build_udp(
-                    remote.ip(),
-                    client.ip(),
-                    remote.port(),
-                    client.port(),
-                    &buf[header_len..n],
-                ) {
-                    Ok(packet) => packet,
-                    Err(e) => {
-                        debug!("UDP reply dropped: {} -> {}: {}", remote, client, e);
-                        continue;
-                    }
-                };
-                stats.record_sent(packet.len());
-                if tx.send(BytesMut::from(&packet[..])).is_err() {
-                    break;
-                }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                debug!("UDP association {client} -> {remote} went idle");
-                break;
-            }
-            Err(e) if is_transient(&e) => continue,
-            Err(e) => {
-                debug!("UDP relay recv error {client} -> {remote}: {e}");
-                break;
-            }
-        }
-    }
-
-    alive.store(false, Ordering::Release);
-    // Closing the control connection is what makes the server drop its half of
-    // the association — including the thread serving it — instead of holding it
-    // until the listener stops.
-    let _ = control.shutdown(Shutdown::Both);
-}
 const PROXY_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const FAKE_IP_MISS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -262,18 +168,6 @@ fn is_transient(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-    )
-}
-
-/// Whether the peer is simply gone. Relays end quietly on these instead of
-/// warning, because browsers abort half of their connections on purpose.
-fn is_peer_gone(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::UnexpectedEof
     )
 }
 
@@ -357,7 +251,7 @@ impl Default for StackConfig {
             proxy_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7890),
             proxy_credentials: None,
             dns_intercept: true,
-            cleanup_interval: Duration::from_secs(30),
+            cleanup_interval: Duration::from_secs(5),
         }
     }
 }
@@ -444,27 +338,58 @@ pub struct SolidStack {
     running: Arc<AtomicBool>,
     tun_tx: Option<PacketSender>,
     fake_ip_miss_log: Arc<LogThrottle>,
-    udp_associations: Mutex<HashMap<(SocketAddr, SocketAddr), Arc<UdpAssociation>>>,
-    udp_associations_opened: AtomicU64,
+    udp_relays: relay::Relays,
+    tcp_dns: tcp_dns::Workers,
+    tcp_dialers: tcp_open::Dialers,
+    tcp_relays: Arc<tcp_relay::Pool>,
+    lifecycle: Mutex<()>,
+}
+
+impl Drop for SolidStack {
+    fn drop(&mut self) {
+        if self.is_running() {
+            self.stop();
+        }
+    }
 }
 
 impl SolidStack {
-    pub fn new(config: StackConfig) -> Self {
+    pub fn new(mut config: StackConfig) -> Self {
+        // Reserve enough header space for IPv6 as well as IPv4 on the same interface.
+        let mtu_mss = config
+            .device
+            .mtu
+            .saturating_sub(60)
+            .clamp(1, usize::from(u16::MAX));
+        config.tcp.mss = config.tcp.mss.min(mtu_mss as u16);
         let fake_ip_pool = Arc::new(FakeIpPool::with_config(config.dns.fake_ip.clone()));
-        let dns_handler = Arc::new(DnsHandler::new(fake_ip_pool.clone(), &config.dns));
+        let dns_handler = Arc::new(DnsHandler::from_owned(
+            Arc::clone(&fake_ip_pool),
+            std::mem::take(&mut config.dns),
+        ));
 
+        let stats = Arc::new(StackStats::new());
         Self {
-            tcp_manager: Arc::new(TcpManager::with_config(config.tcp.clone())),
-            udp_manager: Arc::new(UdpManager::with_config(config.udp.clone())),
+            tcp_manager: Arc::new(TcpManager::with_stats(
+                config.tcp.clone(),
+                Arc::clone(&stats),
+            )),
+            udp_manager: Arc::new(UdpManager::with_stats(
+                config.udp.clone(),
+                Arc::clone(&stats),
+            )),
             nat_table: Arc::new(NatTable::with_config(config.nat.clone())),
             fake_ip_pool,
             dns_handler,
-            stats: Arc::new(StackStats::new()),
+            stats,
             running: Arc::new(AtomicBool::new(false)),
             tun_tx: None,
             fake_ip_miss_log: Arc::new(LogThrottle::new(FAKE_IP_MISS_LOG_INTERVAL)),
-            udp_associations: Mutex::new(HashMap::new()),
-            udp_associations_opened: AtomicU64::new(0),
+            udp_relays: relay::Relays::default(),
+            tcp_dns: tcp_dns::Workers::default(),
+            tcp_dialers: tcp_open::Dialers::default(),
+            tcp_relays: Arc::default(),
+            lifecycle: Mutex::new(()),
             config,
         }
     }
@@ -484,20 +409,25 @@ impl SolidStack {
     }
 
     pub fn start(&self) {
-        self.running.store(true, Ordering::Relaxed);
+        let _guard = self.lifecycle.lock();
+        self.running.store(true, Ordering::Release);
         info!("SolidStack started");
     }
 
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
-        self.tcp_manager.cleanup();
-        self.udp_manager.cleanup();
+        let _guard = self.lifecycle.lock();
+        self.running.store(false, Ordering::Release);
+        self.tcp_manager.abort_all();
+        self.tcp_dialers.stop();
+        self.tcp_relays.stop();
+        self.udp_relays.stop();
+        self.udp_manager.close_all();
         self.nat_table.clear();
         info!("SolidStack stopped");
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        self.running.load(Ordering::Acquire)
     }
     pub fn stats(&self) -> &Arc<StackStats> {
         &self.stats
@@ -533,9 +463,19 @@ impl SolidStack {
             return Ok(());
         }
 
-        self.stats.record_received(packet.len());
+        self.process_decoded(packet, parse_packet(packet))
+    }
 
-        let parsed = match parse_packet(packet) {
+    pub(crate) fn process_decoded(
+        &self,
+        packet: &[u8],
+        parsed: Result<ParsedPacket>,
+    ) -> Result<()> {
+        if !self.is_running() {
+            return Ok(());
+        }
+        self.stats.record_received(packet.len());
+        let parsed = match parsed {
             Ok(p) => p,
             Err(e) => {
                 self.stats.record_parse_error();
@@ -582,37 +522,10 @@ impl SolidStack {
             SolidTcpError::InvalidPacket("Missing destination address".to_string())
         })?;
 
-        let ip_header_len = parsed.payload_offset;
-        let tcp_data_offset = if ip_header_len + 12 < raw.len() {
-            ((raw[ip_header_len + 12] >> 4) as usize) * 4
-        } else {
-            20
-        };
-
-        let payload_start = ip_header_len + tcp_data_offset;
-        // The IPv6 payload-length field sits at bytes 4..6 (bytes 2..4 are
-        // the flow label) and excludes the fixed 40-byte header.
-        let ip_total_len = match parsed.version {
-            smoltcp::wire::IpVersion::Ipv4 if raw.len() >= 4 => {
-                u16::from_be_bytes([raw[2], raw[3]]) as usize
-            }
-            smoltcp::wire::IpVersion::Ipv6 if raw.len() >= 6 => {
-                let payload_len = u16::from_be_bytes([raw[4], raw[5]]) as usize;
-                if payload_len == 0 {
-                    raw.len()
-                } else {
-                    payload_len + 40
-                }
-            }
-            _ => raw.len(),
-        };
-
-        let payload_end = ip_total_len.min(raw.len());
-        let payload = if payload_start < payload_end {
-            &raw[payload_start..payload_end]
-        } else {
-            &[]
-        };
+        let end = parsed.payload_offset + parsed.payload_len;
+        let payload = raw
+            .get(end - tcp_info.payload_len..end)
+            .ok_or_else(|| SolidTcpError::InvalidPacket("Truncated TCP payload".into()))?;
 
         debug!(
             "TCP: {} -> {} flags={:?} seq={} ack={} payload_len={}",
@@ -685,19 +598,19 @@ impl SolidStack {
             return Ok(());
         }
 
+        // The configured DNS endpoint may itself be a reserved address in the pool.
+        let local_dns =
+            self.config.dns_intercept && self.dns_handler.intercepts(Transport::Tcp, dst_addr);
         let fake_ip = match dst_addr.ip() {
-            IpAddr::V4(ip) if self.fake_ip_pool.is_fake_ip(ip) => Some(ip),
+            IpAddr::V4(ip) if !local_dns && self.fake_ip_pool.is_fake_ip(ip) => Some(ip),
             _ => None,
         };
-        let domain = fake_ip
-            .and_then(|ip| self.fake_ip_pool.lookup(ip))
-            .or_else(|| {
-                if fake_ip.is_none() {
-                    self.dns_handler.observed_domain(dst_addr.ip())
-                } else {
-                    None
-                }
-            });
+        let domain = fake_ip.and_then(|ip| self.fake_ip_pool.lookup(ip));
+        let observed_domain = if !local_dns && fake_ip.is_none() {
+            self.dns_handler.observed_domain(dst_addr.ip())
+        } else {
+            None
+        };
 
         debug!(
             "TCP SYN: {} -> {} (domain: {:?}, is_fake_ip: {})",
@@ -707,7 +620,10 @@ impl SolidStack {
             fake_ip.is_some()
         );
 
-        if let (Some(ip), None) = (fake_ip, &domain) {
+        let recover_fake_ip = domain.is_none()
+            && self.dns_handler.mode() == ClientDnsMode::FakeIp
+            && fake_ip.is_some_and(|ip| self.fake_ip_pool.is_allocatable(ip));
+        if let (Some(ip), None, false) = (fake_ip, &domain, recover_fake_ip) {
             if let Some(suppressed) = self.fake_ip_miss_log.admit() {
                 warn!(
                     address = %ip,
@@ -748,11 +664,16 @@ impl SolidStack {
             return Ok(());
         };
 
-        let conn = self
-            .tcp_manager
-            .handle_syn(src_addr, dst_addr, tcp_info, domain.clone())?;
-        self.stats.record_tcp_connection();
-
+        let _lifecycle = self.lifecycle.lock();
+        if !self.is_running() {
+            return Err(SolidTcpError::DeviceNotReady);
+        }
+        let (conn, created) = self.tcp_manager.open_on_syn(
+            src_addr,
+            dst_addr,
+            tcp_info,
+            domain.as_ref().or(observed_domain.as_ref()).cloned(),
+        );
         let (our_seq, their_seq, mss, window) = {
             let conn = conn.read();
             (
@@ -769,7 +690,8 @@ impl SolidStack {
             domain.as_ref().unwrap_or(&dst_addr.to_string())
         );
 
-        self.send_tcp_packet(
+        let started = Instant::now();
+        if let Err(error) = self.send_tcp_packet(
             dst_addr,
             src_addr,
             our_seq,
@@ -778,25 +700,36 @@ impl SolidStack {
             window,
             &[],
             Some(mss),
-        )?;
+        ) {
+            if created {
+                self.tcp_manager
+                    .remove_if_current(NatKey::new(src_addr, dst_addr), &conn);
+            }
+            return Err(error);
+        }
+        if !created {
+            return Ok(());
+        }
 
-        let stack = self.clone_for_proxy();
-        let conn_clone = conn.clone();
-
-        if let Err(e) = std::thread::Builder::new()
-            .name("tun-proxy-tcp".into())
-            .spawn(move || {
-                if let Err(e) =
-                    stack.establish_proxy_connection(src_addr, dst_addr, domain, conn_clone, slot)
-                {
-                    warn!(
-                        "Proxy connection failed: {} -> {}: {}",
-                        src_addr, dst_addr, e
-                    );
-                }
-            })
-        {
-            warn!("Failed to spawn proxy connection thread: {}", e);
+        let submitted = if local_dns {
+            self.tcp_dns.start(self, Arc::clone(&conn), slot)
+        } else {
+            self.tcp_dialers.submit(
+                self,
+                tcp_open::Job {
+                    conn: Arc::clone(&conn),
+                    domain,
+                    observed: observed_domain,
+                    recover: recover_fake_ip,
+                    started,
+                    slot,
+                },
+            )
+        };
+        if let Err(error) = submitted {
+            self.clone_for_proxy().reset_tcp_flow(&conn);
+            self.stats.record_dropped();
+            debug!(%error, "TUN TCP handshake admission failed");
         }
 
         Ok(())
@@ -811,44 +744,6 @@ impl SolidStack {
             stats: self.stats.clone(),
             running: self.running.clone(),
         }
-    }
-
-    /// The association serving `src_addr -> dst_addr`, created on first use.
-    ///
-    /// A datagram for a flow that already has a live association costs one map
-    /// lookup and a `send_to`; everything else — a new flow, or one whose
-    /// association has since gone idle — builds a fresh one.
-    fn udp_association(
-        &self,
-        src_addr: SocketAddr,
-        dst_addr: SocketAddr,
-    ) -> Result<Arc<UdpAssociation>> {
-        let key = (src_addr, dst_addr);
-
-        {
-            let table = self.udp_associations.lock();
-            if let Some(existing) = table.get(&key)
-                && existing.is_alive()
-            {
-                return Ok(Arc::clone(existing));
-            }
-        }
-
-        let association = Arc::new(
-            self.clone_for_proxy()
-                .open_udp_association(src_addr, dst_addr)?,
-        );
-
-        let mut table = self.udp_associations.lock();
-        let replaced = table.insert(key, Arc::clone(&association));
-        let opened = self.udp_associations_opened.fetch_add(1, Ordering::Relaxed);
-        if opened.is_multiple_of(UDP_ASSOCIATION_SWEEP_EVERY) {
-            table.retain(|_, entry| entry.is_alive());
-        }
-        drop(table);
-        drop(replaced);
-
-        Ok(association)
     }
 
     fn execute_tcp_action(
@@ -914,6 +809,12 @@ impl SolidStack {
             }
             TcpAction::SendRst => {
                 let seq = conn.read().snd_nxt();
+                if !self
+                    .tcp_manager
+                    .discard_if_current(NatKey::new(src_addr, dst_addr), conn)
+                {
+                    return Ok(());
+                }
                 self.send_tcp_packet(
                     dst_addr,
                     src_addr,
@@ -929,9 +830,12 @@ impl SolidStack {
                 debug!("TCP connection established: {} -> {}", src_addr, dst_addr);
             }
             TcpAction::Close => {
-                self.tcp_manager.remove_connection(src_addr, dst_addr);
-                self.stats.record_tcp_closed();
-                debug!("TCP connection closed: {} -> {}", src_addr, dst_addr);
+                if self
+                    .tcp_manager
+                    .discard_if_current(NatKey::new(src_addr, dst_addr), conn)
+                {
+                    debug!("TCP connection closed: {} -> {}", src_addr, dst_addr);
+                }
             }
             TcpAction::SendData(data) => {
                 let (seq, ack, window) = {
@@ -958,6 +862,16 @@ impl SolidStack {
         Ok(())
     }
 
+    /// Only UDP datagrams may be sent to independent VPN DNS workers. TCP needs
+    /// the connection's ordered receive buffer before any DNS parsing can occur.
+    pub(crate) fn intercepts_udp_dns(&self, parsed: &ParsedPacket) -> bool {
+        self.config.dns_intercept
+            && matches!(parsed.transport, TransportInfo::Udp(_))
+            && parsed
+                .dst_socket()
+                .is_some_and(|dst| self.dns_handler.intercepts(Transport::Udp, dst))
+    }
+
     fn handle_udp_packet(&self, parsed: &ParsedPacket, raw: &[u8]) -> Result<()> {
         let udp_info = match &parsed.transport {
             TransportInfo::Udp(info) => info,
@@ -972,10 +886,8 @@ impl SolidStack {
         })?;
 
         let payload_start = parsed.payload_offset + 8;
-        let payload = if udp_info.payload_len > 0 && payload_start < raw.len() {
-            &raw[payload_start..raw.len().min(payload_start + udp_info.payload_len)]
-        } else {
-            return Ok(());
+        let Some(payload) = raw.get(payload_start..payload_start + udp_info.payload_len) else {
+            return Err(SolidTcpError::InvalidPacket("Truncated UDP payload".into()));
         };
 
         debug!(
@@ -985,7 +897,7 @@ impl SolidStack {
             payload.len()
         );
 
-        if dst_addr.port() == 53 && self.config.dns_intercept {
+        if self.intercepts_udp_dns(parsed) {
             debug!(
                 "DNS query intercepted: {} -> {} ({} bytes)",
                 src_addr,
@@ -1070,7 +982,7 @@ impl SolidStack {
     ) -> Result<()> {
         let domain = match dst_addr.ip() {
             IpAddr::V4(ip) if self.fake_ip_pool.is_fake_ip(ip) => {
-                match self.fake_ip_pool.lookup(ip) {
+                match self.fake_ip_pool.lookup_shared(ip) {
                     Some(domain) => Some(domain),
                     None => {
                         if let Some(suppressed) = self.fake_ip_miss_log.admit() {
@@ -1085,7 +997,7 @@ impl SolidStack {
                     }
                 }
             }
-            _ => self.dns_handler.observed_domain(dst_addr.ip()),
+            _ => self.dns_handler.observed_shared(dst_addr.ip()),
         };
 
         debug!(
@@ -1096,23 +1008,11 @@ impl SolidStack {
             domain
         );
 
-        let _session =
-            self.udp_manager
-                .get_or_create_session(src_addr, dst_addr, domain.clone())?;
-        self.udp_manager
-            .record_sent(src_addr, dst_addr, payload.len());
-
-        match self.udp_association(src_addr, dst_addr) {
-            Ok(association) => {
-                if let Err(e) = association.send(src_addr, dst_addr, domain.as_deref(), payload) {
-                    debug!("UDP send error: {} -> {}: {}", src_addr, dst_addr, e);
-                }
-            }
-            Err(e) => {
-                debug!("UDP association error: {} -> {}: {}", src_addr, dst_addr, e);
-            }
+        let key = NatKey::new(src_addr, dst_addr);
+        if let Err(error) = self.udp_relays.submit(self, key, domain, payload) {
+            self.stats.record_dropped();
+            debug!(%error, %src_addr, %dst_addr, "UDP forwarding failed");
         }
-
         Ok(())
     }
 
@@ -1146,7 +1046,7 @@ impl SolidStack {
 
         self.stats.record_sent(packet.len());
         tun_tx
-            .send(BytesMut::from(&packet[..]))
+            .send_owned(packet)
             .map_err(|_| SolidTcpError::ChannelClosed)?;
 
         Ok(())
@@ -1182,7 +1082,7 @@ impl SolidStack {
 
         self.stats.record_sent(packet.len());
 
-        match tun_tx.send(BytesMut::from(&packet[..])) {
+        match tun_tx.send_owned(packet) {
             Ok(()) => Ok(()),
             Err(e) => {
                 warn!("Failed to send UDP packet to TUN: {}", e);
@@ -1195,7 +1095,10 @@ impl SolidStack {
         let interval = self.config.cleanup_interval;
 
         while self.is_running() {
-            std::thread::sleep(interval);
+            std::thread::park_timeout(interval);
+            if !self.is_running() {
+                break;
+            }
             self.tcp_manager.cleanup();
             self.udp_manager.cleanup();
             self.nat_table.cleanup();
@@ -1204,6 +1107,81 @@ impl SolidStack {
     }
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    windows,
+    test
+))]
+pub(crate) fn verify_socks_inbound(
+    addr: SocketAddr,
+    credentials: Option<&(String, String)>,
+) -> Result<()> {
+    let timeout = Duration::from_secs(2);
+    let stream = TcpStream::connect_timeout(&addr, timeout)?;
+    let active = AtomicBool::new(true);
+    let mut socket = Handshake::new(&stream, &active, timeout)?;
+    StackProxy::socks5_negotiate_auth(&mut socket, credentials)
+}
+
+/// Keep partial replies across socket timeouts and enforce one deadline for the handshake.
+struct Handshake<'a> {
+    socket: &'a TcpStream,
+    running: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl<'a> Handshake<'a> {
+    fn new(socket: &'a TcpStream, running: &'a AtomicBool, timeout: Duration) -> io::Result<Self> {
+        socket.set_read_timeout(Some(PROXY_POLL_TIMEOUT))?;
+        socket.set_write_timeout(Some(PROXY_POLL_TIMEOUT.min(timeout)))?;
+        Ok(Self {
+            socket,
+            running,
+            deadline: Instant::now() + timeout,
+        })
+    }
+    fn check(&self) -> io::Result<()> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        if Instant::now() >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
+
+impl Read for Handshake<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            self.check()?;
+            match self.socket.read(buf) {
+                Err(error) if is_transient(&error) => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Write for Handshake<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            self.check()?;
+            match self.socket.write(buf) {
+                Err(error) if is_transient(&error) => continue,
+                result => return result,
+            }
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+#[derive(Clone)]
 struct StackProxy {
     proxy_addr: SocketAddr,
     proxy_credentials: Option<(String, String)>,
@@ -1214,18 +1192,14 @@ struct StackProxy {
 }
 
 impl StackProxy {
-    /// Negotiate the SOCKS5 method (RFC 1928) and, when the inbound asks for
-    /// it, the username/password sub-negotiation (RFC 1929).
-    ///
-    /// Offering user/pass when nothing is configured changes nothing: the
-    /// server simply selects NO-AUTH. The reverse — offering only NO-AUTH to
-    /// a server that requires credentials — is the failure this avoids.
+    /// Offer exactly the configured method so preflight cannot accept an
+    /// unauthenticated listener when the profile requires RFC 1929.
     fn socks5_negotiate_auth(
-        stream: &mut TcpStream,
+        stream: &mut Handshake<'_>,
         credentials: Option<&(String, String)>,
     ) -> Result<()> {
         let greeting: &[u8] = if credentials.is_some() {
-            &[0x05, 0x02, 0x00, 0x02]
+            &[0x05, 0x01, 0x02]
         } else {
             &[0x05, 0x01, 0x00]
         };
@@ -1241,7 +1215,7 @@ impl StackProxy {
             return Err(SolidTcpError::ProxyAuthFailed);
         }
         match response[1] {
-            0x00 => Ok(()),
+            0x00 if credentials.is_none() => Ok(()),
             0x02 => {
                 let (user, pass) = credentials.ok_or(SolidTcpError::ProxyAuthFailed)?;
                 if user.len() > 255 || pass.len() > 255 {
@@ -1266,62 +1240,14 @@ impl StackProxy {
             _ => Err(SolidTcpError::ProxyAuthFailed),
         }
     }
-    /// Write the entire buffer to the shared TCP stream, looping on partial
-    /// writes. `Write` is implemented for `&TcpStream`, so the same stream
-    /// can be shared between the reader and writer threads.
-    ///
-    /// Transient errors (an expired write timeout, `EINTR`) are retried instead
-    /// of failing the connection — a peer that is merely slow to drain its
-    /// socket is not a broken peer. Only when no byte at all has been accepted
-    /// for [`PROXY_WRITE_STALL_TIMEOUT`] does the write give up.
-    fn write_all_sync(mut stream: &TcpStream, mut data: &[u8]) -> io::Result<()> {
-        let mut stalled_since: Option<Instant> = None;
-        while !data.is_empty() {
-            match stream.write(data) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "failed to write whole buffer",
-                    ));
-                }
-                Ok(n) => {
-                    data = &data[n..];
-                    stalled_since = None;
-                }
-                Err(e) if is_transient(&e) => {
-                    let since = *stalled_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= PROXY_WRITE_STALL_TIMEOUT {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "peer stopped reading",
-                        ));
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
 
-    /// Open a fresh `UDP ASSOCIATE` and start the reply pump for it.
-    ///
-    /// Callers go through `SolidStack::udp_association`, which is what keeps
-    /// one association per flow instead of one per datagram.
     fn open_udp_association(
         &self,
-        src_addr: SocketAddr,
-        dst_addr: SocketAddr,
+        control: TcpStream,
+        active: &AtomicBool,
+        timeout: Duration,
     ) -> Result<UdpAssociation> {
-        // Connect to the proxy and perform the SOCKS5 UDP ASSOCIATE handshake.
-        let tcp_stream = crate::common::socket::connect(&self.proxy_addr, PROXY_HANDSHAKE_TIMEOUT)
-            .map_err(|e| {
-                SolidTcpError::ProxyError(format!("UDP associate connect failed: {}", e))
-            })?;
-
-        let mut tcp_stream = tcp_stream;
-        let _ = tcp_stream.set_read_timeout(Some(PROXY_HANDSHAKE_TIMEOUT));
-        let _ = tcp_stream.set_write_timeout(Some(PROXY_HANDSHAKE_TIMEOUT));
-
+        let mut tcp_stream = Handshake::new(&control, active, timeout)?;
         Self::socks5_negotiate_auth(&mut tcp_stream, self.proxy_credentials.as_ref())?;
 
         let request = [0x05, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -1335,7 +1261,7 @@ impl StackProxy {
             SolidTcpError::ProxyError(format!("UDP associate response failed: {}", e))
         })?;
 
-        if assoc_head[1] != 0x00 {
+        if assoc_head[0] != 5 || assoc_head[2] != 0 || assoc_head[1] != 0x00 {
             return Err(SolidTcpError::ProxyError(format!(
                 "UDP ASSOCIATE failed: {}",
                 assoc_head[1]
@@ -1394,330 +1320,148 @@ impl StackProxy {
             Some(relay_addr.ip()),
         )
         .map_err(|e| SolidTcpError::ProxyError(format!("UDP socket bind failed: {}", e)))?;
-        let _ = udp_socket.set_read_timeout(Some(UDP_ASSOCIATION_IDLE));
-        let _ = udp_socket.set_write_timeout(Some(UDP_SEND_TIMEOUT));
-
-        let alive = Arc::new(AtomicBool::new(true));
-        let pump_socket = udp_socket
-            .try_clone()
-            .map_err(|e| SolidTcpError::ProxyError(format!("UDP socket clone failed: {}", e)))?;
-        let pump_control = tcp_stream
-            .try_clone()
-            .map_err(|e| SolidTcpError::ProxyError(format!("UDP control clone failed: {}", e)))?;
-        let pump_alive = Arc::clone(&alive);
-        let pump_tun_tx = self.tun_tx.clone();
-        let pump_stats = self.stats.clone();
-
-        std::thread::Builder::new()
-            .name("tun-udp-relay".into())
-            .spawn(move || {
-                pump_udp_replies(
-                    pump_socket,
-                    pump_control,
-                    src_addr,
-                    dst_addr,
-                    pump_tun_tx,
-                    pump_stats,
-                    pump_alive,
-                );
-            })
-            .map_err(|e| {
-                SolidTcpError::ProxyError(format!("Failed to spawn UDP reply pump: {}", e))
-            })?;
-
-        debug!(
-            "UDP association ready: {} -> {} via {}",
-            src_addr, dst_addr, relay_addr
-        );
-
+        udp_socket
+            .connect(relay_addr)
+            .map_err(|e| SolidTcpError::ProxyError(format!("UDP relay connect failed: {e}")))?;
+        udp_socket.set_nonblocking(true)?;
+        control.set_nonblocking(true)?;
         Ok(UdpAssociation {
-            relay_addr,
             socket: udp_socket,
-            _control: tcp_stream,
-            alive,
+            control,
         })
+    }
+
+    fn recover_fake_ip_name(
+        &self,
+        conn: &RwLock<TcpConnection>,
+        deadline: Instant,
+    ) -> Option<String> {
+        // TCP processing already wakes the reader when new in-order bytes arrive.
+        // The shared relay replaces this registration after CONNECT succeeds.
+        conn.write().register_reader();
+        let mut prefix = Vec::new();
+        while self.running.load(Ordering::Relaxed) && Instant::now() < deadline {
+            let (updated, fin) = {
+                let mut connection = conn.write();
+                if connection.is_closed() {
+                    return None;
+                }
+                let (pending, fin) = connection.pending_client_data();
+                let end = pending.len().min(sniff::MAX_PREFIX);
+                let updated = end > prefix.len();
+                if updated {
+                    prefix.extend_from_slice(&pending[prefix.len()..end]);
+                }
+                (updated, fin)
+            };
+            if updated && let Probe::Done(name) = sniff::probe(&prefix) {
+                let name = name?;
+                let mut connection = conn.write();
+                if connection.is_closed()
+                    || Instant::now() >= deadline
+                    || !self.running.load(Ordering::Relaxed)
+                {
+                    return None;
+                }
+                connection.domain = Some(name.clone());
+                return Some(name);
+            }
+            if fin {
+                return None;
+            }
+            std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        None
+    }
+
+    fn reset_tcp_flow(&self, conn: &Arc<RwLock<TcpConnection>>) -> bool {
+        Self::reset_flow(
+            conn,
+            &self.tcp_manager,
+            &self.running,
+            self.tun_tx.as_ref(),
+            &self.stats,
+        )
+    }
+
+    fn reset_flow(
+        conn: &Arc<RwLock<TcpConnection>>,
+        manager: &TcpManager,
+        running: &AtomicBool,
+        tx: Option<&PacketSender>,
+        stats: &StackStats,
+    ) -> bool {
+        let (key, seq, ack, closed) = {
+            let connection = conn.read();
+            (
+                connection.key,
+                connection.snd_nxt(),
+                connection.rcv_nxt(),
+                connection.is_closed(),
+            )
+        };
+        if !manager.discard_if_current(key, conn) {
+            return false;
+        }
+        if !closed
+            && running.load(Ordering::Acquire)
+            && let Some(tx) = tx
+            && let Ok(packet) = build_tcp(
+                key.dst.ip(),
+                key.src.ip(),
+                key.dst.port(),
+                key.src.port(),
+                seq,
+                ack,
+                TcpFlags::rst_ack(),
+                0,
+                &[],
+                None,
+            )
+        {
+            let len = packet.len();
+            if tx.send_owned(packet).is_ok() {
+                stats.record_sent(len);
+            }
+        }
+        true
     }
 
     fn establish_proxy_connection(
         &self,
-        src_addr: SocketAddr,
-        dst_addr: SocketAddr,
+        key: NatKey,
         domain: Option<String>,
-        conn: Arc<RwLock<TcpConnection>>,
-        slot: ProxySlot,
-    ) -> Result<()> {
-        info!(
-            "Establishing proxy connection: {} -> {} (domain: {:?})",
-            src_addr, dst_addr, domain
-        );
-
-        let mut stream = crate::common::socket::connect(&self.proxy_addr, PROXY_HANDSHAKE_TIMEOUT)
-            .map_err(|e| SolidTcpError::ProxyError(format!("Connect failed: {}", e)))?;
-
+        observed_domain: Option<String>,
+        conn: &RwLock<TcpConnection>,
+        deadline: Instant,
+    ) -> Result<TcpStream> {
+        let remaining = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|t| !t.is_zero())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+        };
+        let stream = crate::common::socket::connect(
+            &self.proxy_addr,
+            remaining()?.min(Duration::from_secs(1)),
+        )?;
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(PROXY_HANDSHAKE_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(PROXY_HANDSHAKE_TIMEOUT));
+        let mut handshake = Handshake::new(&stream, &self.running, remaining()?)?;
 
-        self.socks5_handshake(&mut stream, dst_addr, domain.as_deref())?;
-
-        debug!("SOCKS5 handshake complete: {} -> {}", src_addr, dst_addr);
-
-        stream
-            .set_read_timeout(Some(PROXY_POLL_TIMEOUT))
-            .map_err(|e| SolidTcpError::ProxyError(format!("Configure proxy read timeout: {e}")))?;
-
-        if !conn.write().set_proxy_socket(
-            stream
-                .try_clone()
-                .map_err(|e| SolidTcpError::ProxyError(format!("Clone shutdown handle: {e}")))?,
-        ) {
-            debug!("Client closed flow during SOCKS5 handshake: {src_addr} -> {dst_addr}");
-            return Ok(());
+        if !conn.write().set_proxy_socket(stream.try_clone()?) {
+            return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
         }
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        let proxy_writer = conn.write().set_proxy_tx(tx);
-        let stream = Arc::new(stream);
-        let running = self.running.clone();
-        let src_clone = src_addr;
-        let dst_clone = dst_addr;
-        let conn_for_ws = Arc::downgrade(&conn);
-        let write_stream = stream.clone();
-        let rx = rx;
-        std::thread::Builder::new()
-            .name("tun-proxy-write".into())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let mut first_data = true;
-                let mut write_buffer = Vec::new();
-                let mut flow = proxy_writer;
+        let hint = observed_domain.and_then(|name| TunTcpHint::register(&stream, key.dst, name));
+        self.socks5_handshake(&mut handshake, key.dst, domain.as_deref())?;
+        drop(hint);
+        debug!(?key, "SOCKS5 handshake complete");
 
-                loop {
-                    if !running.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    match rx.recv_timeout(PROXY_POLL_TIMEOUT) {
-                        Ok(data) => {
-                            if first_data && data.len() > 20 {
-                                first_data = false;
-                                if let Ok(text) = std::str::from_utf8(&data[..data.len().min(512)])
-                                {
-                                    let text_lower = text.to_lowercase();
-                                    if text_lower.contains("upgrade: websocket")
-                                        || text_lower.contains("connection: upgrade")
-                                    {
-                                        debug!(
-                                            "WebSocket upgrade detected for {} -> {}",
-                                            src_clone, dst_clone
-                                        );
-                                        if let Some(conn) = conn_for_ws.upgrade() {
-                                            conn.write().set_websocket(true);
-                                        }
-                                    }
-                                }
-                            }
-
-                            flow.take(data.len());
-                            write_buffer.extend_from_slice(&data);
-
-                            let mut has_pending = false;
-                            while write_buffer.len() < 16 * 1024 {
-                                let Ok(more) = rx.try_recv() else { break };
-                                flow.take(more.len());
-                                write_buffer.extend_from_slice(&more);
-                                has_pending = true;
-                            }
-                            if write_buffer.len() >= 16384 || !has_pending {
-                                if let Err(e) = Self::write_all_sync(&write_stream, &write_buffer) {
-                                    if is_peer_gone(&e) {
-                                        debug!(
-                                            "App->Proxy: peer closed ({}) for {} -> {}",
-                                            e, src_clone, dst_clone
-                                        );
-                                    } else {
-                                        warn!(
-                                            "App->Proxy write error: {} for {} -> {}",
-                                            e, src_clone, dst_clone
-                                        );
-                                    }
-                                    break;
-                                }
-                                flow.written();
-                                write_buffer.clear();
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if !write_buffer.is_empty() {
-                                if let Err(e) = Self::write_all_sync(&write_stream, &write_buffer) {
-                                    if is_peer_gone(&e) {
-                                        debug!(
-                                            "App->Proxy: peer closed on flush ({}) for {} -> {}",
-                                            e, src_clone, dst_clone
-                                        );
-                                    } else {
-                                        warn!(
-                                            "App->Proxy flush error: {} for {} -> {}",
-                                            e, src_clone, dst_clone
-                                        );
-                                    }
-                                    break;
-                                }
-                                flow.written();
-                                write_buffer.clear();
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-
-                if !write_buffer.is_empty() {
-                    let _ = Self::write_all_sync(&write_stream, &write_buffer);
-                }
-                let _ = write_stream.shutdown(std::net::Shutdown::Write);
-            })
-            .map_err(|e| SolidTcpError::ProxyError(format!("Failed to spawn writer: {}", e)))?;
-
-        let tun_tx = self.tun_tx.clone();
-        let stats = self.stats.clone();
-        let tcp_manager = self.tcp_manager.clone();
-        let running = self.running.clone();
-        let conn_clone = conn.clone();
-        let read_stream = stream.clone();
-        std::thread::Builder::new()
-            .name("tun-proxy-read".into())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                // Owns the connection's slot in the tunnel budget: released
-                // when this flow's reader ends, however it ends.
-                let _slot = slot;
-                let mut buf = vec![0u8; 16 * 1024];
-                conn_clone.write().register_reader();
-                let mut read_timeout = Some(PROXY_POLL_TIMEOUT);
-
-                'relay: loop {
-                    if !running.load(Ordering::Relaxed) || conn_clone.read().reader_finished() {
-                        break;
-                    }
-                    loop {
-                        let next = {
-                            let mut connection = conn_clone.write();
-                            connection
-                                .next_response_segment(Instant::now())
-                                .map(|segment| {
-                                    (
-                                        segment,
-                                        connection.rcv_nxt(),
-                                        connection.recv_window() as u16,
-                                    )
-                                })
-                        };
-                        let Some((segment, ack, window)) = next else {
-                            break;
-                        };
-                        let flags = if segment.fin {
-                            TcpFlags::fin_ack()
-                        } else if segment.data.is_empty() {
-                            TcpFlags::ack_only()
-                        } else {
-                            TcpFlags::psh_ack()
-                        };
-                        let packet = match build_tcp(
-                            dst_addr.ip(),
-                            src_addr.ip(),
-                            dst_addr.port(),
-                            src_addr.port(),
-                            segment.seq,
-                            ack,
-                            flags,
-                            window,
-                            &segment.data,
-                            None,
-                        ) {
-                            Ok(packet) => packet,
-                            Err(error) => {
-                                warn!("TUN TCP packet build failed: {error}");
-                                break 'relay;
-                            }
-                        };
-                        if let Some(tx) = &tun_tx {
-                            stats.record_sent(packet.len());
-                            if tx.send(BytesMut::from(&packet[..])).is_err() {
-                                break 'relay;
-                            }
-                        } else {
-                            break 'relay;
-                        }
-                    }
-
-                    let (can_read, capacity, outstanding) = {
-                        let connection = conn_clone.read();
-                        (
-                            connection.can_read_proxy(),
-                            connection.send_capacity(),
-                            connection.has_unacknowledged_data(),
-                        )
-                    };
-                    if !can_read {
-                        // ACK processing unparks this thread. The timeout also
-                        // drives retransmission and zero-window probes.
-                        std::thread::park_timeout(PROXY_POLL_TIMEOUT);
-                        continue;
-                    }
-                    let desired_timeout = outstanding.then_some(PROXY_POLL_TIMEOUT);
-                    if let Err(error) =
-                        update_proxy_read_timeout(&read_stream, &mut read_timeout, desired_timeout)
-                    {
-                        warn!("Could not configure proxy read timeout: {error}");
-                        break;
-                    }
-                    let count = capacity.min(buf.len());
-                    match (&*read_stream).read(&mut buf[..count]) {
-                        Ok(0) => conn_clone.write().finish_response(),
-                        Ok(n) => {
-                            if !conn_clone.write().enqueue_response(&buf[..n]) {
-                                warn!("TUN response queue rejected a reserved read");
-                                break;
-                            }
-                        }
-                        Err(error) if is_transient(&error) => continue,
-                        Err(error) => {
-                            debug!("Proxy read ended: {src_addr} -> {dst_addr}: {error}");
-                            // Transport errors do not turn a truncated response
-                            // into a successful EOF. Reset the application flow.
-                            let connection = conn_clone.read();
-                            if let (Some(tx), Ok(packet)) = (
-                                &tun_tx,
-                                build_tcp(
-                                    dst_addr.ip(),
-                                    src_addr.ip(),
-                                    dst_addr.port(),
-                                    src_addr.port(),
-                                    connection.snd_nxt(),
-                                    connection.rcv_nxt(),
-                                    TcpFlags::rst_only(),
-                                    0,
-                                    &[],
-                                    None,
-                                ),
-                            ) {
-                                let _ = tx.send(BytesMut::from(&packet[..]));
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                let key = conn_clone.read().key;
-                tcp_manager.remove_if_current(key, &conn_clone);
-            })
-            .map_err(|e| SolidTcpError::ProxyError(format!("Failed to spawn reader: {}", e)))?;
-
-        Ok(())
+        Ok(stream)
     }
 
     fn socks5_handshake(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut Handshake<'_>,
         target: SocketAddr,
         domain: Option<&str>,
     ) -> Result<()> {
@@ -1823,6 +1567,50 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn tun_preflight_requires_a_valid_socks_handshake_and_authentication() {
+        for (method, reply, accepted) in [
+            (2, [1, 0], true),
+            (2, [1, 1], false),
+            (2, [5, 0], false),
+            (0, [1, 0], false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut greeting = [0; 3];
+                socket.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5, 1, 2]);
+                socket.write_all(&[5, method]).unwrap();
+                if method == 0 {
+                    return;
+                }
+                let mut auth = [0; 5];
+                socket.read_exact(&mut auth).unwrap();
+                assert_eq!(auth, [1, 1, b'u', 1, b'p']);
+                socket.write_all(&reply).unwrap();
+            });
+            let result = verify_socks_inbound(addr, Some(&("u".into(), "p".into())));
+            server.join().unwrap();
+            assert_eq!(result.is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn udp_envelopes_reject_fragmentation_and_truncation() {
+        let mut frame = [0, 0, 0, 1, 127, 0, 0, 1, 0, 53];
+        assert_eq!(socks5_udp_header_len(&frame), Some(10));
+        assert_eq!(socks5_udp_header_len(&frame[..9]), None);
+        frame[2] = 1;
+        assert_eq!(socks5_udp_header_len(&frame), None);
+        assert_eq!(socks5_udp_header_len(&[0, 0, 0, 3, 0, 0, 53]), None);
+        assert_eq!(socks5_udp_header_len(&[0, 0, 0, 3, 5, b'x', 0, 53]), None);
+    }
+
+    #[test]
     fn socks_reply_reads_exact_bound_address_without_eating_payload() {
         for (kind, address) in [
             (1, vec![0; 4]),
@@ -1858,81 +1646,104 @@ mod tests {
             io::ErrorKind::ConnectionReset
         )));
         assert!(!is_transient(&io::Error::from(io::ErrorKind::BrokenPipe)));
-
-        assert!(is_peer_gone(&io::Error::from(
-            io::ErrorKind::ConnectionReset
-        )));
-        assert!(is_peer_gone(&io::Error::from(io::ErrorKind::BrokenPipe)));
-        assert!(!is_peer_gone(&io::Error::from(io::ErrorKind::WouldBlock)));
-        assert!(!is_peer_gone(&io::Error::from(io::ErrorKind::TimedOut)));
-    }
-
-    /// Regression for the relay killing live connections: a peer that stops
-    /// reading fills the send window, so the write timeout expires and the
-    /// error arrives as `WouldBlock`. The write must survive that and finish
-    /// once the peer drains again.
-    #[test]
-    fn write_all_sync_waits_out_a_stalled_peer() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let writer = TcpStream::connect(addr).expect("connect loopback");
-        let (reader, _) = listener.accept().expect("accept loopback");
-
-        writer
-            .set_write_timeout(Some(Duration::from_millis(50)))
-            .expect("write timeout");
-
-        let payload = vec![0x5au8; 16 * 1024 * 1024];
-        let expected = payload.len();
-        let writer_thread =
-            std::thread::spawn(move || StackProxy::write_all_sync(&writer, &payload));
-
-        std::thread::sleep(Duration::from_millis(500));
-
-        let mut sink = vec![0u8; 256 * 1024];
-        let mut reader_ref = &reader;
-        let mut received = 0usize;
-        while received < expected {
-            match reader_ref.read(&mut sink) {
-                Ok(0) => break,
-                Ok(n) => received += n,
-                Err(_) => break,
-            }
-        }
-
-        assert_eq!(
-            received, expected,
-            "draining the peer sees the whole payload"
-        );
-        assert!(
-            writer_thread.join().expect("writer thread").is_ok(),
-            "a stalled peer must delay the write, not fail it"
-        );
     }
 
     #[test]
-    fn proxy_read_timeout_changes_preserve_data_and_eof_after_both_fins() {
+    fn stalled_tcp_dials_are_bounded_and_stop_discards_waiting_jobs() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut writer, _) = listener.accept().unwrap();
-        let mut read_timeout = Some(Duration::from_secs(5));
-        reader.set_read_timeout(read_timeout).unwrap();
-        writer.set_read_timeout(read_timeout).unwrap();
-        writer.set_write_timeout(read_timeout).unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let mut stalled = Vec::new();
+        for i in 1..=16 {
+            fake_ip_test_syn(&stack, &rx, Ipv4Addr::new(203, 0, 113, i));
+            let mut socket = accept_control(&listener);
+            socket.read_exact(&mut [0; 3]).unwrap();
+            stalled.push(socket);
+        }
+        for i in 17..=145 {
+            fake_ip_test_syn(&stack, &rx, Ipv4Addr::new(203, 0, 113, i));
+        }
+        let reset = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(parse_packet(&reset).unwrap().transport, TransportInfo::Tcp(t) if t.flags.rst)
+        );
+        assert_eq!(stack.connection_count(), 144);
+        stack
+            .process_packet(&build_ipv4_tcp(
+                Ipv4Addr::new(198, 18, 0, 1),
+                Ipv4Addr::new(203, 0, 113, 45),
+                40000,
+                8443,
+                1001,
+                0,
+                TcpFlags::rst_only(),
+                0,
+                &[],
+                None,
+            ))
+            .unwrap();
+        assert_eq!(stack.connection_count(), 143);
+        fake_ip_test_syn(&stack, &rx, Ipv4Addr::new(203, 0, 113, 146));
+        assert_eq!(stack.connection_count(), 144);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let start = Instant::now();
+        stack.stop();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(stack.connection_count(), 0);
+        for mut socket in stalled {
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        }
+        stack.start();
+        fake_ip_test_syn(&stack, &rx, Ipv4Addr::new(203, 0, 113, 1));
+        let mut socket = accept_control(&listener);
+        socket.read_exact(&mut [0; 3]).unwrap();
+        stack.stop();
+    }
 
-        reader.shutdown(Shutdown::Write).unwrap();
-        let mut byte = [0; 1];
-        assert_eq!(writer.read(&mut byte).unwrap(), 0);
-        writer.write_all(b"response after client FIN").unwrap();
-        writer.shutdown(Shutdown::Write).unwrap();
-
-        update_proxy_read_timeout(&reader, &mut read_timeout, None).unwrap();
-        let mut response = Vec::new();
-        reader.read_to_end(&mut response).unwrap();
-        assert_eq!(response, b"response after client FIN");
-
-        update_proxy_read_timeout(&reader, &mut read_timeout, Some(PROXY_POLL_TIMEOUT)).unwrap();
-        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+    #[test]
+    fn shared_tcp_relays_preserve_uploads_after_remote_fin_and_join_on_stop() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let mut peers = Vec::new();
+        for i in 1..=12 {
+            let ip = Ipv4Addr::new(203, 0, 113, i);
+            let base = fake_ip_test_syn(&stack, &rx, ip);
+            let mut peer = accept_control(&listener);
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            peer.read_exact(&mut [0; 3]).unwrap();
+            peer.write_all(&[5, 0]).unwrap();
+            peer.read_exact(&mut [0; 10]).unwrap();
+            peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            fake_ip_test_payload(&stack, ip, 0, base, &[i]);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let mut data = [0];
+            peer.read_exact(&mut data).unwrap();
+            assert_eq!(data, [i]);
+            peers.push((peer, ip, base));
+        }
+        assert!(stack.tcp_relays.worker_count() < peers.len());
+        for (peer, ip, base) in peers.iter_mut().rev() {
+            peer.shutdown(Shutdown::Write).unwrap();
+            let packet = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let parsed = parse_packet(&packet).unwrap();
+            assert_eq!(parsed.src_addr, IpAddr::V4(*ip));
+            assert!(
+                matches!(parsed.transport, TransportInfo::Tcp(t) if t.flags.fin && t.seq == *base)
+            );
+            fake_ip_test_payload(&stack, *ip, 1, base.wrapping_add(1), b"final");
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let mut data = [0; 5];
+            peer.read_exact(&mut data).unwrap();
+            assert_eq!(&data, b"final");
+        }
+        stack.stop();
+        assert_eq!(stack.tcp_relays.worker_count(), 0);
+        assert_eq!(stack.connection_count(), 0);
+        for (mut peer, _, _) in peers {
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]
@@ -1974,16 +1785,36 @@ mod tests {
             stream.write_all(&payload).unwrap();
             stream.shutdown(Shutdown::Write).unwrap();
         });
+        let remote = Ipv4Addr::new(203, 0, 113, 10);
         let mut stack = SolidStack::new(StackConfig {
             proxy_addr,
+            dns: ClientDnsSettings {
+                hosts: vec![("service.example".into(), vec![remote.into()])],
+                ..ClientDnsSettings::default()
+            },
             ..StackConfig::default()
         });
+        // Even with a real DNS observation, the SOCKS request carries the IP.
+        let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07service\x07example\x00\x00\x01\x00\x01";
+        assert!(matches!(
+            stack.dns_handler().handle_query(query).unwrap(),
+            DnsVerdict::Answer {
+                faked_domain: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            stack
+                .dns_handler()
+                .observed_domain(remote.into())
+                .as_deref(),
+            Some("service.example")
+        );
         let (tx, rx) = crate::netstack::packet_queue::channel(queue_capacity);
         let queue_stats = tx.clone();
         stack.set_tun_tx(tx);
         stack.start();
         let client = Ipv4Addr::new(198, 18, 0, 1);
-        let remote = Ipv4Addr::new(203, 0, 113, 10);
         let send = |seq, ack, flags, window, data: &[u8]| {
             stack
                 .process_packet(&build_ipv4_tcp(
@@ -2099,15 +1930,375 @@ mod tests {
         (stack, rx)
     }
 
-    /// A client dialling a fake address the pool never issued — or issued in a
-    /// previous session — must be reset at once. Ignoring the SYN leaves the app
-    /// hanging and retrying instead of re-resolving, which is what the log spam
-    /// in the field came from.
     #[test]
-    fn a_fake_ip_without_a_mapping_is_reset() {
+    fn stopping_stack_interrupts_a_pending_handshake_and_clears_live_sessions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        fake_ip_test_syn(&stack, &rx, Ipv4Addr::new(203, 0, 113, 5));
+        let (mut control, _) = listener.accept().unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut greeting = [0; 3];
+        control.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        let session = stack
+            .udp_manager()
+            .get_or_create_session(
+                "127.0.0.1:6000".parse().unwrap(),
+                "127.0.0.1:6001".parse().unwrap(),
+                None,
+            )
+            .unwrap();
+        stack.stop();
+        stack.stop();
+        assert_eq!(control.read(&mut greeting).unwrap(), 0);
+        assert_eq!(stack.tcp_manager().connection_count(), 0);
+        assert_eq!(stack.udp_manager().session_count(), 0);
+        assert!(!session.read().is_active());
+        assert_eq!(stack.stats().snapshot().total_connections(), 0);
+    }
+
+    fn accept_control(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    socket
+                        .set_write_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    return socket;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("SOCKS5 control did not connect: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn dns_disabled_and_unmatched_udp_53_reach_the_normal_socks_path() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let relay = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bound = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+        bound[8..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+        let query = b"\x12\x34\x01\x20\0\x01\0\0\0\0\0\0\x04node\x04test\0\0\x01\0\x01";
+        for (mode, target) in [("disabled", "any:53"), ("hijack", "tcp://any:53")] {
+            let dns = ClientDnsSettings::default()
+                .with_interception(mode, &[target.into()])
+                .unwrap();
+            let stack = StackBuilder::new()
+                .proxy_addr(listener.local_addr().unwrap())
+                .client_dns(dns)
+                .build();
+            stack.start();
+            stack
+                .process_packet(&build_ipv4_udp(
+                    Ipv4Addr::LOCALHOST,
+                    Ipv4Addr::new(192, 0, 2, 7),
+                    40000,
+                    53,
+                    query,
+                ))
+                .unwrap();
+            let mut control = accept_control(&listener);
+            control.read_exact(&mut [0; 3]).unwrap();
+            control.write_all(&[5, 0]).unwrap();
+            control.read_exact(&mut [0; 10]).unwrap();
+            control.write_all(&bound).unwrap();
+            let mut frame = [0; 128];
+            let (n, _) = relay.recv_from(&mut frame).unwrap();
+            assert_eq!(&frame[..10], &[0, 0, 0, 1, 192, 0, 2, 7, 0, 53]);
+            assert_eq!(&frame[10..n], query);
+            assert_eq!(stack.stats().snapshot().dns_queries, 0);
+            stack.stop();
+        }
+    }
+
+    #[test]
+    fn stalled_udp_handshake_does_not_block_another_flow_or_a_restart() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let relay = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bound = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+        bound[8..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+        for generation in [1, 2] {
+            stack.start();
+            let open = |port| {
+                stack
+                    .process_packet(&build_ipv4_udp(
+                        Ipv4Addr::LOCALHOST,
+                        Ipv4Addr::new(203, 0, 113, 8),
+                        port,
+                        443,
+                        &[generation],
+                    ))
+                    .unwrap();
+                let mut control = accept_control(&listener);
+                let mut greeting = [0; 3];
+                control.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                control
+            };
+            let mut blocked = open(50301);
+            let mut control = open(50302);
+            control.write_all(&[5, 0]).unwrap();
+            control.read_exact(&mut [0; 10]).unwrap();
+            control.write_all(&bound).unwrap();
+            let mut frame = [0; 12];
+            let (len, peer) = relay.recv_from(&mut frame).unwrap();
+            relay.send_to(&frame[..len], peer).unwrap();
+            let packet = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                parse_packet(&packet).unwrap().dst_socket().unwrap().port(),
+                50302
+            );
+            assert_eq!(packet.last(), Some(&generation));
+            stack.stop();
+            assert_eq!(stack.connection_count(), 0);
+            assert_eq!(blocked.read(&mut [0]).unwrap(), 0);
+            assert_eq!(control.read(&mut [0]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn udp_replies_keep_flow_identity_and_stop_closes_idle_controls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut controls = Vec::new();
+            let mut replies = Vec::new();
+            for _ in 0..2 {
+                let mut control = accept_control(&listener);
+                control.read_exact(&mut [0; 3]).unwrap();
+                control.write_all(&[5, 0]).unwrap();
+                let mut request = [0; 10];
+                control.read_exact(&mut request).unwrap();
+                assert_eq!(&request[..4], &[5, 3, 0, 1]);
+                let relay = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+                relay
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut bound = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+                bound[8..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+                control.write_all(&bound).unwrap();
+                let mut frame = [0; 11];
+                let (n, peer) = relay.recv_from(&mut frame).unwrap();
+                assert_eq!(n, frame.len());
+                replies.push((relay, frame, peer));
+                controls.push(control);
+            }
+            for (relay, frame, peer) in replies.iter().rev() {
+                relay.send_to(frame, peer).unwrap();
+            }
+            for mut control in controls {
+                assert_eq!(control.read(&mut [0]).unwrap(), 0);
+            }
+        });
+        let client = Ipv4Addr::new(192, 0, 2, 1);
+        for id in [1u8, 2] {
+            let remote = Ipv4Addr::new(203, 0, 113, id);
+            stack
+                .process_packet(&build_ipv4_udp(client, remote, 50300, 443, &[id]))
+                .unwrap();
+        }
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let packet = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let reply = parse_packet(&packet).unwrap();
+            let id = *packet.last().unwrap();
+            assert_eq!(reply.src_addr, IpAddr::V4(Ipv4Addr::new(203, 0, 113, id)));
+            assert_eq!(reply.dst_addr, IpAddr::V4(client));
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(stack.stats().snapshot().udp_sessions_active, 2);
+        let start = Instant::now();
+        stack.stop();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(stack.stats().snapshot().udp_sessions_active, 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn udp_open_preserves_queued_order_and_reopens_after_control_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, _rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let send = |id| {
+            let packet = build_ipv4_udp(
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::new(203, 0, 113, 8),
+                50222,
+                443,
+                &[id],
+            );
+            stack.process_packet(&packet).unwrap();
+        };
+        let relay = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bound = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+        bound[8..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+        for start in [1, 11] {
+            if start == 11 {
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while !stack.udp_relays.retired() {
+                    assert!(Instant::now() < deadline, "idle UDP workers did not retire");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            send(start);
+            let mut control = accept_control(&listener);
+            control.read_exact(&mut [0; 3]).unwrap();
+            for id in start + 1..=start + 8 {
+                send(id);
+            }
+            control.write_all(&[5, 0]).unwrap();
+            control.read_exact(&mut [0; 10]).unwrap();
+            control.write_all(&bound).unwrap();
+            for id in start..start + 8 {
+                let mut frame = [0; 12];
+                assert_eq!(relay.recv_from(&mut frame).unwrap().0, 11);
+                assert_eq!(frame[10], id);
+            }
+            assert_eq!(stack.connection_count(), 1);
+            drop(control);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while stack.stats().snapshot().udp_sessions_active != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "control EOF did not retire UDP session"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(stack.stats().snapshot().packets_dropped, 2);
+        stack.stop();
+    }
+
+    #[test]
+    fn ending_a_udp_session_replaces_its_transport_without_reusing_old_replies() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let client = Ipv4Addr::new(192, 0, 2, 1);
+        let remote = Ipv4Addr::new(203, 0, 113, 9);
+        let key = NatKey::new((client, 50100).into(), (remote, 443).into());
+        let relay = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let open = |marker| {
+            stack
+                .process_packet(&build_ipv4_udp(client, remote, 50100, 443, &[marker]))
+                .unwrap();
+            let mut control = accept_control(&listener);
+            control.read_exact(&mut [0; 3]).unwrap();
+            control.write_all(&[5, 0]).unwrap();
+            control.read_exact(&mut [0; 10]).unwrap();
+            let mut bound = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+            bound[8..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+            control.write_all(&bound).unwrap();
+            let mut buf = [0; 11];
+            let (len, peer) = relay.recv_from(&mut buf).unwrap();
+            assert_eq!(len, buf.len());
+            assert_eq!(buf[10], marker);
+            (control, peer, buf)
+        };
+        let (old, old_peer, old_frame) = open(1);
+        let previous = stack.udp_manager.remove_session(key.src, key.dst).unwrap();
+        relay.send_to(&old_frame, old_peer).unwrap();
+        let (_current, peer, buf) = open(2);
+        drop(old);
+        stack.udp_manager.remove_if_current(key, &previous);
+        relay.send_to(&buf, peer).unwrap();
+        let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(reply.last(), Some(&2));
+        assert_eq!(
+            stack
+                .udp_manager
+                .get_session(key.src, key.dst)
+                .unwrap()
+                .read()
+                .stats(),
+            (1, 1, 1, 1)
+        );
+        stack.stop();
+        assert_eq!(stack.stats().snapshot().udp_sessions_active, 0);
+    }
+
+    #[test]
+    fn stopping_interrupts_a_pending_udp_associate() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, _rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let stack = Arc::new(stack);
+        let sender = Arc::clone(&stack);
+        let packet = build_ipv4_udp(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(203, 0, 113, 8),
+            50000,
+            443,
+            b"payload",
+        );
+        let (done, submitted) = mpsc::channel();
+        let task = std::thread::spawn(move || {
+            let result = sender.process_packet(&packet);
+            done.send(()).unwrap();
+            result
+        });
+        submitted
+            .recv_timeout(Duration::from_secs(2))
+            .expect("packet thread waited for SOCKS5");
+        let mut control = accept_control(&listener);
+        control.read_exact(&mut [0; 3]).unwrap();
+        let start = Instant::now();
+        stack.stop();
+        assert_eq!(control.read(&mut [0]).unwrap(), 0);
+        task.join().unwrap().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(stack.connection_count(), 0);
+    }
+
+    #[test]
+    fn failed_socks_handshake_resets_an_ordinary_ip_flow() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        fake_ip_test_syn(&stack, &rx, Ipv4Addr::new(203, 0, 113, 7));
+        let (mut control, _) = listener.accept().unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        control.read_exact(&mut [0; 3]).unwrap();
+        control.write_all(&[5, 0xff]).unwrap();
+        let reset = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(parse_packet(&reset).unwrap().transport, TransportInfo::Tcp(tcp) if tcp.flags.rst && tcp.flags.ack)
+        );
+        assert_eq!(stack.tcp_manager().connection_count(), 0);
+        assert_eq!(stack.stats().snapshot().tcp_connections_active, 0);
+        stack.stop();
+    }
+
+    #[test]
+    fn a_reserved_pool_ip_is_reset_at_syn() {
         let (stack, rx) = start_stack_with_tun();
         let client = Ipv4Addr::new(198, 18, 0, 1);
-        let stale = Ipv4Addr::new(198, 18, 0, 29);
+        let stale = Ipv4Addr::new(198, 18, 0, 2);
         let syn = build_ipv4_tcp(
             client,
             stale,
@@ -2123,9 +2314,7 @@ mod tests {
 
         stack.process_packet(&syn).expect("the SYN is processed");
 
-        let reply = rx
-            .try_recv()
-            .expect("an unmapped fake address is answered, not ignored");
+        let reply = rx.try_recv().expect("reserved address resets immediately");
         let parsed = parse_packet(&reply).expect("the reply parses");
         assert_eq!(parsed.src_addr, IpAddr::V4(stale));
         assert_eq!(parsed.dst_addr, IpAddr::V4(client));
@@ -2139,11 +2328,284 @@ mod tests {
         }
     }
 
+    fn fake_ip_test_stack(proxy_addr: SocketAddr) -> (SolidStack, mpsc::Receiver<BytesMut>) {
+        let (tx, rx) = mpsc::channel();
+        let mut stack = StackBuilder::new().proxy_addr(proxy_addr).build();
+        stack.set_tun_tx(tx);
+        stack.start();
+        (stack, rx)
+    }
+
+    fn fake_ip_test_syn(
+        stack: &SolidStack,
+        replies: &mpsc::Receiver<BytesMut>,
+        ip: Ipv4Addr,
+    ) -> u32 {
+        stack
+            .process_packet(&build_ipv4_tcp(
+                Ipv4Addr::new(198, 18, 0, 1),
+                ip,
+                40000,
+                8443,
+                1000,
+                0,
+                TcpFlags::syn_only(),
+                64240,
+                &[],
+                Some(1400),
+            ))
+            .unwrap();
+        let packet = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        let parsed = parse_packet(&packet).unwrap();
+        let TransportInfo::Tcp(tcp) = parsed.transport else {
+            panic!("TCP expected")
+        };
+        assert!(tcp.flags.syn && tcp.flags.ack && !tcp.flags.rst);
+        assert_eq!(parsed.src_addr, IpAddr::V4(ip));
+        tcp.seq.wrapping_add(1)
+    }
+
+    fn fake_ip_test_payload(
+        stack: &SolidStack,
+        ip: Ipv4Addr,
+        offset: usize,
+        ack: u32,
+        payload: &[u8],
+    ) {
+        stack
+            .process_packet(&build_ipv4_tcp(
+                Ipv4Addr::new(198, 18, 0, 1),
+                ip,
+                40000,
+                8443,
+                1001 + offset as u32,
+                ack,
+                TcpFlags::psh_ack(),
+                64240,
+                payload,
+                None,
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn tcp_dns_handles_split_and_pipelined_queries_at_a_reserved_endpoint() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let dns = ClientDnsSettings::default()
+            .with_interception("hijack", &["tcp://198.18.0.2:8443".into()])
+            .unwrap();
+        let (tx, replies) = mpsc::channel::<BytesMut>();
+        let mut stack = StackBuilder::new()
+            .proxy_addr(listener.local_addr().unwrap())
+            .client_dns(dns)
+            .build();
+        stack.set_tun_tx(tx);
+        stack.start();
+        let ip = Ipv4Addr::new(198, 18, 0, 2);
+        let ack = fake_ip_test_syn(&stack, &replies, ip);
+        let query = b"\x12\x34\x01\x20\0\x01\0\0\0\0\0\0\x04node\x04test\0\0\x01\0\x01";
+        let mut frame = (query.len() as u16).to_be_bytes().to_vec();
+        frame.extend_from_slice(query);
+        let mut second = frame.clone();
+        second[3] += 1;
+        frame.extend(second);
+        fake_ip_test_payload(&stack, ip, 0, ack, &frame[..1]);
+        fake_ip_test_payload(&stack, ip, 9, ack, &frame[9..]);
+        fake_ip_test_payload(&stack, ip, 1, ack, &frame[1..9]);
+        fake_ip_test_payload(&stack, ip, 0, ack, &frame);
+
+        let mut data = Vec::new();
+        let mut ids = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ids.len() < 2 {
+            let raw = replies
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            let packet = parse_packet(&raw).unwrap();
+            let TransportInfo::Tcp(tcp) = packet.transport else {
+                panic!("expected TCP")
+            };
+            assert!(!tcp.flags.rst);
+            assert_eq!(tcp.src_port, 8443);
+            data.extend_from_slice(&raw[raw.len() - tcp.payload_len..]);
+            while data.len() >= 2 {
+                let end = 2 + usize::from(u16::from_be_bytes([data[0], data[1]]));
+                if data.len() < end {
+                    break;
+                }
+                let reply = recurse_x::Message::parse(&data[2..end]).unwrap();
+                assert!(!reply.flags.ad);
+                assert_eq!(reply.answers.len(), 1);
+                ids.push(reply.id);
+                data.drain(..end);
+            }
+        }
+        assert_eq!(ids, [0x1234, 0x1235]);
+        assert_eq!(stack.stats().snapshot().dns_queries, 2);
+        assert_eq!(stack.fake_ip_pool().size(), 1);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        stack.stop();
+        assert_eq!(stack.connection_count(), 0);
+    }
+
+    #[test]
+    fn tcp_dns_invalid_length_resets_locally_and_udp_only_never_accepts_the_syn() {
+        let ip = Ipv4Addr::new(198, 18, 0, 2);
+        for (selector, enabled, matched) in [
+            ("any:8443", true, true),
+            ("udp://any:8443", true, false),
+            ("tcp://any:8443", false, false),
+        ] {
+            let dns = ClientDnsSettings::default()
+                .with_interception("hijack", &[selector.into()])
+                .unwrap();
+            let (tx, replies) = mpsc::channel::<BytesMut>();
+            let mut stack = StackBuilder::new()
+                .dns_intercept(enabled)
+                .client_dns(dns)
+                .build();
+            stack.set_tun_tx(tx);
+            stack.start();
+            if matched {
+                let ack = fake_ip_test_syn(&stack, &replies, ip);
+                fake_ip_test_payload(&stack, ip, 0, ack, &[0xff, 0xff]);
+            } else {
+                stack
+                    .process_packet(&build_ipv4_tcp(
+                        Ipv4Addr::LOCALHOST,
+                        ip,
+                        40000,
+                        8443,
+                        1000,
+                        0,
+                        TcpFlags::syn_only(),
+                        64240,
+                        &[],
+                        None,
+                    ))
+                    .unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let packet = replies
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                let TransportInfo::Tcp(tcp) = parse_packet(&packet).unwrap().transport else {
+                    panic!("expected TCP")
+                };
+                assert!(!tcp.flags.syn);
+                if tcp.flags.rst {
+                    break;
+                }
+            }
+            assert_eq!(stack.connection_count(), 0);
+            assert_eq!(stack.stats().snapshot().dns_queries, 0);
+        }
+    }
+
+    #[test]
+    fn fake_tcp_bridges_the_mapped_or_recovered_name_with_original_port_and_bytes() {
+        use std::net::TcpListener;
+
+        let first = b"POST / HTTP/1.1\r\nHost: recovered.ex";
+        let second = b"ample:9999\r\nContent-Length: 7\r\n\r\npayload";
+        for mapping in [None, Some("mapped.example")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (stack, replies) = fake_ip_test_stack(listener.local_addr().unwrap());
+            let ip = mapping.map_or(Ipv4Addr::new(198, 18, 0, 29), |name| {
+                stack.fake_ip_pool().allocate(name).unwrap()
+            });
+            let name = mapping.unwrap_or("recovered.example");
+            let (done, result) = mpsc::channel();
+            let proxy = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                stream.write_all(&[5, 0]).unwrap();
+                let mut request = [0; 5];
+                stream.read_exact(&mut request).unwrap();
+                assert_eq!(request, [5, 1, 0, 3, name.len() as u8]);
+                let mut destination = vec![0; name.len() + 2];
+                stream.read_exact(&mut destination).unwrap();
+                assert_eq!(&destination[..name.len()], name.as_bytes());
+                assert_eq!(&destination[name.len()..], &8443u16.to_be_bytes());
+                stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+                let mut data = vec![0; first.len() + second.len()];
+                stream.read_exact(&mut data).unwrap();
+                assert_eq!(data, [first.as_slice(), second].concat());
+                done.send(()).unwrap();
+            });
+            let ack = fake_ip_test_syn(&stack, &replies, ip);
+            fake_ip_test_payload(&stack, ip, first.len(), ack, second);
+            fake_ip_test_payload(&stack, ip, 0, ack, first);
+            result.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(stack.fake_ip_pool().lookup(ip).as_deref(), mapping);
+            assert_eq!(stack.fake_ip_pool().size(), usize::from(mapping.is_some()));
+            assert_eq!(stack.dns_handler().observed_domain(ip.into()), None);
+            stack.stop();
+            proxy.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_fake_tcp_resets_and_removes_flows_without_a_usable_name() {
+        use std::net::TcpListener;
+
+        for prefix in [
+            None,
+            Some(b"GET / HTTP/1.1\r\nHost: printer.lan\r\n\r\n".as_slice()),
+            Some(b"GET / HTTP/1.1\r\nHost: 127.0.0.01\r\n\r\n".as_slice()),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (stack, replies) = fake_ip_test_stack(listener.local_addr().unwrap());
+            let stale = Ipv4Addr::new(198, 18, 0, 29);
+            let start = Instant::now();
+            let ack = fake_ip_test_syn(&stack, &replies, stale);
+            if let Some(prefix) = prefix {
+                fake_ip_test_payload(&stack, stale, 0, ack, prefix);
+            }
+            loop {
+                let packet = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+                let parsed = parse_packet(&packet).unwrap();
+                let TransportInfo::Tcp(tcp) = parsed.transport else {
+                    panic!("TCP expected")
+                };
+                if tcp.flags.rst {
+                    assert_eq!(parsed.src_addr, IpAddr::V4(stale));
+                    assert_eq!(tcp.seq, ack);
+                    assert_eq!(tcp.src_port, 8443);
+                    break;
+                }
+            }
+            if prefix.is_none() {
+                assert!(start.elapsed() >= sniff::TIMEOUT);
+            }
+            assert_eq!(stack.tcp_manager().connection_count(), 0);
+            assert_eq!(stack.stats().snapshot().tcp_connections_active, 0);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(stack.fake_ip_pool().size(), 0);
+            stack.stop();
+        }
+    }
+
     /// The mapped path still handshakes: an address that *is* in the pool gets a
     /// SYN-ACK and a session keyed by the domain it stands for.
     #[test]
     fn a_mapped_fake_ip_is_answered_with_syn_ack() {
-        let (stack, rx) = start_stack_with_tun();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
         let fake = stack
             .fake_ip_pool()
             .allocate("example.com")
@@ -2175,6 +2637,8 @@ mod tests {
             other => panic!("expected a TCP answer, got {other:?}"),
         }
         assert_eq!(stack.tcp_manager().connection_count(), 1);
+        stack.stop();
+        assert_eq!(stack.tcp_manager().connection_count(), 0);
     }
 
     /// UDP to an unmapped fake address is dropped: the destination cannot be
@@ -2208,7 +2672,8 @@ mod tests {
     fn an_ipv6_syn_is_answered_in_its_own_family() {
         use crate::netstack::solidtcp::packet::build_ipv6_tcp;
 
-        let (stack, rx) = start_stack_with_tun();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
         let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().expect("client address");
         let target: Ipv6Addr = "2001:db8::10".parse().expect("target address");
         let syn = build_ipv6_tcp(
@@ -2242,5 +2707,7 @@ mod tests {
             other => panic!("expected a TCP answer, got {other:?}"),
         }
         assert_eq!(stack.tcp_manager().connection_count(), 1);
+        stack.stop();
+        assert_eq!(stack.tcp_manager().connection_count(), 0);
     }
 }

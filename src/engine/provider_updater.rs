@@ -1,9 +1,45 @@
+use crate::common::cancel::CancellationToken;
 use crate::engine::error::Result;
 use crate::engine::proxy_provider::ProxyProviderManager;
 use crate::engine::rule_provider::RuleProviderManager;
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Initial loads use the candidate profile. Periodic refreshes use the active
+/// resolver. Nothing is installed globally until the entire profile succeeds.
+#[derive(Default)]
+pub(super) struct ProviderClient<'a> {
+    dns: Option<&'a super::config::DnsConfig>,
+    resolver: std::cell::OnceCell<Option<Arc<crate::dns::engine_resolver::EngineResolver>>>,
+}
+
+impl<'a> ProviderClient<'a> {
+    pub(super) fn staged(dns: &'a super::config::DnsConfig) -> Self {
+        Self {
+            dns: Some(dns),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn download(
+        &self,
+        url: &str,
+        limit: usize,
+    ) -> std::result::Result<crate::common::HttpResponse, crate::common::HttpError> {
+        use crate::dns::engine_resolver::{self, EngineResolver};
+        let resolver = self.resolver.get_or_init(|| match self.dns {
+            Some(dns) => {
+                // A candidate profile must never replace a live resolver's snapshot.
+                let mut settings = dns.resolver_settings();
+                settings.persist = None;
+                EngineResolver::from_settings(settings).map(Arc::new)
+            }
+            None => engine_resolver::resolver(),
+        });
+        crate::common::HttpClient::download(url, limit, Duration::from_secs(30), resolver.clone())
+    }
+}
 
 /// Readers must see either the previous subscription or the full validated download.
 pub(super) fn cache_download(path: &std::path::Path, content: &[u8]) {
@@ -67,8 +103,18 @@ pub struct ProviderUpdater {
     /// Re-syncs the live proxy registry after provider refreshes so refreshed
     /// nodes are actually reachable without a full reload.
     proxy_registry_sync: Option<Arc<dyn ProviderRegistrySync>>,
-    running: Arc<RwLock<bool>>,
-    shutdown_tx: Arc<RwLock<Option<std::sync::mpsc::Sender<()>>>>,
+    worker: Mutex<Option<UpdateWorker>>,
+}
+
+struct UpdateWorker {
+    cancel: CancellationToken,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl Drop for UpdateWorker {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl ProviderUpdater {
@@ -78,8 +124,7 @@ impl ProviderUpdater {
             proxy_provider_manager: None,
             rule_provider_manager: None,
             proxy_registry_sync: None,
-            running: Arc::new(RwLock::new(false)),
-            shutdown_tx: Arc::new(RwLock::new(None)),
+            worker: Mutex::new(None),
         }
     }
 
@@ -99,27 +144,22 @@ impl ProviderUpdater {
     }
 
     pub fn start(&self) -> Result<()> {
-        let mut running = self.running.write();
-        if *running {
-            tracing::warn!("Provider updater is already running");
+        let mut worker = self.worker.lock();
+        if worker.as_ref().is_some_and(|w| !w.handle.is_finished()) {
             return Ok(());
         }
-        *running = true;
-        drop(running);
-
-        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
-        {
-            let mut tx_guard = self.shutdown_tx.write();
-            *tx_guard = Some(shutdown_tx);
+        if self.config.check_interval.is_zero() {
+            return Err(crate::engine::error::Error::config(
+                "Provider check interval must be positive",
+            ));
         }
-
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
         let config = self.config.clone();
         let proxy_manager = self.proxy_provider_manager.clone();
         let rule_manager = self.rule_provider_manager.clone();
         let proxy_registry_sync = self.proxy_registry_sync.clone();
-        let running = Arc::clone(&self.running);
-
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("provider-updater".to_string())
             .spawn(move || {
                 Self::update_loop(
@@ -127,8 +167,7 @@ impl ProviderUpdater {
                     proxy_manager,
                     rule_manager,
                     proxy_registry_sync,
-                    running,
-                    shutdown_rx,
+                    token,
                 );
             })
             .map_err(|e| {
@@ -137,6 +176,8 @@ impl ProviderUpdater {
                 ))
             })?;
 
+        *worker = Some(UpdateWorker { cancel, handle });
+        drop(worker);
         tracing::info!(
             "Provider updater started with check interval: {:?}",
             self.config.check_interval
@@ -150,62 +191,37 @@ impl ProviderUpdater {
         proxy_manager: Option<Arc<ProxyProviderManager>>,
         rule_manager: Option<Arc<RuleProviderManager>>,
         proxy_registry_sync: Option<Arc<dyn ProviderRegistrySync>>,
-        running: Arc<RwLock<bool>>,
-        shutdown_rx: std::sync::mpsc::Receiver<()>,
+        cancel: CancellationToken,
     ) {
-        loop {
-            // Wait for the next check tick or a shutdown signal, whichever
-            // comes first. `recv_timeout` doubles as the interval sleep.
-            match shutdown_rx.recv_timeout(config.check_interval) {
-                Ok(()) => {
-                    tracing::info!("Provider updater received shutdown signal");
-                    break;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    tracing::info!("Provider updater channel closed");
-                    break;
-                }
-            }
-
-            if !*running.read() {
-                break;
-            }
-
+        while !cancel.wait(config.check_interval) {
             if config.enable_proxy_provider_update
                 && let Some(ref manager) = proxy_manager
+                && Self::update_proxy_providers(manager)
+                && let Some(ref sync) = proxy_registry_sync
+                && let Err(error) = sync.sync_providers()
             {
-                Self::update_proxy_providers(manager);
-                // Refreshed nodes are new proxy objects; re-sync the
-                // shared registry so groups pick them up immediately.
-                if let Some(ref sync) = proxy_registry_sync
-                    && let Err(error) = sync.sync_providers()
-                {
-                    tracing::warn!(
-                        "Failed to re-sync proxy registry after provider update: {}",
-                        error
-                    );
-                }
+                tracing::warn!("Failed to update live proxy registry: {error}");
             }
 
-            if config.enable_rule_provider_update
+            if !cancel.is_cancelled()
+                && config.enable_rule_provider_update
                 && let Some(ref manager) = rule_manager
             {
                 Self::update_rule_providers(manager);
             }
 
-            if config.enable_health_check
+            if !cancel.is_cancelled()
+                && config.enable_health_check
                 && let Some(ref manager) = proxy_manager
             {
                 Self::health_check_proxies(manager);
             }
         }
 
-        *running.write() = false;
         tracing::info!("Provider updater stopped");
     }
 
-    fn update_proxy_providers(manager: &ProxyProviderManager) {
+    fn update_proxy_providers(manager: &ProxyProviderManager) -> bool {
         let results = manager.update_all();
         let mut updated_count = 0;
         let mut error_count = 0;
@@ -228,6 +244,7 @@ impl ProviderUpdater {
                 error_count
             );
         }
+        updated_count > 0
     }
 
     fn update_rule_providers(manager: &RuleProviderManager) {
@@ -281,27 +298,21 @@ impl ProviderUpdater {
     }
 
     pub fn stop(&self) -> Result<()> {
-        let mut running = self.running.write();
-        if !*running {
-            return Ok(());
-        }
-        *running = false;
-        drop(running);
-
-        let mut tx_guard = self.shutdown_tx.write();
-        if let Some(tx) = tx_guard.take() {
-            let _ = tx.send(());
-        }
-
-        tracing::info!("Provider updater stopping...");
+        // A previous generation may still be finishing I/O. Its token cannot
+        // cancel a worker started by a subsequent reload.
+        self.worker.lock().take();
         Ok(())
     }
 
     pub fn is_running(&self) -> bool {
-        *self.running.read()
+        self.worker
+            .lock()
+            .as_ref()
+            .is_some_and(|w| !w.handle.is_finished())
     }
 
     pub fn force_update_all(&self) -> Result<()> {
+        let mut failure = None;
         if let Some(ref manager) = self.proxy_provider_manager {
             for provider in manager.get_all_providers() {
                 if let Err(e) = provider.update() {
@@ -310,7 +321,13 @@ impl ProviderUpdater {
                         provider.name(),
                         e
                     );
+                    failure.get_or_insert(e);
                 }
+            }
+            if let Some(sync) = &self.proxy_registry_sync
+                && let Err(error) = sync.sync_providers()
+            {
+                failure.get_or_insert(error);
             }
         }
 
@@ -322,11 +339,12 @@ impl ProviderUpdater {
                         provider.name(),
                         e
                     );
+                    failure.get_or_insert(e);
                 }
             }
         }
 
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     pub fn force_health_check_all(&self) -> Result<()> {
@@ -405,11 +423,21 @@ mod tests {
         updater.start().unwrap();
         assert!(updater.is_running());
 
-        std::thread::sleep(Duration::from_millis(50));
-
+        let old_token = updater.worker.lock().as_ref().unwrap().cancel.clone();
         updater.stop().unwrap();
-
-        std::thread::sleep(Duration::from_millis(150));
+        updater.start().unwrap();
+        assert!(old_token.is_cancelled());
+        assert!(
+            !updater
+                .worker
+                .lock()
+                .as_ref()
+                .unwrap()
+                .cancel
+                .is_cancelled()
+        );
+        assert!(updater.is_running());
+        updater.stop().unwrap();
         assert!(!updater.is_running());
     }
 

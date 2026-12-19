@@ -1,3 +1,5 @@
+use super::udp_sessions::SessionSink;
+use super::udp_sessions::UdpSessions;
 use crate::common::stream::BoxStream;
 use crate::crypto::aead::{Aead, Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
 use crate::crypto::digest::Digest;
@@ -7,11 +9,11 @@ use crate::engine::config::OutboundConfig;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::engine::tls::yaml_value_to_string;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a Shadowsocks UDP session may stay silent before it folds.
@@ -23,10 +25,6 @@ const SS_UDP_SESSION_IDLE: Duration = Duration::from_secs(120);
 /// Read timeout of the session reader between liveness checks.
 const SS_UDP_POLL: Duration = Duration::from_secs(30);
 
-/// Hard cap on concurrently live UDP sessions (one thread + one socket each).
-/// Beyond it new flows fail fast instead of exhausting threads and fds.
-const MAX_UDP_SESSIONS: usize = 1024;
-
 /// Shadowsocks outbound proxy
 pub struct ShadowsocksOutbound {
     config: OutboundConfig,
@@ -37,21 +35,7 @@ pub struct ShadowsocksOutbound {
     udp_enabled: bool,
     /// The SIP003 plugin shaping this node's stream, if the profile names one.
     plugin: crate::engine::outbound::sip003::Plugin,
-    /// One UDP session per (client association, destination), so replies
-    /// reach exactly the association that sent the datagrams.
-    udp_sessions: parking_lot::Mutex<HashMap<(usize, String), Arc<SsUdpSession>>>,
-    /// Sessions whose reader thread has not exited yet.
-    live_udp_sessions: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-/// Decrements the live-session count when a reader thread (or a failed
-/// spawn) drops it.
-struct LiveSessionGuard(Arc<std::sync::atomic::AtomicUsize>);
-
-impl Drop for LiveSessionGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+    udp_sessions: UdpSessions<SsUdpSession>,
 }
 
 impl OutboundProxy for ShadowsocksOutbound {
@@ -108,9 +92,13 @@ impl OutboundProxy for ShadowsocksOutbound {
                 "UDP relay is not enabled for this Shadowsocks proxy",
             ));
         }
-        let session = self.udp_session(sink, target)?;
-        session.register_sink(sink);
-        session.send(&self.password, data)
+        self.udp_sessions
+            .get_or_open(sink, target, "corduit-ss-udp", || {
+                let session = self.create_udp_session(sink, target)?;
+                let password = self.password.clone();
+                Ok((session, move |reader| pump_ss_udp_replies(reader, password)))
+            })?
+            .send(&self.password, data)
     }
 
     fn test_http_latency(
@@ -242,53 +230,15 @@ impl ShadowsocksOutbound {
             cipher,
             udp_enabled,
             plugin,
-            udp_sessions: parking_lot::Mutex::new(HashMap::new()),
-            live_udp_sessions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            udp_sessions: UdpSessions::new(),
         })
     }
 
-    /// The live UDP session for `(sink, target)`, created on first use.
-    ///
-    /// Dead sessions (their reader has exited) are replaced, and the map is
-    /// pruned of them on the way.
-    fn udp_session(
+    fn create_udp_session(
         &self,
         sink: &Arc<UdpReplySink>,
         target: &TargetAddr,
-    ) -> Result<Arc<SsUdpSession>> {
-        let key = (Arc::as_ptr(sink) as usize, target.to_string());
-        if let Some(existing) = self.udp_sessions.lock().get(&key)
-            && existing.alive.load(Ordering::Acquire)
-        {
-            return Ok(Arc::clone(existing));
-        }
-
-        if self.live_udp_sessions.load(Ordering::Acquire) >= MAX_UDP_SESSIONS {
-            return Err(Error::network(format!(
-                "Shadowsocks UDP session limit reached ({MAX_UDP_SESSIONS})"
-            )));
-        }
-
-        let session = Arc::new(self.create_udp_session(target)?);
-        let password = self.password.clone();
-        let reader_session = Arc::clone(&session);
-        self.live_udp_sessions.fetch_add(1, Ordering::AcqRel);
-        let guard = LiveSessionGuard(Arc::clone(&self.live_udp_sessions));
-        std::thread::Builder::new()
-            .name("corduit-ss-udp".into())
-            .spawn(move || {
-                let _guard = guard;
-                pump_ss_udp_replies(reader_session, password);
-            })
-            .map_err(|e| Error::network(format!("Failed to spawn the SS UDP reader: {e}")))?;
-
-        let mut sessions = self.udp_sessions.lock();
-        sessions.retain(|_, session| session.alive.load(Ordering::Acquire));
-        sessions.insert(key, Arc::clone(&session));
-        Ok(session)
-    }
-
-    fn create_udp_session(&self, target: &TargetAddr) -> Result<SsUdpSession> {
+    ) -> Result<SsUdpSession> {
         let cipher_spec = CipherSpec::new(&self.cipher)?;
         let resolve_timeout = Duration::from_secs(10);
         let resolved: SocketAddr =
@@ -311,9 +261,8 @@ impl ShadowsocksOutbound {
         Ok(SsUdpSession {
             socket,
             cipher_spec,
-            sinks: parking_lot::Mutex::new(Vec::new()),
+            sink: SessionSink::new(sink),
             last_active: parking_lot::Mutex::new(Instant::now()),
-            alive: AtomicBool::new(true),
             target: target.clone(),
         })
     }
@@ -421,35 +370,22 @@ impl ShadowsocksOutbound {
 
 /// One long-lived Shadowsocks UDP relay for one destination.
 ///
-/// The socket carries every datagram of the flow — Shadowsocks puts the
-/// destination in each packet's own header, so one socket serves one target
-/// cleanly — and the reader thread decrypts replies and hands them to every
-/// live sink. Sinks are `Weak` on purpose: the flows that own them come and
-/// go, and a session must not keep a dead flow's socket alive.
+/// Each session belongs to a single association. A weak sink lets the
+/// association release its client socket independently of the reply reader.
 struct SsUdpSession {
     socket: std::net::UdpSocket,
     cipher_spec: CipherSpec,
-    sinks: parking_lot::Mutex<Vec<Weak<UdpReplySink>>>,
+    sink: SessionSink,
     last_active: parking_lot::Mutex<Instant>,
-    alive: AtomicBool,
     target: TargetAddr,
 }
 
 impl SsUdpSession {
-    fn register_sink(&self, sink: &Arc<UdpReplySink>) {
-        let mut sinks = self.sinks.lock();
-        let pointer = Arc::as_ptr(sink);
-        sinks.retain(|existing| existing.strong_count() > 0);
-        if !sinks
-            .iter()
-            .any(|existing| std::ptr::eq(existing.as_ptr(), pointer))
-        {
-            sinks.push(Arc::downgrade(sink));
-        }
-    }
-
     fn send(&self, password: &str, data: &[u8]) -> Result<()> {
         let encrypted = encrypt_udp_datagram(password, &self.target, data, &self.cipher_spec)?;
+        if !self.sink.active() {
+            return Err(Error::network("Shadowsocks UDP association closed"));
+        }
         self.socket
             .send(&encrypted)
             .map_err(|e| Error::network(format!("Failed to send UDP packet: {e}")))?;
@@ -460,35 +396,26 @@ impl SsUdpSession {
 
 /// Read replies until the flow goes quiet for [`SS_UDP_SESSION_IDLE`].
 fn pump_ss_udp_replies(session: Arc<SsUdpSession>, password: String) {
-    let mut buf = vec![0u8; 65535];
-    loop {
-        match crate::common::socket::recv_udp_timeout(&session.socket, &mut buf, SS_UDP_POLL) {
-            Ok(len) => {
+    while session.sink.active() {
+        match crate::common::datagram::recv(&session.socket, SS_UDP_POLL) {
+            Ok(packet) => {
+                let Some(sink) = session.sink.upgrade() else {
+                    break;
+                };
                 *session.last_active.lock() = Instant::now();
-                match decrypt_udp_datagram(&password, &session.cipher_spec, &buf[..len]) {
-                    Ok((payload, _source)) => {
-                        let sinks: Vec<Arc<UdpReplySink>> = {
-                            let mut guard = session.sinks.lock();
-                            let mut live = Vec::with_capacity(guard.len());
-                            guard.retain(|weak| match weak.upgrade() {
-                                Some(sink) => {
-                                    live.push(sink);
-                                    true
-                                }
-                                None => false,
-                            });
-                            live
-                        };
-                        for sink in sinks {
-                            sink.deliver(&session.target, &payload);
-                        }
-                    }
+                match decrypt_udp_datagram(&password, &session.cipher_spec, &packet) {
+                    Ok((payload, _source)) => sink.deliver(&session.target, &payload),
                     Err(e) => {
                         tracing::debug!("Shadowsocks UDP reply could not be decrypted: {e}");
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::ConnectionReset
+                ) =>
+            {
                 if session.last_active.lock().elapsed() >= SS_UDP_SESSION_IDLE {
                     break;
                 }
@@ -499,7 +426,6 @@ fn pump_ss_udp_replies(session: Arc<SsUdpSession>, password: String) {
             }
         }
     }
-    session.alive.store(false, Ordering::Release);
 }
 
 /// SOCKS5-style address header the Shadowsocks UDP payload starts with.
@@ -1111,6 +1037,13 @@ mod tests {
     }
 
     fn accept_peer(listener: std::net::TcpListener, cipher: &str) -> ShadowsocksStream {
+        accept_target(listener, cipher).0
+    }
+
+    fn accept_target(
+        listener: std::net::TcpListener,
+        cipher: &str,
+    ) -> (ShadowsocksStream, TargetAddr) {
         let (mut socket, _) = listener.accept().unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -1130,8 +1063,41 @@ mod tests {
         );
         let mut address = [0; 259];
         let size = peer.read(&mut address).unwrap();
-        assert_eq!(parse_address_header(&address[..size]).unwrap().1, size);
-        peer
+        let (target, consumed) = parse_address_header(&address[..size]).unwrap();
+        assert_eq!(consumed, size);
+        (peer, target)
+    }
+
+    #[test]
+    fn public_latency_probe_uses_the_selected_cipher_and_checks_http_status() {
+        let cipher = "chacha20-ietf-poly1305";
+        for status in [204, 503] {
+            let (_, listener) = loopback_outbound(cipher);
+            let port = listener.local_addr().unwrap().port();
+            let worker = std::thread::spawn(move || {
+                let (mut peer, target) = accept_target(listener, cipher);
+                assert_eq!(target, TargetAddr::Domain("www.gstatic.com".into(), 80));
+                let mut request = [0; 2048];
+                let len = peer.read(&mut request).unwrap();
+                assert!(request[..len].starts_with(b"GET /generate_204 HTTP/1.1\r\n"));
+                peer.write_all(b"HTTP/1.").unwrap();
+                write!(peer, "1 {status} Test\r\n\r\n").unwrap();
+            });
+            let result = crate::api::test_shadowsocks_latency(
+                "127.0.0.1".into(),
+                port,
+                "test".into(),
+                cipher.into(),
+                3000,
+            )
+            .unwrap();
+            worker.join().unwrap();
+            assert_eq!(result.success, status == 204);
+            assert_eq!(result.latency_ms.is_some(), status == 204);
+            if status == 503 {
+                assert!(result.error.unwrap().contains("503"));
+            }
+        }
     }
 
     #[test]

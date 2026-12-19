@@ -1,38 +1,47 @@
 # Rust API
 
-`corduit::api` 是类型化**同步**接口，是所有传输（FFI / HTTP / WS）最终调用的那层。绝大多数函数返回 `Result<T, String>`，失败信息是人类可读字符串；没有 panic 路径。
+`corduit::api` 提供同步引擎接口，无需异步运行时。网络调用受套接字超时约束。Unix 与 Windows 上的普通 TCP 转发及 VLESS UDP 回包按组调度。
 
-引擎是同步的：不需要 async runtime、不需要 `.await`、不需要 `#[tokio::main]`。阻塞操作由 socket 超时约束，长连接由专用线程承载。
+`engine::Config` 提供 `import_json`、`import_yaml`、`import_toml`、`import_binary` 和 `import_file`。这些离线入口返回 `ImportedConfig`，保留引擎配置和两类订阅声明。`validate()` 可重新检查修改后的配置，不拉取订阅或读取 Geo 文件。`to_yaml()` 和 `to_binary()` 导出经过校验的原生配置，包含凭据。`.rbin` 文件未加密。启动与重载还会检查所引用的 Geo 资源。详见[配置](Configuration.md)。
 
 > `api::init_app()`（幂等）安装日志订阅器；`start_proxy_*` / `initialize_corduit` 内部会自动处理。
 
-## 生命周期
+## 配置文件与生命周期
 
 ```rust,no_run
 use corduit::api;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    api::init_app();
-
-    // 启动（JSON 字符串）
-    api::start_proxy_from_yaml(config_json.to_string())?;
-
-    // 启动（从文件）
-    api::start_proxy_from_file("/path/config.json".to_string())?;
-
-    // 是否运行
-    let running = api::is_proxy_running()?;
-
-    // 热重载
-    api::reload_config_from_yaml(new_config_json.to_string())?;
-
-    // 停止
-    api::stop_proxy()?;
-    Ok(())
+fn main() -> Result<(), String> {
+    api::start_proxy_from_file("config.yaml".into())?;
+    let result = api::reload_config_from_file("updated.yaml".into());
+    let stopped = api::stop_proxy();
+    result.and(stopped)
 }
 ```
 
-## 现代引擎 API（推荐）
+内存中的 JSON 或 YAML 使用 `start_proxy_from_yaml` 和 `reload_config_from_yaml`。TOML 使用 `start_proxy_from_toml` 和 `reload_config_from_toml`。文件入口还支持 `.rbin`。单份输入上限为 16 MiB，重载时需传入完整配置。
+
+## ArcadiaPlus
+
+仍依赖 Corduit `0.4.5` 的宿主需要切换到包含以下接口的构建，重新链接应用与扩展，并使用同一版本的 [C 头文件](../include/corduit_vpn.h)。ArcadiaPlus 的发布包需单独集成和验收。
+
+1. 将完整订阅交给 `Config::import_yaml` 或 `Config::import_json`。保留原文和两类 provider 声明，展示导入错误的字段位置。用户修改映射后重新校验。不要预先删除节点、跳过未知规则或替换出站。自定义分类映射见[规则说明](Rules.md#geosite-providers)。
+2. 配置 Geo 资源后调用 `api::start_proxy_from_yaml`。确认环回 SOCKS5 或 mixed 入站可用，端口和认证与宿主设置一致。切换配置使用 `api::reload_config_from_yaml`，仅在成功后切换界面中的活动配置。变更入站、认证、IPv6 策略或客户端 DNS 映射前先停用 TUN。
+3. Linux 原生接管需要可用的 `/dev/net/tun`、`iproute2` 和网络管理权限。macOS 原生接管使用 `utun`，需要配置接口和系统路由的权限。调用 `api::enable_tun_mode_with_mode`，参数为 `global`、`rule` 或 `direct`。检查调用结果、`TunStatus.enabled` 和 `TunStatus.error`。接管失败时保留诊断，不能把普通系统代理标记为全局 TUN。
+4. 宿主监测默认路由和网络切换。切换时调用 `api::disable_tun_mode`，确认已停用且没有清理错误，再按新网络重新启用。退出前先撤销接管，再调用 `api::stop_proxy`。若清理失败，保留运行时并重试撤销，避免丢失待清理的路由记录。
+
+### Apple Packet Tunnel
+
+iOS 需要签名的 `NEPacketTunnelProvider` 扩展、匹配的 Network Extension entitlement 和用户授权。应用壳负责管理 VPN 配置。扩展进程负责启动本地入站，通过 `setTunnelNetworkSettings` 配置双栈地址、路由、DNS、MTU 与出站豁免，并持续驱动 `NEPacketTunnelFlow`。macOS 采用扩展时也走这条路径，避免同时启用原生路由接管。
+
+- 系统设置生效且 SOCKS5 入站就绪后调用 `corduit_packet_flow_start(mode, mtu)`。返回值为会话 ID，零表示失败。`0` 沿用配置，全局、直连、规则的模式值依次为 `1`、`2`、`3`。MTU 至少为 1280，建议与宿主统一为 1400。
+- `readPackets` 每次回调后继续安排读取。逐包调用 `corduit_packet_flow_submit`，传入完整 IP 报文，不带 utun 四字节前缀。返回 `1` 表示已接收，`0` 表示队列已满，`-1` 表示无效报文或会话。限制重试队列并记录丢包。
+- 在独立串行队列调用 `corduit_packet_flow_read`，缓冲区至少 65,535 字节，单次等待上限为 1,000 ms。正值为长度，按版本字段选择 `AF_INET` 或 `AF_INET6` 后交给 `writePackets`。零表示超时，负值需检查会话和调用参数。
+- 先停止提交，再调用 `corduit_packet_flow_stop(id)`。成功返回 `0`，过期 ID 返回 `-1`，不会终止新会话。等待读循环退出再释放缓冲区和引擎。旧回调不得复用下一次会话 ID。设备验收应包含 Wi-Fi 与蜂窝切换、休眠恢复、IPv6 单栈、DNS 故障及撤销 VPN 授权。
+
+## CorduitConfig 接口
+
+`initialize_corduit`、`reload_corduit` 与 `test_config` 解析 `CorduitConfig` JSON，拒绝重复键和未知订阅字段。`test_config` 构建代理管理器，可能读取订阅文件或访问网络。离线校验请使用 `Config::import_*`。
 
 ```rust,no_run
 // 初始化引擎（不启动）
@@ -54,6 +63,8 @@ let ok = api::test_config(config_json.to_string())?;
 let info = api::get_system_info()?;
 let version = api::get_version();
 ```
+
+在 Windows 上，`get_system_info()` 使用系统 API 采样。超过 64 个逻辑处理器时，CPU 使用率仅覆盖调用线程的主处理器组。物理核心与逻辑线程数仍按整机统计。
 
 ## 流量与连接
 
@@ -92,6 +103,8 @@ let selected = api::get_selected_proxy_in_group("auto".to_string())?; // Option<
 
 ## 测速
 
+`test_tcp_connectivity` 使用当前 DNS 策略和双栈拨号器，接受 `::1` 与 `[::1]` 两种写法。`test_shadowsocks_latency` 使用正式出站实现，计时覆盖建连、握手和收到 HTTP 最终状态行，200–399 为成功。`test_proxy_latency` 经本机 HTTP 或混合入站发起请求，参数中的地址和端口用于标记结果。测量特定出站应调用 `test_outbound_latency`。
+
 ```rust,no_run
 // 单点 TCP / 代理测速
 let r = api::test_proxy_latency("1.2.3.4".into(), 8388, 3000)?;
@@ -111,6 +124,10 @@ let batch = api::test_proxies_latency(vec![("a.com".into(), 443), ("b.com".into(
 ```rust,no_run
 let rules = api::get_rules()?;                  // Vec<RuleDto>
 let dns = api::get_dns_config()?;               // DnsConfigDto
+let stats = api::get_dns_stats();               // DnsStatsDto
+if let Some(primary) = stats.primary {
+    println!("queries={} hits={}", primary.queries, primary.cache_hits);
+}
 
 api::set_proxy_mode(3)?;                        // 1=global 2=direct 3=rule
 let mode = api::get_proxy_mode()?;

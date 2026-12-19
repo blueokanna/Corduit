@@ -1,291 +1,247 @@
-//! The resolver the engine falls back on while its own tunnel captures DNS.
-//!
-//! A TUN device points the operating system's resolver at an address inside
-//! the tunnel (`198.18.0.2` on Windows), because DNS is how a transparent
-//! tunnel learns the names behind the connections it carries. That hijack is
-//! correct for every other process on the machine and wrong for exactly one:
-//! the engine itself. The engine **is** the tunnel, so a lookup that follows
-//! the OS resolver comes back with a fake address that routes straight back
-//! into the engine — and a profile without its own `dns` section has no other
-//! resolver to fall back on. The dial then either loops into itself or fails
-//! after the resolver's full retry budget, which is what "TUN mode has no
-//! internet" looks like from the outside.
-//!
-//! The fix is not to special-case DNS interception; it is to resolve through
-//! the servers that answered *before* the tunnel existed. [`set_servers`] is
-//! called with the physical interface's own DNS addresses — snapshotted by the
-//! platform layer at the moment the tunnel is raised — and from then on
-//! [`resolve`] and [`resolve_any`] query those servers directly: one UDP
-//! exchange per attempt, from a socket pinned to the physical interface, so
-//! the datagram leaves the machine instead of re-entering the tunnel.
-//!
-//! Nothing here runs unless the platform layer armed it: with an empty server
-//! list [`is_active`] is false and every caller keeps its previous behaviour
-//! (the system resolver). The one module-level promise is that the fallback
-//! order stays: the profile's resolver first (`engine_resolver`), this second,
-//! the OS resolver last and only while no tunnel is capturing it.
-//!
-//! Answers are cached briefly — long enough that one page load does not turn
-//! into a burst of identical queries, short enough that a server-side address
-//! change is picked up on the next dial rather than at the next restart.
+//! DNS captured before TUN route installation. Each network owns its RecurseX
+//! cache and upstream selector. An empty capture blocks system resolution until
+//! teardown, including during bootstrap of a hostname-based profile upstream.
 
-use parking_lot::Mutex;
-use recurse_x::{Message, Name, RData, RrClass, RrType};
-use std::collections::HashMap;
+use super::engine_resolver::{
+    AddressAnswer, EngineDnsSettings, EngineResolver, NegativeDnsAnswer, negative_dns_answer,
+};
+use parking_lot::RwLock;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
-use tracing::{debug, info};
+use std::sync::Arc;
 
-/// Ceiling on the captured server list: a machine with a dozen VPN adapters
-/// still gets the first few, and the list stays inspectable in a log line.
 const MAX_SERVERS: usize = 8;
 
-/// How many captured servers one lookup tries before giving up.
-const MAX_ATTEMPTS: usize = 4;
-
-/// Per-attempt budget. This path exists so a dial does not stall on a resolver
-/// the dial no longer trusts, so it is deliberately shorter than the OS
-/// resolver's own retries.
-const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
-
-/// How long an answer is reused. Short on purpose: the servers are the
-/// network's own, and their answers are the only ones a tunnel-less path got.
-const POSITIVE_TTL: Duration = Duration::from_secs(60);
-const NEGATIVE_TTL: Duration = Duration::from_secs(5);
-
-/// Cap on the answer cache. A dial-heavy minute covers a few hundred names;
-/// beyond that the cache is cleared rather than grown.
-const MAX_CACHE_ENTRIES: usize = 1024;
-
-/// DNS servers of the physical network, snapshotted before the tunnel's own
-/// DNS was installed.
-static TRUSTED_SERVERS: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
-
-/// Rotating first server, so a dead entry cannot be hit by every lookup.
-static NEXT_SERVER: AtomicUsize = AtomicUsize::new(0);
-
-/// Query ids. A stub resolver's transaction id is not a security boundary
-/// against an on-path attacker (there is none to defend against here — this
-/// socket leaves through the physical interface the server is reached
-/// through), but it must not be *predictable* either, or an off-path spoofer
-/// could race the answer. A seeded counter overlaps nothing in practice.
-static NEXT_QUERY_ID: AtomicU16 = AtomicU16::new(0);
-
-struct CacheEntry {
-    expires: Instant,
-    addresses: Vec<IpAddr>,
+struct Network {
+    servers: Vec<SocketAddr>,
+    resolver: Option<EngineResolver>,
+    unscoped: Option<EngineResolver>,
 }
 
-static ANSWER_CACHE: Mutex<Option<HashMap<String, CacheEntry>>> = Mutex::new(None);
+static NETWORK: RwLock<Option<Arc<Network>>> = RwLock::new(None);
 
-/// Install the servers a lookup may fall back on, replacing any previous set.
-///
-/// Called by the platform layer right before it raises a TUN whose DNS will
-/// capture the system resolver, and cleared when that tunnel goes away.
+/// Install a physical DNS snapshot, or disarm when the list is empty.
 pub fn set_servers(servers: Vec<SocketAddr>) {
-    let mut deduped: Vec<SocketAddr> = Vec::new();
+    if servers.is_empty() {
+        clear();
+    } else {
+        capture(servers);
+    }
+}
+
+pub(crate) fn capture(servers: Vec<SocketAddr>) {
+    let mut unique = Vec::new();
     for server in servers {
-        if server.port() != 0 && !deduped.contains(&server) {
-            deduped.push(server);
-        }
-        if deduped.len() == MAX_SERVERS {
-            break;
+        if server.port() != 0
+            && !server.ip().is_unspecified()
+            && !server.ip().is_multicast()
+            && !unique.contains(&server)
+        {
+            unique.push(server);
+            if unique.len() == MAX_SERVERS {
+                break;
+            }
         }
     }
-    if deduped.is_empty() {
-        info!("trusted DNS: disarmed");
+    // RecurseX endpoints carry an IP and port. A scoped Windows link-local
+    // endpoint is usable only through its matching IPV6_UNICAST_IF pin.
+    let build = |include_scoped: bool| {
+        let nameservers = unique
+            .iter()
+            .filter(|s| include_scoped || !scoped(s))
+            .map(|s| SocketAddr::new(s.ip(), s.port()).to_string())
+            .collect();
+        EngineResolver::from_settings(EngineDnsSettings {
+            nameservers,
+            cache_size: 1024,
+            ..Default::default()
+        })
+    };
+    let resolver = build(true);
+    let unscoped = if unique.iter().any(scoped) {
+        build(false)
     } else {
-        info!(
-            ?deduped,
-            "trusted DNS: armed for the duration of the tunnel"
+        None
+    };
+    let network = Arc::new(Network {
+        servers: unique,
+        resolver,
+        unscoped,
+    });
+    let previous = NETWORK.write().replace(network);
+    drop(previous);
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn physical_servers(text: &str, darwin: bool, available: [bool; 2]) -> Vec<SocketAddr> {
+    let mut servers = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let address = if darwin {
+            // The scoped section can repeat the same servers on other links.
+            if line.starts_with("DNS configuration (for scoped queries)")
+                || (line.starts_with("resolver #") && line != "resolver #1")
+            {
+                break;
+            }
+            if !line.starts_with("nameserver[") {
+                continue;
+            }
+            let Some((_, address)) = line.split_once(':') else {
+                continue;
+            };
+            address.trim()
+        } else {
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() != Some("nameserver") {
+                continue;
+            }
+            let Some(address) = fields.next() else {
+                continue;
+            };
+            address
+        };
+        let Ok(ip) = address.parse::<IpAddr>() else {
+            continue;
+        };
+        let ip = ip.to_canonical();
+        if !available[usize::from(ip.is_ipv6())]
+            || ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+        {
+            continue;
+        }
+        servers.push(SocketAddr::new(ip, 53));
+    }
+    servers
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub(crate) fn capture_desktop(available: [bool; 2]) {
+    #[cfg(target_os = "linux")]
+    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let text = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--dns")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .unwrap_or_default();
+    let servers = physical_servers(&text, cfg!(target_os = "macos"), available);
+    if servers.is_empty() {
+        tracing::warn!(
+            "No independent desktop DNS endpoint. TUN hostname resolution needs a profile with literal DNS or default-nameserver"
         );
     }
-    *TRUSTED_SERVERS.lock() = deduped;
-    *ANSWER_CACHE.lock() = None;
+    capture(servers);
 }
 
-/// Disarm the fallback; the system resolver becomes the last word again.
+/// Release the snapshot after removing the capture routes.
 pub fn clear() {
-    set_servers(Vec::new());
+    let previous = NETWORK.write().take();
+    drop(previous);
 }
 
-/// Whether the fallback is armed.
+/// Active even with no reachable physical server, to prevent DNS recursion.
 pub fn is_active() -> bool {
-    !TRUSTED_SERVERS.lock().is_empty()
+    NETWORK.read().is_some()
 }
 
-/// The armed servers, for logging and tests.
 pub fn servers() -> Vec<SocketAddr> {
-    TRUSTED_SERVERS.lock().clone()
+    NETWORK
+        .read()
+        .as_ref()
+        .map(|n| n.servers.clone())
+        .unwrap_or_default()
 }
 
-/// Resolve `domain` through the captured servers, asking for one family.
-///
-/// `want_v6` selects the question type; a name with no record of that family
-/// answers with an empty list, which is a name-level fact, not an error. An
-/// I/O error means every attempted server failed to answer usefully.
+fn scoped(server: &SocketAddr) -> bool {
+    matches!(server, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().is_unicast_link_local())
+}
+
+fn reachable_scope(server: &SocketAddr) -> bool {
+    if !scoped(server) {
+        return true;
+    }
+    #[cfg(windows)]
+    if let SocketAddr::V6(address) = server {
+        return crate::common::socket::outbound_interface_index(true) == Some(address.scope_id());
+    }
+    false
+}
+
+fn with_resolver<T>(lookup: impl FnOnce(&EngineResolver) -> io::Result<T>) -> io::Result<T> {
+    let network = NETWORK
+        .read()
+        .clone()
+        .ok_or_else(|| io::Error::other("no physical DNS snapshot"))?;
+    let selected = if network.servers.iter().all(reachable_scope) {
+        &network.resolver
+    } else {
+        &network.unscoped
+    };
+    let resolver = selected.as_ref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "TUN requires a physical DNS server or a profile with IP-based DNS bootstrap",
+        )
+    })?;
+    let result = lookup(resolver);
+    if !NETWORK
+        .read()
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &network))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "physical DNS changed during lookup",
+        ));
+    }
+    result
+}
+
+pub(crate) fn query(domain: &str, want_v6: bool) -> io::Result<AddressAnswer> {
+    with_resolver(|resolver| resolver.address_answer(domain, want_v6))
+}
+
+/// Preserve the public empty-list result for a name without this RR type.
 pub fn resolve(domain: &str, want_v6: bool) -> io::Result<Vec<IpAddr>> {
-    let key = format!(
-        "{}|{}",
-        if want_v6 { "6" } else { "4" },
-        domain.to_lowercase()
-    );
-    resolve_cached(&key, || resolve_uncached(domain, want_v6))
+    match query(domain, want_v6).map(|answer| answer.addresses) {
+        Err(error) if negative_dns_answer(&error) == Some(NegativeDnsAnswer::NoData) => {
+            Ok(Vec::new())
+        }
+        result => result,
+    }
 }
 
-/// Resolve `domain` for both families, IPv4 first.
-///
-/// Used by the dial path, which wants addresses rather than a family: a name
-/// with only a AAAA record must still dial, and one with both must prefer the
-/// order the rest of the engine uses.
+/// Ask for A and AAAA concurrently within one network generation.
 pub fn resolve_any(domain: &str) -> io::Result<Vec<IpAddr>> {
     if let Ok(ip) = domain.parse::<IpAddr>() {
         return Ok(vec![ip]);
     }
-    let key = format!("a|{}", domain.to_lowercase());
-    resolve_cached(&key, || {
-        let v4 = resolve_uncached(domain, false)?;
-        if !v4.is_empty() {
-            return Ok(v4);
-        }
-        resolve_uncached(domain, true)
+    with_resolver(|resolver| {
+        resolver
+            .resolve(domain, 0)
+            .map(|addresses| addresses.into_iter().map(|addr| addr.ip()).collect())
     })
-}
-
-fn resolve_cached(
-    key: &str,
-    work: impl FnOnce() -> io::Result<Vec<IpAddr>>,
-) -> io::Result<Vec<IpAddr>> {
-    {
-        let mut guard = ANSWER_CACHE.lock();
-        if let Some(cache) = guard.as_mut() {
-            if let Some(entry) = cache.get(key)
-                && Instant::now() < entry.expires
-            {
-                return Ok(entry.addresses.clone());
-            }
-            cache.retain(|_, entry| Instant::now() < entry.expires);
-        }
-    }
-
-    let addresses = work()?;
-
-    let ttl = if addresses.is_empty() {
-        NEGATIVE_TTL
-    } else {
-        POSITIVE_TTL
-    };
-    let mut guard = ANSWER_CACHE.lock();
-    let cache = guard.get_or_insert_with(HashMap::new);
-    if cache.len() >= MAX_CACHE_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key.to_string(),
-        CacheEntry {
-            expires: Instant::now() + ttl,
-            addresses: addresses.clone(),
-        },
-    );
-    Ok(addresses)
-}
-
-fn resolve_uncached(domain: &str, want_v6: bool) -> io::Result<Vec<IpAddr>> {
-    let servers = servers();
-    if servers.is_empty() {
-        return Err(io::Error::other(
-            "trusted DNS is not armed; install the physical servers before relying on it",
-        ));
-    }
-    let name = Name::from_ascii(domain.trim_end_matches('.'))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{domain}: {e}")))?;
-    let rr_type = if want_v6 { RrType::AAAA } else { RrType::A };
-
-    let start = NEXT_SERVER.fetch_add(1, Ordering::Relaxed) % servers.len();
-    let attempts = MAX_ATTEMPTS.min(servers.len());
-    let mut last_error: Option<io::Error> = None;
-    for index in 0..attempts {
-        let server = servers[(start + index) % servers.len()];
-        match exchange(server, &name, rr_type) {
-            Ok(addresses) => return Ok(addresses),
-            Err(error) => {
-                debug!(%server, domain, "trusted DNS attempt failed: {error}");
-                last_error = Some(error);
-            }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| io::Error::other("no trusted DNS server answered")))
-}
-
-/// One question to one server, over a pinned one-shot UDP socket.
-fn exchange(server: SocketAddr, name: &Name, rr_type: RrType) -> io::Result<Vec<IpAddr>> {
-    let query_id = next_query_id();
-    let query = Message::query(query_id, name.clone(), rr_type, true)
-        .to_bytes()
-        .map_err(|e| io::Error::other(format!("encode query: {e}")))?;
-    let reply = crate::common::socket::udp_exchange(&server, &query, ATTEMPT_TIMEOUT, None)?;
-    let response =
-        Message::parse(&reply).map_err(|e| io::Error::other(format!("parse reply: {e}")))?;
-    if !response.flags.qr {
-        return Err(io::Error::other("reply is a query, not a response"));
-    }
-    // Answer only *this* question. Anything else is a stray, a race or an
-    // injection, and taking its addresses would be exactly the race the
-    // query id exists to prevent.
-    if response.id != query_id {
-        return Err(io::Error::other(format!(
-            "reply id {} does not match the query id {query_id}",
-            response.id
-        )));
-    }
-    match response.question() {
-        Some(question)
-            if question.qname == *name
-                && question.qtype == rr_type
-                && question.qclass == RrClass::IN => {}
-        _ => {
-            return Err(io::Error::other(
-                "reply does not echo the question that was asked",
-            ));
-        }
-    }
-    if response.flags.tc {
-        // Truncated: this path has no TCP retry, so the partial answer is
-        // not usable — report it and let the next server try.
-        return Err(io::Error::other("reply is truncated (TC set)"));
-    }
-    let mut addresses = Vec::new();
-    for record in &response.answers {
-        match record.rdata {
-            RData::A(address) => addresses.push(IpAddr::V4(address)),
-            RData::Aaaa(address) => addresses.push(IpAddr::V6(address)),
-            _ => {}
-        }
-    }
-    Ok(addresses)
-}
-
-/// A transaction id that is random when the OS can supply randomness and
-/// merely unlikely to repeat when it cannot.
-fn next_query_id() -> u16 {
-    let mut bytes = [0u8; 2];
-    if getrandom::fill(&mut bytes).is_ok() {
-        return u16::from_be_bytes(bytes);
-    }
-    let tick = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.subsec_nanos() >> 16) as u16)
-        .unwrap_or(0);
-    NEXT_QUERY_ID.fetch_add(0x9E37, Ordering::Relaxed) ^ tick
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dns::engine_resolver::testing::spawn_udp_server;
+    use recurse_x::{Message, Name, RData, RrClass, RrType};
     use std::net::Ipv4Addr;
+    use std::time::Duration;
 
     /// The module's state is process-wide, so the tests that move it take
     /// turns instead of racing each other's `set_servers`/`clear`.
@@ -312,6 +268,21 @@ mod tests {
         fn drop(&mut self) {
             clear();
         }
+    }
+
+    #[test]
+    fn desktop_dns_excludes_local_stubs_missing_families_and_supplemental_resolvers() {
+        let linux =
+            "nameserver 127.0.0.53\nnameserver 192.0.2.1 # physical\nnameserver 2001:db8::53";
+        assert_eq!(
+            physical_servers(linux, false, [false, true]),
+            ["[2001:db8::53]:53".parse::<SocketAddr>().unwrap()]
+        );
+        let mac = "resolver #1\n nameserver[0] : 192.0.2.1\n nameserver[1] : fe80::1%en0\nresolver #2\n nameserver[0] : 192.0.2.2";
+        assert_eq!(
+            physical_servers(mac, true, [true, true]),
+            [SocketAddr::from(([192, 0, 2, 1], 53))]
+        );
     }
 
     #[test]
@@ -419,8 +390,24 @@ mod tests {
         assert!(resolve("example.test", false).is_err());
     }
 
-    /// A truncated reply is not an answer: this path cannot retry over TCP,
-    /// so it must move on to the next server instead of caching the gap.
+    #[test]
+    fn missing_link_local_scope_does_not_disable_an_independent_server() {
+        let _exclusive = exclusive();
+        let (port, _) = spawn_udp_server(|_| Some(Ipv4Addr::new(192, 0, 2, 9)));
+        let scoped = "[fe80::1]:53".parse().unwrap();
+        let _armed = Armed::new(vec![scoped, ([127, 0, 0, 1], port).into()]);
+        assert_eq!(
+            resolve("example.test", false).unwrap(),
+            [IpAddr::from([192, 0, 2, 9])]
+        );
+        capture(vec![scoped]);
+        assert_eq!(
+            resolve("example.test", false).unwrap_err().kind(),
+            io::ErrorKind::NetworkUnreachable
+        );
+    }
+
+    /// A truncated UDP response with no working TCP endpoint must fail.
     #[test]
     fn a_truncated_reply_is_discarded() {
         let _exclusive = exclusive();
@@ -443,6 +430,92 @@ mod tests {
         let _armed = Armed::new(vec![SocketAddr::from(([127, 0, 0, 1], port))]);
         let found = resolve("nothing.test", false).expect("an empty answer is still an answer");
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn physical_dns_keeps_both_families_and_replaces_its_cache_on_network_change() {
+        let _exclusive = exclusive();
+        let port = spawn_responder(|query| {
+            let mut reply = Message::new(query.id);
+            reply.flags.qr = true;
+            reply.flags.ra = true;
+            reply.questions.clone_from(&query.questions);
+            let mut unrelated = poisoned_answer();
+            unrelated.name = Name::from_ascii("other.test").unwrap();
+            reply.answers.push(unrelated);
+            let mut record = poisoned_answer();
+            if query.question()?.qtype == RrType::AAAA {
+                record.rr_type = RrType::AAAA;
+                record.rdata = RData::Aaaa("2001:db8::9".parse().unwrap());
+            } else {
+                record.rdata = RData::A(Ipv4Addr::new(192, 0, 2, 7));
+            }
+            reply.answers.push(record);
+            Some(reply)
+        });
+        let _armed = Armed::new(vec![([127, 0, 0, 1], port).into()]);
+        let expected: Vec<IpAddr> =
+            vec!["192.0.2.7".parse().unwrap(), "2001:db8::9".parse().unwrap()];
+        assert_eq!(resolve_any("example.test").unwrap(), expected);
+        let (port, _) = spawn_udp_server(|_| Some(Ipv4Addr::new(192, 0, 2, 8)));
+        capture(vec![([127, 0, 0, 1], port).into()]);
+        assert_eq!(
+            resolve_any("example.test").unwrap(),
+            [IpAddr::from([192, 0, 2, 8])]
+        );
+        capture(Vec::new());
+        assert!(crate::common::socket::resolve_system_ips("example.test").is_err());
+    }
+
+    #[test]
+    fn truncated_udp_uses_the_same_tcp_endpoint() {
+        use std::io::{Read, Write};
+        let _exclusive = exclusive();
+        let port = spawn_responder(|query| {
+            let mut reply = Message::new(query.id);
+            reply.flags.qr = true;
+            reply.flags.tc = true;
+            reply.questions.clone_from(&query.questions);
+            Some(reply)
+        });
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let _armed = Armed::new(vec![server.local_addr().unwrap()]);
+        let worker = std::thread::spawn(|| resolve("example.test", false));
+        server.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match server.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(err) => panic!("missing TCP retry: {err}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut size = [0; 2];
+        stream.read_exact(&mut size).unwrap();
+        let mut packet = vec![0; u16::from_be_bytes(size) as usize];
+        stream.read_exact(&mut packet).unwrap();
+        let mut reply = Message::parse(&packet).unwrap();
+        reply.flags.qr = true;
+        reply.flags.ra = true;
+        reply.answers.push(poisoned_answer());
+        let packet = reply.to_bytes().unwrap();
+        stream
+            .write_all(&(packet.len() as u16).to_be_bytes())
+            .unwrap();
+        stream.write_all(&packet).unwrap();
+        assert_eq!(
+            worker.join().unwrap().unwrap(),
+            [IpAddr::from([203, 0, 113, 9])]
+        );
     }
 
     #[test]

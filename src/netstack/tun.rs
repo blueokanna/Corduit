@@ -5,17 +5,53 @@ use bytes::BytesMut;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_env = "ohos"
+))]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
-#[cfg(any(windows, target_os = "android", target_os = "ios", target_env = "ohos"))]
-use tracing::debug;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
+
+/// Default IP MTU for Corduit-managed TUN devices and the userspace stack.
+pub const DEFAULT_TUN_MTU: u16 = 1400;
 
 /// How long TUN worker threads wait between polls when idle.
 const TUN_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+const TUN_RX_QUEUE_CAPACITY: usize = 128;
+const TUN_RX_SLAB_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct PacketSlab(BytesMut);
+
+impl PacketSlab {
+    fn buffer(&mut self, required: usize) -> &mut [u8] {
+        if self.0.len() < required {
+            let size = required.max(TUN_RX_SLAB_BYTES);
+            self.0.clear();
+            if self.0.try_reclaim(size) {
+                self.0.resize(size, 0);
+            } else {
+                self.0 = BytesMut::zeroed(size);
+            }
+        }
+        &mut self.0[..required]
+    }
+
+    fn take(&mut self, length: usize) -> BytesMut {
+        self.0.split_to(length)
+    }
+
+    #[cfg(any(windows, target_os = "ios", target_os = "macos", test))]
+    fn copy_packet(&mut self, packet: &[u8]) -> BytesMut {
+        self.buffer(packet.len()).copy_from_slice(packet);
+        self.take(packet.len())
+    }
+}
 
 /// A `std::sync::mpsc::Receiver` that can cross thread boundaries.
 ///
@@ -73,6 +109,56 @@ impl<T> SendReceiver<T> {
     }
 }
 
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_env = "ohos",
+    all(unix, test)
+))]
+fn duplicate_vpn_fd(fd: i32) -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::FileTypeExt;
+
+    if fd < 0 {
+        return Err(NetStackError::TunError(
+            "VPN file descriptor is not set".into(),
+        ));
+    }
+    // SAFETY: fcntl validates the supplied descriptor and returns a new owned fd.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 {
+        return Err(NetStackError::Io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: the successful fcntl call transferred ownership of the duplicate.
+    let host = unsafe { std::fs::File::from_raw_fd(duplicate) };
+    let kind = host.metadata()?.file_type();
+    if !kind.is_char_device() && !kind.is_socket() {
+        return Err(NetStackError::InvalidConfig(
+            "Expected a VPN device or socket".into(),
+        ));
+    }
+    Ok(host.into())
+}
+
+#[cfg(any(
+    target_env = "ohos",
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    all(unix, test)
+))]
+mod descriptor;
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+pub(crate) mod packet_flow;
+#[cfg(any(
+    target_env = "ohos",
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos"
+))]
+use descriptor::VpnDescriptor;
+
 /// Global Android VPN file descriptor
 /// Set by the Android layer when VPN service starts
 #[cfg(target_os = "android")]
@@ -88,6 +174,7 @@ pub static ANDROID_PROXY_MODE: AtomicI32 = AtomicI32::new(0);
 pub fn set_android_vpn_fd(fd: i32) {
     info!("Setting Android VPN fd to {}", fd);
     ANDROID_VPN_FD.store(fd, Ordering::SeqCst);
+    courierust::courierust_net::outbound::network_changed();
 }
 
 /// Get the current Android VPN file descriptor
@@ -100,7 +187,9 @@ pub fn get_android_vpn_fd() -> i32 {
 #[cfg(target_os = "android")]
 pub fn clear_android_vpn_fd() {
     info!("Clearing Android VPN fd");
-    ANDROID_VPN_FD.store(-1, Ordering::SeqCst);
+    if ANDROID_VPN_FD.swap(-1, Ordering::SeqCst) >= 0 {
+        courierust::courierust_net::outbound::network_changed();
+    }
 }
 
 /// Set the Android proxy mode
@@ -117,29 +206,31 @@ pub fn get_android_proxy_mode() -> i32 {
     ANDROID_PROXY_MODE.load(Ordering::SeqCst)
 }
 
-/// Global iOS VPN file descriptor
-/// Set by the iOS layer (NetworkExtension PacketTunnelProvider) when the VPN starts
-#[cfg(target_os = "ios")]
+/// Explicit Network Extension packet tunnel descriptor on iOS or macOS.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 pub static IOS_VPN_FD: AtomicI32 = AtomicI32::new(-1);
 
 /// Set the iOS VPN file descriptor from the Swift/Objective-C layer
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 pub fn set_ios_vpn_fd(fd: i32) {
     info!("Setting iOS VPN fd to {}", fd);
     IOS_VPN_FD.store(fd, Ordering::SeqCst);
+    courierust::courierust_net::outbound::network_changed();
 }
 
 /// Get the current iOS VPN file descriptor
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 pub fn get_ios_vpn_fd() -> i32 {
     IOS_VPN_FD.load(Ordering::SeqCst)
 }
 
 /// Clear the iOS VPN file descriptor (called when VPN stops)
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 pub fn clear_ios_vpn_fd() {
     info!("Clearing iOS VPN fd");
-    IOS_VPN_FD.store(-1, Ordering::SeqCst);
+    if IOS_VPN_FD.swap(-1, Ordering::SeqCst) >= 0 {
+        courierust::courierust_net::outbound::network_changed();
+    }
 }
 
 /// Global OHOS VPN file descriptor.
@@ -154,7 +245,15 @@ pub static OHOS_VPN_FD: AtomicI32 = AtomicI32::new(-1);
 #[cfg(target_env = "ohos")]
 pub fn set_ohos_vpn_fd(fd: i32) {
     info!("Setting OHOS VPN fd to {}", fd);
+    if fd < 0 {
+        clear_ohos_vpn_fd();
+        return;
+    }
+    if OHOS_VPN_FD.load(Ordering::SeqCst) >= 0 {
+        OHOS_PROCESS_PROTECTED.store(false, Ordering::SeqCst);
+    }
     OHOS_VPN_FD.store(fd, Ordering::SeqCst);
+    courierust::courierust_net::outbound::network_changed();
 }
 
 /// Get the current OHOS VPN file descriptor
@@ -167,7 +266,10 @@ pub fn get_ohos_vpn_fd() -> i32 {
 #[cfg(target_env = "ohos")]
 pub fn clear_ohos_vpn_fd() {
     info!("Clearing OHOS VPN fd");
-    OHOS_VPN_FD.store(-1, Ordering::SeqCst);
+    let protected = OHOS_PROCESS_PROTECTED.swap(false, Ordering::SeqCst);
+    if OHOS_VPN_FD.swap(-1, Ordering::SeqCst) >= 0 || protected {
+        courierust::courierust_net::outbound::network_changed();
+    }
 }
 
 /// Whether the OHOS engine process was exempted from its own tunnel through
@@ -178,7 +280,9 @@ pub static OHOS_PROCESS_PROTECTED: AtomicBool = AtomicBool::new(false);
 /// Record that the whole process was exempted from the tunnel.
 #[cfg(target_env = "ohos")]
 pub fn set_ohos_process_protected(protected: bool) {
-    OHOS_PROCESS_PROTECTED.store(protected, Ordering::SeqCst);
+    if OHOS_PROCESS_PROTECTED.swap(protected, Ordering::SeqCst) != protected {
+        courierust::courierust_net::outbound::network_changed();
+    }
 }
 
 /// Whether the process-level exemption is in force.
@@ -204,7 +308,7 @@ impl Default for TunConfig {
             name: "Corduit".to_string(),
             address: Ipv4Addr::new(198, 18, 0, 1),
             netmask: Ipv4Addr::new(255, 255, 0, 0),
-            mtu: 1500,
+            mtu: DEFAULT_TUN_MTU,
             gateway: None,
             dns: vec![Ipv4Addr::new(198, 18, 0, 2)],
         }
@@ -214,9 +318,7 @@ impl Default for TunConfig {
 impl TunConfig {
     /// Prefix length implied by [`TunConfig::netmask`].
     ///
-    /// Both platform setup paths want it: `netsh` (Windows) and `tun_rs`
-    /// (Linux/macOS/BSD) configure the interface from a prefix length, not
-    /// from a dotted mask.
+    /// Desktop TUN setup uses this prefix to configure the interface and its routes.
     pub fn prefix_len(&self) -> u8 {
         self.netmask
             .octets()
@@ -226,6 +328,23 @@ impl TunConfig {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn utun_name(name: &str) -> Result<Option<&str>> {
+    if matches!(name, "" | "Corduit" | "utun") {
+        return Ok(None);
+    }
+    if name.strip_prefix("utun").is_some_and(|index| {
+        index
+            .parse::<u32>()
+            .is_ok_and(|n| n < u32::MAX && n.to_string() == index)
+    }) {
+        return Ok(Some(name));
+    }
+    Err(NetStackError::InvalidConfig(
+        "Native macOS TUN interface name must be utun or utun followed by a unit number".into(),
+    ))
+}
+
 /// TUN device wrapper
 pub struct TunDevice {
     config: TunConfig,
@@ -233,16 +352,18 @@ pub struct TunDevice {
     rx: Option<SendReceiver<BytesMut>>,
     running: Arc<AtomicBool>,
     shutdown: Option<CancellationToken>,
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    pub(crate) native: Option<fastun::Tun>,
     #[cfg(windows)]
     windows_session: Option<Arc<wintun_bindings::Session>>,
-    #[cfg(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-    ))]
-    unix_workers: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+    host_descriptor: Option<VpnDescriptor>,
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
+    flow: Option<Arc<packet_flow::PacketFlow>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl TunDevice {
@@ -263,22 +384,55 @@ impl TunDevice {
     }
 
     pub fn with_config(config: TunConfig) -> Result<Self> {
+        #[cfg(windows)]
+        crate::netstack::windows_route::sanitize_interface_name(&config.name)
+            .map_err(NetStackError::InvalidConfig)?;
+        if config.mtu < 576 {
+            return Err(NetStackError::InvalidConfig(
+                "TUN MTU must be at least 576".into(),
+            ));
+        }
+        if !u32::from(!config.netmask).wrapping_add(1).is_power_of_two() {
+            return Err(NetStackError::InvalidConfig(
+                "A nonzero contiguous TUN netmask is required".into(),
+            ));
+        }
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        if config.name.len() >= libc::IFNAMSIZ || config.name.as_bytes().contains(&0) {
+            return Err(NetStackError::TunError(
+                "TUN interface name is too long or contains NUL".into(),
+            ));
+        }
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        if !config.name.is_empty() && !crate::netstack::route::valid_device(&config.name) {
+            return Err(NetStackError::InvalidConfig(
+                "Invalid Linux TUN interface name".into(),
+            ));
+        }
         Ok(Self {
             config,
             tx: None,
             rx: None,
             running: Arc::new(AtomicBool::new(false)),
             shutdown: None,
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", not(target_env = "ohos"))
+            ))]
+            native: None,
             #[cfg(windows)]
             windows_session: None,
-            #[cfg(any(
-                all(target_os = "linux", not(target_env = "ohos")),
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "openbsd",
-                target_os = "netbsd",
-            ))]
-            unix_workers: Vec::new(),
+            #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+            host_descriptor: None,
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
+            flow: None,
+            workers: Vec::new(),
         })
     }
 
@@ -286,55 +440,90 @@ impl TunDevice {
         &self.config
     }
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        if !self.running.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .workers
+            .iter()
+            .any(std::thread::JoinHandle::is_finished)
+        {
+            return false;
+        }
+        true
     }
 
     pub fn start(&mut self) -> Result<()> {
         if self.is_running() {
             return Ok(());
         }
-        self.release_workers();
-        info!("Starting TUN device: {}", self.config.name);
-        self.running = Arc::new(AtomicBool::new(true));
+        Self::prepare_open(true)?(self)
+    }
 
-        #[cfg(windows)]
-        if let Err(error) = self.start_windows() {
-            self.release_workers();
-            return Err(error);
-        }
+    // The runtime installs routes only after the packet worker and outbound
+    // protection are ready. A standalone device keeps its connected subnet.
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos"
+    ))]
+    pub(crate) fn prepare_start() -> Result<impl FnOnce(&mut Self) -> Result<()>> {
+        Self::prepare_open(false)
+    }
 
-        #[cfg(any(
-            all(target_os = "linux", not(target_env = "ohos")),
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-        ))]
-        if let Err(error) = self.start_unix() {
-            self.release_workers();
-            return Err(error);
-        }
-
+    // Pin the host's open file description before teardown. Change shared status
+    // flags only after the previous workers have restored their original state.
+    fn prepare_open(_prefix_routes: bool) -> Result<impl FnOnce(&mut Self) -> Result<()>> {
         #[cfg(target_os = "android")]
-        if let Err(error) = self.start_android() {
-            self.release_workers();
-            return Err(error);
-        }
-
+        let fd = duplicate_vpn_fd(get_android_vpn_fd())?;
         #[cfg(target_os = "ios")]
-        if let Err(error) = self.start_ios() {
-            self.release_workers();
-            return Err(error);
-        }
-
+        let fd = duplicate_vpn_fd(get_ios_vpn_fd())?;
         #[cfg(target_env = "ohos")]
-        if let Err(error) = self.start_ohos() {
-            self.release_workers();
-            return Err(error);
-        }
+        let fd = duplicate_vpn_fd(get_ohos_vpn_fd())?;
+        #[cfg(target_os = "macos")]
+        let fd = match get_ios_vpn_fd() {
+            -1 => None,
+            raw => Some(duplicate_vpn_fd(raw)?),
+        };
 
-        info!("TUN device {} started successfully", self.config.name);
-        Ok(())
+        Ok(move |device: &mut Self| {
+            device.release_workers();
+            device.running = Arc::new(AtomicBool::new(true));
+            #[cfg(windows)]
+            let result = device.start_windows();
+            #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
+            let result = device.start_from_fd(fd);
+            #[cfg(target_os = "macos")]
+            let result = match fd {
+                Some(host) => device.start_from_fd(host),
+                None => device.start_unix(_prefix_routes),
+            };
+            #[cfg(any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            let result = device.start_unix(_prefix_routes);
+            #[cfg(not(any(
+                windows,
+                target_os = "linux",
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            let result = Err(NetStackError::TunError(
+                "No TUN backend on this platform".into(),
+            ));
+            if result.is_err() {
+                device.release_workers();
+            }
+            result
+        })
     }
 
     #[cfg(windows)]
@@ -382,7 +571,7 @@ impl TunDevice {
         );
 
         let (tx_to_tun, rx_from_stack) = packet_queue::channel(packet_queue::MAX_QUEUED_PACKETS);
-        let (tx_to_stack, rx_from_tun) = mpsc::sync_channel::<BytesMut>(1024);
+        let (tx_to_stack, rx_from_tun) = mpsc::sync_channel(TUN_RX_QUEUE_CAPACITY);
         let shutdown = CancellationToken::new();
 
         self.tx = Some(tx_to_tun);
@@ -396,10 +585,11 @@ impl TunDevice {
 
         let running_read = running.clone();
         let shutdown_read = shutdown.clone();
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("tun-read".into())
             .spawn(move || {
                 info!("TUN read task started");
+                let mut slab = PacketSlab::default();
 
                 loop {
                     if !running_read.load(Ordering::Relaxed) || shutdown_read.is_cancelled() {
@@ -408,7 +598,7 @@ impl TunDevice {
 
                     match session_read.receive_blocking() {
                         Ok(packet) => {
-                            let data = BytesMut::from(packet.bytes());
+                            let data = slab.copy_packet(packet.bytes());
                             if matches!(
                                 tx_to_stack.try_send(data),
                                 Err(mpsc::TrySendError::Disconnected(_))
@@ -435,10 +625,10 @@ impl TunDevice {
             })
             .map_err(NetStackError::Io)?;
 
+        self.workers.push(reader);
         let running_write = running.clone();
         let shutdown_write = shutdown.clone();
-        let rx_from_stack = rx_from_stack;
-        std::thread::Builder::new()
+        let writer = std::thread::Builder::new()
             .name("tun-write".into())
             .spawn(move || {
                 info!("TUN write task started");
@@ -472,12 +662,18 @@ impl TunDevice {
                     }
                 }
                 shutdown_write.cancel();
-                running_write.store(false, Ordering::Relaxed);
+                running_write.store(false, Ordering::Release);
+                let _ = session_write.shutdown();
                 info!("TUN write task stopped");
             })
             .map_err(NetStackError::Io)?;
-
+        self.workers.push(writer);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn retain_packet_worker(&mut self, worker: std::thread::JoinHandle<()>) {
+        self.workers.push(worker);
     }
 
     #[cfg(windows)]
@@ -518,18 +714,29 @@ impl TunDevice {
             Err(error) => return Err(NetStackError::Io(error)),
         }
 
-        // Set MTU
-        let _ = Command::new("netsh")
-            .args([
-                "interface",
-                "ipv4",
-                "set",
-                "subinterface",
-                &format!("\"{}\"", name),
-                &format!("mtu={}", self.config.mtu),
-                "store=active",
-            ])
-            .output();
+        let interface = format!("interface={name}");
+        let mtu = format!("mtu={}", self.config.mtu);
+        for family in ["ipv4", "ipv6"] {
+            let output = Command::new("netsh")
+                .args([
+                    "interface",
+                    family,
+                    "set",
+                    "subinterface",
+                    &interface,
+                    &mtu,
+                    "store=active",
+                ])
+                .output()
+                .map_err(NetStackError::Io)?;
+            if !output.status.success() {
+                return Err(NetStackError::InterfaceError(format!(
+                    "netsh could not set the {family} adapter MTU: {} {}",
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
 
         for (i, dns) in self.config.dns.iter().enumerate() {
             let mut args = vec![
@@ -593,72 +800,124 @@ impl TunDevice {
         target_os = "openbsd",
         target_os = "netbsd",
     ))]
-    fn start_unix(&mut self) -> Result<()> {
-        use std::os::fd::AsRawFd;
-        use tun_rs::DeviceBuilder;
+    fn start_unix(&mut self, _prefix_routes: bool) -> Result<()> {
+        use std::io::ErrorKind;
 
-        let prefix_len = self.config.prefix_len();
+        let name = &self.config.name;
+        let network = ipnet::Ipv4Net::new(self.config.address, self.config.prefix_len())
+            .map_err(|error| NetStackError::TunError(error.to_string()))?;
+        let builder = fastun::Tun::builder().mtu(u32::from(self.config.mtu));
+        #[cfg(target_os = "macos")]
+        let builder = match utun_name(name)? {
+            None => builder,
+            Some(name) => builder.name(name),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.name(name);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let builder = builder
+            .address(network.into())
+            .prefix_routes(_prefix_routes)
+            .reuse(false);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let builder = builder.peer_address(network.into(), network.broadcast().into());
 
-        let device = DeviceBuilder::new()
-            .name(&self.config.name)
-            .ipv4(self.config.address, prefix_len, None::<Ipv4Addr>)
-            .mtu(self.config.mtu)
-            .build_sync()
-            .map_err(|e| NetStackError::TunError(format!("Failed to create TUN: {}", e)))?;
-        device.set_nonblocking(true).map_err(NetStackError::Io)?;
-        let device = Arc::new(device);
+        let offload_supported = cfg!(any(target_os = "linux", target_os = "openbsd"));
+        let build = builder.clone().offload(offload_supported).build();
+        let (device, mut queues) = match build {
+            Err(error)
+                if offload_supported
+                    && (error.kind() == ErrorKind::Unsupported
+                        || matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTTY))) =>
+            {
+                warn!("TUN offload unavailable, retrying with plain IP packets: {error}");
+                builder.offload(false).build()
+            }
+            result => result,
+        }
+        .map_err(|error| NetStackError::TunError(format!("Failed to create TUN: {error}")))?;
 
-        info!(
-            "TUN device created: {} with address {}/{}",
-            self.config.name, self.config.address, prefix_len
-        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if network.prefix_len() < 32
+            && let Err(error) = device.add_route(network.trunc().into(), None)
+            && error.kind() != ErrorKind::AlreadyExists
+        {
+            warn!("Failed to add TUN subnet route for {network}: {error}");
+        }
+        let queue = queues
+            .pop()
+            .ok_or_else(|| NetStackError::TunError("TUN device has no packet queue".into()))?;
+        self.config.name = device.name()?;
+        self.config.mtu = u16::try_from(device.mtu()?)
+            .ok()
+            .filter(|&mtu| mtu >= 576)
+            .ok_or_else(|| NetStackError::InvalidConfig("Invalid TUN MTU".into()))?;
+        let offload = device.offload();
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))]
+        {
+            self.native = Some(device);
+        }
+        info!(name = %self.config.name, %network, mtu = self.config.mtu, tcp_offload = offload.tcp,
+            udp_offload = offload.udp, "TUN device configured");
+        self.start_fastun(queue)
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    ))]
+    fn start_fastun(&mut self, queue: fastun::Queue) -> Result<()> {
+        use std::io::ErrorKind;
+
+        const BATCH_SIZE: usize = 8;
+        let (mut tun_reader, mut tun_writer) = queue
+            .split_with_capacity(BATCH_SIZE)
+            .map_err(NetStackError::Io)?;
+        tun_reader.set_timeout(Some(TUN_POLL_TIMEOUT));
+        tun_writer.set_timeout(Some(TUN_POLL_TIMEOUT));
 
         let (tx_to_tun, rx_from_stack) = packet_queue::channel(packet_queue::MAX_QUEUED_PACKETS);
-        let (tx_to_stack, rx_from_tun) = mpsc::sync_channel::<BytesMut>(1024);
+        let (tx_to_stack, rx_from_tun) = mpsc::sync_channel(TUN_RX_QUEUE_CAPACITY);
         let shutdown = CancellationToken::new();
 
         self.tx = Some(tx_to_tun);
         self.rx = Some(SendReceiver::new(rx_from_tun));
         self.shutdown = Some(shutdown.clone());
 
+        let read_size = usize::from(self.config.mtu).max(2048);
         let running_read = self.running.clone();
         let shutdown_read = shutdown.clone();
-        let read_device = Arc::clone(&device);
         let reader = std::thread::Builder::new()
             .name("tun-read".into())
             .spawn(move || {
-                let mut read_buf = vec![0u8; 65535];
+                let mut slab = PacketSlab::default();
 
                 loop {
                     if !running_read.load(Ordering::Relaxed) || shutdown_read.is_cancelled() {
                         break;
                     }
 
-                    let mut pfd = libc::pollfd {
-                        fd: read_device.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    let ret = unsafe { libc::poll(&mut pfd, 1, 100) };
-                    if ret < 0 {
-                        let e = std::io::Error::last_os_error();
-                        if e.kind() == std::io::ErrorKind::Interrupted {
-                            continue;
+                    let result = match tun_reader.blocking_recv_packet(slab.buffer(read_size)) {
+                        Err(error)
+                            if error.kind() == ErrorKind::InvalidInput
+                                && read_size < packet_queue::MAX_PACKET_BYTES =>
+                        {
+                            tun_reader.try_recv_packet(slab.buffer(packet_queue::MAX_PACKET_BYTES))
                         }
-                        error!("TUN poll error: {}", e);
-                        break;
-                    }
-                    if ret == 0 {
-                        continue;
-                    }
-                    if pfd.revents & libc::POLLIN == 0 {
-                        error!("TUN descriptor stopped accepting reads: {}", pfd.revents);
-                        break;
-                    }
-                    match read_device.recv(&mut read_buf) {
+                        result => result,
+                    };
+                    match result {
                         Ok(0) => break,
                         Ok(n) => {
-                            let packet = BytesMut::from(&read_buf[..n]);
+                            let packet = slab.take(n);
                             if matches!(
                                 tx_to_stack.try_send(packet),
                                 Err(mpsc::TrySendError::Disconnected(_))
@@ -669,8 +928,17 @@ impl TunDevice {
                         Err(e)
                             if matches!(
                                 e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::TimedOut
                             ) => {}
+                        Err(e)
+                            if e.kind() == ErrorKind::InvalidInput
+                                && tun_reader.try_recv().is_ok() =>
+                        {
+                            // A packet that cannot be decoded remains at the head of the batch.
+                            debug!("Discarding invalid TUN receive batch: {e}");
+                        }
                         Err(e) => {
                             error!("TUN read error: {e}");
                             break;
@@ -683,35 +951,60 @@ impl TunDevice {
                 info!("TUN read task stopped");
             })
             .map_err(NetStackError::Io)?;
-        self.unix_workers.push(reader);
+        self.workers.push(reader);
 
         let running_write = self.running.clone();
         let writer = std::thread::Builder::new()
             .name("tun-write".into())
             .spawn(move || {
+                let mut batch = Vec::with_capacity(BATCH_SIZE);
                 while !shutdown.is_cancelled() {
-                    match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
-                        Ok(packet) => {
-                            while !shutdown.is_cancelled() {
-                                match device.send(&packet) {
-                                    Ok(n) if n == packet.len() => break,
-                                    Ok(n) => {
-                                        error!("TUN accepted {n} of {} packet bytes", packet.len());
-                                        break;
-                                    }
-                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                                        continue;
-                                    }
-                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                                    Err(e) => {
-                                        error!("TUN write error: {e}");
-                                        break;
-                                    }
-                                }
-                            }
+                    // Finish the previous batch before removing packets from the queue.
+                    match tun_writer.blocking_writable() {
+                        Ok(()) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::TimedOut
+                                    | ErrorKind::WouldBlock
+                                    | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(error) => {
+                            error!("TUN write error: {error}");
+                            break;
+                        }
+                    }
+                    let result = match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
+                        Ok(first) => {
+                            batch.push(first);
+                            while batch.len() < BATCH_SIZE {
+                                let Ok(packet) = rx_from_stack.try_recv() else {
+                                    break;
+                                };
+                                batch.push(packet);
+                            }
+                            let mut packets = [fastun::Packet::new(&[]); BATCH_SIZE];
+                            for (slot, packet) in packets.iter_mut().zip(&batch) {
+                                *slot = fastun::Packet::new(packet);
+                            }
+                            let result = tun_writer.blocking_send(&packets[..batch.len()]);
+                            batch.clear();
+                            result
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if let Err(error) = result
+                        && !matches!(
+                            error.kind(),
+                            ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        )
+                    {
+                        error!("TUN write error: {error}");
+                        break;
                     }
                 }
 
@@ -720,42 +1013,44 @@ impl TunDevice {
                 info!("TUN write task stopped");
             })
             .map_err(NetStackError::Io)?;
-        self.unix_workers.push(writer);
+        self.workers.push(writer);
 
         Ok(())
     }
 
-    /// Shared fd-based TUN implementation for platforms where the OS creates
-    /// the TUN device and hands us the file descriptor (Android `VpnService`,
-    /// iOS `NetworkExtension`/`PacketTunnelProvider`, HarmonyOS
-    /// `VpnExtensionAbility`). The descriptor is duplicated so we never take
-    /// ownership of the caller's fd.
-    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-    fn start_from_fd(&mut self, fd: i32) -> Result<()> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-        if fd < 0 {
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+    fn start_from_fd(&mut self, fd: std::os::fd::OwnedFd) -> Result<()> {
+        let host = VpnDescriptor::new(fd)?;
+        let (device, queue) = fastun::Tun::from_fd(host.duplicate()?).map_err(|error| {
+            NetStackError::TunError(format!("Failed to adopt VPN TUN: {error}"))
+        })?;
+        if device.packet_information() {
             return Err(NetStackError::TunError(
-                "VPN file descriptor is not set".to_string(),
+                "VPN TUN must expose plain IP packets".into(),
             ));
         }
-
-        info!("Starting TUN with VPN fd={}", fd);
-
-        let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if dup_fd < 0 {
-            return Err(NetStackError::TunError(format!(
-                "Failed to duplicate VPN fd: {}",
-                std::io::Error::last_os_error()
-            )));
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            self.config.name = device.name()?;
+            self.config.mtu = u16::try_from(device.mtu()?)
+                .ok()
+                .filter(|&n| n >= 576)
+                .ok_or_else(|| NetStackError::InvalidConfig("Invalid utun MTU".into()))?;
         }
+        self.host_descriptor = Some(host);
+        self.start_fastun(queue)
+    }
 
-        info!("Duplicated VPN fd: {} -> {}", fd, dup_fd);
+    #[cfg(target_env = "ohos")]
+    fn start_from_fd(&mut self, fd: std::os::fd::OwnedFd) -> Result<()> {
+        use std::os::fd::AsRawFd;
 
-        let device = Arc::new(unsafe { OwnedFd::from_raw_fd(dup_fd) });
+        let device = Arc::new(VpnDescriptor::new(fd)?);
+        // The host configures the MTU. An extra byte distinguishes oversized frames.
+        let read_size = usize::from(self.config.mtu) + 1;
 
         let (tx_to_tun, rx_from_stack) = packet_queue::channel(packet_queue::MAX_QUEUED_PACKETS);
-        let (tx_to_stack, rx_from_tun) = mpsc::sync_channel::<BytesMut>(1024);
+        let (tx_to_stack, rx_from_tun) = mpsc::sync_channel(TUN_RX_QUEUE_CAPACITY);
         let shutdown = CancellationToken::new();
 
         self.tx = Some(tx_to_tun);
@@ -768,11 +1063,11 @@ impl TunDevice {
 
         let running_read = running.clone();
         let read_device = Arc::clone(&device);
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("tun-fd-read".into())
             .spawn(move || {
-                info!("Android TUN read task started");
-                let mut read_buf = vec![0u8; 65535];
+                info!("VPN TUN read task started");
+                let mut slab = PacketSlab::default();
 
                 loop {
                     if !running_read.load(Ordering::Relaxed) || read_shutdown.is_cancelled() {
@@ -797,6 +1092,7 @@ impl TunDevice {
                         continue;
                     }
                     if pfd.revents & libc::POLLIN != 0 {
+                        let read_buf = slab.buffer(read_size);
                         let n = unsafe {
                             libc::read(
                                 read_device.as_raw_fd(),
@@ -818,7 +1114,10 @@ impl TunDevice {
                             info!("TUN fd read EOF");
                             break;
                         }
-                        let packet = BytesMut::from(&read_buf[..n as usize]);
+                        if n as usize == read_size {
+                            continue;
+                        }
+                        let packet = slab.take(n as usize);
                         if matches!(
                             tx_to_stack.try_send(packet),
                             Err(mpsc::TrySendError::Disconnected(_))
@@ -838,82 +1137,28 @@ impl TunDevice {
             })
             .map_err(NetStackError::Io)?;
 
-        let running_write = running.clone();
-        let rx_from_stack = rx_from_stack;
-        std::thread::Builder::new()
+        self.workers.push(reader);
+        let writer = std::thread::Builder::new()
             .name("tun-fd-write".into())
             .spawn(move || {
-                info!("Android TUN write task started");
-
-                loop {
-                    if write_shutdown.is_cancelled() {
-                        debug!("TUN shutdown requested");
+                while !write_shutdown.is_cancelled() {
+                    let packet = match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
+                        Ok(packet) => packet,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if let Err(error) = device.write_packet(&packet, &write_shutdown) {
+                        error!("VPN TUN write failed: {error}");
                         break;
                     }
-
-                    match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
-                        Ok(packet) => {
-                            while !write_shutdown.is_cancelled() {
-                                let n = unsafe {
-                                    libc::write(
-                                        device.as_raw_fd(),
-                                        packet.as_ptr().cast(),
-                                        packet.len(),
-                                    )
-                                };
-                                if n < 0 {
-                                    let e = std::io::Error::last_os_error();
-                                    if e.kind() == std::io::ErrorKind::Interrupted {
-                                        continue;
-                                    }
-                                    if e.kind() != std::io::ErrorKind::WouldBlock {
-                                        error!("TUN fd write error: {e}");
-                                    }
-                                } else if n as usize != packet.len() {
-                                    error!("VPN TUN accepted {n} of {} packet bytes", packet.len());
-                                }
-                                break;
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
                 }
-
                 write_shutdown.cancel();
-                running_write.store(false, Ordering::Relaxed);
-                info!("VPN TUN write task stopped");
-            })
-            .map_err(NetStackError::Io)?;
+                running.store(false, Ordering::Release);
+            })?;
+        self.workers.push(writer);
 
-        info!("TUN initialized with fd={}", fd);
+        info!("HarmonyOS VPN packet workers started");
         Ok(())
-    }
-
-    /// Android TUN implementation: the device is created by `VpnService` and
-    /// we receive the file descriptor through `set_android_vpn_fd`.
-    #[cfg(target_os = "android")]
-    fn start_android(&mut self) -> Result<()> {
-        let fd = ANDROID_VPN_FD.load(Ordering::Relaxed);
-        self.start_from_fd(fd)
-    }
-
-    /// iOS TUN implementation: the device is created by `NetworkExtension`
-    /// (`PacketTunnelProvider`) and we receive the file descriptor through
-    /// `set_ios_vpn_fd`.
-    #[cfg(target_os = "ios")]
-    fn start_ios(&mut self) -> Result<()> {
-        let fd = IOS_VPN_FD.load(Ordering::Relaxed);
-        self.start_from_fd(fd)
-    }
-
-    /// OHOS TUN implementation: the device is created by the
-    /// `VpnExtensionAbility` (`vpnConnection.create()`) and we receive the
-    /// file descriptor through `set_ohos_vpn_fd`.
-    #[cfg(target_env = "ohos")]
-    fn start_ohos(&mut self) -> Result<()> {
-        let fd = OHOS_VPN_FD.load(Ordering::Relaxed);
-        self.start_from_fd(fd)
     }
 
     pub fn stop(&mut self) -> Result<()> {
@@ -934,20 +1179,28 @@ impl TunDevice {
             let _ = session.shutdown();
         }
 
+        #[cfg(any(target_os = "ios", target_os = "macos", test))]
+        if let Some(flow) = self.flow.take() {
+            flow.close();
+        }
         self.tx = None;
         self.rx = None;
-
         #[cfg(any(
-            all(target_os = "linux", not(target_env = "ohos")),
             target_os = "macos",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
+            all(target_os = "linux", not(target_env = "ohos"))
         ))]
-        for worker in self.unix_workers.drain(..) {
+        {
+            self.native = None;
+        }
+
+        for worker in self.workers.drain(..) {
             if worker.join().is_err() {
                 error!("TUN worker panicked");
             }
+        }
+        #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+        {
+            self.host_descriptor = None;
         }
     }
 
@@ -1020,46 +1273,170 @@ mod tests {
         assert_eq!(prefix_len(Ipv4Addr::new(0, 0, 0, 0)), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn host_descriptor_is_pinned_without_changing_shared_flags() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixDatagram;
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(duplicate_vpn_fd(file.as_raw_fd()).is_err());
+        let (host, peer) = UnixDatagram::pair().unwrap();
+        host.set_nonblocking(true).unwrap();
+        let owned = duplicate_vpn_fd(host.as_raw_fd()).unwrap();
+        drop(host);
+        let socket = UnixDatagram::from(owned);
+        assert_eq!(
+            socket.recv(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        peer.send(b"x").unwrap();
+        let mut packet = [0];
+        assert_eq!(socket.recv(&mut packet).unwrap(), 1);
+        assert_eq!(&packet, b"x");
+    }
+
+    #[test]
+    fn invalid_tun_configuration_fails_before_opening_a_device() {
+        for (mtu, netmask) in [
+            (0, [255, 255, 0, 0]),
+            (1400, [255, 0, 255, 0]),
+            (1400, [0; 4]),
+        ] {
+            assert!(
+                TunDevice::with_config(TunConfig {
+                    mtu,
+                    netmask: netmask.into(),
+                    ..TunConfig::default()
+                })
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn test_tun_config_default() {
         let config = TunConfig::default();
         assert_eq!(config.name, "Corduit");
         assert_eq!(config.address, Ipv4Addr::new(198, 18, 0, 1));
-        assert_eq!(config.mtu, 1500);
+        assert_eq!(config.mtu, 1400);
     }
 
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn receive_slab_splits_packets_without_copying_or_aliasing() {
+        let mut slab = PacketSlab::default();
+        let first_slot = slab.buffer(2048);
+        first_slot[..3].copy_from_slice(b"one");
+        let address = first_slot.as_ptr();
+        let first = slab.take(3);
+        let next_slot = slab.buffer(2048);
+        assert_eq!(next_slot.as_ptr(), address.wrapping_add(3));
+        next_slot[..3].copy_from_slice(b"two");
+        let second = slab.take(3);
+        assert_eq!(&first[..], b"one");
+        assert_eq!(&second[..], b"two");
+    }
+
+    #[test]
+    fn native_utun_name_distinguishes_auto_assignment_and_exact_units() {
+        for automatic in ["", "Corduit", "utun"] {
+            assert_eq!(utun_name(automatic).unwrap(), None);
+        }
+        assert_eq!(utun_name("utun0").unwrap(), Some("utun0"));
+        assert_eq!(utun_name("utun12").unwrap(), Some("utun12"));
+        for invalid in ["en0", "utun-1", "utun+1", "utun01", "utun4294967295"] {
+            assert!(utun_name(invalid).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires native macOS utun privileges"]
+    fn native_utun_lifecycle() {
+        assert_eq!(get_ios_vpn_fd(), -1);
+        let mut device = TunDevice::with_config(TunConfig {
+            name: "utun".into(),
+            mtu: 1500,
+            ..Default::default()
+        })
+        .unwrap();
+        TunDevice::prepare_start().unwrap()(&mut device).unwrap();
+        assert!(device.is_running());
+        let native = device.native.as_ref().unwrap();
+        assert!(native.is_up().unwrap());
+        assert!(utun_name(&device.config().name).unwrap().is_some());
+        assert_eq!(native.mtu().unwrap(), 1500);
+        assert!(
+            native
+                .addresses()
+                .unwrap()
+                .iter()
+                .any(|addr| addr.addr() == device.config().address)
+        );
+        device.stop().unwrap();
+        assert!(!device.is_running());
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn linux_tun_rejects_invalid_interface_names() {
+        for name in [
+            "tun\0hidden".into(),
+            "a".repeat(libc::IFNAMSIZ),
+            "tun%d".into(),
+            "-dev".into(),
+            "tun 0".into(),
+            "tun/0".into(),
+        ] {
+            let error = TunDevice::with_config(TunConfig {
+                name,
+                ..TunConfig::default()
+            })
+            .err()
+            .expect("invalid interface name");
+            assert!(error.to_string().contains("TUN interface name"));
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     #[test]
     #[ignore = "requires Linux CAP_NET_ADMIN and /dev/net/tun"]
     fn linux_tun_lifecycle() {
         use std::path::Path;
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         let name = format!("vgtest{}", std::process::id() % 100_000);
-        let mut device = TunDevice::with_config(TunConfig {
+        let config = TunConfig {
             name: name.clone(),
             address: Ipv4Addr::new(198, 18, 255, 1),
             netmask: Ipv4Addr::new(255, 255, 255, 252),
             mtu: 1_400,
             ..TunConfig::default()
-        })
-        .expect("TUN configuration should be valid");
-
-        device.start().expect("Linux TUN should start");
-        assert!(device.is_running());
-        assert!(Path::new(&format!("/sys/class/net/{name}")).exists());
-
-        device.stop().expect("Linux TUN should stop");
-        assert!(!device.is_running());
-
+        };
         let interface_path = format!("/sys/class/net/{name}");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Path::new(&interface_path).exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        let interface = Path::new(&interface_path);
+        let wait_for_removal = || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while interface.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!interface.exists(), "Linux TUN interface was not released");
+        };
+
+        let mut device = TunDevice::with_config(config.clone()).unwrap();
+        for _ in 0..2 {
+            device.start().expect("Linux TUN should start");
+            assert!(device.is_running());
+            assert_eq!(
+                std::fs::read_to_string(interface.join("mtu"))
+                    .unwrap()
+                    .trim(),
+                config.mtu.to_string()
+            );
+            std::net::UdpSocket::bind((config.address, 0)).expect("Linux TUN IPv4 address was set");
+
+            device.stop().expect("Linux TUN should stop");
+            assert!(!device.is_running());
+            wait_for_removal();
         }
-        assert!(
-            !Path::new(&interface_path).exists(),
-            "Linux TUN interface was not released after stop"
-        );
     }
 }

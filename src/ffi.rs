@@ -4,8 +4,7 @@
 //! ArcadiaPlus also exposes its application API through flutter_rust_bridge;
 //! these entry points do not replace that generated bridge.
 //!
-//! Two wire formats are exposed at the boundary, sharing one typed dispatch
-//! table ([`crate::rpc::dispatch`]):
+//! Both wire formats use the same in-process dispatcher, including native VPN methods.
 //!
 //! * [`corduit_call`] — `nextjson` (human-readable JSON) payloads;
 //! * [`corduit_call_binary`] — `rustbinary` (compact, bounded, type-tagged)
@@ -16,12 +15,15 @@
 //! engine synchronously on the calling thread, and no panic ever unwinds
 //! across the `extern "C"` boundary.
 
+#[cfg(any(target_os = "ios", target_os = "macos", target_env = "ohos"))]
+pub mod vpn;
+
 use std::ffi::{CString, c_char};
 use std::ptr;
 
 use crate::api;
 use crate::common::json_map::CheckedValue;
-use crate::rpc::{CORDUIT_API_VERSION, CORDUIT_METHODS, dispatch};
+use crate::rpc::{CORDUIT_API_VERSION, CORDUIT_METHODS, dispatch_trusted};
 
 // ---------------------------------------------------------------------------
 // C-compatible response types
@@ -222,7 +224,7 @@ pub unsafe extern "C" fn corduit_call(
                 .0
         };
 
-        let response = dispatch(method, &value)?;
+        let response = dispatch_trusted(method, &value)?;
         nextjson::to_string(&response).map_err(|e| format!("response encode failed: {e}"))
     }));
 
@@ -273,7 +275,7 @@ pub unsafe extern "C" fn corduit_call_binary(
                 .0
         };
 
-        let response = dispatch(method, &value)?;
+        let response = dispatch_trusted(method, &value)?;
         rustbinary::serialize(&response).map_err(|e| format!("response encode failed: {e}"))
     }));
 
@@ -290,6 +292,19 @@ pub unsafe extern "C" fn corduit_call_binary(
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn native_transports_can_query_the_host_descriptor() {
+        let method = c"get_ios_vpn_fd";
+        let json = unsafe { corduit_call(method.as_ptr(), ptr::null()) };
+        let binary = unsafe { corduit_call_binary(method.as_ptr(), ptr::null(), 0) };
+        let codes = (json.code, binary.code);
+        unsafe {
+            corduit_string_free(json.data);
+            corduit_binary_free(binary);
+        }
+        assert_eq!(codes, (0, 0));
+    }
 
     #[test]
     fn methods_discovery_returns_valid_json_array() {

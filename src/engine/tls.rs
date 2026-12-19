@@ -181,8 +181,8 @@ pub fn connect_advanced_tls(
                 message: format!("TLS 1.3 handshake failed: {e}"),
                 source: None,
             })?;
-        let _ = control.set_read_timeout(Some(ADVANCED_RELAY_READ_TIMEOUT));
-        return Ok(Box::new(tls) as crate::common::stream::BoxStream);
+        control.set_read_timeout(Some(ADVANCED_RELAY_READ_TIMEOUT))?;
+        return Ok(Box::new(tls.with_socket(control)) as crate::common::stream::BoxStream);
     }
 
     let _ = (stream, server_name, alpn, skip_cert_verify, options);

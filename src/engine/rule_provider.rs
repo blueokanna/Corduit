@@ -1,9 +1,13 @@
+use super::provider_updater::ProviderClient;
+use crate::engine::config::codec;
 use crate::engine::error::{Error, Result};
 use crate::engine::geo::ipset::IpRangeSet;
-use crate::engine::ruleset::succinct::DomainMatcher;
+use crate::engine::ruleset::MAX_DECODED_BYTES;
+use crate::engine::ruleset::succinct::{DomainMatcher, SuccinctSet};
+use crate::engine::ruleset::{HeadlessRule, RuleBudget, compile_regex};
 use ipnet::IpNet;
 use nextjson::{NsonDeserialize, NsonSerialize};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -11,6 +15,8 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod classical;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleProviderType {
@@ -56,9 +62,12 @@ fn default_interval() -> u64 {
 pub enum CompiledRuleEntry {
     Domain(String),
     DomainSuffix(String),
+    DomainWildcard(String),
     DomainKeyword(String),
     DomainRegex(Regex),
     IpCidr(IpNet),
+    IpCidrNoResolve(IpNet),
+    ClassicalCondition(Box<HeadlessRule>),
     Classical {
         rule_type: ClassicalRuleType,
         pattern: String,
@@ -125,7 +134,7 @@ impl RuleMatchInput<'_> {
         resolved.iter().copied()
     }
 
-    /// The same connection, described for a binary rule set.
+    /// The same connection, described for a headless rule set.
     ///
     /// One input type instead of two keeps the router from describing a
     /// connection twice and then disagreeing with itself about the port.
@@ -191,16 +200,20 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 struct RuleIndex {
     /// Exact and suffix domains, in one compressed set.
     domains: DomainMatcher,
+    domain_wildcards: SuccinctSet,
     /// Substrings, which have no structure a set can exploit and stay a list.
     keywords: Vec<Box<str>>,
     regexes: Vec<Regex>,
     /// Destination addresses, merged into intervals.
     dst: IpRangeSet,
+    dst_no_resolve: IpRangeSet,
     /// Source addresses, merged. Kept separate from `dst` because they are
     /// compared against a different address.
     src: IpRangeSet,
     /// Process names, folded.
     process_names: Vec<Box<str>>,
+    classical: Vec<HeadlessRule>,
+    classical_wants_dst_ip: bool,
     /// Entries that parsed but could not be indexed, with the reason.
     /// Kept so a bad rule set is a diagnostic rather than a silent no-match.
     rejected: Vec<String>,
@@ -210,12 +223,15 @@ impl RuleIndex {
     fn compile(entries: &[CompiledRuleEntry]) -> Self {
         let mut exact: Vec<String> = Vec::new();
         let mut suffix: Vec<String> = Vec::new();
+        let mut wildcards = Vec::new();
         let mut index = Self::default();
         for entry in entries {
-            index.add(entry, &mut exact, &mut suffix);
+            index.add(entry, &mut exact, &mut suffix, &mut wildcards);
         }
+        index.domain_wildcards = SuccinctSet::from_keys(wildcards);
         index.domains = DomainMatcher::build(exact, suffix);
         index.dst.finish();
+        index.dst_no_resolve.finish();
         index.src.finish();
         index
     }
@@ -225,6 +241,7 @@ impl RuleIndex {
         entry: &CompiledRuleEntry,
         exact: &mut Vec<String>,
         suffix: &mut Vec<String>,
+        wildcards: &mut Vec<String>,
     ) {
         match entry {
             CompiledRuleEntry::Domain(pattern) => {
@@ -237,6 +254,9 @@ impl RuleIndex {
                     suffix.push(pattern.clone());
                 }
             }
+            CompiledRuleEntry::DomainWildcard(pattern) => {
+                SuccinctSet::add_mihomo_domain(wildcards, pattern);
+            }
             CompiledRuleEntry::DomainKeyword(pattern) => {
                 if !pattern.is_empty() {
                     self.keywords.push(folded_box(pattern));
@@ -244,6 +264,11 @@ impl RuleIndex {
             }
             CompiledRuleEntry::DomainRegex(regex) => self.regexes.push(regex.clone()),
             CompiledRuleEntry::IpCidr(network) => self.dst.insert_net(*network),
+            CompiledRuleEntry::IpCidrNoResolve(network) => self.dst_no_resolve.insert_net(*network),
+            CompiledRuleEntry::ClassicalCondition(rule) => {
+                self.classical_wants_dst_ip |= rule.wants_dst_ip();
+                self.classical.push((**rule).clone());
+            }
             CompiledRuleEntry::Classical {
                 rule_type,
                 pattern,
@@ -292,17 +317,20 @@ impl RuleIndex {
     /// Entries that can actually decide a match.
     fn matchable_count(&self) -> usize {
         self.domains.len()
+            + self.domain_wildcards.len()
             + self.keywords.len()
             + self.regexes.len()
             + self.dst.range_count()
+            + self.dst_no_resolve.range_count()
             + self.src.range_count()
             + self.process_names.len()
+            + self.classical.len()
     }
 
     /// Whether this set holds any address entry a resolved answer could
     /// decide. The router asks before paying for a lookup.
     fn has_dst_ip_entries(&self) -> bool {
-        !self.dst.is_empty()
+        self.classical_wants_dst_ip || !self.dst.is_empty()
     }
 
     /// A bounded description of what could not be indexed.
@@ -324,7 +352,7 @@ impl RuleIndex {
     fn matches(&self, input: &RuleMatchInput<'_>) -> bool {
         if let Some(domain) = input.domain {
             let domain = domain.trim_end_matches('.');
-            if self.domains.matches(domain) {
+            if self.domains.matches(domain) || self.domain_wildcards.has_wildcards(domain) {
                 return true;
             }
             // Keywords and regexes keep their own folded copy: the compressed
@@ -341,7 +369,7 @@ impl RuleIndex {
         }
 
         if let Some(address) = input.dst_ip
-            && self.dst.contains(address)
+            && (self.dst.contains(address) || self.dst_no_resolve.contains(address))
         {
             return true;
         }
@@ -349,10 +377,9 @@ impl RuleIndex {
         // Addresses the router resolved for the domain count too, unless the
         // rule opted out with `no-resolve`.
         if !input.no_resolve
-            && input
-                .resolved
-                .iter()
-                .any(|address| self.dst.contains(*address))
+            && input.resolved.iter().any(|address| {
+                self.dst.contains(*address) || self.dst_no_resolve.contains(*address)
+            })
         {
             return true;
         }
@@ -375,14 +402,16 @@ impl RuleIndex {
             }
         }
 
-        false
+        self.classical
+            .iter()
+            .any(|rule| rule.matches(&input.ruleset_input()))
     }
 }
 
 /// A provider's payload, compiled for matching.
 ///
 /// Two representations, one owner: a text payload becomes a [`RuleIndex`], a
-/// binary payload becomes a [`crate::engine::ruleset::RuleSet`], and either way
+/// headless JSON or binary payload becomes a [`crate::engine::ruleset::RuleSet`]. Either way,
 /// the provider answers through [`CompiledSet::matches`]. Both are kept because
 /// they are not interchangeable — the index has no notion of a transport or a
 /// port, and the binary form has no notion of a per-behavior text line — and a
@@ -415,6 +444,7 @@ impl CompiledSet {
 
 pub struct RuleProvider {
     config: RuleProviderConfig,
+    refresh: Mutex<()>,
     set: RwLock<CompiledSet>,
     last_update: RwLock<Option<Instant>>,
 }
@@ -423,6 +453,7 @@ impl RuleProvider {
     pub fn new(config: RuleProviderConfig) -> Self {
         Self {
             config,
+            refresh: Mutex::new(()),
             set: RwLock::new(CompiledSet::default()),
             last_update: RwLock::new(None),
         }
@@ -449,9 +480,14 @@ impl RuleProvider {
     /// be indexed are reported instead of dropped — a rule that silently never
     /// matches is the hardest kind of routing bug to find.
     pub fn load(&self) -> Result<()> {
+        self.load_with(&ProviderClient::default())
+    }
+
+    fn load_with(&self, client: &ProviderClient<'_>) -> Result<()> {
+        let _guard = self.refresh.lock();
         let (payload, cache) = match self.config.provider_type {
             RuleProviderType::File => (self.load_from_file()?, None),
-            RuleProviderType::Http => self.load_from_http()?,
+            RuleProviderType::Http => self.load_from_http(client)?,
         };
 
         let set = self.compile_payload(&payload)?;
@@ -495,7 +531,21 @@ impl RuleProvider {
                         self.config.name
                     ))
                 })?;
-                let entries = self.parse_rules(content)?;
+                let lines = match rule_payload(content)? {
+                    RulePayload::Json(nextjson::Value::Object(document))
+                        if document.contains_key("rules")
+                            || (document.contains_key("version")
+                                && !document.contains_key("payload")) =>
+                    {
+                        let rules = crate::engine::ruleset::source::decode(document)?;
+                        return Ok(CompiledSet {
+                            index: RuleIndex::default(),
+                            rules: crate::engine::ruleset::RuleSet::new(rules),
+                        });
+                    }
+                    payload => payload.into_lines()?,
+                };
+                let entries = self.parse_lines(lines)?;
                 if entries.is_empty() {
                     return Err(Error::config(format!(
                         "Rule provider '{}' did not contain any supported rules",
@@ -521,12 +571,13 @@ impl RuleProvider {
                         crate::engine::ruleset::MAX_RULE_SET_KEYWORDS
                     )));
                 }
-                if index.regexes.len() > crate::engine::ruleset::MAX_RULE_SET_REGEXES {
+                let regexes = index.regexes.len();
+                if regexes > crate::engine::ruleset::MAX_RULE_SET_REGEXES {
                     return Err(Error::config(format!(
                         "Rule provider '{}' declares {} regular expressions, past the {} cap; \
                          expressions are the one entry whose cost is set at compile time",
                         self.config.name,
-                        index.regexes.len(),
+                        regexes,
                         crate::engine::ruleset::MAX_RULE_SET_REGEXES
                     )));
                 }
@@ -588,11 +639,10 @@ impl RuleProvider {
             .ok_or_else(|| Error::config("File rule provider requires 'path' field"))?;
 
         // Bytes, not text: a `.srs` provider is binary from its first byte.
-        std::fs::read(path)
-            .map_err(|e| Error::config(format!("Failed to read rule file '{}': {}", path, e)))
+        codec::read_limited(path.as_ref(), MAX_DECODED_BYTES)
     }
 
-    fn load_from_http(&self) -> Result<(Vec<u8>, Option<PathBuf>)> {
+    fn load_from_http(&self, client: &ProviderClient<'_>) -> Result<(Vec<u8>, Option<PathBuf>)> {
         let url = self
             .config
             .url
@@ -601,74 +651,51 @@ impl RuleProvider {
 
         let cache_path = self.http_cache_path();
 
-        let client = crate::common::HttpClient::new().with_timeout(Duration::from_secs(30));
-
-        let result = client.get(url);
-
-        let response = match result {
-            Ok(response) if response.is_success() => response,
-            Ok(response) => {
-                return self.read_cached_or_error(
-                    &cache_path,
-                    format!("HTTP request failed with status: {}", response.status()),
-                );
+        let failure = match client.download(url, MAX_DECODED_BYTES) {
+            Ok(response) if response.is_success() => {
+                return Ok((response.into_bytes(), cache_path));
             }
-            Err(error) => {
-                return self.read_cached_or_error(
-                    &cache_path,
-                    format!("Failed to fetch rules from '{url}': {error}"),
-                );
-            }
+            Ok(response) => format!("Rule provider returned HTTP {}", response.status()),
+            Err(_) => "Failed to fetch rule provider".to_owned(),
         };
-
-        Ok((response.bytes().to_vec(), cache_path))
+        if self.last_update.read().is_none()
+            && let Some(path) = cache_path
+            && let Ok(content) = codec::read_limited(&path, MAX_DECODED_BYTES)
+        {
+            tracing::warn!("Rule provider unavailable, validating disk cache");
+            return Ok((content, None));
+        }
+        Err(Error::network(failure))
     }
 
     fn http_cache_path(&self) -> Option<PathBuf> {
-        let safe_name: String = self
-            .config
-            .name
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
-                    character
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        use crate::crypto::{codec::hex_encode, hash::Sha256};
+        let url = self.config.url.as_ref()?;
+        let key = format!(
+            "{}\0{}\0{}",
+            self.config.name,
+            self.config.behavior.as_str(),
+            url
+        );
+        let id = hex_encode(&Sha256::digest(key.as_bytes()));
         Some(
             std::env::temp_dir()
                 .join("corduit")
                 .join("rule-providers")
-                .join(format!("{}.rules", safe_name)),
+                .join(format!("{id}.rules")),
         )
     }
 
-    fn read_cached_or_error(
-        &self,
-        cache_path: &Option<PathBuf>,
-        message: String,
-    ) -> Result<(Vec<u8>, Option<PathBuf>)> {
-        if let Some(path) = cache_path
-            && let Ok(content) = std::fs::read(path)
-        {
-            tracing::warn!(
-                "Using cached rule provider '{}' after refresh failed: {}",
-                self.config.name,
-                message
-            );
-            return Ok((content, None));
-        }
-        Err(Error::network(message))
+    pub fn parse_rules(&self, content: &str) -> Result<Vec<CompiledRuleEntry>> {
+        self.parse_lines(rule_payload(content)?.into_lines()?)
     }
 
-    pub fn parse_rules(&self, content: &str) -> Result<Vec<CompiledRuleEntry>> {
-        let lines = rule_payload(content)?;
+    fn parse_lines(&self, lines: Vec<Cow<'_, str>>) -> Result<Vec<CompiledRuleEntry>> {
         let mut rules = Vec::with_capacity(lines.len());
+        let mut classical_budget = RuleBudget::default();
         for line in lines {
             match self.config.behavior {
-                RuleProviderBehavior::Domain => rules.push(self.parse_domain_entry(&line)),
+                RuleProviderBehavior::Domain => rules.push(self.parse_domain_entry(&line)?),
                 RuleProviderBehavior::IpCidr => {
                     let network = line
                         .parse::<IpNet>()
@@ -676,88 +703,49 @@ impl RuleProvider {
                     rules.push(CompiledRuleEntry::IpCidr(network));
                 }
                 RuleProviderBehavior::Classical => {
-                    let entry = self.parse_classical_entry(&line).ok_or_else(|| {
-                        Error::config(format!("Unsupported classical rule: {line}"))
-                    })?;
-                    rules.push(entry);
+                    rules.push(classical::parse(&line, &mut classical_budget)?);
                 }
             }
         }
         Ok(rules)
     }
 
-    fn parse_domain_entry(&self, entry: &str) -> CompiledRuleEntry {
-        let entry = entry.trim_start_matches('+').trim_start_matches('.');
-
-        if let Some(keyword) = entry.strip_prefix("keyword:") {
-            CompiledRuleEntry::DomainKeyword(keyword.to_string())
-        } else if let Some(pattern) = entry.strip_prefix("regexp:") {
-            if let Ok(regex) = Regex::new(pattern) {
-                CompiledRuleEntry::DomainRegex(regex)
-            } else {
-                CompiledRuleEntry::Domain(entry.to_string())
-            }
-        } else if let Some(pattern) = entry.strip_prefix("regex:") {
-            if let Ok(regex) = Regex::new(pattern) {
-                CompiledRuleEntry::DomainRegex(regex)
-            } else {
-                CompiledRuleEntry::Domain(entry.to_string())
-            }
-        } else if let Some(domain) = entry.strip_prefix("full:") {
-            CompiledRuleEntry::Domain(domain.to_string())
+    fn parse_domain_entry(&self, entry: &str) -> Result<CompiledRuleEntry> {
+        if let Some(keyword) = entry
+            .strip_prefix("keyword:")
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(CompiledRuleEntry::DomainKeyword(keyword.to_owned()));
+        }
+        if let Some(pattern) = entry
+            .strip_prefix("regexp:")
+            .or_else(|| entry.strip_prefix("regex:"))
+        {
+            return compile_regex(pattern).map(CompiledRuleEntry::DomainRegex);
+        }
+        let domain = entry.strip_prefix("full:").unwrap_or(entry);
+        let labels = domain.strip_prefix('.').unwrap_or(domain);
+        if labels.split('.').enumerate().any(|(index, label)| {
+            label.is_empty()
+                || label
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | ':'))
+                || (label.contains('*') && label != "*")
+                || (label.contains('+')
+                    && !(index == 0 && label == "+" && domain.starts_with("+.")))
+        }) {
+            return Err(Error::config(format!(
+                "Invalid Mihomo domain pattern '{entry}'"
+            )));
+        }
+        if let Some(suffix) = domain.strip_prefix("+.")
+            && !suffix.contains('*')
+        {
+            Ok(CompiledRuleEntry::DomainSuffix(suffix.to_owned()))
+        } else if domain.starts_with('.') || domain.contains('*') {
+            Ok(CompiledRuleEntry::DomainWildcard(domain.to_owned()))
         } else {
-            CompiledRuleEntry::DomainSuffix(entry.to_string())
-        }
-    }
-
-    fn parse_classical_entry(&self, entry: &str) -> Option<CompiledRuleEntry> {
-        let mut parts = entry.split(',');
-        let rule_type_str = parts.next()?.trim().to_uppercase();
-        let pattern = parts.next()?.trim().to_string();
-        if pattern.is_empty() {
-            return None;
-        }
-
-        match rule_type_str.as_str() {
-            "DOMAIN" => Some(CompiledRuleEntry::Classical {
-                rule_type: ClassicalRuleType::Domain,
-                pattern,
-                regex: None,
-            }),
-            "DOMAIN-SUFFIX" => Some(CompiledRuleEntry::Classical {
-                rule_type: ClassicalRuleType::DomainSuffix,
-                pattern,
-                regex: None,
-            }),
-            "DOMAIN-KEYWORD" => Some(CompiledRuleEntry::Classical {
-                rule_type: ClassicalRuleType::DomainKeyword,
-                pattern,
-                regex: None,
-            }),
-            "DOMAIN-REGEX" => {
-                let regex = Regex::new(&pattern).ok();
-                Some(CompiledRuleEntry::Classical {
-                    rule_type: ClassicalRuleType::DomainRegex,
-                    pattern,
-                    regex,
-                })
-            }
-            "IP-CIDR" | "IP-CIDR6" => Some(CompiledRuleEntry::Classical {
-                rule_type: ClassicalRuleType::IpCidr,
-                pattern,
-                regex: None,
-            }),
-            "SRC-IP-CIDR" => Some(CompiledRuleEntry::Classical {
-                rule_type: ClassicalRuleType::SrcIpCidr,
-                pattern,
-                regex: None,
-            }),
-            "PROCESS-NAME" => Some(CompiledRuleEntry::Classical {
-                rule_type: ClassicalRuleType::ProcessName,
-                pattern,
-                regex: None,
-            }),
-            _ => None,
+            Ok(CompiledRuleEntry::Domain(domain.to_owned()))
         }
     }
 
@@ -786,6 +774,11 @@ impl RuleProvider {
                         && domain.as_bytes()[domain.len() - pattern.len() - 1] == b'.'
                         && domain[domain.len() - pattern.len()..].eq_ignore_ascii_case(pattern))
             }),
+            CompiledRuleEntry::DomainWildcard(pattern) => input.domain.is_some_and(|domain| {
+                let mut keys = Vec::new();
+                SuccinctSet::add_mihomo_domain(&mut keys, pattern);
+                SuccinctSet::from_keys(keys).has_wildcards(domain)
+            }),
             CompiledRuleEntry::DomainKeyword(pattern) => input
                 .domain
                 .is_some_and(|domain| contains_ignore_ascii_case(domain, pattern)),
@@ -797,6 +790,12 @@ impl RuleProvider {
                 .into_iter()
                 .chain(input.dst_candidates())
                 .any(|address| network.contains(&address)),
+            CompiledRuleEntry::IpCidrNoResolve(network) => input
+                .dst_ip
+                .into_iter()
+                .chain(input.dst_candidates())
+                .any(|address| network.contains(&address)),
+            CompiledRuleEntry::ClassicalCondition(rule) => rule.matches(&input.ruleset_input()),
             CompiledRuleEntry::Classical {
                 rule_type,
                 pattern,
@@ -919,7 +918,12 @@ impl RuleProviderManager {
     }
 
     /// Reuse unchanged indexes without modifying the live set during I/O.
-    pub(super) fn prepare(&self, configs: Vec<RuleProviderConfig>) -> Result<RuleProviders> {
+    pub(super) fn prepare(
+        &self,
+        configs: Vec<RuleProviderConfig>,
+        dns: &super::config::DnsConfig,
+    ) -> Result<RuleProviders> {
+        let client = ProviderClient::staged(dns);
         let mut next = HashMap::with_capacity(configs.len());
         for config in configs {
             let name = config.name.clone();
@@ -927,7 +931,7 @@ impl RuleProviderManager {
                 Some(existing) if existing.config() == &config => existing,
                 _ => {
                     let provider = Arc::new(RuleProvider::new(config));
-                    provider.load().map_err(|error| {
+                    provider.load_with(&client).map_err(|error| {
                         Error::config(format!("Failed to load rule provider '{name}': {error}"))
                     })?;
                     provider
@@ -981,19 +985,14 @@ impl RuleProviderManager {
     }
 
     pub fn update_all(&self) -> Vec<Result<bool>> {
-        let providers = self.providers.read();
-        let mut results = Vec::new();
-
-        for provider in providers.values() {
-            results.push(provider.update_if_needed());
-        }
-
-        results
+        self.get_all_providers()
+            .into_iter()
+            .map(|provider| provider.update_if_needed())
+            .collect()
     }
 
     pub fn reload_provider(&self, name: &str) -> Result<()> {
-        let providers = self.providers.read();
-        if let Some(provider) = providers.get(name) {
+        if let Some(provider) = self.get_provider(name) {
             provider.load()
         } else {
             Err(Error::config(format!("Rule provider '{}' not found", name)))
@@ -1029,9 +1028,43 @@ impl Clone for RuleProviderManager {
     }
 }
 
-/// Decode the shared JSON/YAML payload envelope once for every rule behavior.
-/// Malformed structured input is an error, never a list of accidental domains.
-fn rule_payload(content: &str) -> Result<Vec<Cow<'_, str>>> {
+enum RulePayload<'a> {
+    Lines(Vec<Cow<'a, str>>),
+    Json(nextjson::Value),
+    Yaml(nextjson::Value),
+}
+
+impl<'a> RulePayload<'a> {
+    fn into_lines(self) -> Result<Vec<Cow<'a, str>>> {
+        let document = match self {
+            Self::Lines(lines) => return Ok(lines),
+            Self::Json(document) | Self::Yaml(document) => document,
+        };
+        let nextjson::Value::Object(mut object) = document else {
+            return Err(Error::config("Rule document must contain a payload array"));
+        };
+        let Some(nextjson::Value::Array(payload)) = object.remove("payload") else {
+            return Err(Error::config("Rule document must contain a payload array"));
+        };
+        if !object.is_empty() {
+            return Err(Error::config("Unexpected fields alongside rule payload"));
+        }
+        payload
+            .into_iter()
+            .map(|entry| match entry {
+                nextjson::Value::String(value) if !value.trim().is_empty() => {
+                    Ok(Cow::Owned(value.trim().to_string()))
+                }
+                _ => Err(Error::config(
+                    "Every rule payload entry must be a non-empty string",
+                )),
+            })
+            .collect()
+    }
+}
+
+/// Detect structured documents before interpreting anything as a text rule.
+fn rule_payload(content: &str) -> Result<RulePayload<'_>> {
     const MAX_BYTES: usize = 32 * 1024 * 1024;
     if content.len() > MAX_BYTES {
         return Err(Error::config("Rule provider exceeds the 32 MiB limit"));
@@ -1049,46 +1082,41 @@ fn rule_payload(content: &str) -> Result<Vec<Cow<'_, str>>> {
             .lines()
             .any(|line| line.trim_start().starts_with("payload:"));
     if !structured {
-        return Ok(content
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))
-            .map(Cow::Borrowed)
-            .collect());
+        return Ok(RulePayload::Lines(
+            content
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    !line.is_empty() && !line.starts_with('#') && !line.starts_with("//")
+                })
+                .map(Cow::Borrowed)
+                .collect(),
+        ));
     }
-    let document = nextjson::from_str::<crate::common::json_map::CheckedValue>(content)
-        .map(|value| value.0)
-        .or_else(|error| {
-            // A duplicate key is a rejected JSON object. Retrying it as YAML
-            // would silently replace the first payload with the second.
-            if error.is_custom() {
-                return Err(error);
-            }
-            nextjson::formats::decode_with(content.as_bytes(), nextjson::formats::Yaml)
-        })
-        .map_err(|error| Error::config(format!("Invalid rule payload: {error}")))?;
-    let nextjson::Value::Object(mut object) = document else {
-        return Err(Error::config("Rule document must contain a payload array"));
-    };
-    let Some(nextjson::Value::Array(payload)) = object.remove("payload") else {
-        return Err(Error::config("Rule document must contain a payload array"));
-    };
-    payload
-        .into_iter()
-        .map(|entry| match entry {
-            nextjson::Value::String(value) if !value.trim().is_empty() => {
-                Ok(Cow::Owned(value.trim().to_string()))
-            }
-            _ => Err(Error::config(
-                "Every rule payload entry must be a non-empty string",
-            )),
-        })
-        .collect()
+    if codec::is_json(content) {
+        return nextjson::from_str::<crate::common::json_map::CheckedValue>(content)
+            .map(|value| RulePayload::Json(value.0))
+            .map_err(|_| {
+                Error::config("Invalid rule payload: invalid JSON or duplicate object key")
+            });
+    }
+    codec::rule_yaml(content).map(RulePayload::Yaml)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::ruleset::Transport;
+
+    #[test]
+    fn duplicate_yaml_payload_is_rejected_before_indexing() {
+        let provider = test_provider(RuleProviderBehavior::Domain);
+        assert!(
+            provider
+                .compile_payload(b"payload: [first.test]\n'payload': [second.test]")
+                .is_err()
+        );
+    }
 
     fn test_provider(behavior: RuleProviderBehavior) -> RuleProvider {
         RuleProvider::new(RuleProviderConfig {
@@ -1151,27 +1179,28 @@ mod tests {
         use courierust::courierust_server::{ServerConfig, serve_connection};
         use std::net::TcpListener;
 
-        fn serve(body: &'static str) -> String {
+        fn serve(replies: &'static [(StatusCode, &str)]) -> String {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
                 let config = ServerConfig {
-                    http2: true,
                     read_timeout: Some(Duration::from_secs(5)),
                     ..ServerConfig::default()
                 };
-                let _ = serve_connection(
-                    stream,
-                    &move |_| {
-                        let mut response = Response::with_status(StatusCode::OK);
-                        response.body = Body::from(body.as_bytes().to_vec());
-                        response
-                    },
-                    &config,
-                );
+                for &(status, body) in replies {
+                    let (stream, _) = listener.accept().unwrap();
+                    let _ = serve_connection(
+                        stream,
+                        &move |_| {
+                            let mut response = Response::with_status(status);
+                            response.body = Body::from(body.as_bytes().to_vec());
+                            response
+                        },
+                        &config,
+                    );
+                }
             });
-            format!("http://{address}/")
+            format!("http://{address}/?token=sensitive")
         }
 
         let name = format!("corduit-test-{}", getrandom::u64().unwrap());
@@ -1179,12 +1208,40 @@ mod tests {
         config.name = name.clone();
         config.provider_type = RuleProviderType::Http;
         const GOOD: &str = r#"{"payload":["example.org"]}"#;
-        config.url = Some(serve(GOOD));
+        config.url = Some(serve(&[
+            (StatusCode::OK, GOOD),
+            (
+                StatusCode::OK,
+                r#"{"payload":["a.test"],"payload":["b.test"]}"#,
+            ),
+            (StatusCode::SERVICE_UNAVAILABLE, ""),
+            (StatusCode::SERVICE_UNAVAILABLE, ""),
+        ]));
         let rules = RuleProvider::new(config.clone());
         let cache = rules.http_cache_path().unwrap();
         rules.load().unwrap();
-        config.url = Some(serve(r#"{"payload":["a.test"],"payload":["b.test"]}"#));
-        let invalid_rules = RuleProvider::new(config).load();
+        let updated = rules.last_update_time();
+        assert!(rules.update().is_err());
+        assert!(
+            !rules
+                .update()
+                .unwrap_err()
+                .to_string()
+                .contains("sensitive")
+        );
+        assert_eq!(updated, rules.last_update_time());
+        assert!(rules.matches(&domain_input("example.org")));
+        let restored = RuleProvider::new(config.clone());
+        restored.load().unwrap();
+        assert!(restored.matches(&domain_input("example.org")));
+        config.behavior = RuleProviderBehavior::Classical;
+        assert_ne!(
+            RuleProvider::new(config.clone()).http_cache_path().unwrap(),
+            cache
+        );
+        config.behavior = RuleProviderBehavior::Domain;
+        config.url = Some("https://other.invalid/".into());
+        assert_ne!(RuleProvider::new(config).http_cache_path().unwrap(), cache);
         let cached = std::fs::read_to_string(&cache).unwrap();
         std::fs::remove_file(cache).unwrap();
 
@@ -1192,13 +1249,16 @@ mod tests {
         let mut nodes: ProxyProviderConfig =
             nextjson::from_str(r#"{"name":"nodes","type":"http"}"#).unwrap();
         nodes.path = Some(path.to_str().unwrap().to_owned());
-        nodes.url = Some(serve(r#"[{"type":"direct","tag":"a","t\u0061g":"b"}]"#));
+        nodes.url = Some(serve(&[(
+            StatusCode::OK,
+            r#"[{"type":"direct","tag":"a","t\u0061g":"b"}]"#,
+        )]));
         let invalid_nodes = ProxyProvider::new(nodes).load();
         let wrote_invalid_nodes = path.exists();
         if wrote_invalid_nodes {
             std::fs::remove_file(path).unwrap();
         }
-        assert!(invalid_rules.is_err() && invalid_nodes.is_err());
+        assert!(invalid_nodes.is_err());
         assert_eq!(cached, GOOD);
         assert!(!wrote_invalid_nodes);
     }
@@ -1227,6 +1287,8 @@ mod tests {
             r#"{"payload":["example.test"],"payload":["other.test"]}"#,
             "payload: [",
             "payload: 42",
+            "payload: [example.test]\nunsupported: true",
+            r#"{"payload":["example.test"],"custom":[]}"#,
             "payload: [123]",
             "{broken",
             "payload: ['']",
@@ -1258,7 +1320,266 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_domain_entry_suffix() {
+    fn sing_box_source_matches_headless_rules_through_provider_loading() {
+        let provider = test_provider(RuleProviderBehavior::Classical);
+        let payload = br#"{
+            "version": 5,
+            "rules": [{"type":"logical", "mode":"and", "rules":[
+                {"domain":"exact.test", "domain_suffix":[".sub.test"],
+                 "domain_keyword":"needle", "domain_regex":"^rx[0-9]+[.]test$",
+                 "ip_cidr":["192.0.2.42","2001:db8::/32"],
+                 "source_ip_cidr":"198.51.100.2", "source_port_range":"50000:",
+                 "port":443, "port_range":[":10","8000:8002"], "network":["tcp","udp"]},
+                {"type":"logical", "mode":"or", "invert":true, "rules":[
+                    {"process_name":"blocked"}, {"process_path_regex":"^/blocked/"}
+                ]}
+            ]}]
+        }"#;
+        let set = provider
+            .compile_payload(payload)
+            .expect("sing-box source rule set");
+        let input = RuleMatchInput {
+            src_ip: Some("198.51.100.2".parse().unwrap()),
+            src_port: Some(50000),
+            dst_port: Some(443),
+            ..RuleMatchInput::default()
+        };
+        assert!(set.has_dst_ip_entries());
+        for domain in ["exact.test", "a.sub.test", "a.needle.test", "rx12.test."] {
+            assert!(
+                set.matches(&RuleMatchInput {
+                    domain: Some(domain),
+                    ..input
+                }),
+                "{domain}"
+            );
+        }
+        for domain in ["sub.test", "a.exact.test", "unrelated.test"] {
+            assert!(
+                !set.matches(&RuleMatchInput {
+                    domain: Some(domain),
+                    ..input
+                }),
+                "{domain}"
+            );
+        }
+        assert!(set.matches(&RuleMatchInput {
+            resolved: &["192.0.2.42".parse().unwrap()],
+            dst_port: Some(10),
+            ..input
+        }));
+        assert!(set.matches(&RuleMatchInput {
+            dst_ip: Some("2001:db8::2".parse().unwrap()),
+            dst_port: Some(8002),
+            network: Transport::Udp,
+            ..input
+        }));
+        assert!(!set.matches(&RuleMatchInput {
+            domain: Some("exact.test"),
+            dst_port: Some(8003),
+            ..input
+        }));
+        assert!(!set.matches(&RuleMatchInput {
+            domain: Some("exact.test"),
+            src_ip: None,
+            ..input
+        }));
+        assert!(!set.matches(&RuleMatchInput {
+            domain: Some("exact.test"),
+            process_name: Some("blocked"),
+            ..input
+        }));
+        assert!(!set.matches(&RuleMatchInput {
+            domain: Some("exact.test"),
+            process_path: Some("/blocked/app"),
+            ..input
+        }));
+    }
+
+    #[test]
+    fn rejects_malformed_sing_box_source_and_unsupported_conditions() {
+        let provider = test_provider(RuleProviderBehavior::Domain);
+        for (payload, diagnostic) in [
+            (r#"{"rules":[{"domain":"example.test"}]}"#, "version"),
+            (
+                r#"{"version":6,"rules":[{"domain":"example.test"}]}"#,
+                "version 6",
+            ),
+            (
+                r#"{"version":2,"rules":[{"domain":"a.test","dom\u0061in":"b.test"}]}"#,
+                "duplicate",
+            ),
+            (
+                r#"{"version":3,"rules":[{"domain":"example.test","wifi_ssid":"home"}]}"#,
+                "wifi_ssid",
+            ),
+            (
+                r#"{"version":4,"rules":[{"type":"logical","mode":"or","rules":[]}]}"#,
+                "no rules",
+            ),
+            (r#"{"version":5,"rules":[{"port":"443"}]}"#, "port"),
+            (
+                r#"{"version":5,"rules":[{"domain":[],"invert":true}]}"#,
+                "no conditions",
+            ),
+        ] {
+            let error = provider.compile_payload(payload.as_bytes()).unwrap_err();
+            assert!(error.to_string().contains(diagnostic), "{payload}: {error}");
+        }
+        for version in 1..=5 {
+            let payload =
+                format!(r#"{{"version":{version},"rules":[{{"domain_suffix":"example.test"}}]}}"#);
+            let set = provider.compile_payload(payload.as_bytes()).unwrap();
+            assert!(set.matches(&domain_input("a.example.test")));
+        }
+    }
+
+    #[test]
+    fn mihomo_domain_payload_aligns_exact_suffix_and_wildcard_patterns() {
+        let provider = test_provider(RuleProviderBehavior::Domain);
+        let set = provider.compile_payload(b"payload:\n  - 'exact.test'\n  - '.sub.test'\n  - '+.tree.test'\n  - 'api.*.wild.test'\n  - 'api.foo.wild.test.extra'\n  - '*.short.test'\n  - 'a.b.short.test'\n").unwrap();
+        for host in [
+            "exact.test",
+            "a.b.sub.test",
+            "tree.test",
+            "a.b.tree.test",
+            "api.foo.wild.test",
+            "a.short.test",
+            "b.short.test",
+        ] {
+            assert!(set.matches(&domain_input(host)), "{host}");
+        }
+        for host in [
+            "a.exact.test",
+            "sub.test",
+            "nottree.test",
+            "api.wild.test",
+            "api.a.b.wild.test",
+            "x.a.short.test",
+        ] {
+            assert!(!set.matches(&domain_input(host)), "{host}");
+        }
+        assert!(provider.compile_payload(b"bad*.test").is_err());
+    }
+
+    #[test]
+    fn mihomo_classical_cidr_modifiers_and_connection_metadata_match() {
+        let provider = test_provider(RuleProviderBehavior::Classical);
+        let set = provider.compile_payload(b"IP-CIDR,10.0.0.0/8,no-resolve\nIP-CIDR6,2001:db8::/32,src\nDST-PORT,443/8000-8010\nSRC-PORT,53\nPROCESS-PATH,/usr/bin/curl\nPROCESS-PATH-REGEX,^/opt/[a-z]{2,4}/app$\nNETWORK,udp\n").unwrap();
+        assert!(!set.has_dst_ip_entries());
+        assert!(set.matches(&dst_input("10.20.30.40")));
+        assert!(!set.matches(&dst_input("2001:db8::2")));
+        assert!(set.matches(&src_input("2001:db8::2")));
+        let resolved = RuleMatchInput {
+            resolved: &["10.20.30.40".parse().unwrap()],
+            ..RuleMatchInput::default()
+        };
+        assert!(set.matches(&resolved));
+        assert!(!set.matches(&RuleMatchInput {
+            no_resolve: true,
+            ..resolved
+        }));
+        for input in [
+            RuleMatchInput {
+                dst_port: Some(8010),
+                ..RuleMatchInput::default()
+            },
+            RuleMatchInput {
+                src_port: Some(53),
+                ..RuleMatchInput::default()
+            },
+            RuleMatchInput {
+                process_path: Some("/usr/bin/curl"),
+                ..RuleMatchInput::default()
+            },
+            RuleMatchInput {
+                process_path: Some("/opt/tool/app"),
+                ..RuleMatchInput::default()
+            },
+            RuleMatchInput {
+                network: Transport::Udp,
+                ..RuleMatchInput::default()
+            },
+        ] {
+            assert!(set.matches(&input), "{input:?}");
+        }
+        assert!(!set.matches(&RuleMatchInput::default()));
+    }
+
+    #[test]
+    fn mihomo_classical_nested_rules_match_and_request_dns_for_cidr_children() {
+        let provider = test_provider(RuleProviderBehavior::Classical);
+        let set = provider.compile_payload(br#"payload:
+          - 'AND,((OR,((DOMAIN-WILDCARD,api*.test),(IP-CIDR,192.0.2.0/24))), (NOT,((PROCESS-NAME-REGEX,^(curl|tool[0-9]{2,4})[.]exe$))))'
+        "#).unwrap();
+        assert!(set.has_dst_ip_entries());
+        assert!(set.matches(&domain_input("API.deep.test")));
+        assert!(!set.matches(&domain_input("other.test")));
+        let resolved = RuleMatchInput {
+            domain: Some("other.test"),
+            resolved: &["192.0.2.42".parse().unwrap()],
+            ..RuleMatchInput::default()
+        };
+        assert!(set.matches(&resolved));
+        assert!(!set.matches(&RuleMatchInput {
+            no_resolve: true,
+            ..resolved
+        }));
+        assert!(!set.matches(&RuleMatchInput {
+            process_name: Some(r"C:\Tools\TOOL123.EXE"),
+            ..resolved
+        }));
+
+        let literal = provider
+            .compile_payload(b"OR,((IP-CIDR,192.0.2.0/24,no-resolve),(IP-CIDR6,2001:db8::/32,src))")
+            .unwrap();
+        assert!(!literal.has_dst_ip_entries());
+        assert!(literal.matches(&resolved));
+        assert!(literal.matches(&src_input("2001:db8::1")));
+        assert!(!literal.matches(&dst_input("2001:db8::1")));
+    }
+
+    #[test]
+    fn mihomo_classical_domain_glob_matches_whole_hosts_with_byte_wildcards() {
+        let provider = test_provider(RuleProviderBehavior::Classical);
+        let glob = provider
+            .compile_payload(b"DOMAIN-WILDCARD,api?.*.test")
+            .unwrap();
+        for domain in ["API1.a.test", "api1.a.b.test", "api1..test"] {
+            assert!(glob.matches(&domain_input(domain)), "{domain}");
+        }
+        for domain in [
+            "api.a.test",
+            "api12.a.test",
+            "xapi1.a.test",
+            "api1.a.test.evil",
+            "api\u{fc}.a.test",
+        ] {
+            assert!(!glob.matches(&domain_input(domain)), "{domain}");
+        }
+        let glob = provider
+            .compile_payload(b"DOMAIN-WILDCARD,api??.[literal].test")
+            .unwrap();
+        assert!(glob.matches(&domain_input("API\u{dc}.[literal].test")));
+        assert!(!glob.matches(&domain_input("api12.l.test")));
+    }
+
+    #[test]
+    fn mihomo_process_name_regex_matches_the_name_with_regex_commas() {
+        let provider = test_provider(RuleProviderBehavior::Classical);
+        let set = provider
+            .compile_payload(br"PROCESS-NAME-REGEX,^(curl|tool[0-9]{2, 4})[.]exe$")
+            .unwrap();
+        assert!(set.matches(&process_input("TOOL123.EXE")));
+        assert!(!set.matches(&process_input("tool1.exe")));
+        assert!(!set.matches(&RuleMatchInput {
+            process_path: Some(r"C:\Tools\curl.exe"),
+            ..RuleMatchInput::default()
+        }));
+    }
+
+    #[test]
+    fn test_parse_bare_domain_entry_is_exact() {
         let provider = RuleProvider::new(RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
@@ -1268,8 +1589,8 @@ mod tests {
             interval: 86400,
         });
 
-        let entry = provider.parse_domain_entry("google.com");
-        assert!(matches!(entry, CompiledRuleEntry::DomainSuffix(_)));
+        let entry = provider.parse_domain_entry("google.com").unwrap();
+        assert!(matches!(entry, CompiledRuleEntry::Domain(_)));
     }
 
     #[test]
@@ -1283,7 +1604,7 @@ mod tests {
             interval: 86400,
         });
 
-        let entry = provider.parse_domain_entry("full:www.google.com");
+        let entry = provider.parse_domain_entry("full:www.google.com").unwrap();
         assert!(matches!(entry, CompiledRuleEntry::Domain(_)));
     }
 
@@ -1298,7 +1619,7 @@ mod tests {
             interval: 86400,
         });
 
-        let entry = provider.parse_domain_entry("keyword:google");
+        let entry = provider.parse_domain_entry("keyword:google").unwrap();
         assert!(matches!(entry, CompiledRuleEntry::DomainKeyword(_)));
     }
 
@@ -1348,8 +1669,7 @@ mod tests {
             interval: 86400,
         });
 
-        let entry = provider
-            .parse_classical_entry("PROCESS-NAME,qBittorrent.exe")
+        let entry = classical::parse("PROCESS-NAME,qBittorrent.exe", &mut RuleBudget::default())
             .expect("PROCESS-NAME should be supported");
 
         assert!(provider.matches_entry(
@@ -1360,7 +1680,7 @@ mod tests {
     }
 
     #[test]
-    fn test_classical_rule_ignores_trailing_modifiers() {
+    fn classical_no_resolve_still_matches_a_literal_ip() {
         let provider = RuleProvider::new(RuleProviderConfig {
             name: "networks".to_string(),
             provider_type: RuleProviderType::File,
@@ -1370,8 +1690,7 @@ mod tests {
             interval: 86400,
         });
 
-        let entry = provider
-            .parse_classical_entry("IP-CIDR,10.0.0.0/8,no-resolve")
+        let entry = classical::parse("IP-CIDR,10.0.0.0/8,no-resolve", &mut RuleBudget::default())
             .expect("IP-CIDR should be supported");
 
         assert!(provider.matches_entry(&entry, &dst_input("10.20.30.40")));
@@ -1481,6 +1800,11 @@ mod tests {
         assert!(compiled.matches(&domain_input("example.com")));
         assert!(!compiled.matches(&domain_input("www.example.com")));
         assert!(!compiled.has_dst_ip_entries());
+        // A skippable frame may precede the zstd frame carrying MRS data.
+        let mut with_prefix = vec![0x5f, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 0xab];
+        with_prefix.extend_from_slice(&payload);
+        let compiled = provider.compile_payload(&with_prefix).unwrap();
+        assert!(compiled.matches(&domain_input("example.com")));
     }
 
     /// An address set, which is the other behavior the container defines.

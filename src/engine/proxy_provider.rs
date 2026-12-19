@@ -1,17 +1,18 @@
-use crate::engine::config::{OutboundConfig, OutboundType};
+use super::provider_updater::ProviderClient;
+use crate::engine::config::{Config, OutboundConfig, OutboundType, codec, provider_nodes};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, build_outbound_proxy};
 use nextjson::{NsonDeserialize, NsonSerialize};
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 use std::time::{Duration, Instant};
 
 /// Default provider configuration for the typed constructors and reload methods.
-static RUNTIME_PROXY_PROVIDERS: once_cell::sync::Lazy<StdRwLock<Vec<ProxyProviderConfig>>> =
-    once_cell::sync::Lazy::new(|| StdRwLock::new(Vec::new()));
+static RUNTIME_PROXY_PROVIDERS: std::sync::LazyLock<StdRwLock<Vec<ProxyProviderConfig>>> =
+    std::sync::LazyLock::new(|| StdRwLock::new(Vec::new()));
 
 /// Replace the runtime proxy provider configuration.
 pub fn set_runtime_proxy_providers(providers: Vec<ProxyProviderConfig>) {
@@ -109,13 +110,65 @@ pub struct ProxyInfo {
     pub alive: bool,
 }
 
+// Each candidate profile owns a separate namespace. Static outbounds and
+// groups reserve slot zero. Downloaded nodes can only replace their own tags.
+#[derive(Clone)]
+pub(super) struct ProviderNamespace {
+    owners: Arc<parking_lot::Mutex<HashMap<String, usize>>>,
+    required: Arc<HashSet<String>>,
+}
+
+impl ProviderNamespace {
+    pub(super) fn for_config(config: &Config) -> Result<Self> {
+        let tags = config
+            .outbounds
+            .iter()
+            .map(|node| (node.tag.clone(), 0))
+            .collect();
+        // Typed profiles can pin a provider tag as an explicit member. Tags
+        // obtained through `use` are deliberately free to change on refresh.
+        let mut required = HashSet::new();
+        for group in config
+            .outbounds
+            .iter()
+            .filter(|o| o.outbound_type.is_group())
+        {
+            required.extend(group.group_list("outbounds")?);
+        }
+        Ok(Self {
+            owners: Arc::new(parking_lot::Mutex::new(tags)),
+            required: Arc::new(required),
+        })
+    }
+
+    pub(super) fn validate_members(&self) -> Result<()> {
+        let owners = self.owners.lock();
+        if self.required.iter().any(|tag| !owners.contains_key(tag)) {
+            return Err(Error::config(
+                "Proxy group has an unresolved explicit member",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) type ProviderNodes = Arc<[Arc<dyn OutboundProxy>]>;
+pub(super) type ProviderSnapshot = std::collections::BTreeMap<String, ProviderNodes>;
+
 pub struct ProxyProvider {
+    namespace: Option<(ProviderNamespace, usize)>,
     config: ProxyProviderConfig,
-    proxies: RwLock<Vec<Arc<dyn OutboundProxy>>>,
-    proxy_configs: RwLock<Vec<OutboundConfig>>,
-    last_update: RwLock<Option<Instant>>,
-    last_health_check: RwLock<Option<Instant>>,
-    health_results: RwLock<HashMap<String, ProxyHealthResult>>,
+    refresh: parking_lot::Mutex<()>,
+    state: RwLock<ProviderState>,
+}
+
+#[derive(Default)]
+struct ProviderState {
+    proxies: ProviderNodes,
+    configs: Vec<OutboundConfig>,
+    last_update: Option<Instant>,
+    last_health_check: Option<Instant>,
+    health: HashMap<String, ProxyHealthResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,11 +183,9 @@ impl ProxyProvider {
     pub fn new(config: ProxyProviderConfig) -> Self {
         Self {
             config,
-            proxies: RwLock::new(Vec::new()),
-            proxy_configs: RwLock::new(Vec::new()),
-            last_update: RwLock::new(None),
-            last_health_check: RwLock::new(None),
-            health_results: RwLock::new(HashMap::new()),
+            namespace: None,
+            refresh: parking_lot::Mutex::new(()),
+            state: RwLock::default(),
         }
     }
 
@@ -147,121 +198,114 @@ impl ProxyProvider {
     }
 
     pub fn load(&self) -> Result<()> {
-        let (content, cache) = match self.config.provider_type {
-            ProxyProviderType::File => (self.load_from_file()?, None),
-            ProxyProviderType::Http => self.load_from_http()?,
+        self.load_with(&ProviderClient::default())
+    }
+
+    fn load_with(&self, client: &ProviderClient<'_>) -> Result<()> {
+        let _guard = self.refresh.lock();
+        let cache = self.config.path.as_deref().map(Path::new);
+        let mut download = None;
+        let state = match self.config.provider_type {
+            ProxyProviderType::File => {
+                let path =
+                    cache.ok_or_else(|| Error::config("File proxy provider requires a path"))?;
+                self.prepare(&codec::read_bounded(path)?)?
+            }
+            ProxyProviderType::Http => {
+                let url = self
+                    .config
+                    .url
+                    .as_deref()
+                    .ok_or_else(|| Error::config("Missing proxy provider URL"))?;
+                match client.download(url, Config::MAX_PROFILE_BYTES) {
+                    Ok(response) if response.is_success() => {
+                        let state = self.prepare(response.bytes())?;
+                        if cache.is_some() {
+                            download = Some(response.into_bytes());
+                        }
+                        state
+                    }
+                    _ => {
+                        let Some(path) = cache.filter(|_| self.state.read().last_update.is_none())
+                        else {
+                            return Err(Error::network("Failed to fetch proxy provider"));
+                        };
+                        let state = self.prepare(&codec::read_bounded(path)?)?;
+                        tracing::warn!("Proxy provider unavailable, loading validated disk cache");
+                        state
+                    }
+                }
+            }
         };
-
-        let proxy_configs = self.parse_proxies(&content)?;
-        let proxies = self.create_proxies(&proxy_configs)?;
-        if let Some(path) = cache {
-            super::provider_updater::cache_download(path, content.as_bytes());
+        let count = state.proxies.len();
+        let old = if let Some((namespace, owner)) = &self.namespace {
+            // Serialize tag transfers only. No network or disk I/O under either lock.
+            let mut owners = namespace.owners.lock();
+            if state
+                .proxies
+                .iter()
+                .any(|p| owners.get(p.tag()).is_some_and(|id| id != owner))
+            {
+                return Err(Error::config(
+                    "Subscription name conflicts with another outbound",
+                ));
+            }
+            let mut current = self.state.write();
+            if !namespace.required.is_empty() && current.last_update.is_some() {
+                let next: HashSet<_> = state.proxies.iter().map(|node| node.tag()).collect();
+                if current.proxies.iter().any(|node| {
+                    namespace.required.contains(node.tag()) && !next.contains(node.tag())
+                }) {
+                    return Err(Error::config(
+                        "Subscription removed an explicit group member",
+                    ));
+                }
+            }
+            for node in current.proxies.iter() {
+                owners.remove(node.tag());
+            }
+            for node in state.proxies.iter() {
+                owners.insert(node.tag().to_owned(), *owner);
+            }
+            std::mem::replace(&mut *current, state)
+        } else {
+            std::mem::replace(&mut *self.state.write(), state)
+        };
+        drop(old);
+        if let (Some(path), Some(data)) = (cache, download) {
+            super::provider_updater::cache_download(path, &data);
         }
-
-        let mut configs_guard = self.proxy_configs.write();
-        *configs_guard = proxy_configs;
-
-        let mut proxies_guard = self.proxies.write();
-        *proxies_guard = proxies;
-
-        let mut last_update = self.last_update.write();
-        *last_update = Some(Instant::now());
-
-        tracing::info!(
-            "Proxy provider '{}' loaded {} proxies",
-            self.config.name,
-            proxies_guard.len()
-        );
-
+        tracing::info!(count, "Published proxy subscription");
         Ok(())
     }
 
-    fn load_from_file(&self) -> Result<String> {
-        let path = self
-            .config
-            .path
-            .as_ref()
-            .ok_or_else(|| Error::config("File proxy provider requires 'path' field"))?;
-
-        std::fs::read_to_string(path)
-            .map_err(|e| Error::config(format!("Failed to read proxy file '{}': {}", path, e)))
-    }
-
-    fn load_from_http(&self) -> Result<(String, Option<&Path>)> {
-        let url = self
-            .config
-            .url
-            .as_ref()
-            .ok_or_else(|| Error::config("HTTP proxy provider requires 'url' field"))?;
-
-        let cache = self.config.path.as_deref().map(Path::new);
-        if let Some(path) = cache
-            && let Ok(content) = std::fs::read_to_string(path)
-        {
-            return Ok((content, None));
-        }
-
-        let client = crate::common::HttpClient::new().with_timeout(Duration::from_secs(30));
-
-        let response = client
-            .get(url)
-            .map_err(|e| Error::network(format!("Failed to fetch proxies from '{url}': {e}")))?;
-
-        if !response.is_success() {
-            return Err(Error::network(format!(
-                "HTTP request failed with status: {}",
-                response.status()
-            )));
-        }
-
-        let content = response
-            .text()
-            .map_err(|e| Error::network(format!("Failed to read response body: {e}")))?;
-
-        Ok((content, cache))
+    fn prepare(&self, bytes: &[u8]) -> Result<ProviderState> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| Error::parse("Expected UTF-8 proxy subscription"))?;
+        let configs = self.parse_proxies(text)?;
+        let proxies = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+            configs
+                .iter()
+                .enumerate()
+                .map(|(i, node)| {
+                    build_outbound_proxy(node).ok().flatten().ok_or_else(|| {
+                        Error::config(format!(
+                            "proxies[{i}]: unsupported proxy or invalid settings"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(ProviderState {
+            proxies: proxies.into(),
+            configs,
+            last_update: Some(Instant::now()),
+            ..Default::default()
+        })
     }
 
     pub fn parse_proxies(&self, content: &str) -> Result<Vec<OutboundConfig>> {
-        #[derive(NsonDeserialize)]
-        struct ProxyFile {
-            proxies: Option<Vec<OutboundConfig>>,
-        }
-
-        if let Ok(yaml_content) = nextjson::from_str::<ProxyFile>(content)
-            && let Some(proxies) = yaml_content.proxies
-        {
-            return Ok(proxies);
-        }
-
-        if let Ok(proxies) = nextjson::from_str::<Vec<OutboundConfig>>(content) {
-            return Ok(proxies);
-        }
-
-        Err(Error::parse("Failed to parse proxy provider content"))
-    }
-
-    fn create_proxies(&self, configs: &[OutboundConfig]) -> Result<Vec<Arc<dyn OutboundProxy>>> {
-        let mut proxies: Vec<Arc<dyn OutboundProxy>> = Vec::new();
-
-        for config in configs {
-            // Providers are lenient: a single bad proxy must not abort the
-            // whole subscription, so failures are logged and skipped.
-            match build_outbound_proxy(config) {
-                Ok(Some(p)) => proxies.push(p),
-                Ok(None) => {
-                    tracing::warn!(
-                        "Proxy type '{:?}' is not supported in providers; skipping '{}'",
-                        config.outbound_type,
-                        config.tag
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to create proxy '{}': {}", config.tag, e);
-                }
-            }
-        }
-
-        Ok(proxies)
+        provider_nodes(content)
     }
 
     pub fn update(&self) -> Result<()> {
@@ -269,11 +313,10 @@ impl ProxyProvider {
     }
 
     pub fn needs_update(&self) -> bool {
-        let last_update = self.last_update.read();
-        match *last_update {
-            Some(time) => time.elapsed() > Duration::from_secs(self.config.interval),
-            None => true,
-        }
+        self.state
+            .read()
+            .last_update
+            .is_none_or(|time| time.elapsed() > Duration::from_secs(self.config.interval))
     }
 
     pub fn update_if_needed(&self) -> Result<bool> {
@@ -290,7 +333,7 @@ impl ProxyProvider {
             return Ok(());
         }
 
-        let proxies = self.proxies.read();
+        let proxies = Arc::clone(&self.state.read().proxies);
         let url = &self.config.health_check.url;
         let timeout = Duration::from_millis(self.config.health_check.timeout);
 
@@ -323,12 +366,11 @@ impl ProxyProvider {
             results.insert(tag, result);
         }
 
-        let mut health_results = self.health_results.write();
-        *health_results = results;
-
-        let mut last_health_check = self.last_health_check.write();
-        *last_health_check = Some(Instant::now());
-
+        let mut state = self.state.write();
+        if Arc::ptr_eq(&state.proxies, &proxies) {
+            state.health = results;
+            state.last_health_check = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -337,8 +379,7 @@ impl ProxyProvider {
             return false;
         }
 
-        let last_check = self.last_health_check.read();
-        match *last_check {
+        match self.state.read().last_health_check {
             Some(time) => time.elapsed() > Duration::from_secs(self.config.health_check.interval),
             None => !self.config.health_check.lazy,
         }
@@ -354,33 +395,28 @@ impl ProxyProvider {
     }
 
     pub fn get_proxies(&self) -> Vec<Arc<dyn OutboundProxy>> {
-        self.proxies.read().clone()
+        self.state.read().proxies.to_vec()
     }
 
     pub fn get_proxy(&self, tag: &str) -> Option<Arc<dyn OutboundProxy>> {
-        let proxies = self.proxies.read();
-        proxies.iter().find(|p| p.tag() == tag).cloned()
+        self.state
+            .read()
+            .proxies
+            .iter()
+            .find(|p| p.tag() == tag)
+            .cloned()
     }
 
     pub fn get_proxy_info(&self) -> Vec<ProxyInfo> {
-        let proxies = self.proxies.read();
-        let configs = self.proxy_configs.read();
-        let health_results = self.health_results.read();
-
-        let mut info_list = Vec::new();
-
-        for (i, proxy) in proxies.iter().enumerate() {
-            let tag = proxy.tag().to_string();
-            let config = configs.get(i);
-            let health = health_results.get(&tag);
-
+        let state = self.state.read();
+        let mut info_list = Vec::with_capacity(state.configs.len());
+        for config in &state.configs {
+            let health = state.health.get(&config.tag);
             info_list.push(ProxyInfo {
-                tag: tag.clone(),
-                proxy_type: config
-                    .map(|c| c.outbound_type)
-                    .unwrap_or(OutboundType::Direct),
-                server: config.and_then(|c| c.server.clone()),
-                port: config.and_then(|c| c.port),
+                tag: config.tag.clone(),
+                proxy_type: config.outbound_type,
+                server: config.server.clone(),
+                port: config.port,
                 latency_ms: health.and_then(|h| h.latency_ms),
                 alive: health.map(|h| h.alive).unwrap_or(true),
             });
@@ -390,18 +426,17 @@ impl ProxyProvider {
     }
 
     pub fn get_alive_proxies(&self) -> Vec<Arc<dyn OutboundProxy>> {
-        let proxies = self.proxies.read();
-        let health_results = self.health_results.read();
-
-        proxies
+        let state = self.state.read();
+        state
+            .proxies
             .iter()
-            .filter(|p| health_results.get(p.tag()).map(|h| h.alive).unwrap_or(true))
+            .filter(|p| state.health.get(p.tag()).map(|h| h.alive).unwrap_or(true))
             .cloned()
             .collect()
     }
 
     pub fn proxy_count(&self) -> usize {
-        self.proxies.read().len()
+        self.state.read().proxies.len()
     }
 }
 
@@ -421,9 +456,20 @@ impl ProxyProviderManager {
     }
 
     pub fn add_provider(&self, config: ProxyProviderConfig) -> Result<()> {
+        self.add_with(config, &ProviderClient::default(), None)
+    }
+
+    pub(super) fn add_with(
+        &self,
+        config: ProxyProviderConfig,
+        client: &ProviderClient<'_>,
+        namespace: Option<(ProviderNamespace, usize)>,
+    ) -> Result<()> {
         let name = config.name.clone();
-        let provider = Arc::new(ProxyProvider::new(config));
-        provider.load()?;
+        let mut provider = ProxyProvider::new(config);
+        provider.namespace = namespace;
+        let provider = Arc::new(provider);
+        provider.load_with(client)?;
 
         let mut providers = self.providers.write();
         providers.insert(name, provider);
@@ -459,6 +505,18 @@ impl ProxyProviderManager {
         }
     }
 
+    pub(super) fn snapshot(&self) -> ProviderSnapshot {
+        let providers = self.providers.read();
+        let states: Vec<_> = providers
+            .iter()
+            .map(|(name, p)| (name, p.state.read()))
+            .collect();
+        states
+            .into_iter()
+            .map(|(name, state)| (name.clone(), state.proxies.clone()))
+            .collect()
+    }
+
     pub fn get_all_proxies(&self) -> Vec<Arc<dyn OutboundProxy>> {
         let providers = self.providers.read();
         let mut all_proxies = Vec::new();
@@ -472,37 +530,23 @@ impl ProxyProviderManager {
     }
 
     pub fn update_all(&self) -> Vec<Result<bool>> {
-        let providers = self.providers.read();
-        let mut results = Vec::new();
-
-        for provider in providers.values() {
-            results.push(provider.update_if_needed());
-        }
-
-        results
+        self.get_all_providers()
+            .iter()
+            .map(|p| p.update_if_needed())
+            .collect()
     }
 
     pub fn health_check_all(&self) -> Vec<Result<bool>> {
-        let providers = self.providers.read();
-        let mut results = Vec::new();
-
-        for provider in providers.values() {
-            results.push(provider.health_check_if_needed());
-        }
-
-        results
+        self.get_all_providers()
+            .iter()
+            .map(|p| p.health_check_if_needed())
+            .collect()
     }
 
     pub fn reload_provider(&self, name: &str) -> Result<()> {
-        let providers = self.providers.read();
-        if let Some(provider) = providers.get(name) {
-            provider.load()
-        } else {
-            Err(Error::config(format!(
-                "Proxy provider '{}' not found",
-                name
-            )))
-        }
+        self.get_provider(name)
+            .ok_or_else(|| Error::config(format!("Proxy provider '{name}' not found")))?
+            .update()
     }
 
     /// Remove every provider. Used on reload so outbound rebuilds start from a
@@ -590,16 +634,12 @@ mod tests {
 
         let provider = ProxyProvider::new(config);
 
-        let json_content = r#"
-{
-  "proxies": [
-    {"type": "socks5", "tag": "proxy1", "server": "127.0.0.1", "port": 1080},
-    {"type": "http", "tag": "proxy2", "server": "127.0.0.1", "port": 8080}
-  ]
-}
+        let yaml = r#"
+proxies:
+  - &base {type: socks5, name: proxy1, server: '::1', port: 1080}
+  - {<<: *base, name: proxy2, port: 8080}
 "#;
-
-        let result = provider.parse_proxies(json_content);
+        let result = provider.parse_proxies(yaml);
         assert!(result.is_ok());
         let proxies = result.unwrap();
         assert_eq!(proxies.len(), 2);
@@ -629,6 +669,120 @@ mod tests {
         assert!(result.is_ok());
         let proxies = result.unwrap();
         assert_eq!(proxies.len(), 2);
+    }
+
+    #[test]
+    fn staged_dns_and_refresh_keep_the_last_valid_subscription() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        const FIRST: &str = "proxies: [{name: first, type: socks5, server: '::1', port: 1080}]";
+        const NEW: &str = "proxies: [{name: new, type: socks5, server: '::1', port: 1080}]";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for content in ["", FIRST, "proxies: [", NEW] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let headers = BufReader::new(&stream)
+                    .lines()
+                    .map(|s| s.unwrap())
+                    .take_while(|s| !s.is_empty())
+                    .collect::<Vec<_>>();
+                let redirected = content == FIRST;
+                let host = if redirected {
+                    "cdn.invalid"
+                } else {
+                    "feed.invalid"
+                };
+                assert!(
+                    headers
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&format!("host: {host}:{port}")))
+                );
+                if content.is_empty() {
+                    write!(stream, "HTTP/1.1 302 Found\r\nLocation: //cdn.invalid:{port}/mirror?x=1\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    continue;
+                }
+                if redirected {
+                    assert_eq!(headers[0], "GET /mirror?x=1 HTTP/1.1");
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{content}",
+                    content.len()
+                )
+                .unwrap();
+            }
+        });
+        let dns = crate::engine::config::DnsConfig {
+            nameservers: vec![],
+            hosts: [
+                ("feed.invalid".into(), "127.0.0.1".into()),
+                ("cdn.invalid".into(), "127.0.0.1".into()),
+            ]
+            .into(),
+            use_hosts: true,
+            ..Default::default()
+        };
+        let client = ProviderClient::staged(&dns);
+        let path = std::env::temp_dir().join(format!("corduit-{}.yaml", getrandom::u64().unwrap()));
+        std::fs::write(&path, NEW).unwrap();
+        let mut config: ProxyProviderConfig =
+            nextjson::from_str(r#"{"name":"nodes","type":"http"}"#).unwrap();
+        config.path = Some(path.to_string_lossy().into_owned());
+        config.url = Some(format!("http://feed.invalid:{port}/nodes"));
+        let provider = ProxyProvider::new(config);
+        provider.load_with(&client).unwrap();
+        let previous = provider.get_proxy("first").unwrap();
+        assert!(provider.load_with(&client).is_err());
+        assert!(Arc::ptr_eq(
+            &previous,
+            &provider.get_proxy("first").unwrap()
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), FIRST);
+        provider.load_with(&client).unwrap();
+        server.join().unwrap();
+        assert!(provider.get_proxy("first").is_none());
+        assert!(provider.get_proxy("new").is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), NEW);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_refresh_keeps_previous_snapshot_and_does_not_expose_secrets() {
+        let path = std::env::temp_dir().join(format!("corduit-{}.toml", getrandom::u64().unwrap()));
+        let mut config: ProxyProviderConfig =
+            nextjson::from_str(r#"{"name":"test","type":"file"}"#).unwrap();
+        config.path = Some(path.to_string_lossy().into_owned());
+        let provider = ProxyProvider::new(config);
+        std::fs::write(
+            &path,
+            "[[proxies]]\nname='old'\ntype='http'\nserver='::1'\nport=80",
+        )
+        .unwrap();
+        provider.load().unwrap();
+        let previous = provider.get_proxy("old").unwrap();
+        for bad in [
+            "{name: new, type: http, server: localhost, port: 80}",
+            "{name: bad, type: vless, server: localhost, port: 80, uuid: sensitive}",
+            "{name: bad, type: socks5, server: localhost, port: 80, port: 81}",
+            "{name: bad, type: socks5, server: localhost, port: 80, unknown: sensitive}",
+            "{tag: bad, type: direct}",
+        ] {
+            std::fs::write(&path, format!("proxies:\n  - {{name: new, type: http, server: localhost, port: 80}}\n  - {bad}")).unwrap();
+            assert!(
+                !provider
+                    .update()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sensitive")
+            );
+            assert!(Arc::ptr_eq(&previous, &provider.get_proxy("old").unwrap()));
+            assert_eq!(provider.get_proxy_info()[0].tag, "old");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

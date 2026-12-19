@@ -34,19 +34,17 @@
 //!
 //! 1. Short tasks (DNS, control plane, periodic refresh, timer callbacks)
 //!    run on courierust's work-stealing thread pool (`exec`).
-//! 2. Long-lived relays run on dedicated threads: one spawned per connection
-//!    plus the connection's own thread for the other direction
-//!    (`stream::relay_with`); the listener's connection budget bounds how many
-//!    can be live.
-//! 3. One accept thread per listener serves each accepted socket on a
-//!    dedicated thread (`listener`).
+//! 2. Unix and Windows use socket readiness for plain TCP relays. DIRECT
+//!    tunnels can share a worker. Blocking transports use an upload worker.
+//! 3. Each listener runs one accept thread and limits the number of live
+//!    sessions, including those transferred to shared workers (`listener`).
 //!
 //! # Safety
 //!
 //! Platform calls and hardware intrinsics are isolated in small modules:
 //! `roots` (reading the Windows certificate store requires calling the
 //! Win32 API directly), the socket pin in `socket` (binding a socket to an
-//! interface needs `setsockopt`, which has no safe wrapper), and the two
+//! interface needs `setsockopt`), `readiness` (`poll` and `WSAPoll`), and the two
 //! instruction back ends inside [`crypto`](crate::crypto) (the AES rounds
 //! and the GHASH carry-less multiply — AES-NI / ARMv8 AES / PCLMULQDQ /
 //! PMULL have no safe form; each sits behind a safe wrapper that consults
@@ -61,6 +59,8 @@
     any(target_os = "ios", all(test, target_os = "macos"))
 ))]
 pub(crate) mod apple_metrics;
+#[cfg(all(feature = "std", windows))]
+pub(crate) mod windows_metrics;
 
 pub mod url;
 
@@ -68,6 +68,8 @@ pub mod url;
 pub mod cancel;
 #[cfg(feature = "std")]
 pub mod clock;
+#[cfg(feature = "std")]
+pub(crate) mod datagram;
 #[cfg(feature = "std")]
 pub mod exec;
 #[cfg(feature = "std")]
@@ -80,6 +82,8 @@ pub(crate) mod json_map;
 pub mod listener;
 #[cfg(feature = "std")]
 pub mod lru;
+#[cfg(all(feature = "std", any(unix, windows)))]
+pub(crate) mod readiness;
 #[cfg(feature = "std")]
 pub mod roots;
 #[cfg(feature = "std")]

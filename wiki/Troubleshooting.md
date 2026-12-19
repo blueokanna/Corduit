@@ -5,21 +5,25 @@
 **Q: `cargo build` 报 `error: the `no_std` attribute may only be used at the crate root`？**
 不会——`no_std` 只出现在 crate 根（`lib.rs` 的 `#![cfg_attr(not(feature = "std"), no_std)]`），子模块里没有这个属性。若遇到，确认你在 `main` 最新代码上。
 
-**Q: Windows 下 wintun 相关报错？**
-TUN 功能需要 `wintun.dll`。`ensure_wintun_dll` 会自动下载；离线环境请手动把 wintun.dll 放到可执行文件目录。非 TUN 场景不影响。
+### Windows 无法加载 Wintun
 
-**Q: 交叉编译报 `failed to find tool "aarch64-linux-android-clang"`，或 `'string.h' file not found`？**
+Windows TUN 需要与进程架构匹配的 `wintun.dll`。`netstack::ensure_wintun` 会在缺失时尝试下载。离线部署请从 [Wintun 官网](https://www.wintun.net/) 获取驱动并放在可执行文件目录。仅使用代理入站时无需 Wintun。
 
-默认 feature 集包含 `mrs`，它的 zstd 解码器自带 C 源码，交叉编译就需要目标平台的 C 工具链：Android 用 NDK（`CC_aarch64_linux_android` 指向 NDK 的 clang），iOS/macOS 用 Xcode 的 clang。没有工具链时用 `--no-default-features --features std,tls,wireguard` 构建：只少 `.mrs` 这一种二进制规则集，`.srs`、文本规则集与 Geo 数据库不受影响；此时 `.mrs` 载荷仍会被识别，并以「本构建未启用 `mrs`」的明确错误拒绝，不会被当成文本解析。
+### 交叉编译缺少编译器或头文件
+
+先查看报错对应的构建脚本和目标三元组。Android 应检查 NDK 与目标链接器，iOS 和 macOS 应检查 Xcode SDK。Corduit 的 MRS 规则集使用内置 Rust Zstandard 解码器，标准库构建直接支持 MRS，没有单独的 `mrs` 特性。`cargo check --target` 成功后仍需验证目标平台链接和宿主权限。
 
 ## 启动
 
 **Q: `start_corduit` 返回 `Invalid config ...`？**
-配置 JSON 不合法。先用 `test_config` 单独校验拿具体错误：
+先核对入口和配置结构。`test_config` 接收 `CorduitConfig` JSON，构建出站时可能访问订阅源。原生和 Clash 配置可用 `Config::import_file` 离线定位字段错误。
+
+下面的命令用 `jq` 将本地 `corduit-config.json` 的内容编码为 `config_json` 字符串。该文件须采用 `CorduitConfig` 结构。
 
 ```bash
-curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Content-Type: application/json" \
-  -d '{"method":"test_config","params":{"config_json":"{...}"}}'
+jq -Rs '{method:"test_config",params:{config_json:.}}' < corduit-config.json | \
+  curl -sS http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" \
+    -H "Content-Type: application/json" --data-binary @-
 ```
 
 **Q: 端口被占用 / `Address already in use`？**
@@ -42,7 +46,13 @@ token 不对或没带。HTTP 用 `Authorization: Bearer <token>`；WebSocket 用
 - 服务器只绑 127.0.0.1，跨机器连不上是**预期行为**。
 
 **Q: 请求体太大返回 413？**
-配置太大？单次 JSON 上限 16 MiB。超大订阅建议拆小或走文件加载。
+RPC 请求体上限为 16 MiB。文件入口能省去 JSON 转义和封装开销，配置文件和每份节点订阅本身仍各限 16 MiB。
+
+### 订阅有缓存却加载失败，或刷新后节点未变化
+
+启动和重载时，先用待安装配置的 DNS 解析订阅地址。仅配置分域上游时，订阅主机名和每次重定向的目标都要能匹配策略或静态映射。检查 `query-budget-ms` 与物理 DNS 快照，避免把解析失败误判为订阅失效。
+
+首次加载遇到网络错误或非 2xx 状态才尝试本地缓存。2xx 返回无效配置时会拒绝本次加载。运行中的刷新失败时保留原快照。检查重复节点名、静态出站或其他来源的同名节点，以及组内显式引用的节点是否被删除。需要跟随订阅增删的组应使用 `use`。默认规则缓存键包含名称、行为和完整 URL，旧的同名缓存不会自动复用。
 
 ## 代理行为
 
@@ -58,40 +68,29 @@ token 不对或没带。HTTP 用 `Authorization: Bearer <token>`；WebSocket 用
 fake-ip 需要 TUN/透明代理配合映射回真实 IP；纯本地代理请用 `enhanced_mode: "normal"`。
 
 **Q: 日志出现 “fake-IP address has no domain mapping; resetting connection”？**
-客户端在用**上一个会话缓存的 fake 地址**。映射表只在进程内，引擎重启（或显式 `reset_fake_ip_pool`）之后，此前发出去的地址就再也查不回域名了。处理策略是确定的：TCP 立刻回 RST，让应用快速失败并重新解析，而不是把 SYN 丢掉让它一直重试；UDP 直接丢弃——fake 地址不可路由，转发给代理节点没有任何意义。日志按地址合并，同一地址 10 秒内只打一条，`suppressed` 字段是被合并掉的次数。fake-ip 应答的 TTL 固定 10 秒，正常情况下一轮 DNS 就能拿到新地址。
+检查客户端是否仍在使用上一个会话缓存的 Fake-IP。映射表只在进程内保存，引擎重启或调用 `reset_fake_ip_pool` 后，旧地址可能已无法反查。未命中映射时，内核向 TCP 客户端返回 RST 并丢弃 UDP 报文。相同地址的日志每 10 秒合并一次，`suppressed` 表示合并条数。Fake-IP 应答 TTL 默认 10 秒，可通过 `fake-ip-ttl` 调整。清除客户端的旧 DNS 缓存后重新查询。
 
-**Q: VMess 节点“连上就断”：日志里只有一段卡顿和 `Proxy->App: EOF`，没有任何具体报错？**
-这是 AEAD 握手被服务端拒绝的标准表现：v2ray/xray 不会立刻断开非法请求，而是按行为种子继续读数秒（drain）再关闭——客户端先卡住，随后看到裸 EOF。修复前的实现踩中了五条路径，0.1.6 起逐条修掉：
+### 代理已建立 TCP 连接，随后收到 EOF
 
-1. **请求头长度字段**写成了密文长度（明文 + 16）：服务端多读 16 字节、GCM 校验失败，所有 TCP 都连不通，UDP（DNS/QUIC）同样秒断。现在按规范写**明文长度**，回归测试 `a_reference_server_decodes_the_sealed_request` 按服务端解码路径逐字段校验封包头。
-2. **响应头被提前消费导致死锁**：参考实现（xray 的 `transferResponse`）会把响应头缓冲到**第一条目标数据真正到达**才发送；客户端如果在转发前就阻塞等待响应头，双方互等直到超时。下行现在**惰性**消费响应头（分段状态机，可在短读/超时处恢复），不在连接建立阶段预读。
-3. **ChaCha20-Poly1305 密钥派生错误**：曾是 key‖key；参考实现为 `MD5(key)‖MD5(MD5(key))`。已修并有已知答案测试 `chacha20_key_matches_the_reference_derivation`。
-4. **WebSocket + TLS 的 ALPN**：默认同时宣告 `h2` 会被服务端协商成 HTTP/2，而 WS 升级报文是 HTTP/1.1 → 变成 HTTP/2 协议错误（实测参考 Xray 先回 h2 SETTINGS 帧再关闭）。WS 传输现在默认**只宣告 `http/1.1`**；TCP+TLS 保持 `h2` + `http/1.1`；显式 `alpn` 配置优先。顺带修掉了 `alpn` 只从 `quic-opts` 读取的问题——顶层 `alpn` 现在生效。
-5. **流终止与 UDP 计数**：流关闭发 AEAD 终止块 `[0x00,0x10]` + tag（不再是裸 `[0x00,0x00]`，参考实现会把后者丢给 AEAD 校验并报错）；UDP 响应块使用独立的接收计数器（此前固定复用 nonce 0，第二个包起必然失败）；握手/响应头读取有真正生效的墙钟超时（`write_shutdown_emits_the_aead_end_chunk`、`response_chunks_consume_incrementing_nonces` 覆盖）。
+EOF 只表示对端关闭了流。按连接建立顺序检查，先确认节点域名、端口和系统时间，再核对 TLS 证书名称、ALPN、传输路径和代理凭据。分享日志时移除密码、UUID、订阅地址和私钥。
 
-另外：`network` 填了尚未实现的传输（`h2`/`grpc`/`kcp`/`quic`）现在会在创建出站时**显式报错**，不再静默按裸 TCP 连接（那样只会得到一个更难排查的 EOF）。现在这类失败会在 WARN 级别写明出站、目标与原因（如 `SOCKS5 relay via '<tag>' to <host>:<port> failed: ...`），不再变成无声的 EOF。
+- WebSocket 使用 HTTP/1.1，启用 TLS 时只宣告 `http/1.1`。检查反向代理是否转发升级请求、Host 和路径。
+- XHTTP 和 gRPC 要求 TLS 实际协商为 `h2`。`network` 选用 `xhttp` 或 `grpc`。单独写 `h2` 无法指定应用层传输。VMess 需要显式开启 TLS。
+- XHTTP 要核对模式、路径、请求头和中间代理的流式上传支持。`packet-up` 逐个等待 POST 确认。独立下载设置、XMUX、HTTP/3 XHTTP 和非空 VLESS `flow` 会使配置校验失败。
+- gRPC 要核对方法路径和 `Tun`、`TunMulti` 模式。服务名、路径与 ALPN 的约束见[传输配置](Configuration.md#vlessvmess-和-trojan-传输)。
+- 检查 VMess 的 `alterId`、加密方式和 UDP 开关。同一目标的同步 UDP 请求按序执行。若日志出现 `VMess UDP session limit reached`，表示全部目标槽位正在使用，需检查目标数和请求积压。
 
-验证方式：39 个 VMess 单元测试 + 与参考 Xray 服务的端到端探针，六种形态全部实测通过——`cargo run --example vmess_probe -- tcp|chacha|ws|ws-tls|tcp-tls|udp` 分别覆盖 纯 TCP（AES-128-GCM）、ChaCha20-Poly1305、WebSocket、WebSocket+TLS 1.3、TCP+TLS 1.3、VMess UDP。
+可使用[本机 Xray 互通套件](Performance.md#vlessvmess-和-trojan-互通验证)分别检查三种协议的 TCP、UDP 和 HTTP 探测。
 
-**Q: VMess（以及一切以域名配置的服务器）"秒连秒断"，日志里连一行错误都没有？**
-这是**节点域名解析**走错通道的典型后果。很多订阅把节点域名放进 `nameserver-policy`，只允许用提供商自己的解析器（典型是 TCP DNS）解析：
+### 系统能解析节点域名，启用 TUN 后解析失败
 
-```yaml
-dns:
-  nameserver-policy:
-    +.v114514-1.qpon: tcp://<host>:8080
-```
+1. 检查 `nameserver-policy` 的匹配范围。`example.org` 只匹配域名本身，`+.example.org` 还匹配子域。命中策略后只使用该组解析器。RecurseX 0.2.7 按 DNS 应答和缓存策略管理有效期，区分 NXDOMAIN、NODATA 与传输错误。AAAA 无记录时仍应检查 A 记录，反之亦然。
+2. 检查上游自身的引导解析。若所有上游均为域名且没有独立可用的物理 DNS，应在 `default-nameserver` 中提供可达的 IP 地址。`dns.nameservers[0]` 指第一个上游。核对端口、IPv6 方括号和 TLS 身份，指定 IP 身份时该地址必须出现在引导结果中。分享配置前请移除 DoH 路径和查询参数中的令牌。`use-hosts: false` 会停用静态映射。
+3. Linux 检查 `/etc/resolv.conf`，macOS 检查 `scutil --dns` 的首个解析器。只存在 `127.0.0.53` 等本地存根时，内核无法从中确定独立物理上游。Windows 检查 IPv6 链路本地 DNS 的接口索引是否与出口一致。接管期间没有物理 DNS 时，内核拒绝将引导查询送回系统解析器。
+4. 若 UDP 应答被截断，确认同一 DNS 地址和端口也接受 TCP。切换网络后，重新建立物理出口和 DNS 快照。旧快照的缓存和迟到结果不会传入新网络。
+5. 用 `get_dns_stats` 比较查询前后的计数。`configured` 表示引擎已有解析计划。尚未初始化、仅命中静态映射或正在初始化时，`primary` 可能为空。`fallback` 仅在引擎单独创建地区过滤用的回退解析器时有值。统计不包含独立 DNS 监听器、物理 DNS、加载新配置时的临时解析器和 TUN Fake-IP 分配。
 
-公开 DNS 对这些域名要么 NXDOMAIN（解析瞬间失败，连接还没建立就被放弃——表现为零点几秒的"静默断开"），要么返回诱饵地址（连过去必然黑洞）。0.1.6 起引擎解析**自己的出站服务器域名**时：先查 `nameserver-policy`（按最长后缀命中，`+.`/`*.`/裸域名写法都支持），命中就只问策略里的解析器；其余名字走 `nameservers`；系统解析器仅在引擎没有任何可用 DNS 配置时兜底。结果会做 5 分钟正向缓存。回归测试：`dns::engine_resolver` 的 5 个单测（域名后缀归一化、标签边界匹配、最长策略优先、环回 UDP 解析器实测 + 缓存命中）。
-
-同批打磨：HTTP CONNECT 中继失败从 `debug` 提到 **WARN**（写明出站/目标/原因，与 SOCKS5 入站一致）；`Proxy->App: EOF` 这类"对端正常关闭"的通知从 INFO 降到 DEBUG——浏览网页时每个 `Connection: close` 都会触发，挂在 INFO 只会把正常关闭刷成"看起来像错误"。
-
-**Q: 日志出现 `engine DNS found no address for '<域名>'`，但同一台机器上系统解析同一名字没问题？**
-
-这是一次解析被"半死不活的上游"拖垮的典型组合，0.2.3 起两道缺口都补上了：
-
-1. **上游失败不再一票否决（recurse-x 0.2.2）**：`Forwarders::exchange_with` 以前拿到第一个与问题匹配的响应就返回，不看 RCODE——某个 nameserver 回 SERVFAIL/REFUSED（订阅里的 DNS 列表恰好有一个不通的成员是常态）会让整次解析失败，哪怕其余六个上游都答得好好的。现在失败响应只回填 `record_servfail` 并继续问下一个上游；`NXDOMAIN` 仍是终止答案（名字不存在就是答案，不必再问别人）。全部失败时返回最后一个失败（`REFUSED` 以 `ErrorKind::Refused` 上抛）及其端点，不再以"空答案"收场。
-2. **引擎解析空手而归时落回系统解析器（本版本）**：TUN/透明代理路径的 `resolve_real` 此前在引擎解析失败或返回空时直接报错，而**出站路径**（引擎解析自己的服务器域名）同样的错误早有系统兜底——实现与自己文档的承诺不一致。现在两条路径同一条策略：引擎解析拿到非空答案就直接用；返回空或报错则用系统解析器兜底——"引擎 DNS 配置不可用但系统还能解析"正是它救场的场景；两边都失败时错误信息同时给出两个原因（`engine DNS: <原因>; the system resolver failed too: <原因>`），不再让用户看到一句无从下手的 "found no address"。
+两组统计均包含 `queries`、`cache_hits`、`cache_misses`、`served_stale`、`prefetches`、`coalesced`、`policy_routed`、`fallback_triggered`、`failure_cache_hits` 和 `avg_resolve_us`。缓存未命中数不能换算为上游发包数。RecurseX 0.2.7 的转发路径没有完整记录上游查询和超时次数，因此接口省略这些计数。排查旧地址时同时核对 `max-ttl-cap` 和 `stale-window-secs`。TUN 返回的过期地址 TTL 为 0。
 
 **Q: 节点在别的客户端里能用（延迟测试正常），在引擎里却"秒连秒断"，日志同样没有任何错误？**
 

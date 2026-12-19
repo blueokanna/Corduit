@@ -2,73 +2,113 @@
 
 use crate::netstack::error::{NetStackError, Result};
 use crate::netstack::packet_queue::PacketSender;
-use crate::netstack::solidtcp::packet::{TransportInfo, parse_packet};
+use crate::netstack::solidtcp::packet::{ParsedPacket, parse_packet};
 use crate::netstack::solidtcp::{ClientDnsSettings, SolidStack, StackBuilder, StackStats};
-#[cfg(test)]
 use bytes::BytesMut;
-use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use parking_lot::{Condvar, Mutex};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use std::{net::Ipv4Addr, net::SocketAddr};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 const DNS_WORKERS: usize = 4;
 const DNS_QUEUE_CAPACITY: usize = 64;
+const DNS_IDLE: Duration = Duration::from_secs(3);
 
-/// DNS may wait on upstream sockets. Its fixed worker and queue limits keep
-/// those waits off the TUN reader without turning a DNS burst into unbounded
-/// threads or packet retention. A full UDP queue drops packets for client retry.
-struct DnsDispatch {
-    sender: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
-    accepting: Arc<AtomicBool>,
+type Resolve = dyn Fn(&[u8], ParsedPacket) + Send + Sync;
+
+struct DnsDispatch(Arc<DnsPool>);
+
+struct DnsPool {
+    queue: Mutex<DnsQueue>,
+    ready: Condvar,
+    idle_timeout: Duration,
+}
+
+struct DnsQueue {
+    pending: VecDeque<(BytesMut, ParsedPacket)>,
+    work: Option<Arc<Resolve>>,
+    workers: usize,
+    idle: usize,
 }
 
 impl DnsDispatch {
-    fn new(work: impl Fn(&[u8]) + Send + Sync + 'static) -> std::io::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(DNS_QUEUE_CAPACITY);
-        let receiver = Arc::new(Mutex::new(receiver));
-        let work = Arc::new(work);
-        let accepting = Arc::new(AtomicBool::new(true));
-        for index in 0..DNS_WORKERS {
-            let receiver = Arc::clone(&receiver);
-            let work = Arc::clone(&work);
-            let accepting = Arc::clone(&accepting);
-            std::thread::Builder::new()
-                .name(format!("tun-dns-{index}"))
-                .spawn(move || {
-                    loop {
-                        // Release the receiver lock before resolving; only dequeue
-                        // is serialized, so independent queries run concurrently.
-                        let packet = { receiver.lock().recv() };
-                        let Ok(packet) = packet else { break };
-                        if !accepting.load(Ordering::Acquire) {
-                            break;
-                        }
-                        work(&packet);
-                    }
-                })?;
-        }
-        Ok(Self {
-            sender: Mutex::new(Some(sender)),
-            accepting,
-        })
+    fn new(work: impl Fn(&[u8], ParsedPacket) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(DnsPool {
+            queue: Mutex::new(DnsQueue {
+                pending: VecDeque::new(),
+                work: Some(Arc::new(work)),
+                workers: 0,
+                idle: 0,
+            }),
+            ready: Condvar::new(),
+            idle_timeout: DNS_IDLE,
+        }))
     }
 
-    fn submit(&self, packet: &[u8]) -> Result<bool> {
-        let sender = self.sender.lock();
-        let sender = sender.as_ref().ok_or(NetStackError::NotRunning)?;
-        match sender.try_send(packet.to_vec()) {
-            Ok(()) => Ok(true),
-            Err(mpsc::TrySendError::Full(_)) => Ok(false),
-            Err(mpsc::TrySendError::Disconnected(_)) => Err(NetStackError::ChannelClosed),
+    fn submit(&self, packet: BytesMut, parsed: ParsedPacket) -> Result<bool> {
+        let mut queue = self.0.queue.lock();
+        let work = queue.work.as_ref().ok_or(NetStackError::NotRunning)?;
+        if queue.pending.len() >= DNS_QUEUE_CAPACITY {
+            return Ok(false);
         }
+        if queue.idle <= queue.pending.len() && queue.workers < DNS_WORKERS {
+            let pool = Arc::clone(&self.0);
+            let work = Arc::clone(work);
+            match std::thread::Builder::new()
+                .name("tun-dns".into())
+                .spawn(move || pool.run(work))
+            {
+                Ok(_) => {
+                    queue.workers += 1;
+                    queue.idle += 1;
+                }
+                Err(error) if queue.workers == 0 => return Err(error.into()),
+                Err(error) => warn!(%error, "Could not expand the TUN DNS worker pool"),
+            }
+        }
+        queue.pending.push_back((packet, parsed));
+        self.0.ready.notify_one();
+        Ok(true)
     }
 
     fn stop(&self) {
-        self.accepting.store(false, Ordering::Release);
-        self.sender.lock().take();
-        // In-flight resolutions finish within their resolver deadlines. They
-        // may not send or forward packets after the owning stack has stopped.
+        let mut queue = self.0.queue.lock();
+        queue.work.take();
+        queue.pending = VecDeque::new();
+        self.0.ready.notify_all();
+    }
+}
+
+impl DnsPool {
+    fn run(&self, work: Arc<Resolve>) {
+        let mut queue = self.queue.lock();
+        loop {
+            self.ready.wait_while_for(
+                &mut queue,
+                |q| q.pending.is_empty() && q.work.is_some(),
+                self.idle_timeout,
+            );
+            queue.idle -= 1;
+            let Some((packet, parsed)) = queue.pending.pop_front() else {
+                queue.workers -= 1;
+                if queue.workers == 0 {
+                    queue.pending = VecDeque::new();
+                }
+                return;
+            };
+            drop(queue);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&packet, parsed)))
+                .is_err()
+            {
+                tracing::error!("TUN DNS resolver panicked");
+            }
+            drop(packet);
+            queue = self.queue.lock();
+            queue.idle += 1;
+        }
     }
 }
 
@@ -95,8 +135,8 @@ pub struct TunTrafficStats {
 pub struct TunPacketProcessor {
     stack: Arc<SolidStack>,
     running: AtomicBool,
-    packet_count: AtomicU64,
     dns: DnsDispatch,
+    cleanup: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl TunPacketProcessor {
@@ -140,10 +180,21 @@ impl TunPacketProcessor {
         dns: ClientDnsSettings,
         credentials: Option<(String, String)>,
     ) -> Self {
+        Self::try_new_with_dns_and_auth(proxy_addr, mtu, tun_tx, dns, credentials)
+            .expect("failed to start TUN packet processor")
+    }
+
+    /// Propagate worker creation failures to the owner of the TUN device.
+    pub fn try_new_with_dns_and_auth(
+        proxy_addr: SocketAddr,
+        mtu: u16,
+        tun_tx: impl Into<PacketSender>,
+        dns: ClientDnsSettings,
+        credentials: Option<(String, String)>,
+    ) -> Result<Self> {
         let mut builder = StackBuilder::new()
             .proxy_addr(proxy_addr)
             .mtu(usize::from(mtu))
-            .dns_intercept(true)
             .client_dns(dns);
         if let Some((username, password)) = credentials {
             builder = builder.proxy_auth(username, password);
@@ -154,30 +205,40 @@ impl TunPacketProcessor {
 
         let stack = Arc::new(stack);
         let dns_stack = Arc::clone(&stack);
-        let dns = DnsDispatch::new(move |packet| {
-            if let Err(error) = dns_stack.process_packet(packet) {
+        let dns = DnsDispatch::new(move |packet, parsed| {
+            if let Err(error) = dns_stack.process_decoded(packet, Ok(parsed)) {
                 warn!("DNS packet processing failed: {error}");
             }
-        })
-        .expect("failed to spawn TUN DNS workers");
+        });
         let cleanup_stack = Arc::clone(&stack);
-        std::thread::Builder::new()
+        let cleanup = std::thread::Builder::new()
             .name("tun-cleanup".into())
             .spawn(move || {
                 cleanup_stack.run_cleanup();
-            })
-            .expect("failed to spawn TUN cleanup thread");
+            })?;
 
         info!(%proxy_addr, mtu, "TUN packet processor started");
-        Self {
+        Ok(Self {
+            cleanup: Mutex::new(Some(cleanup)),
             stack,
             running: AtomicBool::new(true),
-            packet_count: AtomicU64::new(0),
             dns,
-        }
+        })
     }
 
     pub fn process_packet(&self, packet: &[u8]) -> Result<()> {
+        self.dispatch(packet)
+    }
+
+    pub fn process_owned(&self, packet: BytesMut) -> Result<()> {
+        self.dispatch(packet)
+    }
+
+    fn dispatch<P>(&self, input: P) -> Result<()>
+    where
+        P: AsRef<[u8]> + Into<BytesMut>,
+    {
+        let packet = input.as_ref();
         if !self.is_running() {
             return Err(NetStackError::NotRunning);
         }
@@ -185,23 +246,18 @@ impl TunPacketProcessor {
             return Err(NetStackError::InvalidPacket("empty TUN packet".to_string()));
         }
 
-        let packet_number = self.packet_count.fetch_add(1, Ordering::Relaxed) + 1;
-        if packet_number <= 10 || packet_number.is_multiple_of(500) {
-            debug!(packet_number, bytes = packet.len(), "processing TUN packet");
-        }
-
-        if parse_packet(packet).is_ok_and(
-            |parsed| matches!(parsed.transport, TransportInfo::Udp(ref udp) if udp.dst_port == 53),
-        ) {
-            if !self.dns.submit(packet)? {
-                self.stack.stats().record_dropped();
+        match parse_packet(packet) {
+            Ok(parsed) if self.stack.intercepts_udp_dns(&parsed) => {
+                if !self.dns.submit(input.into(), parsed)? {
+                    self.stack.stats().record_dropped();
+                }
+                Ok(())
             }
-            return Ok(());
+            decoded => self
+                .stack
+                .process_decoded(packet, decoded)
+                .map_err(|error| NetStackError::InvalidPacket(error.to_string())),
         }
-
-        self.stack
-            .process_packet(packet)
-            .map_err(|error| NetStackError::InvalidPacket(error.to_string()))
     }
 
     pub fn connection_count(&self) -> usize {
@@ -235,10 +291,16 @@ impl TunPacketProcessor {
 
     pub fn stop(&self) {
         if self.running.swap(false, Ordering::AcqRel) {
-            self.stack.stop();
             self.dns.stop();
+            self.stack.stop();
+            if let Some(cleanup) = self.cleanup.lock().take() {
+                cleanup.thread().unpark();
+                if cleanup.join().is_err() {
+                    tracing::error!("TUN cleanup worker panicked");
+                }
+            }
             info!(
-                packets = self.packet_count.load(Ordering::Relaxed),
+                packets = self.stats().packets_received.load(Ordering::Relaxed),
                 "TUN packet processor stopped"
             );
         }
@@ -249,7 +311,6 @@ impl TunPacketProcessor {
         self.stack.nat_table().clear();
         self.stack.tcp_manager().cleanup();
         self.stack.udp_manager().cleanup();
-        self.packet_count.store(0, Ordering::Relaxed);
     }
 
     pub fn reset_fake_ip_pool(&self) {
@@ -266,9 +327,94 @@ impl Drop for TunPacketProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::netstack::solidtcp::packet::{TcpFlags, build_ipv4_tcp, build_ipv4_udp};
+    use crate::netstack::solidtcp::packet::{
+        TcpFlags, TransportInfo, build_ipv4_tcp, build_ipv4_udp,
+    };
     use std::net::{IpAddr, Ipv6Addr};
-    use std::time::Duration;
+    use std::sync::mpsc;
+
+    #[test]
+    fn vpn_dispatch_and_stack_agree_on_custom_dns_destinations() {
+        use crate::netstack::solidtcp::packet::build_ipv6_udp;
+        let query = b"\x12\x34\x01\x20\0\x01\0\0\0\0\0\0\x04node\x04test\0\0\x01\0\x01";
+        let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let client = Ipv4Addr::new(198, 18, 0, 1);
+        let reserved = Ipv4Addr::new(198, 18, 0, 2);
+        let standard = build_ipv4_udp(client, reserved, 50000, 53, query);
+        for (mode, selector) in [
+            ("disabled", "any:53"),
+            ("auto", "any:5353"),
+            ("hijack", "tcp://any:53"),
+            ("native", "192.0.2.9:53"),
+        ] {
+            let dns = ClientDnsSettings::default()
+                .with_interception(mode, &[selector.into()])
+                .unwrap();
+            let (tx, rx) = mpsc::channel::<BytesMut>();
+            let processor = TunPacketProcessor::new_with_dns(proxy, 1500, tx, dns);
+            processor.process_packet(&standard).unwrap();
+            assert_eq!(processor.dns.0.queue.lock().workers, 0);
+            assert_eq!(processor.traffic_stats().dns_queries, 0);
+            assert_eq!(processor.stack.fake_ip_pool().size(), 0);
+            assert!(rx.try_recv().is_err());
+        }
+
+        let dns = ClientDnsSettings::default()
+            .with_interception("hijack", &["udp://[2001:db8::2]:5353".into()])
+            .unwrap();
+        let (tx, rx) = mpsc::channel::<BytesMut>();
+        let processor = TunPacketProcessor::new_with_dns(proxy, 1500, tx, dns);
+        let server = "2001:db8::2".parse().unwrap();
+        let packet = build_ipv6_udp(Ipv6Addr::LOCALHOST, server, 50000, 5353, query);
+        processor
+            .process_owned(BytesMut::from(&packet[..]))
+            .unwrap();
+        let bytes = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let reply = parse_packet(&bytes).unwrap();
+        assert_eq!(reply.src_socket(), Some((server, 5353).into()));
+        assert_eq!(
+            reply.dst_socket(),
+            Some((Ipv6Addr::LOCALHOST, 50000).into())
+        );
+        let answer = recurse_x::Message::parse(&bytes[reply.payload_offset + 8..]).unwrap();
+        assert_eq!(answer.id, 0x1234);
+        assert!(!answer.flags.ad);
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(processor.traffic_stats().dns_queries, 1);
+        assert_eq!(processor.stack.fake_ip_pool().size(), 1);
+        assert!(processor.dns.0.queue.lock().workers > 0);
+    }
+
+    #[test]
+    fn dns_workers_retire_and_restart_after_idle() {
+        let (tx, rx) = mpsc::channel();
+        let mut dispatch = DnsDispatch::new(move |packet, _| tx.send(packet[0]).unwrap());
+        Arc::get_mut(&mut dispatch.0).unwrap().idle_timeout = Duration::from_millis(20);
+        let packet = build_ipv4_udp(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            40000,
+            53,
+            &[0; 12],
+        );
+        assert_eq!(dispatch.0.queue.lock().workers, 0);
+        for _ in 0..2 {
+            assert!(
+                dispatch
+                    .submit(BytesMut::from(&packet[..]), parse_packet(&packet).unwrap())
+                    .unwrap()
+            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), packet[0]);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while dispatch.0.queue.lock().workers != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "DNS worker failed to retire"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 
     #[test]
     fn slow_dns_does_not_block_tcp_packets() {
@@ -277,18 +423,15 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let release_rx = Mutex::new(release_rx);
-        processor.dns = DnsDispatch::new(move |_| {
+        processor.dns = DnsDispatch::new(move |_, _| {
             started_tx.send(()).unwrap();
             let _ = release_rx.lock().recv_timeout(Duration::from_secs(5));
-        })
-        .unwrap();
+        });
 
         let client = Ipv4Addr::new(198, 18, 0, 1);
         let dns = build_ipv4_udp(client, Ipv4Addr::new(198, 18, 0, 2), 50000, 53, &[0; 12]);
         processor.process_packet(&dns).unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        // A stale fake address is answered with RST immediately. That TCP
-        // response must arrive while the DNS worker is still blocked.
         let syn = build_ipv4_tcp(
             client,
             Ipv4Addr::new(198, 18, 0, 29),
@@ -304,6 +447,9 @@ mod tests {
         processor.process_packet(&syn).unwrap();
         let response = replies.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(parse_packet(&response).unwrap().transport,
+            TransportInfo::Tcp(tcp) if tcp.flags.syn && tcp.flags.ack));
+        let response = replies.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(parse_packet(&response).unwrap().transport,
             TransportInfo::Tcp(tcp) if tcp.flags.rst));
         processor.stop();
         drop(release_tx);
@@ -314,31 +460,67 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let release_rx = Mutex::new(release_rx);
-        let dispatch = DnsDispatch::new(move |_| {
+        let dispatch = DnsDispatch::new(move |_, _| {
             started_tx.send(()).unwrap();
             let _ = release_rx.lock().recv_timeout(Duration::from_secs(5));
-        })
-        .unwrap();
+        });
+        let packet = build_ipv4_udp(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            40000,
+            53,
+            &[0; 12],
+        );
+        let submit =
+            || dispatch.submit(BytesMut::from(&packet[..]), parse_packet(&packet).unwrap());
         for _ in 0..DNS_WORKERS {
-            assert!(dispatch.submit(&[0]).unwrap());
+            assert!(submit().unwrap());
         }
         for _ in 0..DNS_WORKERS {
             started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         }
         for _ in 0..DNS_QUEUE_CAPACITY {
-            assert!(dispatch.submit(&[0]).unwrap());
+            assert!(submit().unwrap());
         }
-        assert!(!dispatch.submit(&[0]).unwrap());
+        assert!(!submit().unwrap());
         dispatch.stop();
-        assert!(matches!(
-            dispatch.submit(&[0]),
-            Err(NetStackError::NotRunning)
-        ));
+        assert!(dispatch.0.queue.lock().pending.is_empty());
+        assert!(matches!(submit(), Err(NetStackError::NotRunning)));
         drop(release_tx);
         assert!(matches!(
             started_rx.recv_timeout(Duration::from_secs(1)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn owned_dns_preserves_storage_and_stop_joins_cleanup() {
+        let (tx, _rx) = mpsc::channel::<BytesMut>();
+        let mut processor = TunPacketProcessor::new(7890, 1400, tx);
+        let (seen, observe) = mpsc::channel();
+        processor.dns = DnsDispatch::new(move |packet, parsed| {
+            seen.send((packet.as_ptr() as usize, parsed.is_dns()))
+                .unwrap();
+        });
+        let packet = build_ipv4_udp(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            40000,
+            53,
+            &[0; 12],
+        );
+        let input = BytesMut::from(&packet[..]);
+        let address = input.as_ptr() as usize;
+        processor.process_owned(input).unwrap();
+        assert_eq!(
+            observe.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (address, true)
+        );
+        processor.process_packet(&[0x45]).unwrap();
+        assert_eq!(processor.traffic_stats().packets_received, 1);
+        processor.stop();
+        assert!(processor.cleanup.lock().is_none());
+        processor.stop();
     }
 
     #[test]

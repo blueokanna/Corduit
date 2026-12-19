@@ -1,30 +1,19 @@
 //! The Corduit synchronous scheduler.
 //!
-//! Corduit's concurrency model is deliberately *synchronous*: every network
-//! operation blocks the calling worker, and parallelism comes from a
-//! work-stealing thread pool — [`courierust::courierust_pool::ThreadPool`] —
-//! layered with dedicated threads for long-lived relays and one accept
-//! thread per listener.
-//!
-//! This is the inverse of the tokio reactor model Corduit previously used:
-//! instead of multiplexing many tasks onto few threads with a poll-based
-//! reactor, Corduit runs one blocking state machine per connection on a pool
-//! whose workers steal work from each other when idle. There is no async
-//! runtime anywhere in the stack — one model, not two worlds bridged by an
-//! adapter.
+//! Corduit uses synchronous APIs. Blocking handshakes and protocol codecs
+//! have their own workers. Plain DIRECT tunnels can share a readiness loop
+//! once dialing and negotiation are complete.
 //!
 //! # Layering
 //!
 //! * **Short tasks** (DNS lookups, control plane, periodic refresh, timer
 //!   callbacks) run on the work-stealing pool. A job may spawn further jobs
 //!   without deadlocking the pool.
-//! * **Long-lived relays** run on dedicated OS threads: one spawned per
-//!   connection plus the connection's own thread for the other direction
-//!   (see [`crate::common::stream::relay_with`]); the listener's connection
-//!   budget bounds how many can be live.
-//! * **Accept loops** run one thread per listener, and each accepted socket
-//!   is served on a dedicated thread whose stack budget the listener sets
-//!   (see [`crate::common::listener`]).
+//! * **Long-lived relays** use shared TCP workers for DIRECT tunnels on Unix
+//!   and Windows. Blocking transports use an additional upload worker
+//!   (see [`crate::common::stream::relay_with`]).
+//! * **Accept loops** run one thread per listener. A connection retains its
+//!   admission permit across worker handoff (see [`crate::common::listener`]).
 //!
 //! # Cancellation
 //!
@@ -115,7 +104,7 @@ const FALLBACK_WORKERS: usize = 4;
 
 /// The global work-stealing pool. Sized to logical cores; a pool with
 /// `N` workers never spins — idle workers park on a condition variable.
-static GLOBAL_POOL: once_cell::sync::Lazy<ThreadPool> = once_cell::sync::Lazy::new(|| {
+static GLOBAL_POOL: std::sync::LazyLock<ThreadPool> = std::sync::LazyLock::new(|| {
     ThreadPool::new()
         .unwrap_or_else(|_| ThreadPool::with_size(FALLBACK_WORKERS).expect("courierust pool init"))
 });

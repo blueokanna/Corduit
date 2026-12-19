@@ -12,7 +12,7 @@ const MAX_RTO: Duration = Duration::from_secs(8);
 
 pub(super) struct Segment {
     pub seq: u32,
-    pub data: Vec<u8>,
+    pub len: usize,
     pub fin: bool,
 }
 
@@ -66,6 +66,9 @@ impl SendQueue {
     pub fn outstanding(&self) -> bool {
         self.base != self.next
     }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
     pub fn remaining(&self) -> usize {
         self.capacity.saturating_sub(self.bytes.len())
     }
@@ -76,15 +79,42 @@ impl SendQueue {
         self.eof = true;
     }
     pub fn clear(&mut self) {
-        self.bytes.clear();
+        self.bytes = VecDeque::new();
+    }
+    pub fn release_idle_storage(&mut self) {
+        if self.bytes.is_empty() {
+            self.clear();
+        }
     }
 
     pub fn enqueue(&mut self, data: &[u8]) -> bool {
         if self.eof || data.len() > self.remaining() {
             return false;
         }
+        let needed = self.bytes.len() + data.len();
+        if needed > self.bytes.capacity() {
+            let size = needed
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.capacity);
+            self.bytes.reserve_exact(size - self.bytes.len());
+        }
         self.bytes.extend(data);
         true
+    }
+
+    /// Borrow a segment before the next ACK can advance the queue head.
+    pub fn payload(&self, segment: &Segment) -> [&[u8]; 2] {
+        if segment.len == 0 {
+            return [&[], &[]];
+        }
+        let offset = segment.seq.wrapping_sub(self.base) as usize;
+        let (front, back) = self.bytes.as_slices();
+        if offset >= front.len() {
+            let start = offset - front.len();
+            return [&back[start..start + segment.len], &[]];
+        }
+        let n = segment.len.min(front.len() - offset);
+        [&front[offset..offset + n], &back[..segment.len - n]]
     }
 
     pub fn acknowledge(&mut self, seq: u32, ack: u32, window: u16, now: Instant) {
@@ -126,7 +156,7 @@ impl SendQueue {
             self.deadline = Some(now + self.rto);
             return Some(Segment {
                 seq: self.base,
-                data: self.bytes.iter().take(count).copied().collect(),
+                len: count,
                 fin,
             });
         }
@@ -147,13 +177,7 @@ impl SendQueue {
             }
             let segment = Segment {
                 seq: self.next,
-                data: self
-                    .bytes
-                    .iter()
-                    .skip(in_flight)
-                    .take(count)
-                    .copied()
-                    .collect(),
+                len: count,
                 fin: false,
             };
             self.next = self.next.wrapping_add(count as u32);
@@ -166,7 +190,7 @@ impl SendQueue {
             self.fin_seq = Some(self.next);
             let segment = Segment {
                 seq: self.next,
-                data: Vec::new(),
+                len: 0,
                 fin: true,
             };
             self.next = self.next.wrapping_add(1);
@@ -182,7 +206,7 @@ impl SendQueue {
             self.rto = (self.rto * 2).min(MAX_RTO);
             return Some(Segment {
                 seq: self.next.wrapping_sub(1),
-                data: Vec::new(),
+                len: 0,
                 fin: false,
             });
         }
@@ -194,27 +218,42 @@ impl SendQueue {
 mod tests {
     use super::*;
 
+    fn next_bytes(queue: &mut SendQueue, now: Instant, mss: usize) -> Vec<u8> {
+        let segment = queue.next_segment(now, mss).unwrap();
+        queue.payload(&segment).concat()
+    }
+
+    #[test]
+    fn wrapped_payload_survives_partial_ack_and_retransmission() {
+        let now = Instant::now();
+        let start = u32::MAX - 6;
+        let mut queue = SendQueue::new(start, 8);
+        queue.acknowledge(1, start, 8, now);
+        assert!(queue.enqueue(b"abcdefgh"));
+        assert_eq!(next_bytes(&mut queue, now, 5), b"abcde");
+        queue.acknowledge(1, start + 5, 8, now);
+        assert!(queue.enqueue(b"ijklm"));
+        let wrapped = queue.next_segment(now, 6).unwrap();
+        assert_eq!(queue.payload(&wrapped), [&b"fgh"[..], &b"ijk"[..]]);
+        assert_eq!(next_bytes(&mut queue, now, 6), b"lm");
+        queue.acknowledge(1, u32::MAX, 8, now);
+        assert_eq!(next_bytes(&mut queue, now + INITIAL_RTO, 6), b"ghijkl");
+    }
+
     #[test]
     fn lost_segments_and_partial_acks_preserve_exact_bytes() {
         let now = Instant::now();
         let mut queue = SendQueue::new(u32::MAX - 3, 16);
         queue.acknowledge(10, u32::MAX - 3, 5, now);
         assert!(queue.enqueue(b"abcdefgh"));
-        let first = queue.next_segment(now, 3).unwrap();
-        assert_eq!(first.data, b"abc");
-        assert_eq!(queue.next_segment(now, 3).unwrap().data, b"de");
+        assert_eq!(next_bytes(&mut queue, now, 3), b"abc");
+        assert_eq!(next_bytes(&mut queue, now, 3), b"de");
         assert!(queue.next_segment(now, 3).is_none());
-        assert_eq!(
-            queue.next_segment(now + INITIAL_RTO, 3).unwrap().data,
-            b"abc"
-        );
+        assert_eq!(next_bytes(&mut queue, now + INITIAL_RTO, 3), b"abc");
         queue.acknowledge(10, u32::MAX - 1, 5, now + INITIAL_RTO);
-        assert_eq!(
-            queue.next_segment(now + INITIAL_RTO, 3).unwrap().data,
-            b"fg"
-        );
+        assert_eq!(next_bytes(&mut queue, now + INITIAL_RTO, 3), b"fg");
         queue.acknowledge(10, 1, 5, now + INITIAL_RTO);
-        assert_eq!(queue.next_segment(now + INITIAL_RTO, 3).unwrap().data, b"h");
+        assert_eq!(next_bytes(&mut queue, now + INITIAL_RTO, 3), b"h");
         queue.acknowledge(10, 4, 5, now);
         assert_eq!(queue.remaining(), 16);
         assert!(!queue.outstanding());
@@ -227,12 +266,12 @@ mod tests {
         queue.acknowledge(10, 100, 0, now);
         assert!(queue.enqueue(b"payload"));
         let probe = queue.next_segment(now, 1400).unwrap();
-        assert_eq!((probe.seq, probe.data.as_slice()), (100, &b"p"[..]));
+        assert_eq!((probe.seq, queue.payload(&probe)[0]), (100, &b"p"[..]));
         assert!(queue.next_segment(now, 1400).is_none());
         let retry = queue.next_segment(now + INITIAL_RTO, 1400).unwrap();
-        assert_eq!((retry.seq, retry.data), (100, b"p".to_vec()));
+        assert_eq!((retry.seq, queue.payload(&retry)[0]), (100, &b"p"[..]));
         queue.acknowledge(10, 101, 8, now);
-        assert_eq!(queue.next_segment(now, 1400).unwrap().data, b"ayload");
+        assert_eq!(next_bytes(&mut queue, now, 1400), b"ayload");
         assert!(!queue.enqueue(b"overflow"));
     }
 
@@ -263,7 +302,7 @@ mod tests {
         assert!(queue.enqueue(b"abcdefgh"));
         queue.acknowledge(21, 108, 65535, now);
         queue.acknowledge(19, 100, 65535, now);
-        assert_eq!(queue.next_segment(now, 1400).unwrap().data, b"abcd");
+        assert_eq!(next_bytes(&mut queue, now, 1400), b"abcd");
         assert!(queue.next_segment(now, 1400).is_none());
     }
 }

@@ -834,7 +834,7 @@ pub mod client {
             deadline: Duration,
             seed: [u8; 32],
         ) -> io::Result<Self> {
-            let socket = crate::common::socket::udp_bind(local, MAX_RTO)?;
+            let socket = crate::common::socket::udp_bind_for(local, MAX_RTO, Some(server.ip()))?;
             Ok(Self {
                 socket,
                 server,

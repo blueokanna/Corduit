@@ -9,7 +9,7 @@
 use super::config::ClientConfig;
 use super::error::{Result, TlsError};
 use super::{BoxStream, TlsStream};
-use crate::common::roots::system_root_store;
+use crate::common::roots::{TlsCache, system_root_store};
 use courierust::courierust_tls::RootStore;
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -26,13 +26,21 @@ const RELAY_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 /// TLS client connector (courierust).
 #[derive(Clone)]
 pub struct TlsConnector {
-    inner: courierust::courierust_tls::TlsConnector,
+    inner: Arc<TlsCache<Arc<courierust::courierust_tls::TlsConnector>>>,
     config: ClientConfig,
 }
 
 impl TlsConnector {
     /// Build a connector from a configuration.
     pub fn new(config: ClientConfig) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(TlsCache::new()),
+            config,
+        })
+    }
+
+    fn build(&self, now: i64) -> Arc<courierust::courierust_tls::TlsConnector> {
+        let config = &self.config;
         let roots = if config.skip_cert_verify {
             RootStore::new()
         } else {
@@ -43,14 +51,14 @@ impl TlsConnector {
                 roots,
                 verify: !config.skip_cert_verify,
                 alpn: config.alpn.iter().map(|s| s.as_bytes().to_vec()).collect(),
-                now: unix_now(),
+                now,
                 min_version: courierust::courierust_tls::TlsVersion::Tls12,
                 max_version: courierust::courierust_tls::TlsVersion::Tls13,
                 identity: None,
                 profile: None,
             },
         );
-        Ok(Self { inner, config })
+        Arc::new(inner)
     }
 
     /// Perform a TLS handshake over `stream`, authenticating `server_name`
@@ -61,11 +69,19 @@ impl TlsConnector {
             .server_name
             .clone()
             .unwrap_or_else(|| server_name.to_string());
-        let connector = self.inner.clone();
+        let connector = self.inner.current(|now| self.build(now));
 
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let read_timeout = stream
+            .read_timeout()?
+            .unwrap_or(HANDSHAKE_TIMEOUT)
+            .min(HANDSHAKE_TIMEOUT);
+        let write_timeout = stream
+            .write_timeout()?
+            .unwrap_or(WRITE_TIMEOUT)
+            .min(WRITE_TIMEOUT);
+        stream.set_read_timeout(Some(read_timeout))?;
+        stream.set_write_timeout(Some(write_timeout))?;
 
         let arc = Arc::new(stream);
         let tls = connector
@@ -74,7 +90,7 @@ impl TlsConnector {
 
         // The relay needs a bounded read timeout so the writer thread is
         // never starved by a blocked reader.
-        let _ = arc.set_read_timeout(Some(RELAY_READ_TIMEOUT));
+        arc.set_read_timeout(Some(RELAY_READ_TIMEOUT.min(read_timeout)))?;
 
         Ok(Box::new(TlsStream::new(tls, arc)) as BoxStream)
     }
@@ -83,12 +99,4 @@ impl TlsConnector {
     pub fn config(&self) -> &ClientConfig {
         &self.config
     }
-}
-
-/// Current Unix time in seconds (for certificate validity checks).
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }

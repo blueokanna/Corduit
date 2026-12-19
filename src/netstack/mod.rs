@@ -22,7 +22,7 @@
 //! Manual download: <https://www.wintun.net/>
 //!
 //! ## Linux
-//! Requires CAP_NET_ADMIN capability or root privileges.
+//! Requires `/dev/net/tun` and the CAP_NET_ADMIN capability or root privileges.
 //!
 //! ## macOS
 //! Requires root privileges.
@@ -33,12 +33,12 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use corduit::netstack::TunPacketProcessor;
+//! use corduit::netstack::{DEFAULT_TUN_MTU, TunPacketProcessor};
 //!
 //! fn run(packet: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 //!     // `tun_tx` receives the bytes to write back into the TUN device.
 //!     let (tun_tx, tun_rx) = std::sync::mpsc::channel::<bytes::BytesMut>();
-//!     let processor = TunPacketProcessor::new(17890, 1500, tun_tx);
+//!     let processor = TunPacketProcessor::new(17890, DEFAULT_TUN_MTU, tun_tx);
 //!
 //!     // Read a packet from the TUN descriptor and hand it to the stack;
 //!     // its connections leave through the local SOCKS5 inbound on 17890.
@@ -66,7 +66,7 @@ pub mod wintun_embed;
 // Re-exports
 pub use error::{NetStackError, Result};
 pub use route::RouteManager;
-pub use tun::{TunConfig, TunDevice};
+pub use tun::{DEFAULT_TUN_MTU, TunConfig, TunDevice};
 pub use vpn::{TunPacketProcessor, TunTrafficStats};
 
 // Re-export the DNS surface a netstack caller may need. RecurseX is the DNS
@@ -90,7 +90,7 @@ pub use tun::{
     is_ohos_process_protected, set_ohos_process_protected, set_ohos_vpn_fd,
 };
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use tun::{IOS_VPN_FD, clear_ios_vpn_fd, get_ios_vpn_fd, set_ios_vpn_fd};
 
 #[cfg(target_os = "android")]
@@ -160,6 +160,6 @@ mod tests {
         let config = TunConfig::default();
         assert_eq!(config.name, "Corduit");
         assert_eq!(config.address, std::net::Ipv4Addr::new(198, 18, 0, 1));
-        assert_eq!(config.mtu, 1500);
+        assert_eq!(config.mtu, 1400);
     }
 }

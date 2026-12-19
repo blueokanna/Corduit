@@ -6,21 +6,89 @@
 //! implements it, so the relay and the outbound handlers stay agnostic to
 //! the transport underneath.
 //!
-//! [`relay`] is the heart of every proxy connection: one spawned copy thread
-//! plus one direction on the caller's thread, each doing a blocking copy with
-//! proper half-close semantics.
+//! [`relay`] multiplexes plain TCP on one thread on Unix and Windows.
+//! Wrapped transports retain their own framing and concurrency semantics.
+
+#[cfg(any(unix, windows))]
+mod tcp;
+#[cfg(any(unix, windows))]
+pub(crate) use tcp::handoff_tcp;
 
 use crate::common::cancel::CancellationToken;
 use crate::common::exec::BlockingWorkers;
+use crate::common::timer::{self, TimerHandle};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
-/// Copy buffer size (32 KiB — a good middle ground between syscall
-/// frequency and L2 cache footprint).
-pub const RELAY_BUF_SIZE: usize = 32 * 1024;
+/// Read size for each blocking relay direction, in bytes.
+pub const RELAY_BUF_SIZE: usize = 16 * 1024;
+
+/// Maximum time without payload progress in either relay direction.
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const RELAY_CACHE_BYTES: usize = 512 * 1024;
+static RELAY_BUFFERS: RelayBuffers = RelayBuffers::new(RELAY_BUF_SIZE);
+
+struct BufferCache {
+    free: Vec<Box<[u8]>>,
+    in_use: usize,
+}
+
+struct RelayBuffers {
+    cache: parking_lot::Mutex<BufferCache>,
+    size: usize,
+}
+
+impl RelayBuffers {
+    const fn new(size: usize) -> Self {
+        Self {
+            cache: parking_lot::Mutex::new(BufferCache {
+                free: Vec::new(),
+                in_use: 0,
+            }),
+            size,
+        }
+    }
+
+    fn borrow(&self) -> RelayBuffer<'_> {
+        self.try_borrow(usize::MAX)
+            .expect("relay buffer count overflow")
+    }
+
+    fn try_borrow(&self, limit: usize) -> Option<RelayBuffer<'_>> {
+        let mut cache = self.cache.lock();
+        if cache.in_use >= limit {
+            return None;
+        }
+        cache.in_use += 1;
+        let bytes = cache.free.pop();
+        drop(cache);
+        Some(RelayBuffer {
+            pool: self,
+            dirty: 0,
+            bytes: bytes.unwrap_or_else(|| vec![0; self.size].into_boxed_slice()),
+        })
+    }
+}
+
+struct RelayBuffer<'a> {
+    pool: &'a RelayBuffers,
+    bytes: Box<[u8]>,
+    dirty: usize,
+}
+
+impl Drop for RelayBuffer<'_> {
+    fn drop(&mut self) {
+        self.bytes[..self.dirty].fill(0);
+        let mut cache = self.pool.cache.lock();
+        cache.in_use -= 1;
+        if cache.free.len() < RELAY_CACHE_BYTES / self.pool.size {
+            cache.free.push(std::mem::take(&mut self.bytes));
+        }
+    }
+}
 
 /// Read timeout the relay installs on a **serialized** side — one that has no
 /// [`SharedStream`] and therefore has to hand a lock over.
@@ -57,11 +125,10 @@ pub const RELAY_POLL_YIELD: Duration = Duration::from_millis(2);
 /// away without saying so, and the connection is better torn down than held.
 pub const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Stack budget for the one relay thread a connection spawns.
+/// Stack budget for the extra worker used by blocking relay transports.
 ///
 /// The copy loop's buffers are heap (`RELAY_BUF_SIZE` per direction), so the
-/// stack only has to cover the deepest read/write frame in a protocol codec —
-/// the largest in-tree read chunk is 16 KiB, on top of ordinary frame depth.
+/// stack only has to cover the deepest read/write frame in a protocol codec.
 /// The default two-megabyte stack would reserve four times this per live
 /// connection for headroom nothing uses; at a listener's budget of 2048 live
 /// connections that is the difference between 4 GiB and 1 GiB of address space.
@@ -74,8 +141,31 @@ static UPLOAD_WORKERS: std::sync::LazyLock<Arc<BlockingWorkers>> =
 /// type.
 pub type BoxStream = Box<dyn SyncStream>;
 
+/// A codec yielded for fairness and may have buffered input even when the
+/// kernel reports no readable bytes.
+#[derive(Debug)]
+pub(crate) struct ReadBudget;
+
+impl std::fmt::Display for ReadBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stream read budget exhausted")
+    }
+}
+
+impl std::error::Error for ReadBudget {}
+
+pub(crate) fn yield_read() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, ReadBudget)
+}
+
 /// A synchronous duplex byte stream with peer metadata and half-close.
 pub trait SyncStream: Read + Write + Send {
+    /// The socket used for readiness notification, without duplicating its descriptor.
+    #[cfg(any(unix, windows))]
+    fn poll_source(&self) -> Option<PollSource> {
+        None
+    }
+
     /// Shut down the read, write or both halves of the transport, waking
     /// any operation blocked on the other thread. Transports that cannot
     /// half-close (TLS, WebSocket) leave this as a no-op.
@@ -85,6 +175,14 @@ pub trait SyncStream: Read + Write + Send {
     fn peer_addr(&self) -> Option<SocketAddr> {
         None
     }
+
+    /// ALPN selected by the TLS peer, when the transport exposes it.
+    fn negotiated_protocol(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Enable TCP keepalive on an exposed underlying socket.
+    fn enable_tcp_keepalive(&self) {}
 
     /// Bound how long a blocking read can hold the stream (see
     /// [`RELAY_READ_POLL`]). Transports without a socket underneath leave
@@ -127,6 +225,13 @@ pub trait SyncStream: Read + Write + Send {
 /// implementation must therefore be `Send + Sync` and must not hold a lock
 /// across anything that can block on the peer.
 pub trait StreamHandle: Send + Sync {
+    /// Opt in only if direct, nonblocking I/O on this socket is equivalent to
+    /// the handle's read, write and shutdown methods, with no buffered bytes.
+    #[cfg(any(unix, windows))]
+    fn plain_tcp(&self) -> Option<&TcpStream> {
+        None
+    }
+
     /// Read whatever is available. May block.
     fn read_shared(&self, buf: &mut [u8]) -> io::Result<usize>;
 
@@ -275,6 +380,10 @@ impl SyncStream for PrefixedStream {
         self.inner.peer_addr()
     }
 
+    fn enable_tcp_keepalive(&self) {
+        self.inner.enable_tcp_keepalive();
+    }
+
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(timeout)
     }
@@ -294,6 +403,11 @@ impl SyncStream for PrefixedStream {
 }
 
 impl StreamHandle for TcpStream {
+    #[cfg(any(unix, windows))]
+    fn plain_tcp(&self) -> Option<&TcpStream> {
+        Some(self)
+    }
+
     /// `Read` is implemented for `&TcpStream` precisely so a socket can be read
     /// from one thread and written from another without a lock: the two
     /// operations touch the same file description but not the same state.
@@ -349,6 +463,10 @@ impl SyncStream for TcpStream {
         TcpStream::peer_addr(self).ok()
     }
 
+    fn enable_tcp_keepalive(&self) {
+        crate::common::socket::enable_tcp_keepalive(self);
+    }
+
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         TcpStream::set_read_timeout(self, timeout)
     }
@@ -367,6 +485,14 @@ impl SyncStream for TcpStream {
 }
 
 impl<T: SyncStream + ?Sized> SyncStream for &mut T {
+    fn negotiated_protocol(&self) -> Option<Vec<u8>> {
+        (**self).negotiated_protocol()
+    }
+
+    fn enable_tcp_keepalive(&self) {
+        (**self).enable_tcp_keepalive();
+    }
+
     fn shared_handle(&self) -> Option<SharedStream> {
         (**self).shared_handle()
     }
@@ -388,7 +514,24 @@ impl<T: SyncStream + ?Sized> SyncStream for &mut T {
     }
 }
 
+/// Opaque readiness handle. I/O must still go through the owning codec.
+#[cfg(any(unix, windows))]
+pub struct PollSource(pub(crate) Arc<TcpStream>);
+
 impl SyncStream for Box<dyn SyncStream> {
+    #[cfg(any(unix, windows))]
+    fn poll_source(&self) -> Option<PollSource> {
+        (**self).poll_source()
+    }
+
+    fn negotiated_protocol(&self) -> Option<Vec<u8>> {
+        (**self).negotiated_protocol()
+    }
+
+    fn enable_tcp_keepalive(&self) {
+        (**self).enable_tcp_keepalive();
+    }
+
     fn shared_handle(&self) -> Option<SharedStream> {
         (**self).shared_handle()
     }
@@ -559,23 +702,19 @@ impl Side {
         }
     }
 
-    fn write_all(
-        &self,
-        data: &[u8],
-        token: &CancellationToken,
-        finished: &AtomicBool,
-    ) -> io::Result<()> {
+    fn write_all(&self, data: &[u8], control: &RelayControl) -> io::Result<()> {
         let mut written = 0;
         while written < data.len() {
-            if token.is_cancelled() || finished.load(Ordering::Acquire) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "relay cancelled",
-                ));
-            }
             let result = match self {
-                Side::Shared(shared) => shared.write(&data[written..]),
-                Side::Serialized(stream) => lock_stream(stream).write(&data[written..]),
+                Side::Shared(shared) => {
+                    control.check_running()?;
+                    shared.write(&data[written..])
+                }
+                Side::Serialized(stream) => {
+                    let mut guard = lock_stream(stream);
+                    control.check_running()?;
+                    guard.write(&data[written..])
+                }
             };
             match result {
                 Ok(0) => {
@@ -584,13 +723,113 @@ impl Side {
                         "relay write made no progress",
                     ));
                 }
-                Ok(n) => written += n,
+                Ok(n) => {
+                    written += n;
+                    control.record_activity()?;
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => std::thread::yield_now(),
                 Err(e) => return Err(e),
             }
         }
         Ok(())
     }
+}
+
+struct RelayDeadline {
+    at: Instant,
+    expired: bool,
+    timer: Option<TimerHandle>,
+}
+
+struct RelayControl {
+    token: CancellationToken,
+    finished: AtomicBool,
+    sides: [Weak<Side>; 2],
+    timeout: Duration,
+    idle: parking_lot::Mutex<RelayDeadline>,
+}
+
+impl RelayControl {
+    fn new(a: &Arc<Side>, b: &Arc<Side>, token: CancellationToken, timeout: Duration) -> Self {
+        Self {
+            token,
+            finished: AtomicBool::new(false),
+            sides: [Arc::downgrade(a), Arc::downgrade(b)],
+            timeout,
+            idle: parking_lot::Mutex::new(RelayDeadline {
+                at: Instant::now() + timeout,
+                expired: false,
+                timer: None,
+            }),
+        }
+    }
+
+    fn arm_idle_timer(self: &Arc<Self>, idle: &mut RelayDeadline) {
+        let weak = Arc::downgrade(self);
+        let delay = idle.at.saturating_duration_since(Instant::now());
+        idle.timer = Some(timer::after(delay, move || {
+            if let Some(control) = weak.upgrade() {
+                control.on_idle_timer();
+            }
+        }));
+    }
+
+    fn on_idle_timer(self: &Arc<Self>) {
+        {
+            let mut idle = self.idle.lock();
+            if self.finished.load(Ordering::Acquire) {
+                return;
+            }
+            if Instant::now() < idle.at {
+                // Traffic can advance the deadline without scheduling a timer per chunk.
+                self.arm_idle_timer(&mut idle);
+                return;
+            }
+            idle.expired = true;
+            self.finished.store(true, Ordering::Release);
+        }
+        for side in self.sides.iter().filter_map(Weak::upgrade) {
+            // Serialized transports observe the stop between bounded I/O calls.
+            // Their shutdown can perform protocol I/O on the calling thread.
+            if let Side::Shared(stream) = &*side {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn record_activity(&self) -> io::Result<()> {
+        let mut idle = self.idle.lock();
+        let now = Instant::now();
+        if now >= idle.at {
+            idle.expired = true;
+            return Err(relay_idle_error());
+        }
+        idle.at = now + self.timeout;
+        Ok(())
+    }
+
+    fn check_running(&self) -> io::Result<()> {
+        if self.token.is_cancelled() || self.finished.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "relay cancelled",
+            ));
+        }
+        Ok(())
+    }
+
+    fn stop(&self) {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for side in self.sides.iter().filter_map(Weak::upgrade) {
+            side.release();
+        }
+    }
+}
+
+fn relay_idle_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "relay idle timeout")
 }
 
 /// `true` when a bounded read reports that its interval elapsed.
@@ -647,55 +886,50 @@ impl RelayAccounting {
 fn copy_direction(
     src: Arc<Side>,
     dst: Arc<Side>,
-    token: CancellationToken,
-    finished: Arc<AtomicBool>,
+    control: &RelayControl,
     stats: Arc<Mutex<RelayStats>>,
     accounting: RelayAccounting,
     upstream: bool,
 ) -> io::Result<()> {
-    let mut buf = vec![0u8; RELAY_BUF_SIZE];
+    let mut buf = RELAY_BUFFERS.borrow();
+    // A custom transport can touch the entire slice even on an error.
+    buf.dirty = buf.bytes.len();
     loop {
-        if token.is_cancelled() {
-            finished.store(true, Ordering::Release);
-            src.release();
-            dst.release();
+        if control.token.is_cancelled() {
+            control.stop();
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        if finished.load(Ordering::Acquire) {
+        if control.finished.load(Ordering::Acquire) {
             return Ok(());
         }
 
-        let n = match src.read(&mut buf) {
+        let n = match src.read(&mut buf.bytes) {
             Ok(Some(0)) => {
-                if token.is_cancelled() {
-                    finished.store(true, Ordering::Release);
-                    dst.release();
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                if control.token.is_cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "relay cancelled",
+                    ));
                 }
-                dst.shutdown(Shutdown::Write);
+                if !control.finished.load(Ordering::Acquire) {
+                    dst.shutdown(Shutdown::Write);
+                }
                 return Ok(());
             }
             Ok(Some(n)) => n,
-            Ok(None) => {
-                std::thread::sleep(RELAY_POLL_YIELD);
-                continue;
-            }
+            Ok(None) => continue,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 std::thread::yield_now();
                 continue;
             }
             Err(e) => {
-                finished.store(true, Ordering::Release);
-                src.release();
-                dst.release();
+                control.stop();
                 return Err(e);
             }
         };
 
-        if let Err(e) = dst.write_all(&buf[..n], &token, &finished) {
-            finished.store(true, Ordering::Release);
-            src.release();
-            dst.release();
+        if let Err(e) = dst.write_all(&buf.bytes[..n], control) {
+            control.stop();
             return Err(e);
         }
 
@@ -728,35 +962,55 @@ fn copy_direction(
 /// acceptable.
 ///
 /// A transport that offers a [`SharedStream`] removes the premise. Both
-/// directions then hold a handle, no lock is held across a read, and reads are
-/// left unbounded — so an idle connection costs nothing, a parked read is woken
-/// by the data itself, and cancellation arrives through
-/// [`CancellationToken::on_cancel`] shutting the transport down instead of
-/// through a timer. The serialized path is kept for transports whose read and
-/// write genuinely share mutable state (a TLS or AEAD record layer), where
-/// serializing is correct and the interval is only as short as it must be.
+/// directions then hold a handle, with no lock held across a read. Both
+/// directions share one idle deadline, refreshed by payload progress. The
+/// timer and [`CancellationToken::on_cancel`] wake parked shared reads by
+/// shutting down the transport. Serialized transports continue to use
+/// bounded reads to give writes a turn.
 ///
 /// The two are not exclusive: a relay between a plain socket and a wrapped
 /// transport gets the lock-free direction on the socket side as well.
 ///
-/// # One thread, not two
+/// # Worker ownership
 ///
-/// Only one copy thread is spawned; the second direction runs on the caller's
-/// thread. `relay_with` blocks until both directions finish either way, so the
-/// caller was going to wait for the relay anyway, and running a direction on it
-/// saves a spawn, a join and a stack per connection — the difference between
-/// two and three threads for every proxied connection. The termination rules
-/// are identical: each direction reports through the same `finished` flag, and
-/// a direction that panics releases both sides before unwinding so its partner
-/// cannot stay parked in a read that will never return.
+/// On Unix and Windows two plain TCP sockets run on the calling thread using
+/// nonblocking I/O. A stalled write only pauses reads in its own direction.
+/// Other transports run uploads on a worker and downloads on the caller. An
+/// error or panic releases both sides before the worker is joined.
 pub fn relay_with(
     a: BoxStream,
     b: BoxStream,
     token: CancellationToken,
     accounting: RelayAccounting,
 ) -> io::Result<RelayStats> {
+    relay_with_idle_timeout(a, b, token, accounting, RELAY_IDLE_TIMEOUT)
+}
+
+fn relay_with_idle_timeout(
+    a: BoxStream,
+    b: BoxStream,
+    token: CancellationToken,
+    accounting: RelayAccounting,
+    idle_timeout: Duration,
+) -> io::Result<RelayStats> {
+    a.enable_tcp_keepalive();
+    b.enable_tcp_keepalive();
     let a_shared = a.shared_handle();
     let b_shared = b.shared_handle();
+
+    #[cfg(any(unix, windows))]
+    if let (Some(client), Some(server)) = (&a_shared, &b_shared)
+        && let (Some(left), Some(right)) = (client.0.plain_tcp(), server.0.plain_tcp())
+    {
+        drop((a, b));
+        let handles = [Arc::downgrade(&client.0), Arc::downgrade(&server.0)];
+        token.on_cancel(move || {
+            for socket in handles.iter().filter_map(Weak::upgrade) {
+                let _ = socket.shutdown_shared(Shutdown::Both);
+            }
+        });
+        return tcp::relay([left, right], &token, &accounting, idle_timeout);
+    }
 
     if a_shared.is_some() {
         let _ = a.set_read_timeout(None);
@@ -783,47 +1037,35 @@ pub fn relay_with(
         ));
     }
 
-    {
-        // The tracker can retain its token after a relay has finished. A
-        // cancellation hook must not keep either socket or its buffers alive.
-        let a = Arc::downgrade(&a);
-        let b = Arc::downgrade(&b);
-        token.on_cancel(move || {
-            if let Some(a) = a.upgrade() {
-                a.release();
-            }
-            if let Some(b) = b.upgrade() {
-                b.release();
-            }
-        });
-    }
+    let control = Arc::new(RelayControl::new(&a, &b, token, idle_timeout));
+    // The tracker can retain its token after the relay and its sockets are gone.
+    let weak = Arc::downgrade(&control);
+    control.token.on_cancel(move || {
+        if let Some(control) = weak.upgrade() {
+            control.stop();
+        }
+    });
+    control.arm_idle_timer(&mut control.idle.lock());
 
     let stats = Arc::new(Mutex::new(RelayStats::default()));
-    let finished = Arc::new(AtomicBool::new(false));
     let (complete, upstream) = std::sync::mpsc::sync_channel(1);
     let started = {
         let src = Arc::clone(&a);
         let dst = Arc::clone(&b);
-        let token = token.clone();
         let stats = Arc::clone(&stats);
-        let finished = Arc::clone(&finished);
+        let control = Arc::clone(&control);
         let accounting = accounting.clone();
-        let release_a = Arc::clone(&a);
-        let release_b = Arc::clone(&b);
-        let release_flag = Arc::clone(&finished);
         UPLOAD_WORKERS.dispatch(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                copy_direction(src, dst, token, finished, stats, accounting, true)
+                copy_direction(src, dst, &control, stats, accounting, true)
             }));
             match result {
                 Ok(outcome) => {
-                    drop((release_a, release_b));
+                    drop(control);
                     let _ = complete.send(outcome);
                 }
                 Err(payload) => {
-                    release_flag.store(true, Ordering::Release);
-                    release_a.release();
-                    release_b.release();
+                    control.stop();
                     std::panic::resume_unwind(payload);
                 }
             }
@@ -831,9 +1073,7 @@ pub fn relay_with(
     };
 
     if let Err(error) = started {
-        finished.store(true, Ordering::Release);
-        a.release();
-        b.release();
+        control.stop();
         return Err(error);
     }
 
@@ -841,17 +1081,14 @@ pub fn relay_with(
         copy_direction(
             Arc::clone(&b),
             Arc::clone(&a),
-            token.clone(),
-            Arc::clone(&finished),
+            &control,
             Arc::clone(&stats),
-            accounting.clone(),
+            accounting,
             false,
         )
     }));
     if downstream.is_err() {
-        finished.store(true, Ordering::Release);
-        a.release();
-        b.release();
+        control.stop();
     }
 
     // Wait for completion before any `?`, so a panic can never return early and
@@ -860,11 +1097,14 @@ pub fn relay_with(
     let up = up.map_err(|_| io::Error::other("upstream relay direction panicked"))?;
     let down = downstream.map_err(|_| io::Error::other("downstream relay direction panicked"))?;
 
-    if token.is_cancelled() {
+    if control.token.is_cancelled() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "relay cancelled",
         ));
+    }
+    if control.idle.lock().expired {
+        return Err(relay_idle_error());
     }
     up.and(down)?;
 
@@ -987,11 +1227,13 @@ mod tests {
             let src = Arc::new(SignalIo::default());
             let dst = Arc::new(SignalIo::default());
             let stats = Arc::new(Mutex::new(RelayStats::default()));
+            let a = signal_side(&src, shared);
+            let b = signal_side(&dst, shared);
+            let control = RelayControl::new(&a, &b, CancellationToken::new(), RELAY_IDLE_TIMEOUT);
             copy_direction(
-                signal_side(&src, shared),
-                signal_side(&dst, shared),
-                CancellationToken::new(),
-                Arc::new(AtomicBool::new(false)),
+                a,
+                b,
+                &control,
                 stats.clone(),
                 RelayAccounting::default(),
                 true,
@@ -1016,11 +1258,13 @@ mod tests {
                     cancel_on_write: during_write.then(|| token.clone()),
                     ..Default::default()
                 });
+                let a = signal_side(&src, shared);
+                let b = signal_side(&dst, shared);
+                let control = RelayControl::new(&a, &b, token, RELAY_IDLE_TIMEOUT);
                 let error = copy_direction(
-                    signal_side(&src, shared),
-                    signal_side(&dst, shared),
-                    token,
-                    Arc::new(AtomicBool::new(false)),
+                    a,
+                    b,
+                    &control,
                     Arc::new(Mutex::new(RelayStats::default())),
                     RelayAccounting::default(),
                     true,
@@ -1176,9 +1420,201 @@ mod tests {
         assert_eq!(stats.down, 4, "downstream bytes");
     }
 
-    /// Cancelling has to release both directions: a concurrent side reads with
-    /// no timeout, so a shutdown from the hook is the only thing that can end
-    /// a parked read. This test hangs rather than fails if that regresses.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn blocked_tcp_upload_preserves_reverse_traffic_and_drains_before_fin() {
+        let (a, mut client) = socket_pair();
+        let (b, mut server) = socket_pair();
+        socket2::SockRef::from(&b)
+            .set_send_buffer_size(8192)
+            .unwrap();
+        for peer in [&client, &server] {
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let accounting = RelayAccounting {
+            upstream: Some(Arc::new(move |n| {
+                let _ = tx.try_send(n);
+            })),
+            downstream: None,
+        };
+        let worker = std::thread::spawn(move || {
+            relay_with(
+                Box::new(a),
+                Box::new(b),
+                CancellationToken::new(),
+                accounting,
+            )
+        });
+        let mut upload = client.try_clone().unwrap();
+        let bytes: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let sender = std::thread::spawn(move || {
+            upload.write_all(&bytes).unwrap();
+            upload.shutdown(Shutdown::Write).unwrap();
+            bytes
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        server.write_all(b"reply").unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"reply");
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).unwrap();
+        assert_eq!(received, sender.join().unwrap());
+        let stats = worker.join().unwrap().unwrap();
+        assert_eq!((stats.up, stats.down), (received.len() as u64, 5));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cancelling_a_backpressured_relay_after_half_close_releases_the_writer() {
+        let (a, mut client) = socket_pair();
+        let (b, server) = socket_pair();
+        socket2::SockRef::from(&b)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        socket2::SockRef::from(&server)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let token = CancellationToken::new();
+        let stop = token.clone();
+        let worker = std::thread::spawn(move || relay(Box::new(a), Box::new(b), stop));
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        client.set_nonblocking(true).unwrap();
+        let block = vec![0; 64 * 1024];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            match client.write(&block) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("client write failed: {e}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        token.cancel();
+        let start = Instant::now();
+        while !worker.is_finished() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            worker.is_finished(),
+            "cancel did not release a write-only wait"
+        );
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn quiet_socket_relays_time_out_and_close_both_peers() {
+        let timeout = Duration::from_millis(160);
+        for serialized in [false, true] {
+            let (a, mut client) = socket_pair();
+            let (b, mut server) = socket_pair();
+            let accepted = (!serialized).then(|| a.try_clone().unwrap());
+            let a: BoxStream = if serialized {
+                Box::new(PrefixedStream::new(Vec::new(), Box::new(a)))
+            } else {
+                Box::new(a)
+            };
+            for peer in [&client, &server] {
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            }
+            let start = Instant::now();
+            let worker = std::thread::spawn(move || {
+                relay_with_idle_timeout(
+                    a,
+                    Box::new(b),
+                    CancellationToken::new(),
+                    RelayAccounting::default(),
+                    timeout,
+                )
+            });
+            assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+            assert_eq!(server.read(&mut [0; 1]).unwrap(), 0);
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert!(start.elapsed() >= timeout);
+            if let Some(accepted) = accepted {
+                assert!(socket2::SockRef::from(&accepted).keepalive().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn one_way_payload_after_half_close_refreshes_the_idle_deadline() {
+        let timeout = Duration::from_millis(500);
+        for upstream in [false, true] {
+            let (a, client) = socket_pair();
+            let (b, server) = socket_pair();
+            let (mut sender, mut receiver) = if upstream {
+                (client, server)
+            } else {
+                (server, client)
+            };
+            for peer in [&sender, &receiver] {
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            }
+            let worker = std::thread::spawn(move || {
+                relay_with_idle_timeout(
+                    Box::new(a),
+                    Box::new(b),
+                    CancellationToken::new(),
+                    RelayAccounting::default(),
+                    timeout,
+                )
+            });
+            receiver.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(sender.read(&mut [0; 1]).unwrap(), 0);
+            for byte in 0..8u8 {
+                std::thread::sleep(Duration::from_millis(100));
+                sender.write_all(&[byte]).unwrap();
+                let mut payload = [0; 1];
+                receiver.read_exact(&mut payload).unwrap();
+                assert_eq!(payload, [byte]);
+            }
+            sender.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(receiver.read(&mut [0; 1]).unwrap(), 0);
+            let stats = worker.join().unwrap().unwrap();
+            assert_eq!(
+                (stats.up, stats.down),
+                if upstream { (8, 0) } else { (0, 8) }
+            );
+        }
+    }
+
+    #[test]
+    fn relay_buffer_reuse_is_bounded_and_clears_previous_payload() {
+        let pool = RelayBuffers::new(RELAY_BUF_SIZE);
+        let max_cached = RELAY_CACHE_BYTES / RELAY_BUF_SIZE;
+        let mut buffer = pool.borrow();
+        let allocation = buffer.bytes.as_ptr();
+        buffer.bytes.fill(42);
+        buffer.dirty = buffer.bytes.len();
+        drop(buffer);
+
+        let reused = pool.borrow();
+        assert_eq!(reused.bytes.as_ptr(), allocation);
+        assert!(reused.bytes.iter().all(|&byte| byte == 0));
+        let concurrent: Vec<_> = (0..max_cached).map(|_| pool.borrow()).collect();
+        drop(concurrent);
+        assert!(pool.try_borrow(1).is_none());
+        drop(reused);
+        assert_eq!(pool.cache.lock().free.len(), max_cached);
+        assert!(pool.try_borrow(1).is_some());
+    }
+
+    /// Cancellation must wake parked reads without waiting for the idle deadline.
     #[test]
     fn cancel_releases_a_socket_relay() {
         let (proxy_client_side, _client_peer) = socket_pair();

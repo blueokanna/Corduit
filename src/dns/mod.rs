@@ -49,6 +49,9 @@
 pub mod bogon;
 pub mod engine_resolver;
 pub mod pattern;
+mod persistence;
+pub use persistence::DnsPersistence;
+pub use recurse_x::config::DnssecTrustAnchorJson as DnssecTrustAnchor;
 pub mod server;
 pub mod transport;
 pub mod trusted;

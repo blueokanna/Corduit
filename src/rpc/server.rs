@@ -1,9 +1,9 @@
 //! Localhost HTTP + WebSocket JSON-RPC server for web frontends.
 //!
-//! This transport exposes the **same** typed dispatch surface as the C ABI
-//! ([`crate::rpc::dispatch`]) over a plain JSON wire format, so a browser
-//! dashboard, a desktop GUI or any language with an HTTP/WebSocket stack can
-//! drive the engine without linking Rust.
+//! This transport exposes the typed engine dispatch surface over a plain JSON
+//! wire format, so a browser dashboard, a desktop GUI or any language with an
+//! HTTP/WebSocket stack can drive the engine without linking Rust. Process-local
+//! VPN descriptor methods remain reserved for the in-process C ABI.
 //!
 //! # Implementation
 //!
@@ -471,6 +471,23 @@ mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
     use std::time::Duration;
+
+    #[test]
+    fn json_rpc_rejects_process_local_descriptor_methods() {
+        for method in [
+            "set_vpn_fd",
+            "get_ios_vpn_fd",
+            "clear_ohos_vpn_fd",
+            "set_android_vpn_fd",
+            "set_protect_socket_callback_enabled",
+        ] {
+            let request = format!(r#"{{"method":"{method}","params":{{"fd":3,"enabled":false}}}}"#);
+            let reply: nextjson::Value =
+                nextjson::from_str(&process_payload(request.as_bytes())).unwrap();
+            assert_eq!(reply["code"].as_i64(), Some(1), "{method}");
+            assert!(reply["error"].as_str().unwrap().contains("in-process FFI"));
+        }
+    }
 
     #[test]
     fn json_rpc_rejects_ambiguous_requests_before_dispatch() {

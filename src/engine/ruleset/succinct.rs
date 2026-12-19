@@ -153,120 +153,77 @@ impl SuccinctSet {
         })
     }
 
-    /// Whether `domain` is described by this set, using the wildcard walk.
-    ///
-    /// The key is the domain with its runes reversed, each rune keeping its bytes
-    /// in order, then lowercased. Two labels are not characters but operators:
-    /// `+` matches the rest of the domain at any depth (a suffix pattern), and
-    /// `*` matches one label and is backtracked past if the rest of the walk
-    /// fails. Everything else is a literal byte.
-    ///
-    /// The walk is a faithful port of the reference matcher, including its
-    /// backtracking stack and its habit of scanning past a node boundary while
-    /// looking for the next dot: a set written by that tool must answer exactly
-    /// what the tool answers, quirks included, or a rule set would silently
-    /// change meaning when it crossed into this engine.
+    /// Match a Mihomo key, where `+` consumes the suffix of the reversed input
+    /// and `*` consumes one whole label.
     pub(crate) fn has_wildcards(&self, domain: &str) -> bool {
-        if self.is_empty() {
+        let domain = domain.trim_end_matches('.');
+        if self.is_empty() || domain.is_empty() {
             return false;
         }
-
-        // Reversal is per rune, so a multi-byte name has to be materialised; an
-        // ASCII name — every punycoded hostname — is addressed in place.
-        let ascii = domain.is_ascii();
-        let mut owned: Vec<u8> = Vec::new();
-        if !ascii {
-            for character in domain.chars().rev() {
-                let mut buffer = [0u8; 4];
-                let encoded = character.encode_utf8(&mut buffer);
-                for byte in encoded.as_bytes() {
-                    owned.push(byte.to_ascii_lowercase());
-                }
-            }
-        }
-        let length = if ascii { domain.len() } else { owned.len() };
-        let at = |index: usize| -> u8 {
-            if ascii {
-                domain.as_bytes()[length - 1 - index].to_ascii_lowercase()
-            } else {
-                owned[index]
-            }
+        let reversed = (!domain.is_ascii()).then(|| reverse_domain(&domain.to_lowercase()));
+        let at = |index: usize| match &reversed {
+            Some(reversed) => reversed.as_bytes()[index],
+            None => domain.as_bytes()[domain.len() - 1 - index].to_ascii_lowercase(),
         };
+        let len = reversed.as_ref().map_or(domain.len(), String::len);
+        let mut candidates = Vec::new();
+        let (mut node, mut bit, mut index) = (0, 0, 0);
 
-        let mut node: u32 = 0;
-        let mut bit: u32 = 0;
-        let mut index = 0usize;
-        // Saved `(bit, index)` of every `*` label met on the current path.
-        let mut stack: Vec<(u32, usize)> = Vec::new();
-
-        'restart: while index < length {
-            let wanted = at(index);
-            loop {
-                if self.is_terminator(bit) {
-                    let Some((cursor_bit, cursor_index)) = stack.pop() else {
+        loop {
+            if index == len {
+                if self.is_leaf(node) {
+                    return true;
+                }
+            } else {
+                let wanted = at(index);
+                let mut literal = None;
+                while !self.is_terminator(bit) {
+                    let Some(&label) = self.label_at(bit, node) else {
                         return false;
                     };
-                    let next_node = self.count_zeros(cursor_bit + 1);
-                    let Some(previous) = next_node.checked_sub(1) else {
-                        return false;
-                    };
-                    let Some(position) = self.select(previous) else {
-                        return false;
-                    };
-                    let mut next_bit = position + 1;
-                    let mut scan = cursor_index;
-                    while scan < length && at(scan) != b'.' {
-                        scan += 1;
+                    if label == b'+' {
+                        return true;
                     }
-                    if scan == length {
-                        if self.is_leaf(next_node) {
-                            return true;
-                        }
-                        continue 'restart;
-                    }
-                    // Walk this node's labels for the step one label down. The
-                    // bound is the label array, exactly as the reference does it.
-                    loop {
-                        let Some(label_index) = next_bit.checked_sub(next_node) else {
+                    if label == wanted || (label == b'*' && wanted != b'.') {
+                        let child = self.count_zeros(bit + 1);
+                        let Some(start) = child.checked_sub(1).and_then(|id| self.select(id))
+                        else {
                             return false;
                         };
-                        let Some(&label) = self.labels.get(label_index as usize) else {
-                            return false;
-                        };
-                        if label == b'.' {
-                            bit = next_bit;
-                            node = next_node;
-                            index = scan;
-                            continue 'restart;
+                        if label == b'*' {
+                            let next = (index + 1..len).find(|&pos| at(pos) == b'.').unwrap_or(len);
+                            candidates.push((child, start + 1, next));
+                        } else {
+                            literal = Some((child, start + 1, index + 1));
                         }
-                        next_bit += 1;
                     }
+                    bit += 1;
                 }
-                let Some(&label) = self.label_at(bit, node) else {
-                    return false;
-                };
-                match label {
-                    b'+' => return true,
-                    b'*' => {
-                        stack.push((bit, index));
-                    }
-                    other if other == wanted => break,
-                    _ => {}
+                if let Some(next) = literal {
+                    (node, bit, index) = next;
+                    continue;
                 }
-                bit += 1;
             }
-            node = self.count_zeros(bit + 1);
-            let Some(previous) = node.checked_sub(1) else {
+            let Some(next) = candidates.pop() else {
                 return false;
             };
-            let Some(position) = self.select(previous) else {
-                return false;
-            };
-            bit = position + 1;
-            index += 1;
+            (node, bit, index) = next;
         }
+    }
 
-        self.is_leaf(node)
+    /// Add reversed keys for a validated Mihomo wildcard or subdomain pattern.
+    pub(crate) fn add_mihomo_domain(keys: &mut Vec<String>, domain: &str) {
+        let domain = domain.to_lowercase();
+        if let Some(root) = domain.strip_prefix("+.") {
+            keys.push(reverse_domain(root));
+        }
+        if domain.starts_with('.') {
+            let mut suffix = reverse_domain(&domain);
+            suffix.push('+');
+            keys.push(suffix);
+        } else {
+            keys.push(reverse_domain(&domain));
+        }
     }
 
     /// Serialise the way the other dialect does, for round-trip tests.
@@ -417,7 +374,7 @@ impl SuccinctSet {
         for character in key.chars().rev() {
             let mut buffer = [0u8; 4];
             let encoded = character.encode_utf8(&mut buffer);
-            for &raw in encoded.as_bytes().iter().rev() {
+            for &raw in encoded.as_bytes() {
                 let wanted = raw.to_ascii_lowercase();
                 loop {
                     if self.is_terminator(bit) {
@@ -616,7 +573,11 @@ impl DomainMatcher {
         for domain in suffix {
             if let Some(domain) = normalize_domain(&domain) {
                 let mut key = String::with_capacity(domain.len() + 1);
-                key.push(ROOT_LABEL as char);
+                key.push(if domain.starts_with('.') {
+                    PREFIX_LABEL
+                } else {
+                    ROOT_LABEL
+                } as char);
                 key.push_str(&domain);
                 keys.push(reverse_domain(&key));
             }
@@ -693,9 +654,7 @@ fn normalize_domain(domain: &str) -> Option<Cow<'_, str>> {
 /// A rune-wise reversal keeps every multi-byte character intact, so a UTF-8
 /// domain (or an already-punycoded one) round-trips through the encoding.
 fn reverse_domain(domain: &str) -> String {
-    let mut characters: Vec<char> = domain.chars().collect();
-    characters.reverse();
-    characters.into_iter().collect()
+    domain.chars().rev().collect()
 }
 
 #[cfg(test)]
