@@ -687,6 +687,11 @@ pub fn udp_bind_for(
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     protect_socket2(&sock)?;
+    // Darwin limits each UDP send to SO_SNDBUF, typically 9 KiB by default.
+    #[cfg(target_vendor = "apple")]
+    if sock.send_buffer_size()? < u16::MAX as usize {
+        sock.set_send_buffer_size(u16::MAX as usize)?;
+    }
     if let Some(addr) = destination {
         if addr.is_ipv6() && addr.to_canonical().is_ipv4() && bind.is_ipv6() {
             sock.set_only_v6(false)?;

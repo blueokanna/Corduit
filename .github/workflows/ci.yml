@@ -61,6 +61,7 @@ jobs:
           sudo -n "$binary" --include-ignored --exact "$test_name" --nocapture
 
       - name: Examples (offline smoke tests)
+        shell: bash
         run: |
           cargo run --locked --example minimal
           cargo run --locked --example typed_config
@@ -99,6 +100,18 @@ jobs:
 
       - name: Check no_std (MSRV)
         run: cargo +1.95.0 check --locked --no-default-features
+
+      - &cross-llvm
+        name: Prepare Clang and LLVM for cross checks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v clang || ! command -v llvm-ar; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang llvm
+          fi
+          clang --version
+          llvm-ar --version
 
       # RecurseX DNSSEC uses ring. This is a compile check, the Android job uses the NDK.
       - name: Check Android (MSRV)
@@ -189,6 +202,7 @@ jobs:
         with:
           targets: aarch64-unknown-linux-ohos
       - uses: Swatinem/rust-cache@v2
+      - *cross-llvm
       - name: Check HarmonyOS engine and VPN tests
         env:
           CC_aarch64_unknown_linux_ohos: clang

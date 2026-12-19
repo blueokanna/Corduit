@@ -97,6 +97,12 @@ Corduit 没有 async runtime。并发是分层的，每一层只做它擅长的�
 阻塞由 socket 超时（`SO_RCVTIMEO` / `SO_SNDTIMEO`）约束：`WouldBlock`/`TimedOut` 即
 “暂时无事”，循环在两次操作之间检查 `CancellationToken`。
 
+### SolidTCP 的流量控制
+
+[SolidTCP 中继](../src/netstack/solidtcp/stack/tcp_relay.rs) 用非阻塞套接字轮询，每个工作线程最多管理 32 条连接。某条连接暂时不可写时，未写完的数据留在该连接的有界队列中，同组其他连接仍可继续转发。
+
+[连接状态机](../src/netstack/solidtcp/tcp.rs) 在上传队列从空变为非空、连接状态变化或应答需要继续处理时唤醒中继。同一报文只触发一次通知。纯重复 ACK 不会唤醒空闲中继。窗口重开、待发送数据、重传计时和 FIN 仍由[发送队列](../src/netstack/solidtcp/send.rs)跟踪。等待完整 DNS 消息或协议前缀的线程会收到后续分片通知。
+
 ## 一个分发表，三种传输
 
 ```mermaid

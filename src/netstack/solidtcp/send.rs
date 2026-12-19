@@ -117,10 +117,14 @@ impl SendQueue {
         [&front[offset..offset + n], &back[..segment.len - n]]
     }
 
-    pub fn acknowledge(&mut self, seq: u32, ack: u32, window: u16, now: Instant) {
+    /// Report whether the relay needs to revisit a blocked read, unsent data,
+    /// a retransmission timer or a pending FIN.
+    pub fn acknowledge(&mut self, seq: u32, ack: u32, window: u16, now: Instant) -> bool {
         if before(ack, self.base) || before(self.next, ack) {
-            return;
+            return false;
         }
+        let was_readable = self.can_read();
+        let old_window = self.window;
         if self
             .window_seq
             .is_none_or(|old| before(old, seq) || (old == seq && !before(ack, self.window_ack)))
@@ -130,6 +134,9 @@ impl SendQueue {
             self.window_ack = ack;
         }
         let acknowledged = ack.wrapping_sub(self.base) as usize;
+        if acknowledged == 0 && old_window == self.window {
+            return false;
+        }
         if acknowledged > 0 {
             self.bytes.drain(..acknowledged.min(self.bytes.len()));
             self.base = ack;
@@ -137,6 +144,7 @@ impl SendQueue {
             self.rto = INITIAL_RTO;
             self.deadline = self.outstanding().then_some(now + self.rto);
         }
+        self.eof || !self.bytes.is_empty() || (!was_readable && self.can_read())
     }
 
     pub fn next_segment(&mut self, now: Instant, mss: usize) -> Option<Segment> {
@@ -221,6 +229,33 @@ mod tests {
     fn next_bytes(queue: &mut SendQueue, now: Instant, mss: usize) -> Vec<u8> {
         let segment = queue.next_segment(now, mss).unwrap();
         queue.payload(&segment).concat()
+    }
+
+    #[test]
+    fn ack_wakes_blocked_reads_and_pending_sends_but_skips_idle_updates() {
+        let now = Instant::now();
+        let mut queue = SendQueue::new(100, 8);
+        assert!(!queue.acknowledge(1, 100, 8, now));
+        assert!(queue.enqueue(b"ab"));
+        assert_eq!(next_bytes(&mut queue, now, 8), b"ab");
+        assert!(!queue.acknowledge(2, 100, 8, now));
+        assert!(!queue.acknowledge(3, 102, 8, now));
+        assert!(queue.can_read());
+
+        assert!(queue.enqueue(b"abcdefgh"));
+        assert_eq!(next_bytes(&mut queue, now, 8), b"abcdefgh");
+        assert!(!queue.can_read());
+        assert!(queue.acknowledge(4, 110, 8, now));
+        assert!(queue.can_read());
+
+        assert!(!queue.acknowledge(5, 110, 0, now));
+        assert!(queue.enqueue(b"xy"));
+        assert_eq!(next_bytes(&mut queue, now, 8), b"x");
+        assert!(queue.acknowledge(6, 110, 8, now));
+        assert_eq!(next_bytes(&mut queue, now, 8), b"y");
+        queue.finish();
+        assert!(queue.acknowledge(7, 112, 8, now));
+        assert!(queue.next_segment(now, 8).unwrap().fin);
     }
 
     #[test]

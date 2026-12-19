@@ -148,10 +148,10 @@ mod tests {
 
     #[test]
     fn full_size_and_empty_datagrams_keep_their_boundaries() {
-        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
         let timeout = Duration::from_secs(2);
-        b.set_read_timeout(Some(timeout)).unwrap();
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let a = crate::common::socket::udp_bind(bind, timeout).unwrap();
+        let b = crate::common::socket::udp_bind(bind, timeout).unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         let large: Vec<_> = (0..60_000).map(|n| n as u8).collect();
         a.send(&large).unwrap();

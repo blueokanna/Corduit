@@ -519,6 +519,8 @@ impl TcpConnection {
             self.state = TcpState::Closed;
             return Ok(TcpAction::Close);
         }
+        let previous = self.state;
+        let had_upload = self.upload_ready();
         let action = match self.state {
             TcpState::SynReceived => self.on_syn_recv(seg, payload),
             TcpState::Established => self.on_established(seg, payload),
@@ -530,9 +532,17 @@ impl TcpConnection {
             TcpState::TimeWait => self.on_time_wait(seg),
             _ => Ok(TcpAction::None),
         };
-        if seg.flags.ack {
-            self.sender
-                .acknowledge(seg.seq, seg.ack, seg.window, Instant::now());
+        let resume = seg.flags.ack
+            && self
+                .sender
+                .acknowledge(seg.seq, seg.ack, seg.window, self.last_active);
+        // A nonempty relay upload already has a wakeup or a write interest.
+        // DNS and sniffing readers may be waiting for the rest of a prefix.
+        if self.state != previous
+            || (!had_upload && self.upload_ready())
+            || resume
+            || self.reader_thread.is_some()
+        {
             self.wake_reader();
         }
         action
@@ -568,7 +578,6 @@ impl TcpConnection {
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
                 self.proxy_tx.take();
                 self.state = TcpState::CloseWait;
-                self.wake_reader();
                 debug!("TCP FIN recv -> CLOSE_WAIT: {:?}", self.key);
             }
             return Ok(TcpAction::SendAck);
@@ -603,7 +612,6 @@ impl TcpConnection {
                 } else {
                     TcpState::Closing
                 };
-                self.wake_reader();
             }
             action = TcpAction::SendAck;
         }
@@ -625,7 +633,6 @@ impl TcpConnection {
                 self.fin_recv = true;
                 self.proxy_tx.take();
                 self.state = TcpState::TimeWait;
-                self.wake_reader();
             }
             action = TcpAction::SendAck;
         }
@@ -723,13 +730,11 @@ impl TcpConnection {
             self.dup_ack_count = 0;
             self.append_upload(fresh);
             self.try_deliver_ooo_segments();
-            if let (Some(tx), Some(queue)) = (&self.proxy_tx, &self.proxy) {
-                if !queue.submit(tx, std::mem::take(&mut self.pending_data).into()) {
-                    self.proxy_dead = true;
-                    return Ok(TcpAction::SendRst);
-                }
-            } else {
-                self.wake_reader();
+            if let (Some(tx), Some(queue)) = (&self.proxy_tx, &self.proxy)
+                && !queue.submit(tx, std::mem::take(&mut self.pending_data).into())
+            {
+                self.proxy_dead = true;
+                return Ok(TcpAction::SendRst);
             }
             self.update_recv_window();
             return Ok(TcpAction::SendAck);

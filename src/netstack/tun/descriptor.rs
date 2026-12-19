@@ -112,15 +112,33 @@ fn set_status_flags(fd: &OwnedFd, flags: i32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixDatagram;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
     use std::time::Duration;
+
+    // A full Unix datagram queue can return ENOBUFS on Darwin. Streams give
+    // us the nonblocking EAGAIN/POLLOUT transition used by the VPN writer.
+    fn fill_socket(mut host: &UnixStream) -> usize {
+        let mut queued = 0;
+        loop {
+            match host.write(&[1; 1024]) {
+                Ok(0) => panic!("socket closed while filling send buffer"),
+                Ok(n) => queued += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("could not fill send buffer: {e}"),
+            }
+        }
+        assert!(queued > 0);
+        queued
+    }
 
     #[test]
     fn cancellation_interrupts_a_full_socket_and_preserves_nonblocking_mode() {
-        let (host, _peer) = UnixDatagram::pair().unwrap();
+        let (host, _peer) = UnixStream::pair().unwrap();
         host.set_nonblocking(true).unwrap();
         let fd = VpnDescriptor::new(host.try_clone().unwrap().into()).unwrap();
-        while host.send(&[1; 1024]).is_ok() {}
+        fill_socket(&host);
         let stop = CancellationToken::new();
         let writer_stop = stop.clone();
         let (done, result) = std::sync::mpsc::channel();
@@ -129,7 +147,10 @@ mod tests {
             drop(fd);
             done.send(outcome).unwrap();
         });
-        assert!(result.recv_timeout(Duration::from_millis(30)).is_err());
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
         stop.cancel();
         result
             .recv_timeout(Duration::from_secs(2))
@@ -142,22 +163,18 @@ mod tests {
 
     #[test]
     fn backpressure_preserves_packet_and_returns_host_descriptor() {
-        let (host, peer) = UnixDatagram::pair().unwrap();
+        let (host, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let fd = VpnDescriptor::new(host.try_clone().unwrap().into()).unwrap();
         // fastun changes the shared file status after the host guard is created.
         host.set_nonblocking(true).unwrap();
-        let mut queued = 0;
-        while host.send(&[1; 1024]).is_ok() {
-            queued += 1;
-        }
-        assert!(queued > 0);
+        let queued = fill_socket(&host);
         let writer = std::thread::spawn(move || fd.write_packet(b"end", &CancellationToken::new()));
-        for _ in 0..queued {
-            assert_eq!(peer.recv(&mut [0; 1024]).unwrap(), 1024);
-        }
+        let mut padding = vec![0; queued];
+        peer.read_exact(&mut padding).unwrap();
+        assert!(padding.iter().all(|&byte| byte == 1));
         let mut last = [0; 3];
-        assert_eq!(peer.recv(&mut last).unwrap(), 3);
+        peer.read_exact(&mut last).unwrap();
         assert_eq!(&last, b"end");
         writer.join().unwrap().unwrap();
         let original: OwnedFd = host.into();

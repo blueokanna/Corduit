@@ -85,8 +85,8 @@ fn outbounds() -> Vec<OutboundConfig> {
     ]
 }
 
-/// Rule table (first match wins, top to bottom): proxy Google, direct .cn via
-/// GeoIP, everything else through the selector group.
+/// Proxy Google, route .cn domains directly and send other traffic through the
+/// selector. Suffix matching keeps the example independent of a GeoIP database.
 fn rules() -> Vec<RuleConfig> {
     vec![
         RuleConfig {
@@ -97,7 +97,7 @@ fn rules() -> Vec<RuleConfig> {
             ..RuleConfig::default()
         },
         RuleConfig {
-            rule_type: RuleType::Geoip,
+            rule_type: RuleType::DomainSuffix,
             payload: "cn".to_string(),
             outbound: "DIRECT".to_string(),
             process_name: None,

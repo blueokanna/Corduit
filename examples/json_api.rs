@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       ],
       "rules": [
         { "type": "domain-suffix", "payload": "google.com", "outbound": "ss-node" },
-        { "type": "geoip", "payload": "cn", "outbound": "DIRECT" },
+        { "type": "domain-suffix", "payload": "cn", "outbound": "DIRECT" },
         { "type": "match", "payload": "", "outbound": "PROXY" }
       ],
       "rule_providers": [],

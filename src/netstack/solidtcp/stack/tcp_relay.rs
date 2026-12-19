@@ -441,25 +441,37 @@ mod tests {
         stack.set_tun_tx(tx);
         stack.start();
         let (mut socket, mut peer) = socket_pair();
+        SockRef::from(&peer).set_recv_buffer_size(8192).unwrap();
         SockRef::from(&socket).set_send_buffer_size(4096).unwrap();
         socket.set_nonblocking(true).unwrap();
         let mut sent = 0;
         let padding = [0x5a; 16384];
-        let mut blocked = 0;
-        while blocked < 3 {
+        // A delayed ACK can free the send buffer after a transient WouldBlock.
+        // Wait for sustained backpressure before handing this flow to the relay.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
             match socket.write(&padding) {
                 Ok(0) => panic!("socket closed while filling send buffer"),
-                Ok(n) => {
-                    sent += n;
-                    blocked = 0;
-                }
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    blocked += 1;
-                    std::thread::sleep(Duration::from_millis(10));
+                    let writable = Events {
+                        read: false,
+                        write: true,
+                    };
+                    let [ready] = crate::common::readiness::wait(
+                        [&socket],
+                        [writable],
+                        Duration::from_millis(250),
+                    )
+                    .unwrap();
+                    if !ready.write {
+                        break;
+                    }
                 }
                 Err(e) => panic!("could not fill send buffer: {e}"),
             }
-            assert!(sent < 8 * 1024 * 1024);
+            assert!(sent < 8 * 1024 * 1024 && Instant::now() < deadline);
         }
         let payload: Vec<u8> = (0..65535).map(|i| (i % 251) as u8).collect();
         let slow = attach(&stack, socket, 40000, &payload);

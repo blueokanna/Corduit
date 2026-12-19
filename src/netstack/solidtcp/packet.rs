@@ -700,16 +700,14 @@ fn udp_checksum(src: &[u8; 4], dst: &[u8; 4], udp: &[u8]) -> u16 {
 
 /// Ones-complement sum over arbitrary bytes, odd trailing byte padded.
 fn sum_words(data: &[u8]) -> u32 {
-    let mut sum = 0u32;
-    for i in (0..data.len()).step_by(2) {
-        let word = if i + 1 < data.len() {
-            ((data[i] as u32) << 8) | (data[i + 1] as u32)
-        } else {
-            (data[i] as u32) << 8
-        };
-        sum = sum.wrapping_add(word);
+    let (words, tail) = data.as_chunks::<2>();
+    let sum = words.iter().fold(0u32, |sum, &word| {
+        sum.wrapping_add(u32::from(u16::from_be_bytes(word)))
+    });
+    match tail {
+        [byte] => sum.wrapping_add(u32::from(*byte) << 8),
+        _ => sum,
     }
-    sum
 }
 
 /// Transport checksum over a v4 or v6 pseudo-header.
@@ -987,6 +985,22 @@ mod tests {
             ),
             "the UDP checksum must verify against the v6 pseudo-header"
         );
+    }
+
+    #[test]
+    fn udp_checksums_cover_odd_tails_and_maximum_ipv4_payload() {
+        let src = Ipv4Addr::new(203, 0, 113, 7);
+        let dst = Ipv4Addr::new(198, 18, 0, 1);
+        let data: Vec<_> = (0..65_507).map(|i| (i % 251) as u8).collect();
+        for len in [0, 1, 31, 32, 33, 1472, 65_506, 65_507] {
+            let bytes = build_ipv4_udp(src, dst, 53, 40001, &data[..len]);
+            let packet = UdpPacket::new_checked(&bytes[20..]).unwrap();
+            assert_ne!(packet.checksum(), 0);
+            assert!(
+                packet.verify_checksum(&src.into(), &dst.into()),
+                "len={len}"
+            );
+        }
     }
 
     /// The checksum refactor has to leave v4 exactly as it was.
