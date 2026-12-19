@@ -542,12 +542,7 @@ impl SolidStack {
         }
 
         if let Some(conn) = self.tcp_manager.get_connection(src_addr, dst_addr) {
-            let action = {
-                let mut conn = conn.write();
-                conn.process(tcp_info, payload)?
-            };
-
-            self.execute_tcp_action(src_addr, dst_addr, &conn, action)?;
+            self.process_tcp_segment(&conn, tcp_info, payload)?;
         } else if !tcp_info.flags.rst {
             debug!(
                 "No connection for packet, sending RST: {} -> {}",
@@ -746,69 +741,40 @@ impl SolidStack {
         }
     }
 
-    fn execute_tcp_action(
+    fn process_tcp_segment(
         &self,
-        src_addr: SocketAddr,
-        dst_addr: SocketAddr,
         conn: &Arc<RwLock<TcpConnection>>,
-        action: TcpAction,
+        segment: &TcpInfo,
+        payload: &[u8],
     ) -> Result<()> {
-        // Every segment sent to the client carries the connection's current
-        // receive window, so a sender that is being throttled finds out as
-        // soon as it hears from us.
-        match action {
-            TcpAction::SendAck => {
-                let (seq, ack, window) = {
-                    let conn = conn.read();
-                    (conn.snd_nxt(), conn.rcv_nxt(), conn.recv_window() as u16)
+        let mut flow = conn.write();
+        let (src_addr, dst_addr) = (flow.key.src, flow.key.dst);
+        // Serialize nonblocking ACK enqueue with the relay's window updates.
+        // Release the flow before taking any connection table lock.
+        match flow.process(segment, payload)? {
+            action @ (TcpAction::SendAck | TcpAction::SendFinAck | TcpAction::SendFin) => {
+                let flags = if action == TcpAction::SendAck {
+                    TcpFlags::ack_only()
+                } else {
+                    TcpFlags::fin_ack()
                 };
                 self.send_tcp_packet(
                     dst_addr,
                     src_addr,
-                    seq,
-                    ack,
-                    TcpFlags::ack_only(),
-                    window,
+                    flow.snd_nxt(),
+                    flow.rcv_nxt(),
+                    flags,
+                    flow.recv_window() as u16,
                     &[],
                     None,
                 )?;
-            }
-            TcpAction::SendFinAck => {
-                let (seq, ack, window) = {
-                    let conn = conn.read();
-                    (conn.snd_nxt(), conn.rcv_nxt(), conn.recv_window() as u16)
-                };
-                self.send_tcp_packet(
-                    dst_addr,
-                    src_addr,
-                    seq,
-                    ack,
-                    TcpFlags::fin_ack(),
-                    window,
-                    &[],
-                    None,
-                )?;
-                let close_action = conn.write().close();
-                if close_action == TcpAction::SendFin {}
-            }
-            TcpAction::SendFin => {
-                let (seq, ack, window) = {
-                    let conn = conn.read();
-                    (conn.snd_nxt(), conn.rcv_nxt(), conn.recv_window() as u16)
-                };
-                self.send_tcp_packet(
-                    dst_addr,
-                    src_addr,
-                    seq,
-                    ack,
-                    TcpFlags::fin_ack(),
-                    window,
-                    &[],
-                    None,
-                )?;
+                if action == TcpAction::SendFinAck {
+                    flow.close();
+                }
             }
             TcpAction::SendRst => {
-                let seq = conn.read().snd_nxt();
+                let seq = flow.snd_nxt();
+                drop(flow);
                 if !self
                     .tcp_manager
                     .discard_if_current(NatKey::new(src_addr, dst_addr), conn)
@@ -830,6 +796,7 @@ impl SolidStack {
                 debug!("TCP connection established: {} -> {}", src_addr, dst_addr);
             }
             TcpAction::Close => {
+                drop(flow);
                 if self
                     .tcp_manager
                     .discard_if_current(NatKey::new(src_addr, dst_addr), conn)
@@ -838,14 +805,10 @@ impl SolidStack {
                 }
             }
             TcpAction::SendData(data) => {
-                let (seq, ack, window) = {
-                    let mut conn = conn.write();
-                    let seq = conn.snd_nxt();
-                    let ack = conn.rcv_nxt();
-                    let window = conn.recv_window() as u16;
-                    conn.advance_snd_nxt(data.len() as u32);
-                    (seq, ack, window)
-                };
+                let seq = flow.snd_nxt();
+                let ack = flow.rcv_nxt();
+                let window = flow.recv_window() as u16;
+                flow.advance_snd_nxt(data.len() as u32);
                 self.send_tcp_packet(
                     dst_addr,
                     src_addr,

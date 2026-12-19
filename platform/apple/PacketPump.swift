@@ -51,42 +51,31 @@ final class PacketPump: @unchecked Sendable {
     private func readInput() {
         flow.readPackets { [weak self] packets, protocols in
             guard let self else { return }
-            let batch = zip(packets, protocols).prefix(128).compactMap { packet, family -> Data? in
-                guard packet.count <= self.mtu, Self.family(packet) == family else { return nil }
-                return packet
-            }
-            let discarded = packets.count - batch.count
-            self.queue.async { [weak self] in
-                guard let self, !self.stopped else { return }
-                self.dropped += discarded
-                self.submit(batch[...], retries: 2)
-            }
+            let input = PacketInput(packets, protocols)
+            self.queue.async { [weak self] in self?.submit(input) }
         }
     }
 
-    private func submit(_ batch: ArraySlice<Data>, retries: Int) {
-        for index in batch.indices {
-            let result = batch[index].withUnsafeBytes { bytes in
+    private func submit(_ input: PacketInput) {
+        guard !stopped else { return }
+        var batch = input
+        let step = batch.drain { packet, family in
+            guard packet.count <= mtu, Self.family(packet) == family else { return -1 }
+            return packet.withUnsafeBytes { bytes in
                 corduit_packet_flow_submit(id, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
             }
-            if result == 0 {
-                // Pause NE reads while the core drains. Retry the unsent suffix in order.
-                let pending = batch[index...]
-                queue.asyncAfter(deadline: .now() + .milliseconds(2)) { [weak self] in
-                    guard let self, !self.stopped else { return }
-                    if retries > 0 {
-                        self.submit(pending, retries: retries - 1)
-                    } else {
-                        self.dropped += pending.count
-                        self.readInput()
-                    }
-                }
-                return
-            }
-            // Invalid packets are local drops. The reader detects a dead session.
-            if result < 0 { dropped += 1 }
         }
-        readInput()
+        dropped += batch.dropped - input.dropped
+        switch step {
+        case .done:
+            readInput()
+        case .more:
+            queue.async { [weak self, batch] in self?.submit(batch) }
+        case .retry:
+            queue.asyncAfter(deadline: .now() + .milliseconds(2)) { [weak self, batch] in
+                self?.submit(batch)
+            }
+        }
     }
 
     private func readReplies() {

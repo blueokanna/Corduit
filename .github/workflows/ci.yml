@@ -182,6 +182,12 @@ jobs:
       - name: Check iOS engine and packet flow ABI
         run: cargo check --locked --workspace --all-features --tests --target aarch64-apple-ios
 
+      - name: Test ordered packet batches and backpressure
+        run: |
+          xcrun swiftc -swift-version 6 -parse-as-library platform/apple/PacketInput.swift \
+            tests/apple_packet_input.swift -o "$RUNNER_TEMP/packet-input"
+          "$RUNNER_TEMP/packet-input"
+
       - name: Type-check Packet Tunnel Provider against both Apple SDKs
         shell: bash
         run: |

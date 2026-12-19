@@ -12,7 +12,8 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::Command;
 use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+mod tun_peer;
+use tun_peer::TIMEOUT;
 
 fn ip(args: &str) -> String {
     let output = Command::new("ip")
@@ -56,47 +57,11 @@ fn check_route(target: IpAddr, device: &str, pinned: bool) {
     }
 }
 
-fn tcp_round_trip(listener: &TcpListener, target: IpAddr) {
-    let destination = SocketAddr::new(target, 443);
+fn tcp_round_trip(listener: &TcpListener, target: IpAddr, port: u16) {
+    let destination = SocketAddr::new(target, port);
     std::thread::scope(|scope| {
         let peer = scope.spawn(|| {
-            listener.set_nonblocking(true).unwrap();
-            let deadline = std::time::Instant::now() + TIMEOUT;
-            let (mut stream, remote) = loop {
-                match listener.accept() {
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "no upstream SOCKS connection for {target}"
-                        );
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    result => break result.unwrap(),
-                }
-            };
-            assert!(remote.ip().is_loopback());
-            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-            stream.set_write_timeout(Some(TIMEOUT)).unwrap();
-            let mut hello = [0; 3];
-            stream.read_exact(&mut hello).unwrap();
-            assert_eq!(hello, [5, 1, 0]);
-            stream.write_all(&[5, 0]).unwrap();
-            let mut request = vec![5, 1, 0];
-            match target {
-                IpAddr::V4(ip) => {
-                    request.push(1);
-                    request.extend_from_slice(&ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    request.push(4);
-                    request.extend_from_slice(&ip.octets());
-                }
-            }
-            request.extend_from_slice(&destination.port().to_be_bytes());
-            let mut received = vec![0; request.len()];
-            stream.read_exact(&mut received).unwrap();
-            assert_eq!(received, request);
-            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            let mut stream = tun_peer::accept(listener, destination);
             let mut payload = [0; 8192];
             stream.read_exact(&mut payload).unwrap();
             assert_eq!(payload, [0x37; 8192]);
@@ -320,7 +285,8 @@ fn global_capture_and_teardown() {
         "dns":{{"enable":false,"hosts":{{"tun.test":"192.0.2.99"}}}},
         "inbounds":[{{"type":"socks5","tag":"local","listen":"127.0.0.1","port":{port}}}],
         "outbounds":[{{"type":"direct","tag":"DIRECT"}},{{"type":"socks5","tag":"GLOBAL","server":"127.0.0.1","port":{peer}}}],
-        "rules":[{{"type":"match","outbound":"DIRECT"}}]
+        "rules":[{{"type":"dst-port","payload":"4443","outbound":"GLOBAL"}},
+                 {{"type":"match","outbound":"DIRECT"}}]
     }}"#)).unwrap();
     api::set_proxy_mode(3).unwrap();
     // A better metric can win even after all four route additions succeeded.
@@ -359,7 +325,7 @@ fn global_capture_and_teardown() {
     }
     for target in targets {
         check_route(target, "corduit0", true);
-        tcp_round_trip(&upstream, target);
+        tcp_round_trip(&upstream, target, 443);
         dns_round_trip(target);
     }
     let status = api::disable_tun_mode().unwrap();
@@ -373,6 +339,11 @@ fn global_capture_and_teardown() {
         assert!(corduit::dns::trusted::is_active());
         for target in targets {
             check_route(target, "corduit0", true);
+            if mode == "rule" {
+                tcp_round_trip(&upstream, target, 4443);
+            } else {
+                direct_syn(target, 4443);
+            }
             direct_syn(target, port);
             dns_round_trip(target);
         }

@@ -103,6 +103,10 @@ Corduit 没有 async runtime。并发是分层的，每一层只做它擅长的�
 
 [连接状态机](../src/netstack/solidtcp/tcp.rs) 在上传队列从空变为非空、连接状态变化或应答需要继续处理时唤醒中继。同一报文只触发一次通知。纯重复 ACK 不会唤醒空闲中继。窗口重开、待发送数据、重传计时和 FIN 仍由[发送队列](../src/netstack/solidtcp/send.rs)跟踪。等待完整 DNS 消息或协议前缀的线程会收到后续分片通知。
 
+同一 [TCP 管理器](../src/netstack/solidtcp/tcp.rs)下的连接共享只读配置。连接锁保护 ACK 入队和中继的窗口更新，防止过期的零窗口通知排在窗口重开之后。清理任务只在连接空闲至少 5 秒且有空缓冲区可释放时尝试获取写锁，取得锁后再次确认连接没有恢复活动。
+
+[TUN 收包线程](../src/netstack/tun.rs)使用有界队列。队列满时，未入队的报文占用的空间会并回当前接收缓冲区，下一次读取可以复用它。Apple Packet Tunnel 会通知宿主按顺序重试，策略见 [Apple Packet Tunnel](Apple-Packet-Tunnel.md)。
+
 ## 一个分发表，三种传输
 
 ```mermaid

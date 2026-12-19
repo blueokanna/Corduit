@@ -187,7 +187,7 @@ pub struct TcpConnection {
     snd_una: u32,
     rcv_nxt: u32,
     mss: u16,
-    config: TcpConfig,
+    config: Arc<TcpConfig>,
     relay: Option<Arc<Signal>>,
     sender: SendQueue,
     reader_thread: Option<std::thread::Thread>,
@@ -204,15 +204,8 @@ pub struct TcpConnection {
     ooo_size: usize,
     is_websocket: bool,
     upgrade_prefix: [u8; 2],
+    /// Last advertised window. A transition from zero needs an explicit ACK.
     recv_window: u32,
-    /// The window value last put on the wire.
-    ///
-    /// Kept only to detect the one transition a peer cannot discover by
-    /// itself: a window that was advertised as zero and has since opened. A
-    /// peer that stopped for a closed window sends nothing but probes, so
-    /// without this the flow would resume only when its retransmission timer
-    /// expired.
-    last_advertised: u32,
     /// Accounting for embedders that supply a channel through `set_proxy_tx`.
     /// Native socket relays consume the ring directly.
     proxy: Option<Arc<ProxyQueue>>,
@@ -221,7 +214,6 @@ pub struct TcpConnection {
     /// and the writer's guard running, which is exactly the window in which a
     /// segment would otherwise be accepted and thrown away.
     proxy_dead: bool,
-    dup_ack_count: u32,
 }
 
 impl TcpConnection {
@@ -231,6 +223,16 @@ impl TcpConnection {
         their_mss: Option<u16>,
         domain: Option<String>,
         config: TcpConfig,
+    ) -> Self {
+        Self::with_config(key, their_seq, their_mss, domain, Arc::new(config))
+    }
+
+    fn with_config(
+        key: NatKey,
+        their_seq: u32,
+        their_mss: Option<u16>,
+        domain: Option<String>,
+        config: Arc<TcpConfig>,
     ) -> Self {
         let mut iss = [0u8; 4];
         getrandom::fill(&mut iss).expect("OS RNG unavailable");
@@ -271,10 +273,8 @@ impl TcpConnection {
             is_websocket: false,
             upgrade_prefix: [0; 2],
             recv_window: window,
-            last_advertised: window,
             proxy: None,
             proxy_dead: false,
-            dup_ack_count: 0,
         }
     }
 
@@ -385,7 +385,6 @@ impl TcpConnection {
         let segment = self.segment_size();
         let window = (available / segment * segment).min(usize::from(self.config.recv_window));
         self.recv_window = window as u32;
-        self.last_advertised = self.recv_window;
     }
 
     /// Recompute the window and report whether the peer has to be told.
@@ -394,14 +393,14 @@ impl TcpConnection {
     /// out of window has no other way to learn that it may resume, since the
     /// segment that would carry our ACK is the one it is waiting to send.
     fn window_update_due(&mut self) -> bool {
-        let was_closed = self.last_advertised == 0;
+        let was_closed = self.recv_window == 0;
         self.update_recv_window();
         was_closed && self.recv_window >= self.segment_size() as u32
     }
 
     pub(super) fn reopen_window(&mut self) -> Option<Result<Vec<u8>>> {
         use super::packet::{TcpFlags, build_tcp};
-        if self.last_advertised != 0
+        if self.recv_window != 0
             || !matches!(
                 self.state,
                 TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
@@ -472,6 +471,11 @@ impl TcpConnection {
         }
         self.consume_upload(n);
         Ok(n)
+    }
+
+    fn has_idle_storage(&self) -> bool {
+        (self.pending_data.is_empty() && self.pending_data.capacity() != 0)
+            || self.sender.has_idle_storage()
     }
 
     fn release_idle_storage(&mut self) {
@@ -727,7 +731,6 @@ impl TcpConnection {
                     return Ok(TcpAction::SendAck);
                 }
             }
-            self.dup_ack_count = 0;
             self.append_upload(fresh);
             self.try_deliver_ooo_segments();
             if let (Some(tx), Some(queue)) = (&self.proxy_tx, &self.proxy)
@@ -741,7 +744,6 @@ impl TcpConnection {
         }
 
         if self.seq_after(seq, self.rcv_nxt) {
-            self.dup_ack_count = self.dup_ack_count.saturating_add(1);
             // Leave room for the missing in-order segment and bound segment metadata.
             if self.ooo_segments.len() < MAX_OUT_OF_ORDER_SEGMENTS
                 && self.ooo_size + data.len() <= self.max_ooo_size
@@ -985,7 +987,7 @@ pub struct TcpManager {
     stats: Arc<StackStats>,
     connections: DashMap<NatKey, Arc<RwLock<TcpConnection>>>,
     /// Applied to every connection the manager opens.
-    config: TcpConfig,
+    config: Arc<TcpConfig>,
 }
 
 impl TcpManager {
@@ -1001,7 +1003,7 @@ impl TcpManager {
         Self {
             stats,
             connections: DashMap::new(),
-            config,
+            config: Arc::new(config),
         }
     }
 
@@ -1027,12 +1029,12 @@ impl TcpManager {
         match self.connections.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(entry) => (Arc::clone(entry.get()), false),
             dashmap::mapref::entry::Entry::Vacant(entry) => {
-                let conn = Arc::new(RwLock::new(TcpConnection::new_passive(
+                let conn = Arc::new(RwLock::new(TcpConnection::with_config(
                     key,
                     tcp_info.seq,
                     tcp_info.mss,
                     domain,
-                    self.config.clone(),
+                    Arc::clone(&self.config),
                 )));
                 self.stats.record_tcp_connection();
                 entry.insert(Arc::clone(&conn));
@@ -1101,9 +1103,12 @@ impl TcpManager {
                 if conn.reader_finished() || conn.is_timed_out() {
                     return true;
                 }
-                if conn.last_active.elapsed() >= Duration::from_secs(5) {
+                if conn.has_idle_storage() && conn.last_active.elapsed() >= Duration::from_secs(5) {
+                    let last_active = conn.last_active;
                     drop(conn);
-                    if let Some(mut idle) = entry.try_write() {
+                    if let Some(mut idle) = entry.try_write()
+                        && idle.last_active == last_active
+                    {
                         idle.release_idle_storage();
                     }
                 }
@@ -1462,7 +1467,7 @@ mod tests {
         let (mut conn, rx, mut writer) = stalled_proxy(BUDGET);
         fill_until_refused(&mut conn);
         assert_eq!(conn.recv_window(), 0);
-        assert_eq!(conn.last_advertised, 0);
+        assert!(!conn.window_update_due());
 
         assert_eq!(drain_to_proxy(&rx, &mut writer), BUDGET);
         assert!(conn.window_update_due());

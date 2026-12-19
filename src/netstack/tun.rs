@@ -46,10 +46,21 @@ impl PacketSlab {
         self.0.split_to(length)
     }
 
-    #[cfg(any(windows, target_os = "ios", target_os = "macos", test))]
-    fn copy_packet(&mut self, packet: &[u8]) -> BytesMut {
-        self.buffer(packet.len()).copy_from_slice(packet);
-        self.take(packet.len())
+    fn try_send(
+        &mut self,
+        sender: &mpsc::SyncSender<BytesMut>,
+        len: usize,
+    ) -> std::result::Result<bool, ()> {
+        match sender.try_send(self.take(len)) {
+            Ok(()) => Ok(true),
+            Err(mpsc::TrySendError::Full(mut packet)) => {
+                // The rejected prefix is still adjacent to the unused slab tail.
+                packet.unsplit(std::mem::take(&mut self.0));
+                self.0 = packet;
+                Ok(false)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
+        }
     }
 }
 
@@ -598,11 +609,9 @@ impl TunDevice {
 
                     match session_read.receive_blocking() {
                         Ok(packet) => {
-                            let data = slab.copy_packet(packet.bytes());
-                            if matches!(
-                                tx_to_stack.try_send(data),
-                                Err(mpsc::TrySendError::Disconnected(_))
-                            ) {
+                            let bytes = packet.bytes();
+                            slab.buffer(bytes.len()).copy_from_slice(bytes);
+                            if slab.try_send(&tx_to_stack, bytes.len()).is_err() {
                                 debug!("Stack receiver dropped");
                                 break;
                             }
@@ -933,11 +942,7 @@ impl TunDevice {
                     match result {
                         Ok(0) => break,
                         Ok(n) => {
-                            let packet = slab.take(n);
-                            if matches!(
-                                tx_to_stack.try_send(packet),
-                                Err(mpsc::TrySendError::Disconnected(_))
-                            ) {
+                            if slab.try_send(&tx_to_stack, n).is_err() {
                                 break;
                             }
                         }
@@ -1133,11 +1138,7 @@ impl TunDevice {
                         if n as usize == read_size {
                             continue;
                         }
-                        let packet = slab.take(n as usize);
-                        if matches!(
-                            tx_to_stack.try_send(packet),
-                            Err(mpsc::TrySendError::Disconnected(_))
-                        ) {
+                        if slab.try_send(&tx_to_stack, n as usize).is_err() {
                             debug!("Stack receiver dropped");
                             break;
                         }
@@ -1350,6 +1351,27 @@ mod tests {
         let second = slab.take(3);
         assert_eq!(&first[..], b"one");
         assert_eq!(&second[..], b"two");
+    }
+
+    #[test]
+    fn a_full_receive_queue_reuses_the_rejected_slot_without_overwriting_queued_data() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut slab = PacketSlab::default();
+        slab.buffer(3).copy_from_slice(b"one");
+        assert_eq!(slab.try_send(&tx, 3), Ok(true));
+        let slot = slab.buffer(1400).as_ptr();
+        for value in 0..32 {
+            let packet = slab.buffer(1400);
+            assert_eq!(packet.as_ptr(), slot);
+            packet.fill(value);
+            assert_eq!(slab.try_send(&tx, 1400), Ok(false));
+        }
+        assert_eq!(&rx.try_recv().unwrap()[..], b"one");
+        slab.buffer(3).copy_from_slice(b"two");
+        assert_eq!(slab.try_send(&tx, 3), Ok(true));
+        assert_eq!(&rx.try_recv().unwrap()[..], b"two");
+        drop(rx);
+        assert_eq!(slab.try_send(&tx, 3), Err(()));
     }
 
     #[test]

@@ -81,6 +81,9 @@ impl SendQueue {
     pub fn clear(&mut self) {
         self.bytes = VecDeque::new();
     }
+    pub fn has_idle_storage(&self) -> bool {
+        self.bytes.is_empty() && self.bytes.capacity() != 0
+    }
     pub fn release_idle_storage(&mut self) {
         if self.bytes.is_empty() {
             self.clear();

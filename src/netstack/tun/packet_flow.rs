@@ -5,7 +5,7 @@ use bytes::BytesMut;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -76,20 +76,26 @@ impl PacketFlow {
             return Err(());
         }
         let (sender, slab) = input.as_mut().ok_or(())?;
-        match sender.try_send(slab.copy_packet(packet)) {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err(()),
-        }
+        slab.buffer(len).copy_from_slice(packet);
+        slab.try_send(sender, len)
     }
 
     pub(crate) fn receive(&self, timeout: Duration) -> Result<Option<QueuedPacket>, ()> {
+        let mut output = self.output.lock();
         if !self.running.load(Ordering::Acquire) {
             return Err(());
         }
+        if timeout.is_zero() {
+            return match output.as_ref().ok_or(())?.try_recv() {
+                Ok(packet) => Ok(Some(packet)),
+                Err(TryRecvError::Empty) => Ok(None),
+                Err(TryRecvError::Disconnected) => Err(()),
+            };
+        }
         // Lend the receiver to exactly one reader. Never hold the output lock
         // while sleeping, so stop can drop the device's sender and wake us.
-        let receiver = self.output.lock().take().ok_or(())?;
+        let receiver = output.take().ok_or(())?;
+        drop(output);
         let result = receiver.recv_timeout(timeout);
         let mut output = self.output.lock();
         if !self.running.load(Ordering::Acquire) {
@@ -137,6 +143,26 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn polling_drains_queued_replies_before_reporting_disconnect() {
+        let mut device = TunDevice::with_config(TunConfig::default()).unwrap();
+        let id = device.start_packet_flow();
+        let flow = device.packet_flow(id).unwrap();
+        assert!(flow.receive(Duration::ZERO).unwrap().is_none());
+        let tx = device.tx.take().unwrap();
+        for value in [1, 2] {
+            tx.send_owned(vec![value; 20]).unwrap();
+        }
+        drop(tx);
+        for value in [1, 2] {
+            assert_eq!(
+                &*flow.receive(Duration::ZERO).unwrap().unwrap(),
+                &[value; 20]
+            );
+        }
+        assert!(flow.receive(Duration::ZERO).is_err());
     }
 
     #[test]
