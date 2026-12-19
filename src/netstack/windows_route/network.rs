@@ -9,7 +9,7 @@ use windows::Win32::Networking::WinSock::{
 };
 use windows::core::PCWSTR;
 
-pub(super) fn interface_index(name: &str) -> Result<u32, String> {
+pub(crate) fn interface_index(name: &str) -> Result<u32, String> {
     let alias: Vec<_> = name.encode_utf16().chain([0]).collect();
     let mut luid = Ndis::NET_LUID_LH::default();
     let mut index = 0;
@@ -35,10 +35,15 @@ struct Adapter {
 pub(crate) struct Network {
     pub(super) v4: Option<(u32, Ipv4Addr)>,
     pub(super) v6: Option<u32>,
+    pub(super) gateway6: Ipv6Addr,
     pub(crate) dns: Vec<SocketAddr>,
 }
 
 impl Network {
+    pub(crate) fn dual_stack(&self) -> bool {
+        self.v4.is_some() && self.v6.is_some()
+    }
+
     pub(crate) fn supports(&self, address: IpAddr) -> bool {
         !address.is_unspecified()
             && !address.is_multicast()
@@ -50,9 +55,16 @@ impl Network {
     }
 
     pub(crate) fn snapshot(tun: &str) -> Result<Self, String> {
+        Self::snapshot_for(tun, None)
+    }
+
+    pub(crate) fn snapshot_for(tun: &str, egress: Option<&str>) -> Result<Self, String> {
+        let egress = egress.map(str::to_owned);
         static BUSY: AtomicBool = AtomicBool::new(false);
         let name = tun.to_owned();
-        Self::discover(&BUSY, Duration::from_secs(3), move || read_network(&name))
+        Self::discover(&BUSY, Duration::from_secs(3), move || {
+            read_network(&name, egress.as_deref())
+        })
     }
 
     fn discover(
@@ -175,8 +187,12 @@ fn adapters(tun: &str) -> Result<Vec<Adapter>, String> {
     Err("Windows adapter list changed repeatedly during startup".into())
 }
 
-fn read_network(tun: &str) -> Result<Network, String> {
-    let adapters = adapters(tun)?;
+fn read_network(tun: &str, egress: Option<&str>) -> Result<Network, String> {
+    let mut adapters = adapters(tun)?;
+    if let Some(alias) = egress {
+        let index = interface_index(alias)?;
+        adapters.retain(|adapter| adapter.indices.contains(&index));
+    }
     struct Table(*mut ip::MIB_IPFORWARD_TABLE2);
     impl Drop for Table {
         fn drop(&mut self) {
@@ -205,6 +221,7 @@ fn select(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Result<Netwo
     let mut costs = [u64::MAX; 2];
     let mut selected = [None; 2];
     let mut gateway = Ipv4Addr::UNSPECIFIED;
+    let mut gateway6 = Ipv6Addr::UNSPECIFIED;
     for row in rows {
         if row.DestinationPrefix.PrefixLength != 0
             || row.Loopback != 0
@@ -236,6 +253,12 @@ fn select(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Result<Netwo
             }
             gateway =
                 Ipv4Addr::from(unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes());
+        } else {
+            // SAFETY: check the address family before reading the next-hop union.
+            if unsafe { row.NextHop.si_family } != AF_INET6 {
+                continue;
+            }
+            gateway6 = Ipv6Addr::from(unsafe { row.NextHop.Ipv6.sin6_addr.u.Byte });
         }
         costs[family] = cost;
         selected[family] = Some(adapter);
@@ -246,6 +269,7 @@ fn select(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Result<Netwo
     let mut network = Network {
         v4: selected[0].map(|a| (a.indices[0], gateway)),
         v6: selected[1].map(|a| a.indices[1]),
+        gateway6,
         dns: Vec::new(),
     };
     for (family, adapter) in selected.into_iter().enumerate() {
@@ -283,7 +307,16 @@ mod tests {
             ..Default::default()
         };
         gateway.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 0, 2, 1]);
-        row.NextHop.Ipv4 = gateway;
+        if ipv6 {
+            let mut hop = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                ..Default::default()
+            };
+            hop.sin6_addr.u.Byte = "fe80::1".parse::<Ipv6Addr>().unwrap().octets();
+            row.NextHop.Ipv6 = hop;
+        } else {
+            row.NextHop.Ipv4 = gateway;
+        }
         row
     }
 
@@ -322,6 +355,7 @@ mod tests {
         let network = select(&adapters, &rows).unwrap();
         assert_eq!(network.v4, Some((7, Ipv4Addr::new(192, 0, 2, 1))));
         assert_eq!(network.v6, Some(10));
+        assert_eq!(network.gateway6, "fe80::1".parse::<Ipv6Addr>().unwrap());
         let scoped = "[fe80::1%10]:53".parse().unwrap();
         assert_eq!(network.dns, [v4, v6, scoped]);
         let only_v6 = select(&adapters, &rows[3..]).unwrap();

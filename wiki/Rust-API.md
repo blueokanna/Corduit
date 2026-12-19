@@ -21,6 +21,8 @@ fn main() -> Result<(), String> {
 
 内存中的 JSON 或 YAML 使用 `start_proxy_from_yaml` 和 `reload_config_from_yaml`。TOML 使用 `start_proxy_from_toml` 和 `reload_config_from_toml`。文件入口还支持 `.rbin`。单份输入上限为 16 MiB，重载时需传入完整配置。
 
+直接嵌入 `engine::Corduit` 时，`new` 和成功的 `reload` 会发布进程级解析器。`stop()` 成功返回前会停止本实例的 DNS 监听器，并等待当前解析器的快照线程完成最后一次保存。再次 `start()` 会按原配置重建解析器，首次查询时加载仍有效的缓存。旧实例的 `stop()` 或析构不会清除后续实例发布的解析器。多个实例仍共享进程级 DNS 策略，要求独立策略的实例应分进程运行。需要确认写入结果时，在停机前调用 `api::persist_dns_cache()` 或 `EngineResolver::persist_cache()`。
+
 ## ArcadiaPlus
 
 仍依赖 Corduit `0.4.5` 的宿主需要切换到包含以下接口的构建，重新链接应用与扩展，并使用同一版本的 [C 头文件](../include/corduit_vpn.h)。ArcadiaPlus 的发布包需单独集成和验收。
@@ -30,7 +32,11 @@ fn main() -> Result<(), String> {
 3. Linux 原生接管需要可用的 `/dev/net/tun`、`iproute2` 和网络管理权限。macOS 原生接管使用 `utun`，需要配置接口和系统路由的权限。调用 `api::enable_tun_mode_with_mode`，参数为 `global`、`rule` 或 `direct`。检查调用结果、`TunStatus.enabled` 和 `TunStatus.error`。接管失败时保留诊断，不能把普通系统代理标记为全局 TUN。
 4. 宿主监测默认路由和网络切换。切换时调用 `api::disable_tun_mode`，确认已停用且没有清理错误，再按新网络重新启用。退出前先撤销接管，再调用 `api::stop_proxy`。若清理失败，保留运行时并重试撤销，避免丢失待清理的路由记录。
 
+桌面进程可在配置中设置 `tun.enable: true`，直接调用 `start_proxy_from_*`，或先调用 `initialize_corduit` 再调用 `start_corduit`。接管采用 `general.mode`，失败时尝试撤销路由并停止入站。`tun.enable` 发生变化时必须重新启动。手动调用 `enable_tun_mode_with_mode` 时仍需检查 `TunStatus.error`。低层 `engine::Corduit::start()` 只启动引擎服务。
+
 ### Apple Packet Tunnel
+
+[Swift 扩展与签名流程](Apple-Packet-Tunnel.md) 配套使用 [C 头文件](../include/corduit_vpn.h)。扩展进程调用 `corduit_init()` 后，将 Keychain 中读取的 YAML 或 JSON 字节传给 `corduit_packet_flow_start_proxy`。该入口在内存中关闭桌面自动接管，保留 DNS 策略。路由、排除前缀和 MTU 由宿主配置。
 
 iOS 需要签名的 `NEPacketTunnelProvider` 扩展、匹配的 Network Extension entitlement 和用户授权。应用壳负责管理 VPN 配置。扩展进程负责启动本地入站，通过 `setTunnelNetworkSettings` 配置双栈地址、路由、DNS、MTU 与出站豁免，并持续驱动 `NEPacketTunnelFlow`。macOS 采用扩展时也走这条路径，避免同时启用原生路由接管。
 
@@ -120,6 +126,8 @@ let batch = api::test_proxies_latency(vec![("a.com".into(), 443), ("b.com".into(
 ```
 
 ## 规则与 DNS 查询
+
+`api::persist_dns_cache()` 与 `EngineResolver::persist_cache()` 同步保存主解析器与独立回退解析器的缓存，返回已保存的条目总数。未配置持久化或保存失败时返回错误。已配置但尚未初始化时返回 0，不会触发查询。独立 DNS 监听器持有自己的维护线程。
 
 ```rust,no_run
 let rules = api::get_rules()?;                  // Vec<RuleDto>

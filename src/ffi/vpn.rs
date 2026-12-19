@@ -2,6 +2,30 @@
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use crate::api::unix_tun;
 
+/// Start only the proxy in an extension process that exclusively owns the engine.
+///
+/// # Safety
+/// `profile` must remain readable for `len` bytes until this call returns.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn corduit_packet_flow_start_proxy(profile: *const u8, len: usize) -> i32 {
+    if profile.is_null() || len == 0 || len > crate::engine::Config::MAX_PROFILE_BYTES {
+        return -1;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: The caller lends a bounded profile for this synchronous call.
+        let bytes = unsafe { std::slice::from_raw_parts(profile, len) };
+        if std::str::from_utf8(bytes)
+            .is_ok_and(|text| crate::api::start_packet_flow_proxy(text).is_ok())
+        {
+            0
+        } else {
+            -1
+        }
+    })
+    .unwrap_or(-1)
+}
+
 /// Start a Network Extension packet flow after the local inbound is ready.
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 #[unsafe(no_mangle)]

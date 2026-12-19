@@ -423,6 +423,11 @@ impl ClientDnsSettings {
         Ok(self)
     }
 
+    /// Whether this policy intercepts UDP queries to the given DNS server.
+    pub fn intercepts_udp(&self, dst: std::net::SocketAddr) -> bool {
+        self.interception.matches(Transport::Udp, dst)
+    }
+
     /// Whether `AAAA` queries are answered.
     pub fn with_ipv6(mut self, ipv6: bool) -> Self {
         self.ipv6 = ipv6;
@@ -672,10 +677,17 @@ impl DnsHandler {
             return Ok(DnsVerdict::Forward);
         }
         let want_v6 = query.qtype == DnsQueryType::AAAA;
-        let bytes = if !supported {
-            request.answer(Rcode::NOTIMP, &[], 0)?
-        } else if request.unsupported_edns() {
+        let bytes = if request.unsupported_edns() {
             request.answer(Rcode::BADVERS, &[], 0)?
+        } else if !supported {
+            if query.qclass == RrClass::IN.to_u16()
+                && self.policy.interception.native()
+                && let Some(engine) = resolver()
+            {
+                request.native_record(&engine)?
+            } else {
+                request.answer(Rcode::NOTIMP, &[], 0)?
+            }
         } else if query.domain.is_empty() || (want_v6 && !self.policy.ipv6) {
             request.answer(Rcode::NOERROR, &[], 0)?
         } else if let Some(addresses) = self.policy.hosts.lookup(request.name()) {
@@ -1238,9 +1250,12 @@ mod tests {
                         RData::A(Ipv4Addr::new(192, 0, 2, 9))
                     );
                 }
-                let DnsVerdict::Answer { bytes, .. } = handler
-                    .handle_query_for(&query_bytes(2, "test.example", 65), transport)
-                    .unwrap()
+                let mut unsupported = query_bytes(2, "test.example", 65);
+                if native {
+                    *unsupported.last_mut().unwrap() = 3; // Non-IN remains local even with a live engine.
+                }
+                let DnsVerdict::Answer { bytes, .. } =
+                    handler.handle_query_for(&unsupported, transport).unwrap()
                 else {
                     panic!("explicitly intercepted DNS must stay local")
                 };

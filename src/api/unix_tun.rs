@@ -108,7 +108,19 @@ pub(super) fn default_config() -> TunConfig {
     }
 }
 
-pub(super) fn start(mode: i32, config: TunConfig) -> Result<()> {
+pub(super) fn start(mode: i32, mut config: TunConfig) -> Result<()> {
+    let settings = with_instance(|engine| Ok(engine.config().general.tun.clone()))?;
+    if let Some(mtu) = settings.mtu {
+        config.mtu = mtu;
+    }
+    if let Some(name) = settings.device {
+        if config.name != default_config().name && config.name != name {
+            return Err(CorduitError::Config(
+                "TUN device conflicts with profile".into(),
+            ));
+        }
+        config.name = name;
+    }
     #[cfg(target_os = "ios")]
     if crate::netstack::get_ios_vpn_fd() < 0 {
         return Err(CorduitError::Config(
@@ -177,7 +189,7 @@ fn launch(
     config: TunConfig,
     open: impl FnOnce(&mut TunDevice) -> crate::netstack::Result<()>,
 ) -> Result<()> {
-    let (proxy, credentials, dns) = with_instance(|engine| {
+    let (proxy, credentials, dns, settings) = with_instance(|engine| {
         if !engine.is_running()? {
             return Err(CorduitError::Network("Proxy service is stopped".into()));
         }
@@ -199,10 +211,24 @@ fn launch(
             tun_proxy_addr(config)?,
             tun_proxy_credentials(config),
             client_dns_settings(config)?,
+            config.general.tun.clone(),
         ))
     })?;
     crate::netstack::solidtcp::stack::verify_socks_inbound(proxy, credentials.as_ref())
         .map_err(network_error)?;
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    settings.validate_host(config.mtu)?;
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    let options = crate::netstack::route::DesktopRouteOptions {
+        auto_route: settings.auto_route,
+        strict_route: settings.strict_route,
+        auto_detect_interface: settings.auto_detect_interface,
+        interface: settings.interface.clone(),
+        route_exclude_address: settings.exclusions()?,
+    };
     let mut device = TunDevice::with_config(config).map_err(network_error)?;
     stop(false)?;
     open(&mut device).map_err(network_error)?;
@@ -233,9 +259,11 @@ fn launch(
         manager.attach(native).map_err(network_error)?;
         Some(manager)
     } else {
+        #[cfg(target_os = "macos")]
+        settings.validate_host(device.config().mtu)?;
         None
     };
-    let address = device.config().address;
+
     let worker = Arc::clone(&processor);
     let mut state = RUNTIME.lock();
     let task = std::thread::Builder::new()
@@ -292,19 +320,24 @@ fn launch(
         error: None,
     };
     crate::engine::set_runtime_proxy_mode(mode);
-    let result = state
-        .routes
-        .as_mut()
-        .map_or(Ok(()), |manager| {
-            manager.setup_routes(address).map_err(network_error)
-        })
-        .and_then(|()| {
-            if state.healthy() {
-                Ok(())
-            } else {
-                Err(network_error("TUN worker exited during startup"))
-            }
-        });
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    let installed = state.routes.as_mut().map_or(Ok(()), |manager| {
+        manager
+            .setup_desktop_routes(&options)
+            .map_err(network_error)
+    });
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    let installed: Result<()> = Ok(());
+    let result = installed.and_then(|()| {
+        if state.healthy() {
+            Ok(())
+        } else {
+            Err(network_error("TUN worker exited during startup"))
+        }
+    });
     if let Err(error) = result {
         if let Err(rollback) = state.restore_routes() {
             let cause = format!("{error}, route cleanup requires retry: {rollback}");

@@ -217,14 +217,6 @@ fn desktop_route_options() {
         auto_route: false,
         auto_detect_interface: false,
         interface: Some("testtun".into()),
-        route_exclude_address: [
-            "192.168.0.0/16",
-            "fd00::/8",
-            "198.51.100.0/24",
-            "192.168.12.34/24",
-        ]
-        .map(|net| net.parse().unwrap())
-        .into(),
         ..Default::default()
     };
     assert!(manager.setup_desktop_routes(&options).is_err());
@@ -240,6 +232,14 @@ fn desktop_route_options() {
     options.auto_detect_interface = true;
     options.auto_route = true;
     options.strict_route = true;
+    options.route_exclude_address = [
+        "192.168.0.0/16",
+        "fd00::/8",
+        "198.51.100.0/24",
+        "192.168.12.0/24",
+    ]
+    .map(|net| net.parse().unwrap())
+    .into();
     ip("-6 route add 8000::/1 dev testwan6 metric 1");
     assert!(manager.setup_desktop_routes(&options).is_err());
     assert!(ip("-6 route show exact 8000::/1").contains("dev testwan6"));
@@ -303,6 +303,8 @@ fn global_capture_and_teardown() {
         check_route(targets[0], "testwan", false);
         check_route(targets[1], "testwan6", false);
         assert!(!ip("-o link show").contains("corduit0"));
+        assert!(ip("route show exact 192.168.0.0/16").is_empty());
+        assert!(ip("-6 route show exact fd00::/8").is_empty());
     };
     check_restored();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -313,7 +315,8 @@ fn global_capture_and_teardown() {
         .unwrap()
         .port();
     api::start_proxy_from_yaml(format!(r#"{{
-        "general":{{"mode":"rule","ipv6":true,"socks_port":{port}}},
+        "general":{{"mode":"rule","ipv6":true,"socks_port":{port},
+            "tun":{{"strict-route":true,"route-exclude-address":["192.168.0.0/16","fd00::/8"]}}}},
         "dns":{{"enable":false,"hosts":{{"tun.test":"192.0.2.99"}}}},
         "inbounds":[{{"type":"socks5","tag":"local","listen":"127.0.0.1","port":{port}}}],
         "outbounds":[{{"type":"direct","tag":"DIRECT"}},{{"type":"socks5","tag":"GLOBAL","server":"127.0.0.1","port":{peer}}}],
@@ -333,6 +336,8 @@ fn global_capture_and_teardown() {
     assert_eq!(status.mtu, Some(1400));
     assert_eq!(api::get_proxy_mode().unwrap(), 1);
     check_route("192.0.2.3".parse().unwrap(), "testwan", true);
+    check_route("192.168.3.2".parse().unwrap(), "testwan", true);
+    check_route("fdff:abcd::99".parse().unwrap(), "testwan6", true);
     for (peer, expected) in [
         ("[::ffff:203.0.113.9]:443", Some(b"testwan".as_slice())),
         ("[::ffff:127.0.0.1]:443", None),

@@ -29,6 +29,7 @@ impl ConfigValidator {
 
     /// Validate general configuration
     pub(super) fn validate_general(general: &GeneralConfig) -> Result<()> {
+        general.tun.validate()?;
         for (label, port) in [
             ("socks_port", general.socks_port),
             ("mixed_port", general.mixed_port),
@@ -99,7 +100,9 @@ impl ConfigValidator {
                 has_bootstrap |= !policy && upstream.is_literal();
                 let tunnel = upstream.protocol() == crate::dns::UpstreamProtocol::Masque;
                 if tunneled.replace(tunnel).is_some_and(|old| old != tunnel) {
-                    return Err(Error::config(format!("dns.{label}[{index}]: MASQUE cannot share a group with direct DNS")));
+                    return Err(Error::config(format!(
+                        "dns.{label}[{index}]: MASQUE cannot share a group with direct DNS"
+                    )));
                 }
             }
             Ok(tunneled.unwrap_or(false))
@@ -108,7 +111,9 @@ impl ConfigValidator {
         let fallback_tunneled = check_group("fallback", &dns.fallback, false)?;
         check_group("default-nameserver", &dns.default_nameserver, false)?;
         if tunneled && !dns.fallback.is_empty() && !fallback_tunneled {
-            return Err(Error::config("dns.fallback must use MASQUE with a MASQUE default group"));
+            return Err(Error::config(
+                "dns.fallback must use MASQUE with a MASQUE default group",
+            ));
         }
 
         for (suffix, servers) in &dns.nameserver_policy {
@@ -127,12 +132,20 @@ impl ConfigValidator {
             check_group(&format!("nameserver-policy['{suffix}']"), servers, true)?;
         }
         if dns.dnssec && needs_bootstrap && !has_bootstrap {
-            return Err(Error::config("dns.dnssec requires a literal bootstrap server for named upstreams"));
+            return Err(Error::config(
+                "dns.dnssec requires a literal bootstrap server for named upstreams",
+            ));
         }
-        if (dns.dnssec || dns.persist.is_some()) && dns.nameservers.is_empty() && dns.nameserver_policy.is_empty() {
-            return Err(Error::config("DNSSEC and persistence require at least one forwarding group"));
+        if (dns.dnssec || dns.persist.is_some())
+            && dns.nameservers.is_empty()
+            && dns.nameserver_policy.is_empty()
+        {
+            return Err(Error::config(
+                "DNSSEC and persistence require at least one forwarding group",
+            ));
         }
-        crate::dns::engine_resolver::trust_anchors(dns.dnssec, dns.dnssec_trust_anchors.as_deref()).map_err(Error::config)?;
+        crate::dns::engine_resolver::trust_anchors(dns.dnssec, dns.dnssec_trust_anchors.as_deref())
+            .map_err(Error::config)?;
         if let Some(cache) = &dns.persist {
             cache.validate().map_err(Error::config)?;
         }

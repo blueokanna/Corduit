@@ -4,9 +4,10 @@
 //! It adds/removes routes to redirect traffic through the TUN interface.
 
 mod network;
-pub(crate) use network::Network;
+pub(crate) use network::{Network, interface_index};
 
-use std::net::Ipv4Addr;
+use ipnet::IpNet;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 use tracing::{error, info, warn};
 
@@ -50,7 +51,7 @@ pub struct WindowsRouteManager {
     routes_active: bool,
     /// Routes owned by this manager, in creation order.
     added_routes: Vec<WindowsRouteEntry>,
-    ipv6_routes: Vec<(String, u32)>,
+    ipv6_routes: Vec<(String, u32, Ipv6Addr)>,
 }
 
 struct WindowsRouteEntry {
@@ -58,6 +59,12 @@ struct WindowsRouteEntry {
     mask: String,
     gateway: String,
     interface_index: u32,
+}
+
+fn excluded_half(exclusions: &[IpNet], start: std::net::IpAddr) -> bool {
+    exclusions
+        .iter()
+        .any(|net| net.prefix_len() <= 1 && net.contains(&start))
 }
 
 impl WindowsRouteManager {
@@ -86,13 +93,15 @@ impl WindowsRouteManager {
         }
 
         let network = Network::snapshot(&self.interface_name)?;
-        self.enable_with_network(excluded_ips, &network)
+        self.enable_with_network(excluded_ips, &network, true, &[])
     }
 
     pub(crate) fn enable_with_network(
         &mut self,
         excluded_ips: &[Ipv4Addr],
         network: &Network,
+        auto_route: bool,
+        exclusions: &[IpNet],
     ) -> Result<(), String> {
         let tun = self.get_interface_index()?;
         self.original_interface = network.v4.map(|(index, _)| index);
@@ -106,22 +115,54 @@ impl WindowsRouteManager {
         crate::common::socket::set_outbound_interfaces(self.original_interface, network.v6);
         self.routes_active = true;
         let mut install = || -> Result<(), String> {
+            if !auto_route {
+                return Ok(());
+            }
+            let prefixes = IpNet::aggregate(
+                &exclusions
+                    .iter()
+                    .copied()
+                    .chain(
+                        excluded_ips
+                            .iter()
+                            .copied()
+                            .map(|ip| IpNet::from(std::net::IpAddr::V4(ip))),
+                    )
+                    .collect::<Vec<_>>(),
+            );
             if let Some((index, gateway)) = network.v4 {
-                let gateway = gateway.to_string();
-                for address in excluded_ips {
-                    self.add_managed_route(
-                        &address.to_string(),
-                        "255.255.255.255",
-                        &gateway,
-                        index,
-                    )?;
+                for net in &prefixes {
+                    if let IpNet::V4(prefix) = net
+                        && prefix.prefix_len() > 1
+                    {
+                        self.add_managed_route(
+                            &prefix.network().to_string(),
+                            &prefix.netmask().to_string(),
+                            &gateway.to_string(),
+                            index,
+                        )?;
+                    }
                 }
-                for prefix in ["0.0.0.0", "128.0.0.0"] {
-                    self.add_managed_route(prefix, "128.0.0.0", &self.gateway.to_string(), tun)?;
+                for prefix in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(128, 0, 0, 0)] {
+                    if !excluded_half(&prefixes, prefix.into()) {
+                        self.add_managed_route(
+                            &prefix.to_string(),
+                            "128.0.0.0",
+                            &self.gateway.to_string(),
+                            tun,
+                        )?;
+                    }
                 }
             }
-            if network.v6.is_some() {
-                self.enable_ipv6_routes(tun)?;
+            if let Some(index) = network.v6 {
+                for net in &prefixes {
+                    if let IpNet::V6(prefix) = net
+                        && prefix.prefix_len() > 1
+                    {
+                        self.add_ipv6_route(&prefix.to_string(), index, network.gateway6)?;
+                    }
+                }
+                self.enable_ipv6_routes(tun, &prefixes)?;
             }
             Ok(())
         };
@@ -131,7 +172,7 @@ impl WindowsRouteManager {
         })
     }
 
-    fn enable_ipv6_routes(&mut self, interface: u32) -> Result<(), String> {
+    fn enable_ipv6_routes(&mut self, interface: u32, exclusions: &[IpNet]) -> Result<(), String> {
         // Reusing an existing adapter is supported; only add the owned address
         // when absent. Numeric interface indices avoid shell quoting ambiguity.
         let script = format!(
@@ -147,30 +188,42 @@ impl WindowsRouteManager {
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
-        for prefix in ["::/1", "8000::/1"] {
-            let output = Command::new("netsh")
-                .args([
-                    "interface",
-                    "ipv6",
-                    "add",
-                    "route",
-                    &format!("prefix={prefix}"),
-                    &format!("interface={interface}"),
-                    "nexthop=::",
-                    "metric=1",
-                    "store=active",
-                ])
-                .output()
-                .map_err(|error| format!("Cannot add IPv6 capture route: {error}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "Cannot add IPv6 route {prefix}: {} {}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ));
+        for ip in [Ipv6Addr::UNSPECIFIED, Ipv6Addr::from(1u128 << 127)] {
+            if !excluded_half(exclusions, ip.into()) {
+                self.add_ipv6_route(&format!("{ip}/1"), interface, Ipv6Addr::UNSPECIFIED)?;
             }
-            self.ipv6_routes.push((prefix.into(), interface));
         }
+        Ok(())
+    }
+
+    fn add_ipv6_route(
+        &mut self,
+        prefix: &str,
+        interface: u32,
+        gateway: Ipv6Addr,
+    ) -> Result<(), String> {
+        let output = Command::new("netsh")
+            .args([
+                "interface",
+                "ipv6",
+                "add",
+                "route",
+                &format!("prefix={prefix}"),
+                &format!("interface={interface}"),
+                &format!("nexthop={gateway}"),
+                "metric=1",
+                "store=active",
+            ])
+            .output()
+            .map_err(|error| format!("Cannot add IPv6 capture route: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Cannot add IPv6 route {prefix}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        self.ipv6_routes.push((prefix.into(), interface, gateway));
         Ok(())
     }
 
@@ -184,7 +237,8 @@ impl WindowsRouteManager {
         info!("Disabling global mode routes");
 
         let mut failed_v6 = Vec::new();
-        for (prefix, interface) in std::mem::take(&mut self.ipv6_routes).into_iter().rev() {
+        for (prefix, interface, gateway) in std::mem::take(&mut self.ipv6_routes).into_iter().rev()
+        {
             let output = Command::new("netsh")
                 .args([
                     "interface",
@@ -193,12 +247,12 @@ impl WindowsRouteManager {
                     "route",
                     &format!("prefix={prefix}"),
                     &format!("interface={interface}"),
-                    "nexthop=::",
+                    &format!("nexthop={gateway}"),
                     "store=active",
                 ])
                 .output();
             if !output.is_ok_and(|output| output.status.success()) {
-                failed_v6.push((prefix, interface));
+                failed_v6.push((prefix, interface, gateway));
             }
         }
         failed_v6.reverse();
@@ -417,6 +471,22 @@ pub fn flush_dns_cache() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusions_only_suppress_fully_covered_capture_routes() {
+        let exclusions = ["128.0.0.0/1", "0.0.0.0/2", "fd00::/8"].map(|s| s.parse().unwrap());
+        assert!(excluded_half(
+            &exclusions,
+            Ipv4Addr::new(128, 0, 0, 0).into()
+        ));
+        assert!(!excluded_half(&exclusions, Ipv4Addr::UNSPECIFIED.into()));
+        let all_v6 = ["::/0".parse().unwrap()];
+        for v6 in [Ipv6Addr::UNSPECIFIED, Ipv6Addr::from(1u128 << 127)] {
+            assert!(!excluded_half(&exclusions, v6.into()));
+            assert!(excluded_half(&all_v6, v6.into()));
+        }
+        assert!(!excluded_half(&all_v6, Ipv4Addr::UNSPECIFIED.into()));
+    }
 
     #[test]
     fn test_route_manager_creation() {

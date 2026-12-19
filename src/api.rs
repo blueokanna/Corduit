@@ -153,15 +153,14 @@ fn with_instance_legacy<T>(
 /// only in the shape of the JSON they were handed, so the replacement itself
 /// lives here. The previous instance must stop before the new one binds the
 /// same ports, hence the pause.
-fn install_instance(core_config: Config, providers: ProfileProviders) -> Result<()> {
-    let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
+fn install_instance_locked(core_config: Config, providers: ProfileProviders) -> Result<()> {
     if tun_attached() {
         return Err(CorduitError::Config(
             "Stop TUN before replacing the engine or use configuration reload".into(),
         ));
     }
     let mut instance = CORDUIT_INSTANCE.write();
-    let corduit = crate::engine::Corduit::new_with_providers(
+    let corduit = crate::engine::Corduit::prepare_with_providers(
         core_config,
         providers.rule_providers,
         providers.proxy_providers,
@@ -174,6 +173,8 @@ fn install_instance(core_config: Config, providers: ProfileProviders) -> Result<
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    // A failed Geo resource check must leave the running resolver and its writers intact.
+    corduit.apply_network_settings();
     *instance = Some(corduit);
     Ok(())
 }
@@ -186,9 +187,7 @@ fn reload_with(core_config: Config, providers: ProfileProviders) -> Result<()> {
     let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
     let attached = tun_attached();
     with_instance_mut(|corduit| {
-        if attached {
-            validate_tun_reload(corduit.config(), &core_config)?;
-        }
+        validate_tun_transition(corduit.config(), &core_config, attached)?;
         corduit
             .reload_with_providers(
                 core_config,
@@ -219,9 +218,7 @@ fn reload_dashboard_for(
     if let Some(engine) = instance.as_mut()
         && std::sync::Arc::ptr_eq(manager, &engine.proxy_manager())
     {
-        if attached() {
-            validate_tun_reload(engine.config(), &config)?;
-        }
+        validate_tun_transition(engine.config(), &config, attached())?;
         return engine.reload(config).map_err(CorduitError::from);
     }
     drop(instance);
@@ -262,9 +259,30 @@ fn apply_profile(
     if reload {
         reload_with(profile.config, providers)
     } else {
-        install_instance(profile.config, providers).and_then(|()| start_corduit())
+        let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
+        install_instance_locked(profile.config, providers).and_then(|()| start_corduit_locked())
     }
     .map_err(|e| e.to_string())
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn start_packet_flow_proxy(text: &str) -> Result<()> {
+    let mut profile = Config::import_text(text)?;
+    // Network Extension owns capture. Keep the checked profile and all provider declarations.
+    profile.config.general.tun.enable = false;
+    tun_proxy_addr(&profile.config)?;
+    let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
+    if CORDUIT_INSTANCE.read().is_some() {
+        return Err(CorduitError::Config("Proxy already initialized".into()));
+    }
+    install_instance_locked(
+        profile.config,
+        ProfileProviders {
+            rule_providers: profile.rule_providers,
+            proxy_providers: profile.proxy_providers,
+        },
+    )?;
+    start_corduit_locked()
 }
 
 /// Validate a native or Clash-shaped JSON or YAML profile before startup.
@@ -552,6 +570,12 @@ pub fn get_dns_config() -> std::result::Result<DnsConfigDto, String> {
     })
 }
 
+/// Flush initialized engine resolver caches without starting a lookup.
+pub fn persist_dns_cache() -> std::result::Result<usize, String> {
+    let engine = crate::dns::engine_resolver::resolver().ok_or("DNS resolver is not configured")?;
+    engine.persist_cache().map_err(|e| e.to_string())
+}
+
 /// Snapshot the live engine resolver without initiating a lookup.
 pub fn get_dns_stats() -> DnsStatsDto {
     let engine = crate::dns::engine_resolver::resolver();
@@ -590,9 +614,12 @@ fn client_dns_settings(config: &Config) -> Result<crate::netstack::solidtcp::Cli
     let settings =
         ClientDnsSettings::from_parts(mode, &dns.fake_ip_range, &dns.fake_ip_filter, &hosts)
             .map_err(CorduitError::Config)?;
-    Ok(settings
+    let tun = &config.general.tun;
+    settings
         .with_ipv6(config.general.ipv6)
-        .with_fake_ip_ttl(dns.fake_ip_ttl))
+        .with_fake_ip_ttl(dns.fake_ip_ttl)
+        .with_interception(&tun.dns_mode, &tun.dns_hijack)
+        .map_err(CorduitError::Config)
 }
 
 /// The credentials the TUN stack must present to the engine's own SOCKS5
@@ -714,15 +741,39 @@ pub fn start_tun_mode(
             .parse()
             .map_err(|e| format!("Invalid TUN netmask: {}", e))?;
 
+        let resolver = std::net::Ipv4Addr::new(198, 18, 0, 2);
+        let (mtu, assign_dns) = with_instance_or((None, true), |engine| {
+            let config = engine.config();
+            let settings = &config.general.tun;
+            if settings
+                .device
+                .as_ref()
+                .is_some_and(|name| name != &tun_name)
+            {
+                return Err(CorduitError::Config(
+                    "TUN device conflicts with profile".into(),
+                ));
+            }
+            Ok((
+                settings.mtu,
+                settings.auto_route
+                    && client_dns_settings(config)?.intercepts_udp((resolver, 53).into()),
+            ))
+        })
+        .map_err(|e| e.to_string())?;
         crate::netstack::ensure_wintun()
             .map_err(|e| format!("Failed to load wintun.dll: {}", e))?;
         let config = TunConfig {
             name: tun_name,
             address,
             netmask,
-            mtu: crate::netstack::tun::DEFAULT_TUN_MTU,
+            mtu: mtu.unwrap_or(crate::netstack::tun::DEFAULT_TUN_MTU),
             gateway: Some(address),
-            dns: vec![std::net::Ipv4Addr::new(198, 18, 0, 2)],
+            dns: if assign_dns {
+                vec![resolver]
+            } else {
+                Vec::new()
+            },
         };
 
         let mut tun = TunDevice::with_config(config)
@@ -780,33 +831,70 @@ pub fn initialize_corduit(config_json: String) -> Result<()> {
     tracing::info!("Initializing corduit...");
 
     let (core_config, providers) = parse_ffi_profile(&config_json)?;
-    install_instance(core_config, providers)?;
+    let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
+    install_instance_locked(core_config, providers)?;
 
     tracing::info!("Corduit initialized successfully");
     Ok(())
 }
 
 pub fn start_corduit() -> Result<()> {
-    tracing::info!("Starting Corduit proxy server...");
+    let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
+    start_corduit_locked()
+}
 
-    with_instance(|corduit| corduit.start().map_err(CorduitError::from))?;
-    tracing::info!("Corduit proxy server started successfully");
-
-    // The dashboard API starts after the engine and outside the read guard: it
-    // reads the loaded configuration itself, and taking a second read lock
-    // while holding one can deadlock against a queued writer.
-    start_external_controller_from_config().map_err(CorduitError::Internal)?;
-
+fn start_corduit_locked() -> Result<()> {
+    let capture = with_instance(|corduit| {
+        if corduit.is_running()? {
+            return Err(CorduitError::Config(
+                "Proxy service is already running".into(),
+            ));
+        }
+        let general = &corduit.config().general;
+        if general.tun.enable
+            && !cfg!(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", not(target_env = "ohos"))
+            ))
+        {
+            return Err(CorduitError::Config(
+                "tun.enable requires native desktop routing. Use the host VPN API on mobile".into(),
+            ));
+        }
+        Ok(general.tun.enable.then(|| general.mode.as_str().to_owned()))
+    })?;
+    // Release the instance guard before TUN and the controller read the profile again.
+    let startup = || -> Result<()> {
+        with_instance(|corduit| corduit.start().map_err(CorduitError::from))?;
+        if let Some(mode) = capture {
+            let status = enable_tun_mode_locked(mode)?;
+            if !status.enabled || status.error.is_some() {
+                return Err(CorduitError::Routing(
+                    status.error.unwrap_or_else(|| "TUN startup failed".into()),
+                ));
+            }
+        }
+        start_external_controller_from_config().map_err(CorduitError::Internal)
+    };
+    if let Err(error) = startup() {
+        if let Err(rollback) = stop_corduit_locked() {
+            return Err(CorduitError::Routing(format!(
+                "{error}, rollback failed: {rollback}"
+            )));
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
 pub fn stop_corduit() -> Result<()> {
-    tracing::info!("Stopping Corduit proxy server...");
+    let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
+    stop_corduit_locked()
+}
 
-    // The dashboard API goes first: an in-flight request should fail against a
-    // closed listener rather than hang on an engine that is going away.
+fn stop_corduit_locked() -> Result<()> {
     let _ = stop_external_controller();
-    let _guard = crate::TUN_LIFECYCLE_LOCK.lock();
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
     unix_tun::stop(true)?;
     #[cfg(windows)]
@@ -836,7 +924,6 @@ pub fn stop_corduit() -> Result<()> {
 
     std::thread::sleep(std::time::Duration::from_millis(500));
     *CORDUIT_INSTANCE.write() = None;
-    crate::dns::engine_resolver::clear();
 
     tracing::info!("Corduit proxy server stopped successfully");
     Ok(())
@@ -1465,6 +1552,7 @@ fn parse_ffi_profile(input: &str) -> Result<(Config, ProfileProviders)> {
 fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
     use crate::engine::config::*;
     let general = GeneralConfig {
+        tun: ffi_config.general.tun,
         socks_port: ffi_config.general.socks_port,
         mixed_port: ffi_config.general.mixed_port,
         authentication: ffi_config.general.authentication.map(|auths| {
@@ -1662,6 +1750,18 @@ fn windows_route_hosts(config: &Config) -> std::collections::BTreeSet<&str> {
         .collect()
 }
 
+fn validate_tun_transition(current: &Config, new: &Config, attached: bool) -> Result<()> {
+    if current.general.tun.enable != new.general.tun.enable {
+        return Err(CorduitError::Config(
+            "Changing tun.enable requires a restart".into(),
+        ));
+    }
+    if attached {
+        validate_tun_reload(current, new)?;
+    }
+    Ok(())
+}
+
 fn validate_tun_reload(current: &Config, new: &Config) -> Result<()> {
     #[cfg(windows)]
     {
@@ -1688,6 +1788,7 @@ fn validate_tun_reload(current: &Config, new: &Config) -> Result<()> {
     }
     if tun_proxy_addr(current)? != tun_proxy_addr(new)?
         || credentials(current) != credentials(new)
+        || current.general.tun != new.general.tun
         || current.general.ipv6 != new.general.ipv6
         || current.dns.enhanced_mode != new.dns.enhanced_mode
         || current.dns.fake_ip_range != new.dns.fake_ip_range
@@ -1697,7 +1798,7 @@ fn validate_tun_reload(current: &Config, new: &Config) -> Result<()> {
         || current.dns.hosts != new.dns.hosts
     {
         return Err(CorduitError::Config(
-            "Stop TUN before changing its SOCKS5 endpoint, credentials or client DNS settings"
+            "Stop TUN before changing its device, routes, SOCKS5 endpoint, credentials or client DNS settings"
                 .into(),
         ));
     }
@@ -2135,31 +2236,37 @@ fn stop_windows_tun_runtime() -> Vec<String> {
 
 pub fn enable_tun_mode_with_mode(mode: String) -> Result<TunStatus> {
     let _lifecycle_guard = crate::TUN_LIFECYCLE_LOCK.lock();
+    enable_tun_mode_locked(mode)
+}
+
+fn enable_tun_mode_locked(mode: String) -> Result<TunStatus> {
     let mode_int = parse_proxy_mode(&mode)?;
 
     #[cfg(target_os = "windows")]
     {
         use crate::netstack::{TunConfig, TunDevice, WindowsRouteManager, WindowsVpnProcessor};
         tracing::info!(%mode, "Enabling Windows TUN");
-        let (proxy_addr, proxy_servers, credentials, dns) = match with_instance(|engine| {
-            if !engine.is_running()? {
-                return Err(CorduitError::Network("Proxy service is stopped".into()));
-            }
-            let config = engine.config();
-            let hosts = windows_route_hosts(config)
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            Ok((
-                tun_proxy_addr(config)?,
-                hosts,
-                tun_proxy_credentials(config),
-                client_dns_settings(config)?,
-            ))
-        }) {
-            Ok(settings) => settings,
-            Err(error) => return tun_status_with_error(error.to_string()),
-        };
+        let (proxy_addr, proxy_servers, credentials, dns, settings) =
+            match with_instance(|engine| {
+                if !engine.is_running()? {
+                    return Err(CorduitError::Network("Proxy service is stopped".into()));
+                }
+                let config = engine.config();
+                let hosts = windows_route_hosts(config)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                Ok((
+                    tun_proxy_addr(config)?,
+                    hosts,
+                    tun_proxy_credentials(config),
+                    client_dns_settings(config)?,
+                    config.general.tun.clone(),
+                ))
+            }) {
+                Ok(settings) => settings,
+                Err(error) => return tun_status_with_error(error.to_string()),
+            };
         if let Err(error) = crate::netstack::ensure_wintun() {
             return tun_status_with_error(format!("Failed to load wintun.dll: {error}"));
         }
@@ -2171,11 +2278,20 @@ pub fn enable_tun_mode_with_mode(mode: String) -> Result<TunStatus> {
         if proxy_servers.is_empty() && mode_int == crate::engine::proxy_mode::GLOBAL {
             return tun_status_with_error("TUN capture has no configured proxy server".into());
         }
-        const TUN_NAME: &str = "Corduit";
-        let mut network = match crate::netstack::windows_route::Network::snapshot(TUN_NAME) {
+        let name = settings.device.as_deref().unwrap_or("Corduit");
+        let prefixes = settings.exclusions()?;
+        let mut network = match crate::netstack::windows_route::Network::snapshot_for(
+            name,
+            settings.interface.as_deref(),
+        ) {
             Ok(network) => network,
             Err(error) => return tun_status_with_error(error),
         };
+        if settings.strict_route && !network.dual_stack() {
+            return tun_status_with_error(
+                "Strict routing requires IPv4 and IPv6 physical default routes".into(),
+            );
+        }
         let mut excluded_addresses = std::collections::BTreeSet::new();
         let mut has_proxy = false;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2223,13 +2339,19 @@ pub fn enable_tun_mode_with_mode(mode: String) -> Result<TunStatus> {
         crate::dns::trusted::capture(std::mem::take(&mut network.dns));
 
         let tun_address = std::net::Ipv4Addr::new(198, 18, 0, 1);
+        let resolver = std::net::Ipv4Addr::new(198, 18, 0, 2);
+        let assign_dns = settings.auto_route && dns.intercepts_udp((resolver, 53).into());
         let config = TunConfig {
-            name: TUN_NAME.to_string(),
+            name: name.to_string(),
             address: tun_address,
             netmask: std::net::Ipv4Addr::new(255, 255, 0, 0),
-            mtu: crate::netstack::tun::DEFAULT_TUN_MTU,
+            mtu: settings.mtu.unwrap_or(crate::netstack::DEFAULT_TUN_MTU),
             gateway: Some(tun_address),
-            dns: vec![std::net::Ipv4Addr::new(198, 18, 0, 2)],
+            dns: if assign_dns {
+                vec![resolver]
+            } else {
+                Vec::new()
+            },
         };
 
         let mut tun = match TunDevice::with_config(config.clone()) {
@@ -2328,9 +2450,17 @@ pub fn enable_tun_mode_with_mode(mode: String) -> Result<TunStatus> {
 
         let excluded_addresses = excluded_addresses.into_iter().collect::<Vec<_>>();
         let setup = route_manager
-            .enable_with_network(&excluded_addresses, &network)
+            .enable_with_network(
+                &excluded_addresses,
+                &network,
+                settings.auto_route,
+                &prefixes,
+            )
             .map_err(|e| format!("Failed to install the capture routes: {e}"))
             .and_then(|()| {
+                if !assign_dns {
+                    return Ok(());
+                }
                 crate::netstack::set_tun_dns(&config.name, &config.dns)
                     .map_err(|e| format!("Failed to set TUN DNS: {e}"))
             })
@@ -3010,7 +3140,7 @@ fn start_android_vpn_inner() -> Result<bool> {
             return Ok(false);
         }
 
-        let (proxy_addr, credentials, dns) = {
+        let (proxy_addr, credentials, dns, mtu) = {
             let instance = get_corduit_instance()?;
             let corduit_guard = instance.read();
             if let Some(ref corduit) = *corduit_guard {
@@ -3025,10 +3155,17 @@ fn start_android_vpn_inner() -> Result<bool> {
                 tracing::info!("Corduit proxy service is running");
 
                 let config = corduit.config();
+                let mtu = config
+                    .general
+                    .tun
+                    .mtu
+                    .unwrap_or(crate::netstack::DEFAULT_TUN_MTU);
+                config.general.tun.validate_host(mtu)?;
                 (
                     tun_proxy_addr(config)?,
                     tun_proxy_credentials(config),
                     client_dns_settings(config)?,
+                    mtu,
                 )
             } else {
                 tracing::error!("Corduit instance not initialized! VPN will not work.");
@@ -3059,7 +3196,7 @@ fn start_android_vpn_inner() -> Result<bool> {
             name: "tun0".to_string(),
             address: std::net::Ipv4Addr::new(198, 18, 0, 1),
             netmask: std::net::Ipv4Addr::new(255, 255, 0, 0),
-            mtu: crate::netstack::tun::DEFAULT_TUN_MTU,
+            mtu,
             gateway: None,
             dns: vec![std::net::Ipv4Addr::new(198, 18, 0, 2)],
         };
@@ -3486,6 +3623,9 @@ mod config_conversion_tests {
         let mut changed = profile.clone();
         changed.general.tcp_concurrent = !profile.general.tcp_concurrent;
         validate_tun_reload(&profile, &changed).unwrap();
+        changed.general.tun.mtu = Some(1500);
+        assert!(validate_tun_reload(&profile, &changed).is_err());
+        changed.general.tun = profile.general.tun.clone();
         changed.dns.fake_ip_ttl += 1;
         assert!(validate_tun_reload(&profile, &changed).is_err());
         changed = profile.clone();

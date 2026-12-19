@@ -61,9 +61,10 @@ userspace TCP/IP stack. It is published for **lawful use only**.
 
 A host can validate a subscription offline, inspect its routing rules and load the same profile
 into the running engine. Keeping import and execution in one library lets the host report a
-broken reference before it redirects traffic. NextJson 0.1.6 handles JSON, TOML, typed decoding
-and YAML output. Saphyr supplies YAML events for duplicate-key checks and bounded alias expansion.
-RustBinary 0.1.10 encodes complete profiles and C ABI messages. The lockfile excludes the Serde family.
+broken reference before it redirects traffic. NextJson 0.1.6 decodes JSON, TOML and single-document
+YAML into the same typed model. Corduit preserves each YAML key through decoding, checks for
+duplicates after unescaping and limits alias expansion. RustBinary 0.1.10 encodes complete
+profiles and C ABI messages. The lockfile excludes the Serde family.
 
 ## At a glance
 
@@ -75,7 +76,7 @@ RustBinary 0.1.10 encodes complete profiles and C ABI messages. The lockfile exc
 | **Rule types** | `domain`, `domain-suffix`, `domain-keyword`, `domain-regex`, `geosite`, `geoip`, `ip-cidr`, `src-ip-cidr`, `src-port`, `dst-port`, `in-port`/`in-type`/`in-name`/`in-user`, `process-name`, `process-path`, `network`, `rule-set`, `proxy-mode`, `and`/`or`/`not`, `match` |
 | **Rule sets** | sing-box source JSON and SRS v1–5. Mihomo text and YAML/JSON payloads, plus domain and CIDR MRS v1 |
 | **Geo data** | `geosite.dat` (categories), `geoip.dat` and `Country.mmdb` (address ownership) |
-| **DNS** | [RecurseX 0.2.7](https://crates.io/crates/recurse-x/0.2.7) with dual-stack bootstrap, suffix policies, cached fallback, answer filtering and an optional DNS listener |
+| **DNS** | [RecurseX 0.2.7](https://crates.io/crates/recurse-x/0.2.7) with dual-stack bootstrap, split DNS, DNSSEC validation, MASQUE CONNECT-UDP, persistent caches and a UDP/TCP listener |
 | **Runtime** | Hot reload, per-connection accounting, JSON-RPC control plane, C ABI, Android JNI |
 
 ## Protocol support
@@ -95,7 +96,8 @@ RustBinary 0.1.10 encodes complete profiles and C ABI messages. The lockfile exc
 | Type | Notes |
 | --- | --- |
 | `direct`, `reject` | Direct dial; fail-closed rejection |
-| `socks5`, `socks4`/`socks4a`, `http` | Plain or TLS-wrapped HTTP proxy |
+| `socks5`, `socks4`/`socks4a` | SOCKS proxy clients |
+| `http` | HTTP proxy with optional TLS |
 | `shadowsocks` | 2017 AEAD ciphers; SIP003 plugins `obfs`, `v2ray-plugin`, `shadow-tls` resolved in-tree |
 | `shadowsocksr` | TCP with `origin`, `auth_sha1_v4`, `auth_aes128_md5` or `auth_aes128_sha1` |
 | `snell` | v4 and v5, `obfs: http` / `obfs: tls` |
@@ -144,8 +146,8 @@ Shadowsocks 2022 ciphers.
 - **`common`** — synchronisation primitives, sockets, buffered streams, timers,
   cancellation, and the HTTP client used by provider updates.
 
-The dependency direction is one-way: `protocol` and `crypto` know nothing about `engine`,
-and `engine` never reaches into `netstack` internals.
+`protocol` and `crypto` build independently of `engine`. The configuration validator uses
+SolidTCP's DNS selector parser so that validation and packet dispatch accept the same targets.
 
 ## Execution model
 
@@ -160,7 +162,8 @@ The engine uses synchronous I/O with explicit thread ownership.
 
 ## Building
 
-The minimum supported Rust version is 1.95. The crate uses edition 2024. The `.srs` decoder
+Corduit requires Rust 1.95 or newer and uses edition 2024. Builds with `std` need a target C
+toolchain for `ring`, the DNSSEC dependency of RecurseX. The `.srs` decoder
 uses `zlib-rs`, and `.mrs` decompression uses the Rust implementation in `engine::ruleset::zstd`.
 Cargo resolves registry dependencies through `Cargo.lock`. CI checks the entire lockfile for
 Serde packages and checks the repository for vendored sources.
@@ -210,11 +213,14 @@ duplicate keys, unsupported settings, group cycles, unknown rules and unresolved
 An invalid node or target fails the import without changing the route to `DIRECT`.
 Startup and reload also validate referenced Geo resources, including nested rules.
 
-YAML anchors and aliases can share node settings. A single mapping alias under `<<` supplies
-shallow defaults. Explicit keys win regardless of their position. Expansion has a separate
-budget of 524,288 nodes and 16 MiB of text. For custom domain lists, use `RULE-SET` or map
-specific categories in the Corduit extension `geosite-providers`. Unmapped `GEOSITE`
-conditions still require a database, even when a provider has the same name.
+YAML profiles accept one document, up to 48 levels of nesting and 524,288 parsing events.
+A single mapping alias under `<<` supplies shallow defaults. Explicit keys take precedence
+regardless of order. Stored anchors and expanded aliases share an additional budget of
+524,288 nodes and 16 MiB of text. Recursive aliases and custom tags fail validation.
+
+Custom domain lists can use `RULE-SET` or explicitly map categories with
+[`geosite-providers`](wiki/Rules.md#geosite-providers). Unmapped `GEOSITE` conditions
+require a database even when a provider has the same name.
 
 Startup and reload resolve subscription hosts with the incoming profile. Subsequent refreshes
 use the active resolver. A failed refresh keeps the last valid nodes and rules. Groups using
@@ -247,18 +253,35 @@ trigger a 5–60 second cooldown. Queueing a UDP packet does not confirm deliver
 can obscure the final IP family.
 
 RecurseX 0.2.7 handles profile lookups and DNS servers captured before desktop TUN startup.
-Each snapshot has its own cache. A truncated UDP answer triggers a TCP retry at the same
-endpoint. `use-hosts: false` disables static mappings for the engine and TUN. Bootstrap creates
+Each physical network snapshot has its own cache. Plain UDP retries a truncated response over
+TCP at the same endpoint. `use-hosts: false` disables static mappings for the engine and TUN. Bootstrap creates
 one RecurseX forwarder per address and preserves the TLS identity. An explicit IP identity must
 match the address being dialed. A failed policy lookup stays in its upstream group.
 With only policy groups configured, unmatched names fail locally without querying root servers.
 The engine, DNS listener and TUN share RecurseX host matching. An exact pin takes precedence
 over a wildcard. Bare `fake-ip-filter` entries still match the domain and its subdomains.
 
-RecurseX encodes TUN DNS replies. Corduit owns the reversible Fake-IP leases. Real upstream
-answers carry at most 60 seconds of their remaining TTL, with a zero TTL for stale answers.
-`query-budget-ms`, `max-ttl-cap`, `negative-ttl-cap` and `stale-window-secs` control resolver
-behavior. `get_dns_stats` reads the active engine resolver without starting a lookup.
+`dns.enable` controls the standalone UDP/TCP listener. Engine lookups and TUN interception
+use the DNS policy independently. RecurseX encodes replies and Corduit owns the reversible
+Fake-IP leases. Real TUN address replies carry up to 60 seconds of their remaining TTL.
+Stale addresses carry a zero TTL. In `native` mode, other IN records such as TXT and MX
+pass through the engine resolver with the configured TTL caps. `query-budget-ms` and
+`stale-window-secs` bound query time and stale reuse. `get_dns_stats` reads engine counters
+without starting a lookup.
+
+- **DNSSEC** validates signatures locally with the default trust anchors or the DS records in
+  `dns.dnssec-trust-anchors`. Named upstreams need a literal bootstrap address. Synthesized
+  TUN address replies always clear AD.
+- **MASQUE** uses `masque://192.0.2.10:443/192.0.2.53:53#relay.example` to identify the proxy,
+  destination and certificate name. Replace the documentation addresses with real endpoints.
+  RecurseX verifies TLS and negotiates HTTP/1.1 CONNECT-UDP before sending DNS datagrams.
+  A MASQUE default group cannot fall back to direct DNS.
+- **Persistence** is opt-in. `dns.persist.path` names a private directory. The engine, listener
+  and separate fallback resolver write distinct snapshots scoped to the DNS policy. Snapshots
+  contain unencrypted DNS data. `persist_dns_cache` flushes initialized engine caches and returns
+  the entry count. Both the process API and `Corduit::stop()` wait for the final snapshot on
+  orderly shutdown. Restored entries retain their expiry time and lose their validation status.
+
 With concurrent TCP dialing enabled, up to four workers interleave IPv4 and IPv6 candidates
 and continue beyond the first four under one deadline.
 [Profile reference](wiki/Configuration.md) · [Rules and Geo databases](wiki/Rules.md)
@@ -289,12 +312,45 @@ negotiation and authentication before replacing a tunnel. While a tunnel is atta
 before changing the inbound endpoint, its credentials, IPv6 policy or client DNS mappings.
 The same check applies to REST updates for the installed engine.
 
+The process API installs desktop capture after the inbound starts when `tun.enable` is true.
+This profile sends matching traffic directly through the physical interface. It requires
+both IPv4 and IPv6 default routes. Set `strict-route: false` on single-stack networks.
+
+```yaml
+mixed-port: 17890
+mode: rule
+ipv6: true
+dns:
+  nameserver: ["tls://1.1.1.1:853#cloudflare-dns.com"]
+  dnssec: true
+  persist:
+    path: ./corduit-cache/dns
+    save-interval-ms: 60000
+tun:
+  enable: true
+  stack: solidtcp
+  mtu: 1500
+  auto-route: true
+  strict-route: true
+  auto-detect-interface: true
+  dns-mode: native
+  dns-hijack: ["any:53"]
+  route-exclude-address: ["192.168.0.0/16", "fd00::/8"]
+rules: ["MATCH,DIRECT"]
+```
+
+`solidtcp` is the only stack. By default, `auto` handles IN-class A and AAAA queries on UDP
+port 53 and forwards other queries. `native` uses real addresses and `hijack` follows
+`dns.enhanced-mode`. Both default to TCP and UDP port 53. Explicit selectors replace those
+defaults. `disabled` leaves DNS packets on the ordinary routing path.
+See [TUN settings](wiki/Configuration.md#tun) for device naming and record types.
+
 | Platform | Capture and egress |
 | --- | --- |
 | Linux | `fastun`, `/dev/net/tun` and `iproute2`. Requires interface and route privileges. Outbound sockets use `SO_BINDTODEVICE`. |
 | macOS | Native `utun` with `IP_BOUND_IF` and `IPV6_BOUND_IF`, or a host-managed Network Extension. |
-| Windows | Wintun with physical interface binding and proxy route exclusions. Global mode currently requires an IPv4 gateway and an IPv4 proxy address. |
-| iOS | The Network Extension passes raw IP packets through `NEPacketTunnelFlow` or supplies a tunnel descriptor. |
+| Windows | Corduit captures traffic through Wintun and binds outbound sockets to the selected physical interfaces. Global mode requires a proxy address with a usable egress. |
+| iOS | The [Packet Tunnel Provider](wiki/Apple-Packet-Tunnel.md) exchanges raw IP packets through `NEPacketTunnelFlow`. The app and extension require matching entitlements and signing. |
 | Android | `VpnService` supplies a descriptor and protects outbound sockets via JNI. |
 | HarmonyOS | `VpnExtensionAbility` supplies the descriptor and protects each socket or obtains a process exemption. |
 
@@ -303,8 +359,12 @@ and tests binding to the physical egress for each captured family. This also cov
 dials in rule mode. Missing egress for a captured family returns `NetworkUnreachable`.
 Two `/1` routes per family preserve more specific LAN routes. Teardown removes routes in
 reverse order and retains failed entries for retry. The [Linux namespace test](tests/linux_tun.rs)
-checks global capture, physical TCP source addresses in `rule` and `direct` modes, DNS and
-rollback. It requires a privileged Linux host with a TUN device.
+checks global capture, physical TCP source addresses in `rule` and `direct` modes, dual-stack
+exclusions, DNS, rollback and teardown. It passed in an Alpine guest running Linux 6.18.68
+under QEMU with a private network namespace and no external interface. The same guest passed
+the snapshot permission checks and the embedded engine's offline DNS restart test.
+System-wide routing on macOS and Windows and packet delivery through a signed iOS extension
+still require validation on those platforms.
 
 If the only resolver is a local stub such as `127.0.0.53`, configure an independent DNS
 upstream by IP or provide `default-nameserver` for bootstrap before enabling capture.
@@ -364,49 +424,51 @@ downloads. Each phase verifies the received bytes.
 
 To measure an existing SOCKS5 proxy, set `CORDUIT_BENCH_PROXY` to its loopback socket address
 and `CORDUIT_BENCH_PID` to its process ID. The [Windows runner](scripts/compare-relay.ps1)
-rotated four engines through four positions, with a fresh process for each trial. All 16 trials
-verified 1.25 GiB each. The table reports medians for Corduit `0.4.6`, Concord `v0.1.0+3`,
-mihomo `v1.19.35` and sing-box `v1.14.10` on the same Windows x64 host. This comparison
-predates the dependency reductions and the RecurseX TUN wire codec.
+rotated four engines through four positions on one shared Windows x64 host. Each trial started
+a fresh proxy process and verified 1.25 GiB of data, for a total of 20 GiB. The table reports
+four-run medians for Corduit `0.4.6`, Concord `v0.1.0+3`, mihomo `v1.19.35` and sing-box
+`v1.14.10`. The workload uses IPv4 loopback and SOCKS5 DIRECT throughout.
 
 | Metric | Corduit | Concord | mihomo | sing-box |
 | --- | ---: | ---: | ---: | ---: |
-| Private commit at 128 idle tunnels (MiB) | 2.668 | 6.047 | 63.826 | 61.230 |
-| Private commit increase from 1 to 128 tunnels (MiB) | 0.789 | 1.238 | 4.098 | 3.955 |
-| Idle working set (MiB) | 10.197 | 18.510 | 28.299 | 36.580 |
-| Proxy CPU time (ms/GiB) | 731.20 | 1024.80 | 1018.80 | 756.40 |
-| Upload (MiB/s) | 855.65 | 1077.50 | 1125.05 | 108.75 |
-| Download (MiB/s) | 640.95 | 877.75 | 895.65 | 105.30 |
-| Duplex (MiB/s) | 965.55 | 956.55 | 1178.35 | 177.80 |
-| Eight-stream download (MiB/s) | 5448.05 | 4408.30 | 3925.95 | 2323.75 |
-| Established tunnel RTT P95 (µs) | 110.75 | 100.75 | 111.80 | 97.10 |
+| Private commit at 128 idle tunnels (MiB) | 2.684 | 6.080 | 63.635 | 60.732 |
+| Private commit increase from 1 to 128 tunnels (MiB) | 0.799 | 1.197 | 3.801 | 4.049 |
+| Idle working set (MiB) | 10.330 | 18.557 | 28.408 | 36.547 |
+| Proxy CPU time (ms/GiB) | 1062.80 | 1293.60 | 1456.00 | 994.00 |
+| Upload (MiB/s) | 770.10 | 781.45 | 564.35 | 91.35 |
+| Download (MiB/s) | 816.15 | 674.25 | 481.85 | 88.90 |
+| Duplex (MiB/s) | 686.50 | 678.65 | 796.15 | 180.90 |
+| Eight-stream download (MiB/s) | 5070.65 | 3688.15 | 2024.45 | 1808.45 |
+| Established tunnel RTT P50 (µs) | 74.35 | 72.90 | 90.40 | 108.70 |
+| Established tunnel RTT P95 (µs) | 118.15 | 125.85 | 300.95 | 428.55 |
+| Established tunnel RTT P99 (µs) | 174.55 | 179.00 | 683.15 | 692.90 |
 
-Corduit recorded the lowest median idle private commit and CPU time per GiB, and the highest
-eight-stream download rate. Mihomo led on single-stream transfers and duplex throughput.
-Sing-box had the lowest P95 RTT. Corduit's single-stream download varied from 457.00 to
-1469.30 MiB/s across four trials. These shared-host IPv4 loopback measurements exclude TUN,
-DNS, encrypted outbounds, Smart routing, WAN links and mobile devices.
-[Raw trials](benches/relay/windows-x64-2026-12-19-bounded.txt) · [Method and ranges](wiki/Performance.md)
+Corduit had the lowest median idle private commit and the highest median download rates.
+Concord led on uploads and median P50 RTT, mihomo on duplex throughput and sing-box on CPU
+time per GiB. Corduit's eight-stream throughput ranged from 1594.80 to 6820.00 MiB/s.
+Two earlier attempts stopped before completing all four rounds. Their records are separate.
+These results exclude system TUN, upstream DNS, encrypted outbounds, Smart routing, WAN links
+and mobile devices.
+
+[Raw trials](benches/relay/windows-x64-2026-12-19-shutdown.txt) · [Method, ranges and interrupted runs](wiki/Performance.md#引擎停机快照修复构建)
 
 ### Synthetic stack tests
 
-The [six paired trials](benches/relay/windows-x64-2026-12-19-stack.txt) ran on the same Windows
-build. Both tests include packet generation and verification. Neither uses a system TUN device
-or changes host routes. Only Corduit ran these workloads.
+These Corduit-only tests include packet generation and verification on Windows x64. They use
+in-memory queues and leave the host's interfaces and routes unchanged. The [original paired
+trials](benches/relay/windows-x64-2026-12-19-stack.txt) and [subsequent builds](wiki/Performance.md#tun-dns-合成测量)
+are reported separately.
 
 - `cargo bench --locked --bench relay -- --solidtcp` verifies 128 TCP flows through a local SOCKS5
   peer, then exchanges 16 MiB in each direction on one flow. Median private commit with 128 idle
   flows was 2.377 MiB. Transfer time ranged from 172 to 65,589 ms, with a median of 1,070.5 ms.
   The third trial took 65,589 ms and remains in the results. A [separate six-trial run](benches/relay/windows-x64-2026-12-19-solidtcp-repeat.txt)
   ranged from 235 to 293 ms. The cause of the delay remains unresolved.
-- `cargo bench --locked --bench relay -- --tun-dns` submits 65,536 queries for 16,384 names in
-  batches of 32. All six trials verified DNS replies, unique Fake-IP leases and stable reuse with
-  zero queue drops. Median throughput was 822,227 queries/s, ranging from 71,602 to 1,169,440.
-  A [separate six-run build with the RecurseX wire codec](benches/relay/windows-x64-2026-12-19-recursex-dns.txt)
-  recorded a median of 990,390 queries/s. Run 2 took 1,421 ms and remains in the sample.
-  A [six-run repeat after the DNS policy changes](benches/relay/windows-x64-2026-12-19-dns-policies.txt)
-  reached a median of 1,172,007 queries/s and took 55–59 ms per run. All three builds exercised
-  local Fake-IP allocation with default filters, without contacting upstream DNS.
+- `cargo bench --locked --bench relay -- --tun-dns` submits 65,536 UDP A queries for 16,384 names
+  in batches of 32. The [six trials](benches/relay/windows-x64-2026-12-19-dns-shutdown.txt) verified
+  replies, unique Fake-IP leases and stable reuse with zero queue drops. Median throughput was
+  1,032,738.5 queries/s, ranging from 953,592 to 1,139,953. This workload exercises local Fake-IP
+  allocation with default filters. It excludes upstream lookups, DNSSEC, MASQUE and snapshot I/O.
 
 ## Security model
 
@@ -446,7 +508,8 @@ physical devices.
 
 | Platform | Status |
 | --- | --- |
-| Linux, macOS, Windows | Engine support and desktop CI; privileged capture requires a native host test |
+| Linux | Privileged dual-stack capture and teardown exercised in an isolated QEMU network namespace |
+| macOS, Windows | Desktop engine and native capture implementations. Privileged `utun` and Wintun operation still require host verification |
 | Android | Engine and JNI bridge support; `VpnService` lifecycle and socket protection remain host-owned |
 | iOS | Engine and Network Extension integration support; entitlements and device runtime remain host-owned |
 | HarmonyOS (`target_env = ohos`) | Engine and VPN descriptor support; the VPN extension and device runtime remain host-owned |
@@ -481,7 +544,9 @@ src/
 
 ## Support
 
-Starring the repository is the easiest way to support the project. Bugs and feature requests go to [GitHub Issues](https://github.com/blueokanna/Corduit/issues).
+Report defects and feature requests through [GitHub Issues](https://github.com/blueokanna/Corduit/issues).
+For network failures, include the build revision, platform, affected address family and a minimal
+redacted profile. Remove subscription URLs, credentials and private keys before sharing logs.
 
 <a href="https://star-history.com/#blueokanna/Corduit&Date">
   <picture>

@@ -6,19 +6,12 @@ enum CorduitCore {
 
     private static let initialized: Void = corduit_init()
 
-    static func start(profile: String) throws {
-        let arguments = try JSONEncoder().encode(["yaml_config": profile])
+    static func start(profile: Data) throws {
         _ = initialized
-        let response = String(decoding: arguments, as: UTF8.self).withCString {
-            corduit_call("start_proxy_from_yaml", $0)
+        let result = profile.withUnsafeBytes { bytes in
+            corduit_packet_flow_start_proxy(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
         }
-        defer { corduit_string_free(response.data) }
-        // The dispatcher can fail after installing the engine. Never include
-        // its profile-dependent error text in VPN diagnostics.
-        guard response.code == 0 else {
-            stop()
-            throw Failure.start
-        }
+        guard result == 0 else { throw Failure.start }
     }
 
     static func stop() {

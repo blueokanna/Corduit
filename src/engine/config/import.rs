@@ -168,6 +168,11 @@ pub(crate) fn split_ffi_profile(
     input: &str,
 ) -> Result<(Value, Vec<ProxyProviderConfig>, Vec<RuleProviderConfig>)> {
     let mut root = object(codec::json(input)?, "$")?;
+    if let Some(value) = root.remove("general") {
+        let mut fields = object(value, "general")?;
+        settings::normalize_tun(&mut root, &mut fields)?;
+        root.insert("general".into(), Value::Object(fields));
+    }
     let (proxies, rules) = providers::read(&mut root, false)?;
     providers::validate(&proxies, &rules, false)?;
     Ok((Value::Object(root), proxies, rules))

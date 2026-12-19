@@ -41,6 +41,16 @@ impl DnsPersistence {
     }
 
     pub(crate) fn prepare(&self) -> io::Result<()> {
+        self.check_directory()?;
+        let id = getrandom::u64()
+            .map_err(|_| io::Error::other("cannot generate snapshot probe name"))?;
+        let probe = Path::new(&self.path).join(format!(".corduit-write-{id:016x}"));
+        let file = std::fs::File::create_new(&probe)?;
+        drop(file);
+        std::fs::remove_file(probe)
+    }
+
+    fn check_directory(&self) -> io::Result<()> {
         self.validate().map_err(io::Error::other)?;
         let path = Path::new(&self.path);
         let mut builder = std::fs::DirBuilder::new();
@@ -59,7 +69,9 @@ impl DnsPersistence {
         {
             use std::os::unix::fs::MetadataExt;
             if metadata.mode() & 0o022 != 0 || metadata.uid() != unsafe { libc::geteuid() } {
-                return Err(io::Error::other("DNS cache directory must be owned by this account and protected from other writers"));
+                return Err(io::Error::other(
+                    "DNS cache directory must be owned by this account and protected from other writers",
+                ));
             }
         }
         Ok(())
@@ -85,7 +97,13 @@ impl SnapshotStore {
         field(&settings.negative_ttl_cap.to_be_bytes());
         field(&settings.stale_window_secs.to_be_bytes());
         field(settings.geoip_code.as_bytes());
-        for group in [&settings.nameservers, &settings.fallback, &settings.default_nameserver, &settings.fallback_ipcidr, &settings.fallback_domain] {
+        for group in [
+            &settings.nameservers,
+            &settings.fallback,
+            &settings.default_nameserver,
+            &settings.fallback_ipcidr,
+            &settings.fallback_domain,
+        ] {
             field(&(group.len() as u64).to_be_bytes());
             for item in group {
                 field(item.as_bytes());
@@ -114,14 +132,32 @@ impl SnapshotStore {
             field(&[anchor.algorithm, anchor.digest_type]);
             field(anchor.digest.as_bytes());
         }
-        Some(Self { settings: options.clone(), namespace: hex_encode(&hash.finalize()) })
+        Some(Self {
+            settings: options.clone(),
+            namespace: hex_encode(&hash.finalize()),
+        })
     }
 
     pub(super) fn config(&self, role: &str) -> io::Result<PersistConfig> {
-        self.settings.prepare()?;
-        let path = PathBuf::from(&self.settings.path).join(format!("{}-{role}.rxc", self.namespace));
+        self.settings.check_directory()?;
+        let path =
+            PathBuf::from(&self.settings.path).join(format!("{}-{role}.rxc", self.namespace));
         match path.symlink_metadata() {
-            Ok(info) if !info.is_file() => return Err(io::Error::other("invalid DNS cache snapshot type")),
+            Ok(info) if !info.is_file() => {
+                return Err(io::Error::other("invalid DNS cache snapshot type"));
+            }
+            #[cfg(unix)]
+            Ok(info) => {
+                use std::os::unix::fs::MetadataExt;
+                if info.nlink() != 1
+                    || info.uid() != unsafe { libc::geteuid() }
+                    || info.mode() & 0o077 != 0
+                {
+                    return Err(io::Error::other(
+                        "DNS snapshot must be private and owned by this account",
+                    ));
+                }
+            }
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }

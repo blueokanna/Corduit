@@ -14,8 +14,7 @@
 //! the runtime proxy mode, the console filter), so the steps below are a single
 //! lifecycle and must not interleave with one another.
 //!
-//! Hermetic: loopback ports only, no upstream server, nothing written outside
-//! the test process.
+//! Uses loopback peers and an isolated temporary DNS snapshot directory.
 
 use corduit::api::{
     get_connections, get_connections_dto, get_proxies, get_proxy_groups, get_rules,
@@ -99,7 +98,7 @@ fn spawn_echo_server() -> SocketAddr {
 ///
 /// The client is hand-written on purpose: a test that borrowed the crate's own
 /// SOCKS5 code would agree with a bug in it.
-fn socks5_round_trip(proxy_port: u16, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+fn socks5_round_trip(proxy_port: u16, target: SocketAddr, payload: &[u8]) -> (TcpStream, Vec<u8>) {
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("connect to the inbound");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -133,7 +132,7 @@ fn socks5_round_trip(proxy_port: u16, target: SocketAddr, payload: &[u8]) -> Vec
     stream.write_all(payload).expect("payload");
     let mut echoed = vec![0u8; payload.len()];
     stream.read_exact(&mut echoed).expect("echo");
-    echoed
+    (stream, echoed)
 }
 
 #[test]
@@ -223,17 +222,19 @@ fn the_public_facade_drives_a_full_lifecycle() {
     let echo = spawn_echo_server();
     select_proxy_in_group("PROXY".to_string(), "DIRECT".to_string()).expect("select DIRECT");
     let payload: &[u8] = b"the facade relays";
+    let (stream, echoed) = socks5_round_trip(port, echo, payload);
     assert_eq!(
-        socks5_round_trip(port, echo, payload),
-        payload,
+        echoed, payload,
         "the bytes must come back through the engine"
     );
 
-    assert_eq!(
-        get_connections().expect("typed connections").len(),
-        get_connections_dto().expect("dto connections").len(),
-        "the typed list and the DTO list are the same table"
-    );
+    // Keep the relay open while both APIs snapshot the tracker.
+    let typed = get_connections().expect("typed connections");
+    let dto = get_connections_dto().expect("dto connections");
+    assert_eq!(typed.len(), 1);
+    assert_eq!(dto.len(), 1);
+    assert_eq!(typed[0].id, dto[0].id);
+    drop(stream);
 
     assert!(
         set_log_level("verbose".to_string()).is_err(),
@@ -244,7 +245,7 @@ fn the_public_facade_drives_a_full_lifecycle() {
     for mode in ["global", "rule", "direct", "rule", "global"] {
         corduit::api::set_windows_proxy_mode(mode.to_string()).expect("switch routing mode");
         assert_eq!(
-            socks5_round_trip(port, echo, payload),
+            socks5_round_trip(port, echo, payload).1,
             payload,
             "routing changes must keep the mixed listener alive ({mode})"
         );
@@ -276,6 +277,47 @@ fn the_public_facade_drives_a_full_lifecycle() {
     );
 
     verify_toml_rpc_lifecycle();
+    verify_embedded_dns_shutdown();
+}
+
+fn verify_embedded_dns_shutdown() {
+    use corduit::dns::engine_resolver::resolver;
+    use corduit::engine::{Config, Corduit};
+
+    let cache =
+        std::env::temp_dir().join(format!("corduit-embed-{:016x}", getrandom::u64().unwrap()));
+    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let profile = format!(
+        "mixed-port = {}\nrules = ['MATCH,DIRECT']\n[dns]\nnameservers = ['{}']\nmax-ttl-cap = 30\n[dns.persist]\npath = '{}'\nsave-interval-ms = 0\n",
+        free_port(),
+        upstream.local_addr().unwrap(),
+        cache.display()
+    );
+    let config = Config::import_toml(&profile).unwrap().config;
+    let engine = Corduit::new(config.clone()).unwrap();
+    engine.start().unwrap();
+    let first = resolver().unwrap();
+    let (request, peer) = serve_tun_txt(upstream);
+    verify_native_txt(&request);
+    peer.join().unwrap();
+    engine.stop().unwrap();
+    assert!(resolver().is_none());
+    assert!(first.persist_cache().is_err());
+
+    // With periodic saves disabled and the only upstream gone, restart needs the final snapshot.
+    engine.start().unwrap();
+    verify_native_txt(&request);
+    assert!(resolver().unwrap().stats().unwrap().0.cache_hits > 0);
+    let replacement = Corduit::new(config).unwrap();
+    let active = resolver().unwrap();
+    engine.stop().unwrap();
+    drop(engine);
+    assert!(std::sync::Arc::ptr_eq(&active, &resolver().unwrap()));
+    verify_native_txt(&request);
+    drop(replacement);
+    assert!(resolver().is_none());
+    assert!(active.persist_cache().is_err());
+    std::fs::remove_dir_all(cache).unwrap();
 }
 
 fn verify_toml_rpc_lifecycle() {
@@ -283,6 +325,8 @@ fn verify_toml_rpc_lifecycle() {
     use nextjson::Value;
 
     let stats = || dispatch("get_dns_stats", &Value::Null).expect("resolver snapshot");
+    let flush = || dispatch("persist_dns_cache", &Value::Null);
+    assert!(flush().is_err());
     assert_eq!(stats()["configured"].as_bool(), Some(false));
     let port = free_port();
     let config = format!(
@@ -304,6 +348,7 @@ fn verify_toml_rpc_lifecycle() {
         Value::Object(values)
     };
     dispatch("start_proxy_from_toml", &args(&config)).unwrap();
+    assert!(flush().is_err());
     let dns = dispatch("get_dns_config", &Value::Null).unwrap();
     for (field, expected) in [
         ("query_budget_ms", 750),
@@ -332,6 +377,139 @@ fn verify_toml_rpc_lifecycle() {
     ));
     reload(&config.replace("MATCH,DIRECT", "MATCH,REJECT")).unwrap();
     assert_eq!(get_rules().unwrap()[0].outbound, "REJECT");
+    let cache =
+        std::env::temp_dir().join(format!("corduit-rpc-{:016x}", getrandom::u64().unwrap()));
+    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = upstream.local_addr().unwrap();
+    let persistent = format!(
+        "{}\n[dns.nameserver-policy]\n'+.records.test' = ['{addr}']\n[dns.persist]\npath = '{}'\nsave-interval-ms = 0\n",
+        config.replace("nameservers = []", "nameservers = ['127.0.0.1:9']"),
+        cache.display()
+    );
+    reload(&persistent).unwrap();
+    assert_eq!(flush().unwrap().as_u64(), Some(0));
+    assert!(stats()["primary"].is_null());
+    assert!(reload(&persistent.replace("[dns]", "[tun]\nenable = true\n[dns]")).is_err());
+    assert!(dispatch("start_corduit", &Value::Null).is_err());
+    assert!(is_proxy_running().unwrap());
+    let retired = corduit::dns::engine_resolver::resolver().unwrap();
+    let (request, peer) = serve_tun_txt(upstream);
+    verify_native_txt(&request);
+    peer.join().unwrap();
+    assert!(flush().unwrap().as_u64().unwrap() > 0);
+    let missing_geo = format!(
+        "mixed-port: {port}\nrules:\n  - GEOSITE,corduit-test-missing-db-23c1,REJECT\n  - MATCH,DIRECT\n"
+    );
+    corduit::engine::Config::import_yaml(&missing_geo).unwrap();
+    assert!(start_proxy_from_yaml(missing_geo).is_err());
+    let file = cache.join("not-a-directory");
+    std::fs::write(&file, b"untouched").unwrap();
+    assert!(
+        reload(&persistent.replace(&*cache.to_string_lossy(), &file.to_string_lossy())).is_err()
+    );
+    assert_eq!(std::fs::read(file).unwrap(), b"untouched");
+    assert!(is_proxy_running().unwrap());
+    assert!(std::sync::Arc::ptr_eq(
+        &retired,
+        &corduit::dns::engine_resolver::resolver().unwrap()
+    ));
+    assert!(flush().unwrap().as_u64().unwrap() > 0);
+    reload(&persistent).unwrap();
+    assert!(retired.persist_cache().is_err());
+    verify_native_txt(&request);
+    assert!(
+        corduit::dns::engine_resolver::resolver()
+            .unwrap()
+            .stats()
+            .unwrap()
+            .0
+            .cache_hits
+            > 0
+    );
     stop_proxy().unwrap();
+    std::fs::remove_dir_all(cache).unwrap();
     assert_eq!(stats()["configured"].as_bool(), Some(false));
+
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    {
+        // An HTTP-only profile fails before any driver or route operation.
+        let port = free_port();
+        let invalid = format!(
+            r#"{{"port":{port},"mode":"rule","tun":{{"enable":true}},"rules":["MATCH,DIRECT"]}}"#
+        );
+        let profile = corduit::engine::Config::import_json(&invalid).unwrap();
+        assert!(
+            profile
+                .config
+                .inbounds
+                .iter()
+                .all(|i| matches!(i.inbound_type, corduit::engine::InboundType::Http))
+        );
+        let error = start_proxy_from_yaml(invalid).unwrap_err();
+        assert!(error.contains("SOCKS5 or mixed inbound"), "{error}");
+        assert!(!is_proxy_running().unwrap());
+        assert_eq!(stats()["configured"].as_bool(), Some(false));
+        TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
+}
+
+fn serve_tun_txt(socket: std::net::UdpSocket) -> (Vec<u8>, std::thread::JoinHandle<()>) {
+    use corduit::dns::{Message, Name, RData, Record, RrClass, RrType};
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        let (size, peer) = socket.recv_from(&mut buf).unwrap();
+        let mut response = Message::parse(&buf[..size]).unwrap();
+        let question = response.question().unwrap();
+        assert_eq!(question.qtype, RrType::TXT);
+        response.answers.push(Record {
+            name: question.qname.clone(),
+            rr_type: RrType::TXT,
+            class: RrClass::IN,
+            ttl: 300,
+            rdata: RData::Txt(vec![b"persisted".to_vec()]),
+        });
+        response.flags.qr = true;
+        response.flags.ra = true;
+        response.flags.ad = true;
+        response.edns = None;
+        socket.send_to(&response.to_bytes().unwrap(), peer).unwrap();
+    });
+    (
+        Message::query(
+            123,
+            Name::from_ascii("a.records.test").unwrap(),
+            RrType::TXT,
+            true,
+        )
+        .to_bytes()
+        .unwrap(),
+        server,
+    )
+}
+
+fn verify_native_txt(request: &[u8]) {
+    use corduit::dns::{Message, RData};
+    use corduit::netstack::solidtcp::{ClientDnsSettings, DnsHandler, DnsVerdict};
+    let settings = ClientDnsSettings::default()
+        .with_interception("native", &[])
+        .unwrap();
+    let handler = DnsHandler::new(Default::default(), &settings);
+    let DnsVerdict::Answer { bytes, .. } = handler.handle_query(request).unwrap() else {
+        panic!("native query escaped interception")
+    };
+    let reply = Message::parse(&bytes).unwrap();
+    assert_eq!(reply.id, 123);
+    assert!(!reply.flags.ad);
+    assert_eq!(
+        reply.answers[0].rdata,
+        RData::Txt(vec![b"persisted".to_vec()])
+    );
+    assert!(reply.answers[0].ttl <= 30);
 }

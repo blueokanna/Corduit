@@ -127,7 +127,7 @@ private final class TunnelHost: @unchecked Sendable {
         for stop in session.stops { stop() }
     }
 
-    private static func profile(_ reference: Data) throws -> String {
+    private static func profile(_ reference: Data) throws -> Data {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecValuePersistentRef as String: reference,
@@ -136,8 +136,7 @@ private final class TunnelHost: @unchecked Sendable {
         ]
         var result: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data, (1...16 * 1024 * 1024).contains(data.count),
-              let text = String(data: data, encoding: .utf8) else { throw Failure.profileUnavailable }
-        return text
+              let data = result as? Data, !data.isEmpty else { throw Failure.profileUnavailable }
+        return data
     }
 }

@@ -4,13 +4,20 @@ Corduit 同时做**依赖图审计**与**源码级加固**。
 
 ## 依赖面
 
-- NextJson 0.1.6 负责 JSON、TOML、类型解码和 YAML 导出。YAML 输入通过 Saphyr 0.4.1 的事件接口检查重复键、别名和复制预算，再构造 NextJson 值。NextJson 当前的 YAML 树解码会在调用方看到数据前合并重复键，且不支持流式映射内的别名。RustBinary 0.1.10 用于 `.rbin` 配置和二进制 C ABI。
-- 本轮裁剪前后，Windows x64 全特性构建的正常与构建依赖按包去重后从 105 降至 77，Linux x64 GNU 从 63 降至 57，均包含 Corduit。`Cargo.lock` 包含其他目标与开发依赖，从本轮开始时的 155 个包降至 133 个。`scripts/check_dependency_policy.py` 检查 Serde 系列包、本地依赖、源码属性和仓库内的第三方源码分发目录。
+- NextJson 0.1.6 原生解析 JSON、TOML 和 YAML。YAML 键在构树前按出现顺序隔离，解码后按原始语义判重，防止同名键被覆盖。RustBinary 0.1.10 用于 `.rbin` 配置、二进制 C ABI 和 RecurseX 快照。
+- `cargo tree --locked --all-features --edges normal,build` 按包名和版本去重，包含 Corduit，Windows x64 MSVC 为 81 个包，Linux x64 GNU 为 61 个。`Cargo.lock` 含开发依赖及其他平台，共 148 个包。RecurseX 的 DNSSEC 使用 `ring`，标准库构建需配备目标 C 工具链。`scripts/check_dependency_policy.py` 检查 Serde 系列包、本地依赖、源码属性和仓库内的第三方源码分发目录。
 - 严格配置导入限制输入为 16 MiB。文件读取最多接收上限加一个字节。YAML 只允许单文档，最多 48 层和 524,288 个解析事件。保存锚点和展开别名共享额外的 524,288 个节点及 16 MiB 文本预算，展开后仍受深度限制。`<<` 只接受单个映射别名。递归引用、标签、非标量键和重复键会被拒绝。JSON 按解码后的键名判重。
 - `ImportedConfig` 的调试输出仅包含计数。YAML 与 `.rbin` 导出均含明文凭据和订阅地址，应按敏感配置保管。离线校验不访问上游或本地数据库，资源可用性需在部署环境中验证。
 - 节点订阅最多 16 MiB，规则文本最多 32 MiB。规则文件、下载响应与解压载荷分别受 64 MiB 上限约束。下载完成后先构造节点或编译规则，成功后才替换缓存。
-- Linux、macOS 和 BSD 使用 `fastun` 创建和配置 TUN。Android 与 iOS 将系统 VPN 创建的描述符交给 `fastun`，由宿主设置虚拟接口的 MTU。
+- Linux、macOS 和 BSD 使用 `fastun` 创建和配置 TUN。Android 使用系统 VPN 描述符。[Apple Packet Tunnel](Apple-Packet-Tunnel.md) 通过公开的 `NEPacketTunnelFlow` 接口传递原始 IP 包，配置凭据通过共享 Keychain 的持久引用读取。
 - RustSec 使用 `cargo audit --file Cargo.lock --deny warnings` 扫描全部锁定依赖。公告匹配或版本撤回会使安全工作流失败。
+
+## DNS 信任边界
+
+- `dns.dnssec` 启用本地签名链验证。自定义 DS 替换默认信任锚。上游 AD 位不构成有效证明。静态映射、Fake-IP 和 TUN 重建的地址应答均不声明 DNSSEC 验证状态。
+- MASQUE 对代理执行 TLS 身份校验。代理可以读取 UDP 载荷，目标 DNS 可见查询内容。需要所有分域查询均经隧道时，应逐组配置 MASQUE，并检查引导解析和未拦截的 DNS 流量。
+- 快照未加密。配置时使用进程独占的私有目录，并保护其父目录。Unix 下拒绝符号链接、硬链接数异常、归属错误或对组及其他用户开放的快照。Windows 下应通过 ACL 限制访问。缓存文件名中的 SHA-256 用于区分解析策略，不提供内容认证。
+- `strict-route` 要求启用时存在双栈物理默认出口。网络切换后需重新建立出口与 DNS 快照。需要在隧道关闭时阻断流量的宿主应另行部署系统防火墙策略。
 
 ## 订阅与驱动下载
 

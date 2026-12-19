@@ -10,6 +10,32 @@ fn ip(value: &str) -> Option<IpAddr> {
         .ok()
 }
 
+pub(super) fn normalize_tun(root: &mut Map, general: &mut Map) -> Result<()> {
+    if let Some(value) = root.remove("tun")
+        && general.insert("tun".into(), value).is_some()
+    {
+        return Err(invalid("tun", "also present in general"));
+    }
+    if let Some(value) = general.get_mut("tun") {
+        let map = value
+            .as_object_mut()
+            .ok_or_else(|| invalid("tun", "expected an object"))?;
+        for key in [
+            "auto-route",
+            "strict-route",
+            "auto-detect-interface",
+            "dns-mode",
+            "dns-hijack",
+            "route-exclude-address",
+        ] {
+            rename(map, &key.replace('-', "_"), key, "tun")?;
+        }
+        let tun = strict::<TunSettings>(map.clone(), "tun")?;
+        tun.validate()?;
+    }
+    Ok(())
+}
+
 pub(super) fn listeners(
     root: &mut Map,
     clash: bool,
@@ -89,6 +115,7 @@ pub(super) fn listeners(
             }
         }
     }
+    normalize_tun(root, &mut fields)?;
     let explicit_bind = fields.contains_key("bind_address");
     let mut general: GeneralConfig = strict(fields, "general")?;
     let mut inbounds = Vec::new();
@@ -163,7 +190,12 @@ pub(super) fn dns(root: &mut Map, clash: bool) -> Result<DnsConfig> {
         rename(&mut map, &key.replace('-', "_"), key, "dns")?;
     }
     if let Some(Value::Object(persist)) = map.get_mut("persist") {
-        rename(persist, "save_interval_ms", "save-interval-ms", "dns.persist")?;
+        rename(
+            persist,
+            "save_interval_ms",
+            "save-interval-ms",
+            "dns.persist",
+        )?;
         rename(persist, "frame_limit", "frame-limit", "dns.persist")?;
     }
     if let Some(value) = map.get_mut("fallback-filter") {

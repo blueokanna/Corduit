@@ -121,6 +121,17 @@ impl Request {
             .is_some_and(|opt| opt.version != 0)
     }
 
+    pub(super) fn native_record(
+        &self,
+        engine: &crate::dns::engine_resolver::EngineResolver,
+    ) -> Result<Vec<u8>> {
+        let response = engine.answer_record(&self.message);
+        let limit = self.message.edns.as_ref().map_or(512, |opt| {
+            usize::from(opt.udp_payload_size).clamp(512, MAX_UDP)
+        });
+        encode_reply(response, &self.query.domain, self.transport, limit).map_err(dns_error)
+    }
+
     pub(super) fn answer(&self, rcode: Rcode, addresses: &[IpAddr], ttl: u32) -> Result<Vec<u8>> {
         encode(
             &self.message,
@@ -210,6 +221,15 @@ fn encode(
             }
         })
         .collect();
+    encode_reply(reply, domain, transport, limit)
+}
+
+fn encode_reply(
+    reply: Message,
+    domain: &str,
+    transport: Transport,
+    limit: usize,
+) -> recurse_x::Result<Vec<u8>> {
     // A TCP retry must be able to retrieve an RRset that exceeded the UDP budget.
     let mut bytes = reply.to_udp_bytes(match transport {
         Transport::Udp => limit,

@@ -185,9 +185,9 @@ pub(in crate::netstack) fn valid_device(name: &str) -> bool {
 
 impl DesktopRouteOptions {
     fn requested_interface(&self, tun: &str) -> Result<Option<&str>> {
-        if self.strict_route && !self.auto_route {
+        if !self.auto_route && (self.strict_route || !self.route_exclude_address.is_empty()) {
             return Err(NetStackError::InvalidConfig(
-                "strict-route requires auto-route".into(),
+                "strict-route and route-exclude-address require auto-route".into(),
             ));
         }
         match self.interface.as_deref() {

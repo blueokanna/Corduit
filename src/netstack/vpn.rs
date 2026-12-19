@@ -341,6 +341,7 @@ mod tests {
         let client = Ipv4Addr::new(198, 18, 0, 1);
         let reserved = Ipv4Addr::new(198, 18, 0, 2);
         let standard = build_ipv4_udp(client, reserved, 50000, 53, query);
+        assert!(ClientDnsSettings::default().intercepts_udp((reserved, 53).into()));
         for (mode, selector) in [
             ("disabled", "any:53"),
             ("auto", "any:5353"),
@@ -350,6 +351,7 @@ mod tests {
             let dns = ClientDnsSettings::default()
                 .with_interception(mode, &[selector.into()])
                 .unwrap();
+            assert!(!dns.intercepts_udp((reserved, 53).into()));
             let (tx, rx) = mpsc::channel::<BytesMut>();
             let processor = TunPacketProcessor::new_with_dns(proxy, 1500, tx, dns);
             processor.process_packet(&standard).unwrap();
@@ -362,9 +364,11 @@ mod tests {
         let dns = ClientDnsSettings::default()
             .with_interception("hijack", &["udp://[2001:db8::2]:5353".into()])
             .unwrap();
+        let server: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        assert!(dns.intercepts_udp((server, 5353).into()));
+        assert!(!dns.intercepts_udp((server, 53).into()));
         let (tx, rx) = mpsc::channel::<BytesMut>();
         let processor = TunPacketProcessor::new_with_dns(proxy, 1500, tx, dns);
-        let server = "2001:db8::2".parse().unwrap();
         let packet = build_ipv6_udp(Ipv6Addr::LOCALHOST, server, 50000, 5353, query);
         processor
             .process_owned(BytesMut::from(&packet[..]))

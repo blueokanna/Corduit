@@ -113,6 +113,11 @@ fn manual_routes_and_explicit_interface_fail_closed_on_invalid_egress() {
     })
     .unwrap();
     assert!(verify_routes(&[], &defaults, |_, _| Ok("tun0".into())).is_err());
+    options
+        .route_exclude_address
+        .push("fd00::/8".parse().unwrap());
+    assert!(super::plan("tun0", &defaults, &[], &options).is_err());
+    options.route_exclude_address.clear();
     options.strict_route = true;
     assert!(super::plan("tun0", &defaults, &[], &options).is_err());
     options.auto_route = true;

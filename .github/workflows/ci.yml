@@ -44,8 +44,21 @@ jobs:
         run: |
           test -c /dev/net/tun
           binary=$(cargo test --locked --all-features --test linux_tun --no-run --message-format=json |
-            jq -er 'select(.reason == "compiler-artifact" and .target.name == "linux_tun" and .executable != null) | .executable')
-          sudo timeout 60s unshare --net -- "$binary" --ignored --exact global_capture_and_teardown --nocapture
+            jq -ser 'map(select(.reason == "compiler-artifact" and .target.name == "linux_tun" and .executable != null)) | select(length == 1) | .[0].executable')
+          test_name=global_capture_and_teardown
+          "$binary" --include-ignored --exact "$test_name" --list | grep -Fx "$test_name: test"
+          sudo -n timeout 60s unshare --net -- "$binary" --include-ignored --exact "$test_name" --nocapture
+
+      - name: Verify native macOS utun creation, MTU and teardown
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          binary=$(cargo test --locked --all-features --lib --no-run --message-format=json |
+            jq -ser 'map(select(.reason == "compiler-artifact" and .target.name == "corduit" and .executable != null)) | select(length == 1) | .[0].executable')
+          test_name=netstack::tun::tests::native_utun_lifecycle
+          "$binary" --include-ignored --exact "$test_name" --list | grep -Fx "$test_name: test"
+          sudo -n "$binary" --include-ignored --exact "$test_name" --nocapture
 
       - name: Examples (offline smoke tests)
         run: |
@@ -87,9 +100,12 @@ jobs:
       - name: Check no_std (MSRV)
         run: cargo +1.95.0 check --locked --no-default-features
 
-      # No C dependency anywhere in the tree: both binary rule-set formats are
-      # decoded in Rust, so this runner needs no NDK even with every feature on.
+      # RecurseX DNSSEC uses ring. This is a compile check, the Android job uses the NDK.
       - name: Check Android (MSRV)
+        env:
+          CC_aarch64_linux_android: clang
+          AR_aarch64_linux_android: llvm-ar
+          CFLAGS_aarch64_linux_android: -ffreestanding -nostdlibinc -DRING_CORE_NOSTDLIBINC
         run: cargo +1.95.0 check --locked --all-targets --all-features --target aarch64-linux-android
 
   # ---- Android: cross-check via `cross` (handles the NDK in Docker) --------
@@ -150,8 +166,19 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Check (iOS)
-        run: cargo check --locked --workspace --target aarch64-apple-ios
+      - name: Check iOS engine and packet flow ABI
+        run: cargo check --locked --workspace --all-features --tests --target aarch64-apple-ios
+
+      - name: Type-check Packet Tunnel Provider against both Apple SDKs
+        shell: bash
+        run: |
+          for target in arm64-apple-ios15.0 arm64-apple-macosx12.0; do
+            sdk=iphoneos
+            if [[ "$target" == *macosx* ]]; then sdk=macosx; fi
+            xcrun --sdk "$sdk" swiftc -typecheck -swift-version 6 -application-extension \
+              -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target" \
+              -import-objc-header include/corduit_vpn.h platform/apple/*.swift
+          done
 
   harmonyos:
     name: HarmonyOS (aarch64-unknown-linux-ohos)
@@ -163,6 +190,10 @@ jobs:
           targets: aarch64-unknown-linux-ohos
       - uses: Swatinem/rust-cache@v2
       - name: Check HarmonyOS engine and VPN tests
+        env:
+          CC_aarch64_unknown_linux_ohos: clang
+          AR_aarch64_unknown_linux_ohos: llvm-ar
+          CFLAGS_aarch64_unknown_linux_ohos: -ffreestanding -nostdlibinc -DRING_CORE_NOSTDLIBINC
         run: cargo check --locked --all-features --lib --tests --target aarch64-unknown-linux-ohos
 
   # ---- Lints: keep the tree warning-free -----------------------------------

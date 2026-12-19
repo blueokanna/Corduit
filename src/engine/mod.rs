@@ -102,6 +102,7 @@ pub use traffic_stats::TrafficStats;
 pub use traffic_stats::TrafficStatsManager;
 pub use traffic_stats::TrafficSummary;
 
+use crate::dns::engine_resolver::ResolverRegistration;
 use std::time::Instant;
 
 /// The main Corduit proxy server
@@ -111,38 +112,45 @@ pub struct Corduit {
     traffic_stats: std::sync::Arc<TrafficStatsManager>,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     start_time: std::sync::Arc<std::sync::RwLock<Option<Instant>>>,
-    /// The client-facing DNS listener, when `dns.enable` is set.
-    ///
-    /// Owned by the engine rather than kept in a process-wide static because a
-    /// listener's lifetime *is* the engine's: bound on start, unbound on stop,
-    /// rebound on reload. A static would have to be told which engine it
-    /// belongs to, and there is only ever one.
     dns_listener: parking_lot::Mutex<Option<crate::dns::DnsServer>>,
+    dns_registration: parking_lot::Mutex<Option<ResolverRegistration>>,
 }
 
 impl Corduit {
     pub fn new(config: Config) -> Result<Self> {
-        Self::new_with_providers(
+        let engine = Self::prepare_with_providers(
             config,
             routing::runtime_rule_providers(),
             proxy_provider::runtime_proxy_providers(),
-        )
+        )?;
+        engine.apply_network_settings();
+        Ok(engine)
     }
 
-    pub(crate) fn new_with_providers(
+    pub(crate) fn apply_network_settings(&self) {
+        *self.dns_registration.lock() = Some(self.install_network_settings());
+    }
+
+    fn install_network_settings(&self) -> ResolverRegistration {
+        let registration = ResolverRegistration::install(self.config.dns.resolver_settings());
+        crate::common::socket::set_tcp_concurrent(self.config.general.tcp_concurrent);
+        registration
+    }
+
+    pub(crate) fn prepare_with_providers(
         config: Config,
         rule_providers: Vec<rule_provider::RuleProviderConfig>,
         proxy_providers: Vec<proxy_provider::ProxyProviderConfig>,
     ) -> Result<Self> {
         config::validator::ConfigValidator::validate_with_providers(&config, &proxy_providers)?;
         if let Some(cache) = &config.dns.persist {
-            cache.prepare().map_err(|e| Error::config(format!("dns.persist.path: {e}")))?;
+            cache
+                .prepare()
+                .map_err(|e| Error::config(format!("dns.persist.path: {e}")))?;
         }
         let proxy_manager =
             ProxyManager::new_with_providers(config.clone(), rule_providers, proxy_providers)?;
         logging::init_logging(config.general.log_level)?;
-        crate::dns::engine_resolver::configure(config.dns.resolver_settings());
-        crate::common::socket::set_tcp_concurrent(config.general.tcp_concurrent);
 
         let traffic_stats = TrafficStatsManager::new();
 
@@ -155,6 +163,7 @@ impl Corduit {
             running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             start_time: std::sync::Arc::new(std::sync::RwLock::new(None)),
             dns_listener: parking_lot::Mutex::new(None),
+            dns_registration: parking_lot::Mutex::new(None),
         })
     }
 
@@ -221,6 +230,8 @@ impl Corduit {
     /// Start the proxy server
     pub fn start(&self) -> Result<()> {
         let _perf = logging::time_operation("Corduit startup");
+        let mut registration = self.dns_registration.lock();
+        registration.get_or_insert_with(|| self.install_network_settings());
 
         // Start inbound listeners
         self.proxy_manager.start_inbounds()?;
@@ -248,28 +259,22 @@ impl Corduit {
     /// Stop the proxy server
     pub fn stop(&self) -> Result<()> {
         let _perf = logging::time_operation("Corduit shutdown");
+        let mut registration = self.dns_registration.lock();
         self.stop_dns_listener();
-
-        match self.proxy_manager.stop() {
-            Ok(()) => {
-                self.running
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(mut start_time) = self.start_time.write() {
-                    *start_time = None;
-                }
-                logging::log_success("Corduit proxy server stopped", None);
-                Ok(())
-            }
-            Err(e) => {
-                self.running
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(mut start_time) = self.start_time.write() {
-                    *start_time = None;
-                }
-                logging::log_error(&e, Some("Failed to stop proxy server"));
-                Err(e)
-            }
+        let result = self.proxy_manager.stop();
+        self.running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut start_time) = self.start_time.write() {
+            *start_time = None;
         }
+        match &result {
+            Ok(()) => {
+                registration.take();
+                logging::log_success("Corduit proxy server stopped", None);
+            }
+            Err(e) => logging::log_error(e, Some("Failed to stop proxy server")),
+        }
+        result
     }
 
     /// Check if the proxy server is running
@@ -305,16 +310,17 @@ impl Corduit {
         tracing::info!("Reloading Corduit configuration");
         config::validator::ConfigValidator::validate_with_providers(&config, &proxy_providers)?;
         if let Some(cache) = &config.dns.persist {
-            cache.prepare().map_err(|e| Error::config(format!("dns.persist.path: {e}")))?;
+            cache
+                .prepare()
+                .map_err(|e| Error::config(format!("dns.persist.path: {e}")))?;
         }
         self.proxy_manager.reload_with_providers(
             config.clone(),
             rule_providers,
             proxy_providers,
         )?;
-        crate::dns::engine_resolver::configure(config.dns.resolver_settings());
-        crate::common::socket::set_tcp_concurrent(config.general.tcp_concurrent);
         self.config = config;
+        self.apply_network_settings();
         self.stop_dns_listener();
         if self.running.load(std::sync::atomic::Ordering::Relaxed) {
             self.start_dns_listener();

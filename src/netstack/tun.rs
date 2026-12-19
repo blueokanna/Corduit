@@ -738,6 +738,23 @@ impl TunDevice {
             }
         }
 
+        let index = crate::netstack::windows_route::interface_index(name)
+            .map_err(NetStackError::InterfaceError)?;
+        if self.config.dns.is_empty() {
+            // On a reopened adapter remove only Corduit's old synthetic resolver.
+            let script = format!(
+                "$ErrorActionPreference='Stop'; $v4 = Get-DnsClientServerAddress -InterfaceIndex {index} -AddressFamily IPv4; if ($v4.ServerAddresses -contains '198.18.0.2') {{ netsh interface ipv4 delete dnsservers name={index} address=198.18.0.2 validate=no; exit $LASTEXITCODE }}"
+            );
+            let output = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .map_err(NetStackError::Io)?;
+            if !output.status.success() {
+                return Err(NetStackError::InterfaceError(
+                    "Cannot clear stale TUN DNS".into(),
+                ));
+            }
+        }
         for (i, dns) in self.config.dns.iter().enumerate() {
             let mut args = vec![
                 "interface".to_string(),
@@ -771,8 +788,7 @@ impl TunDevice {
             .args([
                 "-Command",
                 &format!(
-                    "Set-NetIPInterface -InterfaceAlias '{}' -InterfaceMetric 1 -ErrorAction SilentlyContinue",
-                    name
+                    "Set-NetIPInterface -InterfaceIndex {index} -InterfaceMetric 1 -ErrorAction SilentlyContinue"
                 ),
             ])
             .output();
@@ -789,7 +805,7 @@ impl TunDevice {
             ])
             .output();
 
-        info!("Adapter configured successfully with high priority DNS");
+        info!("TUN adapter configured");
         Ok(())
     }
 

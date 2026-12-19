@@ -9,7 +9,7 @@
 | 订阅和规则集 | `proxy_providers`、`rule_providers` 数组 | `proxy-providers`、`rule-providers` 命名映射 |
 | 自定义路由 | `rules` 对象数组 | `rules` 字符串数组，保留顺序、嵌套条件与 `no-resolve` |
 
-Clash 配置未指定端口时，默认在 `127.0.0.1:7890` 启动混合监听。显式指定端口 `0` 可关闭相应监听。开放局域网访问需要明确指定监听端口。TUN 由平台接口管理，不能通过导入 `tun` 段启动。
+Clash 配置未指定端口时，默认在 `127.0.0.1:7890` 启动混合监听。显式指定端口 `0` 可关闭相应监听。开放局域网访问需要明确指定监听端口。桌面进程 API 在启动阶段读取 [`tun.enable`](#tun)。离线导入不会打开设备、改动路由或创建缓存目录。
 
 `Config::import_file`、`import_json`、`import_yaml`、`import_toml` 和 `import_binary` 返回 `ImportedConfig`，其中 `config`、`proxy_providers`、`rule_providers` 分别保存引擎配置与两类订阅声明。离线导入不启动监听器、不拉取订阅、不读取 Geo 文件。修改导入结果后可调用 `validate()` 重新检查。
 
@@ -19,7 +19,7 @@ TOML 表路径、点分键和嵌套容器合计最多 48 层，结构计数上�
 
 导入器校验节点选项、策略组成员、订阅声明、规则类型及目标引用。未知设置和不可用的协议会使整份配置失败，错误包含字段路径，例如 `proxy-groups[0].proxies[1]`。逻辑规则最多嵌套 8 层，策略组最多嵌套 32 层。`parse_clash_rule` 可以独立解析单条规则，目标和订阅引用需在完整配置中检查。自定义分类的资源要求见 [Geo 数据库](Rules.md#23-geo-数据库geosite--geoip--mmdb)。
 
-JSON 键名按转义解码后的文本判重，`"tag"` 和 `"t\u0061g"` 冲突。YAML 限制为 48 层和 524,288 个解析事件，拒绝重复键、非标量键、递归引用与标签。数字形式的密码、短 ID 和 HTTP 头值应加引号。自动识别入口将首键带双引号的花括号映射按 JSON 解码。含 YAML 特有语法时可改用块式 YAML 或显式调用 `Config::import_yaml`。
+NextJson 原生解码 JSON、TOML 和 YAML。JSON 与 YAML 均按转义还原后的键名判重，`"tag"` 和 `"t\u0061g"` 冲突。YAML 限制为 48 层和 524,288 个解析事件，拒绝多文档、非标量键、递归引用、标签和无法保真还原的折叠文本。数字形式的密码、短 ID 和 HTTP 头值应加引号。自动识别入口将首键带双引号的花括号映射按 JSON 解码。含 YAML 特有语法时可改用块式 YAML 或显式调用 `Config::import_yaml`。
 
 可用 `&name` 定义锚点，并用 `*name` 引用已完成的值。`<<` 仅接受单个映射别名，按顶层键浅合并。显式字段无论写在合并键之前还是之后都优先，嵌套对象整体替换。保留锚点和展开别名共享额外的 524,288 个节点及 16 MiB 文本预算。展开后逐项执行相同的协议与引用校验。自定义域名分类见 [geosite-providers](Rules.md#geosite-providers)。
 
@@ -85,13 +85,35 @@ JSON 键名按转义解码后的文本判重，`"tag"` 和 `"t\u0061g"` 冲突�
 | `authentication` | 数组 | — | `[{username,password}]` 入站认证 |
 | `allow_lan` | bool | `false` | 是否允许局域网访问 |
 | `bind_address` | string | `127.0.0.1` | 入站绑定地址 |
-| `mode` | string | `rule` | `rule` / `global` / `direct`（三种模式的行为见 [Rules](Rules#1-三种模式)） |
+| `mode` | string | `rule` | `rule` / `global` / `direct`，详见[三种路由模式](Rules.md#1-三种模式) |
 | `log_level` | string | `info` | `silent`、`error`、`warning`（或 `warn`）、`info`、`debug`。运行中可通过 `set_log_level` 调整。以 `silent` 启动时不安装日志订阅器，动态调整会返回错误 |
 | `ipv6` | bool | `false` | 启用 IPv6 |
 | `tcp_concurrent` | bool | `false` | 并发拨号。沿用首选地址族，交错尝试 IPv4 和 IPv6，每次拨号最多 4 个工作线程。后续地址和 DNS 解析共用本次连接时限 |
 | `external_controller` | string? | — | 外部控制器地址 |
 | `external_ui` | string? | — | 当前构建不提供静态面板文件，严格导入拒绝此设置 |
 | `secret` | string? | — | 控制器密钥 |
+
+## tun
+
+Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.tun`，两者同时出现会使导入失败。字段接受连字符或下划线写法，同一字段只能出现一次。[完整桌面配置](../README.zh-CN.md#tun-数据通路)采用规则模式和双栈出口。
+
+| 字段 | 默认值 | 行为 |
+|---|---|---|
+| `enable` | `false` | `start_proxy_from_*` 或 `start_corduit` 启动本地入站后启用桌面接管。修改此项需重启。单独调用 `engine::Corduit::start()` 只启动引擎服务 |
+| `stack` | `solidtcp` | 当前仅实现 SolidTCP。`system`、`gvisor`、`mixed` 和 `mips` 会触发配置错误 |
+| `device` | 平台默认 | Linux 默认 `corduit0`，Windows 默认 `Corduit`。macOS 由系统分配，也可指定 `utun` 或 `utun` 加十进制编号 |
+| `mtu` | `1400` | 1280–65535 字节，平台还可进一步限制。宿主 VPN 的 MTU 需与内核一致 |
+| `auto-route` | `true` | 关闭时仍保护出站套接字，路由由宿主管理。此时不能启用严格路由或配置排除前缀 |
+| `strict-route` | `false` | 启动时要求 IPv4 和 IPv6 均有可用物理默认出口。该检查不提供断网时的系统级流量阻断 |
+| `auto-detect-interface` | `true` | 自动选取物理出口。关闭后必须指定 `interface` |
+| `interface` | 未指定 | 限定物理出口，不能与 `device` 相同 |
+| `route-exclude-address` | `[]` | 最多 1024 个网络地址对齐的 IPv4 或 IPv6 CIDR。注册排除路由后再接管其他流量 |
+| `dns-mode` | `auto` | 决定本地 DNS 应答策略，与独立监听器开关无关 |
+| `dns-hijack` | `[]` | 最多 256 个目标。`any:53` 同时匹配 TCP 与 UDP，也可指定 `udp://192.0.2.53:53` 或 `tcp://[2001:db8::53]:5353` |
+
+`auto` 默认拦截 UDP 53 的 IN 类 A 和 AAAA，其他查询走普通 UDP 出站。`disabled` 关闭拦截。`native` 和 `hijack` 默认拦截 TCP 与 UDP 53。显式选择器替换默认匹配范围。`native` 始终返回真实地址，有引擎解析器时将其他 IN 查询交给 RecurseX，沿用分域策略和 DNSSEC 校验。`hijack` 遵循 `dns.enhanced-mode`。显式拦截且无法处理的类型返回 `NOTIMP`，不会转发给原始目标。TUN 合成地址应答清除 AD 位。
+
+拦截器每次接收一条问题，查询长度上限为 4096 字节。TCP 支持分段及流水线，最多 16 条连接，空闲超时为 15 秒。修改已生效的设备、路由、拦截策略或入站凭据前需停用 TUN。Android、HarmonyOS 和 [Apple Packet Tunnel](Apple-Packet-Tunnel.md) 由宿主安装系统路由，桌面设备名、排除路由和出口接口应从共享配置中移除。
 
 ## dns（DNS）
 
@@ -115,6 +137,9 @@ JSON 键名按转义解码后的文本判重，`"tag"` 和 `"t\u0061g"` 冲突�
 | `fake_ip_ttl` | u32 | `10` | 交给客户端的 fake 地址 TTL（秒），实际值不会超过 TUN Fake-IP 租约寿命 |
 | `hosts` | map | `{}` | 静态映射先于缓存和上游。值须为 IP 地址，键支持精确域名和通配模式，禁止单独的 `*`。精确映射优先于通配映射 |
 | `use_hosts` | bool | `true` | 是否启用 `hosts` |
+| `dnssec` | bool | `false` | 使用 RecurseX 在本地验证 DNSSEC 签名链 |
+| `dnssec-trust-anchors` | DS[] | RecurseX 默认值 | 可选的自定义信任锚。指定时必须启用 DNSSEC |
+| `persist` | object | 关闭 | 指定缓存目录、保存周期与快照读取上限，见[持久化缓存](#持久化缓存) |
 | `cache_size` | usize | `4096` | RecurseX 温缓存容量，1–65,536 条 |
 | `query_budget_ms` | u64 | `5000` | 查询预算，1–60,000 毫秒 |
 | `max_ttl_cap` | u32 | `604800` | 正应答 TTL 上限，0–604,800 秒 |
@@ -133,8 +158,9 @@ JSON 键名按转义解码后的文本判重，`"tag"` 和 `"t\u0061g"` 冲突�
 | `https://dns.google/dns-query` | DoH |
 | `h3://dns.google/dns-query` | DoH3 |
 | `quic://dns.adguard.com` | DoQ |
+| `masque://192.0.2.10:443/192.0.2.53:53#relay.example` | 经 TLS 验证的 CONNECT-UDP，示例地址需替换 |
 
-端口取值为 1–65,535。裸 IPv6 地址不拆分端口，指定端口时使用 `[2001:db8::53]:5353`。只有 DoH 和 DoH3 接受路径。路径连同查询参数最多 8,192 字节，须以 `/` 开头，空格、反斜杠和非 ASCII 字符须进行百分号编码。省略路径或只写 `/` 时使用 `/dns-query`。
+端口取值为 1–65,535。裸 IPv6 地址不拆分端口，指定端口时使用 `[2001:db8::53]:5353`。MASQUE 在斜线后指定目标套接字。DoH 和 DoH3 的 HTTP 路径连同查询参数最多 8,192 字节，须以 `/` 开头，空格、反斜杠和非 ASCII 字符须进行百分号编码。省略 HTTP 路径或只写 `/` 时使用 `/dns-query`。
 
 引导解析并发查询 A 和 AAAA，按 IPv4 在前的顺序为每个地址建立 RecurseX 转发条目。TLS 默认校验原主机名，显式 `#name` 可指定其他身份，例如 `https://8.8.8.8:443/dns-query#dns.google`。若 `#name` 为 IP，只有与它相同的地址可用。导入时会拒绝无效端口、错误的 IPv6 括号、非法 TLS 身份及不符合要求的 DoH 路径，错误信息按字段和下标定位。
 
@@ -142,7 +168,30 @@ JSON 键名按转义解码后的文本判重，`"tag"` 和 `"t\u0061g"` 冲突�
 
 桌面 TUN 在安装路由前捕获物理 DNS。每次捕获独立创建 RecurseX 解析器，按应答 TTL 缓存，并行查询 A 和 AAAA。UDP 应答截断时向同一端点重试 TCP。快照更换后丢弃旧查询结果。Linux 从 `/etc/resolv.conf` 读取直接可用的上游，macOS 只读取 `scutil --dns` 的首个解析器。两者均跳过环回存根和缺少可用物理出口的地址族。Windows 带接口作用域的 IPv6 DNS 需要匹配的出口。没有可用物理服务器时，接管期间不会调用系统解析器。此时应提供 IP 上游或独立的引导地址。
 
-标准库构建启用 RecurseX 的 DoT、DoH、DoH3 和 DoQ，使用内存缓存。未启用 `persist`、DNSSEC 或 MASQUE。`dns.enable` 控制独立监听器。引擎拨号仍会使用配置的上游。要仅使用分域上游或静态映射，须显式设置 `nameservers: []`。省略该字段会加载默认上游。仅启用静态映射时，未命中的域名沿用物理 DNS 或系统解析路径。独立监听器仍需要可用的上游或策略组。监听器在 UDP 和 TCP 均绑定成功后启动维护任务，停止时一并回收。
+要仅使用分域上游或静态映射，须显式设置 `nameservers: []`。省略该字段会加载默认上游。仅启用静态映射时，未命中的域名沿用物理 DNS 或系统解析路径。独立监听器、DNSSEC 和持久化均需要可用的上游或策略组。监听器在 UDP 和 TCP 均绑定成功后启动维护任务，停止时一并回收。
+
+### DNSSEC 与 MASQUE
+
+`dns.dnssec` 默认为 `false`。设为 `true` 后，RecurseX 根据本地信任锚验证签名链。上游的 AD 位无法替代验证。使用域名上游时，`default-nameserver` 或主、回退组必须包含 IP 字面量。分域策略需要覆盖验证链所需的 DNSKEY 和 DS 查询。独立监听器按本地验证状态、记录新鲜度和客户端 CD、DO、AD 位生成应答。
+
+省略 `dns.dnssec-trust-anchors` 使用 RecurseX 的默认信任锚。自定义列表会替换默认值，只能在启用 DNSSEC 时配置，长度为 1–64。每条 DS 包含 `name`、`keyTag`、`algorithm`、`digestType` 和十六进制 `digest`。摘要类型 2 对应 32 字节，类型 4 对应 48 字节。部署前从域管理方核对 DS 并安排密钥轮换。
+
+MASQUE 地址的代理和目标均为 IP 字面量。代理端口默认 443，目标端口和 `#` 后的代理 TLS 身份必填。IPv6 写作 `masque://[2001:db8::1]/[2001:db8::53]:53#relay.example`。斜线后是 UDP 目标。RecurseX 验证代理证书，通过 HTTP/1.1 Upgrade 建立 CONNECT-UDP 隧道，使用 RFC 9297 数据报胶囊转发 DNS。此配置只作用于 DNS 上游。代理可以看到目标和 DNS 数据。每个组内禁止混用 MASQUE 与直连上游。默认组使用 MASQUE 时，回退组也必须使用 MASQUE。显式分域组按各自配置转发。
+
+### 持久化缓存
+
+省略 `dns.persist` 只使用内存缓存。启用时 `path` 必填，指向可写目录。新建 Unix 目录权限为 `0700`，现有目录必须属于当前用户且不可由组或其他用户写入。快照包含未加密的域名和应答，应使用应用私有目录，并为每个同时运行的实例分配独立路径。
+
+```toml
+[dns.persist]
+path = './corduit-cache/dns'
+save-interval-ms = 60000
+frame-limit = 33554432
+```
+
+`save-interval-ms` 默认 60000，非零范围为 1000–86400000。设为 0 时关闭周期保存，正常停机仍会写入。`frame-limit` 默认 32 MiB，允许 1024–134217728 字节，限制读取的快照帧大小。该值不限制磁盘总占用。损坏或超限的快照不会阻止冷启动。
+
+引擎、监听器和独立回退解析器按角色及 DNS 策略隔离快照。引导解析、物理 DNS 和订阅预加载不写入该目录。恢复按原到期时间计算剩余 TTL，不继承已验证标记。`persist_dns_cache` 同步保存活动引擎缓存，未初始化时返回 0。监听器由自己的维护线程保存。更换策略后，旧文件可在引擎停机时清理。
 
 ## inbounds（入站）
 
@@ -226,7 +275,7 @@ VLESS UDP 仅在初始请求写入目标地址，后续每帧使用两字节大�
 
 ## rules（规则）
 
-完整语义（含 DNS 解析行为、匹配顺序、`match` 兜底）见 [Rules](Rules#2-规则表rules)。这里只列类型：
+DNS 解析、匹配顺序和 `match` 兜底规则见[规则表](Rules.md#2-规则表rules)。
 
 | `type` | `payload` 含义 | 示例 |
 |---|---|---|
@@ -247,7 +296,7 @@ VLESS UDP 仅在初始请求写入目标地址，后续每帧使用两字节大�
 
 ## rule_providers / proxy_providers（外部数据源）
 
-字段、约束、与第三方规则集的对照、后台刷新机制，全部在 [Rules](Rules#4-provider把外部规则和节点拉进来) 里，本文不再重复。
+字段约束、第三方规则集兼容性与后台刷新机制见 [Provider 配置](Rules.md#4-provider把外部规则和节点拉进来)。
 
 ## 校验规则（边界处一次性执行）
 

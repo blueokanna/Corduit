@@ -92,6 +92,13 @@ EOF 只表示对端关闭了流。按连接建立顺序检查，先确认节点�
 
 两组统计均包含 `queries`、`cache_hits`、`cache_misses`、`served_stale`、`prefetches`、`coalesced`、`policy_routed`、`fallback_triggered`、`failure_cache_hits` 和 `avg_resolve_us`。缓存未命中数不能换算为上游发包数。RecurseX 0.2.7 的转发路径没有完整记录上游查询和超时次数，因此接口省略这些计数。排查旧地址时同时核对 `max-ttl-cap` 和 `stale-window-secs`。TUN 返回的过期地址 TTL 为 0。
 
+### DNSSEC、MASQUE 与缓存恢复
+
+- 启用 DNSSEC 后收到 `SERVFAIL` 时，核对系统时间、信任锚及上游对 DO、CD、DNSKEY 和 DS 查询的支持。域名上游需有独立的 IP 引导地址。先通过独立监听器检查签名，TUN 合成地址应答会清除 AD。
+- MASQUE 代理和目标均须使用 IP 字面量。核对 `#` 后的 TLS 身份、证书链、代理是否支持 HTTP/1.1 CONNECT-UDP Upgrade 及目标 UDP 端口。仅提供 HTTP/3 的代理无法完成这条路径。
+- `persist_dns_cache` 返回 0 时，先确认是否只命中了静态映射或独立监听器。写入失败时检查目录所有者、权限和空间。重启后未命中时，核对 TTL、`frame-limit` 及上下两次的解析策略。损坏文件将按冷缓存处理。
+- `strict-route` 启动失败时，分别检查指定接口的 IPv4 与 IPv6 默认路由。单栈网络应关闭严格路由。停用失败时保留进程并重试 `disable_tun_mode`，以便清理尚未撤销的路由。
+
 **Q: 节点在别的客户端里能用（延迟测试正常），在引擎里却"秒连秒断"，日志同样没有任何错误？**
 
 这是 **legacy（pre-AEAD）VMess 服务器**的典型特征。订阅里的 `alterId > 0` 不是历史包袱——它意味着服务器（多为老版本 v2ray 或兼容配置）只接受**旧版握手**：客户端发送 `HMAC-MD5` 鉴权块 + AES-128-CFB 封装的请求头，服务器才认；而纯 AEAD 握手（现代客户端默认）会被服务器**直接关闭连接**，不回任何错误——表现就是零点几秒的静默断开，连参考实现 Xray 的最新版（同样只发 AEAD）打不通这类节点，只有按 `alterId>0` 发 legacy 握手的客户端能连。

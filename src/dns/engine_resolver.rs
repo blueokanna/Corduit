@@ -10,10 +10,9 @@
 //!
 //! # What this module owns, and what RecurseX owns
 //!
-//! RecurseX owns everything that is DNS: the wire codec, name compression, the
-//! semantic cache, the transports (UDP/TCP/DoT/DoH/DoH3/DoQ), request
-//! coalescing, retransmission accounting and upstream selection. This module
-//! owns exactly three things it cannot:
+//! RecurseX implements the wire codec, cache, DNSSEC validation, forwarding
+//! (UDP/TCP/DoT/DoH/DoH3/DoQ/MASQUE), request coalescing and retransmission.
+//! Corduit scopes persistent caches by role and profile, and adapts these inputs.
 //!
 //! 1. **The profile's shape.** A profile names its servers with a scheme —
 //!    `https://dns.google/dns-query` — and RecurseX refuses a hostname
@@ -38,7 +37,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -208,15 +207,22 @@ impl Default for EngineDnsSettings {
 }
 
 /// Parse operator DS records with the same algorithm and digest checks as RecurseX.
-pub(crate) fn trust_anchors(enabled: bool, supplied: Option<&[DnssecTrustAnchor]>) -> Result<Option<Vec<recurse_x::Record>>, &'static str> {
-    let Some(anchors) = supplied else { return Ok(None) };
+pub(crate) fn trust_anchors(
+    enabled: bool,
+    supplied: Option<&[DnssecTrustAnchor]>,
+) -> Result<Option<Vec<recurse_x::Record>>, &'static str> {
+    let Some(anchors) = supplied else {
+        return Ok(None);
+    };
     if !enabled || !(1..=64).contains(&anchors.len()) {
         return Err("dns.dnssec-trust-anchors requires DNSSEC and 1..64 DS records");
     }
     let mut cfg = recurse_x::config::Config::default();
     cfg.engine.dnssec = Some(true);
     cfg.engine.dnssec_trust_anchors = Some(anchors.to_vec());
-    let parsed = cfg.into_resolver_config().map_err(|_| "invalid dns.dnssec-trust-anchors DS record")?;
+    let parsed = cfg
+        .into_resolver_config()
+        .map_err(|_| "invalid dns.dnssec-trust-anchors DS record")?;
     Ok(Some(parsed.engine.dnssec_trust_anchors))
 }
 
@@ -382,7 +388,10 @@ impl EngineResolver {
             && valid_transport_group(&default)
             && valid_transport_group(&fallback)
             && !(is_tunnel(&default) && !fallback.is_empty() && !is_tunnel(&fallback));
-        let validation = Validation { enabled: settings.dnssec, anchors: anchors.unwrap_or_default() };
+        let validation = Validation {
+            enabled: settings.dnssec,
+            anchors: anchors.unwrap_or_default(),
+        };
 
         // Choose deterministic tie-breaks before RecurseX orders by specificity.
         let mut entries: Vec<_> = settings.policy.into_iter().collect();
@@ -392,24 +401,58 @@ impl EngineResolver {
         for (pattern, servers) in entries {
             // RecurseX reserves groups 0 and 1 for default and fallback.
             rules.push((pattern, 2 + policy.len()));
-            let group = parse_upstreams(&servers, "nameserver-policy");
-            valid &= group.len() == servers.len() && valid_transport_group(&group);
+            let mut group = parse_upstreams(&servers, "nameserver-policy");
+            if group.len() != servers.len() || !valid_transport_group(&group) {
+                // Keep the policy slot so a malformed group cannot use a partial
+                // set of servers or accidentally dispatch through the default.
+                group.clear();
+            }
             policy.push(group);
         }
         // A malformed low-level plan must not fall back to system DNS.
         let bootstrap = bootstrap_candidates(&settings.default_nameserver, &default, &fallback);
-        valid &= valid_transport_group(&bootstrap);
-        if settings.dnssec {
+        valid &= valid_transport_group(&bootstrap)
+            && settings
+                .default_nameserver
+                .iter()
+                .all(|raw| Upstream::parse(raw).is_ok_and(|server| server.is_literal()));
+        if settings.dnssec || snapshots.is_some() {
             valid &= !default.is_empty() || !policy.is_empty();
-            valid &= !bootstrap.is_empty() || !default.iter().chain(&fallback).chain(policy.iter().flatten()).any(Upstream::needs_bootstrap);
+        }
+        if settings.dnssec {
+            valid &= !bootstrap.is_empty()
+                || !default
+                    .iter()
+                    .chain(&fallback)
+                    .chain(policy.iter().flatten())
+                    .any(Upstream::needs_bootstrap);
         }
         let routes = NameserverPolicy::new(&rules).ok().filter(|_| valid);
         if routes.is_none() {
-            warn!("Invalid DNS policy, validation or transport settings, disabling upstream queries");
+            warn!(
+                "Invalid DNS policy, validation or transport settings, disabling upstream queries"
+            );
         }
 
         let (hosts, pins_localhost_subtree) = hosts_table(&settings.hosts);
-        if !settings.dnssec && settings.dnssec_trust_anchors.is_none() && default.is_empty() && policy.is_empty() && hosts.is_empty() {
+        let requested_tunnel = settings
+            .nameservers
+            .iter()
+            .chain(&settings.fallback)
+            .chain(&settings.default_nameserver)
+            .any(|s| {
+                s.trim_start()
+                    .get(..7)
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("masque:"))
+            });
+        if !settings.dnssec
+            && settings.dnssec_trust_anchors.is_none()
+            && !requested_tunnel
+            && snapshots.is_none()
+            && default.is_empty()
+            && policy.is_empty()
+            && hosts.is_empty()
+        {
             return None;
         }
         let explicit_fallback = !fallback.is_empty();
@@ -484,14 +527,22 @@ impl EngineResolver {
     pub fn persist_cache(&self) -> io::Result<usize> {
         let live = self.live.read();
         if self.plan.snapshots.is_none() {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "DNS persistence is disabled"));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DNS persistence is disabled",
+            ));
+        }
+        if live.retired {
+            return Err(io::Error::other("DNS resolver was replaced"));
         }
         let mut saved = 0;
         for resolver in live.primary.iter().chain(&live.fallback) {
             if resolver.config().persist.is_none() {
                 return Err(io::Error::other("DNS snapshot directory is unavailable"));
             }
-            saved += resolver.persist_cache().map_err(|_| io::Error::other("DNS snapshot save failed"))?;
+            saved += resolver
+                .persist_cache()
+                .map_err(|_| io::Error::other("DNS snapshot save failed"))?;
         }
         Ok(saved)
     }
@@ -638,6 +689,51 @@ impl EngineResolver {
         let mut answer = self.query_family(&name, rr_type, host)?;
         answer.ttl = answer.ttl.min(self.plan.cache.max_ttl_cap);
         Ok(answer)
+    }
+
+    /// Preserve DNSSEC and EDNS for native TUN queries that need no address synthesis.
+    pub(crate) fn answer_record(&self, request: &recurse_x::Message) -> recurse_x::Message {
+        let Some(question) = request.question() else {
+            return request.error_response(Rcode::FORMERR);
+        };
+        let name = &question.qname;
+        if self.plan.hosts.lookup(name).is_some()
+            || super::pattern::localhost_addresses(&name.to_string()).is_some()
+        {
+            return request.error_response(Rcode::NOERROR);
+        }
+        let Some((primary, fallback)) = self.live() else {
+            return request.error_response(Rcode::SERVFAIL);
+        };
+        let dns = &primary.config().dns;
+        let mut resolver = &primary;
+        if dns.policy.route(name) == Route::Default {
+            if !self.plan.fallback.is_empty() && dns.fallback.forces_fallback(name) {
+                if let Some(separate) = &fallback {
+                    resolver = separate;
+                } else if !dns.upstreams.has_fallback() {
+                    return request.error_response(Rcode::SERVFAIL);
+                }
+            } else if dns.upstreams.default.is_empty() {
+                return request.error_response(Rcode::SERVFAIL);
+            }
+        }
+        let mut reply = resolver.handle_query(request, None);
+        // RecurseX caps cached records, but a freshly forwarded RRset can carry the original TTL.
+        let ttl = if reply.answers.is_empty() {
+            self.plan.cache.negative_ttl_cap
+        } else {
+            self.plan.cache.max_ttl_cap
+        };
+        for record in reply
+            .answers
+            .iter_mut()
+            .chain(&mut reply.authorities)
+            .chain(&mut reply.additionals)
+        {
+            record.ttl = record.ttl.min(ttl);
+        }
+        reply
     }
 
     fn query_family(&self, name: &Name, rr_type: RrType, host: &str) -> io::Result<AddressAnswer> {
@@ -874,7 +970,10 @@ impl Plan {
 
         Some(ResolverConfig {
             cache: self.cache,
-            persist: self.persistence(match role { Role::Engine => "engine", Role::Client => "listener" }),
+            persist: self.persistence(match role {
+                Role::Engine => "engine",
+                Role::Client => "listener",
+            }),
             dns: DnsPolicy {
                 privacy: Default::default(),
                 hosts,
@@ -1030,12 +1129,16 @@ impl Drop for Live {
 }
 
 fn is_tunnel(group: &[Upstream]) -> bool {
-    group.first().is_some_and(|u| u.protocol() == UpstreamProtocol::Masque)
+    group
+        .first()
+        .is_some_and(|u| u.protocol() == UpstreamProtocol::Masque)
 }
 
 fn valid_transport_group(group: &[Upstream]) -> bool {
     let tunnel = is_tunnel(group);
-    group.iter().all(|u| (u.protocol() == UpstreamProtocol::Masque) == tunnel)
+    group
+        .iter()
+        .all(|u| (u.protocol() == UpstreamProtocol::Masque) == tunnel)
 }
 
 /// The live pair, when a build has succeeded.
@@ -1124,7 +1227,10 @@ fn bootstrap_candidates(
         return candidates;
     }
     for upstream in default.iter().chain(fallback.iter()) {
-        if upstream.is_literal() && (candidates.is_empty() || is_tunnel(&candidates) == (upstream.protocol() == UpstreamProtocol::Masque)) {
+        if upstream.is_literal()
+            && (candidates.is_empty()
+                || is_tunnel(&candidates) == (upstream.protocol() == UpstreamProtocol::Masque))
+        {
             push_unique(&mut candidates, upstream.clone());
         }
     }
@@ -1317,13 +1423,32 @@ fn retryable_dns_error(error: &io::Error) -> bool {
 /// Process-wide resolver, configured from the engine config.
 static ENGINE_RESOLVER: RwLock<Option<Arc<EngineResolver>>> = RwLock::new(None);
 
-/// Install (or clear) the engine resolver from the profile's DNS settings.
-///
-/// Called on every config conversion, so both initialize and reload paths stay
-/// in sync. Replacing the resolver shuts the previous one down: its maintenance
-/// thread stops and its cache, estimators and alias graph are released, so a
-/// reload does not leak a resolver per reload.
+/// Install an independently managed resolver. Call [`clear`] to release it.
 pub fn configure(settings: EngineDnsSettings) {
+    replace_resolver(build_resolver(settings), None);
+}
+
+/// A stale engine must never retire another engine's snapshot writers.
+pub(crate) struct ResolverRegistration(Weak<EngineResolver>);
+
+impl ResolverRegistration {
+    pub(crate) fn install(settings: EngineDnsSettings) -> Self {
+        let next = build_resolver(settings);
+        let owner = next.as_ref().map(Arc::downgrade).unwrap_or_default();
+        replace_resolver(next, None);
+        Self(owner)
+    }
+}
+
+impl Drop for ResolverRegistration {
+    fn drop(&mut self) {
+        if self.0.strong_count() != 0 {
+            replace_resolver(None, Some(&self.0));
+        }
+    }
+}
+
+fn build_resolver(settings: EngineDnsSettings) -> Option<Arc<EngineResolver>> {
     super::transport::install();
     let summary = format!(
         "{} default servers, {} policy entries, {} fallback servers, {} host entries",
@@ -1336,25 +1461,39 @@ pub fn configure(settings: EngineDnsSettings) {
     if replacement.is_some() {
         info!("Engine DNS resolver configured: {summary}");
     } else {
-        debug!("No engine DNS server configured ({summary}); outbound names use the system resolver");
+        debug!(
+            "No engine DNS server configured ({summary}); outbound names use the system resolver"
+        );
     }
-    replace_resolver(replacement);
+    replacement
 }
 
 /// Release the process-owned cache and maintenance workers when the proxy stops.
 pub fn clear() {
-    replace_resolver(None);
+    replace_resolver(None, None);
 }
 
-fn replace_resolver(next: Option<Arc<EngineResolver>>) {
+fn replace_resolver(next: Option<Arc<EngineResolver>>, owner: Option<&Weak<EngineResolver>>) {
     // Serialize final snapshots without holding the lookup lock across disk I/O.
     static REPLACE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _guard = REPLACE.lock();
-    if let Some(previous) = resolver() {
+    let pending = next
+        .as_ref()
+        .filter(|engine| engine.plan.snapshots.is_some())
+        .map(|engine| engine.live.write());
+    let previous = {
+        let mut current = ENGINE_RESOLVER.write();
+        if let Some(owner) = owner
+            && current.as_ref().map(Arc::as_ptr) != Some(owner.as_ptr())
+        {
+            return;
+        }
+        std::mem::replace(&mut *current, next.clone())
+    };
+    if let Some(previous) = previous {
         previous.retire_writers();
     }
-    let previous = std::mem::replace(&mut *ENGINE_RESOLVER.write(), next);
-    drop(previous);
+    drop(pending);
 }
 
 /// The selected profile, including a resolver that has not been bootstrapped yet.

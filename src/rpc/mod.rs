@@ -242,6 +242,7 @@ fn dispatch_with_context(
         "get_rules" => call(api::get_rules()),
         "get_dns_config" => call(api::get_dns_config()),
         "get_dns_stats" => value(&api::get_dns_stats()),
+        "persist_dns_cache" => call(api::persist_dns_cache()),
         "set_proxy_mode" => {
             let mode = args.i32("mode")?;
             call(api::set_proxy_mode(mode))
@@ -490,6 +491,7 @@ pub const CORDUIT_METHODS: &[&str] = &[
     "get_rules",
     "get_dns_config",
     "get_dns_stats",
+    "persist_dns_cache",
     "set_proxy_mode",
     "get_proxy_mode",
     // TUN / VPN

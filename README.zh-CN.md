@@ -46,7 +46,7 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 
 ## 设计动机
 
-宿主可在接管流量前离线检查配置和路由引用，再将同一份配置交给引擎运行。NextJson 0.1.6 负责 JSON、TOML、类型解码和 YAML 输出。Saphyr 提供 YAML 解析事件，用于检查重复键、限制别名展开。RustBinary 0.1.10 编解码完整配置和 C ABI 消息。锁定的依赖图不含 Serde 系列库。
+宿主可在接管流量前离线检查订阅与路由引用，再将同一份配置交给引擎。NextJson 0.1.6 原生解析 JSON、TOML 和单文档 YAML，三种格式共用同一套类型定义。Corduit 在解码过程中保留每个 YAML 键，按转义还原后的键名判重，并限制别名展开。RustBinary 0.1.10 编解码完整配置和 C ABI 消息。锁定的依赖图不含 Serde 系列库。
 
 ## 能力概览
 
@@ -58,7 +58,7 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 | **规则类型** | `domain`、`domain-suffix`、`domain-keyword`、`domain-regex`、`geosite`、`geoip`、`ip-cidr`、`src-ip-cidr`、`src-port`、`dst-port`、`in-port`/`in-type`/`in-name`/`in-user`、`process-name`、`process-path`、`network`、`rule-set`、`proxy-mode`、`and`/`or`/`not`、`match` |
 | **规则集** | sing-box 源格式 JSON 与 SRS v1–5。Mihomo 文本和 YAML/JSON 载荷，以及域名和 CIDR 类型的 MRS v1 |
 | **Geo 数据** | `geosite.dat`（分类）、`geoip.dat` 与 `Country.mmdb`（地址归属） |
-| **DNS** | [RecurseX 0.2.7](https://crates.io/crates/recurse-x/0.2.7) 支持双栈引导解析、域名后缀策略、回退缓存、应答过滤与可选的 DNS 监听器 |
+| **DNS** | [RecurseX 0.2.7](https://crates.io/crates/recurse-x/0.2.7) 支持双栈引导解析、分域策略、DNSSEC 验证、MASQUE CONNECT-UDP、持久化缓存和 UDP/TCP 监听 |
 | **运行时** | 热重载、逐连接流量统计、JSON-RPC 控制面、C ABI、Android JNI |
 
 ## 协议支持
@@ -78,7 +78,8 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 | 类型 | 说明 |
 |---|---|
 | `direct`、`reject` | 直连；fail-closed 拒绝 |
-| `socks5`、`socks4`/`socks4a`、`http` | 明文或 TLS 包裹的 HTTP 代理 |
+| `socks5`、`socks4`/`socks4a` | SOCKS 代理客户端 |
+| `http` | HTTP 代理，可选 TLS |
 | `shadowsocks` | 2017 AEAD 密码套件；SIP003 插件 `obfs`、`v2ray-plugin`、`shadow-tls` 全部以仓库内流实现 |
 | `shadowsocksr` | TCP，支持 `origin`、`auth_sha1_v4`、`auth_aes128_md5`、`auth_aes128_sha1` |
 | `snell` | v4 与 v5，`obfs: http` / `obfs: tls` |
@@ -113,7 +114,7 @@ XHTTP 和 gRPC 要求 ALPN 协商为 `h2`，WebSocket 使用 HTTP/1.1。导入�
 - **`protocol`**、**`crypto`** —— 线路编解码与密码学原语，两者均兼容 `no_std`。
 - **`common`** —— 同步原语、套接字、缓冲流、定时器、取消机制及订阅更新使用的 HTTP 客户端。
 
-`protocol` 和 `crypto` 可独立于 `engine` 编译。
+`protocol` 和 `crypto` 可独立于 `engine` 编译。配置校验器复用 SolidTCP 的 DNS 选择器解析逻辑，确保校验与报文分发采用相同的目标匹配规则。
 
 ## 执行模型
 
@@ -125,7 +126,7 @@ XHTTP 和 gRPC 要求 ALPN 协商为 `h2`，WebSocket 使用 HTTP/1.1。导入�
 
 ## 构建
 
-最低支持 Rust 1.95，使用 2024 版次。`.srs` 解压使用 `zlib-rs`，`.mrs` 解压由 `engine::ruleset::zstd` 的 Rust 实现负责。Cargo 按 `Cargo.lock` 解析注册表依赖。CI 检查锁文件中的 Serde 包，并检查仓库中是否存在随库分发的第三方源码。
+最低支持 Rust 1.95，使用 2024 版次。启用 `std` 时，RecurseX 的 DNSSEC 依赖 `ring`，需要目标平台的 C 工具链。`.srs` 使用 `zlib-rs` 解压，`.mrs` 使用内置的 Rust 解码器。Cargo 按 `Cargo.lock` 解析注册表依赖。CI 检查锁文件中的 Serde 包及仓库中随库分发的第三方源码。
 
 ```bash
 cargo build --locked --release
@@ -164,7 +165,9 @@ cargo run --locked --example json_api
 
 Courierust 1.1.3 提供 HTTP/1.1、HTTP/2、常规 TLS 和 gRPC 编解码。指定解析器的下载通过预连接套接字使用 HTTP/1.1，保留原始 Host 和 TLS 认证名称，拒绝 HTTPS 降级跳转。Xray 流分帧、REALITY 和协议专用 ClientHello 扩展由 Corduit 处理。
 
-YAML 锚点与别名可复用节点设置。`<<` 接受单个映射别名，按键浅合并，显式字段始终优先。展开另设 524,288 个节点和 16 MiB 文本的预算。自定义域名表可直接引用 `RULE-SET`，也可通过 Corduit 扩展 `geosite-providers` 显式映射分类。未映射的 `GEOSITE` 仍需数据库，同名规则集不会自动接管匹配。
+YAML 配置仅接受单文档，最多嵌套 48 层，解析事件上限为 524,288 次。`<<` 接受单个映射别名，按键浅合并，显式字段始终优先。保留锚点与展开别名共用额外的 524,288 个节点和 16 MiB 文本预算。递归别名和自定义标签会使校验失败。
+
+自定义域名表可直接使用 `RULE-SET`，也可通过 [`geosite-providers`](wiki/Rules.md#geosite-providers) 显式映射分类。未映射的 `GEOSITE` 仍需数据库，同名规则集不会自动接管匹配。
 
 以下原生配置在环回地址上启动 HTTP/SOCKS5 混合监听，并将全部连接路由至直连出站。
 
@@ -183,11 +186,15 @@ YAML 锚点与别名可复用节点设置。`<<` 接受单个映射别名，按�
 
 在 `load-balance` 组中设置 `strategy: smart`，Clash 配置也可使用 `type: smart`。通过 `url` 或 `urls` 指定最多 8 个 HTTP(S) 探测地址。选路优先采用同一服务、其次同一地址族的探测结果，综合考虑延迟、抖动、活跃 TCP 连接数和近期失败记录。样本有效期取三个探测周期和 30 秒中的较长者。目标失败后退避 5 至 60 秒，UDP 入队成功不会清除失败记录。远端解析可能使最终地址族对本地不可见。
 
-RecurseX 0.2.7 处理配置指定的 DNS 查询及桌面 TUN 启动前捕获的物理 DNS。每次网络快照独立维护缓存。UDP 应答截断时向同一端点重试 TCP。引导解析为每个地址建立独立的转发条目，保留 TLS 认证名称。若指定 IP 作为认证身份，只有相同的地址可用。命中分域策略的查询失败时，不会改用默认上游。仅配置分域上游时，未命中的查询在本地失败，不会发往根服务器。
+RecurseX 0.2.7 处理配置指定的 DNS 查询及桌面 TUN 启动前捕获的物理 DNS。每次网络快照独立维护缓存。普通 UDP DNS 应答截断时向同一端点重试 TCP。引导解析为每个地址建立独立的转发条目，保留 TLS 认证名称。若指定 IP 作为认证身份，只有相同的地址可用。命中分域策略的查询失败时，不会改用默认上游。仅配置分域上游时，未命中的查询在本地失败，不会发往根服务器。
 
 引擎、独立 DNS 监听器与 TUN 采用相同的 RecurseX 静态映射规则，精确域名优先于通配符。`use-hosts: false` 关闭静态映射。`fake-ip-filter` 中的裸域名仍匹配域名本身及其子域。
 
-RecurseX 负责编解码 TUN DNS 报文，Corduit 维护可反查的 Fake-IP 租约。真实上游应答沿用剩余 TTL，最长 60 秒，过期应答的 TTL 为零。可通过 `query-budget-ms`、`max-ttl-cap`、`negative-ttl-cap` 和 `stale-window-secs` 调整查询与缓存策略。`get_dns_stats` 读取当前引擎的解析统计，不触发查询。
+`dns.enable` 只控制独立 UDP/TCP 监听器。引擎拨号和 TUN 拦截可独立使用 DNS 策略。RecurseX 负责编解码报文，Corduit 维护可反查的 Fake-IP 租约。TUN 返回真实地址时沿用剩余 TTL，最长 60 秒，过期地址的 TTL 为零。`native` 模式下，TXT、MX 等其他 IN 记录交由引擎解析器处理，遵循配置的 TTL 上限。`query-budget-ms` 和 `stale-window-secs` 分别限制查询耗时与过期复用窗口。`get_dns_stats` 读取解析统计，不触发查询。
+
+- **DNSSEC** 在本地验证签名链，默认采用 RecurseX 信任锚，也可用 `dns.dnssec-trust-anchors` 指定 DS 记录。使用域名上游时必须提供可引导解析的 IP 地址。TUN 合成的地址应答始终清除 AD 位。
+- **MASQUE** 上游写作 `masque://192.0.2.10:443/192.0.2.53:53#relay.example`，依次指定代理、目标 DNS 和代理证书名称。部署时需替换示例地址。RecurseX 先验证 TLS 并完成 HTTP/1.1 CONNECT-UDP 协商，再发送 DNS 数据报。默认组采用 MASQUE 时，禁止回退至直连 DNS。
+- **持久化** 默认关闭。`dns.persist.path` 指向私有目录。引擎、独立监听器和单独建立的回退解析器按角色与 DNS 策略分文件保存。快照包含未加密的 DNS 数据。`persist_dns_cache` 立即保存已初始化的引擎缓存并返回条目数。通过进程 API 或 `Corduit::stop()` 正常停机时，引擎会等待最后一次快照写入结束。恢复时保留原到期时间，清除已验证标记。
 
 启用 TCP 并发拨号后，最多四个工作线程交错尝试 IPv4 和 IPv6 地址，首批失败后在原超时预算内继续尝试后续地址。
 
@@ -203,16 +210,47 @@ Mihomo 域名载荷中，`example.com` 只匹配该域名，`+.example.com` 同�
 
 启用 TUN 前，先启动可从环回地址访问的 SOCKS5 或混合入站。替换隧道前，引擎会检查 SOCKS5 协商与认证。修改入站端点、认证凭据、IPv6 策略或客户端 DNS 映射前，需先停用 TUN。通过 REST 更新当前引擎配置时执行相同的检查。
 
+设置 `tun.enable: true` 后，进程 API 在本地入站就绪后启动桌面接管。下列配置将匹配流量交给物理接口直连，并要求 IPv4 和 IPv6 均有默认出口。单栈网络应将 `strict-route` 设为 `false`。
+
+```yaml
+mixed-port: 17890
+mode: rule
+ipv6: true
+dns:
+  nameserver: ["tls://1.1.1.1:853#cloudflare-dns.com"]
+  dnssec: true
+  persist:
+    path: ./corduit-cache/dns
+    save-interval-ms: 60000
+tun:
+  enable: true
+  stack: solidtcp
+  mtu: 1500
+  auto-route: true
+  strict-route: true
+  auto-detect-interface: true
+  dns-mode: native
+  dns-hijack: ["any:53"]
+  route-exclude-address: ["192.168.0.0/16", "fd00::/8"]
+rules: ["MATCH,DIRECT"]
+```
+
+当前协议栈仅支持 `solidtcp`。`auto` 默认处理 UDP 53 上的 IN 类 A 和 AAAA 查询，其他查询按普通 UDP 转发。`native` 返回真实地址，`hijack` 遵循 `dns.enhanced-mode`，两者默认接管 TCP 和 UDP 53。显式选择器替换默认匹配范围。`disabled` 将 DNS 报文交给常规路由。设备命名与记录类型详见 [TUN 配置](wiki/Configuration.md#tun)。
+
 | 平台 | 流量接管与出站 |
 |---|---|
 | Linux | 使用 `fastun`、`/dev/net/tun` 和 `iproute2`，需要创建接口和修改路由的权限。出站套接字通过 `SO_BINDTODEVICE` 绑定物理接口。 |
 | macOS | 原生 `utun` 配合 `IP_BOUND_IF` 和 `IPV6_BOUND_IF`，也可接入宿主管理的 Network Extension。 |
-| Windows | 使用 Wintun、物理接口绑定和代理地址排除路由。全局模式目前要求 IPv4 网关及 IPv4 代理地址。 |
-| iOS | Network Extension 通过 `NEPacketTunnelFlow` 交换原始 IP 包，或显式提供隧道描述符。 |
+| Windows | 使用 Wintun，按地址族绑定物理出口。全局模式要求至少一个代理地址具备可用出口。 |
+| iOS | [Packet Tunnel 扩展](wiki/Apple-Packet-Tunnel.md) 通过 `NEPacketTunnelFlow` 交换原始 IP 包。应用与扩展均需匹配的授权和签名。 |
 | Android | `VpnService` 提供描述符，经 JNI 保护出站套接字。 |
 | HarmonyOS | `VpnExtensionAbility` 提供描述符，逐个保护出站套接字或申请进程级豁免。 |
 
-Linux 和 macOS 在接管前验证 TCP、UDP 套接字创建钩子和各地址族的物理接口绑定能力。`rule` 和 `direct` 模式下的直连流量绑定原出口，缺少对应出口时返回 `NetworkUnreachable`。每个地址族安装两条 `/1` 路由，更具体的局域网路由仍优先。停用时逆序撤销路由，保留删除失败的记录以便重试。[Linux 网络命名空间测试](tests/linux_tun.rs) 检查全局接管、双栈直连的物理源地址、DNS 和回滚，需要 Linux 主机、TUN 设备及相应权限。
+Linux 和 macOS 在接管前验证 TCP、UDP 套接字创建钩子和各地址族的物理接口绑定能力。`rule` 和 `direct` 模式下的直连流量绑定原出口，缺少对应出口时返回 `NetworkUnreachable`。自动路由为每个可用地址族安装两条 `/1` 路由，更具体的局域网路由仍优先。停用时逆序撤销路由，保留删除失败的记录以便重试。
+
+[Linux 网络命名空间测试](tests/linux_tun.rs) 已在无外部网卡的 QEMU 虚拟机中通过。测试环境为 Alpine，内核版本为 Linux 6.18.68，覆盖全局接管、`rule` 和 `direct` 模式下的双栈直连源地址、网段排除、DNS、冲突回滚和停用恢复。同一环境还通过了快照权限检查及嵌入式引擎重启后离线读取 DNS 缓存的测试。
+
+macOS 和 Windows 的系统路由接管，以及签名后的 iOS 扩展收发报文，仍需分别在目标系统上验收。
 
 如果系统只提供 `127.0.0.53` 等本地 DNS 存根，接管前需配置可独立访问的 IP 上游，或用 `default-nameserver` 引导解析上游域名。桌面接管与 Apple 扩展的调用顺序见 [ArcadiaPlus 宿主接入](wiki/Rust-API.md#arcadiaplus)。
 
@@ -238,28 +276,32 @@ Unix 与 Windows 上，每个 VLESS UDP 接收线程最多管理 32 条关联。
 
 在桌面系统执行 `cargo bench --locked --bench relay`。[测试程序](benches/relay.rs) 在独立进程中启动 Corduit，使用环回 SOCKS5 入口和 DIRECT 出站，分别在建立 1 条、128 条隧道以及全部关闭 4 秒后采集代理进程内存。内存以字节计，Windows 另报进程私有提交量。吞吐测试覆盖单路上传、单路下载、全双工和八路并发下载，单位为 MiB/s，每个阶段均校验接收内容。
 
-对照已有的本机 SOCKS5 代理时，将 `CORDUIT_BENCH_PROXY` 设为环回监听地址与端口，`CORDUIT_BENCH_PID` 设为代理进程 ID。[Windows 测试脚本](scripts/compare-relay.ps1) 在同一台 Windows x64 主机上轮换四个内核的执行顺序。四轮共启动 16 个独立代理进程，每次校验 1.25 GiB 载荷。下表为 Corduit `0.4.6`、Concord `v0.1.0+3`、mihomo `v1.19.35` 和 sing-box `v1.14.10` 的测量中位数。该轮对照使用依赖裁剪和 TUN DNS 报文改造前的 Corduit 构建。
+对照已有的本机 SOCKS5 代理时，将 `CORDUIT_BENCH_PROXY` 设为环回监听地址与端口，`CORDUIT_BENCH_PID` 设为代理进程 ID。[Windows 测试脚本](scripts/compare-relay.ps1) 在同一台 Windows x64 共享主机上轮换四个内核的执行顺序。四轮共启动 16 个独立代理进程，每次校验 1.25 GiB，合计 20 GiB。下表为 Corduit `0.4.6`、Concord `v0.1.0+3`、mihomo `v1.19.35` 和 sing-box `v1.14.10` 的四轮中位数。全部流量均使用 IPv4 环回和 SOCKS5 DIRECT。
 
 | 指标 | Corduit | Concord | mihomo | sing-box |
 |---|---:|---:|---:|---:|
-| 128 条空闲隧道的私有提交量 (MiB) | 2.668 | 6.047 | 63.826 | 61.230 |
-| 从 1 条至 128 条隧道的私有提交增量 (MiB) | 0.789 | 1.238 | 4.098 | 3.955 |
-| 空闲工作集 (MiB) | 10.197 | 18.510 | 28.299 | 36.580 |
-| 代理进程 CPU 时间 (ms/GiB) | 731.20 | 1024.80 | 1018.80 | 756.40 |
-| 上传 (MiB/s) | 855.65 | 1077.50 | 1125.05 | 108.75 |
-| 下载 (MiB/s) | 640.95 | 877.75 | 895.65 | 105.30 |
-| 全双工 (MiB/s) | 965.55 | 956.55 | 1178.35 | 177.80 |
-| 八路并发下载 (MiB/s) | 5448.05 | 4408.30 | 3925.95 | 2323.75 |
-| 已建隧道 RTT P95 (µs) | 110.75 | 100.75 | 111.80 | 97.10 |
+| 128 条空闲隧道的私有提交量 (MiB) | 2.684 | 6.080 | 63.635 | 60.732 |
+| 从 1 条至 128 条隧道的私有提交增量 (MiB) | 0.799 | 1.197 | 3.801 | 4.049 |
+| 空闲工作集 (MiB) | 10.330 | 18.557 | 28.408 | 36.547 |
+| 代理进程 CPU 时间 (ms/GiB) | 1062.80 | 1293.60 | 1456.00 | 994.00 |
+| 上传 (MiB/s) | 770.10 | 781.45 | 564.35 | 91.35 |
+| 下载 (MiB/s) | 816.15 | 674.25 | 481.85 | 88.90 |
+| 全双工 (MiB/s) | 686.50 | 678.65 | 796.15 | 180.90 |
+| 八路并发下载 (MiB/s) | 5070.65 | 3688.15 | 2024.45 | 1808.45 |
+| 已建隧道 RTT P50 (µs) | 74.35 | 72.90 | 90.40 | 108.70 |
+| 已建隧道 RTT P95 (µs) | 118.15 | 125.85 | 300.95 | 428.55 |
+| 已建隧道 RTT P99 (µs) | 174.55 | 179.00 | 683.15 | 692.90 |
 
-按四轮中位数计算，Corduit 的空闲私有提交量和每 GiB 的 CPU 时间最低，八路下载吞吐最高。mihomo 的单路上传、下载和全双工吞吐最高，sing-box 的 RTT P95 最低。Corduit 单路下载在 457.00 至 1,469.30 MiB/s 之间波动。结果仅适用于共享主机的 IPv4 环回路径，未覆盖 TUN、DNS、加密出站、Smart 选路、广域网或移动设备。[逐轮原始记录](benches/relay/windows-x64-2026-12-19-bounded.txt) · [测量方法与取值范围](wiki/Performance.md)
+按四轮中位数计算，Corduit 的空闲私有提交量最低，单路和八路下载吞吐最高。Concord 上传最快，RTT P50 最低。mihomo 全双工吞吐最高，sing-box 每 GiB 消耗的 CPU 时间最少。Corduit 八路下载在 1,594.80 至 6,820.00 MiB/s 之间波动。此前两次未完成四轮的测量单独保留。结果未覆盖系统 TUN、上游 DNS、加密出站、Smart 选路、广域网或移动设备。
+
+[逐轮原始记录](benches/relay/windows-x64-2026-12-19-shutdown.txt) · [测量方法、取值范围与中断记录](wiki/Performance.md#引擎停机快照修复构建)
 
 ### 协议栈合成测试
 
-[六轮交替测量](benches/relay/windows-x64-2026-12-19-stack.txt) 使用同一 Windows 构建，仅测试 Corduit。两项测试均包含报文生成和校验，未启用系统 TUN 设备或更改宿主路由。
+两项测试均在 Windows x64 上单独测量 Corduit，包含报文生成与校验，使用内存队列，未启用系统 TUN 设备或更改宿主路由。[最初六轮交替测量](benches/relay/windows-x64-2026-12-19-stack.txt)与[后续各批构建](wiki/Performance.md#tun-dns-合成测量)分别统计。
 
 - `cargo bench --locked --bench relay -- --solidtcp` 通过本地 SOCKS5 对端逐条验证 128 条 TCP 连接，再用其中一条双向各传输 16 MiB。128 条空闲连接的私有提交量中位数为 2.377 MiB。传输耗时中位数为 1,070.5 ms，范围为 172–65,589 ms。第 3 轮耗时 65,589 ms，已计入统计。[单独复测六轮](benches/relay/windows-x64-2026-12-19-solidtcp-repeat.txt) 耗时 235–293 ms，首次测量的长延迟原因尚未定位。
-- `cargo bench --locked --bench relay -- --tun-dns` 对 16,384 个域名共提交 65,536 次查询，每批 32 个报文。六轮均通过 DNS 回包、Fake-IP 唯一分配和稳定复用校验，队列零丢包。吞吐中位数为每秒 822,227 次，范围为每秒 71,602–1,169,440 次。[接入 RecurseX 报文编解码后另测六轮](benches/relay/windows-x64-2026-12-19-recursex-dns.txt)，中位数为每秒 990,390 次，包含耗时 1,421 ms 的第 2 轮。[统一域名匹配规则后复测六轮](benches/relay/windows-x64-2026-12-19-dns-policies.txt)，中位数为每秒 1,172,007 次，单轮耗时 55–59 ms。三批测量都使用默认过滤配置，只处理本地 Fake-IP，不访问上游 DNS。
+- `cargo bench --locked --bench relay -- --tun-dns` 对 16,384 个域名提交 65,536 次 UDP A 查询，每批 32 个报文。[六轮测量](benches/relay/windows-x64-2026-12-19-dns-shutdown.txt)均通过 DNS 应答、Fake-IP 唯一分配和稳定复用校验，队列零丢包。吞吐中位数为每秒 1,032,738.5 次，范围为每秒 953,592–1,139,953 次。该负载采用默认过滤配置，仅使用本地 Fake-IP 地址池，未涉及上游解析、DNSSEC、MASQUE 或快照读写。
 
 ## 安全模型
 
@@ -288,7 +330,8 @@ CI 在 Linux、macOS 和 Windows 上运行测试，同时检查最低支持的 R
 
 | 平台 | 状态 |
 |---|---|
-| Linux、macOS、Windows | 引擎支持并纳入桌面 CI；特权捕获需要原生主机测试 |
+| Linux | 已在隔离的 QEMU 网络命名空间中验证特权双栈接管和停用恢复 |
+| macOS、Windows | 已实现桌面引擎与原生接管，`utun` 和 Wintun 仍需在对应系统上进行特权验收 |
 | Android | 引擎和 JNI 桥接支持；`VpnService` 生命周期及套接字保护由宿主负责 |
 | iOS | 引擎和 Network Extension 集成支持；签名权限和真机运行由宿主负责 |
 | HarmonyOS（`target_env = ohos`） | 引擎和 VPN 描述符支持；VPN 扩展及真机运行由宿主负责 |
@@ -322,8 +365,8 @@ src/
 | `DOMAIN-KEYWORD` 匹配 | 与关键词数量线性相关 | 关键词集合保持精简，或用 `domain-regex` 表达 |
 
 ## 支持
-如果您有发现 **Corduit** 内核存在任何问题，请将 bug 和功能请求提交至
-[GitHub Issues](https://github.com/blueokanna/Corduit/issues)。
+
+缺陷报告和功能请求请提交至 [GitHub Issues](https://github.com/blueokanna/Corduit/issues)。报告网络故障时，请附构建版本、平台、受影响的地址族及可复现问题的最小脱敏配置。分享日志前请移除订阅地址、凭据与私钥。
 
 <a href="https://star-history.com/#blueokanna/Corduit&Date">
   <picture>

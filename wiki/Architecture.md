@@ -35,9 +35,13 @@ flowchart TB
 
 ## 配置与解析器
 
-[配置导入](../src/engine/config/import.rs) 将 JSON、YAML、TOML 和 RustBinary 统一为 NextJson 值，再校验出站、策略组、规则及订阅引用。YAML 在构造值之前通过 Saphyr 事件检查重复键和别名展开预算。订阅下载使用待加载配置的 DNS，刷新失败时保留已发布的运行快照。
+[配置导入](../src/engine/config/import.rs) 将 JSON、YAML、TOML 和 RustBinary 统一为 NextJson 值，再校验出站、策略组、规则及订阅引用。YAML 保护层给映射键附加序号，并将锚点和引用记录在独立索引中。NextJson 原生 YAML 解码器构造值树后，导入器还原键名、检查重复项，再按预算展开已定义的别名。订阅预加载使用待安装配置的解析策略，不读写运行中的 DNS 快照。
 
 [引擎解析器](../src/dns/engine_resolver.rs) 在离线阶段编译 RecurseX 分域策略。首次查询时才解析上游主机名，并为每个可用地址建立转发条目。不可达的分域组保留原有编号，避免请求落入其他组。引擎与客户端监听器复用同一套策略，各自维护缓存。TUN 使用 RecurseX 解析和生成 DNS 报文，SolidTCP 持有可反查的 Fake-IP 租约。
+
+启用持久化后，解析计划根据转发组、分域规则、静态映射、TTL 和信任锚生成缓存命名空间。重载先发布新解析器，在旧维护线程完成最后一次保存后再允许新实例恢复快照。磁盘操作期间不占用全局查找锁。独立监听器在 UDP 与 TCP 均绑定成功后启动维护线程，停止时等待服务循环退出，再关闭解析器并回收线程。
+
+[桌面路由](../src/netstack/route/desktop.rs) 先选择可用物理出口，再绑定出站套接字，最后安装排除路由与接管路由。每条变更在成功后记入日志。启动失败和正常关闭共用逆序撤销逻辑。Apple 扩展通过 [Packet Tunnel Provider](Apple-Packet-Tunnel.md) 管理系统网络设置，内核以会话 ID 隔离不同代次的报文队列。
 
 ## 与 Courierust 的分工
 
@@ -177,7 +181,7 @@ sequenceDiagram
 
 运行中的监听器可能需要复用旧端口，重新绑定期间接入会短暂中断。新监听器的连接处理线程会等待出站、路由和配置全部就绪。若启动失败，等待中的连接会关闭。已经开始转发的连接不参与这次切换。
 
-ProviderUpdater 在 `Corduit::start` 时启动、`stop` 时停止，默认 60 秒 tick，按各自 `interval` 刷新订阅/规则并跑健康检查（见 [Rules](Rules#6-后台-providerupdater)）。
+`ProviderUpdater` 随引擎启动和停止，默认每 60 秒检查一次任务，按各自的 `interval` 刷新节点与规则并执行健康检查。详见[后台调度](Rules.md#6-后台-providerupdater)。
 
 ## no_std 核心
 
@@ -212,7 +216,7 @@ flowchart LR
     INBOUND --> V5
 ```
 
-详细说明见 [Security](Security)。
+详细说明见[安全模型](Security.md)。
 
 ## no_std 边界
 

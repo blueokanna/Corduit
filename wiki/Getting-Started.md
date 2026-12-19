@@ -4,11 +4,11 @@
 
 ## 1. 依赖
 
-在 `Cargo.toml` 里加：
+使用 Rust 1.95 或更新版本。标准库构建包含 RecurseX DNSSEC，需安装目标平台的 C 工具链。将宿主工程与本仓库放在同一目录下时，可直接引用本地检出版本。
 
 ```toml
 [dependencies]
-corduit = "0.2"
+corduit = { path = "../Corduit" }
 ```
 
 **不需要任何 async runtime**。Corduit 是同步引擎：没有 tokio，不需要

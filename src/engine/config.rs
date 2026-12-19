@@ -3,8 +3,10 @@ use crate::dns::engine_resolver::{
     default_max_ttl_cap, default_negative_ttl_cap, default_query_budget_ms,
     default_stale_window_secs,
 };
+mod tun;
 pub mod validator;
 mod wire;
+pub use tun::TunSettings;
 
 pub use import::{ImportedConfig, import_config_json, parse_clash_rule};
 pub(crate) use import::{codec, provider_nodes, split_ffi_profile};
@@ -65,6 +67,9 @@ impl Config {
 /// General configuration
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct GeneralConfig {
+    #[njson(default)]
+    pub tun: TunSettings,
+
     /// Listening port for SOCKS5 proxy.
     ///
     /// Read by the TUN startup path to decide which local inbound captured
@@ -119,6 +124,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
+            tun: TunSettings::default(),
             socks_port: None,
             mixed_port: None,
             authentication: None,

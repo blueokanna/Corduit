@@ -178,14 +178,15 @@ impl DnsServer {
     /// Stop and wait for every loop to exit.
     pub fn stop(&self) {
         self.server.shutdown();
+        self.server.join();
         if let Some(maintenance) = &self.maintenance {
             maintenance.resolver.shutdown();
-            let handle = maintenance.worker.lock().take();
-            if let Some(handle) = handle {
-                let _ = handle.join();
+            if let Some(handle) = maintenance.worker.lock().take()
+                && handle.join().is_err()
+            {
+                tracing::warn!("DNS listener maintenance worker panicked during shutdown");
             }
         }
-        self.server.join();
         info!("DNS listener stopped");
     }
 }

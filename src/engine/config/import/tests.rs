@@ -1,6 +1,103 @@
 use super::*;
 
 #[test]
+fn documented_desktop_profiles_import_with_the_same_dns_and_route_policy() {
+    let profiles = [
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.zh-CN.md")),
+    ]
+    .map(|readme| {
+        let yaml = readme
+            .split("```yaml")
+            .skip(1)
+            .filter_map(|block| block.split_once("```").map(|(text, _)| text))
+            .find(|block| block.lines().any(|line| line == "tun:"))
+            .expect("desktop TUN profile");
+        let profile = Config::import_yaml(yaml).unwrap();
+        let tun = &profile.config.general.tun;
+        assert!(tun.enable && tun.strict_route && tun.dns_mode == "native");
+        assert!(profile.config.dns.dnssec && profile.config.dns.persist.is_some());
+        nextjson::to_value(&profile).unwrap()
+    });
+    assert_eq!(profiles[0], profiles[1]);
+}
+
+#[test]
+fn tunneled_dns_trust_snapshots_and_capture_settings_round_trip_offline() {
+    let path =
+        std::env::temp_dir().join(format!("corduit-import-{:016x}", getrandom::u64().unwrap()));
+    let input = format!(
+        r#"
+mixed-port = 17890
+[tun]
+enable = true
+stack = 'solidtcp'
+device = 'corduit0'
+interface = 'eth0'
+auto_detect_interface = false
+strict-route = true
+mtu = 1500
+dns-mode = 'native'
+dns-hijack = ['any:53','udp://[2001:db8::1]:5353']
+route-exclude-address = ['192.168.0.0/16','fd00::/8']
+[dns]
+nameserver = ['masque://[2001:db8::10]/[2001:db8::53]:53#relay.test']
+dnssec = true
+[[dns.dnssec-trust-anchors]]
+name = '.'
+keyTag = 38696
+algorithm = 8
+digestType = 2
+digest = '683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16'
+[dns.persist]
+path = '{}'
+save_interval_ms = 0
+frame-limit = 1048576
+"#,
+        path.display()
+    );
+    let profile = Config::import_toml(&input).unwrap();
+    let tun = &profile.config.general.tun;
+    assert!(tun.enable && tun.strict_route && !tun.auto_detect_interface);
+    assert_eq!(tun.exclusions().unwrap().len(), 2);
+    assert_eq!(tun.dns_mode, "native");
+    let dns = &profile.config.dns;
+    assert!(dns.dnssec && dns.nameservers[0].starts_with("masque://"));
+    assert_eq!(dns.dnssec_trust_anchors.as_ref().unwrap()[0].key_tag, 38696);
+    assert_eq!(dns.persist.as_ref().unwrap().save_interval_ms, 0);
+    for decoded in [
+        Config::import_yaml(&profile.to_yaml().unwrap()).unwrap(),
+        Config::import_binary(&profile.to_binary().unwrap()).unwrap(),
+        Config::import_json(&nextjson::to_string(&profile).unwrap()).unwrap(),
+    ] {
+        assert_eq!(
+            nextjson::to_value(&decoded).unwrap(),
+            nextjson::to_value(&profile).unwrap()
+        );
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn rejects_unusable_trust_anchors_transport_downgrades_and_unsafe_snapshot_limits() {
+    for dns in [
+        r#""dnssec":true,"dnssec-trust-anchors":[]"#,
+        r#""dnssec":false,"dnssec-trust-anchors":[{"name":".","algorithm":8,"keyTag":1,"digestType":2,"digest":"0000000000000000000000000000000000000000000000000000000000000000"}]"#,
+        r#""dnssec":true,"dnssec-trust-anchors":[{"name":".","algorithm":8,"keyTag":1,"digestType":2,"digest":"00"}]"#,
+        r#""dnssec":true,"nameserver":["https://resolver.test/dns-query"]"#,
+        r#""nameserver":["masque://192.0.2.10/192.0.2.53:53#relay.test","1.1.1.1"]"#,
+        r#""nameserver":["masque://192.0.2.10/192.0.2.53:53#relay.test"],"fallback":["1.1.1.1"]"#,
+        r#""persist":{"path":"cache","save_interval_ms":10}"#,
+        r#""persist":{"path":"cache","frame-limit":18446744073709551615}"#,
+        r#""persist":{"path":"cache","frame-limit":1024,"frame_limit":1024}"#,
+        r#""persist":{"path":"cache","save-interval":1234}"#,
+    ] {
+        let input = format!(r#"{{"proxies":[],"dns":{{{dns}}}}}"#);
+        assert!(Config::import_json(&input).is_err(), "{dns}");
+    }
+}
+
+#[test]
 fn toml_and_binary_preserve_credentials_rules_and_provider_declarations() {
     let text = r#"
 mixed-port = 17891
@@ -250,7 +347,25 @@ fn bad_entries_fail_the_whole_profile_with_their_source_location() {
             r#"{"proxies":[],"dns":{"default-nameserver":["https://dns.test/private"]}}"#,
             "dns.default-nameserver[0]",
         ),
-        (r#"{"proxies":[],"tun":{"enable":true}}"#, "$.tun"),
+        (r#"{"proxies":[],"tun":{"stack":"mixed"}}"#, "tun.stack"),
+        (
+            r#"{"proxies":[],"tun":{"auto-route":true,"auto_route":false}}"#,
+            "tun",
+        ),
+        (r#"{"general":{"tun":{}},"tun":{}}"#, "tun"),
+        (r#"{"proxies":[],"tun":{"mtu":1279}}"#, "tun.mtu"),
+        (
+            r#"{"proxies":[],"tun":{"route-exclude-address":["fd01::1/8"]}}"#,
+            "tun.route-exclude-address",
+        ),
+        (
+            r#"{"proxies":[],"tun":{"dns-hijack":["[::1]:0"]}}"#,
+            "tun.dns",
+        ),
+        (
+            r#"{"proxies":[],"tun":{"auto-detect-interface":false}}"#,
+            "tun.interface",
+        ),
         (r#"{"proxies":[],"pr\u006fxies":[]}"#, "$"),
         (r#"{"outbounds":[],"proxies":[]}"#, "$.proxies"),
         (r#"{"general":{"mode":"rule","typo":true}}"#, "general.typo"),

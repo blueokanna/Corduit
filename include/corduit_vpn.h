@@ -24,13 +24,18 @@ void corduit_string_free(char *data);
 
 #ifdef __APPLE__
 #define CORDUIT_PACKET_FLOW_BUFFER_SIZE 65535
-/* One extension owns the process engine. Serialize lifecycle calls. Start the
- * loopback inbound via corduit_call("start_proxy_from_yaml", {"yaml_config":...})
- * and apply NEPacketTunnelNetworkSettings before opening the packet flow.
+/* One extension owns the process engine. Serialize lifecycle calls. Pass a
+ * borrowed UTF-8 YAML/JSON profile with a loopback SOCKS5 or mixed inbound.
+ * Disables native capture (tun.enable or general.tun.enable), preserving DNS
+ * policy. Returns 0 on success or -1 on failure, rolling back partial startup.
+ * Call corduit_init() first. */
+int32_t corduit_packet_flow_start_proxy(const uint8_t *profile, size_t len);
+/* Apply NEPacketTunnelNetworkSettings before opening the packet flow.
  * Modes 0, 1, 2 and 3 select profile, global, direct and rule routing.
  * Start returns a session ID, or zero on failure. Match the host MTU (>=1280).
- * Stop the flow and drain its reader before calling stop_proxy. Also stop_proxy
- * after a failed engine start, which may have partially installed the engine. */
+ * After successful proxy startup always call corduit_call("stop_proxy", NULL)
+ * on teardown, even if settings or flow startup fail. Stop any open flow and
+ * drain its reader first. Free the returned response data. */
 uint64_t corduit_packet_flow_start(int32_t mode, uint16_t mtu);
 /* Pass one raw IP packet from readPackets. Returns 1 for accepted, 0 for a full
  * queue, or -1 for invalid input or a closed session. The bytes are borrowed. */

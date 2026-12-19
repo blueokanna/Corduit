@@ -79,7 +79,12 @@ rules: ["MATCH,DIRECT"]
     try {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($true) {
-            if ($proxy.HasExited -or $timer.Elapsed.TotalSeconds -gt 10) { throw "$Name startup failed" }
+            if ($proxy.HasExited) {
+                throw "Round $Round $Name exited during startup with code $($proxy.ExitCode)"
+            }
+            if ($timer.Elapsed.TotalSeconds -gt 10) {
+                throw "Round $Round $Name did not accept connections on 127.0.0.1:$port within 10 seconds"
+            }
             $socket = [Net.Sockets.TcpClient]::new()
             try { $socket.Connect([Net.IPAddress]::Loopback, $port); break }
             catch [Net.Sockets.SocketException] { Start-Sleep -Milliseconds 25 }

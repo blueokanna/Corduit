@@ -25,6 +25,8 @@ pub struct CorduitConfig {
 /// General configuration for FFI
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct GeneralConfig {
+    #[njson(default)]
+    pub tun: crate::engine::config::TunSettings,
     pub socks_port: Option<u16>,
     pub mixed_port: Option<u16>,
     pub authentication: Option<Vec<AuthenticationConfig>>,

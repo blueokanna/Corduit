@@ -172,17 +172,33 @@ impl Upstream {
             UpstreamProtocol::Http3 => Proto::DoH3,
             UpstreamProtocol::Quic => Proto::DoQ,
             UpstreamProtocol::Masque => {
-                let proxy = self.host.parse::<IpAddr>().map_err(|_| Error::config("MASQUE proxy must be an IP literal"))?;
-                let identity = self.tls_name.as_deref().ok_or_else(|| Error::config("MASQUE requires an explicit TLS identity"))?;
-                let target = self.path().and_then(|path| path.strip_prefix('/'))
+                let proxy = self
+                    .host
+                    .parse::<IpAddr>()
+                    .map_err(|_| Error::config("MASQUE proxy must be an IP literal"))?;
+                let identity = self
+                    .tls_name
+                    .as_deref()
+                    .ok_or_else(|| Error::config("MASQUE requires an explicit TLS identity"))?;
+                let target = self
+                    .path()
+                    .and_then(|path| path.strip_prefix('/'))
                     .filter(|target| !target.contains('%'))
                     .and_then(|target| target.parse::<std::net::SocketAddr>().ok())
-                    .ok_or_else(|| Error::config("MASQUE requires a numeric DNS target and port"))?;
-                if proxy != address || !unicast(proxy) || !unicast(target.ip()) || target.port() == 0 {
+                    .ok_or_else(|| {
+                        Error::config("MASQUE requires a numeric DNS target and port")
+                    })?;
+                if proxy != address
+                    || !unicast(proxy)
+                    || !unicast(target.ip())
+                    || target.port() == 0
+                {
                     return Err(Error::config("invalid MASQUE proxy or DNS target"));
                 }
                 let forwarder = Forwarder::masque((proxy, self.port).into(), identity, target);
-                forwarder.validate().map_err(|_| Error::config("invalid MASQUE endpoint or TLS identity"))?;
+                forwarder
+                    .validate()
+                    .map_err(|_| Error::config("invalid MASQUE endpoint or TLS identity"))?;
                 return Ok(forwarder);
             }
         };
@@ -469,7 +485,10 @@ mod tests {
             ("quic://dns.adguard.com", Some("94.140.14.14")),
             ("tls://[2001:db8::1]:853#dns.example", None),
             ("https://[2001:db8::1]/dns-query#dns.example", None),
-            ("masque://[2001:db8::5]/[2001:db8::53]:5353#proxy.test", None),
+            (
+                "masque://[2001:db8::5]/[2001:db8::53]:5353#proxy.test",
+                None,
+            ),
             ("masque://192.0.2.4:9443/192.0.2.53:53#proxy.test", None),
         ];
 
