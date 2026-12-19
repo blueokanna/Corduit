@@ -893,6 +893,37 @@ pub fn stop_corduit() -> Result<()> {
     stop_corduit_locked()
 }
 
+/// Start the engine-side transparent TCP listener used by the Android root
+/// backend. Firewall installation remains outside Corduit so command parsing
+/// and privilege boundaries stay in the platform layer.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub fn start_root_transparent_proxy() -> Result<u16> {
+    let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
+    with_instance(|corduit| {
+        corduit
+            .start_root_transparent(0)
+            .map_err(CorduitError::from)
+    })
+}
+
+/// Start the engine-side TPROXY TCP listener. The platform host remains
+/// responsible for policy routing, packet marks and netfilter rules.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub fn start_root_tproxy_proxy() -> Result<u16> {
+    let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
+    with_instance(|corduit| corduit.start_root_tproxy(0).map_err(CorduitError::from))
+}
+
+/// Stop the engine-side transparent TCP listener. This does not stop the
+/// configured proxy engine or change firewall state.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub fn stop_root_transparent_proxy() -> Result<()> {
+    let _lifecycle = crate::TUN_LIFECYCLE_LOCK.lock();
+    with_instance_or((), |corduit| {
+        corduit.stop_root_transparent().map_err(CorduitError::from)
+    })
+}
+
 fn stop_corduit_locked() -> Result<()> {
     let _ = stop_external_controller();
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]

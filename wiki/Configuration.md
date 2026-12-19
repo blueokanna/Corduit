@@ -199,7 +199,7 @@ frame-limit = 33554432
 { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "port": 7890 }
 ```
 
-严格导入接受 `http`、`socks5` 和 `mixed`。只允许 `type`、`tag`、`listen` 和 `port` 四个字段。原生配置的入站认证放在 `general.authentication` 中。
+严格导入接受 `http`、`socks5` 和 `mixed`，Linux/Android 还接受 TCP `redir` 与 `tproxy`。只允许 `type`、`tag`、`listen` 和 `port` 四个字段。原生配置的入站认证放在 `general.authentication` 中。`redir` 依赖 Netfilter REDIRECT 与 `SO_ORIGINAL_DST`，`tproxy` 依赖 `IP_TRANSPARENT`、策略路由和 TPROXY 规则。两者当前都只实现 TCP，UDP 透明拦截仍由宿主 TUN 或专用数据面负责。
 
 `redir`、`tproxy` 以及 `tun` 也能被解析为类型，但**会在校验阶段被拒绝**并说明原因：三者都没有监听器实现（TUN 由平台入口启动，透明重定向未实现）。不会出现“启动成功但什么都不应答”的入站。
 
@@ -303,7 +303,7 @@ DNS 解析、匹配顺序和 `match` 兜底规则见[规则表](Rules.md#2-规�
 - 端口必须在 `1..=65535`，`0` 报错；
 - `bind_address` 非空；启用 IPv6 前不能绑裸 IPv6 地址；
 - 至少一个 inbound；inbound/outbound 的 `tag` 非空且唯一；
-- `redir` / `tproxy` / `tun` 入站类型一律拒绝（无监听器实现）；
+- Linux/Android 上 `redir` 与 `tproxy` 启用 TCP 透明监听，其他平台拒绝这两类入站；`tun` 入站类型仍拒绝（TUN 通过平台 API 启动）；
 - Shadowsocks 的 `2022-blake3-*` 密码套件在出站构建（引擎启动）时报错拒绝（SIP022 未实现，不会半实现互操作）；
 - SIP003 `plugin` 按名解析，未实现的名字直接报错；`plugin-opts` 与 Snell obfs 的 host / uri / method 在解析时校验（空白、CR/LF/NUL、超长值一律拒绝，不会拼进伪造请求）；
 - 代理节点必须有 `server` 和合法 `port`。静态组成员须能在导入时解析，动态成员通过 `use` 引用已声明的节点订阅。

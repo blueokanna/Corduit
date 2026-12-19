@@ -156,6 +156,11 @@ impl ProxyManager {
     pub fn outbound_manager(&self) -> &OutboundManager {
         &self.outbound_manager
     }
+
+    /// Shared outbound manager handle for platform-owned listeners.
+    pub fn outbound_manager_arc(&self) -> Arc<OutboundManager> {
+        Arc::clone(&self.outbound_manager)
+    }
 }
 
 #[cfg(test)]

@@ -52,7 +52,7 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 
 | 领域 | 已实现 |
 |---|---|
-| **入站** | `http`、`socks5`、`mixed`（协议自动识别）及基于用户态协议栈的 TUN |
+| **入站** | `http`、`socks5`、`mixed`（协议自动识别）；Linux/Android TCP `redir`、`tproxy`；以及基于用户态协议栈的 TUN |
 | **出站** | `direct`、`reject`、`socks5`、`socks4`/`socks4a`、`http`（明文或 TLS）、`shadowsocks`（2017 AEAD + SIP003 插件）、`shadowsocksr`、`snell` v4/v5、`vmess`、`vless`、`trojan`、`wireguard`、`naive`，以及需显式开启的 `shadowtls` v3、`tuic` v5、`hysteria` v1、`hysteria2` |
 | **策略组** | `selector`、`url-test`（带切换容差）、`fallback`、`load-balance`（轮询、一致性哈希、会话保持或 `smart` 自适应选择） |
 | **规则类型** | `domain`、`domain-suffix`、`domain-keyword`、`domain-regex`、`geosite`、`geoip`、`ip-cidr`、`src-ip-cidr`、`src-port`、`dst-port`、`in-port`/`in-type`/`in-name`/`in-user`、`process-name`、`process-path`、`network`、`rule-set`、`proxy-mode`、`and`/`or`/`not`、`match` |
@@ -71,7 +71,9 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 | `socks5` | CONNECT、UDP ASSOCIATE、用户名/密码认证 |
 | `mixed` | 同一监听器根据首字节识别 HTTP 或 SOCKS5，且不消费该字节 |
 | TUN | 仓库内用户态 TCP/IP（`netstack`），带 fake-IP 池与 DNS 应答器 |
-| `redir`、`tproxy`、`inbounds` 中的 `tun` | 配置校验拒绝这些监听类型。TUN 通过平台 API 启动 |
+| `redir` | Linux/Android TCP REDIRECT 入站。通过 `SO_ORIGINAL_DST` 读取原始目标地址，并复用 SOCKS5 的路由和出站中继 |
+| `tproxy` | Linux/Android TCP TPROXY 入站。在绑定前设置 `IP_TRANSPARENT`，通过 `getsockname` 读取内核保留的目标地址。宿主必须自行安装策略路由与 Netfilter 规则 |
+| `inbounds` 中的 `tun` | 配置校验拒绝该类型。TUN 通过平台 API 启动 |
 
 ### 出站
 
@@ -353,6 +355,8 @@ src/
 ```
 
 ## 已知边界
+
+透明 `redir` 与 `tproxy` 当前仅覆盖 TCP。UDP 拦截需要独立的辅助数据目标地址和会话关联路径，宿主还必须负责对应的 Netfilter 与策略路由事务。仓库当前不包含 eBPF 程序、AF_XDP UMEM 通路、`io_uring` 中继、内核 TLS 拼接、MPTCP/FEC 聚合器或 Android LKM。只有在内核对象、权限模型、ABI 兼容性检查和设备测试纳入构建后，才能宣称这些能力已启用。
 
 | 领域 | 现状 | 后果 |
 |---|---|---|

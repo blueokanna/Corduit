@@ -6,12 +6,17 @@ use parking_lot::RwLock;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
 
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use std::os::fd::AsRawFd;
+
 mod auth;
 mod forward;
 mod http;
 mod mixed;
 pub(crate) mod sniff;
 mod socks5;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) mod transparent;
 pub(crate) mod tun_tcp_hint;
 
 pub use auth::InboundAuth;
@@ -19,6 +24,8 @@ pub use auth::InboundAuth;
 use http::HttpInbound;
 use mixed::MixedInbound;
 use socks5::Socks5Inbound;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) use transparent::TransparentInbound;
 
 fn parse_listen_addr(listen: &str, port: u16) -> Result<SocketAddr> {
     let listen = listen.trim();
@@ -32,7 +39,26 @@ fn parse_listen_addr(listen: &str, port: u16) -> Result<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
-fn bind_tcp_listener(listen: &str, port: u16, name: &str) -> Result<(TcpListener, SocketAddr)> {
+pub(crate) fn bind_tcp_listener(
+    listen: &str,
+    port: u16,
+    name: &str,
+) -> Result<(TcpListener, SocketAddr)> {
+    bind_tcp_listener_with_transparent(listen, port, name, false)
+}
+
+/// Bind a TCP listener for Linux transparent proxying.
+///
+/// `IP_TRANSPARENT` is deliberately applied before `bind`. Linux rejects a
+/// transparent bind when the option is installed after the socket has been
+/// bound. The option is available on Android kernels that expose the
+/// netfilter TPROXY path as well.
+pub(crate) fn bind_tcp_listener_with_transparent(
+    listen: &str,
+    port: u16,
+    name: &str,
+    transparent: bool,
+) -> Result<(TcpListener, SocketAddr)> {
     let addr = parse_listen_addr(listen, port)?;
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
@@ -40,13 +66,9 @@ fn bind_tcp_listener(listen: &str, port: u16, name: &str) -> Result<(TcpListener
         Some(socket2::Protocol::TCP),
     )
     .map_err(|error| Error::network(format!("Failed to create {name} socket: {error}")))?;
-
     socket
         .set_reuse_address(true)
         .map_err(|error| Error::network(format!("Failed to set SO_REUSEADDR: {error}")))?;
-
-    // A wildcard IPv6 listener must also accept the IPv4 loopback traffic used
-    // by system-proxy and TUN clients. Explicitly request a dual-stack socket.
     if addr.ip().is_ipv6() && addr.ip().is_unspecified() {
         socket.set_only_v6(false).map_err(|error| {
             Error::network(format!(
@@ -54,16 +76,64 @@ fn bind_tcp_listener(listen: &str, port: u16, name: &str) -> Result<(TcpListener
             ))
         })?;
     }
-
+    if transparent {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        set_transparent_socket_options(&socket, addr, name)?;
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        return Err(Error::config(
+            "Transparent TCP listeners require a Linux or Android kernel",
+        ));
+    }
     socket.bind(&addr.into()).map_err(|error| {
         Error::network(format!("Failed to bind {name} listener to {addr}: {error}"))
     })?;
     socket
         .listen(1024)
         .map_err(|error| Error::network(format!("Failed to listen on {addr}: {error}")))?;
-
     let listener: TcpListener = socket.into();
-    Ok((listener, addr))
+    let bound = listener
+        .local_addr()
+        .map_err(|error| Error::network(format!("Failed to read bound {name} address: {error}")))?;
+    Ok((listener, bound))
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn set_transparent_socket_options(
+    socket: &socket2::Socket,
+    addr: SocketAddr,
+    name: &str,
+) -> Result<()> {
+    let value: libc::c_int = 1;
+    let set_option = |level: libc::c_int, option: libc::c_int| -> Result<()> {
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(Error::network(format!(
+                "Failed to enable transparent {name} socket option {option}: {}",
+                std::io::Error::last_os_error()
+            )))
+        }
+    };
+
+    match addr.ip() {
+        IpAddr::V4(_) => set_option(libc::SOL_IP, libc::IP_TRANSPARENT),
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            set_option(libc::SOL_IPV6, libc::IPV6_TRANSPARENT)?;
+            // The listener is dual-stack, so mapped IPv4 connections need the
+            // IPv4 option as well.
+            set_option(libc::SOL_IP, libc::IP_TRANSPARENT)
+        }
+        IpAddr::V6(_) => set_option(libc::SOL_IPV6, libc::IPV6_TRANSPARENT),
+    }
 }
 
 /// Inbound connection manager
@@ -163,7 +233,47 @@ impl InboundManager {
                     Arc::clone(&auth),
                     Arc::clone(&ready),
                 )),
-                _ => {
+                InboundType::Redir => {
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
+                    {
+                        Box::new(TransparentInbound::new(
+                            inbound_config.clone(),
+                            Arc::clone(router),
+                            Arc::clone(outbound_manager),
+                            Arc::clone(&ready),
+                            transparent::TransparentMode::Redirect,
+                        ))
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                    {
+                        tracing::warn!(
+                            "Unsupported inbound type on this platform: {:?}",
+                            inbound_config.inbound_type
+                        );
+                        continue;
+                    }
+                }
+                InboundType::Tproxy => {
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
+                    {
+                        Box::new(TransparentInbound::new(
+                            inbound_config.clone(),
+                            Arc::clone(router),
+                            Arc::clone(outbound_manager),
+                            Arc::clone(&ready),
+                            transparent::TransparentMode::Tproxy,
+                        ))
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                    {
+                        tracing::warn!(
+                            "Unsupported inbound type on this platform: {:?}",
+                            inbound_config.inbound_type
+                        );
+                        continue;
+                    }
+                }
+                InboundType::Tun => {
                     tracing::warn!(
                         "Unsupported inbound type: {:?}",
                         inbound_config.inbound_type

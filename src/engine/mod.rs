@@ -12,7 +12,8 @@
 //! * **Typed rule pipeline** ([`routing`]) with rule / global / direct modes.
 //! * **Dependency-inverted GeoIP** via [`geoip::CountryMatcher`] — swap the
 //!   database without touching the engine.
-//! * **Inbound listeners** ([`inbound`]): HTTP, SOCKS5 and mixed.
+//! * **Inbound listeners** ([`inbound`]): HTTP, SOCKS5, mixed and Linux/Android
+//!   TCP REDIRECT/TPROXY.
 //! * **Outbound protocols & groups** ([`outbound`]): Shadowsocks, VMess, VLESS,
 //!   Trojan, HTTP(S), SOCKS5, Direct, Reject — plus selector / url-test /
 //!   fallback / load-balance / relay groups. WireGuard (feature `wireguard`),
@@ -114,6 +115,8 @@ pub struct Corduit {
     start_time: std::sync::Arc<std::sync::RwLock<Option<Instant>>>,
     dns_listener: parking_lot::Mutex<Option<crate::dns::DnsServer>>,
     dns_registration: parking_lot::Mutex<Option<ResolverRegistration>>,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    root_transparent: parking_lot::Mutex<Option<inbound::TransparentInbound>>,
 }
 
 impl Corduit {
@@ -164,6 +167,8 @@ impl Corduit {
             start_time: std::sync::Arc::new(std::sync::RwLock::new(None)),
             dns_listener: parking_lot::Mutex::new(None),
             dns_registration: parking_lot::Mutex::new(None),
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            root_transparent: parking_lot::Mutex::new(None),
         })
     }
 
@@ -260,6 +265,10 @@ impl Corduit {
     pub fn stop(&self) -> Result<()> {
         let _perf = logging::time_operation("Corduit shutdown");
         let mut registration = self.dns_registration.lock();
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if let Some(root) = self.root_transparent.lock().take() {
+            let _ = inbound::InboundListener::stop(&root);
+        }
         self.stop_dns_listener();
         let result = self.proxy_manager.stop();
         self.running
@@ -290,6 +299,92 @@ impl Corduit {
             return start.elapsed().as_secs();
         }
         0
+    }
+
+    /// Start the Android/Linux root REDIRECT TCP listener.
+    ///
+    /// The caller owns the firewall transaction. This method binds the
+    /// listener and starts the engine-side relay. Port zero requests an
+    /// ephemeral loopback port.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn start_root_transparent(&self, port: u16) -> Result<u16> {
+        self.start_root_transparent_mode(
+            port,
+            inbound::transparent::TransparentMode::Redirect,
+            InboundType::Redir,
+            "127.0.0.1",
+        )
+    }
+
+    /// Start the Android/Linux TPROXY TCP listener.
+    ///
+    /// TPROXY requires a wildcard or locally valid bind address and the
+    /// caller must install the matching policy-routing and firewall rules.
+    /// The method only owns the engine listener and never mutates netfilter.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn start_root_tproxy(&self, port: u16) -> Result<u16> {
+        self.start_root_transparent_mode(
+            port,
+            inbound::transparent::TransparentMode::Tproxy,
+            InboundType::Tproxy,
+            "0.0.0.0",
+        )
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn start_root_transparent_mode(
+        &self,
+        port: u16,
+        mode: inbound::transparent::TransparentMode,
+        inbound_type: InboundType,
+        listen: &str,
+    ) -> Result<u16> {
+        if !self.is_running()? {
+            return Err(Error::config(
+                "Corduit must be running before root capture starts",
+            ));
+        }
+        let mut slot = self.root_transparent.lock();
+        if let Some(root) = slot.as_ref() {
+            if root.mode() != mode {
+                return Err(Error::config(
+                    "A different root transparent listener is already running",
+                ));
+            }
+            return root
+                .bound_port()
+                .ok_or_else(|| Error::network("Root transparent listener lost its bound port"));
+        }
+
+        let ready = std::sync::Arc::new(parking_lot::RwLock::new(true));
+        let root = inbound::TransparentInbound::new(
+            InboundConfig {
+                inbound_type,
+                tag: "root-transparent".to_string(),
+                listen: listen.to_string(),
+                port,
+                options: Default::default(),
+            },
+            self.proxy_manager.router(),
+            self.proxy_manager.outbound_manager_arc(),
+            ready,
+            mode,
+        );
+        inbound::InboundListener::start(&root)?;
+        let bound = root
+            .bound_port()
+            .ok_or_else(|| Error::network("Root transparent listener did not report a port"))?;
+        *slot = Some(root);
+        Ok(bound)
+    }
+
+    /// Stop the Android/Linux root transparent TCP listener.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn stop_root_transparent(&self) -> Result<()> {
+        if let Some(root) = self.root_transparent.lock().take() {
+            inbound::InboundListener::stop(&root)?;
+        }
+        Ok(())
     }
 
     /// Reload configuration

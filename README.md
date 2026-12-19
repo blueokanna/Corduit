@@ -70,7 +70,7 @@ profiles and C ABI messages. The lockfile excludes the Serde family.
 
 | Area | What is implemented |
 | --- | --- |
-| **Inbounds** | `http`, `socks5`, `mixed` (protocol auto-detection); TUN through the in-tree userspace stack |
+| **Inbounds** | `http`, `socks5`, `mixed` (protocol auto-detection); Linux/Android TCP `redir` and `tproxy`; TUN through the in-tree userspace stack |
 | **Outbounds** | `direct`, `reject`, `socks5`, `socks4`/`socks4a`, `http` (plain or TLS), `shadowsocks` (2017 AEAD + SIP003 plugins), `shadowsocksr`, `snell` v4/v5, `vmess`, `vless`, `trojan`, `wireguard`, `naive`, and the opt-in `shadowtls` v3, `tuic` v5, `hysteria` v1, `hysteria2` |
 | **Policy groups** | `selector`, `url-test` with hysteresis, `fallback`, `load-balance` with round-robin, consistent hashing, sticky sessions or `smart` selection |
 | **Rule types** | `domain`, `domain-suffix`, `domain-keyword`, `domain-regex`, `geosite`, `geoip`, `ip-cidr`, `src-ip-cidr`, `src-port`, `dst-port`, `in-port`/`in-type`/`in-name`/`in-user`, `process-name`, `process-path`, `network`, `rule-set`, `proxy-mode`, `and`/`or`/`not`, `match` |
@@ -89,7 +89,9 @@ profiles and C ABI messages. The lockfile excludes the Serde family.
 | `socks5` | CONNECT, UDP ASSOCIATE, username/password authentication |
 | `mixed` | One listener that detects HTTP or SOCKS5 from the first bytes without consuming them |
 | TUN | In-tree userspace TCP/IP (`netstack`), with a fake-IP pool and a DNS responder |
-| `redir`, `tproxy`, `tun` (as an `inbounds` entry) | Rejected during validation. TUN is started through the platform API |
+| `redir` | Linux/Android TCP REDIRECT inbound. Reads the original destination from `SO_ORIGINAL_DST` and shares the router and outbound relay with SOCKS5 |
+| `tproxy` | Linux/Android TCP TPROXY inbound. Sets `IP_TRANSPARENT` before bind and obtains the preserved destination through `getsockname`. The host must install policy routing and netfilter rules |
+| `tun` (as an `inbounds` entry) | Rejected during validation. TUN is started through the platform API |
 
 ### Outbounds
 
@@ -531,6 +533,13 @@ src/
 ```
 
 ## Known limitations
+
+Transparent `redir` and `tproxy` currently cover TCP only. UDP interception requires a separate
+ancillary-destination and association path, and the host must provide the matching firewall and
+policy-routing transaction. The repository does not currently ship an eBPF program, AF_XDP UMEM
+path, `io_uring` relay, kernel TLS splice, MPTCP/FEC aggregator or Android LKM. Those components
+must not be advertised as enabled capabilities until their kernel objects, privilege model,
+ABI compatibility checks and device tests are part of the build.
 
 | Area | Status | Consequence |
 | --- | --- | --- |

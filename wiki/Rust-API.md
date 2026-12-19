@@ -154,6 +154,12 @@ let mode = api::get_proxy_mode()?;
 let logs = api::get_logs(Some(100))?;            // Vec<String>
 ```
 
+## Linux/Android 透明 TCP 入站
+
+Linux 或 Android 主机可以使用配置中的 `redir` 或 `tproxy` 入站。需要动态监听器时，先启动引擎，再调用 `api::start_root_transparent_proxy()` 或 `api::start_root_tproxy_proxy()`，返回值为实际监听端口。`redir` 监听器读取 `SO_ORIGINAL_DST`，`tproxy` 监听器使用 `IP_TRANSPARENT` 与 `getsockname` 保留目标地址。两个入口都只管理 Corduit 的 TCP 监听器，不修改 Netfilter、策略路由、包标记或 Android root 权限。停止时调用 `api::stop_root_transparent_proxy()`。
+
+宿主必须保证转发规则、策略路由和出口保护不会把 Corduit 自身的出站连接重新捕获。UDP 透明拦截、eBPF、AF_XDP 和内核 TLS 卸载不由这些 API 宣称或启用。
+
 ## 直接使用引擎（不经过 api 层）
 
 ```rust,no_run

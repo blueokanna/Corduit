@@ -252,12 +252,18 @@ impl ConfigValidator {
                     // These types are supported
                 }
                 InboundType::Redir | InboundType::Tproxy => {
-                    return Err(Error::config(format!(
-                        "Inbound type {:?} has no listener in this engine: transparent \
-                         redirection is not implemented (use an http/socks5/mixed listener, \
-                         or TUN mode)",
-                        inbound.inbound_type
-                    )));
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
+                    {
+                        // TCP REDIRECT and TPROXY listeners are implemented by
+                        // the platform-specific transparent inbound module.
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                    {
+                        return Err(Error::config(format!(
+                            "Inbound type {:?} requires a Linux or Android kernel",
+                            inbound.inbound_type
+                        )));
+                    }
                 }
                 InboundType::Tun => {
                     return Err(Error::config(
@@ -732,10 +738,10 @@ mod tests {
     }
 
     /// Inbound types without a listener must be rejected at validation time
-    /// rather than accepted and skipped at startup: a config that "starts" a
-    /// listener that answers nothing is worse than one that fails.
+    /// rather than accepted and skipped at startup. Linux and Android provide
+    /// real TCP listeners for REDIRECT and TPROXY.
     #[test]
-    fn listenerless_inbound_types_are_rejected() {
+    fn validates_transparent_and_listenerless_inbound_types() {
         for inbound_type in [InboundType::Redir, InboundType::Tproxy, InboundType::Tun] {
             let config = Config {
                 general: GeneralConfig::default(),
@@ -757,13 +763,28 @@ mod tests {
                 rules: vec![],
             };
 
-            let error = ConfigValidator::validate(&config)
-                .expect_err("an inbound without a listener must be rejected")
-                .to_string();
-            assert!(
-                error.contains("not") || error.contains("not supported"),
-                "unexpected error for {inbound_type:?}: {error}"
-            );
+            let result = ConfigValidator::validate(&config);
+            match inbound_type {
+                InboundType::Tun => {
+                    let error = result.expect_err("TUN remains platform-owned").to_string();
+                    assert!(error.contains("TUN"), "unexpected error: {error}");
+                }
+                InboundType::Redir | InboundType::Tproxy => {
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
+                    assert!(result.is_ok(), "transparent inbound rejected: {result:?}");
+                    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                    {
+                        let error = result
+                            .expect_err("transparent inbound needs Linux")
+                            .to_string();
+                        assert!(
+                            error.contains("Linux or Android"),
+                            "unexpected error: {error}"
+                        );
+                    }
+                }
+                InboundType::Http | InboundType::Socks5 | InboundType::Mixed => unreachable!(),
+            }
         }
     }
 

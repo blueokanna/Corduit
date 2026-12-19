@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "corduit"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "bytes",
  "courierust",
