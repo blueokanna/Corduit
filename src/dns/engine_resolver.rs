@@ -52,9 +52,14 @@ use recurse_x::{ErrorKind, Name, Rcode, Resolver, RrType};
 use tracing::{debug, info, warn};
 
 use crate::dns::bogon;
+use crate::dns::pattern::{LOOPBACK, is_localhost};
 use crate::dns::persistence::SnapshotStore;
 use crate::dns::upstream::{Upstream, UpstreamProtocol};
 use crate::dns::{DnsPersistence, DnssecTrustAnchor};
+
+#[path = "address.rs"]
+mod address;
+use address::RoutedQuery;
 
 /// Per-resolution default. Bootstrap and a country-filter retry are separate calls.
 const QUERY_BUDGET_MS: u64 = 5_000;
@@ -114,25 +119,15 @@ impl SuspectPolicy {
             })
     }
 
-    /// Does this answer need re-resolving through the fallback set?
-    fn suspect(&self, host: &str, ips: &[IpAddr], country: Option<&CountryLookup>) -> bool {
-        if parse_name(host)
-            .is_ok_and(|name| self.domains.iter().any(|pattern| pattern.matches(&name)))
-        {
-            return true;
-        }
-        if self.rejects_addresses(ips) {
-            return true;
-        }
-        if let Some(matches) = country
-            && !self.countries.is_empty()
-            && ips
-                .iter()
-                .any(|ip| !self.countries.iter().any(|code| matches(code, *ip)))
-        {
-            return true;
-        }
-        false
+    /// Domain rules have already selected the route before either family runs.
+    fn rejects_primary(&self, ips: &[IpAddr], country: Option<&CountryLookup>) -> bool {
+        self.rejects_addresses(ips)
+            || country.is_some_and(|matches| {
+                !self.countries.is_empty()
+                    && ips
+                        .iter()
+                        .any(|ip| !self.countries.iter().any(|code| matches(code, *ip)))
+            })
     }
 }
 
@@ -285,48 +280,25 @@ impl Bootstrap {
     /// when the preferred IPv4 path is unavailable, and avoids turning a
     /// dual-stack upstream into an IPv4-only dependency during bootstrap.
     fn resolve_all(&self, host: &str) -> Vec<IpAddr> {
-        let mut candidates: Vec<IpAddr> = match self {
+        let Ok(name) = parse_name(host) else {
+            return Vec::new();
+        };
+        if is_localhost(&name) {
+            return LOOPBACK.to_vec();
+        }
+        match self {
             Bootstrap::Resolver(resolver) => {
-                let Ok(name) = Name::from_ascii(host) else {
-                    return Vec::new();
-                };
-                // A silent family must not consume the other family's budget.
-                let (a, aaaa) = lookup_families(|want_v6| {
-                    query(
-                        resolver,
-                        &name,
-                        if want_v6 { RrType::AAAA } else { RrType::A },
-                        host,
-                    )
-                    .map(|answer| answer.addresses)
-                });
-                a.into_iter().chain(aaaa).flatten().collect()
+                let query = RoutedQuery::direct(name, Arc::clone(resolver));
+                let (a, aaaa) = query.both().unwrap_or_default();
+                crate::common::socket::unique_addresses(a.into_iter().chain(aaaa))
             }
             Bootstrap::System => {
-                crate::common::socket::resolve_system_ips(host).unwrap_or_default()
+                let mut ips = crate::common::socket::resolve_system_ips(host).unwrap_or_default();
+                ips.sort_by_key(IpAddr::is_ipv6);
+                ips
             }
-        };
-        candidates.sort_by_key(IpAddr::is_ipv6);
-        let mut seen = std::collections::HashSet::new();
-        candidates.retain(|ip| seen.insert(*ip));
-        candidates
+        }
     }
-}
-
-fn lookup_families(
-    lookup: impl Fn(bool) -> io::Result<Vec<IpAddr>> + Sync,
-) -> (io::Result<Vec<IpAddr>>, io::Result<Vec<IpAddr>>) {
-    std::thread::scope(|scope| {
-        let Ok(a) = std::thread::Builder::new().spawn_scoped(scope, || lookup(false)) else {
-            return (lookup(false), lookup(true));
-        };
-        let aaaa = lookup(true);
-        (
-            a.join()
-                .unwrap_or_else(|_| Err(io::Error::other("A lookup thread panicked"))),
-            aaaa,
-        )
-    })
 }
 
 /// The live half: what a successful build produced.
@@ -647,6 +619,13 @@ impl EngineResolver {
             .map(|answer| answer.addresses)
     }
 
+    fn local_addresses(&self, name: &Name) -> Option<&[IpAddr]> {
+        self.plan
+            .hosts
+            .lookup(name)
+            .or_else(|| is_localhost(name).then_some(&LOOPBACK))
+    }
+
     pub(crate) fn address_answer(&self, host: &str, want_v6: bool) -> io::Result<AddressAnswer> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return if matches!(ip, IpAddr::V6(_)) == want_v6 {
@@ -658,7 +637,7 @@ impl EngineResolver {
 
         let name = parse_name(host)?;
         let rr_type = if want_v6 { RrType::AAAA } else { RrType::A };
-        if let Some(addresses) = self.plan.hosts.lookup(&name) {
+        if let Some(addresses) = self.local_addresses(&name) {
             let ips: Vec<_> = addresses
                 .iter()
                 .copied()
@@ -669,9 +648,6 @@ impl EngineResolver {
             } else {
                 Ok(AddressAnswer::local(ips))
             };
-        }
-        if let Some(loopback) = super::pattern::localhost_addresses(host) {
-            return Ok(AddressAnswer::local(vec![loopback[usize::from(want_v6)]]));
         }
         if self.hosts_only() {
             if crate::dns::trusted::is_active() {
@@ -686,7 +662,7 @@ impl EngineResolver {
             }
             return Ok(AddressAnswer { addresses, ttl: 60 });
         }
-        let mut answer = self.query_family(&name, rr_type, host)?;
+        let mut answer = self.routed_query(name)?.family(rr_type)?;
         answer.ttl = answer.ttl.min(self.plan.cache.max_ttl_cap);
         Ok(answer)
     }
@@ -697,28 +673,13 @@ impl EngineResolver {
             return request.error_response(Rcode::FORMERR);
         };
         let name = &question.qname;
-        if self.plan.hosts.lookup(name).is_some()
-            || super::pattern::localhost_addresses(&name.to_string()).is_some()
-        {
+        if self.local_addresses(name).is_some() {
             return request.error_response(Rcode::NOERROR);
         }
-        let Some((primary, fallback)) = self.live() else {
+        let Ok(route) = self.routed_query(name.clone()) else {
             return request.error_response(Rcode::SERVFAIL);
         };
-        let dns = &primary.config().dns;
-        let mut resolver = &primary;
-        if dns.policy.route(name) == Route::Default {
-            if !self.plan.fallback.is_empty() && dns.fallback.forces_fallback(name) {
-                if let Some(separate) = &fallback {
-                    resolver = separate;
-                } else if !dns.upstreams.has_fallback() {
-                    return request.error_response(Rcode::SERVFAIL);
-                }
-            } else if dns.upstreams.default.is_empty() {
-                return request.error_response(Rcode::SERVFAIL);
-            }
-        }
-        let mut reply = resolver.handle_query(request, None);
+        let mut reply = route.resolver.handle_query(request, None);
         // RecurseX caps cached records, but a freshly forwarded RRset can carry the original TTL.
         let ttl = if reply.answers.is_empty() {
             self.plan.cache.negative_ttl_cap
@@ -734,69 +695,6 @@ impl EngineResolver {
             record.ttl = record.ttl.min(ttl);
         }
         reply
-    }
-
-    fn query_family(&self, name: &Name, rr_type: RrType, host: &str) -> io::Result<AddressAnswer> {
-        let (primary, fallback) = self.live().ok_or_else(|| self.no_resolver(host))?;
-        let dns = &primary.config().dns;
-        if dns.policy.route(name) != Route::Default {
-            return query(&primary, name, rr_type, host);
-        }
-        let forced = !self.plan.fallback.is_empty() && dns.fallback.forces_fallback(name);
-        if !forced && dns.upstreams.default.is_empty() {
-            // An empty default would otherwise switch RecurseX to root recursion.
-            return Err(self.no_resolver(host));
-        }
-        if self.plan.fallback.is_empty() {
-            return query(&primary, name, rr_type, host);
-        }
-        let ips = if let Some(fallback) = fallback {
-            if !forced {
-                match query(&primary, name, rr_type, host) {
-                    Ok(ips)
-                        if !self.plan.suspect.suspect(
-                            host,
-                            &ips.addresses,
-                            self.plan.country.as_ref(),
-                        ) =>
-                    {
-                        return Ok(ips);
-                    }
-                    Err(error) if !retryable_dns_error(&error) => return Err(error),
-                    _ => {}
-                }
-            }
-            query(&fallback, name, rr_type, host)?
-        } else {
-            if forced && !dns.upstreams.has_fallback() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("fallback is unavailable for '{host}'"),
-                ));
-            }
-            let ips = query(&primary, name, rr_type, host)?;
-            if self.plan.country.is_some()
-                && self
-                    .plan
-                    .suspect
-                    .suspect(host, &ips.addresses, self.plan.country.as_ref())
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("fallback is unavailable for '{host}'"),
-                ));
-            }
-            ips
-        };
-        // RecurseX filters the primary result only. Apply address exclusions
-        // to the final answer too, without reapplying domain or country rules.
-        if self.plan.suspect.rejects_addresses(&ips.addresses) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("rejected DNS addresses for '{host}'"),
-            ));
-        }
-        Ok(ips)
     }
 
     fn hosts_only(&self) -> bool {
@@ -815,9 +713,8 @@ impl EngineResolver {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
 
-        if !self.plan.hosts.is_empty()
-            && let Some(addresses) = self.plan.hosts.lookup(&parse_name(host)?)
-        {
+        let name = parse_name(host)?;
+        if let Some(addresses) = self.local_addresses(&name) {
             return Ok(addresses
                 .iter()
                 .map(|&ip| SocketAddr::new(ip, port))
@@ -831,24 +728,10 @@ impl EngineResolver {
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect());
         }
-        let (v4, v6) = lookup_families(|want_v6| self.resolve_ips(host, want_v6));
-
-        let (v4, v6) = match (v4, v6) {
-            (Ok(v4), Ok(v6)) => (v4, v6),
-            (Ok(v4), Err(_)) => (v4, Vec::new()),
-            (Err(_), Ok(v6)) => (Vec::new(), v6),
-            (Err(no_v4), Err(_no_v6)) => return Err(no_v4),
-        };
-        let mut ips: Vec<IpAddr> = Vec::with_capacity(v4.len() + v6.len());
-        for ip in v4.into_iter().chain(v6) {
-            if !ips.contains(&ip) {
-                ips.push(ip);
-            }
-        }
-        Ok(ips
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect())
+        let (v4, v6) = self.routed_query(name)?.both()?;
+        Ok(crate::common::socket::unique_addresses(
+            v4.into_iter().chain(v6).map(|ip| SocketAddr::new(ip, port)),
+        ))
     }
 
     /// The resolver a client-facing listener should serve from.
@@ -862,7 +745,7 @@ impl EngineResolver {
         self.plan.build_client(Some(&bootstrap))
     }
 
-    fn no_resolver(&self, host: &str) -> io::Error {
+    fn no_resolver(&self, host: &Name) -> io::Error {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("no engine DNS server could be reached to resolve '{host}'"),
@@ -961,11 +844,7 @@ impl Plan {
         if role == Role::Client && !self.pins_localhost_subtree {
             // An exact pin overrides this default only at the apex. Inserting
             // the same subtree twice would merge both sets of addresses.
-            let loopbacks = [
-                std::net::Ipv4Addr::LOCALHOST.into(),
-                std::net::Ipv6Addr::LOCALHOST.into(),
-            ];
-            hosts.insert("+.localhost", &loopbacks).ok()?;
+            hosts.insert("+.localhost", &LOOPBACK).ok()?;
         }
 
         Some(ResolverConfig {
@@ -1291,9 +1170,15 @@ fn country_lookup(codes: &[String]) -> Option<CountryLookup> {
     }))
 }
 
-/// A name for the resolver, with the root label tolerated.
+/// RecurseX handles the optional root dot and escaped label separators.
 fn parse_name(host: &str) -> io::Result<Name> {
-    Name::from_ascii(host.trim_end_matches('.')).map_err(|error| {
+    if host.is_empty() || host == "." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing DNS host",
+        ));
+    }
+    Name::from_ascii(host).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("'{host}' is not a DNS name: {error}"),
@@ -1364,12 +1249,7 @@ impl AddressAnswer {
 
 /// Keep NODATA and NXDOMAIN distinct. A configured negative answer must not
 /// trigger an unrelated resolver or become SERVFAIL in the VPN responder.
-fn query(
-    resolver: &Resolver,
-    name: &Name,
-    rr_type: RrType,
-    host: &str,
-) -> io::Result<AddressAnswer> {
+fn query(resolver: &Resolver, name: &Name, rr_type: RrType) -> io::Result<AddressAnswer> {
     match resolver.resolve(name, rr_type) {
         Ok(resolution) => {
             if resolution.rcode == Rcode::NXDOMAIN {
@@ -1377,7 +1257,7 @@ fn query(
             }
             if resolution.rcode != Rcode::NOERROR {
                 return Err(io::Error::other(format!(
-                    "DNS reply for '{host}': {}",
+                    "DNS reply for '{name}': {}",
                     resolution.rcode
                 )));
             }
@@ -1795,6 +1675,7 @@ mod tests {
         for (pattern, host, forced) in [
             ("exact.test", "exact.test", true),
             ("exact.test", "child.exact.test", false),
+            ("+.tree.test", "tree.test", true),
             ("+.tree.test", "child.tree.test", true),
             ("+.tree.test", "nottree.test", false),
             ("time.*.test", "time.node.test", true),
@@ -1856,8 +1737,6 @@ mod tests {
             bogus: true,
             ..SuspectPolicy::default()
         };
-        let host = "node.example.com";
-
         for bogus in [
             "10.0.0.1",
             "127.0.0.1",
@@ -1869,32 +1748,25 @@ mod tests {
             "2001:db8::1",
         ] {
             assert!(
-                policy.suspect(host, &[v4(bogus)], None),
+                policy.rejects_primary(&[v4(bogus)], None),
                 "{bogus} should be suspect"
             );
         }
 
-        assert!(!policy.suspect(host, &[v4("93.184.216.34")], None));
-        assert!(!policy.suspect(host, &[v4("1.1.1.1")], None));
+        assert!(!policy.rejects_primary(&[v4("93.184.216.34")], None));
+        assert!(!policy.rejects_primary(&[v4("1.1.1.1")], None));
         // One bad address is enough, even beside a good one.
-        assert!(policy.suspect(host, &[v4("93.184.216.34"), v4("10.0.0.1")], None));
+        assert!(policy.rejects_primary(&[v4("93.184.216.34"), v4("10.0.0.1")], None));
     }
 
     #[test]
-    fn ipcidr_and_domain_signals_match_on_boundaries() {
+    fn ipcidr_matches_on_network_boundaries() {
         let policy = SuspectPolicy {
             networks: vec![IpCidr::parse("203.0.113.0/24").expect("cidr")],
-            domains: vec![DomainPattern::parse("+.blocked.example").unwrap()],
             ..SuspectPolicy::default()
         };
-        let public = v4("1.1.1.1");
-
-        assert!(policy.suspect("blocked.example", &[public], None));
-        assert!(policy.suspect("a.blocked.example", &[public], None));
-        assert!(!policy.suspect("notblocked.example", &[public], None));
-
-        assert!(policy.suspect("x.example", &[v4("203.0.113.7")], None));
-        assert!(!policy.suspect("x.example", &[v4("203.0.114.7")], None));
+        assert!(policy.rejects_primary(&[v4("203.0.113.7")], None));
+        assert!(!policy.rejects_primary(&[v4("203.0.114.7")], None));
     }
 
     /// Country filtering must stay inactive when no database is loaded, rather
@@ -1908,13 +1780,13 @@ mod tests {
         };
         let address = [v4("93.184.216.34")];
 
-        assert!(!policy.suspect("x.example", &address, None));
+        assert!(!policy.rejects_primary(&address, None));
 
         let matcher: CountryLookup = Arc::new(|_code: &str, _ip: IpAddr| true);
-        assert!(!policy.suspect("x.example", &address, Some(&matcher)));
+        assert!(!policy.rejects_primary(&address, Some(&matcher)));
         let outside: CountryLookup = Arc::new(|_code: &str, _ip: IpAddr| false);
-        assert!(policy.suspect("x.example", &address, Some(&outside)));
-        assert!(!SuspectPolicy::default().suspect("x.example", &address, Some(&outside)));
+        assert!(policy.rejects_primary(&address, Some(&outside)));
+        assert!(!SuspectPolicy::default().rejects_primary(&address, Some(&outside)));
     }
 
     /// A `fallback` list is what arms the bogus-address signal: without servers
@@ -2142,6 +2014,27 @@ mod tests {
     }
 
     #[test]
+    fn address_lookups_reject_empty_labels_before_hosts_or_upstreams() {
+        let resolver = EngineResolver::from_settings(EngineDnsSettings {
+            nameservers: vec!["127.0.0.1:9".into()],
+            hosts: [("node.test".into(), v4("192.0.2.8"))].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for host in ["node.test..", "node..test", "", "."] {
+            assert_eq!(
+                resolver.resolve(host, 443).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                resolver.resolve_ips(host, false).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(resolver.stats().is_none());
+    }
+
+    #[test]
     fn localhost_uses_loopback_without_contacting_upstream_and_honors_hosts() {
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&requests);
@@ -2155,7 +2048,14 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        for host in ["localhost", "App.LoCaLhOsT."] {
+        for host in ["localhost", "App.LoCaLhOsT.", r"app.\108ocalhost"] {
+            assert_eq!(
+                resolver.resolve(host, 443).unwrap(),
+                [
+                    SocketAddr::new(v4("127.0.0.1"), 443),
+                    SocketAddr::new(v4("::1"), 443),
+                ]
+            );
             assert_eq!(
                 resolver.resolve_ips(host, false).unwrap(),
                 [v4("127.0.0.1")]
@@ -2169,6 +2069,11 @@ mod tests {
             resolver.resolve_ips("pinned.localhost", false).unwrap(),
             [v4("127.0.0.42")]
         );
+        assert_eq!(
+            resolver.resolve("pinned.localhost", 80).unwrap(),
+            [SocketAddr::new(v4("127.0.0.42"), 80)]
+        );
+        assert!(resolver.stats().is_none());
         assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(
             resolver.resolve_ips("notlocalhost.test", false).unwrap(),
@@ -2347,6 +2252,46 @@ mod tests {
             let err = engine.resolve_ips("private.test", false).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         }
+    }
+
+    #[test]
+    fn country_retry_and_forced_fallback_share_the_final_address_filter() {
+        let (seen, primary_queries) = std::sync::mpsc::channel();
+        let (primary, _primary) = spawn_udp_server(move |name| {
+            let _ = seen.send(name.to_ascii());
+            Some(Ipv4Addr::new(8, 8, 8, 8))
+        });
+        let (fallback, _fallback) = spawn_udp_server(|name| {
+            Some(if name.to_ascii() == "reject.test" {
+                Ipv4Addr::LOCALHOST
+            } else {
+                Ipv4Addr::new(1, 1, 1, 1)
+            })
+        });
+        let mut engine = EngineResolver::from_settings(EngineDnsSettings {
+            nameservers: vec![format!("127.0.0.1:{primary}")],
+            fallback: vec![format!("127.0.0.1:{fallback}")],
+            fallback_domain: vec!["forced.test".into(), "reject.test".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let plan = Arc::get_mut(&mut engine.plan).unwrap();
+        plan.suspect.countries = vec!["CN".into()];
+        plan.country = Some(Arc::new(|_, _| false));
+        for host in ["retry.test", "forced.test"] {
+            assert_eq!(
+                engine.resolve(host, 53).unwrap(),
+                [SocketAddr::new(v4("1.1.1.1"), 53)]
+            );
+        }
+        assert_eq!(
+            engine.resolve("reject.test", 53).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            primary_queries.try_iter().collect::<Vec<_>>(),
+            ["retry.test"]
+        );
     }
 
     #[test]

@@ -474,29 +474,28 @@ fn collect_dials(
     Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no addresses")))
 }
 
-/// Run a blocking lookup on a thread of its own and wait at most `timeout`.
-///
-/// The system resolver is a blocking call that cannot be interrupted, and the
-/// engine's resolver is blocking by construction too, so both need the same
-/// bound: a lookup that stalls produces `TimedOut` instead of pinning the
-/// calling worker for the resolver's whole retry budget. The lookup thread is
-/// detached — whatever it finds after the caller gave up is dropped with the
-/// channel.
-///
-/// One helper rather than one copy per caller, because "bounded blocking
-/// lookup" is a rule and not a coincidence.
-fn bounded_lookup<T, F>(label: &str, timeout: Duration, work: F) -> io::Result<T>
+/// A lookup can wait on its other address family. Reserve an idle worker or
+/// start a new one so nested lookups never queue behind their callers.
+pub(crate) fn dispatch_lookup(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    use crate::common::exec::BlockingWorkers;
+    use std::sync::{Arc, LazyLock};
+    static WORKERS: LazyLock<Arc<BlockingWorkers>> =
+        LazyLock::new(|| BlockingWorkers::new("corduit-resolve", 2 * 1024 * 1024));
+    WORKERS.dispatch(job)
+}
+
+/// System lookups cannot be interrupted. After the deadline, the receiver
+/// drops and a late answer cannot reach a subsequent caller.
+fn bounded_lookup<T, F>(label: impl std::fmt::Display, timeout: Duration, work: F) -> io::Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> io::Result<T> + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("corduit-resolve".into())
-        .spawn(move || {
-            let _ = tx.send(work());
-        })
-        .map_err(|e| io::Error::other(format!("failed to spawn the resolver thread: {e}")))?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    dispatch_lookup(move || {
+        let _ = tx.send(work());
+    })
+    .map_err(|e| io::Error::other(format!("failed to spawn the resolver thread: {e}")))?;
 
     match rx.recv_timeout(timeout) {
         Ok(result) => result,
@@ -528,7 +527,7 @@ fn resolve_host_with(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let host_owned = host.to_owned();
-    bounded_lookup(&format!("{host}:{port}"), timeout, move || {
+    bounded_lookup(format_args!("{host}:{port}"), timeout, move || {
         let addresses = match engine(&host_owned, port) {
             Some(result) => result?,
             None => resolve_system(&host_owned, port)?,
@@ -581,11 +580,8 @@ pub(crate) fn resolve_system_ips(host: &str) -> io::Result<Vec<IpAddr>> {
     if crate::dns::trusted::is_active() {
         return crate::dns::trusted::resolve_any(host);
     }
-    let mut addresses: Vec<IpAddr> = Vec::new();
-    for address in (host, 0u16).to_socket_addrs()? {
-        extend_unique(&mut addresses, [address.ip()]);
-    }
-    Ok(addresses)
+    let addresses = (host, 0u16).to_socket_addrs()?;
+    Ok(unique_addresses(addresses.map(|address| address.ip())))
 }
 
 /// Resolve a hostname to addresses of **both** families, with a bounded wait.
@@ -611,21 +607,29 @@ fn resolve_host_all_with(
 ) -> io::Result<Vec<IpAddr>> {
     // A single engine lookup pins both families to the same resolver across reloads.
     let sockets = resolve_host_with(host, 0, timeout, engine)?;
-    let mut ips = Vec::with_capacity(sockets.len());
-    extend_unique(&mut ips, sockets.into_iter().map(|s| s.ip()));
-    Ok(ips)
+    Ok(unique_addresses(sockets.into_iter().map(|s| s.ip())))
 }
 
-/// Append `items`, skipping anything already present.
-///
-/// Order is preserved on purpose: the engine resolver hands back IPv4 first,
-/// and that is the order the caller dials in.
-fn extend_unique(into: &mut Vec<IpAddr>, items: impl IntoIterator<Item = IpAddr>) {
+/// Preserve dial order. Small replies need only the output buffer, while a
+/// large RRset should not require comparing every pair of addresses.
+pub(crate) fn unique_addresses<T: Copy + Eq + std::hash::Hash>(
+    items: impl Iterator<Item = T>,
+) -> Vec<T> {
+    use std::collections::HashSet;
+    let mut addresses = Vec::with_capacity(items.size_hint().0);
+    let mut seen = None;
     for item in items {
-        if !into.contains(&item) {
-            into.push(item);
+        let unique = if addresses.len() < 8 {
+            !addresses.contains(&item)
+        } else {
+            seen.get_or_insert_with(|| addresses.iter().copied().collect::<HashSet<T>>())
+                .insert(item)
+        };
+        if unique {
+            addresses.push(item);
         }
     }
+    addresses
 }
 
 /// Apply TCP options: nodelay, keepalive and read/write timeouts.
@@ -1119,6 +1123,20 @@ mod tests {
     }
 
     #[test]
+    fn large_address_sets_keep_the_first_occurrence_in_dial_order() {
+        let expected: Vec<_> = (1..=32)
+            .rev()
+            .map(|n| IpAddr::from([192, 0, 2, n]))
+            .collect();
+        let repeated = expected
+            .iter()
+            .copied()
+            .flat_map(|ip| [ip, ip])
+            .chain(expected.iter().copied());
+        assert_eq!(unique_addresses(repeated), expected);
+    }
+
+    #[test]
     fn a_literal_needs_no_resolver() {
         let addresses =
             resolve_host_all_with("10.1.2.3", Duration::from_secs(1), engine_must_not_be_asked)
@@ -1166,8 +1184,11 @@ mod tests {
     #[test]
     fn localhost_subdomains_stay_on_loopback_without_engine_dns() {
         let host = "Preview.LocalHost.";
-        let addresses = resolve_host_all_with(host, Duration::from_secs(5), engine_absent).unwrap();
-        assert_eq!(addresses, [ip("127.0.0.1"), ip("::1")]);
+        for name in [host, r"Preview.\108ocalhost."] {
+            let addresses =
+                resolve_host_all_with(name, Duration::from_secs(5), engine_absent).unwrap();
+            assert_eq!(addresses, [ip("127.0.0.1"), ip("::1")]);
+        }
         let sockets = resolve_host_with(host, 8080, Duration::from_secs(5), |_, _| None).unwrap();
         assert_eq!(
             sockets,

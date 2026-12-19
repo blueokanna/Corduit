@@ -74,11 +74,23 @@ pub fn suffix_matches(host: &str, suffix: &str) -> bool {
 pub(crate) const LOCAL_HOSTNAME_SUFFIXES: [&str; 5] =
     ["localhost", "lan", "local", "localdomain", "home.arpa"];
 
-/// RFC 6761 section 6.3 reserves the entire localhost namespace for loopback.
+pub(crate) const LOOPBACK: [std::net::IpAddr; 2] = [
+    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+];
+
+/// RFC 6761 reserves the entire subtree, including labels with DNS escapes.
+pub(crate) fn is_localhost(name: &recurse_x::Name) -> bool {
+    name.last_label() == Some(b"localhost")
+}
+
 pub(crate) fn localhost_addresses(host: &str) -> Option<[std::net::IpAddr; 2]> {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    (suffix_matches(host, "localhost") && is_hostname(host.strip_suffix('.').unwrap_or(host)))
-        .then(|| [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()])
+    if !host.contains('\\') && !suffix_matches(host, "localhost") {
+        return None;
+    }
+    recurse_x::Name::from_ascii(host)
+        .is_ok_and(|name| is_localhost(&name))
+        .then_some(LOOPBACK)
 }
 
 /// Hostnames reserved for local use, including single-label machine names.

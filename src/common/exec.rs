@@ -6,9 +6,8 @@
 //!
 //! # Layering
 //!
-//! * **Short tasks** (DNS lookups, control plane, periodic refresh, timer
-//!   callbacks) run on the work-stealing pool. A job may spawn further jobs
-//!   without deadlocking the pool.
+//! * **Short tasks** can run on the work-stealing pool. Blocking DNS lookups
+//!   use independent workers so a parent can wait for a nested lookup.
 //! * **Long-lived relays** use shared TCP workers for DIRECT tunnels on Unix
 //!   and Windows. Blocking transports use an additional upload worker
 //!   (see [`crate::common::stream::relay_with`]).

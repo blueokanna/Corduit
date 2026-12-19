@@ -32,8 +32,8 @@
 //!
 //! Corduit has **no async runtime**. Concurrency is layered:
 //!
-//! 1. Short tasks (DNS, control plane, periodic refresh, timer callbacks)
-//!    run on courierust's work-stealing thread pool (`exec`).
+//! 1. Short tasks can use courierust's work-stealing pool (`exec`). Blocking
+//!    DNS lookups reuse separate workers with an idle timeout.
 //! 2. Unix and Windows use socket readiness for plain TCP relays. DIRECT
 //!    tunnels can share a worker. Blocking transports use an upload worker.
 //! 3. Each listener runs one accept thread and limits the number of live

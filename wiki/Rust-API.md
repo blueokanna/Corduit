@@ -23,6 +23,12 @@ fn main() -> Result<(), String> {
 
 直接嵌入 `engine::Corduit` 时，`new` 和成功的 `reload` 会发布进程级解析器。`stop()` 成功返回前会停止本实例的 DNS 监听器，并等待当前解析器的快照线程完成最后一次保存。再次 `start()` 会按原配置重建解析器，首次查询时加载仍有效的缓存。旧实例的 `stop()` 或析构不会清除后续实例发布的解析器。多个实例仍共享进程级 DNS 策略，要求独立策略的实例应分进程运行。需要确认写入结果时，在停机前调用 `api::persist_dns_cache()` 或 `EngineResolver::persist_cache()`。
 
+### DNS 查询
+
+[主模块](../src/dns/mod.rs) 的路径是 `corduit::dns`。`corduit::engine::dns` 直接重导出该模块。通过任一路径调用 `engine_resolver::resolver()` 都会取得当前进程注册的同一个解析器，未配置时返回 `None`。
+
+`EngineResolver::resolve(host, port)` 保留端口，网络查询按 IPv4、IPv6 的顺序返回去重后的地址。单族成功即可使用，两族都失败时返回 A 查询错误。`resolve_ips(host, want_v6)` 只查指定地址族，可用 `negative_dns_answer()` 区分 NODATA 和 NXDOMAIN。地址查询接受一个结尾根点，空字符串、根域及含空标签的名称返回 `InvalidInput`。
+
 ## ArcadiaPlus
 
 仍依赖 Corduit `0.4.5` 的宿主需要切换到包含以下接口的构建，重新链接应用与扩展，并使用同一版本的 [C 头文件](../include/corduit_vpn.h)。ArcadiaPlus 的发布包需单独集成和验收。

@@ -24,6 +24,62 @@ fn answer(request: &Message) -> Message {
     reply
 }
 
+#[test]
+fn dual_stack_policy_sends_both_questions_before_waiting_and_reuses_the_answers() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let engine = EngineResolver::from_settings(EngineDnsSettings {
+        policy: [(
+            "+.private.test".into(),
+            vec![upstream.local_addr().unwrap().to_string()],
+        )]
+        .into(),
+        fallback: vec!["127.0.0.1:9".into()],
+        fallback_domain: vec!["+.private.test".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let host = "node.private.test";
+    let addresses = std::thread::scope(|scope| {
+        let lookup = scope.spawn(|| engine.resolve(host, 443));
+        let mut buf = [0; 4096];
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let (n, peer) = upstream.recv_from(&mut buf).unwrap();
+            let request = Message::parse(&buf[..n]).unwrap();
+            let question = request.question().unwrap();
+            assert_eq!(question.qname, Name::from_ascii(host).unwrap());
+            let mut reply = answer(&request);
+            let mut record = address(question.qname.clone());
+            if question.qtype == RrType::AAAA {
+                record.rr_type = RrType::AAAA;
+                record.rdata = RData::Aaaa("2001:db8::18".parse().unwrap());
+            } else {
+                assert_eq!(question.qtype, RrType::A);
+            }
+            reply.answers.extend([record.clone(), record]);
+            replies.push((reply, peer));
+        }
+        for (reply, peer) in replies {
+            upstream.send_to(&reply.to_bytes().unwrap(), peer).unwrap();
+        }
+        lookup.join().unwrap().unwrap()
+    });
+    drop(upstream);
+    let expected = [
+        IpAddr::from([192, 0, 2, 18]),
+        "2001:db8::18".parse().unwrap(),
+    ];
+    assert_eq!(addresses, expected.map(|ip| SocketAddr::new(ip, 443)));
+    assert_eq!(
+        engine.resolve("NODE.private.test.", 80).unwrap(),
+        expected.map(|ip| SocketAddr::new(ip, 80))
+    );
+    assert_eq!(engine.stats().unwrap().0.cache_hits, 2);
+}
+
 // Independent Ed25519 fixture for signed.example, generated with Node's crypto.sign.
 // Only the public DNSKEY, DS digest and signatures are retained.
 fn signed_reply(request: &Message, modified: bool) -> Message {

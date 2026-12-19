@@ -281,7 +281,7 @@ fn the_public_facade_drives_a_full_lifecycle() {
 }
 
 fn verify_embedded_dns_shutdown() {
-    use corduit::dns::engine_resolver::resolver;
+    use corduit::engine::dns::engine_resolver::resolver;
     use corduit::engine::{Config, Corduit};
 
     let cache =
@@ -297,6 +297,10 @@ fn verify_embedded_dns_shutdown() {
     let engine = Corduit::new(config.clone()).unwrap();
     engine.start().unwrap();
     let first = resolver().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &first,
+        &corduit::dns::engine_resolver::resolver().unwrap(),
+    ));
     let (request, peer) = serve_tun_txt(upstream);
     verify_native_txt(&request);
     peer.join().unwrap();

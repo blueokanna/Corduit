@@ -65,7 +65,6 @@ pub mod macros;
 pub mod api;
 pub mod config;
 pub mod connection_tracker;
-pub mod dns;
 pub mod error;
 pub mod geo;
 pub mod geoip;
@@ -88,6 +87,7 @@ pub mod traffic_stats;
 #[cfg(test)]
 mod tests;
 
+pub use crate::dns;
 pub use config::*;
 pub use connection_tracker::ConnectionHandle;
 pub use connection_tracker::ConnectionTracker;
