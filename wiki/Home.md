@@ -23,7 +23,7 @@ cargo run --locked --example rpc_server
 
 | 需求 | 配置与限制 |
 | --- | --- |
-| 多跳 TCP | `relay` 按顺序连接 2 至 8 个不同的静态节点。HTTPS 代理、NaiveProxy 和 WireGuard 只支持首跳。 |
+| 多跳 TCP | `relay` 按顺序连接 2 至 8 个不同的静态节点。HTTPS 代理、NaiveProxy、WireGuard 和 CONNECT-IP 只支持首跳。 |
 | MASQUE UDP | HTTP/2 和 HTTP/1.1 使用 Capsule。HTTP/3 需要 `quic`，优先使用双方协商的 QUIC DATAGRAM。RecurseX 的 MASQUE DNS 上游单独使用 HTTP/1.1。 |
 | MASQUE IP | `connect-ip` 通过 HTTP/2 或 HTTP/1.1 协商地址和路由，IPv4 与 IPv6 分别建立进程内 TCP、UDP 隧道。需启用 `ip-tunnel`。 |
 | QUIC 代理 | `tuic`、`hysteria` 和 `hysteria2` 均为可选特性，启用时同时启用 `quic`。Hysteria 1 仅支持 TCP。 |

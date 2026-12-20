@@ -216,7 +216,7 @@ frame-limit = 33554432
 | ShadowTLS v3（需 `shadowtls` feature） | `shadowtls` / `shadow-tls` | `password`, `sni`（要伪装成哪个真实站点，`;`/`,` 分隔可随机取一个；必填）, `fingerprint`（`chrome`/`randomized`/`off`，默认 `chrome`）, `alpn`, `insecure`/`skip-cert-verify`, `version`（只接受 `3`） |
 | NaiveProxy | `naive` / `naiveproxy` / `naive-proxy` / `naive+https` | 强制校验证书，仅支持 TCP 和 HTTP/2。可选 `username`（别名 `user`）与 `password` 必须成对提供，`sni` 与 `server-name` 互斥。显式指定时仅接受 `alpn: [h2]`、`tls: true` 和 `udp: false`。不接受 `skip-cert-verify` 或 `insecure`。 |
 | MASQUE | `masque` / `connect-udp` | `server`、`port`，可选 `sni`、`alpn` 和成对的 `username`、`password`。校验代理证书，支持 HTTP/3、HTTP/2 扩展 CONNECT 和 HTTP/1.1 Upgrade。仅适用于 UDP 路由 |
-| MASQUE IP | `connect-ip` | 与 CONNECT-UDP 使用相同的身份验证选项。只接受 HTTP/2 和 HTTP/1.1。需启用 `ip-tunnel`，可转发 TCP 和 UDP 并经隧道探测 HTTP 延迟 |
+| MASQUE IP | `connect-ip` | `sni`、成对的 `username` 和 `password`、`alpn`。只接受 HTTP/2 和 HTTP/1.1。需启用 `ip-tunnel`，可转发 TCP 和 UDP、经隧道探测 HTTP 延迟或作为 TCP 链首跳 |
 | Snell | `snell` | `psk`, `version`（`4` 或 `5`，默认 4）, `obfs`（`http` / `tls`）, `obfs-host`（http 默认 `bing.com`，tls 默认 `cloudfront.net`）, `obfs-uri`（默认 `/`，必须以 `/` 开头）, `client-id`（默认空）, `reuse`（未实现，配了会警告） |
 | VMess | `vmess` | `uuid`、`alter-id` 或 `alterId`、`cipher`、`tls`、`sni`、`udp`、`network` 或 `transport`。`alterId` 为零时使用 AEAD，大于零时使用旧版握手。XHTTP 和 gRPC 需要 `tls: true` |
 | VLESS | `vless` | `uuid`、`server`、`port`、`sni`、`udp`、`security`、`network` 或 `transport`。省略 `flow` 或使用空字符串 |
@@ -250,11 +250,15 @@ HTTP/3 和 HTTP/2 均要求代理在初始 SETTINGS 中启用 `SETTINGS_ENABLE_C
 
 CONNECT-UDP 双方启用 `SETTINGS_H3_DATAGRAM` 且 QUIC 对端声明最大数据报帧长度时，通过 QUIC DATAGRAM 转发 UDP。每个目标和客户端关联共用一条请求流，数据报携带四分之一流编号与上下文编号 0。当前每条连接仅有一个请求，单次发送最多 1,150 字节 UDP 载荷，另受对端帧长度限制。超限时返回错误，原会话可继续使用。未协商 HTTP/3 数据报时使用请求流上的 RFC 9297 Capsule，与 HTTP/2 和 HTTP/1.1 一样，单个 UDP 载荷上限为 65,507 字节。
 
-**CONNECT-IP** 使用 RFC 9484 的 `/.well-known/masque/ip/*/*/`。代理须分配可用的源地址，并通告包含目标地址和传输协议的路由。域名由内核解析。IPv4 和 IPv6 按需分别建隧道，每条最多 256 个 TCP 和 UDP 会话。内层 MTU 为 1,280 字节，UDP 载荷上限分别为 1,252 和 1,232 字节。此出站只处理未分片的 TCP 和 UDP，暂不转发 IPv6 扩展头、ICMP 或其他 IP 协议。
+**CONNECT-IP** 使用 RFC 9484 的 `/.well-known/masque/ip/*/*/`。配置 Basic 凭据后，CONNECT-IP 使用 `Authorization`，CONNECT-UDP 使用 `Proxy-Authorization`。代理须分配可用的源地址，并通告包含目标地址和传输协议的路由。单节点的目标域名由内核解析。同一 UDP 关联复用目标 IP 和源端口，每次发送都重新校验路由。IPv4 和 IPv6 按需分别建隧道，每条最多 256 个 TCP 和 UDP 会话。内层 MTU 为 1,280 字节，UDP 载荷上限分别为 1,252 和 1,232 字节。
+
+[IPv6 报文检查](../src/engine/outbound/masque/ip/packet.rs)按扩展头后的最终协议匹配路由。接收端可处理允许跳过的逐跳选项和目的选项、类型非零且剩余段数为零的路由头，以及原子分片。实际分片、要求丢弃的选项、截断的扩展头、ICMP 和其他非 TCP/UDP 报文均丢弃。
 
 每次 `ROUTE_ADVERTISEMENT` 整体替换现有路由。已撤销范围内的报文停止转发，代理收回源地址时关闭对应隧道。路由只作用于进程内 IP 栈。每个 Capsule 至多 64 KiB，一次通告至多 4,096 个区间，按地址族、协议号和起始地址排序。同协议区间不得重叠，协议号 0 的区间也不得覆盖同族的特定协议区间。客户端不会向代理分配本地地址。每条隧道最多处理 1,024 个对端地址请求标识。
 
 用 `cargo test --locked --features ip-tunnel --lib outbound::masque::ip -- --test-threads=1` 运行[本地 TLS 对端测试](../src/engine/outbound/masque/ip/tests.rs)和[控制消息测试](../src/engine/outbound/masque/ip/control.rs)。
+
+2026-12-21 在 Windows x64 上使用 [Xray 26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 的 HTTP/2 服务端复测。外层监听 IPv4 回环，内层 IPv4 和 IPv6 各双向校验 131,073 字节 TCP 载荷。UDP 分别先回显 1,252 和 1,232 字节，再用同一映射回显 17 字节。未受信证书在 TLS 阶段被拒绝，错误密码收到 HTTP 401。测试只允许转发到临时回环监听器。将 `CORDUIT_XRAY` 设为可执行文件路径后运行 `cargo test --locked --features ip-tunnel --lib reference_server_connect_ip_http2 -- --ignored --nocapture`。测试自行创建临时配置和证书文件，发行包不包含 Xray。
 >
 > **Snell 的边界**：实现 v4/v5（二者线格式相同）；`version: 6` 会报错（v6 的 shaped 记录需要按 Profile 生成盐块与记录前缀，猜错会表现为认证失败）；`obfs: http` / `obfs: tls` 均按 `sing-snell` 的实现复刻（tls 的首包是伪造 `ClientHello`，首个记录的载荷藏在 session ticket 里），三个长度字段由单测对着参考常量钉死。padding 长度由发送方自描述，因此任何一致策略都是协议正确的——本实现只用参考实现的初始区间，不复制其后继自适应算法，否则等于凭空发明一个指纹。
 >
@@ -301,9 +305,9 @@ VLESS UDP 仅在初始请求写入目标地址，后续每帧使用两字节大�
 
 原生组用 `outbounds` 引用节点，Clash 组用 `proxies`。选择组可用 `use` 引用节点订阅。`load-balance` 的 `strategy: smart` 使用 1 至 8 个不同的 HTTP(S) 探测地址，选路与退避规则见[策略组](Rules.md#7-策略组选择健康检查与防抖)。
 
-`relay` 按列表顺序串联 2 至 8 个不同的静态节点，仅支持 TCP。每跳可使用 SOCKS5、SOCKS4a、明文 HTTP CONNECT 或不带插件的 Shadowsocks 2017 AEAD。首跳还可使用 HTTPS 代理、NaiveProxy 或 WireGuard。客户端只拨号首跳，随后通过已建立的隧道请求下一跳。整条链共享握手期限。缺失节点、重复节点、嵌套组、`use` 和不兼容的跳点都会使配置校验失败。任一跳拒绝连接时终止该请求。ArcadiaPlus 桥接使用 `relay-chain` 标记此语义，配置文件保持 `type: relay`。
+`relay` 按列表顺序串联 2 至 8 个不同的静态节点，仅支持 TCP。每跳可使用 SOCKS5、SOCKS4a、明文 HTTP CONNECT 或不带插件的 Shadowsocks 2017 AEAD。首跳还可使用 HTTPS 代理、NaiveProxy、WireGuard 或 CONNECT-IP。客户端只拨号首跳，随后通过已建立的隧道请求下一跳。整条链共享握手期限。缺失节点、重复节点、嵌套组、`use` 和不兼容的跳点都会使配置校验失败。任一跳拒绝连接时终止该请求。ArcadiaPlus 桥接使用 `relay-chain` 标记此语义，配置文件保持 `type: relay`。
 
-以 WireGuard 为首跳时，第二跳的 `server` 必须是与隧道内地址同族的单播 IP，不能是本机隧道地址、回环地址或域名。后续握手仍能将目标域名交给远端代理。链与同一 WireGuard 节点上的其他流共用外层 UDP 隧道，取消握手只关闭对应的内层 TCP 流。整链仍只转发 TCP。
+首跳为 IP 隧道时，第二跳的 `server` 必须是单播 IP，不能是本机隧道地址、回环地址或域名。WireGuard 要求地址与隧道内地址同族。CONNECT-IP 在建连时还会检查代理是否通告了允许该地址使用 TCP 的路由。后续握手仍能将目标域名交给远端代理。隧道建立后，取消单条链只关闭对应的内层 TCP 流。
 
 #### Shadowsocks 多跳互通
 

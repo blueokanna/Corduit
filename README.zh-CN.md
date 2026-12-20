@@ -98,13 +98,15 @@ WireGuard 连接配置中指定的对端。当前未提供 IKEv2、SSTP、Tailsc
 
 [NaiveProxy 互通测试](src/engine/outbound/naive.rs)使用独立的 sing-box 1.14.10 服务端，验证了不受信任的证书被拒绝、错误凭据返回 HTTP 407，以及最大 131,073 字节的双向逐字节传输。填充类型 1 在收发两个方向各处理前 8 条记录。
 
-`relay` 按顺序串联 2 至 8 个不同的静态节点。每跳支持 SOCKS5、SOCKS4a、HTTP CONNECT 和不带插件的 Shadowsocks 2017 AEAD。首跳还支持 HTTPS 代理、NaiveProxy 和 WireGuard。使用 WireGuard 时，第二跳须填写与隧道内地址同族的单播 IP。客户端只拨号首跳，建连和测速均在同一时限内完成逐跳握手。配置校验会拒绝不兼容的跳点、动态成员和嵌套组。任一跳失败即终止请求。[三跳互通实测](wiki/Configuration.md#shadowsocks-多跳互通)
+`relay` 按顺序串联 2 至 8 个不同的静态节点。每跳支持 SOCKS5、SOCKS4a、HTTP CONNECT 和不带插件的 Shadowsocks 2017 AEAD。首跳还支持 HTTPS 代理、NaiveProxy、WireGuard 和 CONNECT-IP。两种 IP 隧道的第二跳须填写单播 IP。WireGuard 要求地址与隧道内地址同族，CONNECT-IP 要求地址位于代理通告的 TCP 可达范围内。客户端只拨号首跳，建连和测速均在同一时限内完成逐跳握手。配置校验会拒绝不兼容的跳点、动态成员和嵌套组。任一跳失败即终止请求。[三跳互通实测](wiki/Configuration.md#shadowsocks-多跳互通)
 
 [WireGuard 测试](src/engine/outbound/ip_stack/wireguard_tests.rs)覆盖 IPv4、IPv6 内层 TCP 重传、半关闭、并发 UDP 关联和换钥时的迟到报文。Windows x64 使用独立的 sing-box 1.14.10 对端验证了预共享密钥、单次 UDP 请求的两次回复，以及经隧道发起的 HTTP 204 成功和 503 失败判定。参考程序仅用于测试。[Cookie 质询测试](src/protocol/wireguard/cookie.rs)在本地验证了认证、重试限制和过期处理。
 
 MASQUE CONNECT-UDP 显式指定 ALPN 时只接受 `h3`、`h2`、`http/1.1` 中的一项。HTTP/3 和 HTTP/2 在初始 SETTINGS 中确认代理支持扩展 CONNECT 后才发送凭据。双方启用 HTTP/3 数据报时使用 QUIC DATAGRAM。按当前 1,200 字节的报文预算，首条请求可用的 UDP 载荷最多为 1,150 字节，对端限制更小时取较小值。超限会返回错误并保留会话。对端未启用 HTTP/3 数据报时，通过请求流发送 Capsule。
 
-[CONNECT-IP](src/engine/outbound/masque/ip.rs) 在 `/.well-known/masque/ip/*/*/` 申请地址并等待路由通告。IPv4 和 IPv6 分别建立 MTU 为 1,280 字节的隧道，每条隧道最多承载 256 条 TCP 和 UDP 流。路由仅在进程内生效。代理撤销当前地址时关闭对应隧道。此出站暂不支持 HTTP/3。
+[CONNECT-IP](src/engine/outbound/masque/ip.rs) 在 `/.well-known/masque/ip/*/*/` 申请地址并等待路由通告。IPv4 和 IPv6 分别建立 MTU 为 1,280 字节的隧道，每条最多承载 256 条流。UDP 关联固定目标 IP 和源端口。内核逐包按最终的 TCP 或 UDP 协议校验当前路由，包括带有[受支持的 IPv6 扩展头](src/engine/outbound/masque/ip/packet.rs)的报文。路由仅在进程内生效。代理撤销当前地址时关闭对应隧道。此出站暂不支持 HTTP/3。
+
+[HTTP/2 互通测试](src/engine/outbound/masque/ip/tests.rs)在 Windows x64 回环环境中使用 Xray 26.11.9。内层 IPv4 和 IPv6 的 TCP 两个方向均校验了 131,073 字节，满 MTU 数据报发送后均能继续复用 UDP 映射。客户端拒绝未受信证书，服务端对错误凭据返回 401。
 
 [masque-go 0.7.0 互通测试](src/engine/outbound/quic_interop.rs)验证了证书拒绝、空载荷和多次回复。1,150 字节载荷成功送达，1,151 和 2,400 字节载荷被拒绝。随后同一 UDP 映射跨越 QUIC 换钥，连续完成 220 次往返。在 Windows x64 上回显 256 字节载荷，接收超时和事件唤醒两组的四轮 P50 中位数分别为 19.16 ms 和 1.35 ms。测试期间宿主机有并行构建任务。[测量方法与 1,600 个样本](wiki/Performance.md#masque-http3-数据报回环)
 
@@ -167,7 +169,7 @@ cargo build --locked --release --no-default-features --features std
 | `tls` | 开 | 依赖 TLS 的出站所用的客户端 / 服务端层 |
 | `ip-tunnel` | 由 `wireguard` 启用 | 进程内 IP 栈与 MASQUE CONNECT-IP |
 | `wireguard` | 开 | WireGuard 协议与出站，启用 `ip-tunnel` |
-| `quic` | 关 | 仓库内 QUIC v1 传输（RFC 9000/9001/9002）与 MASQUE 出站的 HTTP/3 支持 |
+| `quic` | 关 | 仓库内 QUIC v1 传输（RFC 9000/9001/9002）与 MASQUE CONNECT-UDP 的 HTTP/3 支持 |
 | `tuic`、`hysteria`、`hysteria2` | 关 | 对应出站（隐含 `quic`） |
 | `tls13-core` | 关 | TLS 1.3 `ClientHello` 生成与线路编解码 |
 | `reality-core` | 关 | REALITY 线路处理（隐含 `tls13-core`） |

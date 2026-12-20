@@ -1,6 +1,7 @@
 //! RFC 9484 remote access. Each address family has a single driver and
 //! isolated in-process sockets. Peer advertisements never touch OS routes.
 mod control;
+mod packet;
 #[cfg(test)]
 mod tests;
 
@@ -28,9 +29,10 @@ const READ_SLICE: Duration = Duration::from_millis(10);
 const TCP: u8 = 6;
 const UDP: u8 = 17;
 
-pub(in crate::engine::outbound) struct ConnectIpOutbound {
+pub struct ConnectIpOutbound {
     endpoint: MasqueOutbound,
-    slots: [Mutex<Option<Arc<Session>>>; 2],
+    slots: [RwLock<Option<Arc<Session>>>; 2],
+    udp_publication: Mutex<()>,
 }
 
 struct Session {
@@ -55,14 +57,39 @@ fn unicast(ip: IpAddr) -> bool {
 }
 
 impl ConnectIpOutbound {
-    pub(in crate::engine::outbound) fn new(config: OutboundConfig) -> Result<Self> {
+    pub fn new(config: OutboundConfig) -> Result<Self> {
         if config.outbound_type != OutboundType::ConnectIp {
             return Err(Error::config("Expected a CONNECT-IP outbound"));
         }
         Ok(Self {
             endpoint: MasqueOutbound::endpoint(config)?,
             slots: Default::default(),
+            udp_publication: Mutex::new(()),
         })
+    }
+
+    pub(in crate::engine::outbound) fn accepts_hop(host: &str) -> bool {
+        host.parse().is_ok_and(unicast)
+    }
+
+    pub(in crate::engine::outbound) fn open_hop(
+        &self,
+        next: &TargetAddr,
+        end: Instant,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<BoxStream> {
+        let TargetAddr::Ip(_) = next else {
+            return Err(Error::config(
+                "CONNECT-IP requires a numeric next-hop address",
+            ));
+        };
+        let token = cancel.cloned().unwrap_or_default();
+        let (session, remote) = self.destination(next, TCP, end, &token)?;
+        let channel = session.link.tcp(remote, end, &token, None)?;
+        if let Some(cancel) = cancel {
+            channel.cancel_on(cancel);
+        }
+        Ok(Box::new(channel))
     }
 
     fn session(&self, v6: bool, end: Instant, token: &CancellationToken) -> Result<Arc<Session>> {
@@ -74,8 +101,12 @@ impl ConnectIpOutbound {
                 remaining(end)
             }
         };
-        let mut slot = loop {
-            if let Some(slot) = self.slots[usize::from(v6)].try_lock_for(check()?.min(POLL_SETUP)) {
+        // Serialize setup for one family without blocking UDP lookups in the
+        // other family. Only the final publication needs an exclusive lock.
+        let slot = loop {
+            if let Some(slot) =
+                self.slots[usize::from(v6)].try_upgradable_read_for(check()?.min(POLL_SETUP))
+            {
                 break slot;
             }
         };
@@ -83,10 +114,13 @@ impl ConnectIpOutbound {
         if let Some(current) = slot.as_ref().filter(|s| s.link.active()) {
             return Ok(current.clone());
         }
-        if let Some(old) = slot.take() {
+        if let Some(old) = slot.as_ref() {
             old.link.stop();
         }
-        let (stream, prefix) = self.endpoint.open_stream("connect-ip", PATH, end)?;
+        let tcp = self.endpoint.dial(end)?;
+        let handshake = super::super::chain::cancel_handshake(&tcp, token)?;
+        check()?;
+        let (stream, prefix) = self.endpoint.open_stream(tcp, "connect-ip", PATH, end)?;
         let mut driver = Driver {
             stream,
             input: BytesMut::from(prefix.as_slice()),
@@ -112,6 +146,9 @@ impl ConnectIpOutbound {
                 driver.read(left.min(POLL_SETUP))?;
             }
         };
+        // Disarm before sharing the transport. A concurrent callback that
+        // already holds the descriptor makes this setup unusable.
+        drop(Arc::try_unwrap(handshake).map_err(|_| Error::network("CONNECT-IP setup cancelled"))?);
         check()?;
         let session = Arc::new(Session {
             local,
@@ -133,7 +170,7 @@ impl ConnectIpOutbound {
                     tracing::debug!(%error, "CONNECT-IP driver stopped");
                 }
             })?;
-        *slot = Some(session.clone());
+        *parking_lot::RwLockUpgradableReadGuard::upgrade(slot) = Some(session.clone());
         Ok(session)
     }
 
@@ -143,7 +180,7 @@ impl ConnectIpOutbound {
         protocol: u8,
         end: Instant,
         token: &CancellationToken,
-    ) -> Result<(Arc<IpLink>, SocketAddr)> {
+    ) -> Result<(Arc<Session>, SocketAddr)> {
         let candidates = match target {
             TargetAddr::Ip(remote) => vec![*remote],
             TargetAddr::Domain(host, port) => resolve_host(host, *port, remaining(end)?)?,
@@ -156,8 +193,9 @@ impl ConnectIpOutbound {
         }
         let mut failure = Error::network("CONNECT-IP has no compatible unicast destination");
         for (index, &v6) in families.iter().enumerate() {
-            let share = remaining(end)? / (families.len() - index) as u32;
-            let session = match self.session(v6, Instant::now() + share, token) {
+            let now = Instant::now();
+            let share = end.saturating_duration_since(now) / (families.len() - index) as u32;
+            let session = match self.session(v6, now + share, token) {
                 Ok(s) => s,
                 Err(error) => {
                     failure = error;
@@ -172,11 +210,73 @@ impl ConnectIpOutbound {
                     && addr.ip() != session.local
                     && routes.allows(addr.ip(), protocol)
             }) {
-                return Ok((session.link.clone(), *remote));
+                drop(routes);
+                return Ok((session, *remote));
             }
             failure = Error::network("CONNECT-IP destination outside advertised routes");
         }
         Err(failure)
+    }
+
+    fn reuse_udp(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &Arc<UdpReplySink>,
+    ) -> Result<bool> {
+        for (v6, slot) in [false, true].into_iter().zip(&self.slots) {
+            if matches!(target, TargetAddr::Ip(addr) if addr.is_ipv6() != v6) {
+                continue;
+            }
+            let slot = slot.read();
+            let Some(session) = slot.as_ref().filter(|s| s.link.active()) else {
+                continue;
+            };
+            let routes = session.routes.read();
+            if session
+                .link
+                .submit_existing(target, data, sink, |remote| routes.require_udp(remote))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn publish_udp(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &Arc<UdpReplySink>,
+        session: &Session,
+        remote: SocketAddr,
+    ) -> Result<()> {
+        // Only domain lookups can race across two address families. A literal
+        // is already serialized by its own IP stack's association table.
+        let _publish = if matches!(target, TargetAddr::Domain(..)) {
+            let guard = self.udp_publication.lock();
+            if self.reuse_udp(target, data, sink)? {
+                return Ok(());
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let routes = session.routes.read();
+        routes.require_udp(remote)?;
+        session.link.submit(target, data, sink, || Ok(remote))
+    }
+}
+
+impl Routes {
+    fn require_udp(&self, remote: SocketAddr) -> Result<()> {
+        if self.allows(remote.ip(), UDP) {
+            Ok(())
+        } else {
+            Err(Error::network(
+                "CONNECT-IP destination outside advertised routes",
+            ))
+        }
     }
 }
 
@@ -235,9 +335,9 @@ impl Driver {
                 };
                 if kind == 0 {
                     if let Some(packet) = control::datagram(&body)?
-                        && session.permits(packet, false)
+                        && let Some(packet) = session.incoming(packet)
                     {
-                        incoming.push(packet.to_vec());
+                        incoming.push(packet);
                     }
                 } else {
                     self.configure(kind, &body, SETUP)?;
@@ -316,56 +416,6 @@ impl Driver {
     }
 }
 
-impl Session {
-    // Only direct TCP/UDP endpoints are exposed. smoltcp verifies the
-    // transport checksum and tuple before delivering anything to a socket.
-    fn permits(&self, packet: &[u8], outbound: bool) -> bool {
-        use smoltcp::wire::{Ipv4Packet, Ipv6Packet};
-        if packet.len() > MTU {
-            return false;
-        }
-        let (src, dst, proto): (IpAddr, IpAddr, u8) = match packet.first().map(|b| b >> 4) {
-            Some(4) => {
-                let Ok(ip) = Ipv4Packet::new_checked(packet) else {
-                    return false;
-                };
-                if ip.total_len() as usize != packet.len()
-                    || ip.hop_limit() == 0
-                    || ip.more_frags()
-                    || ip.frag_offset() != 0
-                {
-                    return false;
-                }
-                (
-                    ip.src_addr().into(),
-                    ip.dst_addr().into(),
-                    ip.next_header().into(),
-                )
-            }
-            Some(6) => {
-                let Ok(ip) = Ipv6Packet::new_checked(packet) else {
-                    return false;
-                };
-                if ip.payload_len() as usize + 40 != packet.len() || ip.hop_limit() == 0 {
-                    return false;
-                }
-                (
-                    ip.src_addr().into(),
-                    ip.dst_addr().into(),
-                    ip.next_header().into(),
-                )
-            }
-            _ => return false,
-        };
-        let (local, remote) = if outbound { (src, dst) } else { (dst, src) };
-        matches!(proto, TCP | UDP)
-            && local == self.local
-            && remote != local
-            && unicast(remote)
-            && self.routes.read().allows(remote, proto)
-    }
-}
-
 impl Drop for ConnectIpOutbound {
     fn drop(&mut self) {
         let _ = self.disconnect();
@@ -379,6 +429,9 @@ impl OutboundProxy for ConnectIpOutbound {
     fn server_addr(&self) -> Option<(String, u16)> {
         self.endpoint.server_addr()
     }
+    fn tcp_hop(&self) -> Option<super::super::TcpHop<'_>> {
+        Some(super::super::TcpHop::ConnectIp(self))
+    }
     fn connect(&self) -> Result<()> {
         let token = CancellationToken::new();
         let end = Instant::now() + SETUP;
@@ -388,7 +441,7 @@ impl OutboundProxy for ConnectIpOutbound {
     }
     fn disconnect(&self) -> Result<()> {
         for slot in &self.slots {
-            if let Some(session) = slot.lock().take() {
+            if let Some(session) = slot.write().take() {
                 session.link.stop();
             }
         }
@@ -398,30 +451,33 @@ impl OutboundProxy for ConnectIpOutbound {
         true
     }
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        let (link, remote) = self.destination(
+        let (session, remote) = self.destination(
             target,
             UDP,
             Instant::now() + SETUP,
             &CancellationToken::new(),
         )?;
-        link.exchange(remote, data)
+        session.link.exchange(remote, data)
     }
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
-        let (link, remote) = self.destination(
+        if self.reuse_udp(target, data, sink)? {
+            return Ok(());
+        }
+        let (session, remote) = self.destination(
             target,
             UDP,
             Instant::now() + SETUP,
             &CancellationToken::new(),
         )?;
-        link.submit(target, data, sink, || Ok(remote))
+        self.publish_udp(target, data, sink, &session, remote)
     }
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
         let end = Instant::now() + probe.remaining()?;
         let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
         let token = CancellationToken::new();
-        let (link, remote) = self.destination(&target, TCP, end, &token)?;
-        let stream = link.tcp(remote, end, &token, Some(end))?;
+        let (session, remote) = self.destination(&target, TCP, end, &token)?;
+        let stream = session.link.tcp(remote, end, &token, Some(end))?;
         probe.finish_stream(Box::new(stream))
     }
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
@@ -435,8 +491,8 @@ impl OutboundProxy for ConnectIpOutbound {
     ) -> Result<()> {
         let end = Instant::now() + SETUP;
         let token = cancellation_for(connection.as_ref());
-        let (link, remote) = self.destination(&target, TCP, end, &token)?;
-        let stream = link.tcp(remote, end, &token, None)?;
+        let (session, remote) = self.destination(&target, TCP, end, &token)?;
+        let stream = session.link.tcp(remote, end, &token, None)?;
         if let Some(tracked) = &connection {
             tracked.set_destination_ip(Some(remote.ip().to_string()));
         }

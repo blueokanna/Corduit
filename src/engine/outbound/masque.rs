@@ -2,7 +2,7 @@
 #[cfg(feature = "ip-tunnel")]
 mod ip;
 #[cfg(feature = "ip-tunnel")]
-pub(super) use ip::ConnectIpOutbound;
+pub use ip::ConnectIpOutbound;
 #[cfg(feature = "quic")]
 mod http3;
 use super::udp_sessions::{SessionSink, UdpSessions};
@@ -199,7 +199,15 @@ impl MasqueOutbound {
         })
     }
 
-    fn transport(&self, end: Instant) -> Result<BoxStream> {
+    fn dial(&self, end: Instant) -> Result<std::net::TcpStream> {
+        Ok(crate::common::socket::connect_host(
+            &self.host,
+            self.port,
+            remaining(end)?,
+        )?)
+    }
+
+    fn transport(&self, tcp: std::net::TcpStream, end: Instant) -> Result<BoxStream> {
         let (connector, required) = match &self.transport {
             Transport::Tls {
                 connector,
@@ -208,7 +216,6 @@ impl MasqueOutbound {
             #[cfg(feature = "quic")]
             Transport::Http3 => return Err(Error::config("HTTP/3 requires QUIC")),
         };
-        let tcp = crate::common::socket::connect_host(&self.host, self.port, remaining(end)?)?;
         tcp.set_read_timeout(Some(remaining(end)?))?;
         tcp.set_write_timeout(Some(remaining(end)?))?;
         let stream = connector
@@ -232,17 +239,25 @@ impl MasqueOutbound {
             let h3 = http3::Session::connect(self, end)?.open(self, &path, end)?;
             return Ok(Tunnel::new(Carrier::Http3(Box::new(h3)), &[]));
         }
-        let (stream, prefix) = self.open_stream("connect-udp", &path, end)?;
+        let (stream, prefix) = self.open_stream(self.dial(end)?, "connect-udp", &path, end)?;
         Tunnel::from_stream(stream, &prefix)
     }
 
     fn open_stream(
         &self,
+        tcp: std::net::TcpStream,
         protocol: &str,
         path: &str,
         end: Instant,
     ) -> Result<(BoxStream, Vec<u8>)> {
-        let mut stream = self.transport(end)?;
+        let mut stream = self.transport(tcp, end)?;
+        // RFC 9484 authenticates the IP proxying endpoint itself. Keep the
+        // CONNECT-UDP proxy credentials scoped to the proxy challenge.
+        let auth_header = if protocol == "connect-ip" {
+            "Authorization"
+        } else {
+            "Proxy-Authorization"
+        };
         if stream.negotiated_protocol().as_deref() == Some(b"h2") {
             let authority = format!("{}:{}", self.identity, self.port);
             let mut fields = HeaderList::with_capacity(7);
@@ -262,7 +277,7 @@ impl MasqueOutbound {
             }
             if let Some(auth) = &self.auth {
                 fields.push(HeaderField::new_never_indexed(
-                    HeaderName::from_static("proxy-authorization"),
+                    HeaderName::from_static(auth_header),
                     HeaderValue::from_bytes(format!("Basic {auth}").as_bytes())
                         .expect("base64 credentials"),
                 ));
@@ -275,7 +290,7 @@ impl MasqueOutbound {
             self.identity, self.port
         );
         if let Some(auth) = &self.auth {
-            request.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
+            request.push_str(&format!("{auth_header}: Basic {auth}\r\n"));
         }
         request.push_str("\r\n");
         stream.set_write_timeout(Some(remaining(end)?))?;
@@ -498,7 +513,8 @@ impl OutboundProxy for MasqueOutbound {
         if matches!(self.transport, Transport::Http3) {
             return http3::Session::connect(self, Instant::now() + SETUP).map(drop);
         }
-        self.transport(Instant::now() + SETUP).map(drop)
+        let end = Instant::now() + SETUP;
+        self.transport(self.dial(end)?, end).map(drop)
     }
     fn disconnect(&self) -> Result<()> {
         Ok(())

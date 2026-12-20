@@ -4,7 +4,7 @@ use super::{
     Socks5Outbound, TargetAddr,
 };
 use crate::common::CancellationToken;
-use crate::common::stream::{BoxStream, PrefixedStream, SyncStream};
+use crate::common::stream::{BoxStream, PrefixedStream, StreamHandle, SyncStream};
 use crate::engine::config::{OutboundConfig, OutboundType};
 use crate::engine::error::{Error, Result};
 use std::collections::HashMap;
@@ -20,6 +20,8 @@ pub enum TcpHop<'a> {
     Socks4a(&'a Socks4Outbound),
     Shadowsocks(&'a ShadowsocksOutbound),
     Naive(&'a NaiveOutbound),
+    #[cfg(feature = "ip-tunnel")]
+    ConnectIp(&'a super::ConnectIpOutbound),
     #[cfg(feature = "wireguard")]
     Wireguard(&'a super::WireguardOutbound),
 }
@@ -70,6 +72,11 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                         Http => index == 0 || !super::http::wants_tls(node),
                         Shadowsocks => ShadowsocksOutbound::supports_hop(node),
                         Naive => index == 0,
+                        #[cfg(feature = "ip-tunnel")]
+                        ConnectIp if index == 0 => by_tag
+                            .get(members[1].as_str())
+                            .and_then(|next| next.server.as_deref())
+                            .is_some_and(super::ConnectIpOutbound::accepts_hop),
                         #[cfg(feature = "wireguard")]
                         Wireguard if index == 0 => by_tag
                             .get(members[1].as_str())
@@ -79,7 +86,7 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                     });
             if !supported {
                 return Err(Error::config(format!(
-                    "Relay '{}' hop {} requires SOCKS5, SOCKS4a, HTTP or Shadowsocks AEAD without plugins. HTTPS, NaiveProxy and WireGuard are entry-only. WireGuard requires a compatible unicast IP at hop 2",
+                    "Relay '{}' hop {} requires SOCKS5, SOCKS4a, HTTP or Shadowsocks AEAD without plugins. HTTPS, NaiveProxy, CONNECT-IP and WireGuard are entry-only. IP tunnels require a compatible unicast IP at hop 2",
                     group.tag,
                     index + 1
                 )));
@@ -129,6 +136,22 @@ pub(super) fn open(
     timeout: Duration,
 ) -> Result<BoxStream> {
     open_cancellable(registry, members, target, timeout, None)
+}
+
+/// The hook must not keep a descriptor alive after the handshake. For a
+/// shared tunnel the owner also disarms it before publishing the session.
+pub(super) fn cancel_handshake(
+    tcp: &std::net::TcpStream,
+    token: &CancellationToken,
+) -> io::Result<Arc<std::net::TcpStream>> {
+    let socket = Arc::new(tcp.try_clone()?);
+    let weak = Arc::downgrade(&socket);
+    token.on_cancel(move || {
+        if let Some(socket) = weak.upgrade() {
+            let _ = socket.shutdown_shared(std::net::Shutdown::Both);
+        }
+    });
+    Ok(socket)
 }
 
 pub(super) fn open_cancellable(
@@ -188,25 +211,17 @@ pub(super) fn open_cancellable(
         hops.push((hop, addr));
     }
     let (mut stream, _handshake_socket): (BoxStream, _) = match hops[0].0 {
+        #[cfg(feature = "ip-tunnel")]
+        TcpHop::ConnectIp(ip) => (ip.open_hop(&hops[1].1, end, cancel.as_ref())?, None),
         #[cfg(feature = "wireguard")]
         TcpHop::Wireguard(wg) => (wg.open_hop(&hops[1].1, end, cancel.as_ref())?, None),
         _ => {
             let entry = &hops[0].1;
             let tcp = crate::common::socket::connect_host(&entry.host(), entry.port(), left(end)?)?;
-            // The worker owns the extra descriptor only while negotiating. A stale
-            // hook cannot retain a socket for the lifetime of a tracked connection.
-            let handshake_socket = if let Some(token) = &cancel {
-                let socket = Arc::new(tcp.try_clone()?);
-                let weak = Arc::downgrade(&socket);
-                token.on_cancel(move || {
-                    if let Some(socket) = weak.upgrade() {
-                        let _ = socket.shutdown(std::net::Shutdown::Both);
-                    }
-                });
-                Some(socket)
-            } else {
-                None
-            };
+            let handshake_socket = cancel
+                .as_ref()
+                .map(|token| cancel_handshake(&tcp, token))
+                .transpose()?;
             check()?;
             tcp.set_read_timeout(Some(left(end)?))?;
             tcp.set_write_timeout(Some(left(end)?))?;
@@ -227,6 +242,8 @@ pub(super) fn open_cancellable(
         };
         match hop {
             TcpHop::Naive(_) => continue,
+            #[cfg(feature = "ip-tunnel")]
+            TcpHop::ConnectIp(_) => continue,
             #[cfg(feature = "wireguard")]
             TcpHop::Wireguard(_) => continue,
             TcpHop::Socks5(socks) => socks.connect_over(&mut io, next)?,

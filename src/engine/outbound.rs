@@ -71,6 +71,8 @@ pub use direct::relay_bidirectional_with_connection;
 pub(crate) use direct::relay_inbound;
 pub use group::{GroupOutbound, GroupStrategy};
 pub use http::HttpOutbound;
+#[cfg(feature = "ip-tunnel")]
+pub use masque::ConnectIpOutbound;
 pub use masque::MasqueOutbound;
 #[cfg(test)]
 mod test_tls {

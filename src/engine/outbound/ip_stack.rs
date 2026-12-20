@@ -312,6 +312,47 @@ impl IpLink {
         self.changed.notify_all();
     }
 
+    /// Reuse a live association without resolving its domain again. Check
+    /// the pinned address under the same lock as the actual enqueue.
+    pub(super) fn submit_existing(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &Arc<UdpReplySink>,
+        check: impl FnOnce(SocketAddr) -> Result<()>,
+    ) -> Result<bool> {
+        let key = (Arc::as_ptr(sink) as usize, target.clone());
+        let mut stack = self.stack.lock();
+        self.reuse_udp(&mut stack, &key, data, check)
+    }
+
+    fn reuse_udp(
+        &self,
+        stack: &mut Stack,
+        key: &(usize, TargetAddr),
+        data: &[u8],
+        check: impl FnOnce(SocketAddr) -> Result<()>,
+    ) -> Result<bool> {
+        if !self.active() {
+            return Err(Error::network("IP tunnel disconnected"));
+        }
+        let Some(flow) = stack.udp.get(key) else {
+            return Ok(false);
+        };
+        let (handle, remote, port) = (flow.handle, flow.remote, flow.port);
+        if flow.active.elapsed() >= UDP_IDLE || !flow.sink.active() {
+            stack.udp.remove(key);
+            stack.sockets.remove(handle);
+            stack.ports.remove(&port);
+            return Ok(false);
+        }
+        check(remote)?;
+        stack.send_udp(handle, remote, data)?;
+        stack.udp.get_mut(key).unwrap().active = Instant::now();
+        self.notify();
+        Ok(true)
+    }
+
     pub(super) fn submit(
         &self,
         target: &TargetAddr,
@@ -320,47 +361,33 @@ impl IpLink {
         resolve: impl FnOnce() -> Result<SocketAddr>,
     ) -> Result<()> {
         let key = (Arc::as_ptr(sink) as usize, target.clone());
+        if self.reuse_udp(&mut self.stack.lock(), &key, data, |_| Ok(()))? {
+            return Ok(());
+        }
+        let remote = resolve()?;
         let mut stack = self.stack.lock();
-        if !self.active() {
-            return Err(Error::network("IP tunnel disconnected"));
+        // Another caller may have published a mapping during DNS resolution.
+        if self.reuse_udp(&mut stack, &key, data, |_| Ok(()))? {
+            return Ok(());
         }
-        if !stack.udp.contains_key(&key) {
-            drop(stack);
-            let remote = resolve()?;
-            stack = self.stack.lock();
-            if !self.active() {
-                return Err(Error::network("IP tunnel disconnected"));
-            }
-            if !stack.udp.contains_key(&key) {
-                let (handle, port) = stack.open_udp()?;
-                if let Err(err) = stack.send_udp(handle, remote, data) {
-                    stack.sockets.remove(handle);
-                    stack.ports.remove(&port);
-                    return Err(err);
-                }
-                stack.udp.insert(
-                    key,
-                    Association {
-                        handle,
-                        port,
-                        remote,
-                        sink: SessionSink::new(sink),
-                        active: Instant::now(),
-                    },
-                );
-                self.notify();
-                self.changed.notify_all();
-                return Ok(());
-            }
+        let (handle, port) = stack.open_udp()?;
+        if let Err(err) = stack.send_udp(handle, remote, data) {
+            stack.sockets.remove(handle);
+            stack.ports.remove(&port);
+            return Err(err);
         }
-        if !self.active() {
-            return Err(Error::network("IP tunnel disconnected"));
-        }
-        let flow = &stack.udp[&key];
-        let (handle, remote) = (flow.handle, flow.remote);
-        stack.send_udp(handle, remote, data)?;
-        stack.udp.get_mut(&key).unwrap().active = Instant::now();
+        stack.udp.insert(
+            key,
+            Association {
+                handle,
+                port,
+                remote,
+                sink: SessionSink::new(sink),
+                active: Instant::now(),
+            },
+        );
         self.notify();
+        self.changed.notify_all();
         Ok(())
     }
 
@@ -576,7 +603,6 @@ pub(super) struct Channel {
     write_timeout: Cell<Option<Duration>>,
 }
 impl Channel {
-    #[cfg(feature = "wireguard")]
     pub(super) fn cancel_on(&self, token: &CancellationToken) {
         let flow = Arc::downgrade(&self.flow);
         token.on_cancel(move || {

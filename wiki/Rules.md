@@ -428,7 +428,7 @@ payload         域集 / 地址集
 
 | 组类型 | 每次选谁 | 关键选项 |
 |---|---|---|
-| `relay` | 按列表顺序逐跳完成 TCP 握手，测速覆盖整条链 | 2 至 8 个不同的静态节点，支持 SOCKS5、SOCKS4a、HTTP CONNECT 和无插件的 Shadowsocks 2017 AEAD。HTTPS 代理、NaiveProxy 和 WireGuard 限首跳。WireGuard 后一跳须使用同族单播 IP |
+| `relay` | 按列表顺序逐跳完成 TCP 握手，测速覆盖整条链 | 2 至 8 个不同的静态节点，支持 SOCKS5、SOCKS4a、HTTP CONNECT 和无插件的 Shadowsocks 2017 AEAD。HTTPS 代理、NaiveProxy、WireGuard 和 CONNECT-IP 限首跳。WireGuard 后须填同族单播 IP，CONNECT-IP 后须填代理通告范围内允许 TCP 的单播 IP |
 | `selector` | 用户手选的那个（没有则第一个成员）；健康状态只上报不干预 | — |
 | `url-test` | 实测延迟最低的可用成员，带 **tolerance 防抖** | `url`（默认 `http://www.gstatic.com/generate_204`）、`interval`（秒）、`timeout`（毫秒）、`tolerance`（毫秒，默认 **50**） |
 | `fallback` | 按配置顺序第一个可用成员 | `url`、`interval`、`timeout` |

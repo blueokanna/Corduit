@@ -98,6 +98,8 @@ EOF 只表示对端关闭了流。按连接建立顺序检查，先确认节点�
 
 `connect-ip` 支持 TCP 和 UDP，只接受 `h2` 或 `http/1.1`。若 TLS 成功后仍然超时，检查代理是否在 `/.well-known/masque/ip/*/*/` 返回了同族的地址分配与路由通告。若只有一个传输协议能用，检查通告的 IP 协议号。TCP 为 6，UDP 为 17，0 表示全部协议。代理收回当前地址时，该地址族的连接会断开。
 
+CONNECT-IP 返回 401 时，确认服务端接受 `Authorization` 中的 Basic 凭据。作为 `relay` 首跳时，第二跳须填写单播 IP。出现 `outside advertised routes` 时，检查该 IP 所在区间是否允许 TCP。路由撤销后，已有 UDP 关联仍绑定原来的目标地址，内核会拒绝向已撤销的地址发送数据。
+
 若短包成功但长包报错，先检查对端通告的上限。当前首条 HTTP/3 请求通过原生数据报最多承载 1,150 字节 UDP 载荷，超限包失败后可以继续复用原会话。可设置 `CORDUIT_MASQUE_GO` 指向 masque-go v0.7.0 的 `cmd/proxy` 可执行文件，运行 `cargo test --locked --features quic --lib reference_server_masque -- --ignored --test-threads=1`，复核证书拒绝、载荷边界和换钥后的连续收发。
 
 ### DNSSEC、MASQUE DNS 上游与缓存恢复
