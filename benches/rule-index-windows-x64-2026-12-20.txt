@@ -1,0 +1,34 @@
+Windows 11 x64 10.0.26300, Intel Core i7-11850H, Rust 1.97.0, default Cargo features
+Measured 2026-12-20T14:56:20.461038+00:00
+Build with cargo bench --offline --locked --bench rule_provider --no-run
+One process per sample. Each process generates CORDUIT_BENCH_RULES distinct domain suffixes, then loads them.
+100000 alternating lookups after loading. Every process checked for exactly 50000 hits.
+Both snapshots use streaming text input. The only source difference is src/engine/ruleset/succinct.rs.
+A retains all BFS nodes. B recycles ranges by level and writes only terminator bits.
+One untimed process per mode before ABBAABBA at each size. No OS cache flush. Concurrent builds on the host.
+A executable SHA-256 6a4174722639857180d9f0e5cb483735d4fc9107996bbca60c66c69b2c2fca32
+B executable SHA-256 0d880e6a309d334242f4202af5d15df48de4f6d47259a77736b77e5a770ee23b
+A src/engine/ruleset/succinct.rs SHA-256 7b667fa827d9b4ddc1a3b919a339bc4986a64dcab3e0d4e02bb7ffbe817b35cf
+B src/engine/ruleset/succinct.rs SHA-256 b0b851c77720f52d082f1b3ad873a769a163982b74bfcca496e104a35c89e543
+src/engine/rule_provider.rs SHA-256 c771a21f645cc341cc67a8e2b160c4f4fb9487ff345a744a90cf3e2e68ab11ff
+benches/rule_provider.rs SHA-256 8ac3e44f4db919c9479c457b1f4cfeaed236ced370fe7c543e5f480bdb88ed74
+benches/support/mod.rs SHA-256 7db87f209a01cfd04d29b7ade60008d8a76d1cf14bb59420403d2bd10d4f68a1
+Cargo.lock SHA-256 f2e90c0141c9702ec75594f47554bdf4ebd3cf0360e3cdbf385e36647724c892
+
+run variant rules load_ms lookup_ms peak_working_set_bytes hits
+1 A 300000 552.146 42.096 135680000 50000
+2 B 300000 507.757 41.593 45543424 50000
+3 B 300000 482.809 45.257 45469696 50000
+4 A 300000 610.197 50.521 135704576 50000
+5 A 300000 641.001 45.918 135725056 50000
+6 B 300000 642.250 60.804 45535232 50000
+7 B 300000 637.461 45.417 45527040 50000
+8 A 300000 598.582 51.700 135733248 50000
+1 A 1000000 1983.520 49.696 305340416 50000
+2 B 1000000 2040.681 41.618 125399040 50000
+3 B 1000000 1964.616 39.156 125444096 50000
+4 A 1000000 2054.563 48.077 305344512 50000
+5 A 1000000 2042.800 46.819 305307648 50000
+6 B 1000000 2805.561 52.907 125382656 50000
+7 B 1000000 2147.884 49.048 125403136 50000
+8 A 1000000 1965.527 46.977 305270784 50000

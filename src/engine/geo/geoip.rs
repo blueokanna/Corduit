@@ -127,7 +127,7 @@ impl CompiledGeoIp {
 
 /// A loaded `geoip.dat`.
 pub struct GeoIpIndex {
-    data: Arc<[u8]>,
+    data: super::file::Bytes,
     entries: Vec<EntryMeta>,
     by_code: HashMap<Box<str>, u32>,
     compiled: RwLock<HashMap<u32, Arc<CompiledGeoIp>>>,
@@ -184,7 +184,10 @@ impl GeoIpIndex {
 
     /// Parse a `geoip.dat` into a country index.
     pub fn open(data: Vec<u8>) -> Result<Self> {
-        let data: Arc<[u8]> = Arc::from(data);
+        Self::from_shared(Arc::new(data))
+    }
+
+    pub(super) fn from_shared(data: super::file::Bytes) -> Result<Self> {
         let mut entries = Vec::new();
         let mut by_code = HashMap::new();
 
@@ -405,7 +408,10 @@ mod tests {
 
     #[test]
     fn reads_countries_and_matches_addresses() {
-        let index = GeoIpIndex::open(sample()).expect("database");
+        let bytes = sample();
+        let original = bytes.as_ptr();
+        let index = GeoIpIndex::open(bytes).expect("database");
+        assert_eq!(index.data.as_ptr(), original);
         assert_eq!(index.len(), 3);
         assert!(index.has_country("cn"));
         assert!(index.has_country("CN"));

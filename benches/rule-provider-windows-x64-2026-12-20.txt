@@ -1,0 +1,15 @@
+Windows 11 x64 10.0.26300, Intel Core i7-11850H, Rust 1.97.0, default Cargo features
+Bench: cargo bench --locked --bench rule_provider
+Input: 300000 distinct suffixes, 100000 alternating hits and misses per process
+Before: 2faf13d plus the benchmark program
+After: same base plus the streaming rule provider and shared domain builder
+Before executable SHA-256: df986a18b9bafcc4144073b10bd718b91f3e892656d9b218d436f5179ce6581c
+After executable SHA-256: a8ddc6f537f65b18b0e56780186c0e3d96a22e432c698eaaeaeab43bac3ddab9
+
+round variant load_ms lookup_ms peak_working_set_bytes hits
+1 before 372.945 30.266 170725376 50000
+1 after  284.783 28.901 135577600 50000
+2 after  276.857 33.796 135618560 50000
+2 before 352.365 29.483 170000384 50000
+3 before 377.562 29.521 169959424 50000
+3 after  298.296 31.500 135593984 50000

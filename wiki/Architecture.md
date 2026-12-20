@@ -22,8 +22,9 @@ flowchart TB
 
     ENGINE --> EC["config/<br/>校验过的配置模型"]
     ENGINE --> EI["inbound/<br/>HTTP / SOCKS5 / mixed 监听"]
-    ENGINE --> EO["outbound/<br/>Direct / SS（含 SIP003 插件）/ SSR / Snell / Naive<br/>VMess / VLESS / Trojan / ShadowTLS / WireGuard<br/>HTTP(S) / SOCKS4·5 / 代理组<br/>TUIC · Hysteria v1 · Hysteria2（可选 feature）"]
-    ENGINE --> ER["routing.rs<br/>规则 → 出站匹配 + rule-provider 管理"]
+    ENGINE --> EO["outbound/<br/>Direct / SS（含 SIP003 插件）/ SSR / Snell / NaiveProxy<br/>VMess / VLESS / Trojan / ShadowTLS / WireGuard<br/>HTTP(S) / SOCKS4·5 / MASQUE / 代理组 / TCP 链<br/>TUIC · Hysteria v1 · Hysteria2（可选 feature）"]
+    ENGINE --> ER["routing.rs<br/>有序规则、结构化动作与规则集引用"]
+    ER --> WASM["routing/wasm.rs<br/>WebAssembly 整数条件解释器"]
     ENGINE --> EG["geoip.rs + mmdb.rs<br/>CountryMatcher：MMDB / geoip.dat / geosite.dat 的统一入口"]
     ENGINE --> EGR["geo/<br/>Geo 数据库（protobuf 严格解码 + 压缩域集 + 地址区间集）"]
     ENGINE --> ERS["ruleset/<br/>二进制规则集（SRS 1–5）+ headless 规则模型 + succinct 域集"]
@@ -44,6 +45,30 @@ flowchart TB
 启用持久化后，解析计划根据转发组、分域规则、静态映射、TTL 和信任锚生成缓存命名空间。重载先发布新解析器，在旧维护线程完成最后一次保存后再允许新实例恢复快照。磁盘操作期间不占用全局查找锁。独立监听器在 UDP 与 TCP 均绑定成功后启动维护线程，停止时等待服务循环退出，再关闭解析器并回收线程。
 
 [桌面路由](../src/netstack/route/desktop.rs) 先选择可用物理出口，再绑定出站套接字，最后安装排除路由与接管路由。每条变更在成功后记入日志。启动失败和正常关闭共用逆序撤销逻辑。Apple 扩展通过 [Packet Tunnel Provider](Apple-Packet-Tunnel.md) 管理系统网络设置，内核以会话 ID 隔离不同代次的报文队列。
+
+## 路由与出站生命周期
+
+[结构化动作](Rules.md#结构化路由动作)和字符串规则共用有序路由表。导入时检查条件、目标与引用，生成新表失败时保留正在使用的表。[WebAssembly 解释器](../src/engine/routing/wasm.rs)在配置阶段检查栈深、局部变量、分支和总指令预算。每次求值只读取本次连接已有的元数据，使用固定长度的局部变量和操作数栈。
+
+[Geo 数据库](../src/engine/geoip.rs)由路由器按需初始化。非空规则表若只含 `MATCH`、域名、CIDR 或本地 `GEOIP,LAN`、`GEOIP,PRIVATE` 等条件，路由器会跳过默认数据库的文件读取和索引构建。空规则表仍为 CN 自动直连准备数据库。启动和重载会递归检查逻辑规则中的外部 `GEOIP`、`GEOSITE` 引用，缺少资源时拒绝激活新表。宿主显式安装和 DNS 应答过滤有各自的加载路径。
+
+路由和 DNS 可通过[共享读取器](../src/engine/geo/file.rs)复用同一份 `Country.mmdb`、`geoip.dat` 或 `geosite.dat` 原始字节。读取器按路径串行核对文件内容，其他路径可以同时读取。文件内容变化后，已启用的读者继续使用原快照。索引直接持有输入缓冲区，分类编译结果仍由各索引单独维护。
+
+[静态代理链](../src/engine/outbound/chain.rs)在一次注册表读取中取得全链节点的共享引用。释放读锁后仅拨号首跳，后续握手沿同一条流依次建立。每次读写共享一个截止时间，建立隧道后移除握手超时。HTTP CONNECT 响应后已经到达的字节交给下一跳或最终接收方。
+
+[NaiveProxy](../src/engine/outbound/naive.rs) 与 [MASQUE](../src/engine/outbound/masque.rs) 共用 HTTP/2 帧处理、流控和关闭逻辑。NaiveProxy 使用普通 CONNECT 承载 TCP。MASQUE 的扩展 CONNECT 需先确认对端 SETTINGS，数据由 Capsule 边界分隔。MASQUE 也可由 TLS 协商 HTTP/1.1，再执行 Upgrade。
+
+[MASQUE HTTP/3](../src/engine/outbound/masque/http3.rs) 和 Hysteria 2 共用[控制流初始化与静态 QPACK 编解码](../src/engine/outbound/h3.rs)。MASQUE 在同一个读取线程中处理控制流、请求流与 QUIC DATAGRAM，等待输入前释放隧道锁。解码后的字段区按每个字段名称、值及 32 字节开销累计，限制为 64 KiB。认证字段设置禁止索引标志。
+
+[QUIC 驱动](../src/protocol/quic/transport.rs)和 WireGuard 复用[本地唤醒机制](../src/common/driver_wake.rs)。QUIC 在持有连接锁时处理发送队列并登记下一次等待，释放锁后发送报文。握手、空闲、保活、探测超时和限速补充决定等待上限。达到 32 个报文的发送批次后先检查网络输入，再继续处理队列。回环不可用时，QUIC 保留 10 ms 接收超时。
+
+[QUIC 1-RTT 换钥](../src/protocol/quic/transport/key_phase.rs)遵循 RFC 9001 第 6 节。传输层在握手完成后接管应用密钥。新阶段报文通过认证后，接收端才切换密钥并用新发送密钥确认。包号连续递增，头保护密钥保持不变。接收端最多保留一代旧密钥，保留时间为切换时的三个探测超时周期。主动换钥须等到握手确认且当前发送阶段已有报文获确认。MASQUE HTTP/3、TUIC 和 Hysteria 共用该实现。
+
+[进程内 IP 栈](../src/engine/outbound/ip_stack.rs)为 WireGuard 与 CONNECT-IP 处理内层连接、重传、半关闭与回包分派。接收时按 MTU 和队列容量合并最多四个报文，释放栈锁后再发送或交付回包。Unix 和 Windows 同时等待对端数据、应用唤醒和协议栈定时器。每条隧道的本地回环套接字只传递唤醒信号，首个操作发出信号后合并后续通知。
+
+[WireGuard 驱动](../src/engine/outbound/wireguard.rs)独占对端 UDP 套接字。同一网络代次和节点的 TCP、UDP 连接共享隧道。无法创建回环套接字时保留 5 ms 接收超时。
+
+[CONNECT-IP 驱动](../src/engine/outbound/masque/ip.rs)为每个使用中的地址族维护独立的 HTTP 请求和协议栈。驱动先读取 TLS 与 HTTP/2 中尚未交付的字节，再等待底层套接字。接收端校验目标地址和源地址范围，发送端按最新通告再次校验路由。代理撤销当前地址时，驱动唤醒等待者并关闭对应隧道。地址与路由只保存在当前会话内。
 
 ## 与 Courierust 的分工
 
@@ -67,7 +92,7 @@ flowchart LR
         T13["protocol::tls13<br/>数据驱动 ClientHello"]
         REAL["protocol::reality<br/>REALITY 认证"]
         WSM["protocol::ws<br/>WS 封装（唯一入口）"]
-        OB["engine::outbound<br/>SS（含 SIP003）/ SSR / Snell / Naive<br/>VMess / VLESS / Trojan / ShadowTLS<br/>TUIC / Hysteria / Hysteria2 / WireGuard"]
+        OB["engine::outbound<br/>SS（含 SIP003）/ SSR / Snell / NaiveProxy / MASQUE<br/>VMess / VLESS / Trojan / ShadowTLS<br/>TUIC / Hysteria / Hysteria2 / WireGuard"]
         DNS["dns/<br/>profile → RecurseX 适配<br/>上游 · bootstrap · bogon"]
         NS["netstack/<br/>用户态 TCP/IP"]
     end

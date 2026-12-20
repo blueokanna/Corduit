@@ -3,6 +3,7 @@ use super::crypto::{
     CONSTRUCTION, IDENTIFIER, LABEL_MAC1, aead_decrypt, aead_encrypt, dh, hash, kdf1, kdf2, kdf3,
     mac, timestamp,
 };
+use crate::crypto::util::ct_eq;
 
 pub const MSG_TYPE_HANDSHAKE_INIT: u8 = 1;
 pub const MSG_TYPE_HANDSHAKE_RESP: u8 = 2;
@@ -29,7 +30,7 @@ pub struct HandshakeResponse {
     pub mac2: [u8; 16],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TransportKeys {
     pub send_key: [u8; 32],
     pub recv_key: [u8; 32],
@@ -37,6 +38,7 @@ pub struct TransportKeys {
     pub recv_index: u32,
 }
 
+#[derive(Clone)]
 pub struct HandshakeState {
     pub hash: [u8; 32],
     pub chaining_key: [u8; 32],
@@ -134,8 +136,8 @@ impl HandshakeState {
         let ephemeral_public = self.ephemeral_public;
         self.mix_hash(&ephemeral_public);
 
-        let dh_result = dh(&self.ephemeral_private, &self.remote_static);
-        self.mix_key(&dh_result);
+        self.mix_key(&ephemeral_public);
+        let dh_result = dh(&self.ephemeral_private, &self.remote_static)?;
 
         let (ck, key) = kdf2(&self.chaining_key, &dh_result);
         self.chaining_key = ck;
@@ -143,7 +145,7 @@ impl HandshakeState {
         let encrypted_static = aead_encrypt(&key, 0, &self.static_public, &self.hash);
         self.mix_hash(&encrypted_static);
 
-        let dh_result2 = dh(&self.static_private, &self.remote_static);
+        let dh_result2 = dh(&self.static_private, &self.remote_static)?;
         let (ck2, key2) = kdf2(&self.chaining_key, &dh_result2);
         self.chaining_key = ck2;
 
@@ -190,15 +192,31 @@ impl HandshakeState {
             ));
         }
 
+        let mac1_key = hash(&[LABEL_MAC1, &self.static_public[..]].concat());
+        if !ct_eq(&mac(&mac1_key, &response.to_bytes()[..60]), &response.mac1) {
+            return Err(WireGuardError::Handshake("Invalid MAC1".into()));
+        }
+        // Delayed or invalid responses must leave the current flight usable.
+        let mut next = self.clone();
+        let keys = next.finish_response(response)?;
+        *self = next;
+        Ok(keys)
+    }
+
+    fn finish_response(
+        &mut self,
+        response: &HandshakeResponse,
+    ) -> Result<TransportKeys, WireGuardError> {
         self.remote_index = Some(response.sender_index);
         self.remote_ephemeral = Some(response.ephemeral_public);
 
         self.mix_hash(&response.ephemeral_public);
+        self.mix_key(&response.ephemeral_public);
 
-        let dh1 = dh(&self.ephemeral_private, &response.ephemeral_public);
+        let dh1 = dh(&self.ephemeral_private, &response.ephemeral_public)?;
         self.mix_key(&dh1);
 
-        let dh2 = dh(&self.static_private, &response.ephemeral_public);
+        let dh2 = dh(&self.static_private, &response.ephemeral_public)?;
         self.mix_key(&dh2);
 
         let psk = self.preshared_key.unwrap_or([0u8; 32]);
@@ -240,7 +258,7 @@ impl HandshakeState {
         msg_for_mac.extend_from_slice(&init.encrypted_timestamp);
 
         let expected_mac1 = mac(&mac1_key, &msg_for_mac);
-        if expected_mac1 != init.mac1 {
+        if !ct_eq(&expected_mac1, &init.mac1) {
             return Err(WireGuardError::Handshake("Invalid MAC1".to_string()));
         }
 
@@ -249,8 +267,8 @@ impl HandshakeState {
 
         self.mix_hash(&init.ephemeral_public);
 
-        let dh_result = dh(&self.static_private, &init.ephemeral_public);
-        self.mix_key(&dh_result);
+        self.mix_key(&init.ephemeral_public);
+        let dh_result = dh(&self.static_private, &init.ephemeral_public)?;
 
         let (ck, key) = kdf2(&self.chaining_key, &dh_result);
         self.chaining_key = ck;
@@ -270,7 +288,7 @@ impl HandshakeState {
 
         self.mix_hash(&init.encrypted_static);
 
-        let dh_result2 = dh(&self.static_private, &remote_static);
+        let dh_result2 = dh(&self.static_private, &remote_static)?;
         let (ck2, key2) = kdf2(&self.chaining_key, &dh_result2);
         self.chaining_key = ck2;
 
@@ -295,10 +313,11 @@ impl HandshakeState {
         let ephemeral_public = self.ephemeral_public;
         self.mix_hash(&ephemeral_public);
 
-        let dh1 = dh(&self.ephemeral_private, &remote_ephemeral);
+        self.mix_key(&ephemeral_public);
+        let dh1 = dh(&self.ephemeral_private, &remote_ephemeral)?;
         self.mix_key(&dh1);
 
-        let dh2 = dh(&self.ephemeral_private, &self.remote_static);
+        let dh2 = dh(&self.ephemeral_private, &self.remote_static)?;
         self.mix_key(&dh2);
 
         let psk = self.preshared_key.unwrap_or([0u8; 32]);
@@ -360,13 +379,13 @@ impl HandshakeInitiation {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, WireGuardError> {
-        if data.len() < 148 {
+        if data.len() != 148 {
             return Err(WireGuardError::Handshake(
-                "Initiation message too short".to_string(),
+                "Invalid initiation length".to_string(),
             ));
         }
 
-        if data[0] != MSG_TYPE_HANDSHAKE_INIT {
+        if data[..4] != [MSG_TYPE_HANDSHAKE_INIT, 0, 0, 0] {
             return Err(WireGuardError::Handshake(
                 "Invalid message type".to_string(),
             ));
@@ -415,13 +434,13 @@ impl HandshakeResponse {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, WireGuardError> {
-        if data.len() < 92 {
+        if data.len() != 92 {
             return Err(WireGuardError::Handshake(
-                "Response message too short".to_string(),
+                "Invalid response length".to_string(),
             ));
         }
 
-        if data[0] != MSG_TYPE_HANDSHAKE_RESP {
+        if data[..4] != [MSG_TYPE_HANDSHAKE_RESP, 0, 0, 0] {
             return Err(WireGuardError::Handshake(
                 "Invalid message type".to_string(),
             ));
@@ -478,6 +497,15 @@ mod tests {
         let (resp_msg, responder_keys) = responder.create_response().unwrap();
         let resp_bytes = resp_msg.to_bytes();
         let resp_parsed = HandshakeResponse::from_bytes(&resp_bytes).unwrap();
+
+        let mut invalid = resp_parsed.clone();
+        invalid.mac1[0] ^= 1;
+        assert!(initiator.consume_response(&invalid).is_err());
+        invalid.encrypted_nothing[0] ^= 1;
+        let key = hash(&[LABEL_MAC1, &initiator_pub[..]].concat());
+        invalid.mac1 = mac(&key, &invalid.to_bytes()[..60]);
+        assert!(initiator.consume_response(&invalid).is_err());
+        assert!(HandshakeResponse::from_bytes(&[resp_bytes.as_slice(), &[0]].concat()).is_err());
 
         let initiator_keys = initiator.consume_response(&resp_parsed).unwrap();
 

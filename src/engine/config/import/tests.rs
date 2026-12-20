@@ -1,6 +1,91 @@
 use super::*;
 
 #[test]
+fn explicit_provider_formats_survive_native_round_trips() {
+    use crate::engine::ruleset::Format;
+    let input = r#"{"rule-providers":{"ports":{"type":"file","format":"binary","path":"rules.blob"}},"rules":[{"match":"RULE-SET,ports","action":"reject"},"MATCH,DIRECT"]}"#;
+    for spelling in ["srs", "binary"] {
+        let profile = Config::import_json(&input.replace("binary", spelling)).unwrap();
+        let expected = &profile.rule_providers;
+        assert_eq!(expected[0].format, Some(Format::Srs));
+        assert_eq!(expected[0].behavior.as_str(), "classical");
+        assert_eq!(
+            &Config::import_binary(&profile.to_binary().unwrap())
+                .unwrap()
+                .rule_providers,
+            expected
+        );
+        assert_eq!(
+            &Config::import_yaml(&profile.to_yaml().unwrap())
+                .unwrap()
+                .rule_providers,
+            expected
+        );
+    }
+    assert!(Config::import_json(&input.replace("binary", "unknown")).is_err());
+}
+
+#[test]
+fn mixed_actions_check_nested_provider_names_and_no_resolve() {
+    let source = r#"{
+        "rule-providers":{"policy":{"type":"file","format":"srs","path":"policy.srs"}},
+        "rules":["DOMAIN,first.example,REJECT",{"match":"AND,((NETWORK,tcp),(NOT,((RULE-SET,policy))))","action":"reject"},{"match":"RULE-SET,policy","action":"direct","no-resolve":true},"MATCH,REJECT"]
+    }"#;
+    let profile = Config::import_json(source).unwrap();
+    let rules = &profile.config.rules;
+    assert_eq!(rules.len(), 4);
+    assert_eq!(rules[0].payload, "first.example");
+    assert_eq!(rules[1].rule_type, RuleType::And);
+    assert!(rules[2].no_resolve);
+    assert_eq!(rules[3].rule_type, RuleType::Match);
+    for bad in [
+        source.replacen("RULE-SET,policy", "RULE-SET,unknown", 1),
+        source.replace(
+            "\"action\":\"reject\"",
+            "\"action\":\"reject\",\"no-resolve\":true",
+        ),
+        source.replace(
+            "\"action\":\"direct\"",
+            "\"action\":\"direct\",\"outbound\":\"DIRECT\"",
+        ),
+        source.replace("NETWORK,tcp", "NETWORK,\\ttcp"),
+    ] {
+        assert!(Config::import_json(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn routing_actions_keep_predicates_targets_and_hop_order() {
+    let input = r#"{
+        "mixed-port":17890,
+        "proxies":[{"type":"socks5","name":"in","server":"127.0.0.1","port":1080},
+                   {"type":"http","name":"out","server":"exit.test","port":3128}],
+        "proxy-groups":[{"type":"relay","name":"chain","proxies":["in","out"]}],
+        "rules":[{"match":"AND,((NETWORK,tcp),(DST-PORT,443))","action":"route","outbound":"chain"},
+                 {"match":"IP-CIDR,192.0.2.0/24","no-resolve":true,"action":"direct"},
+                 {"match":"MATCH","action":"reject"}]
+    }"#;
+    let config = Config::import_json(input).unwrap().config;
+    assert_eq!(config.rules[0].outbound, "chain");
+    assert_eq!(config.rules[0].rules.len(), 2);
+    assert!(config.rules[1].no_resolve);
+    assert_eq!(config.rules[1].outbound, "DIRECT");
+    assert_eq!(config.rules[2].outbound, "REJECT");
+    for bad in [
+        input.replace("\"route\"", "\"reject\""),
+        input.replace("\"reject\"", "\"unknown\""),
+        input.replace("\"MATCH\"", "\"MATCH,DIRECT\""),
+        input.replace("\"no-resolve\":true", "\"no-resolve\":1"),
+        input.replace("\"outbound\":\"chain\"", "\"outbound\":\"missing\""),
+        input.replace("\"in\",\"out\"", "\"in\",\"in\""),
+        input.replace("\"in\",\"out\"", "\"in\",\"DIRECT\""),
+        input.replace("\"port\":3128", "\"port\":3128,\"tls\":true"),
+    ] {
+        assert!(Config::import_json(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn documented_desktop_profiles_import_with_the_same_dns_and_route_policy() {
     let profiles = [
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")),

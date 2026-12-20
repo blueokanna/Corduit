@@ -171,6 +171,12 @@ pub trait SyncStream: Read + Write + Send {
     /// half-close (TLS, WebSocket) leave this as a no-op.
     fn shutdown(&self, how: Shutdown) -> io::Result<()>;
 
+    /// Finish the sending half while the serialized relay owns the codec.
+    /// Framed transports can emit their end marker before continuing to read.
+    fn finish_write(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+
     /// The remote address, if the transport exposes one.
     fn peer_addr(&self) -> Option<SocketAddr> {
         None
@@ -254,6 +260,11 @@ impl SharedStream {
     /// Wrap a transport handle.
     pub fn new<H: StreamHandle + 'static>(handle: H) -> Self {
         Self(Arc::new(handle))
+    }
+
+    #[cfg(feature = "ip-tunnel")]
+    pub(crate) fn from_arc(handle: Arc<dyn StreamHandle>) -> Self {
+        Self(handle)
     }
 
     /// Read whatever is available. May block for as long as the peer takes.
@@ -372,6 +383,10 @@ impl Write for PrefixedStream {
 }
 
 impl SyncStream for PrefixedStream {
+    fn finish_write(&mut self) -> io::Result<()> {
+        self.inner.finish_write()
+    }
+
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.inner.shutdown(how)
     }
@@ -485,6 +500,10 @@ impl SyncStream for TcpStream {
 }
 
 impl<T: SyncStream + ?Sized> SyncStream for &mut T {
+    fn finish_write(&mut self) -> io::Result<()> {
+        (**self).finish_write()
+    }
+
     fn negotiated_protocol(&self) -> Option<Vec<u8>> {
         (**self).negotiated_protocol()
     }
@@ -519,6 +538,10 @@ impl<T: SyncStream + ?Sized> SyncStream for &mut T {
 pub struct PollSource(pub(crate) Arc<TcpStream>);
 
 impl SyncStream for Box<dyn SyncStream> {
+    fn finish_write(&mut self) -> io::Result<()> {
+        (**self).finish_write()
+    }
+
     #[cfg(any(unix, windows))]
     fn poll_source(&self) -> Option<PollSource> {
         (**self).poll_source()
@@ -661,7 +684,7 @@ impl Side {
                 let _ = shared.shutdown(how);
             }
             Side::Serialized(stream) if how == Shutdown::Write => {
-                let _ = shutdown_lenient(&**lock_stream(stream), how);
+                let _ = lock_stream(stream).finish_write();
             }
             Side::Serialized(stream) => match stream.try_lock() {
                 Ok(guard) => {

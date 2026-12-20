@@ -1,0 +1,29 @@
+Windows 11 x64 10.0.26300, Intel Core i7-11850H, Rust 1.97.0, default Cargo features
+Measured 2026-12-20T14:44:06.631970+00:00
+Build with cargo bench --offline --locked --bench geo_database --no-run
+One process per run. Both readers remain live during the peak working set measurement.
+A uses CORDUIT_GEO_BENCH=independent and reads two owned byte vectors from disk.
+B uses CORDUIT_GEO_BENCH=shared and reads the same file twice with content comparison.
+One untimed process per mode before ABBAABBA. No OS cache flush. Concurrent builds on the host.
+Lookup order 223.5.5.5, 1.1.1.1, 8.8.8.8, 2606:4700:4700::1111
+Country.mmdb bytes 7903639
+Country.mmdb SHA-256 80a846466123b76373bb2e9da1d27708a0c87e795d4650f60f82c7d179c8c9d0
+Executable SHA-256 e4a940f826922cb059cb0a9612d587f21ea0bc53b4012164daacf97eaad506eb
+benches/geo_database.rs SHA-256 075981c3f8df24938414142151291c82ee28fc4fb6d9102ce2330e51f1cf4cb8
+benches/support/mod.rs SHA-256 7db87f209a01cfd04d29b7ade60008d8a76d1cf14bb59420403d2bd10d4f68a1
+src/engine/geo/file.rs SHA-256 e2c145eb68ec6cd2ef5d423bceb62a1ccefd13e299034660520eda0e30e3d4d8
+src/engine/geo/mod.rs SHA-256 bf3c19ec1a258703834ecbce1f4cab5e4ee5ec401f22d02c864a2aeeb410d8c7
+src/engine/geoip.rs SHA-256 385f1b1e1960fb24e52b9faa40ca9890700111bdb5b2f707910b59d3ee0ccac1
+src/engine/mmdb.rs SHA-256 3a9f5efb5190681a89709c3eac67c2b74146fcdf4c01eb51af3ae806d27f162a
+src/dns/engine_resolver.rs SHA-256 235f500330b11db3cedc8c9bff78c1355170b49df9f91bc4c8b7ee4bae8ef652
+Cargo.lock SHA-256 f2e90c0141c9702ec75594f47554bdf4ebd3cf0360e3cdbf385e36647724c892
+
+run variant load_ns peak_working_set_bytes answers
+1 independent 12133800 21069824 CN,CLOUDFLARE,GOOGLE,CLOUDFLARE
+2 shared 9654100 13217792 CN,CLOUDFLARE,GOOGLE,CLOUDFLARE
+3 shared 12752900 13197312 CN,CLOUDFLARE,GOOGLE,CLOUDFLARE
+4 independent 13551900 21053440 CN,CLOUDFLARE,GOOGLE,CLOUDFLARE
+5 independent 12329100 21049344 CN,CLOUDFLARE,GOOGLE,CLOUDFLARE
+6 shared 10860900 13193216 CN,CLOUDFLARE,GOOGLE,CLOUDFLARE
+7 shared 14302200 13193216 CN,CLOUDFLARE,GOOGLE,CLOUDFLARE
+8 independent 11423500 21061632 CN,CLOUDFLARE,GOOGLE,CLOUDFLARE

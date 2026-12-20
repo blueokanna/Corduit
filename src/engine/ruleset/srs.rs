@@ -14,9 +14,7 @@
 //!
 //! The domain item is the compressed domain set in [`super::succinct`]; an IP
 //! item is a sorted list of inclusive address ranges. Both are decoded here
-//! without materialising the intermediate text form the JSON rule set carries,
-//! which is why a `.srs` file loads in a fraction of the memory its YAML
-//! equivalent needs.
+//! without materialising an intermediate JSON document.
 //!
 //! ## What is refused, and why
 //!
@@ -32,7 +30,7 @@ use super::reader::Reader;
 use super::succinct::DomainMatcher;
 use super::{
     HeadlessRule, LogicalMode, MAX_DECODED_BYTES, MAX_LOGICAL_DEPTH, RuleBudget, Transport,
-    compile_regex, parse_port_ranges,
+    append_port_ranges, compile_regex,
 };
 use crate::engine::error::{Error, Result};
 use crate::engine::geo::ipset::IpRangeSet;
@@ -191,15 +189,31 @@ fn read_default_rule(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result
                 }
                 rule.domains = Some(super::DomainCondition::Marked(domains));
             }
-            ITEM_DOMAIN_KEYWORD => {
-                rule.domain_keywords = read_strings(reader, budget)?;
-                budget.spend_keywords(rule.domain_keywords.len())?;
+            ITEM_DOMAIN_KEYWORD | ITEM_PROCESS_NAME | ITEM_PROCESS_PATH => {
+                let count = list_count(reader, budget)?;
+                let strings = match item {
+                    ITEM_DOMAIN_KEYWORD => {
+                        budget.spend_keywords(count)?;
+                        &mut rule.domain_keywords
+                    }
+                    ITEM_PROCESS_NAME => &mut rule.process_names,
+                    _ => &mut rule.process_paths,
+                };
+                strings.reserve(count.min(4096));
+                for _ in 0..count {
+                    strings.push(read_string(reader)?.into());
+                }
             }
-            ITEM_DOMAIN_REGEX => {
-                let patterns = read_strings(reader, budget)?;
-                budget.spend_regexes(patterns.len())?;
-                for pattern in patterns {
-                    rule.domain_regexes.push(compile_regex(&pattern)?);
+            ITEM_DOMAIN_REGEX | ITEM_PROCESS_PATH_REGEX => {
+                let count = list_count(reader, budget)?;
+                budget.spend_regexes(count)?;
+                let regexes = if item == ITEM_DOMAIN_REGEX {
+                    &mut rule.domain_regexes
+                } else {
+                    &mut rule.process_path_regexes
+                };
+                for _ in 0..count {
+                    regexes.push(compile_regex(read_string(reader)?)?);
                 }
             }
             ITEM_SOURCE_IP_CIDR => {
@@ -208,31 +222,21 @@ fn read_default_rule(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result
             ITEM_IP_CIDR => {
                 rule.ip_cidr = Some(read_ip_set(reader, budget)?);
             }
-            ITEM_SOURCE_PORT => {
-                rule.src_ports.extend(read_port_list(reader, budget)?);
-            }
-            ITEM_SOURCE_PORT_RANGE => {
-                rule.src_ports
-                    .extend(parse_port_ranges(read_strings(reader, budget)?)?);
-            }
-            ITEM_PORT => {
-                rule.ports.extend(read_port_list(reader, budget)?);
-            }
-            ITEM_PORT_RANGE => {
-                rule.ports
-                    .extend(parse_port_ranges(read_strings(reader, budget)?)?);
-            }
-            ITEM_PROCESS_NAME => {
-                rule.process_names = read_strings(reader, budget)?;
-            }
-            ITEM_PROCESS_PATH => {
-                rule.process_paths = read_strings(reader, budget)?;
-            }
-            ITEM_PROCESS_PATH_REGEX => {
-                let patterns = read_strings(reader, budget)?;
-                budget.spend_regexes(patterns.len())?;
-                for pattern in patterns {
-                    rule.process_path_regexes.push(compile_regex(&pattern)?);
+            ITEM_SOURCE_PORT | ITEM_SOURCE_PORT_RANGE | ITEM_PORT | ITEM_PORT_RANGE => {
+                let ranges = if matches!(item, ITEM_SOURCE_PORT | ITEM_SOURCE_PORT_RANGE) {
+                    &mut rule.src_ports
+                } else {
+                    &mut rule.ports
+                };
+                let count = list_count(reader, budget)?;
+                ranges.reserve(count.min(4096));
+                for _ in 0..count {
+                    if matches!(item, ITEM_PORT | ITEM_SOURCE_PORT) {
+                        let port = reader.u16_be()?;
+                        ranges.push((port, port));
+                    } else {
+                        append_port_ranges(ranges, read_string(reader)?, budget)?;
+                    }
                 }
             }
             other => {
@@ -282,8 +286,9 @@ fn read_logical_rule(
 /// `network` item: one or more of `tcp` / `udp`.
 fn read_network(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<Vec<Transport>> {
     let mut networks = Vec::new();
-    for value in read_strings(reader, budget)? {
-        let transport = Transport::parse(&value).ok_or_else(|| {
+    for _ in 0..list_count(reader, budget)? {
+        let value = read_string(reader)?;
+        let transport = Transport::parse(value).ok_or_else(|| {
             Error::config(format!(
                 "Rule set network '{value}' is neither 'tcp' nor 'udp'"
             ))
@@ -292,39 +297,29 @@ fn read_network(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<Vec<
             networks.push(transport);
         }
     }
-    if networks.is_empty() {
-        return Err(Error::config("Rule set network condition is empty"));
-    }
     Ok(networks)
 }
 
-/// A length-prefixed list of UTF-8 strings.
-fn read_strings(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<Vec<Box<str>>> {
-    let count = reader.count(1)?;
-    budget.spend_entries(count)?;
-    let mut values = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let value = reader.string()?;
-        if value.trim().is_empty() {
-            return Err(Error::config(
-                "Sing-box rule contains an empty string condition",
-            ));
-        }
-        values.push(value.into());
+// A port is two bytes. A nonempty string needs a length and at least one byte.
+fn list_count(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<usize> {
+    let count = reader.count(2)?;
+    if count == 0 {
+        return Err(Error::config(
+            "Sing-box rule contains an empty condition list",
+        ));
     }
-    Ok(values)
+    budget.spend_entries(count)?;
+    Ok(count)
 }
 
-/// A list of single ports.
-fn read_port_list(reader: &mut Reader<'_>, budget: &mut RuleBudget) -> Result<Vec<(u16, u16)>> {
-    let count = reader.count(2)?;
-    budget.spend_entries(count)?;
-    let mut ranges = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let port = reader.u16_be()?;
-        ranges.push((port, port));
+fn read_string<'a>(reader: &mut Reader<'a>) -> Result<&'a str> {
+    let value = reader.string()?;
+    if value.trim().is_empty() {
+        return Err(Error::config(
+            "Sing-box rule contains an empty string condition",
+        ));
     }
-    Ok(ranges)
+    Ok(value)
 }
 
 /// An address set: version byte `1`, `u64` count, then inclusive ranges.
@@ -584,6 +579,114 @@ mod tests {
                 matches,
                 "{domain} {dst} {src}"
             );
+        }
+    }
+
+    #[test]
+    fn an_empty_item_cannot_silently_broaden_a_valid_rule() {
+        for item in [
+            ITEM_DOMAIN_KEYWORD,
+            ITEM_DOMAIN_REGEX,
+            ITEM_PROCESS_NAME,
+            ITEM_PROCESS_PATH,
+            ITEM_PROCESS_PATH_REGEX,
+            ITEM_PORT,
+            ITEM_SOURCE_PORT,
+            ITEM_PORT_RANGE,
+            ITEM_SOURCE_PORT_RANGE,
+        ] {
+            let mut body = vec![1, RULE_DEFAULT, ITEM_NETWORK, 1];
+            push_string(&mut body, "tcp");
+            body.extend([item, 0]);
+            finish_default(&mut body, false);
+            let err = decode(&wrap(2, &body)).unwrap_err().to_string();
+            assert!(err.contains("empty condition list"), "{item}: {err}");
+        }
+    }
+
+    #[test]
+    fn malformed_port_list_refresh_keeps_the_previous_binary_index() {
+        use crate::engine::rule_provider::{
+            RuleMatchInput, RuleProvider, RuleProviderBehavior, RuleProviderConfig,
+            RuleProviderType,
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let provider = RuleProvider::new(RuleProviderConfig {
+            name: "ports".into(),
+            provider_type: RuleProviderType::File,
+            behavior: RuleProviderBehavior::Classical,
+            format: Some(super::super::Format::Srs),
+            url: None,
+            path: Some(file.path().to_str().unwrap().into()),
+            interval: 0,
+        });
+        let update = |ranges: &[&str]| {
+            let mut body = vec![1, RULE_DEFAULT, ITEM_NETWORK, 1];
+            push_string(&mut body, "tcp");
+            body.extend([ITEM_PORT_RANGE, ranges.len() as u8]);
+            for part in ranges {
+                push_string(&mut body, part);
+            }
+            finish_default(&mut body, false);
+            std::fs::write(file.path(), wrap(2, &body)).unwrap();
+            provider.load()
+        };
+        let matches = |dst_port| {
+            provider.matches(&RuleMatchInput {
+                dst_port: Some(dst_port),
+                ..Default::default()
+            })
+        };
+        update(&["80,443", "8000:8010"]).unwrap();
+        for malformed in [
+            &[][..],
+            &["22,,443"],
+            &["22,"],
+            &["22", ""],
+            &["22", "90-80"],
+        ] {
+            assert!(update(malformed).is_err());
+            assert!(matches(80) && matches(443) && matches(8000) && matches(8010));
+            assert!(!matches(22) && !matches(8011));
+        }
+        update(&["22"]).unwrap();
+        assert!(matches(22) && !matches(443));
+    }
+
+    #[test]
+    fn port_expansion_and_specialized_limits_apply_before_allocation() {
+        let mut body = vec![ITEM_PORT_RANGE, 1];
+        push_string(&mut body, "22,443,1024:2048");
+        finish_default(&mut body, false);
+        let mut budget = RuleBudget::default();
+        budget
+            .spend_entries(super::super::MAX_RULE_SET_ENTRIES - 2)
+            .unwrap();
+        let error = read_default_rule(&mut Reader::new(&body), &mut budget).unwrap_err();
+        assert!(error.to_string().contains("entries"));
+        for (item, limit, diagnostic) in [
+            (
+                ITEM_DOMAIN_REGEX,
+                super::super::MAX_RULE_SET_REGEXES,
+                "regular expressions",
+            ),
+            (
+                ITEM_PROCESS_PATH_REGEX,
+                super::super::MAX_RULE_SET_REGEXES,
+                "regular expressions",
+            ),
+            (
+                ITEM_DOMAIN_KEYWORD,
+                super::super::MAX_RULE_SET_KEYWORDS,
+                "domain keywords",
+            ),
+        ] {
+            let mut body = vec![1, RULE_DEFAULT, item];
+            uvarint(&mut body, (limit + 1) as u64);
+            // The count must be rejected before the first invalid string is read.
+            body.resize(body.len() + 2 * (limit + 1), 0);
+            let err = decode(&wrap(2, &body)).unwrap_err().to_string();
+            assert!(err.contains(diagnostic), "{err}");
         }
     }
 

@@ -35,9 +35,7 @@
 use crate::common::listener::{Accepted, ConnectionListener, Slot};
 use crate::common::stream::SyncStream;
 use crate::engine::config::InboundConfig;
-use crate::engine::connection_tracker::{
-    ConnectionHandle, TrackedConnection, fill_destination_ip_in_background, global_tracker,
-};
+use crate::engine::connection_tracker::{ConnectionHandle, TrackedConnection, global_tracker};
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::InboundAuth;
 use crate::engine::inbound::forward;
@@ -365,9 +363,6 @@ impl ConnectRelay {
             "HTTP-CONNECT".to_string(),
             format!("{}:{}", self.host, self.port),
         ));
-        if ip.is_none() {
-            fill_destination_ip_in_background(Arc::clone(&tracked), self.host.clone(), self.port);
-        }
 
         let target = match ip {
             Some(address) => TargetAddr::new_ip((address, self.port).into()),

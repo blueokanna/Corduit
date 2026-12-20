@@ -14,6 +14,8 @@ use std::sync::RwLock as StdRwLock;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod wasm;
+
 static RUNTIME_PROXY_MODE: AtomicI32 = AtomicI32::new(0);
 static RUNTIME_RULE_PROVIDERS: std::sync::LazyLock<StdRwLock<Vec<RuleProviderConfig>>> =
     std::sync::LazyLock::new(|| StdRwLock::new(Vec::new()));
@@ -181,7 +183,8 @@ struct CompiledRule {
     /// compile time so matching never allocates or re-parses.
     pattern: String,
     outbound: String,
-    regex: Option<Regex>,
+    regex: Option<Box<Regex>>,
+    predicate: Option<wasm::Program>,
     /// Pre-parsed CIDR for `IpCidr` / `SrcIpCidr` rules.
     ipnet: Option<IpNet>,
     /// Pre-parsed inclusive port ranges for `SrcPort` / `DstPort` rules.
@@ -373,6 +376,7 @@ impl CompiledRule {
             pattern: String::new(),
             outbound: String::new(),
             regex: None,
+            predicate: None,
             ipnet: None,
             port_ranges: Vec::new(),
             network: None,
@@ -464,8 +468,7 @@ impl Router {
         provider_configs: Vec<RuleProviderConfig>,
     ) -> Result<Self> {
         let (rules, defaults) = Self::compile_config(&config.read(), &provider_configs)?;
-        let geoip_manager: Arc<dyn CountryMatcher> =
-            Arc::new(GeoIpManager::from_embedded_country_database());
+        let geoip_manager: Arc<dyn CountryMatcher> = Arc::new(GeoIpManager::with_lazy_discovery());
         let rule_provider_manager = Arc::new(RuleProviderManager::new());
         let dns = config.read().dns.clone();
         rule_provider_manager.replace_all(rule_provider_manager.prepare(provider_configs, &dns)?);
@@ -501,6 +504,11 @@ impl Router {
     }
 
     fn check_categories(&self, rules: &[CompiledRule]) -> Result<()> {
+        // Only the top-level list can be empty. Without explicit rules the
+        // automatic country bypass still requires a ready database.
+        if rules.is_empty() {
+            self.geoip_manager.prepare_fallback();
+        }
         for rule in rules {
             match rule.rule_type {
                 RuleType::Geosite => self.geoip_manager.validate_geosite(&rule.pattern)?,
@@ -913,10 +921,26 @@ impl Router {
     /// happens to reach it.
     fn compile_rules(rules: &[RuleConfig]) -> Result<Vec<CompiledRule>> {
         let mut compiled = Vec::with_capacity(rules.len());
+        let mut budget = wasm::Budget::default();
         for rule in rules {
-            compiled.push(Self::compile_rule(rule, 0)?);
+            compiled.push(Self::compile_rule(rule, 0, &mut budget)?);
         }
         Ok(compiled)
+    }
+
+    /// Standalone validation has no live router. Check the same per-profile
+    /// execution budget, including predicates inside logical conditions.
+    pub(super) fn validate_predicates(rules: &[RuleConfig]) -> Result<()> {
+        let mut budget = wasm::Budget::default();
+        for rule in rules {
+            if matches!(
+                rule.rule_type,
+                RuleType::Wasm | RuleType::And | RuleType::Or | RuleType::Not
+            ) {
+                Self::compile_rule(rule, 0, &mut budget)?;
+            }
+        }
+        Ok(())
     }
 
     /// Decode and compile one level of nested rules.
@@ -924,7 +948,11 @@ impl Router {
     /// Children arrive as untyped values because `RuleConfig` cannot hold a
     /// `Vec<RuleConfig>` — see the field's own note. Check the depth before
     /// decoding each level.
-    fn compile_nested_rules(rules: &[nextjson::Value], depth: usize) -> Result<Vec<CompiledRule>> {
+    fn compile_nested_rules(
+        rules: &[nextjson::Value],
+        depth: usize,
+        budget: &mut wasm::Budget,
+    ) -> Result<Vec<CompiledRule>> {
         if depth > MAX_RULE_DEPTH {
             return Err(Error::config(format!(
                 "Routing rules nest deeper than {MAX_RULE_DEPTH} levels"
@@ -935,17 +963,21 @@ impl Router {
         for value in rules {
             let rule: RuleConfig = nextjson::from_value(value.clone())
                 .map_err(|error| Error::config(format!("Invalid nested routing rule: {error}")))?;
-            compiled.push(Self::compile_rule(&rule, depth)?);
+            compiled.push(Self::compile_rule(&rule, depth, budget)?);
         }
         Ok(compiled)
     }
 
-    fn compile_rule(rule: &RuleConfig, depth: usize) -> Result<CompiledRule> {
+    fn compile_rule(
+        rule: &RuleConfig,
+        depth: usize,
+        budget: &mut wasm::Budget,
+    ) -> Result<CompiledRule> {
         let rule_type = rule.rule_type;
         let outbound = rule.outbound.as_str();
 
         let children = if matches!(rule_type, RuleType::And | RuleType::Or | RuleType::Not) {
-            let children = Self::compile_nested_rules(&rule.rules, depth + 1)?;
+            let children = Self::compile_nested_rules(&rule.rules, depth + 1, budget)?;
             match rule_type {
                 RuleType::And | RuleType::Or if children.is_empty() => {
                     return Err(Error::config(format!(
@@ -986,12 +1018,20 @@ impl Router {
         }
 
         let regex = if rule_type == RuleType::DomainRegex {
-            Some(
+            Some(Box::new(
                 RegexBuilder::new(&rule.payload)
                     .case_insensitive(true)
                     .build()
                     .map_err(|e| Error::config(format!("Invalid regex pattern: {}", e)))?,
-            )
+            ))
+        } else {
+            None
+        };
+        let predicate = if rule_type == RuleType::Wasm {
+            if rule.no_resolve || !rule.rules.is_empty() {
+                return Err(Error::config("WASM takes no modifiers or child rules"));
+            }
+            Some(wasm::Program::compile(&rule.payload, budget)?)
         } else {
             None
         };
@@ -1025,7 +1065,10 @@ impl Router {
             None
         };
 
-        let pattern = if matches!(
+        let pattern = if predicate.is_some() {
+            // Do not retain a second copy of the module or log its bytes.
+            String::new()
+        } else if matches!(
             rule_type,
             RuleType::Domain
                 | RuleType::DomainSuffix
@@ -1046,6 +1089,7 @@ impl Router {
             pattern,
             outbound: rule.outbound.clone(),
             regex,
+            predicate,
             ipnet,
             port_ranges,
             network,
@@ -1088,6 +1132,7 @@ impl Router {
 
     fn matches_rule_with(&self, rule: &CompiledRule, context: &MatchContext<'_>) -> bool {
         match rule.rule_type {
+            RuleType::Wasm => rule.predicate.as_ref().is_some_and(|p| p.matches(context)),
             RuleType::Domain => context
                 .domain
                 .is_some_and(|d| d.trim_end_matches('.').eq_ignore_ascii_case(&rule.pattern)),
@@ -1471,6 +1516,126 @@ pub(crate) mod tests {
         let mut router = mainland_routing_test_router();
         router.rules = RwLock::new(Vec::new().into());
         router
+    }
+
+    #[test]
+    fn geo_indexes_are_prepared_only_for_referenced_categories_or_implicit_bypass() {
+        use crate::engine::geoip::tests::{geoip_fixture, geosite_fixture};
+
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let mut router = mainland_routing_test_router();
+        let geo = Arc::new(GeoIpManager::new());
+        router.geoip_manager = geo.clone();
+        router.validate_resources().unwrap();
+        let config = |rules: &str| {
+            Config::import_yaml(&format!("mixed-port: 17890\nrules:\n{rules}\n"))
+                .unwrap()
+                .config
+        };
+        let local = config("  - GEOIP,LAN,DIRECT,no-resolve\n  - MATCH,REJECT");
+        router.install_rules(router.prepare_reload(&local, vec![]).unwrap());
+        let route =
+            |addr: &str| router.match_outbound(None, Some(addr.parse().unwrap()), Some(443), None);
+        assert_eq!(route("192.168.1.1"), "DIRECT");
+        assert_eq!(route("36.1.2.3"), "REJECT");
+        assert!(!geo.initialized());
+
+        let nested = config("  - AND,((GEOIP,CN),(NETWORK,tcp)),DIRECT\n  - MATCH,REJECT");
+        assert!(router.prepare_reload(&nested, vec![]).is_err());
+        assert!(geo.initialized());
+        assert_eq!(route("36.1.2.3"), "REJECT");
+        router
+            .load_geoip_database_from_bytes(geoip_fixture())
+            .unwrap();
+        router.install_rules(router.prepare_reload(&nested, vec![]).unwrap());
+        assert_eq!(route("36.1.2.3"), "DIRECT");
+        assert_eq!(route("8.8.8.8"), "REJECT");
+
+        let sites = config("  - OR,((GEOSITE,netflix),(GEOIP,CN)),DIRECT\n  - MATCH,REJECT");
+        assert!(router.prepare_reload(&sites, vec![]).is_err());
+        assert_eq!(route("36.1.2.3"), "DIRECT");
+        router
+            .load_geoip_database_from_bytes(geosite_fixture())
+            .unwrap();
+        router.install_rules(router.prepare_reload(&sites, vec![]).unwrap());
+        assert_eq!(
+            router.match_outbound(Some("www.netflix.com"), None, Some(443), None),
+            "DIRECT"
+        );
+        assert_eq!(route("36.1.2.3"), "DIRECT");
+        assert_eq!(route("8.8.8.8"), "REJECT");
+
+        let geo = Arc::new(GeoIpManager::new());
+        router.geoip_manager = geo.clone();
+        let mut empty = local;
+        empty.rules.clear();
+        router.prepare_reload(&empty, vec![]).unwrap();
+        assert!(geo.initialized());
+    }
+
+    #[test]
+    fn wasm_actions_round_trip_and_failed_reloads_preserve_the_active_table() {
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let router = mainland_routing_test_router();
+        let module = "0061736d01000000011301600e7f7f7f7f7f7f7f7f7f7f7f7f7f7f017f03020100070b01076d61746368657300000a0a010800200141bb03460b";
+        let yaml = format!(
+            "mixed-port: 17890\nrules:\n  - {{match: 'AND,((WASM,{module}),(NETWORK,tcp))', action: reject}}\n  - MATCH,DIRECT\n"
+        );
+        let imported = Config::import_yaml(&yaml).unwrap();
+        let mut config = Config::import_binary(&imported.to_binary().unwrap())
+            .unwrap()
+            .config;
+        let request = RouteRequest {
+            dst_port: Some(443),
+            network: Network::Tcp,
+            ..Default::default()
+        };
+        router.install_rules(router.prepare_reload(&config, vec![]).unwrap());
+        assert_eq!(router.route(&request).outbound, "REJECT");
+        assert_eq!(
+            router
+                .route(&RouteRequest {
+                    network: Network::Udp,
+                    ..request
+                })
+                .outbound,
+            "DIRECT"
+        );
+        assert_eq!(
+            router
+                .route(&RouteRequest {
+                    dst_port: Some(53),
+                    ..request
+                })
+                .outbound,
+            "DIRECT"
+        );
+        for bad in [
+            module.replace("200141bb0346", "200141bb0310"),
+            module.replace("03020100", "02010003020100"),
+            module.replace("6d617463686573", "6d617463686574"),
+            module.replace("03020100", "0302010003020100"),
+            module.replace("017f0302", "017e0302"),
+            format!("{module}050100"),
+            "00".repeat(4097),
+        ] {
+            assert!(Config::import_yaml(&yaml.replace(module, &bad)).is_err());
+            assert!(
+                crate::engine::config::parse_clash_rule(&format!("WASM,{bad},DIRECT")).is_err()
+            );
+        }
+        for n in 0..module.len() {
+            assert!(wasm::Program::compile(&module[..n], &mut wasm::Budget::default()).is_err());
+        }
+        config.rules = vec![config.rules[0].clone(); 65];
+        assert!(config.validate().is_err());
+        assert!(router.prepare_reload(&config, vec![]).is_err());
+        assert_eq!(router.route(&request).outbound, "REJECT");
+        assert_eq!(router.rule_hits(), vec![2, 2]);
+        let reversed = Config::import_yaml(&yaml.replace("03460b", "03470b")).unwrap();
+        router.install_rules(router.prepare_reload(&reversed.config, vec![]).unwrap());
+        assert_eq!(router.route(&request).outbound, "DIRECT");
+        assert_eq!(router.rule_hits(), vec![0, 1]);
     }
 
     #[test]

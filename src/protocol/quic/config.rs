@@ -8,14 +8,12 @@ use super::obfs::PacketObfs;
 
 /// Congestion-control algorithm selection.
 ///
-/// The transport currently implements a NewReno-style AIMD controller
-/// (RFC 5681 semantics adapted to QUIC's byte-based windows). The variants
-/// are kept so configuration written for quinn keeps parsing; all of them
-/// currently drive the same controller.
+/// Only NewReno is implemented. Explicit requests for another algorithm
+/// are rejected during connection setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CongestionControl {
-    #[default]
     Cubic,
+    #[default]
     NewReno,
     Bbr,
 }
@@ -47,16 +45,20 @@ pub struct ClientConfig {
     /// SNI / hostname used for certificate verification and the TLS
     /// `server_name` extension.
     pub server_name: String,
+    /// Suppress the server_name extension without changing the certificate identity.
+    pub disable_sni: bool,
     /// ALPN protocols to offer (e.g. `["h3"]`).
     pub alpn: Vec<String>,
     /// Skip certificate chain / hostname verification (discouraged).
     pub skip_cert_verify: bool,
+    #[cfg(test)]
+    pub(crate) fixture_root: Option<&'static [u8]>,
     /// Local bind address (`None` = ephemeral).
     pub local_addr: Option<SocketAddr>,
     /// Idle timeout; the connection closes after this long without a
     /// received packet.
     pub idle_timeout: Duration,
-    /// Keep-alive ping interval (disables the idle timeout effectively).
+    /// Keep-alive pings solicit a reply. Only authenticated traffic resets the idle timer.
     pub keep_alive_interval: Option<Duration>,
     /// Handshake timeout.
     pub handshake_timeout: Duration,
@@ -74,6 +76,8 @@ pub struct ClientConfig {
     pub max_udp_payload_size: u64,
     /// Congestion-control selection.
     pub congestion_control: CongestionControl,
+    /// Cap for new STREAM and DATAGRAM payloads in decimal Mbps. Zero disables it.
+    pub upload_mbps: u32,
     /// Optional per-packet obfuscation. Hysteria 2 uses
     /// [`PacketObfs::Salamander`], Hysteria 1 its own `XPlus`. When set,
     /// every datagram is wrapped with a fresh salt before hitting the wire
@@ -87,8 +91,11 @@ impl ClientConfig {
         Self {
             server_addr,
             server_name,
+            disable_sni: false,
             alpn: vec!["h3".to_string()],
             skip_cert_verify: false,
+            #[cfg(test)]
+            fixture_root: None,
             local_addr: None,
             idle_timeout: Duration::from_secs(30),
             keep_alive_interval: None,
@@ -99,6 +106,7 @@ impl ClientConfig {
             initial_max_stream_data: 1024 * 1024,
             max_udp_payload_size: 1200,
             congestion_control: CongestionControl::default(),
+            upload_mbps: 0,
             obfs: None,
         }
     }

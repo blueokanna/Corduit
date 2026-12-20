@@ -963,6 +963,10 @@ impl OutboundProxy for ShadowTlsOutbound {
         ))
     }
 
+    fn supports_http_probe(&self) -> bool {
+        false
+    }
+
     fn test_http_latency(&self, test_url: &str, _timeout: Duration) -> Result<Duration> {
         Err(Error::config(format!(
             "testing '{test_url}' through the ShadowTLS outbound '{}' would need an HTTP responder \

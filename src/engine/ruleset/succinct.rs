@@ -31,6 +31,7 @@
 use super::reader::Reader;
 use crate::engine::error::{Error, Result};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 /// Label that makes its subtree match at any depth.
 const PREFIX_LABEL: u8 = b'\r';
@@ -81,31 +82,37 @@ impl SuccinctSet {
         let mut leaves: Vec<u64> = Vec::new();
         let mut label_bitmap: Vec<u64> = Vec::new();
         let mut labels: Vec<u8> = Vec::new();
-        let mut bit = 0usize;
-        let mut queue: Vec<(usize, usize, usize)> = vec![(0, keys.len(), 0)];
-        let mut head = 0;
-        while head < queue.len() {
-            let (start, end, depth) = queue[head];
-            let mut cursor = start;
-            if cursor < end && keys[cursor].len() == depth {
-                set_bit(&mut leaves, head);
-                cursor += 1;
-            }
-            while cursor < end {
-                let first = cursor;
-                let label = keys[first].as_bytes()[depth];
-                while cursor < end && keys[cursor].as_bytes()[depth] == label {
+        // At a level boundary every pending range has the same depth. During
+        // the level, unvisited parents and queued children cover disjoint key
+        // ranges. At most keys.len() ranges are live, even for long names.
+        let mut queue = VecDeque::from([(0, keys.len())]);
+        let mut depth = 0;
+        let mut node = 0;
+        while !queue.is_empty() {
+            for _ in 0..queue.len() {
+                let (mut cursor, end) = queue.pop_front().expect("current level");
+                if keys[cursor].len() == depth {
+                    set_bit(&mut leaves, node);
                     cursor += 1;
                 }
-                queue.push((first, cursor, depth + 1));
-                labels.push(label);
-                set_bit_at(&mut label_bitmap, bit, false);
-                bit += 1;
+                while cursor < end {
+                    let first = cursor;
+                    let label = keys[first].as_bytes()[depth];
+                    cursor += 1;
+                    while cursor < end && keys[cursor].as_bytes()[depth] == label {
+                        cursor += 1;
+                    }
+                    queue.push_back((first, cursor));
+                    labels.push(label);
+                }
+                // Each emitted label is a zero, each previous node a one.
+                set_bit(&mut label_bitmap, labels.len() + node);
+                node += 1;
             }
-            set_bit_at(&mut label_bitmap, bit, true);
-            bit += 1;
-            head += 1;
+            depth += 1;
         }
+        drop(queue);
+        drop(keys);
 
         Self::assemble(leaves, label_bitmap, labels).unwrap_or_else(|| {
             debug_assert!(false, "succinct set builder produced an inconsistent set");
@@ -505,17 +512,11 @@ fn read_u64_array(reader: &mut Reader<'_>, field: &str) -> Result<Vec<u64>> {
 
 /// Set bit `index` of a growable bitmap.
 fn set_bit(bitmap: &mut Vec<u64>, index: usize) {
-    set_bit_at(bitmap, index, true);
-}
-
-fn set_bit_at(bitmap: &mut Vec<u64>, index: usize, value: bool) {
     let word = index >> 6;
     while word >= bitmap.len() {
         bitmap.push(0);
     }
-    if value {
-        bitmap[word] |= 1u64 << (index & 63);
-    }
+    bitmap[word] |= 1u64 << (index & 63);
 }
 
 /// Prefix popcount per word, plus a trailing total.
@@ -558,6 +559,36 @@ pub struct DomainMatcher {
     set: SuccinctSet,
 }
 
+#[derive(Default)]
+pub(crate) struct DomainMatcherBuilder {
+    keys: Vec<String>,
+}
+
+impl DomainMatcherBuilder {
+    pub(crate) fn add(&mut self, domain: &str, suffix: bool) {
+        let Some(domain) = normalize_domain(domain) else {
+            return;
+        };
+        let mut key = String::with_capacity(domain.len() + usize::from(suffix));
+        key.extend(domain.chars().rev());
+        if suffix {
+            let marker = if domain.starts_with('.') {
+                PREFIX_LABEL
+            } else {
+                ROOT_LABEL
+            };
+            key.push(marker as char);
+        }
+        self.keys.push(key);
+    }
+
+    pub(crate) fn finish(self) -> DomainMatcher {
+        DomainMatcher {
+            set: SuccinctSet::from_keys(self.keys),
+        }
+    }
+}
+
 impl DomainMatcher {
     /// Build from exact domains and suffix domains, both as written in the file.
     ///
@@ -569,27 +600,14 @@ impl DomainMatcher {
         I: IntoIterator<Item = String>,
         S: IntoIterator<Item = String>,
     {
-        let mut keys: Vec<String> = Vec::new();
+        let mut builder = DomainMatcherBuilder::default();
         for domain in suffix {
-            if let Some(domain) = normalize_domain(&domain) {
-                let mut key = String::with_capacity(domain.len() + 1);
-                key.push(if domain.starts_with('.') {
-                    PREFIX_LABEL
-                } else {
-                    ROOT_LABEL
-                } as char);
-                key.push_str(&domain);
-                keys.push(reverse_domain(&key));
-            }
+            builder.add(&domain, true);
         }
         for domain in exact {
-            if let Some(domain) = normalize_domain(&domain) {
-                keys.push(reverse_domain(&domain));
-            }
+            builder.add(&domain, false);
         }
-        Self {
-            set: SuccinctSet::from_keys(keys),
-        }
+        builder.finish()
     }
 
     /// Decode a matcher from a `.srs` stream.
@@ -827,6 +845,21 @@ mod tests {
     fn an_empty_wildcard_set_matches_nothing() {
         let set = SuccinctSet::empty();
         assert!(!set.has_wildcards("example.com"));
+    }
+
+    #[test]
+    fn breadth_first_layout_preserves_terminals_at_unequal_depths() {
+        let set =
+            SuccinctSet::from_keys(["cde", "ac", "a", "ab", "b", "ac"].map(String::from).into());
+        assert_eq!(set.labels, b"abcbcde");
+        assert_eq!(set.leaves, [0b1011_0110]);
+        assert_eq!(set.label_bitmap, [0b110_1110_1100_1000]);
+        for name in ["a", "ba", "ca", "b", "edc"] {
+            assert!(set.has(name), "{name}");
+        }
+        for name in ["c", "dc", "cb", "abc", "bc"] {
+            assert!(!set.has(name), "{name}");
+        }
     }
 
     #[test]

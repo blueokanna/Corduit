@@ -21,9 +21,7 @@
 
 use crate::common::listener::{Accepted, ConnectionListener};
 use crate::engine::config::InboundConfig;
-use crate::engine::connection_tracker::{
-    TrackedConnection, fill_destination_ip_in_background, global_tracker,
-};
+use crate::engine::connection_tracker::{TrackedConnection, global_tracker};
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::{InboundAuth, SOCKS5_AUTH_USERPASS, socks5_userpass};
 use crate::engine::inbound::tun_tcp_hint::TunTcpHint;
@@ -347,11 +345,7 @@ fn handle_connect(
         send_reply_with_addr(&mut stream, SOCKS5_REPLY_SUCCESS, unspecified)?;
     }
 
-    // A literal destination is its own display address; a name is resolved
-    // behind the relay, never in front of it — a lookup here used to sit
-    // between the success reply and the relay's first byte, holding the
-    // client's pipelined data (a TLS ClientHello, typically) for up to the
-    // lookup's whole budget. See `fill_destination_ip_in_background`.
+    // The final dialer owns name resolution, which can happen remotely.
     let destination_ip = match &target {
         TargetAddr::Ip(addr) => Some(addr.ip().to_string()),
         TargetAddr::Domain(_, _) => None,
@@ -375,9 +369,6 @@ fn handle_connect(
             .map(|index| format!("#{}", index + 1))
             .unwrap_or_default(),
     ));
-    if let TargetAddr::Domain(domain, _) = &target {
-        fill_destination_ip_in_background(Arc::clone(&tracked), domain.clone(), target.port());
-    }
 
     let _ = stream.set_read_timeout(Some(RELAY_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RELAY_TIMEOUT));
@@ -621,8 +612,6 @@ fn run_udp_relay(
                 let Ok(domain) = String::from_utf8(buf[5..5 + domain_len].to_vec()) else {
                     continue;
                 };
-                // Same rule as the request path: a name that could end a line
-                // never leaves this handler.
                 if crate::common::text::has_line_breaking_byte(&domain) {
                     continue;
                 }

@@ -15,15 +15,16 @@
 //! QUIC CRYPTO stream) exactly as RFC 8446 §4.4.1 requires.
 
 use courierust::courierust_quic::protection::PacketKey;
-use courierust::courierust_tls::crypto::hash::Digest as _;
 use courierust::courierust_tls::crypto::hash::{Sha256, Sha384};
-use courierust::courierust_tls::crypto::{ed25519, hmac, rng, x25519};
-use courierust::courierust_tls::x509::{self, Certificate, RootStore, Spki};
+use courierust::courierust_tls::crypto::{hmac, rng, x25519};
+use courierust::courierust_tls::x509::{self, Certificate, RootStore};
 
 use super::error::{QuicError, Result};
 use crate::crypto::util::ct_eq;
 use crate::protocol::tls13::codec::{
-    SUITE_AES_128, SUITE_AES_256, SUITE_CHACHA, parse_server_hello, suite_hash_len,
+    SIG_ECDSA_SECP256R1_SHA256, SIG_ECDSA_SECP384R1_SHA384, SIG_ED25519, SIG_RSA_PSS_SHA256,
+    SIG_RSA_PSS_SHA384, SUITE_AES_128, SUITE_AES_256, SUITE_CHACHA, cert_verify_content,
+    parse_server_hello, suite_hash_len, verify_signature,
 };
 
 /// Handshake message types (RFC 8446 §4).
@@ -45,14 +46,6 @@ const EXT_KEY_SHARE: u16 = 51;
 /// QUIC transport parameters extension type (RFC 9001 §8.2).
 const EXT_QUIC_TP: u16 = 0x39;
 
-/// Signature schemes we offer (RFC 8446 §4.2.3); SHA-512 variants are
-/// intentionally omitted (courierust's crypto layer has no public SHA-512).
-const SIG_RSA_PSS_SHA256: u16 = 0x0804;
-const SIG_RSA_PSS_SHA384: u16 = 0x0805;
-const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
-const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
-const SIG_ED25519: u16 = 0x0807;
-
 // ---------------------------------------------------------------------------
 // QUIC transport parameters (RFC 9000 §18)
 // ---------------------------------------------------------------------------
@@ -70,6 +63,9 @@ pub(crate) struct TransportParameters {
     pub ack_delay_exponent: u64,
     pub max_ack_delay: u64,
     pub initial_source_connection_id: Vec<u8>,
+    pub original_destination_connection_id: Option<Vec<u8>>,
+    pub retry_source_connection_id: Option<Vec<u8>>,
+    pub max_datagram_frame_size: u64,
     pub disable_active_migration: bool,
 }
 
@@ -97,6 +93,9 @@ impl TransportParameters {
             ack_delay_exponent: 0,
             max_ack_delay: 0,
             initial_source_connection_id: Vec::new(),
+            original_destination_connection_id: None,
+            retry_source_connection_id: None,
+            max_datagram_frame_size: 0,
             disable_active_migration: false,
         }
     }
@@ -157,9 +156,9 @@ pub(crate) fn encode_client_tp(tp: &TransportParameters, scid: &[u8]) -> Vec<u8>
     );
     push_tp(&mut out, TP_MAX_ACK_DELAY, &varint(tp.max_ack_delay));
     push_tp(&mut out, TP_DISABLE_ACTIVE_MIGRATION, &[]);
-    let mut scid_tp = varint(scid.len() as u64);
-    scid_tp.extend_from_slice(scid);
-    push_tp(&mut out, TP_INITIAL_SOURCE_CONNECTION_ID, &scid_tp);
+    push_tp(&mut out, TP_INITIAL_SOURCE_CONNECTION_ID, scid);
+    // RFC 9221. Frame size includes the type and any length field.
+    push_tp(&mut out, 0x20, &varint(tp.max_udp_payload_size));
     out
 }
 
@@ -215,18 +214,25 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
 
 /// Parse the peer's transport parameters from an extension value body.
 pub(crate) fn parse_tp(data: &[u8]) -> Result<TransportParameters> {
-    let mut tp = TransportParameters::empty();
+    let mut tp = TransportParameters::default();
     let mut pos = 0usize;
-    let mut saw_initial_scid = false;
+    let mut seen = std::collections::HashSet::new();
     while pos < data.len() {
         let id = read_varint(data, &mut pos)?;
-        let len = read_varint(data, &mut pos)? as usize;
+        if !seen.insert(id) {
+            return Err(QuicError::Protocol("duplicate transport parameter".into()));
+        }
+        let len = usize::try_from(read_varint(data, &mut pos)?)
+            .map_err(|_| QuicError::Protocol("invalid transport parameter length".into()))?;
         if data.len() - pos < len {
             return Err(QuicError::Protocol("truncated transport parameter".into()));
         }
         let value = &data[pos..pos + len];
         pos += len;
         match id {
+            0x00 => tp.original_destination_connection_id = Some(value.to_vec()),
+            0x10 => tp.retry_source_connection_id = Some(value.to_vec()),
+            0x20 => tp.max_datagram_frame_size = parse_tp_u64(value)?,
             TP_INITIAL_MAX_DATA => tp.initial_max_data = parse_tp_u64(value)?,
             TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL => {
                 tp.initial_max_stream_data_bidi_local = parse_tp_u64(value)?
@@ -240,28 +246,41 @@ pub(crate) fn parse_tp(data: &[u8]) -> Result<TransportParameters> {
             TP_MAX_UDP_PAYLOAD_SIZE => tp.max_udp_payload_size = parse_tp_u64(value)?,
             TP_ACK_DELAY_EXPONENT => tp.ack_delay_exponent = parse_tp_u64(value)?,
             TP_MAX_ACK_DELAY => tp.max_ack_delay = parse_tp_u64(value)?,
-            TP_DISABLE_ACTIVE_MIGRATION => tp.disable_active_migration = true,
+            TP_DISABLE_ACTIVE_MIGRATION if value.is_empty() => tp.disable_active_migration = true,
+            TP_DISABLE_ACTIVE_MIGRATION => {
+                return Err(QuicError::Protocol(
+                    "invalid disable_active_migration".into(),
+                ));
+            }
             TP_INITIAL_SOURCE_CONNECTION_ID => {
                 tp.initial_source_connection_id = value.to_vec();
-                saw_initial_scid = true;
             }
             // Unknown parameters are ignored (RFC 9000 §18.2).
             _ => {}
         }
     }
-    let _ = saw_initial_scid;
+    if !seen.contains(&TP_INITIAL_SOURCE_CONNECTION_ID)
+        || tp.initial_source_connection_id.len() > 20
+        || tp.max_udp_payload_size < 1200
+        || tp.ack_delay_exponent > 20
+        || tp.max_ack_delay >= 16384
+        || tp.initial_max_streams_bidi > (1 << 60)
+        || tp.initial_max_streams_uni > (1 << 60)
+    {
+        return Err(QuicError::Protocol(
+            "invalid QUIC transport parameters".into(),
+        ));
+    }
     Ok(tp)
 }
 
 fn parse_tp_u64(value: &[u8]) -> Result<u64> {
-    if value.len() > 8 {
+    let mut pos = 0;
+    let v = read_varint(value, &mut pos)?;
+    if pos != value.len() {
         return Err(QuicError::Protocol(
-            "transport parameter value too long".into(),
+            "trailing transport parameter bytes".into(),
         ));
-    }
-    let mut v: u64 = 0;
-    for &b in value {
-        v = (v << 8) | b as u64;
     }
     Ok(v)
 }
@@ -318,11 +337,12 @@ fn parse_extensions(buf: &[u8], pos: &mut usize) -> Result<Vec<(u16, Vec<u8>)>> 
     }
     let total = u16::from_be_bytes([buf[*pos], buf[*pos + 1]]) as usize;
     *pos += 2;
-    if buf.len() - *pos < total {
-        return Err(QuicError::Protocol("truncated extensions".into()));
+    if buf.len() - *pos != total {
+        return Err(QuicError::Protocol("invalid extensions length".into()));
     }
     let end = *pos + total;
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     while *pos < end {
         if end - *pos < 4 {
             return Err(QuicError::Protocol("truncated extension".into()));
@@ -335,7 +355,7 @@ fn parse_extensions(buf: &[u8], pos: &mut usize) -> Result<Vec<(u16, Vec<u8>)>> 
         }
         let data = buf[*pos..*pos + len].to_vec();
         *pos += len;
-        if out.iter().any(|(t, _)| *t == ext_type) {
+        if !seen.insert(ext_type) {
             return Err(QuicError::Protocol("duplicate TLS extension".into()));
         }
         out.push((ext_type, data));
@@ -374,8 +394,8 @@ pub(crate) struct Tls13Client {
     pub(crate) negotiated_alpn: Option<Vec<u8>>,
     /// Set once the server's Finished was verified.
     server_finished: bool,
-    /// The client Finished message (sent once the server Finished arrives).
-    client_finished_msg: Option<Vec<u8>>,
+    #[cfg(feature = "tuic")]
+    exporter_master: Vec<u8>,
     /// Client handshake traffic secret (for the Finished key).
     client_hs_secret: Vec<u8>,
     /// Server handshake traffic secret.
@@ -383,10 +403,6 @@ pub(crate) struct Tls13Client {
     /// Handshake secret (the input of the master-secret derivation,
     /// RFC 8446 §7.1).
     handshake_secret: Vec<u8>,
-    /// ECDHE shared secret (for the master-secret derivation).
-    ecdhe_shared: Vec<u8>,
-    /// Transcript hash of ClientHello..ServerHello.
-    ch_sh_hash: Vec<u8>,
     /// Parsed leaf certificate (for CertificateVerify).
     leaf: Option<Certificate>,
     /// Set once a valid CertificateVerify was received.
@@ -397,17 +413,18 @@ pub(crate) struct Tls13Client {
 
 impl Tls13Client {
     /// Build a fresh client handshake: generates the X25519 key share,
-    /// constructs the ClientHello (already placed in `crypto_pending`),
+    /// constructs the ClientHello for the Initial packet-number space,
     /// and initializes the transcript with it.
     pub fn new(
-        server_name: String,
-        alpn: Vec<String>,
-        skip_cert_verify: bool,
+        config: &super::config::ClientConfig,
         roots: RootStore,
         now: i64,
         tp: &TransportParameters,
         scid: &[u8],
     ) -> Result<Self> {
+        let server_name = config.server_name.clone();
+        let alpn = &config.alpn;
+        let skip_cert_verify = config.skip_cert_verify;
         let mut rng_bytes = [0u8; 64];
         rng::fill_random(&mut rng_bytes);
         let mut rng = rng::ChaChaRng::from_seed(&seed_from(&rng_bytes));
@@ -436,11 +453,24 @@ impl Tls13Client {
         let mut exts = Vec::new();
         // server_name
         let host = server_name.as_bytes();
-        let mut sni = Vec::new();
-        sni.push(0x00); // name_type
-        sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
-        sni.extend_from_slice(host);
-        exts.push(encode_extension(EXT_SERVER_NAME, &sni));
+        if host.is_empty()
+            || host.len() > 253
+            || alpn.is_empty()
+            || alpn.iter().any(|name| name.is_empty() || name.len() > 255)
+            || alpn.iter().map(|p| p.len() + 1).sum::<usize>() > 16384
+        {
+            return Err(QuicError::InvalidConfig(
+                "invalid server name or ALPN".into(),
+            ));
+        }
+        if !config.disable_sni && server_name.parse::<std::net::IpAddr>().is_err() {
+            let mut sni = Vec::new();
+            sni.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+            sni.push(0x00); // name_type
+            sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
+            sni.extend_from_slice(host);
+            exts.push(encode_extension(EXT_SERVER_NAME, &sni));
+        }
         // supported_groups: x25519
         exts.push(encode_extension(
             EXT_SUPPORTED_GROUPS,
@@ -463,13 +493,13 @@ impl Tls13Client {
         // supported_versions: 1.3
         exts.push(encode_extension(
             EXT_SUPPORTED_VERSIONS,
-            &[0x00, 0x02, 0x03, 0x04],
+            &[0x02, 0x03, 0x04],
         ));
         // ALPN
         if !alpn.is_empty() {
             let mut alpn_body = Vec::new();
             let mut list = Vec::new();
-            for p in &alpn {
+            for p in alpn {
                 list.push(p.len() as u8);
                 list.extend_from_slice(p.as_bytes());
             }
@@ -481,6 +511,7 @@ impl Tls13Client {
         exts.push(encode_extension(EXT_QUIC_TP, &encode_client_tp(tp, scid)));
         // key_share: x25519
         let mut ks = Vec::new();
+        ks.extend_from_slice(&36u16.to_be_bytes());
         ks.extend_from_slice(&[0x00, 0x1d]); // group
         ks.extend_from_slice(&(32u16).to_be_bytes());
         ks.extend_from_slice(&client_pub);
@@ -504,7 +535,7 @@ impl Tls13Client {
             now,
             transcript,
             client_priv,
-            client_hello: client_hello.clone(),
+            client_hello,
             suite: None,
             hs_write: None,
             hs_read: None,
@@ -513,22 +544,21 @@ impl Tls13Client {
             peer_tp: None,
             negotiated_alpn: None,
             server_finished: false,
-            client_finished_msg: None,
+            #[cfg(feature = "tuic")]
+            exporter_master: Vec::new(),
             client_hs_secret: Vec::new(),
             server_hs_secret: Vec::new(),
             handshake_secret: Vec::new(),
-            ecdhe_shared: Vec::new(),
-            ch_sh_hash: Vec::new(),
             leaf: None,
             cert_verify_done: false,
-            crypto_pending: client_hello,
+            crypto_pending: Vec::new(),
         })
     }
 
     /// Whether the handshake has fully completed (server Finished verified
     /// and the client Finished produced).
     pub(crate) fn is_complete(&self) -> bool {
-        self.server_finished && self.app_write.is_some()
+        self.server_finished
     }
 
     /// The current transcript hash (snapshot).
@@ -607,12 +637,11 @@ impl Tls13Client {
         self.peer_tp = None;
         self.negotiated_alpn = None;
         self.server_finished = false;
-        self.client_finished_msg = None;
+        #[cfg(feature = "tuic")]
+        self.exporter_master.clear();
         self.client_hs_secret.clear();
         self.server_hs_secret.clear();
         self.handshake_secret.clear();
-        self.ecdhe_shared.clear();
-        self.ch_sh_hash.clear();
         self.leaf = None;
         self.cert_verify_done = false;
         self.crypto_pending.clear();
@@ -643,6 +672,11 @@ impl Tls13Client {
         }
         let suite = hello.suite;
         self.suite = Some(suite);
+        if suite == SUITE_AES_256 {
+            self.transcript = self.suite_digest();
+            self.transcript.update(&self.client_hello);
+            self.transcript.update(&hs_message(HS_SERVER_HELLO, body));
+        }
 
         // Key schedule (RFC 8446 §7.1).
         let hash_len = suite_hash_len(suite);
@@ -666,8 +700,6 @@ impl Tls13Client {
         self.client_hs_secret.clone_from(&client_hs);
         self.server_hs_secret.clone_from(&server_hs);
         self.handshake_secret.clone_from(&hs_secret);
-        self.ecdhe_shared = shared.to_vec();
-        self.ch_sh_hash = ch_sh_hash;
         self.hs_write = Some(PacketKey::from_secret(suite, &client_hs)?);
         self.hs_read = Some(PacketKey::from_secret(suite, &server_hs)?);
 
@@ -699,23 +731,19 @@ impl Tls13Client {
                         return Err(QuicError::Protocol("truncated ALPN".into()));
                     }
                     let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
-                    if data.len() < 2 + list_len {
-                        return Err(QuicError::Protocol("truncated ALPN".into()));
+                    if data.len() != 2 + list_len
+                        || list_len < 2
+                        || data[2] as usize + 1 != list_len
+                        || self.negotiated_alpn.is_some()
+                    {
+                        return Err(QuicError::Protocol("invalid ALPN selection".into()));
                     }
-                    let mut p = 2usize;
-                    let mut chosen = None;
-                    while p < data.len() {
-                        let plen = data[p] as usize;
-                        p += 1;
-                        if p + plen > data.len() {
-                            return Err(QuicError::Protocol("truncated ALPN entry".into()));
-                        }
-                        chosen = Some(data[p..p + plen].to_vec());
-                        p += plen;
-                    }
-                    self.negotiated_alpn = chosen;
+                    self.negotiated_alpn = Some(data[3..].to_vec());
                 }
                 EXT_QUIC_TP => {
+                    if self.peer_tp.is_some() {
+                        return Err(QuicError::Protocol("duplicate QUIC parameters".into()));
+                    }
                     self.peer_tp = Some(parse_tp(data)?);
                 }
                 _ => {}
@@ -821,7 +849,7 @@ impl Tls13Client {
         }
         let scheme = u16::from_be_bytes([body[0], body[1]]);
         let sig_len = u16::from_be_bytes([body[2], body[3]]) as usize;
-        if body.len() < 4 + sig_len {
+        if body.len() != 4 + sig_len {
             return Err(QuicError::Protocol(
                 "truncated CertificateVerify signature".into(),
             ));
@@ -882,13 +910,11 @@ impl Tls13Client {
             &server_finished_key,
             before_finished,
         );
-        if expected.len() != body.len() || !constant_time_eq(&expected, body) {
+        if !ct_eq(&expected, body) {
             return Err(QuicError::Protocol(
                 "server Finished verification failed".into(),
             ));
         }
-        self.server_finished = true;
-
         // Master secret + application traffic secrets (RFC 8446 §7.1):
         // Master = Extract(Derive-Secret(Handshake Secret, "derived", ""), 0).
         let hash_len = self.suite.map(suite_hash_len).unwrap_or(32);
@@ -902,12 +928,18 @@ impl Tls13Client {
 
         // Transcript up to and including the server Finished.
         let up_to_fin = self.transcript_hash();
+        #[cfg(feature = "tuic")]
+        {
+            self.exporter_master =
+                self.derive_secret_from(&master, b"exp master", &up_to_fin, hash_len);
+        }
         let client_app = self.derive_secret_from(&master, b"c ap traffic", &up_to_fin, hash_len);
         let server_app = self.derive_secret_from(&master, b"s ap traffic", &up_to_fin, hash_len);
-        if let Some(suite) = self.suite {
-            self.app_write = Some(PacketKey::from_secret(suite, &client_app)?);
-            self.app_read = Some(PacketKey::from_secret(suite, &server_app)?);
-        }
+        let suite = self
+            .suite
+            .ok_or_else(|| QuicError::Protocol("missing QUIC cipher suite".into()))?;
+        self.app_write = Some(PacketKey::from_secret(suite, &client_app)?);
+        self.app_read = Some(PacketKey::from_secret(suite, &server_app)?);
 
         // Client Finished.
         let client_finished_key = {
@@ -926,22 +958,30 @@ impl Tls13Client {
             &self.transcript_hash(),
         );
         let msg = hs_message(HS_FINISHED, &verify_data);
-        self.client_finished_msg = Some(msg.clone());
         self.crypto_pending.extend_from_slice(&msg);
+        self.client_priv.fill(0);
+        self.client_hs_secret.fill(0);
+        self.server_hs_secret.fill(0);
+        self.handshake_secret.fill(0);
+        self.roots = RootStore::new();
+        self.server_finished = true;
         Ok(())
     }
-}
 
-/// Constant-time comparison.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    /// RFC 8446 §7.5, bound to this verified handshake. TUIC v5 uses the
+    /// raw UUID as the label and the password as the context.
+    #[cfg(feature = "tuic")]
+    pub(super) fn export_tuic_token(&self, uuid: &[u8; 16], password: &[u8]) -> Result<Vec<u8>> {
+        if !self.is_complete() || self.exporter_master.is_empty() {
+            return Err(QuicError::Closed);
+        }
+        let mut digest = self.suite_digest();
+        let empty = digest.finalize();
+        let secret = self.derive_secret_from(&self.exporter_master, uuid, &empty, empty.len());
+        let mut context = self.suite_digest();
+        context.update(password);
+        Ok(self.derive_secret_from(&secret, b"exporter", &context.finalize(), 32))
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Seed a ChaChaRng from 32 random bytes (first 32 used; 12-byte nonce in
@@ -958,135 +998,4 @@ fn rand32(rng: &mut rng::ChaChaRng) -> [u8; 32] {
     let mut out = [0u8; 32];
     rng.fill(&mut out);
     out
-}
-
-/// The content signed by CertificateVerify (RFC 8446 §4.4.3): 64 spaces,
-/// the role context string, a zero byte, then the transcript hash.
-fn cert_verify_content(transcript_hash: &[u8], client: bool) -> Vec<u8> {
-    let context: &[u8] = if client {
-        b"TLS 1.3, client CertificateVerify\x00"
-    } else {
-        b"TLS 1.3, server CertificateVerify\x00"
-    };
-    let mut out = vec![0x20u8; 64];
-    out.extend_from_slice(context);
-    out.extend_from_slice(transcript_hash);
-    out
-}
-
-/// Verify a TLS 1.3 CertificateVerify signature over `content` with the
-/// certificate's public key.
-fn verify_signature(spki: &Spki, scheme: u16, content: &[u8], signature: &[u8]) -> bool {
-    match scheme {
-        SIG_RSA_PSS_SHA256 => {
-            let Some((n, e)) = parse_rsa_spki(&spki.key) else {
-                return false;
-            };
-            let key = courierust::courierust_tls::crypto::rsa::RsaPublicKey { n, e };
-            let mut d = Sha256::new();
-            key.verify_pss(&mut d, content, 32, signature)
-        }
-        SIG_RSA_PSS_SHA384 => {
-            let Some((n, e)) = parse_rsa_spki(&spki.key) else {
-                return false;
-            };
-            let key = courierust::courierust_tls::crypto::rsa::RsaPublicKey { n, e };
-            let mut d = Sha384::new();
-            key.verify_pss(&mut d, content, 48, signature)
-        }
-        SIG_ECDSA_SECP256R1_SHA256 => {
-            let Some((qx, qy)) = parse_ec_point(&spki.key, 32) else {
-                return false;
-            };
-            courierust::courierust_tls::crypto::ecdsa::verify_der(
-                courierust::courierust_tls::crypto::ecdsa::Curve::P256,
-                qx,
-                qy,
-                content,
-                signature,
-            )
-        }
-        SIG_ECDSA_SECP384R1_SHA384 => {
-            let Some((qx, qy)) = parse_ec_point(&spki.key, 48) else {
-                return false;
-            };
-            courierust::courierust_tls::crypto::ecdsa::verify_der(
-                courierust::courierust_tls::crypto::ecdsa::Curve::P384,
-                qx,
-                qy,
-                content,
-                signature,
-            )
-        }
-        SIG_ED25519 => {
-            let Some(key): Option<[u8; 32]> = spki.key[..32].try_into().ok() else {
-                return false;
-            };
-            let Some(sig): Option<[u8; 64]> = signature.try_into().ok() else {
-                return false;
-            };
-            ed25519::verify(&key, content, &sig)
-        }
-        _ => false,
-    }
-}
-
-/// Parse an RSA SPKI key (DER `RSAPublicKey` = SEQUENCE { INTEGER n, INTEGER e }).
-fn parse_rsa_spki(der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    // Minimal DER: 0x30 <len> 0x02 <len> <n> 0x02 <len> <e>
-    if der.len() < 8 || der[0] != 0x30 {
-        return None;
-    }
-    let mut pos = 1usize;
-    // Sequence length (skip; we validate bounds below).
-    let (seq_len, _) = der_len(der, &mut pos)?;
-    let _ = seq_len;
-    if pos >= der.len() || der[pos] != 0x02 {
-        return None;
-    }
-    pos += 1;
-    let (n_len, _) = der_len(der, &mut pos)?;
-    if der.len() - pos < n_len {
-        return None;
-    }
-    let n = der[pos..pos + n_len].to_vec();
-    pos += n_len;
-    if pos >= der.len() || der[pos] != 0x02 {
-        return None;
-    }
-    pos += 1;
-    let (e_len, _) = der_len(der, &mut pos)?;
-    if der.len() - pos < e_len {
-        return None;
-    }
-    let e = der[pos..pos + e_len].to_vec();
-    Some((n, e))
-}
-
-/// Parse a DER length field; returns `(length, consumed)`.
-fn der_len(der: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
-    let b0 = *der.get(*pos)?;
-    if b0 & 0x80 == 0 {
-        let len = b0 as usize;
-        *pos += 1;
-        return Some((len, 1));
-    }
-    let n = (b0 & 0x7f) as usize;
-    if n == 0 || n > 4 || der.len() - *pos < 1 + n {
-        return None;
-    }
-    let mut len = 0usize;
-    for i in 0..n {
-        len = (len << 8) | der[*pos + 1 + i] as usize;
-    }
-    *pos += 1 + n;
-    Some((len, 1 + n))
-}
-
-/// Parse an uncompressed EC point `0x04 || x || y` into (x, y).
-fn parse_ec_point(key: &[u8], coord: usize) -> Option<(&[u8], &[u8])> {
-    if key.len() != 1 + 2 * coord || key[0] != 0x04 {
-        return None;
-    }
-    Some((&key[1..1 + coord], &key[1 + coord..]))
 }

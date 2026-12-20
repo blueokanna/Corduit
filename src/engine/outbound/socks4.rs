@@ -174,6 +174,15 @@ impl Socks4Outbound {
             .set_write_timeout(Some(timeout))
             .map_err(|e| Error::network(format!("set write timeout: {e}")))?;
 
+        self.connect_over(&mut stream, target)?;
+        Ok(stream)
+    }
+
+    pub(super) fn connect_over<S: Read + Write>(
+        &self,
+        stream: &mut S,
+        target: &TargetAddr,
+    ) -> Result<()> {
         let request = self.encode_request(target)?;
         stream
             .write_all(&request)
@@ -186,7 +195,7 @@ impl Socks4Outbound {
         parse_reply(&reply)?;
 
         tracing::debug!("SOCKS4: tunnel established to {target}");
-        Ok(stream)
+        Ok(())
     }
 
     /// Build the request bytes for `target`.
@@ -240,6 +249,10 @@ impl Socks4Outbound {
 }
 
 impl OutboundProxy for Socks4Outbound {
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        (self.version == Socks4Version::V4a).then_some(super::TcpHop::Socks4a(self))
+    }
+
     fn connect(&self) -> Result<()> {
         // A bare TCP probe: SOCKS4 has no server-side greeting to validate,
         // so the only honest check available at `connect()` time is
@@ -267,47 +280,11 @@ impl OutboundProxy for Socks4Outbound {
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
-        let url = crate::common::url::Url::parse(test_url)
-            .map_err(|e| Error::config(format!("Invalid test URL: {e}")))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::config("Test URL has no host"))?
-            .to_string();
-        let url_port = url
-            .port()
-            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-        let path = if url.path().is_empty() {
-            "/"
-        } else {
-            url.path()
-        };
-
-        let start = std::time::Instant::now();
-        let mut stream = self.open(
-            &TargetAddr::Domain(host.clone(), url_port),
-            timeout.min(HANDSHAKE_TIMEOUT),
-        )?;
-
-        // A bare HTTP/1.1 GET: the status line is the only thing that has to
-        // come back, and `Connection: close` keeps the probe from pinning a
-        // server-side connection open behind the measurement.
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: Corduit/1.0\r\n\r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| Error::network(format!("Failed to send probe request: {e}")))?;
-
-        let mut first = [0u8; 5];
-        stream
-            .read_exact(&mut first)
-            .map_err(|e| Error::network(format!("Failed to read probe response: {e}")))?;
-        if &first != b"HTTP/" {
-            return Err(Error::protocol(
-                "SOCKS4 latency probe did not get an HTTP status line",
-            ));
-        }
-        Ok(start.elapsed())
+        let probe =
+            crate::common::http_probe::HttpProbe::new(test_url, timeout.min(HANDSHAKE_TIMEOUT))?;
+        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let stream = self.open(&target, probe.remaining()?)?;
+        probe.finish(&stream)
     }
 
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {

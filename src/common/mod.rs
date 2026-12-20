@@ -70,6 +70,8 @@ pub mod cancel;
 pub mod clock;
 #[cfg(feature = "std")]
 pub(crate) mod datagram;
+#[cfg(any(feature = "quic", feature = "ip-tunnel"))]
+pub(crate) mod driver_wake;
 #[cfg(feature = "std")]
 pub mod exec;
 #[cfg(feature = "std")]

@@ -30,8 +30,8 @@
 //!   connection; `disable_active_migration` is advertised.
 //! * The congestion controller is a NewReno-style AIMD (RFC 5681 semantics
 //!   adapted to QUIC), not full BBR/CUBIC.
-//! * Interop with real servers is exercised through the TUIC / Hysteria2
-//!   outbound paths; see `engine/outbound/{tuic,hysteria2}.rs`.
+//! * `engine/outbound/quic_interop.rs` exercises independent TUIC,
+//!   Hysteria 1 and 2, and MASQUE HTTP/3 servers.
 
 mod client;
 mod config;

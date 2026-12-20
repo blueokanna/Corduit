@@ -1,0 +1,14 @@
+Corduit release test sha256 f3e06914a9fe82402873f36d109c0960a4db6652d2a87d7096d630c3ca0d010c
+sing-box 1.14.10 sha256 60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663
+run=1 WireGuard TCP IPv4 upload bytes=16777216 elapsed_ns=228636100 cpu_ns=296875000 MiB_per_s=69.98020
+run=1 WireGuard TCP IPv4 download bytes=16777216 elapsed_ns=162453100 cpu_ns=218750000 MiB_per_s=98.48996
+run=2 WireGuard TCP IPv4 upload bytes=16777216 elapsed_ns=227076100 cpu_ns=296875000 MiB_per_s=70.46096
+run=2 WireGuard TCP IPv4 download bytes=16777216 elapsed_ns=157673200 cpu_ns=171875000 MiB_per_s=101.47571
+run=3 WireGuard TCP IPv4 upload bytes=16777216 elapsed_ns=229611600 cpu_ns=359375000 MiB_per_s=69.68289
+run=3 WireGuard TCP IPv4 download bytes=16777216 elapsed_ns=159332500 cpu_ns=218750000 MiB_per_s=100.41894
+run=4 WireGuard TCP IPv4 upload bytes=16777216 elapsed_ns=273005900 cpu_ns=437500000 MiB_per_s=58.60679
+run=4 WireGuard TCP IPv4 download bytes=16777216 elapsed_ns=165921000 cpu_ns=234375000 MiB_per_s=96.43143
+run=5 WireGuard TCP IPv4 upload bytes=16777216 elapsed_ns=234582000 cpu_ns=328125000 MiB_per_s=68.20643
+run=5 WireGuard TCP IPv4 download bytes=16777216 elapsed_ns=168515300 cpu_ns=187500000 MiB_per_s=94.94687
+upload median MiB_per_s=69.68289 process_cpu_ms=328.125
+download median MiB_per_s=98.48996 process_cpu_ms=218.750

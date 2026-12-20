@@ -4,13 +4,13 @@
 //!
 //! ```text
 //! authenticate  uni-stream [VER=0x05][CMD=0x00][UUID 16][TOKEN 32]
-//!   TOKEN       = SHA256(UUID bytes || password)
+//!   TOKEN       = TLS-Exporter(UUID bytes, password, 32)
 //! connect       bi-stream  [VER=0x05][CMD=0x01][ADDR]
-//! packet        datagram   [VER=0x05][CMD=0x02][assoc_id u16][frag_total u8]
+//! packet        datagram   [VER=0x05][CMD=0x02][assoc_id u16][packet_id u16][frag_total u8]
 //!                           [frag_id u8][len u16][ADDR][payload]
 //!   (or uni-stream in "quic" UDP relay mode)
 //! dissociate    uni-stream [VER=0x05][CMD=0x03][assoc_id u16]
-//! ADDR          = 0x01 IPv4 | 0x03 domain | 0x04 IPv6, BE u16 port
+//! ADDR          = 0x00 domain | 0x01 IPv4 | 0x02 IPv6, BE u16 port, or 0xff on subsequent fragments
 //! ```
 //!
 //! Keep-alive is the QUIC transport's own idle/PING path (the
@@ -19,30 +19,27 @@
 //!
 //! All the codecs below are transport-independent; the only QUIC surface
 //! used is [`crate::protocol::quic::ClientConnection`] (streams + RFC 9221
-//! datagrams). Congestion-control selection maps onto the transport's
-//! NewReno-style AIMD controller; 0-RTT is not offered (an explicit warning
-//! is logged when `reduce-rtt` / `zero-rtt-handshake` is requested).
+//! datagrams). The transport uses NewReno congestion control. Requests
+//! for 0-RTT or a different congestion controller fail validation.
 
+use super::quic_relay::{Fragments, Replies, remaining};
 use crate::common::stream::BoxStream;
-use crate::crypto::digest::Digest;
-use crate::crypto::hash::Sha256;
 use crate::crypto::uuid::Uuid;
 use crate::engine::config::OutboundConfig;
 use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
 use crate::engine::tls::yaml_value_to_string;
+use crate::protocol::quic::QuicStreamPair;
 use crate::protocol::quic::{
     ClientConfig as QuicClientConfig, ClientConnection, QuicClient, QuicRecvStream, QuicSendStream,
 };
 use bytes::{Buf, BufMut, BytesMut};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 const TUIC_VERSION: u8 = 0x05;
 const TUIC_CMD_AUTHENTICATE: u8 = 0x00;
@@ -51,16 +48,14 @@ const TUIC_CMD_PACKET: u8 = 0x02;
 const TUIC_CMD_DISSOCIATE: u8 = 0x03;
 
 const TUIC_ADDR_TYPE_IPV4: u8 = 0x01;
-const TUIC_ADDR_TYPE_DOMAIN: u8 = 0x03;
-const TUIC_ADDR_TYPE_IPV6: u8 = 0x04;
+const TUIC_ADDR_TYPE_DOMAIN: u8 = 0x00;
+const TUIC_ADDR_TYPE_IPV6: u8 = 0x02;
 
 /// Maximum size of one TUIC datagram (including its header). Conservative:
 /// the QUIC transport fits a datagram into min(peer_max_udp_payload, 1200)
 /// minus packet overhead, so 1080 always fits. Larger payloads are split
 /// across fragments using the `frag_total` / `frag_id` fields.
 const MAX_TUIC_DATAGRAM: usize = 1080;
-/// Reassembly TTL for fragmented UDP packets.
-const FRAGMENT_TTL: Duration = Duration::from_secs(10);
 
 /// How UDP payloads are carried: native QUIC datagrams (RFC 9221, with
 /// TUIC v5 fragmentation for oversized payloads) or one-shot uni-streams
@@ -129,7 +124,8 @@ pub struct TuicConnection {
     authenticated: RwLock<bool>,
     udp_relay_mode: UdpRelayMode,
     /// Reassembly state for fragmented UDP relay packets.
-    assembler: Mutex<TuicFragAssembler>,
+    assembler: Mutex<Fragments>,
+    replies: Replies,
 }
 
 impl TuicConnection {
@@ -145,18 +141,23 @@ impl TuicConnection {
             password,
             authenticated: RwLock::new(false),
             udp_relay_mode,
-            assembler: Mutex::new(TuicFragAssembler::new()),
+            assembler: Mutex::new(Fragments::default()),
+            replies: Replies::default(),
         }
     }
 
-    pub fn authenticate(&self) -> Result<()> {
-        if *self.authenticated.read() {
+    fn authenticate_until(&self, end: Instant) -> Result<()> {
+        let mut authenticated = self
+            .authenticated
+            .try_write_until(end)
+            .ok_or_else(|| Error::network("TUIC authentication timed out"))?;
+        if *authenticated {
             return Ok(());
         }
 
-        let mut stream = self
+        let stream = self
             .connection
-            .open_uni()
+            .open_uni_until(Some(end))
             .map_err(|e| Error::network(format!("Failed to open auth stream: {e}")))?;
 
         let mut buf = BytesMut::with_capacity(64);
@@ -164,27 +165,31 @@ impl TuicConnection {
         buf.put_u8(TUIC_CMD_AUTHENTICATE);
         buf.put_slice(self.uuid.as_bytes());
 
-        let token = compute_auth_token(&self.uuid, &self.password);
+        let token = self
+            .connection
+            .tuic_token(self.uuid.as_bytes(), self.password.as_bytes())
+            .map_err(|e| Error::network(format!("TUIC session exporter: {e}")))?;
         buf.put_slice(&token);
 
         stream
-            .write_all(&buf)
+            .send_final(&buf, end)
             .map_err(|e| Error::network(format!("Failed to send auth: {e}")))?;
-        stream
-            .finish()
-            .map_err(|e| Error::network(format!("Failed to finish auth stream: {e}")))?;
 
-        *self.authenticated.write() = true;
-        debug!("TUIC authentication completed");
+        *authenticated = true;
+        debug!("TUIC authentication command sent");
         Ok(())
     }
 
-    pub fn open_tcp_stream(&self, target: &TargetAddr) -> Result<(QuicSendStream, QuicRecvStream)> {
-        self.authenticate()?;
+    fn open_tcp_until(
+        &self,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<(QuicSendStream, QuicRecvStream)> {
+        self.authenticate_until(end)?;
 
         let (mut send, recv) = self
             .connection
-            .open_bi()
+            .open_bi_until(Some(end))
             .map_err(|e| Error::network(format!("Failed to open bi stream: {e}")))?;
 
         let mut buf = BytesMut::with_capacity(128);
@@ -192,30 +197,32 @@ impl TuicConnection {
         buf.put_u8(TUIC_CMD_CONNECT);
         encode_address(&mut buf, target)?;
 
-        send.write_all(&buf)
+        send.send_control(&buf, end)
             .map_err(|e| Error::network(format!("Failed to send connect: {e}")))?;
 
         debug!("TUIC TCP stream opened for target: {target}");
         Ok((send, recv))
     }
 
-    pub fn send_udp_packet(
+    fn send_udp_until(
         &self,
         assoc_id: u16,
         target: &TargetAddr,
         data: &[u8],
-        frag_id: u8,
-        frag_total: u8,
+        end: Instant,
     ) -> Result<()> {
-        self.authenticate()?;
-
+        self.authenticate_until(end)?;
+        if data.len() > 65535 {
+            return Err(Error::protocol("TUIC UDP payload exceeds 65535 bytes"));
+        }
+        let packet_id = crate::engine::random::u16();
         match self.udp_relay_mode {
             UdpRelayMode::Native => {
                 // Native relay: one TUIC packet per QUIC datagram. Payloads
                 // that do not fit are split across fragments using the
                 // `frag_total` / `frag_id` fields (TUIC v5 wire format).
                 let addr = encode_address_bytes(target)?;
-                let header_len = 8 + addr.len();
+                let header_len = 10 + addr.len();
                 let max_chunk = MAX_TUIC_DATAGRAM.saturating_sub(header_len);
                 if max_chunk == 0 {
                     return Err(Error::protocol(
@@ -223,7 +230,7 @@ impl TuicConnection {
                     ));
                 }
                 if data.len() <= max_chunk {
-                    let msg = build_udp_message(assoc_id, 1, 0, &addr, data)?;
+                    let msg = build_udp_message(assoc_id, packet_id, 1, 0, &addr, data)?;
                     self.connection
                         .send_datagram(msg)
                         .map_err(|e| Error::network(format!("Failed to send UDP datagram: {e}")))?;
@@ -236,8 +243,14 @@ impl TuicConnection {
                         )));
                     }
                     for (i, chunk) in data.chunks(max_chunk).enumerate() {
-                        let msg =
-                            build_udp_message(assoc_id, frag_count as u8, i as u8, &addr, chunk)?;
+                        let msg = build_udp_message(
+                            assoc_id,
+                            packet_id,
+                            frag_count as u8,
+                            i as u8,
+                            &addr,
+                            chunk,
+                        )?;
                         self.connection.send_datagram(msg).map_err(|e| {
                             Error::network(format!("Failed to send UDP fragment: {e}"))
                         })?;
@@ -246,17 +259,14 @@ impl TuicConnection {
             }
             UdpRelayMode::Quic => {
                 let addr = encode_address_bytes(target)?;
-                let msg = build_udp_message(assoc_id, frag_total, frag_id, &addr, data)?;
-                let mut stream = self
+                let msg = build_udp_message(assoc_id, packet_id, 1, 0, &addr, data)?;
+                let stream = self
                     .connection
-                    .open_uni()
+                    .open_uni_until(Some(end))
                     .map_err(|e| Error::network(format!("Failed to open UDP stream: {e}")))?;
                 stream
-                    .write_all(&msg)
+                    .send_final(&msg, end)
                     .map_err(|e| Error::network(format!("Failed to send UDP packet: {e}")))?;
-                stream
-                    .finish()
-                    .map_err(|e| Error::network(format!("Failed to finish UDP stream: {e}")))?;
             }
         }
 
@@ -267,37 +277,56 @@ impl TuicConnection {
     /// Receive the next complete UDP payload (reassembling fragments),
     /// within `timeout`.
     pub fn recv_udp_packet(&self, timeout: Duration) -> Result<(u16, TargetAddr, Vec<u8>)> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::network("TUIC timeout exceeds clock range"))?;
         loop {
             let data = match self.udp_relay_mode {
                 UdpRelayMode::Native => self
                     .connection
-                    .read_datagram_deadline(timeout)
+                    .read_datagram_deadline(remaining(deadline)?)
                     .map_err(|e| Error::network(format!("Failed to receive UDP datagram: {e}")))?,
                 UdpRelayMode::Quic => {
                     let mut stream = self
                         .connection
-                        .accept_uni_deadline(timeout)
+                        .accept_uni_deadline(remaining(deadline)?)
                         .map_err(|e| Error::network(format!("Failed to accept UDP stream: {e}")))?;
-                    read_all_limited_deadline(&mut stream, 65536, deadline)?
+                    read_all_limited_deadline(&mut stream, 65536 + 270, deadline)?
                 }
             };
 
-            let (assoc_id, frag_total, frag_id, target, payload) = parse_udp_packet(&data)?;
-            if frag_total <= 1 {
-                return Ok((assoc_id, target, payload));
+            let Packet {
+                assoc_id,
+                packet_id,
+                frag_total,
+                frag_id,
+                target,
+                payload,
+            } = parse_udp_packet(&data)?;
+            if frag_total == 1 {
+                return Ok((
+                    assoc_id,
+                    target.ok_or_else(|| Error::protocol("missing TUIC target"))?,
+                    payload,
+                ));
             }
             let mut assembler = self.assembler.lock();
-            if let Some(full) = assembler.add(assoc_id, frag_id, frag_total, target, payload) {
+            if let Some(full) = assembler.add(
+                (assoc_id.into(), packet_id),
+                frag_id,
+                frag_total,
+                target,
+                payload,
+            ) {
                 return Ok((assoc_id, full.0, full.1));
             }
         }
     }
 
-    pub fn dissociate(&self, assoc_id: u16) -> Result<()> {
-        let mut stream = self
+    fn dissociate_until(&self, assoc_id: u16, end: Instant) -> Result<()> {
+        let stream = self
             .connection
-            .open_uni()
+            .open_uni_until(Some(end))
             .map_err(|e| Error::network(format!("Failed to open dissociate stream: {e}")))?;
 
         let mut buf = BytesMut::with_capacity(4);
@@ -306,10 +335,8 @@ impl TuicConnection {
         buf.put_u16(assoc_id);
 
         stream
-            .write_all(&buf)
-            .map_err(|e| Error::network(format!("Failed to send dissociate: {e}")))?;
-        stream.finish().ok();
-        Ok(())
+            .send_final(&buf, end)
+            .map_err(|e| Error::network(format!("Failed to send dissociate: {e}")))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -321,21 +348,10 @@ impl TuicConnection {
     }
 }
 
-/// TUIC token: `SHA256(UUID bytes || password)` (32 bytes).
-fn compute_auth_token(uuid: &Uuid, password: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(uuid.as_bytes());
-    hasher.update(password.as_bytes());
-    let result = hasher.finalize();
-    let mut token = [0u8; 32];
-    token.copy_from_slice(&result);
-    token
-}
-
 fn encode_address(buf: &mut BytesMut, target: &TargetAddr) -> Result<()> {
     match target {
         TargetAddr::Domain(domain, port) => {
-            if domain.len() > 255 {
+            if domain.is_empty() || domain.len() > 255 {
                 return Err(Error::protocol("Domain name too long"));
             }
             buf.put_u8(TUIC_ADDR_TYPE_DOMAIN);
@@ -359,7 +375,7 @@ fn encode_address(buf: &mut BytesMut, target: &TargetAddr) -> Result<()> {
     Ok(())
 }
 
-/// Encode a SOCKS-style address into a byte vector.
+/// Encode the TUIC v5 address discriminator and endpoint.
 fn encode_address_bytes(target: &TargetAddr) -> Result<Vec<u8>> {
     let mut buf = BytesMut::new();
     encode_address(&mut buf, target)?;
@@ -367,9 +383,10 @@ fn encode_address_bytes(target: &TargetAddr) -> Result<Vec<u8>> {
 }
 
 /// Build one TUIC v5 UDP packet message: `[VER][CMD=0x02][assoc_id u16]
-/// [frag_total u8][frag_id u8][len u16][addr][payload]`.
+/// [packet_id u16][frag_total u8][frag_id u8][len u16][addr][payload]`.
 fn build_udp_message(
     assoc_id: u16,
+    packet_id: u16,
     frag_total: u8,
     frag_id: u8,
     addr: &[u8],
@@ -385,16 +402,30 @@ fn build_udp_message(
     buf.put_u8(TUIC_VERSION);
     buf.put_u8(TUIC_CMD_PACKET);
     buf.put_u16(assoc_id);
+    buf.put_u16(packet_id);
     buf.put_u8(frag_total);
     buf.put_u8(frag_id);
     buf.put_u16(data.len() as u16);
-    buf.put_slice(addr);
+    if frag_id == 0 {
+        buf.put_slice(addr);
+    } else {
+        buf.put_u8(0xff);
+    }
     buf.put_slice(data);
     Ok(buf.to_vec())
 }
 
-fn parse_udp_packet(data: &[u8]) -> Result<(u16, u8, u8, TargetAddr, Vec<u8>)> {
-    if data.len() < 8 {
+struct Packet {
+    assoc_id: u16,
+    packet_id: u16,
+    frag_total: u8,
+    frag_id: u8,
+    target: Option<TargetAddr>,
+    payload: Vec<u8>,
+}
+
+fn parse_udp_packet(data: &[u8]) -> Result<Packet> {
+    if data.len() < 11 {
         return Err(Error::protocol("UDP packet too short"));
     }
 
@@ -410,18 +441,38 @@ fn parse_udp_packet(data: &[u8]) -> Result<(u16, u8, u8, TargetAddr, Vec<u8>)> {
     }
 
     let assoc_id = buf.get_u16();
+    let packet_id = buf.get_u16();
     let frag_total = buf.get_u8();
     let frag_id = buf.get_u8();
     let length = buf.get_u16() as usize;
 
-    let (target, remaining) = parse_address(buf)?;
+    if frag_id >= frag_total {
+        return Err(Error::protocol("invalid TUIC fragment index"));
+    }
+    let (target, remaining) = if frag_id == 0 {
+        let (target, rest) = parse_address(buf)?;
+        (Some(target), rest)
+    } else {
+        (
+            None,
+            buf.strip_prefix(&[0xff])
+                .ok_or_else(|| Error::protocol("expected empty TUIC continuation address"))?,
+        )
+    };
 
-    if remaining.len() < length {
+    if remaining.len() != length {
         return Err(Error::protocol("UDP packet data truncated"));
     }
 
     let payload = remaining[..length].to_vec();
-    Ok((assoc_id, frag_total, frag_id, target, payload))
+    Ok(Packet {
+        assoc_id,
+        packet_id,
+        frag_total,
+        frag_id,
+        target,
+        payload,
+    })
 }
 
 fn parse_address(data: &[u8]) -> Result<(TargetAddr, &[u8])> {
@@ -448,7 +499,7 @@ fn parse_address(data: &[u8]) -> Result<(TargetAddr, &[u8])> {
                 return Err(Error::protocol("Domain length missing"));
             }
             let len = remaining[0] as usize;
-            if remaining.len() < 1 + len + 2 {
+            if len == 0 || remaining.len() < 1 + len + 2 {
                 return Err(Error::protocol("Domain data too short"));
             }
             let domain = String::from_utf8(remaining[1..1 + len].to_vec())
@@ -473,96 +524,18 @@ fn parse_address(data: &[u8]) -> Result<(TargetAddr, &[u8])> {
     }
 }
 
-/// One in-flight fragmented TUIC packet: `(fragment count, fragments, target,
-/// received at)`.
-type PendingTuicFragment = (u8, BTreeMap<u8, Vec<u8>>, TargetAddr, Instant);
-
-/// Reassembly buffer for fragmented TUIC UDP packets, keyed by association
-/// id (TUIC v5: all fragments of one packet share the same `assoc_id`).
-struct TuicFragAssembler {
-    /// assoc_id -> pending fragment state.
-    pending: HashMap<u16, PendingTuicFragment>,
-    /// Sum of the payload bytes held in `pending`.
-    bytes: usize,
-}
-
-/// Entry bound of the reassembly buffer.
-const MAX_PENDING_FRAGMENTS: usize = 64;
-/// Byte bound of the reassembly buffer; the association id is chosen by the
-/// server, so without it a hostile peer parks fragment sets for a whole TTL.
-const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
-
-impl TuicFragAssembler {
-    fn new() -> Self {
-        Self {
-            pending: HashMap::new(),
-            bytes: 0,
-        }
-    }
-
-    /// Insert a fragment; returns `(target, reassembled payload)` when the
-    /// whole packet has arrived. Fragments that would exceed either bound are
-    /// dropped — for a datagram protocol that is ordinary loss.
-    fn add(
-        &mut self,
-        assoc_id: u16,
-        frag_id: u8,
-        frag_total: u8,
-        target: TargetAddr,
-        payload: Vec<u8>,
-    ) -> Option<(TargetAddr, Vec<u8>)> {
-        let now = Instant::now();
-        if self.pending.len() > 64 {
-            let cutoff = now - FRAGMENT_TTL;
-            self.pending.retain(|_, (_, _, _, at)| *at > cutoff);
-            self.bytes = self
-                .pending
-                .values()
-                .map(|(_, map, _, _)| map.values().map(Vec::len).sum::<usize>())
-                .sum();
-        }
-
-        if !self.pending.contains_key(&assoc_id) && self.pending.len() >= MAX_PENDING_FRAGMENTS {
-            return None;
-        }
-        if self.bytes + payload.len() > MAX_PENDING_BYTES {
-            return None;
-        }
-
-        let incoming = payload.len();
-        let entry = self
-            .pending
-            .entry(assoc_id)
-            .or_insert_with(|| (frag_total, BTreeMap::new(), target.clone(), now));
-        if let Some(previous) = entry.1.insert(frag_id, payload) {
-            self.bytes -= previous.len();
-        }
-        self.bytes += incoming;
-        entry.3 = now;
-
-        if entry.1.len() as u8 >= entry.0 {
-            let (_, map, tgt, _) = self.pending.remove(&assoc_id)?;
-            self.bytes -= map.values().map(Vec::len).sum::<usize>();
-            let mut full = Vec::new();
-            for (_, chunk) in map {
-                full.extend_from_slice(&chunk);
-            }
-            Some((tgt, full))
-        } else {
-            None
-        }
-    }
-}
-
 pub struct TuicOutbound {
     config: OutboundConfig,
     tuic_config: TuicConfig,
     uuid: Uuid,
     connection: Mutex<Option<Arc<TuicConnection>>>,
+    #[cfg(test)]
+    pub(super) fixture_root: Option<&'static [u8]>,
 }
 
 impl TuicOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
+        crate::engine::config::validate_node_options(&config, &config.tag)?;
         let server = config
             .server
             .as_ref()
@@ -585,8 +558,10 @@ impl TuicOutbound {
         let password = config
             .options
             .get("password")
-            .map(yaml_value_to_string)
-            .unwrap_or_default();
+            .and_then(nextjson::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::config("TUIC v5 requires a password"))?
+            .to_owned();
 
         let alpn = config
             .options
@@ -622,14 +597,20 @@ impl TuicOutbound {
             .get("congestion-controller")
             .or_else(|| config.options.get("congestion_control"))
             .map(yaml_value_to_string)
-            .and_then(|s| crate::protocol::quic::CongestionControl::parse_str(&s))
-            .unwrap_or_default();
+            .map(|s| {
+                crate::protocol::quic::CongestionControl::parse_str(&s)
+                    .filter(|v| *v == crate::protocol::quic::CongestionControl::NewReno)
+                    .ok_or_else(|| Error::config("TUIC requires NewReno congestion control"))
+            })
+            .transpose()?
+            .unwrap_or(crate::protocol::quic::CongestionControl::NewReno);
 
         let udp_relay_mode = config
             .options
             .get("udp-relay-mode")
             .map(yaml_value_to_string)
-            .and_then(|s| s.parse().ok())
+            .map(|s| s.parse::<UdpRelayMode>())
+            .transpose()?
             .unwrap_or_default();
 
         let zero_rtt_handshake = config
@@ -651,12 +632,16 @@ impl TuicOutbound {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        if zero_rtt_handshake {
-            warn!(
-                "TUIC '{}': zero-rtt-handshake / reduce-rtt is not supported by the \
-                 in-repo QUIC transport; continuing with a 1-RTT handshake",
-                config.tag
-            );
+        if zero_rtt_handshake
+            || config.options.contains_key("reduce-rtt")
+                && config.options.contains_key("zero-rtt-handshake")
+        {
+            return Err(Error::config("TUIC requires a 1-RTT handshake"));
+        }
+        if !(100..=86_400_000).contains(&heartbeat) {
+            return Err(Error::config(
+                "TUIC heartbeat interval must be 100..=86400000 ms",
+            ));
         }
 
         let tuic_config = TuicConfig {
@@ -676,8 +661,8 @@ impl TuicOutbound {
         };
 
         debug!(
-            "Creating TUIC outbound: server={}:{}, uuid={}, cc={:?}",
-            tuic_config.server, tuic_config.port, tuic_config.uuid, tuic_config.congestion_control
+            "Creating TUIC outbound: server={}:{}, cc={:?}",
+            tuic_config.server, tuic_config.port, tuic_config.congestion_control
         );
 
         Ok(Self {
@@ -685,6 +670,8 @@ impl TuicOutbound {
             tuic_config,
             uuid,
             connection: Mutex::new(None),
+            #[cfg(test)]
+            fixture_root: None,
         })
     }
 
@@ -693,28 +680,37 @@ impl TuicOutbound {
     }
 
     fn build_quic_config(&self, socket_addr: SocketAddr) -> Result<QuicClientConfig> {
-        let server_name = if self.tuic_config.disable_sni {
-            "localhost".to_string()
-        } else {
-            self.tuic_config
-                .sni
-                .clone()
-                .unwrap_or_else(|| self.tuic_config.server.clone())
-        };
+        let server_name = self
+            .tuic_config
+            .sni
+            .clone()
+            .unwrap_or_else(|| self.tuic_config.server.clone());
 
         let mut cfg = QuicClientConfig::new(socket_addr, server_name);
+        cfg.disable_sni = self.tuic_config.disable_sni;
+        #[cfg(test)]
+        {
+            cfg.fixture_root = self.fixture_root;
+        }
         cfg.alpn.clone_from(&self.tuic_config.alpn);
         cfg.skip_cert_verify = self.tuic_config.skip_cert_verify;
         cfg.idle_timeout = Duration::from_secs(30);
         cfg.keep_alive_interval = Some(Duration::from_millis(self.tuic_config.heartbeat));
-        cfg.max_concurrent_bidi_streams = 100;
+        cfg.max_concurrent_bidi_streams = 0;
         cfg.max_concurrent_uni_streams = 100;
         cfg.congestion_control = self.tuic_config.congestion_control;
         Ok(cfg)
     }
 
     fn get_or_create_connection(&self) -> Result<Arc<TuicConnection>> {
-        let mut conn_guard = self.connection.lock();
+        self.connect_until(Instant::now() + Duration::from_secs(30))
+    }
+
+    fn connect_until(&self, end: Instant) -> Result<Arc<TuicConnection>> {
+        let mut conn_guard = self
+            .connection
+            .try_lock_until(end)
+            .ok_or_else(|| Error::network("TUIC connection lock timed out"))?;
 
         if let Some(ref conn) = *conn_guard
             && !conn.is_closed()
@@ -725,7 +721,7 @@ impl TuicOutbound {
         let socket_addr: SocketAddr = crate::common::socket::resolve_host(
             &self.tuic_config.server,
             self.tuic_config.port,
-            Duration::from_secs(30),
+            remaining(end)?,
         )
         .map_err(|e| {
             Error::network(format!(
@@ -742,7 +738,8 @@ impl TuicOutbound {
             ))
         })?;
 
-        let quic_config = self.build_quic_config(socket_addr)?;
+        let mut quic_config = self.build_quic_config(socket_addr)?;
+        quic_config.handshake_timeout = quic_config.handshake_timeout.min(remaining(end)?);
         let client = QuicClient::new(quic_config);
         let connection = client
             .connect()
@@ -757,7 +754,9 @@ impl TuicOutbound {
             self.tuic_config.udp_relay_mode,
         ));
 
-        tuic_conn.authenticate()?;
+        tuic_conn
+            .authenticate_until(end)
+            .inspect_err(|_| tuic_conn.close())?;
 
         *conn_guard = Some(tuic_conn.clone());
 
@@ -765,16 +764,29 @@ impl TuicOutbound {
     }
 
     pub fn relay_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        let conn = self.get_or_create_connection()?;
+        let end = Instant::now() + Duration::from_secs(30);
+        let conn = self.connect_until(end)?;
         let assoc_id: u16 = crate::engine::random::u16();
 
-        conn.send_udp_packet(assoc_id, target, data, 0, 1)?;
-
-        let (_recv_assoc_id, _recv_target, payload) =
-            conn.recv_udp_packet(Duration::from_secs(30))?;
-        conn.dissociate(assoc_id).ok();
-
-        Ok(payload)
+        let mut sent = false;
+        let response = conn.replies.request(
+            assoc_id.into(),
+            end,
+            || {
+                conn.send_udp_until(assoc_id, target, data, end)?;
+                sent = true;
+                Ok(())
+            },
+            |timeout| {
+                conn.recv_udp_packet(timeout)
+                    .map(|(id, _, payload)| (id.into(), payload))
+            },
+        );
+        if sent {
+            let _ =
+                conn.dissociate_until(assoc_id, end.min(Instant::now() + Duration::from_secs(2)));
+        }
+        response
     }
 }
 
@@ -813,60 +825,12 @@ impl OutboundProxy for TuicOutbound {
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
-        use std::time::Instant;
-
-        let url = crate::common::url::Url::parse(test_url)
-            .map_err(|e| Error::config(format!("Invalid test URL: {e}")))?;
-
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::config("Test URL has no host"))?
-            .to_string();
-        let url_port = url
-            .port()
-            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-        let path = if url.path().is_empty() {
-            "/"
-        } else {
-            url.path()
-        };
-
-        let start = Instant::now();
-
-        let conn = self.get_or_create_connection()?;
-
-        let target = TargetAddr::Domain(host.clone(), url_port);
-        let (mut send, mut recv) = conn.open_tcp_stream(&target)?;
-
-        let http_request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: Corduit/1.0\r\n\r\n"
-        );
-
-        send.write_all(http_request.as_bytes())
-            .map_err(|e| Error::network(format!("Failed to send HTTP request: {e}")))?;
-
-        // QUIC stream reads block until data; bound them via a thread + channel.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut response = vec![0u8; 1024];
-            let r = recv.read(&mut response).map(|n| response[..n].to_vec());
-            let _ = tx.send(r);
-        });
-
-        let response = match rx.recv_timeout(timeout) {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(e)) => return Err(Error::network(format!("Failed to read response: {e}"))),
-            Err(_) => return Err(Error::network("Response timeout")),
-        };
-
-        let response_str = String::from_utf8_lossy(&response);
-        if response_str.starts_with("HTTP/") {
-            let elapsed = start.elapsed();
-            info!("TUIC latency test success: {}ms", elapsed.as_millis());
-            Ok(elapsed)
-        } else {
-            Err(Error::network("Invalid HTTP response"))
-        }
+        let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
+        let end = Instant::now() + probe.remaining()?;
+        let conn = self.connect_until(end)?;
+        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let (send, recv) = conn.open_tcp_until(&target, end)?;
+        probe.finish_stream(probe.bound_stream(Box::new(QuicStreamPair::new(send, recv))))
     }
 
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
@@ -879,8 +843,9 @@ impl OutboundProxy for TuicOutbound {
         target: TargetAddr,
         connection: Option<Arc<TrackedConnection>>,
     ) -> Result<()> {
-        let conn = self.get_or_create_connection()?;
-        let (send, recv) = conn.open_tcp_stream(&target)?;
+        let end = Instant::now() + Duration::from_secs(30);
+        let conn = self.connect_until(end)?;
+        let (send, recv) = conn.open_tcp_until(&target, end)?;
 
         debug!(
             "TUIC: relaying TCP to {target} via {}:{}",
@@ -889,49 +854,6 @@ impl OutboundProxy for TuicOutbound {
 
         let pair = QuicStreamPair::new(send, recv);
         relay_streams!(inbound, pair, connection)
-    }
-}
-
-/// Combines a QUIC stream's send/recv halves into one duplex `SyncStream` so
-/// the bidirectional relay can drive both directions concurrently (each half
-/// is an independent handle to the same QUIC stream).
-struct QuicStreamPair {
-    send: Mutex<QuicSendStream>,
-    recv: Mutex<QuicRecvStream>,
-}
-
-impl QuicStreamPair {
-    fn new(send: QuicSendStream, recv: QuicRecvStream) -> Self {
-        Self {
-            send: Mutex::new(send),
-            recv: Mutex::new(recv),
-        }
-    }
-}
-
-impl Read for QuicStreamPair {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.recv.lock().read(buf)
-    }
-}
-
-impl Write for QuicStreamPair {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.send.lock().write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.send.lock().flush()
-    }
-}
-
-impl crate::common::stream::SyncStream for QuicStreamPair {
-    fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
-        if matches!(how, std::net::Shutdown::Write | std::net::Shutdown::Both) {
-            // Half-close: queue the QUIC stream FIN after buffered data.
-            self.send.lock().finish()?;
-        }
-        Ok(())
     }
 }
 
@@ -986,15 +908,10 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_token_known_vector() {
-        // SHA256(16 zero bytes || "password") — cross-checked independently.
-        let uuid = Uuid::from_bytes([0u8; 16]);
-        let token = compute_auth_token(&uuid, "password");
-        let mut hasher = Sha256::new();
-        hasher.update(&[0u8; 16]);
-        hasher.update(b"password");
-        let expect = hasher.finalize();
-        assert_eq!(&token[..], &expect[..]);
+    fn continuation_wire_format_has_no_target() {
+        let msg = build_udp_message(1, 2, 3, 2, &[1, 2], b"x").unwrap();
+        assert_eq!(msg, [5, 2, 0, 1, 0, 2, 3, 2, 0, 1, 255, b'x']);
+        assert!(parse_udp_packet(&msg).unwrap().target.is_none());
     }
 
     #[test]
@@ -1081,14 +998,21 @@ mod tests {
         let target = TargetAddr::Domain("example.com".to_string(), 443);
         let payload = b"hello udp";
         let addr = encode_address_bytes(&target).unwrap();
-        let msg = build_udp_message(0x1234, 3, 1, &addr, payload).unwrap();
+        let msg = build_udp_message(0x1234, 0x5678, 3, 0, &addr, payload).unwrap();
 
-        let (assoc_id, frag_total, frag_id, decoded_target, decoded_payload) =
-            parse_udp_packet(&msg).unwrap();
+        let Packet {
+            assoc_id,
+            packet_id,
+            frag_total,
+            frag_id,
+            target: decoded_target,
+            payload: decoded_payload,
+        } = parse_udp_packet(&msg).unwrap();
         assert_eq!(assoc_id, 0x1234);
         assert_eq!(frag_total, 3);
-        assert_eq!(frag_id, 1);
-        assert_eq!(decoded_target, target);
+        assert_eq!(packet_id, 0x5678);
+        assert_eq!(frag_id, 0);
+        assert_eq!(decoded_target, Some(target));
         assert_eq!(decoded_payload, payload);
     }
 
@@ -1111,31 +1035,36 @@ mod tests {
         let addr =
             encode_address_bytes(&TargetAddr::Domain("example.com".to_string(), 443)).unwrap();
         let big = vec![0u8; u16::MAX as usize + 1];
-        assert!(build_udp_message(0, 1, 0, &addr, &big).is_err());
+        assert!(build_udp_message(0, 0, 1, 0, &addr, &big).is_err());
     }
 
     #[test]
     fn test_fragment_assembler_reassembles() {
-        let mut a = TuicFragAssembler::new();
+        let mut a = Fragments::default();
         let target = TargetAddr::Domain("example.com".to_string(), 443);
-        assert!(a.add(7, 0, 3, target.clone(), b"hel".to_vec()).is_none());
-        assert!(a.add(7, 2, 3, target.clone(), b"ld".to_vec()).is_none());
-        let (t, full) = a.add(7, 1, 3, target.clone(), b"lo wor".to_vec()).unwrap();
+        assert!(a.add((7, 1), 2, 3, None, b"ld".to_vec()).is_none());
+        assert!(
+            a.add((7, 1), 0, 3, Some(target.clone()), b"hel".to_vec())
+                .is_none()
+        );
+        let (t, full) = a.add((7, 1), 1, 3, None, b"lo wor".to_vec()).unwrap();
         assert_eq!(t, target);
         assert_eq!(full, b"hello world");
     }
 
     #[test]
     fn test_fragment_assembler_keeps_associations_separate() {
-        let mut a = TuicFragAssembler::new();
+        let mut a = Fragments::default();
         let t1 = TargetAddr::Domain("a.example".to_string(), 1);
         let t2 = TargetAddr::Domain("b.example".to_string(), 2);
-        a.add(1, 0, 2, t1.clone(), b"aa".to_vec());
-        let (t, full) = a.add(2, 0, 1, t2.clone(), b"b".to_vec()).unwrap();
+        a.add((1, 0), 0, 2, Some(t1.clone()), b"aa".to_vec());
+        let (t, full) = a
+            .add((2, 0), 0, 1, Some(t2.clone()), b"b".to_vec())
+            .unwrap();
         assert_eq!(t, t2);
         assert_eq!(full, b"b");
         // Association 1 is still incomplete.
-        let (t, full) = a.add(1, 1, 2, t1.clone(), b"bb".to_vec()).unwrap();
+        let (t, full) = a.add((1, 0), 1, 2, None, b"bb".to_vec()).unwrap();
         assert_eq!(t, t1);
         assert_eq!(full, b"aabb");
     }

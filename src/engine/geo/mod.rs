@@ -16,6 +16,7 @@
 //! called `geosite.dat` that actually holds a MaxMind database loads as one, and
 //! a file with no name at all still loads correctly.
 
+pub(super) mod file;
 pub mod geoip;
 pub mod geosite;
 pub mod ipset;
@@ -24,7 +25,7 @@ pub mod proto;
 pub use geoip::{CompiledGeoIp, GeoIpIndex};
 pub use geosite::{CompiledGeoSite, GeoSiteIndex};
 
-use crate::engine::error::{Error, Result};
+use crate::engine::error::Result;
 use parking_lot::RwLock;
 use std::net::IpAddr;
 use std::path::Path;
@@ -127,40 +128,24 @@ impl GeoDatabases {
     /// country matcher that owns `MmdbReader`, and installing it here would split
     /// one file across two owners.
     pub fn load_file(&self, path: &Path) -> Result<DatabaseKind> {
-        let metadata = std::fs::metadata(path).map_err(|error| {
-            Error::config(format!(
-                "Cannot read Geo database '{}': {error}",
-                path.display()
-            ))
-        })?;
-        if metadata.len() > MAX_DATABASE_BYTES {
-            return Err(Error::config(format!(
-                "Geo database '{}' is {} bytes, past the {} MiB limit",
-                path.display(),
-                metadata.len(),
-                MAX_DATABASE_BYTES / (1024 * 1024)
-            )));
-        }
-        let data = std::fs::read(path).map_err(|error| {
-            Error::config(format!(
-                "Cannot read Geo database '{}': {error}",
-                path.display()
-            ))
-        })?;
-        self.load_bytes(data)
+        self.install(file::read(path)?)
     }
 
     /// Install a database from memory, deciding its kind from its content.
     pub fn load_bytes(&self, data: Vec<u8>) -> Result<DatabaseKind> {
+        self.install(Arc::new(data))
+    }
+
+    pub(super) fn install(&self, data: file::Bytes) -> Result<DatabaseKind> {
         match identify(&data) {
             DatabaseKind::GeoSite => {
-                let index = GeoSiteIndex::open(data)?;
+                let index = GeoSiteIndex::from_shared(data)?;
                 tracing::info!("geosite database loaded with {} categories", index.len());
                 *self.site.write() = Some(Arc::new(index));
                 Ok(DatabaseKind::GeoSite)
             }
             DatabaseKind::GeoIp => {
-                let index = GeoIpIndex::open(data)?;
+                let index = GeoIpIndex::from_shared(data)?;
                 tracing::info!("geoip database loaded with {} countries", index.len());
                 *self.ip.write() = Some(Arc::new(index));
                 Ok(DatabaseKind::GeoIp)
@@ -171,13 +156,7 @@ impl GeoDatabases {
 
     /// Install a `geosite.dat` regardless of what it is called.
     pub fn load_geosite_file(&self, path: &Path) -> Result<()> {
-        let data = std::fs::read(path).map_err(|error| {
-            Error::config(format!(
-                "Cannot read geosite database '{}': {error}",
-                path.display()
-            ))
-        })?;
-        let index = GeoSiteIndex::open(data)?;
+        let index = GeoSiteIndex::from_shared(file::read(path)?)?;
         tracing::info!(
             "geosite database '{}' loaded with {} categories",
             path.display(),
@@ -189,13 +168,7 @@ impl GeoDatabases {
 
     /// Install a `geoip.dat` regardless of what it is called.
     pub fn load_geoip_file(&self, path: &Path) -> Result<()> {
-        let data = std::fs::read(path).map_err(|error| {
-            Error::config(format!(
-                "Cannot read geoip database '{}': {error}",
-                path.display()
-            ))
-        })?;
-        let index = GeoIpIndex::open(data)?;
+        let index = GeoIpIndex::from_shared(file::read(path)?)?;
         tracing::info!(
             "geoip database '{}' loaded with {} countries",
             path.display(),

@@ -46,7 +46,7 @@
 //!
 //! A failed relay informs future selections. Smart backs off for the affected
 //! destination and transport, while periodic probes maintain group-wide health.
-//! Each TCP stream and each UDP submission is passed to one member at most.
+//! A relay opens a single TCP socket and negotiates all configured hops in order.
 
 mod smart;
 
@@ -263,16 +263,10 @@ impl GroupOutbound {
         }
 
         if strategy == GroupStrategy::Relay {
-            // Chaining needs to tunnel through each member in turn, which the
-            // relay entry point cannot express today (see the module note on
-            // stream ownership). Say so once, loudly, instead of quietly
-            // behaving like a different group type.
-            tracing::warn!(
-                "Proxy group '{}' is a relay: chaining is not implemented, so traffic is \
-                 forwarded through the first member only. Use a `select`/`url-test` group unless \
-                 the hop-by-hop topology is required.",
-                config.tag
-            );
+            super::chain::check_members(&members)?;
+            if config.options.contains_key("use") {
+                return Err(Error::config("A relay cannot expand dynamic providers"));
+            }
         }
 
         let test_url =
@@ -417,9 +411,9 @@ impl GroupOutbound {
     /// every member looks dead is far more likely to be a probe problem than a
     /// total outage, and refusing to route at all would turn a transient
     /// monitoring failure into an outage.
-    fn available_members(&self) -> Vec<String> {
+    fn available_members(&self) -> Vec<&String> {
         let health = self.health.read();
-        let available: Vec<String> = self
+        let mut available: Vec<_> = self
             .members
             .iter()
             .filter(|tag| {
@@ -428,13 +422,11 @@ impl GroupOutbound {
                     .map(|state| state.is_available())
                     .unwrap_or(true)
             })
-            .cloned()
             .collect();
         if available.is_empty() {
-            self.members.clone()
-        } else {
-            available
+            available.extend(&self.members);
         }
+        available
     }
 
     fn primary(&self) -> Result<String> {
@@ -450,15 +442,12 @@ impl GroupOutbound {
                 .manual_selection()
                 .or_else(|| self.members.first().cloned())
                 .ok_or_else(|| self.empty_group_error()),
-            GroupStrategy::Relay => self
-                .members
-                .first()
-                .cloned()
-                .ok_or_else(|| self.empty_group_error()),
+            GroupStrategy::Relay => Err(Error::config("TCP relay has no single outbound")),
             GroupStrategy::Fallback => {
                 let available = self.available_members();
                 available
-                    .first()
+                    .into_iter()
+                    .next()
                     .cloned()
                     .ok_or_else(|| self.empty_group_error())
             }
@@ -506,7 +495,7 @@ impl GroupOutbound {
         let available = self.available_members();
         let health = self.health.read();
         let mut best: Option<(Option<Duration>, &String)> = None;
-        for tag in &available {
+        for &tag in &available {
             let latency = health.get(tag.as_str()).and_then(|state| state.latency);
             match &best {
                 // A measured member always beats an unmeasured one.
@@ -526,7 +515,7 @@ impl GroupOutbound {
         let (best_latency, best_tag) = best?;
 
         if let Some(incumbent) = self.sticky.read().clone()
-            && available.contains(&incumbent)
+            && available.contains(&&incumbent)
         {
             let current = health
                 .get(incumbent.as_str())
@@ -580,8 +569,17 @@ impl GroupOutbound {
         self.registry.read().get(tag).cloned()
     }
 
+    // Inspecting a nested group must not consume the next connection's turn.
+    // Without a destination, both hash policies also use the rotation cursor.
     fn resolved(&self) -> Result<Arc<dyn OutboundProxy>> {
-        self.resolved_for(None)
+        if self.strategy != GroupStrategy::LoadBalance || self.smart.is_some() {
+            return self.resolved_for(None);
+        }
+        let available = self.available_members();
+        let turn = self.cursor.load(Ordering::Relaxed);
+        let tag = available[turn % available.len()];
+        self.find(tag)
+            .ok_or_else(|| Error::config(format!("Missing group member '{tag}'")))
     }
 
     /// The proxy that would serve `target`, for policies that hash it.
@@ -600,6 +598,9 @@ impl GroupOutbound {
     /// Exposed so a caller can force a refresh (a "test all" button, or a first
     /// connection through a group whose prober has not run yet).
     pub fn probe_all(&self) {
+        if self.strategy == GroupStrategy::Relay {
+            return;
+        }
         let _round = if let Some(smart) = &self.smart {
             let Some(guard) = smart.probing.try_lock() else {
                 return;
@@ -632,6 +633,9 @@ impl GroupOutbound {
                                 .push((tag.clone(), Err(Error::config("not in registry"))));
                             continue;
                         };
+                        if !proxy.supports_http_probe() {
+                            continue;
+                        }
                         let measured = if let Some(smart) = &self.smart {
                             let Some(result) = smart.probe(self, index, proxy.as_ref()) else {
                                 break;
@@ -735,6 +739,10 @@ impl std::fmt::Debug for GroupOutbound {
 }
 
 impl OutboundProxy for GroupOutbound {
+    fn is_selector(&self) -> bool {
+        self.strategy == GroupStrategy::Select
+    }
+
     fn group_members(&self) -> Option<&[String]> {
         Some(self.members())
     }
@@ -777,6 +785,16 @@ impl OutboundProxy for GroupOutbound {
         target: TargetAddr,
         connection: Option<Arc<crate::engine::connection_tracker::TrackedConnection>>,
     ) -> Result<()> {
+        if self.strategy == GroupStrategy::Relay {
+            let stream = super::chain::open_cancellable(
+                &self.registry,
+                &self.members,
+                &target,
+                Duration::from_secs(30),
+                connection.as_ref().map(|c| c.cancellation_token()),
+            )?;
+            return relay_streams!(inbound, stream, connection);
+        }
         if let Some(smart) = &self.smart {
             let route = Route::new(&target, false);
             let (index, proxy) = smart.choose(self, Some(route), std::time::Instant::now())?;
@@ -811,7 +829,21 @@ impl OutboundProxy for GroupOutbound {
         self.with_udp(target, false, |proxy| proxy.udp_submit(target, data, sink))
     }
 
+    fn supports_http_probe(&self) -> bool {
+        self.strategy == GroupStrategy::Relay
+            || self
+                .resolved()
+                .is_ok_and(|proxy| proxy.supports_http_probe())
+    }
+
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
+        if self.strategy == GroupStrategy::Relay {
+            let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
+            let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+            let stream =
+                super::chain::open(&self.registry, &self.members, &target, probe.remaining()?)?;
+            return probe.finish_stream(probe.bound_stream(stream));
+        }
         let proxy = self.resolved()?;
         proxy.test_http_latency(test_url, timeout)
     }
@@ -935,6 +967,73 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
         )
         .expect("group builds")
+    }
+
+    #[test]
+    fn unsupported_http_probes_do_not_mark_a_udp_member_dead() {
+        let group = group(OutboundType::Urltest, &["udp"]);
+        let proxy = crate::engine::outbound::MasqueOutbound::new(OutboundConfig {
+            outbound_type: OutboundType::Masque,
+            tag: "udp".into(),
+            server: Some("proxy.invalid".into()),
+            port: Some(443),
+            options: HashMap::new(),
+        })
+        .unwrap();
+        assert!(!proxy.supports_http_probe());
+        group.registry.write().insert("udp".into(), Arc::new(proxy));
+        for _ in 0..3 {
+            group.probe_all();
+        }
+        assert!(
+            group
+                .health
+                .read()
+                .get("udp")
+                .is_none_or(|h| h.consecutive_failures == 0 && h.latency.is_none())
+        );
+        assert!(group.supports_udp());
+        assert!(!group.supports_http_probe());
+        let parent = group_named("outer", OutboundType::Fallback, &["G"]);
+        parent.registry.write().insert("G".into(), Arc::new(group));
+        assert!(!parent.supports_http_probe());
+        parent.probe_all();
+        assert!(parent.health.read().is_empty());
+    }
+
+    #[test]
+    fn inspecting_a_nested_balancer_does_not_consume_its_rotation() {
+        let balancer = group(OutboundType::Loadbalance, &["udp", "chain"]);
+        let udp = crate::engine::outbound::MasqueOutbound::new(OutboundConfig {
+            outbound_type: OutboundType::Masque,
+            tag: "udp".into(),
+            server: Some("proxy.invalid".into()),
+            port: Some(443),
+            options: HashMap::new(),
+        })
+        .unwrap();
+        let chain = group_named("chain", OutboundType::Relay, &["first", "last"]);
+        balancer
+            .registry
+            .write()
+            .insert("udp".into(), Arc::new(udp));
+        balancer
+            .registry
+            .write()
+            .insert("chain".into(), Arc::new(chain));
+        for _ in 0..3 {
+            assert!(!balancer.supports_http_probe());
+            assert!(balancer.supports_udp());
+            assert_eq!(balancer.server_addr().unwrap().0, "proxy.invalid");
+        }
+        assert_eq!(balancer.effective_member().as_deref(), Some("udp"));
+        assert!(balancer.supports_http_probe());
+        assert!(
+            balancer
+                .test_http_latency("http://test.invalid/", Duration::from_secs(1))
+                .is_err()
+        );
+        assert_eq!(balancer.effective_member().as_deref(), Some("chain"));
     }
 
     #[test]

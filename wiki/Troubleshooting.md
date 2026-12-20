@@ -92,10 +92,18 @@ EOF 只表示对端关闭了流。按连接建立顺序检查，先确认节点�
 
 两组统计均包含 `queries`、`cache_hits`、`cache_misses`、`served_stale`、`prefetches`、`coalesced`、`policy_routed`、`fallback_triggered`、`failure_cache_hits` 和 `avg_resolve_us`。缓存未命中数不能换算为上游发包数。RecurseX 0.2.7 的转发路径没有完整记录上游查询和超时次数，因此接口省略这些计数。排查旧地址时同时核对 `max-ttl-cap` 和 `stale-window-secs`。TUN 返回的过期地址 TTL 为 0。
 
-### DNSSEC、MASQUE 与缓存恢复
+### MASQUE 代理出站
+
+`masque` 和 `connect-udp` 只转发 UDP。显式配置 `alpn` 时只选一个值。`h3` 需要启用 `quic` 特性，`h2` 和 `h3` 都要求对端在首个 SETTINGS 中声明支持扩展 CONNECT。检查证书名称、信任链、响应状态和 `Capsule-Protocol`，不应跳过证书校验。未协商 HTTP/3 数据报时，客户端经请求流传送 Capsule。
+
+`connect-ip` 支持 TCP 和 UDP，只接受 `h2` 或 `http/1.1`。若 TLS 成功后仍然超时，检查代理是否在 `/.well-known/masque/ip/*/*/` 返回了同族的地址分配与路由通告。若只有一个传输协议能用，检查通告的 IP 协议号。TCP 为 6，UDP 为 17，0 表示全部协议。代理收回当前地址时，该地址族的连接会断开。
+
+若短包成功但长包报错，先检查对端通告的上限。当前首条 HTTP/3 请求通过原生数据报最多承载 1,150 字节 UDP 载荷，超限包失败后可以继续复用原会话。可设置 `CORDUIT_MASQUE_GO` 指向 masque-go v0.7.0 的 `cmd/proxy` 可执行文件，运行 `cargo test --locked --features quic --lib reference_server_masque -- --ignored --test-threads=1`，复核证书拒绝、载荷边界和换钥后的连续收发。
+
+### DNSSEC、MASQUE DNS 上游与缓存恢复
 
 - 启用 DNSSEC 后收到 `SERVFAIL` 时，核对系统时间、信任锚及上游对 DO、CD、DNSKEY 和 DS 查询的支持。域名上游需有独立的 IP 引导地址。先通过独立监听器检查签名，TUN 合成地址应答会清除 AD。
-- MASQUE 代理和目标均须使用 IP 字面量。核对 `#` 后的 TLS 身份、证书链、代理是否支持 HTTP/1.1 CONNECT-UDP Upgrade 及目标 UDP 端口。仅提供 HTTP/3 的代理无法完成这条路径。
+- RecurseX 的 `masque://` DNS 上游要求代理和目标均使用 IP 字面量。核对 `#` 后的 TLS 身份、证书链、代理是否支持 HTTP/1.1 CONNECT-UDP Upgrade 及目标 UDP 端口。仅提供 HTTP/3 的代理无法完成这条路径。
 - `persist_dns_cache` 返回 0 时，先确认是否只命中了静态映射或独立监听器。写入失败时检查目录所有者、权限和空间。重启后未命中时，核对 TTL、`frame-limit` 及上下两次的解析策略。损坏文件将按冷缓存处理。
 - `strict-route` 启动失败时，分别检查指定接口的 IPv4 与 IPv6 默认路由。单栈网络应关闭严格路由。停用失败时保留进程并重试 `disable_tun_mode`，以便清理尚未撤销的路由。
 

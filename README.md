@@ -71,9 +71,9 @@ profiles and C ABI messages. The lockfile excludes the Serde family.
 | Area | What is implemented |
 | --- | --- |
 | **Inbounds** | `http`, `socks5`, `mixed` (protocol auto-detection); Linux/Android TCP `redir` and `tproxy`; TUN through the in-tree userspace stack |
-| **Outbounds** | `direct`, `reject`, `socks5`, `socks4`/`socks4a`, `http` (plain or TLS), `shadowsocks` (2017 AEAD + SIP003 plugins), `shadowsocksr`, `snell` v4/v5, `vmess`, `vless`, `trojan`, `wireguard`, `naive`, and the opt-in `shadowtls` v3, `tuic` v5, `hysteria` v1, `hysteria2` |
-| **Policy groups** | `selector`, `url-test` with hysteresis, `fallback`, `load-balance` with round-robin, consistent hashing, sticky sessions or `smart` selection |
-| **Rule types** | `domain`, `domain-suffix`, `domain-keyword`, `domain-regex`, `geosite`, `geoip`, `ip-cidr`, `src-ip-cidr`, `src-port`, `dst-port`, `in-port`/`in-type`/`in-name`/`in-user`, `process-name`, `process-path`, `network`, `rule-set`, `proxy-mode`, `and`/`or`/`not`, `match` |
+| **Outbounds** | `direct`, `reject`, `socks5`, `socks4`/`socks4a`, `http` (plain or TLS), `shadowsocks` (2017 AEAD + SIP003 plugins), `shadowsocksr`, `snell` v4/v5, `vmess`, `vless`, `trojan`, `wireguard`, `naive`, `masque`, `connect-ip`, and the opt-in `shadowtls` v3, `tuic` v5, `hysteria` v1, `hysteria2` |
+| **Policy groups** | `selector`, `url-test` with hysteresis, `fallback`, `load-balance` with round-robin, consistent hashing, sticky sessions or `smart` selection, and ordered TCP `relay` chains |
+| **Rule types** | `domain`, `domain-suffix`, `domain-keyword`, `domain-regex`, `geosite`, `geoip`, `ip-cidr`, `src-ip-cidr`, `src-port`, `dst-port`, `in-port`/`in-type`/`in-name`/`in-user`, `process-name`, `process-path`, `network`, `rule-set`, `proxy-mode`, `wasm`, `and`/`or`/`not`, `match` |
 | **Rule sets** | sing-box source JSON and SRS v1–5. Mihomo text and YAML/JSON payloads, plus domain and CIDR MRS v1 |
 | **Geo data** | `geosite.dat` (categories), `geoip.dat` and `Country.mmdb` (address ownership) |
 | **DNS** | [RecurseX 0.2.7](https://crates.io/crates/recurse-x/0.2.7) with dual-stack bootstrap, split DNS, DNSSEC validation, MASQUE CONNECT-UDP, persistent caches and a UDP/TCP listener |
@@ -106,9 +106,33 @@ profiles and C ABI messages. The lockfile excludes the Serde family.
 | `vmess` | TCP and UDP over TCP or WebSocket with optional TLS, or over XHTTP and gRPC with TLS. UDP exchanges reuse a bounded cache of destination streams. |
 | `vless` | TCP and length-framed UDP over raw TLS, WebSocket, XHTTP or gRPC. Persistent UDP associations are scoped to a client and destination. |
 | `trojan` | TCP and UDP over raw TLS, WebSocket, XHTTP or gRPC. TLS is required. |
-| `wireguard` | Userspace WireGuard client (feature `wireguard`) |
-| `naive` | NaiveProxy client |
+| `wireguard` | TCP and UDP over a shared userspace tunnel. One IPv4 or IPv6 inner address per outbound. Up to 256 flows. Requires `wireguard`. |
+| `naive` | One TCP stream per HTTP/2 CONNECT, verified TLS, optional Basic authentication, padding types 1 and 0, and legacy `Padding` negotiation |
+| `masque` / `connect-udp` | CONNECT-UDP over verified TLS. Defaults to HTTP/2 or HTTP/1.1. With `quic`, set `alpn: [h3]` for HTTP/3 Datagrams or RFC 9297 capsules. |
+| `connect-ip` | TCP and UDP over RFC 9484 capsules on HTTP/2 or HTTP/1.1 with verified TLS. Requires `ip-tunnel`. |
 | `shadowtls` v3, `tuic` v5, `hysteria` v1, `hysteria2` | Feature-gated (`shadowtls`, `tuic`, `hysteria`, `hysteria2`) |
+
+WireGuard uses a configured peer. Native IKEv2, SSTP, Tailscale and EasyTier clients are unavailable.
+
+The [NaiveProxy test](src/engine/outbound/naive.rs) used a separate sing-box 1.14.10 server. It verified certificate rejection, HTTP 407 for invalid credentials, and byte-for-byte transfers in both directions up to 131,073 bytes. Padding type 1 applies to the first eight records in each direction independently.
+
+MASQUE CONNECT-UDP accepts one explicit ALPN value (`h3`, `h2` or `http/1.1`). HTTP/3 and HTTP/2 require extended CONNECT in the peer's initial SETTINGS before sending proxy credentials. HTTP/3 uses QUIC DATAGRAM when both peers enable it. With the current 1,200-byte packet budget, the first request can carry up to 1,150 UDP payload bytes in one DATAGRAM, subject to a smaller peer limit. Larger payloads fail without closing the association. A peer without HTTP/3 Datagrams uses capsules on the request stream.
+
+[CONNECT-IP](src/engine/outbound/masque/ip.rs) requests an address and waits for routes at `/.well-known/masque/ip/*/*/`. IPv4 and IPv6 use separate tunnels with a 1,280-byte MTU. Each accepts up to 256 TCP and UDP flows. Advertised routes apply only inside the process. Withdrawing the active address closes that tunnel. HTTP/3 is unavailable for this outbound.
+
+The [masque-go 0.7.0 test](src/engine/outbound/quic_interop.rs) verified certificate rejection, empty payloads and multiple replies. It accepted 1,150 bytes, rejected 1,151 and 2,400 bytes, then completed 220 more round trips on the same UDP mapping across a QUIC key update. On Windows x64 loopback, the median of four P50 measurements for a 256-byte echo was 19.16 ms with the receive timeout and 1.35 ms with event notifications. Concurrent builds affected scheduling. [Method and all 1,600 samples](wiki/Performance.md#masque-http3-数据报回环)
+
+A `relay` group lists 2–8 distinct static nodes in connection order. SOCKS5, SOCKS4a, HTTP CONNECT and Shadowsocks 2017 AEAD without plugins work at any hop. HTTPS proxies, NaiveProxy and WireGuard can serve as the entry. After WireGuard, the next proxy needs a unicast IP in the same address family as the tunnel. Only the entry is dialled locally. Setup and latency probes traverse the full chain within one deadline. The engine rejects unsupported hops, dynamic membership and nested groups. A failed hop ends the request. [Three-hop interoperability test](wiki/Configuration.md#shadowsocks-多跳互通)
+
+The [QUIC interoperability tests](src/engine/outbound/quic_interop.rs) passed on Windows x64 loopback with Hysteria 1.3.5, Hysteria 2.14.1 and tuic-server 1.0.0. Each rejected an incorrect password and an untrusted certificate, carried two HTTP 204 requests and reported an HTTP 503 as a failed probe. Hysteria 1 supports TCP only. Hysteria 2 and both TUIC v5 UDP modes returned 17-byte and 2,400-byte payloads. The TUIC stream test then returned 105 more packets on the same client. The test server allowed 4,096-byte external UDP packets.
+
+TUIC v5 uses NewReno and rejects BBR, CUBIC and 0-RTT. Hysteria 2 `up` caps new STREAM and DATAGRAM payloads across the connection in Mbps. Retransmissions do not consume additional credit. `down` advertises the receive rate.
+
+The [WireGuard tests](src/engine/outbound/ip_stack/wireguard_tests.rs) cover IPv4 and IPv6 inner TCP retransmission, half-close, concurrent UDP associations and delayed packets during rekeying. A separate sing-box 1.14.10 peer on Windows x64 verified a pre-shared key, two replies to one UDP request and HTTP probes that accepted 204 and rejected 503. The peer is a test fixture only. [Cookie challenge tests](src/protocol/wireguard/cookie.rs) cover authentication, retry limits and expiry locally.
+
+The WireGuard driver wakes on network input, application activity and IP stack timers. On Windows x64, the median of four P50 round-trip measurements for a 256-byte UDP echo on an established encrypted loopback tunnel fell from 15,559.10 µs to 90.35 µs. [Method, percentiles and raw samples](wiki/Performance.md#wireguard-udp-加密回环)
+
+With a separate sing-box peer, one TCP connection over IPv4 loopback carried 16 MiB in each direction per run. Median payload throughput across five runs was **69.68 MiB/s upload** and **98.49 MiB/s download**. The relay tests also verified CONNECT inside WireGuard and tunnel reuse after a single flow timed out or was cancelled. [TCP measurements and process CPU time](wiki/Performance.md#wireguard-tcp-加密回环)
 
 The [Xray interoperability suite](src/engine/outbound/vless/interop.rs) covers 21 combinations
 on Windows loopback. Each of the three protocols passed TCP and UDP checks to IPv4 and IPv6
@@ -181,8 +205,9 @@ cargo build --locked --release --no-default-features --features std
 | --- | --- | --- |
 | `std` | yes | The threaded engine layer (implies `tls`) |
 | `tls` | yes | TLS client/server layers used by the TLS-based outbounds |
-| `wireguard` | yes | The WireGuard protocol and outbound |
-| `quic` | no | The in-tree QUIC v1 transport (RFC 9000/9001/9002) |
+| `ip-tunnel` | via `wireguard` | In-process IP stack and MASQUE CONNECT-IP |
+| `wireguard` | yes | WireGuard protocol and outbound, enables `ip-tunnel` |
+| `quic` | no | The in-tree QUIC v1 transport (RFC 9000/9001/9002) and HTTP/3 for MASQUE outbounds |
 | `tuic`, `hysteria`, `hysteria2` | no | The respective outbounds (imply `quic`) |
 | `tls13-core` | no | TLS 1.3 `ClientHello` generation and wire codecs |
 | `reality-core` | no | REALITY wire helpers (implies `tls13-core`) |
@@ -213,7 +238,9 @@ the native configuration, including both provider lists and unencrypted credenti
 Profiles and proxy subscriptions each have a 16 MiB input limit. The importer rejects
 duplicate keys, unsupported settings, group cycles, unknown rules and unresolved references.
 An invalid node or target fails the import without changing the route to `DIRECT`.
-Startup and reload also validate referenced Geo resources, including nested rules.
+Startup and reload validate Geo resources referenced by nested rules before activating the new table. With a nonempty table, the router skips default database discovery unless a rule needs external Geo data. `GEOIP,LAN` and `GEOIP,PRIVATE` use local address checks. An empty table still prepares country lookup for automatic CN bypass. Host installation and DNS response filters can load databases independently.
+
+Readers of the same path share immutable bytes after a full content check. The last reader releases the data. With two live readers of a 7,903,639-byte `Country.mmdb` on Windows x64, median process peak working set fell from **20.08 MiB to 12.58 MiB**. Load times overlapped. [Method and eight runs](wiki/Performance.md#mmdb-共享读取)
 
 YAML profiles accept one document, up to 48 levels of nesting and 524,288 parsing events.
 A single mapping alias under `<<` supplies shallow defaults. Explicit keys take precedence
@@ -254,6 +281,11 @@ Probe data expires after three intervals or 30 seconds, whichever is longer. Des
 trigger a 5–60 second cooldown. Queueing a UDP packet does not confirm delivery. Remote DNS
 can obscure the final IP family.
 
+Status and traffic summaries count the same active records as the connection list. The fourth
+value of `get_connection_stats()` is the active count. The first is cumulative. HTTP CONNECT
+and SOCKS5 avoid DNS queries for display. Direct TCP records the connected peer. When a remote
+proxy resolves the name, the destination IP may remain unknown.
+
 RecurseX 0.2.7 handles profile lookups and DNS servers captured before desktop TUN startup.
 Each physical network snapshot has its own cache. Plain UDP retries a truncated response over
 TCP at the same endpoint. `use-hosts: false` disables static mappings for the engine and TUN. Bootstrap creates
@@ -290,10 +322,20 @@ and continue beyond the first four under one deadline.
 
 ## Rule engine
 
+Text rule providers build the domain and address indexes as they read entries. Releasing processed key ranges during domain index construction reduced the median peak working set from **129.43 to 43.42 MiB** for 300,000 suffixes and from **291.18 to 119.59 MiB** for one million. These Windows x64 measurements cover an isolated Corduit process. Load and lookup times overlapped between builds. [Method and raw samples](wiki/Performance.md#文本规则集加载)
+
 The first matching rule in configuration order determines the outbound. Domain and suffix indexes
 reduce the number of candidates while preserving that order. The `no-resolve` flag prevents an
-IP-based rule from triggering DNS resolution. Rule-set formats and Geo databases are detected from
-file contents. MRS validation checks the Zstandard frame checksum when present.
+IP-based rule from triggering DNS resolution. Clash profiles can mix string rules with objects such as
+`{match: 'NETWORK,udp', action: route, outbound: datagrams}`. `route` requires an existing outbound.
+`direct` and `reject` take no outbound. The predicate can include logical conditions and rule-set references.
+
+`WASM,<hex module>,<outbound>` runs a WebAssembly v1 predicate in the [in-tree Rust interpreter](src/engine/routing/wasm.rs). The sole export `matches` takes 14 `i32` values and returns a nonzero `i32` on a match. It reads protocol, ports and addresses already available to the router. Predicates support forward branches, indexed `br_table` dispatch and early returns. Imports, function calls, loops, memory and DNS access are unavailable. The limits are 4 KiB and 1,024 instructions per module, 64 modules and 16,384 instructions per configuration. Each `br_table` target consumes one additional instruction slot. [Argument order and supported instructions](wiki/Rules.md#webassembly-路由条件)
+
+The importer detects the rule-set format from content unless `format` selects a decoder. Use `srs` or
+`binary` for sing-box SRS, `mrs` for Mihomo MRS and `text` or `txt` for text. Explicit SRS defaults to
+`behavior: classical`. A `domain` or `ipcidr` declaration requires every rule to contain just that condition.
+Failed validation preserves the active index. MRS validation checks the Zstandard frame checksum when present.
 
 Mihomo domain payloads treat `example.com` as an exact match and `+.example.com` as a match for
 both the domain and its subdomains. The supported classical rules and sing-box conditions are

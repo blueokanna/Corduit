@@ -20,9 +20,8 @@
 //!
 //! A proxy that offers `h2` over ALPN expects `CONNECT` as an HTTP/2 request
 //! and is entitled to treat HTTP/1.1 framing as a protocol error. The default
-//! ALPN offer is therefore `http/1.1` alone — narrow on purpose. A profile that
-//! overrides `alpn` to include `h2` can negotiate a connection this outbound
-//! cannot speak, and the failure will look like a malformed response.
+//! ALPN offer is `http/1.1` alone. If a custom offer results in another
+//! protocol, reject it before sending any proxy credentials.
 //!
 //! # The over-read
 //!
@@ -38,11 +37,8 @@
 //!
 //! `test_http_latency` measures the whole path: `CONNECT`, then a real HTTP
 //! request through the tunnel, which for an `https://` test URL means a second
-//! TLS handshake *inside* the tunnel. That handshake needs to own the socket,
-//! so it is available only when the proxy hop is plaintext. Through an HTTPS
-//! proxy the request fails with a config error naming the fix (use an `http://`
-//! test URL for that outbound) instead of quietly reporting the time to
-//! `CONNECT` and calling it latency.
+//! TLS handshake *inside* the tunnel. The inner TLS connector checks the
+//! target certificate independently of the proxy's TLS settings.
 
 use crate::common::stream::{BoxStream, PrefixedStream};
 use crate::engine::config::OutboundConfig;
@@ -114,6 +110,13 @@ impl HttpOutbound {
             }
         }
 
+        if username.is_some() != password.is_some()
+            || username.as_deref().is_some_and(|user| user.contains(':'))
+        {
+            return Err(Error::config(
+                "HTTP Basic requires paired credentials and a username without a colon",
+            ));
+        }
         let tls = if wants_tls(&config) {
             let sni = config
                 .options
@@ -183,11 +186,11 @@ impl HttpOutbound {
     }
 
     /// Wrap a dialled socket in the proxy hop's TLS layer.
-    fn wrap_tls(&self, stream: TcpStream) -> Result<BoxStream> {
+    pub(super) fn wrap_tls(&self, stream: TcpStream) -> Result<BoxStream> {
         let Some(tls) = &self.tls else {
             return Ok(Box::new(stream) as BoxStream);
         };
-        if tls.advanced.is_empty() {
+        let transport = if tls.advanced.is_empty() {
             tls.connector
                 .connect(stream, &tls.sni)
                 .map_err(|e| Error::Tls {
@@ -202,7 +205,14 @@ impl HttpOutbound {
                 tls.skip_cert_verify,
                 &tls.advanced,
             )
+        }?;
+        if transport
+            .negotiated_protocol()
+            .is_some_and(|p| p != b"http/1.1")
+        {
+            return Err(Error::protocol("HTTP CONNECT requires HTTP/1.1 ALPN"));
         }
+        Ok(transport)
     }
 
     /// Send `CONNECT` for `target` and read the verdict, returning the bytes
@@ -211,13 +221,13 @@ impl HttpOutbound {
     /// `deadline` bounds the read loop, not the transport: TLS streams install
     /// a short relay poll interval, and treating that poll as a failed
     /// handshake would break a proxy that takes two seconds to answer.
-    fn connect_over<S: Read + Write>(
+    pub(super) fn connect_over<S: Read + Write>(
         &self,
         stream: &mut S,
         target: &TargetAddr,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
-        let target_str = http_authority(target);
+        let target_str = http_authority(target)?;
         let mut request = format!("CONNECT {target_str} HTTP/1.1\r\nHost: {target_str}\r\n");
         request.push_str("Proxy-Connection: keep-alive\r\n");
         if let (Some(user), Some(pass)) = (&self.username, &self.password) {
@@ -244,10 +254,11 @@ impl HttpOutbound {
     /// Establish a tunnel and return a stream positioned at the first
     /// tunnelled byte.
     fn open_tunnel(&self, target: &TargetAddr, timeout: Duration) -> Result<BoxStream> {
+        use super::chain::{Handshake, left};
         let deadline = Instant::now() + timeout;
-        let tcp = self.dial_tcp(timeout)?;
-        let _ = tcp.set_read_timeout(Some(timeout));
-        let _ = tcp.set_write_timeout(Some(timeout));
+        let tcp = self.dial_tcp(left(deadline)?)?;
+        tcp.set_read_timeout(Some(left(deadline)?))?;
+        tcp.set_write_timeout(Some(left(deadline)?))?;
 
         tracing::debug!(
             "HTTP proxy: connected to {}:{} for target {}",
@@ -256,33 +267,52 @@ impl HttpOutbound {
             target
         );
 
-        let tunnel: BoxStream = if self.tls.is_some() {
-            let mut stream = self.wrap_tls(tcp)?;
-            let leftover = self.connect_over(&mut stream, target, deadline)?;
-            Box::new(PrefixedStream::new(leftover, stream))
-        } else {
-            let mut stream = tcp;
-            let leftover = self.connect_over(&mut stream, target, deadline)?;
-            Box::new(PrefixedStream::new(leftover, Box::new(stream)))
+        let mut stream = self.wrap_tls(tcp)?;
+        let mut handshake = Handshake {
+            io: &mut *stream,
+            end: deadline,
         };
+        let leftover = self.connect_over(&mut handshake, target, deadline)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
 
         tracing::debug!("HTTP proxy: tunnel established to {target}");
-        Ok(tunnel)
+        Ok(if leftover.is_empty() {
+            stream
+        } else {
+            Box::new(PrefixedStream::new(leftover, stream))
+        })
     }
 }
 
-fn http_authority(target: &TargetAddr) -> String {
+pub(super) fn http_authority(target: &TargetAddr) -> Result<String> {
     // HTTP inbounds and probe URLs can carry an IPv6 literal as a bare host
     // with a separate port. The HTTP authority requires brackets around it.
-    match target {
+    if let TargetAddr::Domain(host, _) = target
+        && (host.is_empty()
+            || host.len() > 255
+            || host
+                .bytes()
+                .any(|b| b <= 32 || b == 127 || b"/?#@\\".contains(&b))
+            || (host.contains([':', '[', ']'])
+                && host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(host)
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_err()))
+    {
+        return Err(Error::protocol("Invalid HTTP CONNECT authority"));
+    }
+    Ok(match target {
         TargetAddr::Domain(host, port) if host.contains(':') && !host.starts_with('[') => {
             format!("[{host}]:{port}")
         }
         _ => target.to_string(),
-    }
+    })
 }
 
-fn wants_tls(config: &OutboundConfig) -> bool {
+pub(super) fn wants_tls(config: &OutboundConfig) -> bool {
     if let Some(explicit) = config.options.get("tls").and_then(|v| v.as_bool()) {
         return explicit;
     }
@@ -294,6 +324,10 @@ fn wants_tls(config: &OutboundConfig) -> bool {
 }
 
 impl OutboundProxy for HttpOutbound {
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        Some(super::TcpHop::Http(self, self.tls.is_some()))
+    }
+
     fn connect(&self) -> Result<()> {
         // Dial the hop, and when TLS is configured complete the handshake.
         // That is the part of the path this outbound owns; whether the proxy
@@ -318,88 +352,11 @@ impl OutboundProxy for HttpOutbound {
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
-        let url = crate::common::url::Url::parse(test_url)
-            .map_err(|e| Error::config(format!("Invalid test URL: {e}")))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::config("Test URL has no host"))?
-            .to_string();
-        let https = url.scheme() == "https";
-        let url_port = url.port().unwrap_or(if https { 443 } else { 80 });
-        let path = if url.path().is_empty() {
-            "/"
-        } else {
-            url.path()
-        };
-        let target = TargetAddr::Domain(host.clone(), url_port);
-
-        let budget = timeout.min(HANDSHAKE_TIMEOUT);
-        let deadline = Instant::now() + budget;
-        let start = Instant::now();
-
-        if self.tls.is_some() && https {
-            // The socket is owned by the proxy hop's TLS stream, and the TLS
-            // client needs a socket it can own for the *second* layer.
-            return Err(Error::config(format!(
-                "testing '{}' through the HTTPS proxy '{}' needs a second TLS handshake \
-                 inside the tunnel, which this build cannot do on a wrapped transport; \
-                 give this outbound an `http://` test URL",
-                test_url, self.config.tag
-            )));
-        }
-
-        let authority = http_authority(&target);
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nUser-Agent: Corduit/1.0\r\n\r\n"
-        );
-
-        if self.tls.is_some() {
-            let mut stream = self.wrap_tls(self.dial_tcp(budget)?)?;
-            self.connect_over(&mut stream, &target, deadline)?;
-            stream
-                .write_all(request.as_bytes())
-                .map_err(|e| Error::network(format!("Failed to send probe request: {e}")))?;
-            read_status_line(&mut stream)?;
-            return Ok(start.elapsed());
-        }
-
-        let mut tcp = self.dial_tcp(budget)?;
-        let _ = tcp.set_read_timeout(Some(budget));
-        let _ = tcp.set_write_timeout(Some(budget));
-        let leftover = self.connect_over(&mut tcp, &target, deadline)?;
-
-        if https {
-            if !leftover.is_empty() {
-                return Err(Error::protocol(
-                    "the target sent bytes before the probe's TLS handshake; the socket \
-                     cannot be handed over without reordering the stream",
-                ));
-            }
-            let connector = TlsConnector::new(ClientConfig {
-                server_name: Some(host.clone()),
-                alpn: vec!["http/1.1".to_string()],
-                skip_cert_verify: false,
-                enable_sni: true,
-            })
-            .map_err(|e| Error::Tls {
-                message: format!("latency probe TLS connector: {e}"),
-                source: None,
-            })?;
-            let mut stream = connector.connect(tcp, &host).map_err(|e| Error::Tls {
-                message: format!("latency probe TLS handshake with {host}: {e}"),
-                source: None,
-            })?;
-            stream
-                .write_all(request.as_bytes())
-                .map_err(|e| Error::network(format!("Failed to send probe request: {e}")))?;
-            read_status_line(&mut stream)?;
-        } else {
-            tcp.write_all(request.as_bytes())
-                .map_err(|e| Error::network(format!("Failed to send probe request: {e}")))?;
-            read_status_line(&mut tcp)?;
-        }
-
-        Ok(start.elapsed())
+        let probe =
+            crate::common::http_probe::HttpProbe::new(test_url, timeout.min(HANDSHAKE_TIMEOUT))?;
+        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let tunnel = self.open_tunnel(&target, probe.remaining()?)?;
+        probe.finish_stream(probe.bound_stream(tunnel))
     }
 
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
@@ -427,11 +384,19 @@ impl OutboundProxy for HttpOutbound {
 /// An idle poll is retried until `deadline` rather than reported as a failure:
 /// the transport under a TLS stream carries a short read timeout so the relay
 /// can poll, and that timeout is not a statement about this handshake.
-fn read_head(stream: &mut dyn Read, deadline: Instant) -> Result<(String, Vec<u8>)> {
+pub(super) fn read_head(stream: &mut dyn Read, deadline: Instant) -> Result<(String, Vec<u8>)> {
     let mut buf: Vec<u8> = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     loop {
+        if Instant::now() >= deadline {
+            return Err(Error::network(
+                "timed out waiting for the HTTP proxy response head",
+            ));
+        }
         if let Some(end) = find_head_end(&buf) {
+            if end > MAX_HEAD {
+                return Err(Error::protocol("HTTP proxy response head too large"));
+            }
             let head = String::from_utf8_lossy(&buf[..end]).into_owned();
             let leftover = buf.split_off(end);
             return Ok((head, leftover));
@@ -465,20 +430,6 @@ fn read_head(stream: &mut dyn Read, deadline: Instant) -> Result<(String, Vec<u8
     }
 }
 
-/// Read the first token of the response body far enough to know it is HTTP.
-fn read_status_line<S: Read>(stream: &mut S) -> Result<()> {
-    let mut first = [0u8; 5];
-    stream
-        .read_exact(&mut first)
-        .map_err(|e| Error::network(format!("Failed to read probe response: {e}")))?;
-    if &first != b"HTTP/" {
-        return Err(Error::protocol(
-            "HTTP latency probe did not get an HTTP status line",
-        ));
-    }
-    Ok(())
-}
-
 /// Index just past the blank line that ends a head, if one is present.
 fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
@@ -494,7 +445,7 @@ fn parse_status_line(head: &str) -> Result<u16> {
     let version = parts
         .next()
         .ok_or_else(|| Error::protocol("HTTP proxy response has no status line"))?;
-    if !version.starts_with("HTTP/") {
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return Err(Error::protocol(format!(
             "the proxy's response does not start with an HTTP version: `{}`",
             truncate_for_log(line)
@@ -503,6 +454,9 @@ fn parse_status_line(head: &str) -> Result<u16> {
     let code = parts
         .next()
         .ok_or_else(|| Error::protocol("HTTP proxy response has no status code"))?;
+    if code.len() != 3 || !code.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(Error::protocol("Invalid HTTP proxy status code"));
+    }
     code.parse::<u16>()
         .map_err(|_| Error::protocol(format!("HTTP proxy status code `{code}` is not a number")))
 }
@@ -687,6 +641,8 @@ mod tests {
             .to_string();
         assert!(err.contains("does not start with an HTTP version"), "{err}");
         assert!(parse_status_line("HTTP/1.1 abc").is_err());
+        assert!(parse_status_line("HTTP/fake 200 OK").is_err());
+        assert!(parse_status_line("HTTP/1.1 0200 OK").is_err());
         assert!(parse_status_line("").is_err());
         assert_eq!(parse_status_line("HTTP/1.1 200 OK").unwrap(), 200);
     }
@@ -785,14 +741,68 @@ mod tests {
     }
 
     #[test]
-    fn an_https_probe_through_an_https_proxy_says_why_it_cannot() {
-        let out = HttpOutbound::new(config(&[("tls", nextjson::Value::Bool(true))])).unwrap();
-        let err = out
-            .test_http_latency("https://example.com/", Duration::from_secs(1))
-            .map(|_| ())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("http://` test URL"), "{err}");
+    fn https_proxy_probes_verify_the_destination_and_its_final_status() {
+        use crate::engine::outbound::test_tls;
+        use courierust::courierust_io::{BufReader, Write as CourierWrite};
+        for scheme in ["https", "http"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut proxy = HttpOutbound::new(local(
+                listener.local_addr().unwrap().port(),
+                &[
+                    ("tls", nextjson::Value::Bool(true)),
+                    ("sni", string("localhost")),
+                ],
+            ))
+            .unwrap();
+            proxy
+                .tls
+                .as_mut()
+                .unwrap()
+                .connector
+                .trust_fixture(test_tls::CERT);
+            let server = std::thread::spawn(move || {
+                let socket = listener.accept().unwrap().0;
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let acceptor = test_tls::acceptor(b"http/1.1");
+                let mut tls = acceptor.accept(&socket, &socket).unwrap();
+                let mut reader = BufReader::new(&mut tls, 4096);
+                let line = reader.read_until(b'\n', 1024).unwrap();
+                assert!(line.starts_with(b"CONNECT target.invalid:"));
+                while reader.read_until(b'\n', 1024).unwrap() != b"\r\n" {}
+                tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                tls.flush().unwrap();
+                let mut reader = BufReader::new(&mut tls, 4096);
+                if scheme == "https" {
+                    // The destination must see TLS even inside the outer TLS tunnel.
+                    assert_eq!(reader.read_exact(2).unwrap(), [0x16, 3]);
+                    return;
+                }
+                assert_eq!(
+                    reader.read_until(b'\n', 1024).unwrap(),
+                    b"GET /path?v=1 HTTP/1.1\r\n"
+                );
+                tls.write_all(b"HTTP/1.1 503 Unavailable\r\n\r\n").unwrap();
+                tls.flush().unwrap();
+            });
+            let err = proxy
+                .test_http_latency(
+                    &format!("{scheme}://target.invalid/path?v=1"),
+                    Duration::from_secs(5),
+                )
+                .unwrap_err()
+                .to_string();
+            server.join().unwrap();
+            assert!(
+                err.contains(if scheme == "https" {
+                    "Probe TLS handshake failed"
+                } else {
+                    "HTTP 503"
+                }),
+                "{err}"
+            );
+        }
     }
 
     #[test]

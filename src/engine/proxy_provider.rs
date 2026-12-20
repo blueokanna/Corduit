@@ -340,6 +340,9 @@ impl ProxyProvider {
         let mut results = HashMap::new();
 
         for proxy in proxies.iter() {
+            if !proxy.supports_http_probe() {
+                continue;
+            }
             let tag = proxy.tag().to_string();
             let result = match proxy.test_http_latency(url, timeout) {
                 Ok(latency) => ProxyHealthResult {

@@ -100,6 +100,7 @@ fn rule_provider_config_strategy() -> impl Strategy<Value = RuleProviderConfig> 
         .prop_map(|(name, behavior, interval)| RuleProviderConfig {
             name,
             provider_type: RuleProviderType::File,
+            format: None,
             behavior,
             url: None,
             path: Some("/tmp/test_rules.yaml".to_string()),
@@ -132,6 +133,7 @@ proptest! {
         let config = RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Domain,
             url: None,
             path: Some("/tmp/test.yaml".to_string()),
@@ -174,6 +176,7 @@ proptest! {
         let config = RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::IpCidr,
             url: None,
             path: Some("/tmp/test.yaml".to_string()),
@@ -219,6 +222,7 @@ proptest! {
         let config = RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Domain,
             url: None,
             path: Some("/tmp/test.yaml".to_string()),
@@ -297,6 +301,7 @@ proptest! {
         let config = RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Classical,
             url: None,
             path: Some("/tmp/test.yaml".to_string()),
@@ -376,6 +381,7 @@ mod unit_tests {
         let config = RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Domain,
             url: None,
             path: Some("/tmp/test.yaml".to_string()),
@@ -397,6 +403,7 @@ mod unit_tests {
         let config = RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Domain,
             url: None,
             path: Some("/tmp/test.yaml".to_string()),
@@ -417,6 +424,7 @@ mod unit_tests {
         let config = RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::IpCidr,
             url: None,
             path: Some("/tmp/test.yaml".to_string()),
@@ -496,6 +504,7 @@ mod unit_tests {
         let config = RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Domain,
             url: None,
             path: Some("/tmp/test.yaml".to_string()),

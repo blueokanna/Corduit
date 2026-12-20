@@ -122,12 +122,7 @@ impl TrackedConnection {
         self.destination_ip.read().clone()
     }
 
-    /// Record the resolved address.
-    ///
-    /// Called after the connection is already running —
-    /// [`fill_destination_ip_in_background`] is the intended caller — so the
-    /// relay never waits for a lookup that exists for the connection list's
-    /// sake.
+    /// Record an address learned while dialing, without an extra DNS query.
     pub fn set_destination_ip(&self, address: Option<String>) {
         *self.destination_ip.write() = address;
     }
@@ -354,8 +349,6 @@ impl ConnectionTracker {
     pub fn reset(&self) {
         self.close_all();
         self.connections.clear();
-
-        // Reset all counters
         self.total_connections.store(0, Ordering::Relaxed);
         self.total_upload.store(0, Ordering::Relaxed);
         self.total_download.store(0, Ordering::Relaxed);
@@ -380,62 +373,16 @@ impl Default for ConnectionTracker {
     }
 }
 
-/// Fill in a connection's display address without anyone waiting for it.
-///
-/// The lookup runs on a thread of its own, so the relay behind it starts
-/// immediately. That ordering is the whole point: on a profile whose
-/// resolver is a remote DoH endpoint, a cold name costs a network round
-/// trip (up to the engine resolver's full budget), and paying it **before**
-/// the tunnel opens puts a DNS latency in front of every HTTPS connection a
-/// browser makes — the browser's `CONNECT` needs no lookup to be useful, so
-/// the lookup must not hold it back. The answer is dropped when the
-/// connection ends first, which costs nothing.
-/// Cap on concurrent display lookups.
-///
-/// The lookup is cosmetic (it fills the connection list's address column), so
-/// a burst of domain connections sheds these instead of spawning one OS
-/// thread per connection.
-const MAX_DISPLAY_LOOKUPS: usize = 32;
-
-/// Display lookups currently in flight.
-static DISPLAY_LOOKUPS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
+/// Compatibility entry point for callers supplying a literal. A remote proxy
+/// may resolve a domain privately, so never ask a local resolver for display.
 pub fn fill_destination_ip_in_background(
     connection: Arc<TrackedConnection>,
     host: String,
-    port: u16,
+    _port: u16,
 ) {
-    struct InFlightGuard;
-
-    impl Drop for InFlightGuard {
-        fn drop(&mut self) {
-            DISPLAY_LOOKUPS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-        }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        connection.set_destination_ip(Some(ip.to_string()));
     }
-
-    if DISPLAY_LOOKUPS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= MAX_DISPLAY_LOOKUPS {
-        DISPLAY_LOOKUPS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-        return;
-    }
-    let guard = InFlightGuard;
-    let _ = std::thread::Builder::new()
-        .name("corduit-display-ip".into())
-        .spawn(move || {
-            let _guard = guard;
-            if let Some(address) = resolve_for_display(&host, port) {
-                connection.set_destination_ip(Some(address));
-            }
-        });
-}
-
-/// A locally resolved display address. A remote proxy may resolve differently.
-/// Use the same DNS policy as the dial path; cosmetic lookups may not bypass it.
-fn resolve_for_display(host: &str, port: u16) -> Option<String> {
-    crate::common::socket::resolve_host(host, port, std::time::Duration::from_secs(3))
-        .ok()
-        .and_then(|addresses| addresses.into_iter().next())
-        .map(|address| address.ip().to_string())
 }
 
 /// Connection handle that auto-untracks when dropped
@@ -520,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn the_background_fill_lands_without_anyone_waiting() {
+    fn display_only_accepts_observed_addresses() {
         let tracker = ConnectionTracker::new();
         let conn = TrackedConnection::new_with_ip(
             "mixed".to_string(),
@@ -534,13 +481,37 @@ mod tests {
             "MATCH".to_string(),
         );
         let tracked = tracker.track(conn);
+        fill_destination_ip_in_background(Arc::clone(&tracked), "localhost".into(), 443);
+        assert_eq!(tracked.destination_ip(), None);
         fill_destination_ip_in_background(Arc::clone(&tracked), "203.0.113.7".to_string(), 443);
-
-        let deadline = Instant::now() + std::time::Duration::from_secs(2);
-        while tracked.destination_ip().is_none() && Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
         assert_eq!(tracked.destination_ip().as_deref(), Some("203.0.113.7"));
+    }
+
+    #[test]
+    fn active_count_includes_real_bursts_but_not_closed_handles() {
+        let tracker = Arc::new(ConnectionTracker::new());
+        let mut handles = Vec::new();
+        for index in 0..4096 {
+            let network = if index % 2 == 0 { "udp" } else { "tcp" };
+            let entry = tracker.track(TrackedConnection::new(
+                "tun".into(),
+                "proxy".into(),
+                "example.test".into(),
+                443,
+                "HTTPS".into(),
+                network.into(),
+                "MATCH".into(),
+                String::new(),
+            ));
+            handles.push(ConnectionHandle::new(tracker.clone(), entry));
+        }
+        assert_eq!(tracker.active_count(), 4096);
+        handles.truncate(7);
+        assert_eq!(tracker.active_count(), tracker.get_all().len());
+        assert_eq!(tracker.active_count(), 7);
+        tracker.close_all();
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.total_count(), 4096);
     }
 
     #[test]

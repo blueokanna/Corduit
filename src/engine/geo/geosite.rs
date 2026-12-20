@@ -239,7 +239,7 @@ fn compile_patterns(
 
 /// A loaded `geosite.dat`.
 pub struct GeoSiteIndex {
-    data: Arc<[u8]>,
+    data: super::file::Bytes,
     tags: Vec<TagMeta>,
     by_name: HashMap<String, u32>,
     compiled: RwLock<HashMap<u32, Arc<CompiledGeoSite>>>,
@@ -299,7 +299,10 @@ impl GeoSiteIndex {
     ///
     /// The file is retained: decoding happens per category, lazily.
     pub fn open(data: Vec<u8>) -> Result<Self> {
-        let data: Arc<[u8]> = Arc::from(data);
+        Self::from_shared(Arc::new(data))
+    }
+
+    pub(super) fn from_shared(data: super::file::Bytes) -> Result<Self> {
         let mut tags = Vec::new();
         let mut by_name = HashMap::new();
 
@@ -507,7 +510,10 @@ mod tests {
 
     #[test]
     fn reads_categories_and_their_domains() {
-        let index = GeoSiteIndex::open(sample()).expect("database");
+        let bytes = sample();
+        let original = bytes.as_ptr();
+        let index = GeoSiteIndex::open(bytes).expect("database");
+        assert_eq!(index.data.as_ptr(), original);
         assert_eq!(index.len(), 2);
         assert!(index.has_tag("netflix"));
         assert!(index.has_tag("NETFLIX"));

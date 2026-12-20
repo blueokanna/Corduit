@@ -1,10 +1,10 @@
 use crate::engine::error::{Error, Result};
-use crate::engine::geo::{DatabaseKind, GeoDatabases};
+use crate::engine::geo::{DatabaseKind, GeoDatabases, file};
 use crate::engine::mmdb::MmdbReader;
 use parking_lot::RwLock;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 static DEFAULT_DATABASE_PATH: RwLock<Option<PathBuf>> = RwLock::new(None);
 static DEFAULT_GEOSITE_PATH: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -128,6 +128,9 @@ impl core::fmt::Debug for CountryCode {
 /// both questions a `GEOIP` / `GEOSITE` rule can ask, because both are answered
 /// from the same family of files.
 pub trait CountryMatcher: Send + Sync {
+    /// Prepare the implicit country lookup used by an empty rule table.
+    fn prepare_fallback(&self) {}
+
     /// Whether `ip` belongs to `country_code`.
     fn matches_country(&self, country_code: &str, ip: IpAddr) -> bool;
 
@@ -177,9 +180,9 @@ impl GeoIpDatabase {
 
     /// Load a database file of any supported kind.
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let data = std::fs::read(path.as_ref())
-            .map_err(|e| Error::config(format!("Failed to read GeoIP database: {e}")))?;
-        Self::load_from_bytes(data)
+        let mut database = Self::new();
+        database.install_file(path)?;
+        Ok(database)
     }
 
     /// Load a database payload of any supported kind.
@@ -196,30 +199,24 @@ impl GeoIpDatabase {
     /// both be installed through this call because the file decides, and a profile
     /// that ships both wants the pair, not a merge.
     pub fn install_file<P: AsRef<Path>>(&mut self, path: P) -> Result<DatabaseKind> {
-        let path = path.as_ref();
-        let data = std::fs::read(path).map_err(|error| {
-            Error::config(format!(
-                "Failed to read Geo database '{}': {error}",
-                path.display()
-            ))
-        })?;
-        self.install_bytes(data)
+        self.install(file::read(path.as_ref())?)
     }
 
     /// Install a payload into this database, replacing the half it belongs to.
     pub fn install_bytes(&mut self, data: Vec<u8>) -> Result<DatabaseKind> {
-        let kind = crate::engine::geo::identify(&data);
+        self.install(Arc::new(data))
+    }
+
+    fn install(&mut self, data: file::Bytes) -> Result<DatabaseKind> {
+        let kind = self.geo.install(Arc::clone(&data))?;
         match kind {
             DatabaseKind::Mmdb => {
-                let reader = MmdbReader::open(data)
+                let reader = MmdbReader::from_shared(data)
                     .map_err(|e| Error::config(format!("Failed to parse Country.mmdb: {e}")))?;
                 self.reader = Some(reader);
                 Ok(kind)
             }
-            DatabaseKind::GeoSite | DatabaseKind::GeoIp => {
-                let installed = self.geo.load_bytes(data)?;
-                Ok(installed)
-            }
+            DatabaseKind::GeoSite | DatabaseKind::GeoIp => Ok(kind),
             DatabaseKind::Unknown => Err(Error::config(
                 "Geo database is in a format this engine does not read: expected Country.mmdb, \
                  geosite.dat or geoip.dat",
@@ -255,8 +252,7 @@ impl GeoIpDatabase {
     /// answers the rest. A profile that ships only `geoip.dat` — the common
     /// community-profile case — therefore works without a MaxMind file at all.
     pub fn matches_country(&self, country_code: &str, ip: IpAddr) -> bool {
-        if country_code.eq_ignore_ascii_case("LAN") || country_code.eq_ignore_ascii_case("PRIVATE")
-        {
+        if local_category(country_code) {
             return is_non_routable(ip);
         }
         if let Some(found) = self.lookup_country(ip) {
@@ -287,14 +283,26 @@ static GEOIP_MISSING_WARNED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub struct GeoIpManager {
-    database: Arc<RwLock<GeoIpDatabase>>,
+    database: Arc<LazyLock<RwLock<GeoIpDatabase>>>,
 }
 
 impl GeoIpManager {
     pub fn new() -> Self {
         Self {
-            database: Arc::new(RwLock::new(GeoIpDatabase::new())),
+            database: Arc::new(LazyLock::new(|| RwLock::new(GeoIpDatabase::new()))),
         }
+    }
+
+    /// Defer discovery until a router or DNS filter needs an external category.
+    pub(crate) fn with_lazy_discovery() -> Self {
+        Self {
+            database: Arc::new(LazyLock::new(Self::discover)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn initialized(&self) -> bool {
+        LazyLock::get(&self.database).is_some()
     }
 
     /// Build a manager from the Geo databases beside the executable.
@@ -302,39 +310,25 @@ impl GeoIpManager {
     /// Candidate files, each loaded independently so a profile may ship any
     /// combination of them:
     ///
-    /// * the path registered through [`set_default_database_path`], otherwise
-    ///   `CORDUIT_GEOIP_DB`, otherwise `Country.mmdb` / `geoip.dat` next to the
+    /// * the path registered through [`set_default_database_path`], then
+    ///   `CORDUIT_GEOIP_DB`, then `Country.mmdb` / `geoip.dat` next to the
     ///   executable;
-    /// * the path registered through [`set_default_geosite_path`], otherwise
-    ///   `CORDUIT_GEOSITE_DB`, otherwise `geosite.dat` next to the executable.
+    /// * the path registered through [`set_default_geosite_path`], then
+    ///   `CORDUIT_GEOSITE_DB`, then `geosite.dat` next to the executable.
     ///
     /// Database discovery is optional. Before activation, the router verifies
     /// each GEOSITE category used by the profile against the loaded index.
     pub fn from_embedded_country_database() -> Self {
+        let manager = Self::with_lazy_discovery();
+        manager.prepare_fallback();
+        manager
+    }
+
+    fn discover() -> RwLock<GeoIpDatabase> {
         let mut database = GeoIpDatabase::new();
         let mut found_any = false;
 
-        for candidate in ip_candidates() {
-            if !candidate.is_file() {
-                continue;
-            }
-            match database.install_file(&candidate) {
-                Ok(kind) => {
-                    found_any = true;
-                    tracing::info!(
-                        "Geo database {} loaded from {}",
-                        kind.as_str(),
-                        candidate.display()
-                    );
-                }
-                Err(error) => tracing::warn!(
-                    "Geo database {} is unreadable: {error}; continuing without it",
-                    candidate.display()
-                ),
-            }
-        }
-
-        for candidate in site_candidates() {
+        for candidate in ip_candidates().into_iter().chain(site_candidates()) {
             if !candidate.is_file() {
                 continue;
             }
@@ -366,9 +360,7 @@ impl GeoIpManager {
             tracing::info!("Geo databases: {}", database.geo().describe());
         }
 
-        Self {
-            database: Arc::new(RwLock::new(database)),
-        }
+        RwLock::new(database)
     }
 
     /// Install a database file, deciding its kind from its content.
@@ -408,6 +400,9 @@ impl GeoIpManager {
 
     /// Whether `ip` belongs to `country_code`.
     pub fn matches_country(&self, country_code: &str, ip: IpAddr) -> bool {
+        if local_category(country_code) {
+            return is_non_routable(ip);
+        }
         self.database.read().matches_country(country_code, ip)
     }
 
@@ -428,9 +423,17 @@ impl GeoIpManager {
     }
 }
 
+fn local_category(code: &str) -> bool {
+    code.eq_ignore_ascii_case("LAN") || code.eq_ignore_ascii_case("PRIVATE")
+}
+
 impl CountryMatcher for GeoIpManager {
+    fn prepare_fallback(&self) {
+        LazyLock::force(&self.database);
+    }
+
     fn validate_geoip(&self, code: &str) -> Result<()> {
-        if code.eq_ignore_ascii_case("LAN") || code.eq_ignore_ascii_case("PRIVATE") {
+        if local_category(code) {
             return Ok(());
         }
         let database = self.database.read();
@@ -558,7 +561,7 @@ pub(crate) fn is_non_routable(ip: IpAddr) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -567,7 +570,11 @@ mod tests {
         let db = GeoIpManager::new();
         db.validate_geoip("lan").unwrap();
         db.validate_geoip("PRIVATE").unwrap();
+        assert!(db.matches_country("private", "192.168.1.1".parse().unwrap()));
+        assert!(!db.matches_country("LAN", "8.8.8.8".parse().unwrap()));
+        assert!(!db.initialized());
         assert!(db.validate_geoip("CN").is_err());
+        assert!(db.initialized());
         assert!(db.validate_geosite("cn").is_err());
     }
 
@@ -683,6 +690,29 @@ mod tests {
     }
 
     #[test]
+    fn reloading_a_file_keeps_active_readers_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("countries.dat");
+        let mut source = geoip_fixture();
+        std::fs::write(&path, &source).unwrap();
+        let old = GeoIpDatabase::load_from_file(&path).unwrap();
+        let mut next = GeoIpDatabase::load_from_file(&path).unwrap();
+        let ip = "36.1.2.3".parse().unwrap();
+        assert!(old.matches_country("CN", ip));
+        let offset = source.windows(2).position(|v| v == b"CN").unwrap();
+        source[offset..offset + 2].copy_from_slice(b"US");
+        std::fs::write(&path, &source).unwrap();
+        next.install_file(&path).unwrap();
+        assert!(next.matches_country("US", ip));
+        assert!(!next.matches_country("CN", ip));
+        std::fs::write(&path, vec![0; source.len()]).unwrap();
+        assert!(next.install_file(&path).is_err());
+        assert!(next.matches_country("US", ip));
+        assert!(old.matches_country("CN", ip));
+        assert!(!old.matches_country("US", ip));
+    }
+
+    #[test]
     fn an_unreadable_payload_is_refused() {
         let mut database = GeoIpDatabase::new();
         assert!(
@@ -740,7 +770,7 @@ mod tests {
         out.extend_from_slice(payload);
     }
 
-    fn geoip_fixture() -> Vec<u8> {
+    pub(crate) fn geoip_fixture() -> Vec<u8> {
         let mut cidr = Vec::new();
         field_bytes(&mut cidr, 1, &[36, 0, 0, 0]);
         field_varint(&mut cidr, 2, 8);
@@ -754,7 +784,7 @@ mod tests {
         out
     }
 
-    fn geosite_fixture() -> Vec<u8> {
+    pub(crate) fn geosite_fixture() -> Vec<u8> {
         let mut domain = Vec::new();
         field_varint(&mut domain, 1, 0);
         field_bytes(&mut domain, 2, b"netflix.com");

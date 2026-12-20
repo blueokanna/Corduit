@@ -417,43 +417,10 @@ impl OutboundProxy for SnellOutbound {
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
-        let url = crate::common::url::Url::parse(test_url)
-            .map_err(|e| Error::config(format!("Invalid test URL: {e}")))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::config("Test URL has no host"))?
-            .to_string();
-        let url_port = url
-            .port()
-            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-        let path = if url.path().is_empty() {
-            "/"
-        } else {
-            url.path()
-        };
-
-        let start = std::time::Instant::now();
-        let mut stream = self.open(
-            &TargetAddr::Domain(host.clone(), url_port),
-            timeout.min(CONNECT_TIMEOUT),
-        )?;
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: Corduit/1.0\r\n\r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| Error::network(format!("Failed to send probe request: {e}")))?;
-
-        let mut first = [0u8; 5];
-        stream
-            .read_exact(&mut first)
-            .map_err(|e| Error::network(format!("Failed to read probe response: {e}")))?;
-        if &first != b"HTTP/" {
-            return Err(Error::protocol(
-                "Snell latency probe did not get an HTTP status line",
-            ));
-        }
-        Ok(start.elapsed())
+        let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
+        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let stream = self.open(&target, probe.remaining()?.min(CONNECT_TIMEOUT))?;
+        probe.finish_stream(probe.bound_stream(Box::new(stream)))
     }
 
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {

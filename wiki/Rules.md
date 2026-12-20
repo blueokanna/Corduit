@@ -2,6 +2,49 @@
 
 引擎按运行模式、目标地址及规则顺序选择出站。规则集提供匹配条件，节点订阅向策略组提供成员。原生配置和 Clash 风格配置的字段映射及离线校验见[配置参考](Configuration.md)。
 
+### 结构化路由动作
+
+Clash `rules` 列表可混用字符串和结构化动作。`match` 只写条件，`action` 选择终止动作。`route` 要求 `outbound` 指向已声明的节点或策略组，`direct` 和 `reject` 分别指向 `DIRECT` 和 `REJECT`，禁止另填目标。逻辑条件最多嵌套 8 层，所有层级都会检查规则集引用。`no-resolve` 为布尔值，仅适用于 IP 地址段、`GEOIP` 和 `RULE-SET`。编译后保留原有顺序和首次匹配语义。
+
+```yaml
+rules:
+  - {match: 'AND,((NETWORK,tcp),(DST-PORT,443))', action: route, outbound: edge}
+  - {match: 'IP-CIDR,192.0.2.0/24', action: reject, no-resolve: true}
+  - MATCH,DIRECT
+```
+
+上例要求声明 `edge`。未知动作、重复目标、未声明的引用及多余字段均使导入失败。
+
+### WebAssembly 路由条件
+
+自 0.4.8 起，`WASM,<模块十六进制>,<出站>` 可直接用于规则表，也可作为 `AND`、`OR`、`NOT` 或结构化动作的条件。原生 JSON 的规则类型为 `wasm`，`payload` 是完整 WebAssembly v1 二进制模块的十六进制编码。模块只判断当前连接是否匹配。出站、优先级和后续处理由规则表决定。
+
+模块只定义一个函数，导出名为 `matches`。参数为 14 个 `i32`，返回一个 `i32`，零表示未命中，非零表示命中。参数索引从 0 开始。
+
+| 索引 | 值 |
+| --- | --- |
+| 0 | IP 协议号，TCP 为 6，UDP 为 17 |
+| 1、2、3 | 目标端口、源端口、入站监听端口 |
+| 4、5 | 目标、源地址族。IPv4 为 4，IPv6 为 6 |
+| 6–9 | 目标地址，按网络字节序分成四个 32 位字 |
+| 10–13 | 源地址，编码与目标地址相同 |
+
+缺失字段填零。IPv4 只使用第一个字，其他三个字为零。条件只读取已有地址，不触发 DNS 查询。以下模块等价于 `local.get 1`、`i32.const 443`、`i32.eq`，只匹配目标端口 443。
+
+```yaml
+rules:
+  - WASM,0061736d01000000011301600e7f7f7f7f7f7f7f7f7f7f7f7f7f7f017f03020100070b01076d61746368657300000a0a010800200141bb03460b,DIRECT
+  - MATCH,REJECT
+```
+
+内核用 Rust 解析并预编译指令，匹配时使用固定大小的栈和独立局部变量。支持 `i32` 常量、局部变量、比较、回绕加减乘、位运算、移位、旋转、位计数、符号扩展、`drop`、`select` 和 `nop`。控制流支持 `block`、`if/else`、`br`、`br_if`、`br_table` 和 `return`。块可以不返回值或返回一个 `i32`。分支只能跳到当前块、外层块或函数的末尾。条件不成立时，`br_if` 保留结果操作数。
+
+`br_table` 将栈顶 `i32` 视为无符号索引，超出范围时选择默认目标。各目标必须具有相同的结果类型。加载时解析所有目标，运行时按索引直接跳转。每个目标（含默认目标）额外占用一个指令名额。该指令无需 WebAssembly 表段。
+
+禁止导入、调用、循环、内存、表段、全局变量、浮点数、除法和取余。`return` 之后的指令也必须通过校验。运行时没有文件、网络或宿主函数接口。
+
+每个模块最多 4,096 字节、1,024 条指令、32 个附加局部变量、64 个操作数和 16 层嵌套块。每份配置累计最多 64 个模块和 16,384 条指令，重复出现的模块分别计数。加载时校验所有分支和嵌套条件。编译失败时保留当前路由表。
+
 ---
 
 ## 1. 三种模式
@@ -54,6 +97,7 @@
 | `geosite` | 分类名，如 `netflix`、`category-ads-all` | 域名属于该 geosite 分类即命中（Geo 数据库，见 2.3 节）。与 `rule-set` **不是同一个命名空间** |
 | `process-path` | 进程全路径 | 全路径（大小写不敏感）精确相等；`process-name` 只认文件名，这个是钉死可执行文件本身 |
 | `network` | `tcp` / `udp` | 连接使用的传输层 |
+| `wasm` | 模块十六进制 | [WebAssembly 路由条件](#webassembly-路由条件)返回非零值时命中 |
 | `in-port` | 入站监听端口 | 端口语法同 `src-port` |
 | `in-type` | `HTTP` / `SOCKS5` | 客户端与之对话的入站协议 |
 | `in-name` | 入站 tag | 连接落在哪个入站上 |
@@ -81,7 +125,7 @@ RecurseX 管理正负缓存和过期应答。路由层不再另存固定时长�
 
 ### 2.3 Geo 数据库：`geosite` / `geoip` / `mmdb`
 
-`geosite` 和 `geoip` 读的不是规则集，而是**数据库**。引擎认三种文件，**按内容判定，从不看文件名**：
+`GEOSITE` 和 `GEOIP` 直接查询数据库。引擎依据文件内容识别以下三种格式。
 
 | 文件 | 格式 | 提供什么 | 实现 |
 |---|---|---|---|
@@ -89,13 +133,14 @@ RecurseX 管理正负缓存和过期应答。路由层不再另存固定时长�
 | `geoip.dat` | v2ray `GeoIPList` protobuf | 国家码 → CIDR | `engine/geo/geoip.rs` |
 | `geosite.dat` | v2ray `GeoSiteList` protobuf | 分类名 → 域名 | `engine/geo/geosite.rs` |
 
-判定顺序：以 `\xab\xcd\xefMaxMind.com` 结尾 → mmdb；外层「字段 1 = 消息」且内层「字段 1 = 字符串、字段 2 = 消息」→ geosite / geoip；两者都不是 → 拒绝加载并说明。一个叫 `geosite.dat` 的 mmdb 会按 mmdb 加载，反过来也一样：社区分发的文件名从来不可靠。
+内核先在末尾 128 KiB 中查找 `\xab\xcd\xefMaxMind.com`，从最后一个标记之后读取 MMDB 元数据。找不到标记时，内核检查 protobuf 条目中的域名和地址字段来区分两种 `.dat` 格式。无法识别或解码的输入会返回错误。
 
-**去哪找**（每个候选独立加载，装哪个算哪个）：
+[文件读取器](../src/engine/geo/file.rs)接受最大 512 MiB 的普通文件。路由器与 DNS 解析器可共享同一路径的原始字节，各自持有独立索引。重新打开同样长度的文件时，读取器以 32 KiB 为单位逐字节比较内容。遇到差异就创建新副本，读取过程中检测到长度变化则报错。进程只记录三个路径的弱引用，最后一个读者退出后即可释放对应的文件内容。
 
-1. 代码注册的路径 —— `set_default_database_path()`、`set_default_geosite_path()`；
-2. 环境变量 —— `CORDUIT_GEOIP_DB`、`CORDUIT_GEOSITE_DB`；
-3. 可执行文件同目录 —— `Country.mmdb`、`geoip.dat`、`geosite.dat`。
+默认发现按以下顺序独立检查每个候选文件。同种格式后加载成功的文件会替换前一个。
+
+1. 依次检查 `set_default_database_path()` 注册的路径、`CORDUIT_GEOIP_DB` 和可执行文件同目录的 `Country.mmdb`、`geoip.dat`。
+2. 再检查 `set_default_geosite_path()` 注册的路径、`CORDUIT_GEOSITE_DB` 和可执行文件同目录的 `geosite.dat`。
 
 离线导入只校验规则语法与引用。使用内置 Geo 管理器时，启动与重载会递归检查 `AND`、`OR`、`NOT` 内的 `GEOSITE` 和 `GEOIP` 规则。引用的 `GEOSITE` 分类缺失、为空、无法解码或存在被拒绝的条目，都会导致配置校验失败。重载失败时保留原路由表。同名 `rule-provider` 不能满足 `GEOSITE` 依赖，引用自定义规则集应使用 `RULE-SET`。
 
@@ -107,7 +152,7 @@ RecurseX 管理正负缓存和过期应答。路由层不再另存固定时长�
 2. `Country.mmdb` 里**有**该地址的记录 —— 以它为准；
 3. 否则查 `geoip.dat` 的对应国家码。
 
-只装 `geoip.dat` 的社区系 profile 因此不需要 mmdb；只装 mmdb 的 sing-box 系 profile 也照旧工作。
+配置可以只使用其中一种地址数据库。启用备用 DNS 和 `fallback-filter.geoip` 后，内核会先检查指定国家代码是否有可用的地址数据源。只有 `geosite.dat`，或只有不含该分类的 `geoip.dat` 时，内核会记录警告并停用这项国家过滤。特殊地址、显式 CIDR 和域名过滤仍然有效。
 
 ### geosite-providers
 
@@ -144,12 +189,13 @@ Corduit 对 `GEOSITE` 条目的匹配方式如下。
 
 ### 2.4 大陆自动直连兜底
 
-`rule` 模式下规则表为空时，以下两种情况直接走 `direct`：
+`rule` 模式下，规则表为空时，满足以下任一条件的请求走 `direct`。
 
-- 域名以 `.cn` 结尾（含裸 `cn`，大小写不敏感，忽略末尾点）；
-- 解析出的目标 IP **不可全球路由**，或 GeoIP 判定为 CN。「不可全球路由」用的是 DNS 反污染闸门那张 [IANA 特殊用途表](Configuration)（含多播、保留段、benchmark、`::ffff:0:0/96`、Teredo/6to4/ORCHID 等）——与 GEOIP 的 `LAN`/`PRIVATE` 伪国家码共用同一份判定，全仓库只有一张表。
+- 目标为本地地址或本地主机名。
+- 域名为 `cn` 或以 `.cn` 结尾，忽略大小写和末尾的点。
+- 目标地址中至少有一个不可全球路由，或 GeoIP 将其判定为 CN。地址分类与 DNS 防污染检查共用[特殊用途地址表](../src/dns/bogon.rs)。
 
-**只要规则表非空，这段兜底就被跳过**，一切由你的规则说了算。想要「国内直连、其余走代理」的效果，参考第 5 节把 `cncidr` 等规则集挂进来即可，不必依赖兜底。
+**规则表非空时跳过此逻辑。** 如需国内直连、其余走代理，请按第 5 节配置 `cncidr` 等规则集和最终出口。
 
 ---
 
@@ -162,6 +208,8 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 ## 4. Provider：把外部规则和节点拉进来
 
 ### 4.1 rule-provider（规则集）
+
+纯文本、YAML `payload` 和 JSON `payload` 共用相同的规则校验和索引构建流程。精确域名与后缀直接写入压缩构建器，IP 范围排序合并后用于匹配。更新在构建和校验完成后替换整个索引。加载和匹配的基准分别记录。 [文本规则集加载](Performance.md#文本规则集加载)
 
 配置 JSON 顶层的 `rule_providers` 数组（与 `rules`/`outbounds` 平级，引擎启动或重载时读取）：
 
@@ -203,7 +251,7 @@ Classical 仍不支持 `GEOSITE`、`GEOIP`、`SRC-GEOIP`、`IP-ASN`、`SRC-IP-AS
 
 裸域名现在按 Mihomo 语义精确匹配。需要原来的后缀匹配时，将 `example.com` 改成 `+.example.com`。
 
-规则集按文件内容自动识别。sing-box 源格式 JSON（`{"version":5,"rules":[...]}`）、SRS 二进制格式（均支持版本 1–5）以及 Mihomo MRS 二进制 v1 的 `domain` 和 `ipcidr` 规则都由内容本身决定匹配条件。
+省略 `format` 时按内容识别 sing-box 源格式 JSON、SRS 二进制（均支持版本 1–5）及 Mihomo MRS v1。显式 `format` 固定解码器，接受 `srs`、`binary`（SRS 别名）、`mrs`、`text` 和 `txt`。显式 SRS 未指定 `behavior` 时按 `classical` 处理。
 
 sing-box 规则支持域名、源/目标 CIDR、源/目标端口及范围、TCP/UDP、进程名称、进程路径及路径正则，以及 `and`、`or` 和 `invert`。DNS 查询类型、Android 软件包、Wi-Fi、网络接口及 AdGuard 条件会被拒绝。Mihomo classical 支持表中列出的规则类型。MRS 会验证帧中声明的 Zstandard 校验和，携带非零字典 ID 的帧会被拒绝。两种格式均通过 Corduit 的 `file` / `http` provider 加载。
 
@@ -269,24 +317,28 @@ HTTP 规则集按名称、`behavior` 和完整 URL 计算 SHA-256，字段间用
 
 ### 4.4 二进制与数据库载荷（`.srs` / `.mrs` / `.dat` / `.mmdb`）
 
-rule-provider 的载荷**按内容判格式**（`ruleset::detect`）：扩展名和 `Content-Type` 都可伪造或配错，magic 不会。
+`ruleset::detect` 根据文件内容选择解码器，随后由解码器校验结构。显式声明的格式必须与检测结果相符。
 
 | 载荷内容 | 结果 |
 |---|---|
 | 逐行文本、含 `payload` 数组的 YAML 或 JSON 对象 | 按 `behavior` 解析（见 4.1 节） |
-| sing-box 二进制规则集（文件以 `SRS` 开头） | **完整解码**，见下 |
-| 另一族二进制规则集（文件是 zstd 帧，帧内 `MRS` + 版本） | **完整解码**，见下 |
-| `geosite.dat` / `geoip.dat` | 拒绝：那是数据库不是规则集，报错指路到 `GEOSITE,<分类>` / `GEOIP,<国家>` |
-| `Country.mmdb` | 同上，指路到 Geo 数据库 |
+| sing-box 二进制规则集（文件以 `SRS` 开头） | 加载下列受支持的条件，遇到未知条件则拒绝整份文件 |
+| Mihomo 二进制规则集（zstd 帧内含 `MRS` 和版本） | 读取域名集或地址集 |
+| `geosite.dat` / `geoip.dat` | 提示改用 Geo 数据库和 `GEOSITE,<分类>` / `GEOIP,<国家>` |
+| `Country.mmdb` | 在末尾 128 KiB 内识别元数据标记，提示改用 Geo 数据库 |
 
 #### `.srs`（版本 1–5）
 
-解码后变成与文本规则集同一套可执行规则（`ruleset::HeadlessRule`），因此不需要 `behavior`：
+解码后使用与 sing-box JSON 相同的 `ruleset::HeadlessRule`。复合条件使用 `behavior: classical`。
 
-- 支持：`network`、`domain`（精确 / 后缀 / 正则混在一个压缩域集里）、`domain_keyword`、`domain_regex`、`source_ip_cidr`、`ip_cidr`、`port`、`port_range`、`source_port`、`source_port_range`、`process_name`、`process_path`、`process_path_regex`、`and` / `or` 逻辑组合、`invert` 取反。
-- 语义：同一条规则内的多个条件是 **AND**，同一规则集里的多条规则是 **OR**——与 sing-box 一致。
-- **解不了的条件拒绝整份规则集**，绝不静默丢条件：`query_type`、`package_name`、`package_name_regex`、`wifi_ssid`、`wifi_bssid`、`adguard_domain`、`network_type`、`network_is_expensive`、`network_is_constrained`、`network_interface_address`、`default_interface_address`。把「只对 Wi-Fi 生效」降级成「永远生效」，是替操作员做决定；错误的路由比加载失败难发现得多。报错会点名条件，方便你换一份导出。
-- 容错与上限：zlib 解压 64 MiB 上限（防解压炸弹）；每个 count / 长度字段先与剩余字节比对再分配；逻辑嵌套上限 100 层；截断的文件是**错误**，不是「短一点但能用」。
+- 精确域名与后缀共用压缩索引。`domain_keyword` 和 `domain_regex` 分别匹配子串与正则表达式。目标域名条件和 `ip_cidr` 命中任意一个即可。`domain_suffix` 的 `example.org` 包含根域，`.example.org` 只匹配子域。
+- `network`、`source_ip_cidr`、源端口、目标端口及进程条件按组同时满足。同一方向的单个端口和区间可任选其一。进程支持 `process_name`、`process_path`、`process_path_regex`。顶层规则之间取并集，逻辑规则支持 `and`、`or` 及 `invert`。
+- 缺少运行时数据的条件会使整份文件加载失败。错误会标出 `query_type`、`package_name`、`package_name_regex`、`wifi_ssid`、`wifi_bssid`、`adguard_domain`、`network_type`、`network_is_expensive`、`network_is_constrained`、`network_interface_address` 或 `default_interface_address`。
+- zlib 解压结果最多 64 MiB，逻辑嵌套最多 100 层。条目总预算为 2,097,152，正则表达式最多 4,096 个，域名关键词最多 65,536 个。解码器在读取列表元素前检查数量，每个展开的端口区间单独计数。空条件列表、重复条件、截断和尾随数据均会报错。
+
+2026-12-20 用 sing-box 1.14.10 的 `rule-set compile` 生成二进制文件，按实际文件头核对版本。v1、v2 各 16 个域名与双栈地址样本中，显式 SRS、自动检测、JSON 源文件与 `rule-set match -f binary` 的结果一致。另用 v3 的 `network_type`、v4 的 `default_interface_address` 和 v5 的 `package_name_regex` 验证更新失败后保留旧索引，新文件中的其他规则也不会生效。
+
+将 `CORDUIT_SING_BOX` 指向 sing-box 可执行文件，运行 `cargo test --locked --test srs_interop -- --ignored` 可复测。[对照测试](../tests/srs_interop.rs)仅在显式执行时启动外部工具。
 
 #### `.mrs`（容器版本 1）
 
@@ -309,7 +361,7 @@ payload         域集 / 地址集
 
 边界与拒绝：容器版本不是 1、behavior 不是 0/1、inner magic 缺失、count 为 0、计数与实际字节矛盾、zstd 解压超过 64 MiB —— 一律报错并点名，不会退化成「空规则集」。behavior 的 `classical` 在该格式里没有二进制编码，报错会直接说「behavior 2」。
 
-> 有两点刻意的差异：`behavior` 只描述**文本**怎么读，二进制载荷自带类型，两者不一致时以载荷为准（并记一条 debug），不会像上游那样直接拒绝整份文件；`.srs` 与 `.mrs` 的域集都按文件里的编码原样求值，不互相改写。
+> 自动检测时以二进制文件中的条件为准。显式指定二进制格式时，`domain` 或 `ipcidr` 仅接受对应的单一条件，拒绝反选、逻辑组合和类型不符的规则。复合 SRS 使用 `classical`。刷新失败保留上次成功加载的索引。SRS 与 MRS 的域名集合各自按原编码求值。
 
 > **无 C 依赖**：`.mrs` 的 zstd 解压在仓库内实现（`ruleset::zstd`，纯 Rust、无 `unsafe`），因此两种二进制规则集都不需要 C 工具链。解码器的正确性由 `tests/data/zstd` 下参考编码器产出的固定向量逐字节验证：空帧、单字节、短文本、RLE、不可压缩数据、规则集形态文档、以及跨 128 KiB 块边界的多块输入。
 
@@ -372,10 +424,11 @@ payload         域集 / 地址集
 
 ## 7. 策略组：选择、健康检查与防抖
 
-严格配置导入支持以下四类策略组。
+严格配置导入支持以下五类策略组。`selector` 保存用户选择，`relay` 固定使用全部成员。
 
 | 组类型 | 每次选谁 | 关键选项 |
 |---|---|---|
+| `relay` | 按列表顺序逐跳完成 TCP 握手，测速覆盖整条链 | 2 至 8 个不同的静态节点，支持 SOCKS5、SOCKS4a、HTTP CONNECT 和无插件的 Shadowsocks 2017 AEAD。HTTPS 代理、NaiveProxy 和 WireGuard 限首跳。WireGuard 后一跳须使用同族单播 IP |
 | `selector` | 用户手选的那个（没有则第一个成员）；健康状态只上报不干预 | — |
 | `url-test` | 实测延迟最低的可用成员，带 **tolerance 防抖** | `url`（默认 `http://www.gstatic.com/generate_204`）、`interval`（秒）、`timeout`（毫秒）、`tolerance`（毫秒，默认 **50**） |
 | `fallback` | 按配置顺序第一个可用成员 | `url`、`interval`、`timeout` |
@@ -408,5 +461,5 @@ payload         域集 / 地址集
 | Mihomo `SUB-RULE` | **未实现**，`type` 会被当成未知规则类型拒绝 | 依赖 `sub-rules:` 段的 profile 不能直接搬 | 把子规则展开成独立的 `rule-provider` + `rule-set` 规则（语义等价，只是不共享命名空间） |
 | TCP 域名探测 | 在 150 毫秒内检查最多 16 KiB 的 TLS ClientHello 或 HTTP 请求头 | 真实 IP 保留拨号地址。可分配 Fake-IP 缺少映射时，提取非本地域名并保留原端口，失败则重置连接 | 加密的内层名称及 UDP 依赖 DNS 映射或 IP 规则 |
 | `DOMAIN-KEYWORD` 规模 | 逐条子串扫描，O(关键词数) | 上千条关键词的集合会拖慢每条连接 | 先用精确/后缀表达，关键词只留少量；或用 `domain-regex` 合成一条（正则内部是自动机） |
-| `relay` 组 | 严格导入时拒绝 | 不支持多跳链式转发 | 需要单跳选择时可使用 `selector` 或 `url-test` |
+| `relay` 组 | 检查顺序、成员和协议 | TCP 链式转发，任一跳失败即终止 | 禁止嵌套组、重复成员、动态订阅和手动选跳 |
 | `IP-ASN` / `IP-SUFFIX` / `UID` / `DSCP` / `REMATCH-NAME` | 未实现（Mihomo 的规则类型） | 这些 `type` 会被拒绝 | 无等价物；不要把它们写进 profile |

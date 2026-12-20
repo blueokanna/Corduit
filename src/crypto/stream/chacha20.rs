@@ -25,6 +25,21 @@ impl ChaCha20 {
         Self::with_rounds(key, nonce, counter, 20)
     }
 
+    /// HChaCha20 subkey for the XChaCha20-Poly1305 WireGuard cookie reply.
+    #[cfg(feature = "wireguard")]
+    pub(crate) fn hchacha20(key: &[u8; 32], input: &[u8; 16]) -> [u8; 32] {
+        let mut words = Self::new(key, input[4..].try_into().unwrap(), load_u32_le(input)).state;
+        permute(&mut words, 20);
+        let mut out = [0; 32];
+        for (dst, word) in out
+            .chunks_exact_mut(4)
+            .zip(words[..4].iter().chain(&words[12..]))
+        {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
     /// ChaCha with a custom number of double rounds (8, 12 or 20).
     pub fn with_rounds(key: &[u8; 32], nonce: &[u8; 12], counter: u32, rounds: u32) -> Self {
         let mut state = [0u32; 16];
@@ -124,21 +139,26 @@ impl ChaCha20 {
 /// get the round order wrong.
 fn core_block(state: &[u32; 16], rounds: u32, out: &mut [u8; 64]) {
     let mut x = *state;
-    for _ in 0..rounds / 2 {
-        // column rounds
-        qr(&mut x, 0, 4, 8, 12);
-        qr(&mut x, 1, 5, 9, 13);
-        qr(&mut x, 2, 6, 10, 14);
-        qr(&mut x, 3, 7, 11, 15);
-        // diagonal rounds
-        qr(&mut x, 0, 5, 10, 15);
-        qr(&mut x, 1, 6, 11, 12);
-        qr(&mut x, 2, 7, 8, 13);
-        qr(&mut x, 3, 4, 9, 14);
-    }
+    permute(&mut x, rounds);
     for i in 0..16 {
         let v = x[i].wrapping_add(state[i]);
         out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+#[inline]
+fn permute(x: &mut [u32; 16], rounds: u32) {
+    for _ in 0..rounds / 2 {
+        // column rounds
+        qr(x, 0, 4, 8, 12);
+        qr(x, 1, 5, 9, 13);
+        qr(x, 2, 6, 10, 14);
+        qr(x, 3, 7, 11, 15);
+        // diagonal rounds
+        qr(x, 0, 5, 10, 15);
+        qr(x, 1, 6, 11, 12);
+        qr(x, 2, 7, 8, 13);
+        qr(x, 3, 4, 9, 14);
     }
 }
 

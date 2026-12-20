@@ -1,7 +1,7 @@
 use super::udp_sessions::SessionSink;
 use super::udp_sessions::UdpSessions;
 use crate::common::stream::BoxStream;
-use crate::crypto::aead::{Aead, Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
+use crate::crypto::aead::{Aead, AeadInPlace, Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
 use crate::crypto::digest::Digest;
 use crate::crypto::hash::{Md5, Sha1};
 use crate::crypto::kdf::Hkdf;
@@ -39,6 +39,10 @@ pub struct ShadowsocksOutbound {
 }
 
 impl OutboundProxy for ShadowsocksOutbound {
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        Self::supports_hop(&self.config).then_some(super::TcpHop::Shadowsocks(self))
+    }
+
     fn connect(&self) -> Result<()> {
         let _stream =
             crate::common::socket::connect_host(&self.server, self.port, Duration::from_secs(30))
@@ -109,7 +113,7 @@ impl OutboundProxy for ShadowsocksOutbound {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
         let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
         let transport = self.connect_transport(probe.remaining()?)?;
-        let stream = self.handshake_stream(probe.bound_stream(transport), &target)?;
+        let stream = self.handshake_stream(probe.bound_stream(transport), &target, None)?;
         probe.finish_stream(Box::new(stream))
     }
 
@@ -124,13 +128,45 @@ impl OutboundProxy for ShadowsocksOutbound {
         connection: Option<std::sync::Arc<crate::engine::connection_tracker::TrackedConnection>>,
     ) -> Result<()> {
         let transport = self.connect_transport(Duration::from_secs(30))?;
-        let ss_stream = self.handshake_stream(transport, &target)?;
+        let ss_stream = self.handshake_stream(transport, &target, None)?;
 
         relay_streams!(inbound, ss_stream, connection)
     }
 }
 
 impl ShadowsocksOutbound {
+    // A SIP003 plugin owns its dial. A chain must use the supplied stream
+    // exactly as negotiated by the preceding hop.
+    pub(super) fn supports_hop(config: &OutboundConfig) -> bool {
+        let options = &config.options;
+        options
+            .keys()
+            .all(|k| matches!(k.as_str(), "cipher" | "method" | "password" | "udp"))
+            && options
+                .get("password")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| !v.is_empty())
+            && options.get("udp").is_none_or(|v| v.as_bool().is_some())
+            && !(options.contains_key("cipher") && options.contains_key("method"))
+            && options
+                .get("cipher")
+                .or_else(|| options.get("method"))
+                .is_none_or(|v| v.as_str().is_some_and(|s| CipherSpec::new(s).is_ok()))
+    }
+
+    pub(super) fn tunnel_over(
+        &self,
+        transport: BoxStream,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        Ok(Box::new(self.handshake_stream(
+            transport,
+            target,
+            Some(end),
+        )?))
+    }
+
     fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
         let transport = self.plugin.wrap(&self.server, self.port, timeout)?;
         transport.set_read_timeout(Some(timeout))?;
@@ -142,6 +178,7 @@ impl ShadowsocksOutbound {
         &self,
         mut transport: BoxStream,
         target: &TargetAddr,
+        deadline: Option<Instant>,
     ) -> Result<ShadowsocksStream> {
         let spec = CipherSpec::new(&self.cipher)?;
         let mut salt = vec![0; spec.salt_len];
@@ -150,15 +187,21 @@ impl ShadowsocksOutbound {
         let key = derive_subkey_for_cipher(&self.password, &salt, &spec)?;
         let mut enc = AeadCipher::new(spec, key);
         let mut hello = salt;
-        send_encrypted_chunk(&mut hello, &mut enc, &self.build_address_header(target)?)?;
-        transport.write_all(&hello)?;
-        transport.flush()?;
-        Ok(ShadowsocksStream::new(
-            transport,
-            enc,
-            spec,
-            self.password.clone(),
-        ))
+        append_chunk(&mut hello, &mut enc, &self.build_address_header(target)?)?;
+        if let Some(end) = deadline {
+            let mut io = super::chain::Handshake {
+                io: &mut *transport,
+                end,
+            };
+            io.write_all(&hello)?;
+            io.flush()?;
+        } else {
+            transport.write_all(&hello)?;
+            transport.flush()?;
+        }
+        let stream = ShadowsocksStream::new(transport, enc, spec, self.password.clone());
+        stream.handshake_end.set(deadline);
+        Ok(stream)
     }
 
     pub fn new(config: OutboundConfig) -> Result<Self> {
@@ -510,18 +553,20 @@ fn decrypt_udp_datagram(
 /// server salt once and then decrypt chunk-by-chunk. Read/write timeouts
 /// surface as `WouldBlock`/`TimedOut` and are treated as idle by the relay.
 struct ShadowsocksStream {
-    inner: parking_lot::Mutex<BoxStream>,
+    inner: BoxStream,
+    handshake_end: std::cell::Cell<Option<Instant>>,
     enc: AeadCipher,
     dec: Option<AeadCipher>,
     password: String,
     cipher_spec: CipherSpec,
-    read_buffer: Vec<u8>,
-    read_pos: usize,
+    // Only authenticated bytes of `wire` are visible to the caller.
+    ready: std::ops::Range<usize>,
     eof: bool,
     stage: SsReadStage,
     wire: Vec<u8>,
     filled: usize,
-    failed: bool,
+    read_failed: bool,
+    write_failed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -534,18 +579,19 @@ enum SsReadStage {
 impl ShadowsocksStream {
     fn new(inner: BoxStream, enc: AeadCipher, cipher_spec: CipherSpec, password: String) -> Self {
         Self {
-            inner: parking_lot::Mutex::new(inner),
+            inner,
+            handshake_end: std::cell::Cell::new(None),
             enc,
             dec: None,
             password,
             cipher_spec,
-            read_buffer: Vec::new(),
-            read_pos: 0,
+            ready: 0..0,
             eof: false,
             stage: SsReadStage::Salt,
             wire: vec![0; cipher_spec.salt_len],
             filled: 0,
-            failed: false,
+            read_failed: false,
+            write_failed: false,
         }
     }
 
@@ -557,12 +603,17 @@ impl ShadowsocksStream {
 
     // Persist every framing byte and nonce across the relay's short read polls.
     // EOF is clean only between records, never inside a salt, length or tag.
-    fn read_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+    fn read_chunk(&mut self) -> std::io::Result<Option<usize>> {
         loop {
             {
-                let mut inner = self.inner.lock();
                 while self.filled < self.wire.len() {
-                    match inner.read(&mut self.wire[self.filled..]) {
+                    // Reading one inner handshake byte can require a salt,
+                    // a length and a fragmented authenticated record.
+                    if let Some(end) = self.handshake_end.get() {
+                        self.inner
+                            .set_read_timeout(Some(super::chain::left(end)?))?;
+                    }
+                    match self.inner.read(&mut self.wire[self.filled..]) {
                         Ok(0) if self.stage == SsReadStage::Length && self.filled == 0 => {
                             return Ok(None);
                         }
@@ -601,22 +652,20 @@ impl ShadowsocksStream {
                     self.dec = Some(AeadCipher::new(self.cipher_spec, key));
                     self.next_stage(SsReadStage::Length, 2 + self.cipher_spec.tag_len);
                 }
-                SsReadStage::Length => {
-                    let length = self
-                        .dec
+                SsReadStage::Length | SsReadStage::Payload => {
+                    let size = self.wire.len() - self.cipher_spec.tag_len;
+                    let (data, tag) = self.wire.split_at_mut(size);
+                    self.dec
                         .as_mut()
                         .expect("salt initialized cipher")
-                        .decrypt(&self.wire)
+                        .decrypt_record(data, tag)
                         .map_err(|error| {
                             std::io::Error::new(ErrorKind::InvalidData, error.to_string())
                         })?;
-                    if length.len() != 2 {
-                        return Err(std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "invalid Shadowsocks length",
-                        ));
+                    if self.stage == SsReadStage::Payload {
+                        return Ok(Some(size));
                     }
-                    let size = u16::from_be_bytes([length[0], length[1]]) as usize;
+                    let size = u16::from_be_bytes([data[0], data[1]]) as usize;
                     if size > 0x3fff {
                         return Err(std::io::Error::new(
                             ErrorKind::InvalidData,
@@ -624,18 +673,6 @@ impl ShadowsocksStream {
                         ));
                     }
                     self.next_stage(SsReadStage::Payload, size + self.cipher_spec.tag_len);
-                }
-                SsReadStage::Payload => {
-                    let data = self
-                        .dec
-                        .as_mut()
-                        .expect("salt initialized cipher")
-                        .decrypt(&self.wire)
-                        .map_err(|error| {
-                            std::io::Error::new(ErrorKind::InvalidData, error.to_string())
-                        })?;
-                    self.next_stage(SsReadStage::Length, 2 + self.cipher_spec.tag_len);
-                    return Ok(Some(data));
                 }
             }
         }
@@ -647,43 +684,38 @@ impl std::io::Read for ShadowsocksStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.failed {
+        if self.read_failed {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,
                 "Shadowsocks reader already failed",
             ));
         }
         loop {
-            if self.read_pos < self.read_buffer.len() {
-                let n = (self.read_buffer.len() - self.read_pos).min(buf.len());
-                buf[..n].copy_from_slice(&self.read_buffer[self.read_pos..self.read_pos + n]);
-                self.read_pos += n;
-                if self.read_pos >= self.read_buffer.len() {
-                    self.read_buffer.clear();
-                    self.read_pos = 0;
-                }
-                return Ok(n);
-            }
             if self.eof {
                 return Ok(0);
             }
-            let chunk = match self.read_chunk() {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    self.failed =
-                        !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
-                    return Err(error);
+            if self.ready.is_empty() {
+                match self.read_chunk() {
+                    Ok(Some(size)) => self.ready = 0..size,
+                    Ok(None) => {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    Err(error) => {
+                        self.read_failed =
+                            !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+                        return Err(error);
+                    }
                 }
-            };
-            match chunk {
-                Some(c) => {
-                    self.read_buffer = c;
-                    self.read_pos = 0;
-                }
-                None => {
-                    self.eof = true;
-                    return Ok(0);
-                }
+            }
+            let n = self.ready.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.wire[self.ready.start..self.ready.start + n]);
+            self.ready.start += n;
+            if self.ready.is_empty() {
+                self.next_stage(SsReadStage::Length, 2 + self.cipher_spec.tag_len);
+            }
+            if n != 0 {
+                return Ok(n);
             }
         }
     }
@@ -691,37 +723,66 @@ impl std::io::Read for ShadowsocksStream {
 
 impl std::io::Write for ShadowsocksStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut inner = self.inner.lock();
-        for chunk in buf.chunks(0x3fff) {
-            send_encrypted_chunk(&mut *inner, &mut self.enc, chunk)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if buf.is_empty() {
+            return Ok(0);
         }
-        Ok(buf.len())
+        if self.write_failed {
+            return Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "Shadowsocks writer already failed",
+            ));
+        }
+        // Report progress one complete record at a time. Once a nonce has
+        // been consumed a partial wire write must terminate this direction.
+        let chunk = &buf[..buf.len().min(0x3fff)];
+        let mut frame = Vec::with_capacity(chunk.len() + 34);
+        self.write_failed = true;
+        append_chunk(&mut frame, &mut self.enc, chunk)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if let Some(end) = self.handshake_end.get() {
+            super::chain::Handshake {
+                io: &mut *self.inner,
+                end,
+            }
+            .write_all(&frame)?;
+        } else {
+            self.inner.write_all(&frame)?;
+        }
+        self.write_failed = false;
+        Ok(chunk.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.lock().flush()
+        self.inner.flush()
     }
 }
 
 impl crate::common::stream::SyncStream for ShadowsocksStream {
+    fn finish_write(&mut self) -> std::io::Result<()> {
+        self.inner.finish_write()
+    }
+
     /// Tolerant half-close: the inner stream may be a TLS session whose own
     /// hook closes the socket, and macOS reports a repeated `shutdown(Write)`
     /// as `ENOTCONN` — neither leaves the write half usable.
     fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
-        crate::common::stream::shutdown_lenient(&*self.inner.lock(), how)
+        crate::common::stream::shutdown_lenient(&*self.inner, how)
     }
 
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        self.inner.lock().peer_addr()
+        self.inner.peer_addr()
     }
 
     fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
-        self.inner.lock().set_read_timeout(timeout)
+        // The chain clears transport timeouts when every hop has finished.
+        if timeout.is_none() {
+            self.handshake_end.set(None);
+        }
+        self.inner.set_read_timeout(timeout)
     }
 
     fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
-        self.inner.lock().set_write_timeout(timeout)
+        self.inner.set_write_timeout(timeout)
     }
 }
 
@@ -854,56 +915,59 @@ impl AeadCipher {
         nonce
     }
 
-    fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = self.next_nonce();
+    fn cipher(&self) -> &dyn AeadInPlace {
         match &self.inner {
-            AeadCipherInner::Aes256Gcm(cipher) => cipher
-                .encrypt(&nonce, plaintext, &[])
-                .map_err(|e| Error::protocol(format!("AEAD encrypt failed: {:?}", e))),
-            AeadCipherInner::Aes128Gcm(cipher) => cipher
-                .encrypt(&nonce, plaintext, &[])
-                .map_err(|e| Error::protocol(format!("AEAD encrypt failed: {:?}", e))),
-            AeadCipherInner::ChaCha20Poly1305(cipher) => cipher
-                .encrypt(&nonce, plaintext, &[])
-                .map_err(|e| Error::protocol(format!("AEAD encrypt failed: {:?}", e))),
+            AeadCipherInner::Aes256Gcm(cipher) => cipher,
+            AeadCipherInner::Aes128Gcm(cipher) => cipher,
+            AeadCipherInner::ChaCha20Poly1305(cipher) => cipher,
         }
     }
 
-    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+    fn append_encrypted(&mut self, out: &mut Vec<u8>, plaintext: &[u8]) -> Result<()> {
         let nonce = self.next_nonce();
-        match &self.inner {
-            AeadCipherInner::Aes256Gcm(cipher) => cipher
-                .decrypt(&nonce, ciphertext, &[])
-                .map_err(|e| Error::protocol(format!("AEAD decrypt failed: {:?}", e))),
-            AeadCipherInner::Aes128Gcm(cipher) => cipher
-                .decrypt(&nonce, ciphertext, &[])
-                .map_err(|e| Error::protocol(format!("AEAD decrypt failed: {:?}", e))),
-            AeadCipherInner::ChaCha20Poly1305(cipher) => cipher
-                .decrypt(&nonce, ciphertext, &[])
-                .map_err(|e| Error::protocol(format!("AEAD decrypt failed: {:?}", e))),
-        }
+        let start = out.len();
+        out.extend_from_slice(plaintext);
+        let mut tag = [0; 16];
+        self.cipher()
+            .encrypt_in_place_detached(&nonce, &[], &mut out[start..], &mut tag)
+            .map_err(|e| Error::protocol(format!("AEAD encrypt failed: {e:?}")))?;
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(plaintext.len() + 16);
+        self.append_encrypted(&mut out, plaintext)?;
+        Ok(out)
+    }
+
+    fn decrypt_record(&mut self, data: &mut [u8], tag: &[u8]) -> Result<()> {
+        let nonce = self.next_nonce();
+        self.cipher()
+            .decrypt_in_place_detached(&nonce, &[], data, tag)
+            .map_err(|e| Error::protocol(format!("AEAD decrypt failed: {e:?}")))
+    }
+
+    #[cfg(test)]
+    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let (data, tag) = ciphertext.split_at(ciphertext.len().saturating_sub(16));
+        let mut data = data.to_vec();
+        self.decrypt_record(&mut data, tag)?;
+        Ok(data)
     }
 }
 
-fn send_encrypted_chunk<W: Write>(writer: &mut W, enc: &mut AeadCipher, data: &[u8]) -> Result<()> {
+fn append_chunk(out: &mut Vec<u8>, enc: &mut AeadCipher, data: &[u8]) -> Result<()> {
     let len = data.len();
     if len > 0x3fff {
         return Err(Error::protocol("Shadowsocks chunk too large (>16KB)"));
     }
 
-    let len_bytes = (len as u16).to_be_bytes();
-    let enc_len = enc.encrypt(&len_bytes)?;
-    writer
-        .write_all(&enc_len)
-        .map_err(|e| Error::network(format!("Failed to send SS length: {}", e)))?;
-
+    out.reserve(len + 34);
+    enc.append_encrypted(out, &(len as u16).to_be_bytes())?;
     // An empty payload still has an authentication tag and consumes a nonce.
-    let enc_data = enc.encrypt(data)?;
-    writer
-        .write_all(&enc_data)
-        .map_err(|e| Error::network(format!("Failed to send SS data: {}", e)))?;
-
-    Ok(())
+    enc.append_encrypted(out, data)
 }
 
 /// Encrypt UDP payload (single-shot, not chunked like TCP)
@@ -1069,6 +1133,158 @@ mod tests {
     }
 
     #[test]
+    fn shadowsocks_entry_carries_connect_and_preserves_the_exit_greeting() {
+        use crate::engine::outbound::{HttpOutbound, ProxyRegistry, chain};
+        let (entry, listener) = loopback_outbound("aes-256-gcm");
+        let exit = HttpOutbound::new(OutboundConfig {
+            tag: "exit".into(),
+            outbound_type: crate::engine::config::OutboundType::Http,
+            server: Some("remote.invalid".into()),
+            port: Some(8080),
+            options: Default::default(),
+        })
+        .unwrap();
+        let registry = ProxyRegistry::default();
+        registry.write().insert("entry".into(), Arc::new(entry));
+        registry.write().insert("exit".into(), Arc::new(exit));
+        let peer = std::thread::spawn(move || {
+            let (mut channel, addr) = accept_target(listener, "aes-256-gcm");
+            assert_eq!(addr, TargetAddr::Domain("remote.invalid".into(), 8080));
+            let mut buf = [0; 512];
+            let n = channel.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\nProxy-Connection: keep-alive\r\n\r\n");
+            channel
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\ngreeting")
+                .unwrap();
+            channel.read_exact(&mut buf[..4]).unwrap();
+            assert_eq!(&buf[..4], b"ping");
+            assert_eq!(channel.read(&mut buf).unwrap(), 0);
+            channel.write_all(b"pong").unwrap();
+        });
+        let mut stream = chain::open(
+            &registry,
+            &["entry".into(), "exit".into()],
+            &TargetAddr::Ip("[2001:db8::1]:443".parse().unwrap()),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut buf = [0; 8];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"greeting");
+        stream.write_all(b"ping").unwrap();
+        stream.finish_write().unwrap();
+        stream.read_exact(&mut buf[..4]).unwrap();
+        assert_eq!(&buf[..4], b"pong");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn socks5_over_shadowsocks_stops_at_denial_cancellation_or_deadline() {
+        use crate::common::CancellationToken;
+        use crate::engine::outbound::{ProxyRegistry, Socks5Outbound, chain};
+        #[derive(Clone, Copy, Debug)]
+        enum Outcome {
+            Denied,
+            Cancelled,
+            Stalled,
+        }
+        for outcome in [Outcome::Denied, Outcome::Cancelled, Outcome::Stalled] {
+            let (entry, listener) = loopback_outbound("aes-128-gcm");
+            let exit = Socks5Outbound::new(OutboundConfig {
+                tag: "exit".into(),
+                outbound_type: crate::engine::config::OutboundType::Socks5,
+                server: Some("remote.invalid".into()),
+                port: Some(1080),
+                options: HashMap::from([
+                    ("username".into(), "user".into()),
+                    ("password".into(), "invalid".into()),
+                ]),
+            })
+            .unwrap();
+            let registry = ProxyRegistry::default();
+            registry.write().insert("entry".into(), Arc::new(entry));
+            registry.write().insert("exit".into(), Arc::new(exit));
+            let token = CancellationToken::new();
+            let cancel = token.clone();
+            let peer = std::thread::spawn(move || {
+                let (mut channel, addr) = accept_target(listener, "aes-128-gcm");
+                assert_eq!(addr, TargetAddr::Domain("remote.invalid".into(), 1080));
+                let mut hello = [0; 3];
+                channel.read_exact(&mut hello).unwrap();
+                assert_eq!(hello, [5, 1, 2]);
+                channel.write_all(&[5, 2]).unwrap();
+                let mut auth = [0; 14];
+                channel.read_exact(&mut auth).unwrap();
+                assert_eq!(&auth, b"\x01\x04user\x07invalid");
+                let mut response = Vec::new();
+                append_chunk(&mut response, &mut channel.enc, &[1, 1]).unwrap();
+                // Leave the last byte of the payload tag outstanding.
+                let last = response.pop().unwrap();
+                channel.inner.write_all(&response).unwrap();
+                match outcome {
+                    Outcome::Denied => channel.inner.write_all(&[last]).unwrap(),
+                    Outcome::Cancelled => cancel.cancel(),
+                    Outcome::Stalled => (),
+                }
+                match channel.read(&mut [0]) {
+                    Ok(0) => (),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                        ) => {}
+                    result => {
+                        panic!("{outcome:?}: expected closure without a CONNECT, got {result:?}")
+                    }
+                }
+            });
+            let timeout = if matches!(outcome, Outcome::Stalled) {
+                Duration::from_millis(650)
+            } else {
+                Duration::from_secs(8)
+            };
+            let start = Instant::now();
+            let error = chain::open_cancellable(
+                &registry,
+                &["entry".into(), "exit".into()],
+                &TargetAddr::Domain("never.invalid".into(), 443),
+                timeout,
+                Some(token),
+            )
+            .err()
+            .expect("handshake must fail");
+            let elapsed = start.elapsed();
+            peer.join().unwrap();
+            assert!(elapsed < Duration::from_secs(3), "{outcome:?} {elapsed:?}");
+            match outcome {
+                Outcome::Denied => {
+                    assert!(error.to_string().contains("SOCKS5 authentication failed"))
+                }
+                Outcome::Stalled => assert!(elapsed >= Duration::from_millis(550)),
+                Outcome::Cancelled => (),
+            }
+        }
+    }
+
+    #[test]
+    fn expired_chain_deadline_is_disarmed_before_application_data() {
+        use crate::common::stream::SyncStream;
+        let (mut stream, _) = framed_reader("aes-128-gcm", None, false);
+        stream.handshake_end.set(Some(Instant::now()));
+        let mut buf = [0; 5];
+        assert_eq!(
+            stream.read(&mut buf).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        stream.set_read_timeout(None).unwrap();
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"first");
+    }
+
+    #[test]
     fn public_latency_probe_uses_the_selected_cipher_and_checks_http_status() {
         let cipher = "chacha20-ietf-poly1305";
         for status in [204, 503] {
@@ -1196,7 +1412,7 @@ mod tests {
             let mut enc = AeadCipher::new(spec, key.clone());
             let mut dec = AeadCipher::new(spec, key);
             let mut wire = Vec::new();
-            send_encrypted_chunk(&mut wire, &mut enc, b"").unwrap();
+            append_chunk(&mut wire, &mut enc, b"").unwrap();
             assert_eq!(wire.len(), 2 + 2 * spec.tag_len, "{cipher}");
             assert_eq!(dec.decrypt(&wire[..2 + spec.tag_len]).unwrap(), [0, 0]);
             assert!(dec.decrypt(&wire[2 + spec.tag_len..]).unwrap().is_empty());
@@ -1249,9 +1465,9 @@ mod tests {
         let key = derive_subkey_for_cipher("test", &salt, &spec).unwrap();
         let mut enc = AeadCipher::new(spec, key.clone());
         let mut wire = salt;
-        send_encrypted_chunk(&mut wire, &mut enc, b"first").unwrap();
+        append_chunk(&mut wire, &mut enc, b"first").unwrap();
         let boundary = wire.len();
-        send_encrypted_chunk(&mut wire, &mut enc, b"second").unwrap();
+        append_chunk(&mut wire, &mut enc, b"second").unwrap();
         if let Some(size) = truncate {
             wire.truncate(size);
         }
@@ -1269,6 +1485,103 @@ mod tests {
             ),
             boundary,
         )
+    }
+
+    #[test]
+    fn nested_writes_emit_complete_records_and_stop_after_a_partial_failure() {
+        use crate::common::stream::SyncStream;
+        use std::sync::Mutex;
+        struct Sink(Arc<Mutex<Vec<usize>>>, Option<usize>);
+        impl Read for Sink {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().push(bytes.len());
+                if let Some(left) = &mut self.1 {
+                    if *left == 0 {
+                        return Err(ErrorKind::TimedOut.into());
+                    }
+                    let n = bytes.len().min(*left);
+                    *left -= n;
+                    return Ok(n);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl SyncStream for Sink {
+            fn shutdown(&self, _: std::net::Shutdown) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for stop in [None, Some(9)] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut io: BoxStream = Box::new(Sink(calls.clone(), stop));
+            for layer in 1..=8 {
+                let spec = CipherSpec::new("aes-128-gcm").unwrap();
+                io = Box::new(ShadowsocksStream::new(
+                    io,
+                    AeadCipher::new(spec, vec![layer; 16]),
+                    spec,
+                    "test".into(),
+                ));
+            }
+            let payload = [0x5a; 100];
+            if stop.is_some() {
+                assert_eq!(io.write(&payload).unwrap_err().kind(), ErrorKind::TimedOut);
+                assert_eq!(
+                    io.write(&payload).unwrap_err().kind(),
+                    ErrorKind::BrokenPipe
+                );
+                assert_eq!(*calls.lock().unwrap(), [372, 363]);
+            } else {
+                io.write_all(&payload).unwrap();
+                assert_eq!(*calls.lock().unwrap(), [372]);
+                calls.lock().unwrap().clear();
+                io.write_all(&[0; 0x4000]).unwrap();
+                assert_eq!(calls.lock().unwrap().len(), 9);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_record_authentication_never_exposes_data_or_advances_to_another_record() {
+        for cipher in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"] {
+            for wrong_password in [false, true] {
+                let (mut stream, _) = framed_reader(cipher, None, false);
+                if wrong_password {
+                    stream.password = "wrong".into();
+                } else {
+                    let spec = stream.cipher_spec;
+                    let mut wire = vec![7; spec.salt_len];
+                    let mut enc = AeadCipher::new(
+                        spec,
+                        derive_subkey_for_cipher("test", &wire, &spec).unwrap(),
+                    );
+                    append_chunk(&mut wire, &mut enc, b"private").unwrap();
+                    *wire.last_mut().unwrap() ^= 1;
+                    append_chunk(&mut wire, &mut enc, b"next").unwrap();
+                    stream.inner = Box::new(Fragmented {
+                        bytes: std::io::Cursor::new(wire),
+                        pause: false,
+                        fragmented: false,
+                    });
+                }
+                let mut output = [0xaa; 32];
+                for _ in 0..2 {
+                    assert_eq!(
+                        stream.read(&mut output).unwrap_err().kind(),
+                        ErrorKind::InvalidData
+                    );
+                    assert_eq!(output, [0xaa; 32]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1652,8 +1965,8 @@ mod openssl_interop_vectors {
             assert_eq!(hex(&subkey), key, "{method} subkey");
             let mut cipher = AeadCipher::new(spec, subkey);
             let mut output = Vec::new();
-            send_encrypted_chunk(&mut output, &mut cipher, b"\x03\x0bexample.com\x01\xbb").unwrap();
-            send_encrypted_chunk(&mut output, &mut cipher, b"test").unwrap();
+            append_chunk(&mut output, &mut cipher, b"\x03\x0bexample.com\x01\xbb").unwrap();
+            append_chunk(&mut output, &mut cipher, b"test").unwrap();
             assert_eq!(
                 hex(&output),
                 wire,

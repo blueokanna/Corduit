@@ -97,11 +97,20 @@ impl Notify {
     /// [`wait`](Self::wait) cannot express this because it answers "was a
     /// notification observed", which is true for both cases.
     pub fn wait_latched(&self, timeout: Duration) -> (bool, bool) {
+        self.wait_latched_before_park(timeout, || {})
+    }
+
+    fn wait_latched_before_park(
+        &self,
+        timeout: Duration,
+        before_park: impl FnOnce(),
+    ) -> (bool, bool) {
         let mut guard = self.inner.lock.lock();
         if self.inner.flag.load(Ordering::Acquire) {
             self.inner.flag.store(false, Ordering::Release);
             return (true, true);
         }
+        before_park();
         let _ = self.inner.cond.wait_for(&mut guard, timeout);
         let notified = self.inner.flag.load(Ordering::Acquire);
         if notified {
@@ -187,8 +196,13 @@ mod tests {
         // poll loop to skip its backoff on the one path that needs it.
         let n = Arc::new(Notify::new());
         let n2 = Arc::clone(&n);
-        let waiter = std::thread::spawn(move || n2.wait_latched(Duration::from_secs(30)));
-        std::thread::sleep(Duration::from_millis(50));
+        // Signal while holding the same mutex used by notify_one. Even on a
+        // heavily loaded runner the notifier must wait for the atomic park.
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            n2.wait_latched_before_park(Duration::from_secs(30), || ready.send(()).unwrap())
+        });
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
         n.notify_one();
         let (notified, latched) = waiter.join().unwrap();
         assert!(notified, "the notification was observed");

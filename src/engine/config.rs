@@ -8,6 +8,7 @@ pub mod validator;
 mod wire;
 pub use tun::TunSettings;
 
+pub(super) use import::validate_node_options;
 pub use import::{ImportedConfig, import_config_json, parse_clash_rule};
 pub(crate) use import::{codec, provider_nodes, split_ffi_profile};
 
@@ -623,6 +624,8 @@ pub enum OutboundType {
     Hysteria2,
     ShadowTls,
     Naive,
+    Masque,
+    ConnectIp,
     Socks5,
     Socks4,
     Http,
@@ -653,6 +656,8 @@ impl_config_enum!(OutboundType {
     // `naive+https` is the spelling sing-box uses for the same client: the
     // tunnel is HTTPS-only, so the two names mean one thing here.
     Naive => "naive" | "naiveproxy" | "naive-proxy" | "naive+https",
+    Masque => "masque" | "connect-udp",
+    ConnectIp => "connect-ip",
     Socks5 => "socks5" | "socks",
     // `socks4a` names the same outbound: the dialect is chosen per target
     // (`version` in the options pins it when a server needs the 4 form).
@@ -689,6 +694,7 @@ impl OutboundType {
     pub const fn disabled_feature(self) -> Option<&'static str> {
         match self {
             OutboundType::Wireguard if !cfg!(feature = "wireguard") => Some("wireguard"),
+            OutboundType::ConnectIp if !cfg!(feature = "ip-tunnel") => Some("ip-tunnel"),
             OutboundType::Tuic if !cfg!(feature = "tuic") => Some("tuic"),
             OutboundType::Hysteria if !cfg!(feature = "hysteria") => Some("hysteria"),
             OutboundType::Hysteria2 if !cfg!(feature = "hysteria2") => Some("hysteria2"),
@@ -718,6 +724,8 @@ pub enum RuleType {
     DomainSuffix,
     DomainKeyword,
     DomainRegex,
+    /// An inline, bounded WebAssembly predicate over connection metadata.
+    Wasm,
     Geoip,
     IpCidr,
     SrcIpCidr,
@@ -750,6 +758,7 @@ impl_config_enum!(RuleType {
     DomainSuffix => "domain-suffix" | "domain_suffix",
     DomainKeyword => "domain-keyword" | "domain_keyword",
     DomainRegex => "domain-regex" | "domain_regex",
+    Wasm => "wasm",
     Geoip => "geoip",
     IpCidr => "ip-cidr" | "ip_cidr" | "ip-cidr6" | "ip_cidr6",
     SrcIpCidr => "src-ip-cidr" | "src_ip_cidr",

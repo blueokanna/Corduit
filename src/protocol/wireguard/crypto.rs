@@ -1,7 +1,10 @@
+use super::WireGuardError;
 use crate::crypto::aead::{Aead, ChaCha20Poly1305};
 use crate::crypto::dh::{public_key, x25519};
 use crate::crypto::digest::Digest;
 use crate::crypto::hash::Blake2s;
+use crate::crypto::mac::Hmac;
+use crate::crypto::util::ct_eq;
 
 pub const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 pub const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
@@ -21,10 +24,10 @@ pub fn hash(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
-    // WireGuard's "hmac" is keyed BLAKE2s-256 (not RFC 2104 HMAC).
-    let mut mac = Blake2s::new_keyed(key).expect("BLAKE2s accepts any key size");
-    mac.update(data);
-    mac.finalize()
+    // Noise HKDF uses HMAC. WireGuard's MAC1 uses keyed BLAKE2s below.
+    let mut tag = [0; 32];
+    Hmac::<Blake2s>::mac_into(key, data, &mut tag);
+    tag
 }
 
 pub fn mac(key: &[u8], data: &[u8]) -> [u8; 16] {
@@ -60,8 +63,12 @@ pub fn kdf3(key: &[u8], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
     (t0, t1, t2)
 }
 
-pub fn dh(private_key: &[u8; 32], public_key: &[u8; 32]) -> [u8; 32] {
-    x25519(private_key, public_key)
+pub fn dh(private_key: &[u8; 32], public_key: &[u8; 32]) -> Result<[u8; 32], WireGuardError> {
+    let shared = x25519(private_key, public_key);
+    if ct_eq(&shared, &[0; 32]) {
+        return Err(WireGuardError::Handshake("Invalid peer key".into()));
+    }
+    Ok(shared)
 }
 
 pub fn public_key_from_private(private_key: &[u8; 32]) -> [u8; 32] {
@@ -130,9 +137,20 @@ mod tests {
         let key = b"test key";
         let data = b"test data";
         let h1 = hmac(key, data);
-        let h2 = hmac(key, data);
-        assert_eq!(h1, h2);
-        assert_eq!(h1.len(), 32);
+        assert_eq!(
+            h1.as_slice(),
+            crate::crypto::codec::hex_decode(
+                b"a479e99613a7effc017ee3df0b24a069875129c1eabc08eb00d7d0931500f4b4"
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            hmac(&[0; 32], &[]).as_slice(),
+            crate::crypto::codec::hex_decode(
+                b"eaf4bb25938f4d20e72656bbbc7a9bf63c0c18537333c35bdb67db1402661acd"
+            )
+            .unwrap()
+        );
     }
 
     #[test]
@@ -153,8 +171,9 @@ mod tests {
         let (priv1, pub1) = generate_keypair();
         let (priv2, pub2) = generate_keypair();
 
-        let shared1 = dh(&priv1, &pub2);
-        let shared2 = dh(&priv2, &pub1);
+        let shared1 = dh(&priv1, &pub2).unwrap();
+        let shared2 = dh(&priv2, &pub1).unwrap();
+        assert!(dh(&priv1, &[0; 32]).is_err());
 
         assert_eq!(shared1, shared2);
     }

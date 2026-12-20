@@ -49,7 +49,9 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 | `get_active_connections` | — | `[ActiveConnection]` | 活动连接 |
 | `close_active_connection` | `connection_id: string` | `bool` | 是否关闭成功 |
 | `close_all_connections` | — | `null` | 关闭全部 |
-| `get_connection_stats` | — | `[u64×4]` | `[upload,download,upload_speed,download_speed]` |
+| `get_connection_stats` | — | `[u64×4]` | `[total_count,total_upload,total_download,active_count]`，流量单位为字节 |
+
+`get_corduit_status` 和 `get_traffic_stats_dto` 的 `connection_count` 与 `active_count` 均取自活动连接跟踪器。列表和计数分别采样，期间建连或关闭会产生瞬时差异。`total_count` 记录累计建连数，连接关闭后仍保留。远端代理自行解析域名时，目的 IP 可能为空。
 
 ## 代理 / 分组
 

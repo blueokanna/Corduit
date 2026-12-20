@@ -305,7 +305,7 @@ pub(crate) fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
 // CertificateVerify signature verification
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "tls13")]
+#[cfg(any(feature = "tls13", feature = "quic"))]
 use courierust::courierust_tls::{
     crypto::{
         ecdsa, ed25519,
@@ -340,7 +340,7 @@ pub(crate) fn cert_verify_content(transcript_hash: &[u8], client: bool) -> Vec<u
 /// `content` must be [`cert_verify_content`]. The digest schemes hash this
 /// content themselves; ECDSA needs the scheme hash applied here, exactly as
 /// RFC 8446 §4.4.3 specifies.
-#[cfg(feature = "tls13")]
+#[cfg(any(feature = "tls13", feature = "quic"))]
 pub(crate) fn verify_signature(spki: &Spki, scheme: u16, content: &[u8], signature: &[u8]) -> bool {
     match scheme {
         SIG_RSA_PSS_SHA256 => {
@@ -382,8 +382,7 @@ pub(crate) fn verify_signature(spki: &Spki, scheme: u16, content: &[u8], signatu
             ecdsa::verify_der(ecdsa::Curve::P384, qx, qy, &digest, signature)
         }
         SIG_ED25519 => {
-            let Some(key): Option<[u8; 32]> = spki.key.get(..32).and_then(|k| k.try_into().ok())
-            else {
+            let Some(key): Option<[u8; 32]> = spki.key.as_slice().try_into().ok() else {
                 return false;
             };
             let Some(sig): Option<[u8; 64]> = signature.try_into().ok() else {

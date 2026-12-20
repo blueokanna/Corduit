@@ -3,8 +3,11 @@ use crate::engine::config::codec;
 use crate::engine::error::{Error, Result};
 use crate::engine::geo::ipset::IpRangeSet;
 use crate::engine::ruleset::MAX_DECODED_BYTES;
-use crate::engine::ruleset::succinct::{DomainMatcher, SuccinctSet};
-use crate::engine::ruleset::{HeadlessRule, RuleBudget, compile_regex};
+use crate::engine::ruleset::succinct::{DomainMatcher, DomainMatcherBuilder, SuccinctSet};
+use crate::engine::ruleset::{
+    HeadlessRule, MAX_RULE_SET_ENTRIES, MAX_RULE_SET_KEYWORDS, MAX_RULE_SET_REGEXES, RuleBudget,
+    compile_regex,
+};
 use ipnet::IpNet;
 use nextjson::{NsonDeserialize, NsonSerialize};
 use parking_lot::{Mutex, RwLock};
@@ -48,6 +51,8 @@ pub struct RuleProviderConfig {
     #[njson(rename = "type")]
     pub provider_type: RuleProviderType,
     pub behavior: RuleProviderBehavior,
+    /// An explicit format pins the decoder. Absent declarations use content detection.
+    pub format: Option<crate::engine::ruleset::Format>,
     pub url: Option<String>,
     pub path: Option<String>,
     #[njson(default = "default_interval")]
@@ -168,8 +173,9 @@ fn fold_ascii_lower(value: &str) -> Cow<'_, str> {
     }
 }
 
-fn folded_box(value: &str) -> Box<str> {
-    fold_ascii_lower(value).into_owned().into_boxed_str()
+fn folded_box(mut value: String) -> Box<str> {
+    value.make_ascii_lowercase();
+    value.into_boxed_str()
 }
 
 /// ASCII case-insensitive substring test, without allocating a lowercase copy of
@@ -189,13 +195,8 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 
 /// A rule set arranged for lookup rather than for storage.
 ///
-/// [`CompiledRuleEntry`] stays as authored so a set can be inspected and
-/// reported; this is what matching runs against. Two structures carry the bulk of
-/// a real rule set, and both are the compressed forms the rest of the engine
-/// already uses: a community set of a hundred thousand suffixes costs roughly an
-/// order of magnitude less memory as a compressed domain set than as hash sets of
-/// boxed strings, and merged address intervals beat a list of CIDR values on both
-/// size and lookup cost.
+/// Text entries are folded directly into the compressed domain builder and
+/// merged address intervals. Diagnostic parsing can still return authored entries.
 #[derive(Debug, Default)]
 struct RuleIndex {
     /// Exact and suffix domains, in one compressed set.
@@ -220,77 +221,64 @@ struct RuleIndex {
 }
 
 impl RuleIndex {
+    #[cfg(test)]
     fn compile(entries: &[CompiledRuleEntry]) -> Self {
-        let mut exact: Vec<String> = Vec::new();
-        let mut suffix: Vec<String> = Vec::new();
+        let mut domains = DomainMatcherBuilder::default();
         let mut wildcards = Vec::new();
         let mut index = Self::default();
         for entry in entries {
-            index.add(entry, &mut exact, &mut suffix, &mut wildcards);
+            index.add(entry.clone(), &mut domains, &mut wildcards);
         }
-        index.domain_wildcards = SuccinctSet::from_keys(wildcards);
-        index.domains = DomainMatcher::build(exact, suffix);
-        index.dst.finish();
-        index.dst_no_resolve.finish();
-        index.src.finish();
+        index.finish(domains, wildcards);
         index
+    }
+
+    fn finish(&mut self, domains: DomainMatcherBuilder, wildcards: Vec<String>) {
+        self.domain_wildcards = SuccinctSet::from_keys(wildcards);
+        self.domains = domains.finish();
+        self.dst.finish();
+        self.dst_no_resolve.finish();
+        self.src.finish();
     }
 
     fn add(
         &mut self,
-        entry: &CompiledRuleEntry,
-        exact: &mut Vec<String>,
-        suffix: &mut Vec<String>,
+        entry: CompiledRuleEntry,
+        domains: &mut DomainMatcherBuilder,
         wildcards: &mut Vec<String>,
     ) {
         match entry {
-            CompiledRuleEntry::Domain(pattern) => {
-                if !pattern.trim().is_empty() {
-                    exact.push(pattern.clone());
-                }
-            }
-            CompiledRuleEntry::DomainSuffix(pattern) => {
-                if !pattern.trim().is_empty() {
-                    suffix.push(pattern.clone());
-                }
-            }
+            CompiledRuleEntry::Domain(pattern) => domains.add(&pattern, false),
+            CompiledRuleEntry::DomainSuffix(pattern) => domains.add(&pattern, true),
             CompiledRuleEntry::DomainWildcard(pattern) => {
-                SuccinctSet::add_mihomo_domain(wildcards, pattern);
+                SuccinctSet::add_mihomo_domain(wildcards, &pattern);
             }
             CompiledRuleEntry::DomainKeyword(pattern) => {
                 if !pattern.is_empty() {
                     self.keywords.push(folded_box(pattern));
                 }
             }
-            CompiledRuleEntry::DomainRegex(regex) => self.regexes.push(regex.clone()),
-            CompiledRuleEntry::IpCidr(network) => self.dst.insert_net(*network),
-            CompiledRuleEntry::IpCidrNoResolve(network) => self.dst_no_resolve.insert_net(*network),
+            CompiledRuleEntry::DomainRegex(regex) => self.regexes.push(regex),
+            CompiledRuleEntry::IpCidr(network) => self.dst.insert_net(network),
+            CompiledRuleEntry::IpCidrNoResolve(network) => self.dst_no_resolve.insert_net(network),
             CompiledRuleEntry::ClassicalCondition(rule) => {
                 self.classical_wants_dst_ip |= rule.wants_dst_ip();
-                self.classical.push((**rule).clone());
+                self.classical.push(*rule);
             }
             CompiledRuleEntry::Classical {
                 rule_type,
                 pattern,
                 regex,
             } => match rule_type {
-                ClassicalRuleType::Domain => {
-                    if !pattern.trim().is_empty() {
-                        exact.push(pattern.clone());
-                    }
-                }
-                ClassicalRuleType::DomainSuffix => {
-                    if !pattern.trim().is_empty() {
-                        suffix.push(pattern.clone());
-                    }
-                }
+                ClassicalRuleType::Domain => domains.add(&pattern, false),
+                ClassicalRuleType::DomainSuffix => domains.add(&pattern, true),
                 ClassicalRuleType::DomainKeyword => {
                     if !pattern.is_empty() {
                         self.keywords.push(folded_box(pattern));
                     }
                 }
                 ClassicalRuleType::DomainRegex => match regex {
-                    Some(regex) => self.regexes.push(regex.clone()),
+                    Some(regex) => self.regexes.push(regex),
                     None => self
                         .rejected
                         .push(format!("DOMAIN-REGEX '{pattern}' is not a valid regex")),
@@ -523,7 +511,18 @@ impl RuleProvider {
     fn compile_payload(&self, payload: &[u8]) -> Result<CompiledSet> {
         use crate::engine::ruleset::Format;
 
-        match crate::engine::ruleset::detect(payload) {
+        let detected = crate::engine::ruleset::detect(payload);
+        if self
+            .config
+            .format
+            .is_some_and(|expected| expected != detected)
+        {
+            return Err(Error::config(format!(
+                "Rule provider '{}' does not match its declared format",
+                self.config.name
+            )));
+        }
+        match detected {
             Format::Text => {
                 let content = core::str::from_utf8(payload).map_err(|error| {
                     Error::config(format!(
@@ -531,7 +530,7 @@ impl RuleProvider {
                         self.config.name
                     ))
                 })?;
-                let lines = match rule_payload(content)? {
+                let payload = match rule_payload(content)? {
                     RulePayload::Json(nextjson::Value::Object(document))
                         if document.contains_key("rules")
                             || (document.contains_key("version")
@@ -543,49 +542,37 @@ impl RuleProvider {
                             rules: crate::engine::ruleset::RuleSet::new(rules),
                         });
                     }
-                    payload => payload.into_lines()?,
+                    payload => payload,
                 };
-                let entries = self.parse_lines(lines)?;
-                if entries.is_empty() {
+                let mut domains = DomainMatcherBuilder::default();
+                let mut wildcards = Vec::new();
+                let mut index = RuleIndex::default();
+                let mut classical_budget = RuleBudget::default();
+                let mut count = 0;
+                payload.visit_lines(|line| {
+                    count += 1;
+                    if count > MAX_RULE_SET_ENTRIES {
+                        return Err(Error::config(format!(
+                            "Rule provider '{}' exceeds the {MAX_RULE_SET_ENTRIES} entry limit",
+                            self.config.name,
+                        )));
+                    }
+                    let entry = self.parse_line(line, &mut classical_budget)?;
+                    index.add(entry, &mut domains, &mut wildcards);
+                    self.check_text_budget(&index)
+                })?;
+                if count == 0 {
                     return Err(Error::config(format!(
                         "Rule provider '{}' did not contain any supported rules",
                         self.config.name
                     )));
                 }
-                if entries.len() > crate::engine::ruleset::MAX_RULE_SET_ENTRIES {
-                    return Err(Error::config(format!(
-                        "Rule provider '{}' declares {} entries, past the {} entry cap; a rule \
-                         set that large is not a routing table but a way to exhaust memory",
-                        self.config.name,
-                        entries.len(),
-                        crate::engine::ruleset::MAX_RULE_SET_ENTRIES
-                    )));
-                }
-                let index = RuleIndex::compile(&entries);
-                if index.keywords.len() > crate::engine::ruleset::MAX_RULE_SET_KEYWORDS {
-                    return Err(Error::config(format!(
-                        "Rule provider '{}' declares {} domain keywords, past the {} cap; keyword \
-                         matching is a scan per keyword per connection",
-                        self.config.name,
-                        index.keywords.len(),
-                        crate::engine::ruleset::MAX_RULE_SET_KEYWORDS
-                    )));
-                }
-                let regexes = index.regexes.len();
-                if regexes > crate::engine::ruleset::MAX_RULE_SET_REGEXES {
-                    return Err(Error::config(format!(
-                        "Rule provider '{}' declares {} regular expressions, past the {} cap; \
-                         expressions are the one entry whose cost is set at compile time",
-                        self.config.name,
-                        regexes,
-                        crate::engine::ruleset::MAX_RULE_SET_REGEXES
-                    )));
-                }
+                index.finish(domains, wildcards);
                 if index.matchable_count() == 0 {
                     return Err(Error::config(format!(
                         "Rule provider '{}' has {} entries but none are usable: {}",
                         self.config.name,
-                        entries.len(),
+                        count,
                         index.rejected_summary()
                     )));
                 }
@@ -594,7 +581,7 @@ impl RuleProvider {
                         "Rule provider '{}' indexed {} of {} entries; {} unusable: {}",
                         self.config.name,
                         index.matchable_count(),
-                        entries.len(),
+                        count,
                         index.rejected.len(),
                         index.rejected_summary()
                     );
@@ -613,7 +600,36 @@ impl RuleProvider {
                         format.as_str()
                     )));
                 }
-                if self.config.behavior != RuleProviderBehavior::Classical {
+                if self.config.format.is_some()
+                    && self.config.behavior != RuleProviderBehavior::Classical
+                {
+                    let mut count = 0usize;
+                    for rule in &rules {
+                        let entries = match self.config.behavior {
+                            RuleProviderBehavior::Domain => {
+                                rule.domains.as_ref().map(|set| set.len())
+                            }
+                            RuleProviderBehavior::IpCidr => {
+                                rule.ip_cidr.as_ref().map(|set| set.range_count())
+                            }
+                            RuleProviderBehavior::Classical => unreachable!(),
+                        };
+                        count = entries
+                            .filter(|n| {
+                                *n > 0
+                                    && !rule.invert
+                                    && rule.logical.is_none()
+                                    && rule.condition_count() == 1
+                            })
+                            .and_then(|n| count.checked_add(n))
+                            .filter(|n| *n <= MAX_RULE_SET_ENTRIES)
+                            .ok_or_else(|| {
+                                Error::config(
+                                    "Binary provider exceeds its declared behavior or entry limit",
+                                )
+                            })?;
+                    }
+                } else if self.config.behavior != RuleProviderBehavior::Classical {
                     // A binary payload carries its own conditions; `behavior`
                     // only ever described how to read *text* lines.
                     tracing::debug!(
@@ -671,12 +687,16 @@ impl RuleProvider {
     fn http_cache_path(&self) -> Option<PathBuf> {
         use crate::crypto::{codec::hex_encode, hash::Sha256};
         let url = self.config.url.as_ref()?;
-        let key = format!(
+        let mut key = format!(
             "{}\0{}\0{}",
             self.config.name,
             self.config.behavior.as_str(),
             url
         );
+        if let Some(format) = self.config.format {
+            key.push('\0');
+            key.push_str(format.as_str());
+        }
         let id = hex_encode(&Sha256::digest(key.as_bytes()));
         Some(
             std::env::temp_dir()
@@ -687,27 +707,40 @@ impl RuleProvider {
     }
 
     pub fn parse_rules(&self, content: &str) -> Result<Vec<CompiledRuleEntry>> {
-        self.parse_lines(rule_payload(content)?.into_lines()?)
+        let mut rules = Vec::new();
+        let mut budget = RuleBudget::default();
+        rule_payload(content)?.visit_lines(|line| {
+            rules.push(self.parse_line(line, &mut budget)?);
+            Ok(())
+        })?;
+        Ok(rules)
     }
 
-    fn parse_lines(&self, lines: Vec<Cow<'_, str>>) -> Result<Vec<CompiledRuleEntry>> {
-        let mut rules = Vec::with_capacity(lines.len());
-        let mut classical_budget = RuleBudget::default();
-        for line in lines {
-            match self.config.behavior {
-                RuleProviderBehavior::Domain => rules.push(self.parse_domain_entry(&line)?),
-                RuleProviderBehavior::IpCidr => {
-                    let network = line
-                        .parse::<IpNet>()
-                        .map_err(|_| Error::config(format!("Invalid rule CIDR: {line}")))?;
-                    rules.push(CompiledRuleEntry::IpCidr(network));
-                }
-                RuleProviderBehavior::Classical => {
-                    rules.push(classical::parse(&line, &mut classical_budget)?);
-                }
-            }
+    fn check_text_budget(&self, index: &RuleIndex) -> Result<()> {
+        if index.keywords.len() > MAX_RULE_SET_KEYWORDS {
+            return Err(Error::config(format!(
+                "Rule provider '{}' exceeds the {MAX_RULE_SET_KEYWORDS} domain keyword limit",
+                self.config.name,
+            )));
         }
-        Ok(rules)
+        if index.regexes.len() > MAX_RULE_SET_REGEXES {
+            return Err(Error::config(format!(
+                "Rule provider '{}' exceeds the {MAX_RULE_SET_REGEXES} regular expression limit",
+                self.config.name,
+            )));
+        }
+        Ok(())
+    }
+
+    fn parse_line(&self, line: &str, budget: &mut RuleBudget) -> Result<CompiledRuleEntry> {
+        match self.config.behavior {
+            RuleProviderBehavior::Domain => self.parse_domain_entry(line),
+            RuleProviderBehavior::IpCidr => line
+                .parse::<IpNet>()
+                .map(CompiledRuleEntry::IpCidr)
+                .map_err(|_| Error::config(format!("Invalid rule CIDR: {line}"))),
+            RuleProviderBehavior::Classical => classical::parse(line, budget),
+        }
     }
 
     fn parse_domain_entry(&self, entry: &str) -> Result<CompiledRuleEntry> {
@@ -1029,15 +1062,23 @@ impl Clone for RuleProviderManager {
 }
 
 enum RulePayload<'a> {
-    Lines(Vec<Cow<'a, str>>),
+    Text(&'a str),
     Json(nextjson::Value),
     Yaml(nextjson::Value),
 }
 
-impl<'a> RulePayload<'a> {
-    fn into_lines(self) -> Result<Vec<Cow<'a, str>>> {
+impl RulePayload<'_> {
+    fn visit_lines(self, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
         let document = match self {
-            Self::Lines(lines) => return Ok(lines),
+            Self::Text(content) => {
+                return content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| {
+                        !line.is_empty() && !line.starts_with('#') && !line.starts_with("//")
+                    })
+                    .try_for_each(visit);
+            }
             Self::Json(document) | Self::Yaml(document) => document,
         };
         let nextjson::Value::Object(mut object) = document else {
@@ -1049,17 +1090,12 @@ impl<'a> RulePayload<'a> {
         if !object.is_empty() {
             return Err(Error::config("Unexpected fields alongside rule payload"));
         }
-        payload
-            .into_iter()
-            .map(|entry| match entry {
-                nextjson::Value::String(value) if !value.trim().is_empty() => {
-                    Ok(Cow::Owned(value.trim().to_string()))
-                }
-                _ => Err(Error::config(
-                    "Every rule payload entry must be a non-empty string",
-                )),
-            })
-            .collect()
+        payload.into_iter().try_for_each(|entry| match entry {
+            nextjson::Value::String(value) if !value.trim().is_empty() => visit(value.trim()),
+            _ => Err(Error::config(
+                "Every rule payload entry must be a non-empty string",
+            )),
+        })
     }
 }
 
@@ -1082,16 +1118,7 @@ fn rule_payload(content: &str) -> Result<RulePayload<'_>> {
             .lines()
             .any(|line| line.trim_start().starts_with("payload:"));
     if !structured {
-        return Ok(RulePayload::Lines(
-            content
-                .lines()
-                .map(str::trim)
-                .filter(|line| {
-                    !line.is_empty() && !line.starts_with('#') && !line.starts_with("//")
-                })
-                .map(Cow::Borrowed)
-                .collect(),
-        ));
+        return Ok(RulePayload::Text(content));
     }
     if codec::is_json(content) {
         return nextjson::from_str::<crate::common::json_map::CheckedValue>(content)
@@ -1122,6 +1149,7 @@ mod tests {
         RuleProvider::new(RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior,
             url: None,
             path: Some("test.txt".to_string()),
@@ -1298,6 +1326,43 @@ mod tests {
         assert!(cidr.parse_rules("payload: ['not-an-ip']").is_err());
     }
 
+    #[test]
+    fn streamed_domain_indexes_match_across_text_json_and_yaml() {
+        let provider = test_provider(RuleProviderBehavior::Domain);
+        let entries = [
+            "full:Edge.TEST",
+            "+.CDN.test",
+            "*.Zone.test",
+            "keyword:StReAm",
+            "regexp:^re[0-9]+[.]test$",
+        ];
+        let text = format!(
+            "# header\r\n\r\n // ignored\r\n {} \r\n",
+            entries.join(" \r\n ")
+        );
+        let json = format!(r#"{{"payload":["{}"]}}"#, entries.join(r#"",""#));
+        let yaml = format!("payload:\n  - '{}'\n", entries.join("'\n  - '"));
+        for payload in [text, json, yaml] {
+            let index = provider.compile_payload(payload.as_bytes()).unwrap();
+            assert!(!index.has_dst_ip_entries());
+            assert_eq!(provider.parse_rules(&payload).unwrap().len(), entries.len());
+            for (domain, expected) in [
+                ("edge.test", true),
+                ("prefix.edge.test", false),
+                ("cdn.test", true),
+                ("sub.cdn.test", true),
+                ("notcdn.test", false),
+                ("a.zone.test", true),
+                ("zone.test", false),
+                ("videoSTREAM.test", true),
+                ("re42.test", true),
+                ("re42.test.example", false),
+            ] {
+                assert_eq!(index.matches(&domain_input(domain)), expected, "{domain}");
+            }
+        }
+    }
+
     /// The domain payload contract community `payload:` rulesets follow.
     #[test]
     fn community_yaml_payload_covers_video_subdomains_without_suffix_confusion() {
@@ -1463,6 +1528,24 @@ mod tests {
     }
 
     #[test]
+    fn classical_port_lists_share_the_provider_budget_even_in_nested_rules() {
+        use crate::engine::ruleset::MAX_RULE_SET_ENTRIES;
+        let mut budget = RuleBudget::default();
+        budget.spend_entries(MAX_RULE_SET_ENTRIES - 6).unwrap();
+        classical::parse("SRC-PORT,53/5000-5010", &mut budget).unwrap();
+        classical::parse("AND,((DST-PORT,80/443),(NETWORK,tcp))", &mut budget).unwrap();
+        let err = classical::parse("SRC-PORT,123", &mut budget).unwrap_err();
+        assert!(err.to_string().contains("entries"));
+        for port in ["/80", "80/", "80//443", "8081-8080"] {
+            let line = format!("OR,((DST-PORT,{port}),(SRC-PORT,53))");
+            assert!(
+                classical::parse(&line, &mut RuleBudget::default()).is_err(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn mihomo_classical_cidr_modifiers_and_connection_metadata_match() {
         let provider = test_provider(RuleProviderBehavior::Classical);
         let set = provider.compile_payload(b"IP-CIDR,10.0.0.0/8,no-resolve\nIP-CIDR6,2001:db8::/32,src\nDST-PORT,443/8000-8010\nSRC-PORT,53\nPROCESS-PATH,/usr/bin/curl\nPROCESS-PATH-REGEX,^/opt/[a-z]{2,4}/app$\nNETWORK,udp\n").unwrap();
@@ -1583,6 +1666,7 @@ mod tests {
         let provider = RuleProvider::new(RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Domain,
             url: None,
             path: Some("test.txt".to_string()),
@@ -1598,6 +1682,7 @@ mod tests {
         let provider = RuleProvider::new(RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Domain,
             url: None,
             path: Some("test.txt".to_string()),
@@ -1613,6 +1698,7 @@ mod tests {
         let provider = RuleProvider::new(RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Domain,
             url: None,
             path: Some("test.txt".to_string()),
@@ -1628,6 +1714,7 @@ mod tests {
         let provider = RuleProvider::new(RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Domain,
             url: None,
             path: Some("test.txt".to_string()),
@@ -1645,6 +1732,7 @@ mod tests {
         let provider = RuleProvider::new(RuleProviderConfig {
             name: "test".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::IpCidr,
             url: None,
             path: Some("test.txt".to_string()),
@@ -1663,6 +1751,7 @@ mod tests {
         let provider = RuleProvider::new(RuleProviderConfig {
             name: "applications".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Classical,
             url: None,
             path: Some("applications.txt".to_string()),
@@ -1684,6 +1773,7 @@ mod tests {
         let provider = RuleProvider::new(RuleProviderConfig {
             name: "networks".to_string(),
             provider_type: RuleProviderType::File,
+            format: None,
             behavior: RuleProviderBehavior::Classical,
             url: None,
             path: Some("networks.txt".to_string()),
@@ -1736,10 +1826,25 @@ mod tests {
         assert!(!set.matches(&domain_input("example.org")));
         // A binary set of domains must never trigger a DNS lookup.
         assert!(!set.has_dst_ip_entries());
+
+        let mut config = test_provider(RuleProviderBehavior::Domain).config;
+        config.format = Some(crate::engine::ruleset::Format::Srs);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        config.path = Some(file.path().to_str().unwrap().into());
+        std::fs::write(file.path(), &payload).unwrap();
+        let provider = RuleProvider::new(config.clone());
+        provider.load().unwrap();
+        config.behavior = RuleProviderBehavior::IpCidr;
+        assert!(RuleProvider::new(config).load().is_err());
+        for invalid in [&payload[..payload.len() - 2], b"bad.example.org".as_slice()] {
+            std::fs::write(file.path(), invalid).unwrap();
+            assert!(provider.load().is_err());
+            assert!(provider.matches(&domain_input("www.example.com")));
+            assert!(!provider.matches(&domain_input("bad.example.org")));
+        }
     }
 
-    /// A rule set that declares more keywords than the ceiling is refused before
-    /// it is indexed: keyword matching costs a scan per keyword per connection.
+    /// Stop at the first excess keyword, before parsing even one more rule.
     #[test]
     fn a_payload_past_the_keyword_ceiling_is_refused() {
         let provider = test_provider(RuleProviderBehavior::Classical);
@@ -1747,10 +1852,23 @@ mod tests {
         for index in 0..=crate::engine::ruleset::MAX_RULE_SET_KEYWORDS {
             payload.push_str(&format!("DOMAIN-KEYWORD,word{index}\n"));
         }
+        payload.push_str("UNKNOWN-RULE,unreachable\n");
         let error = provider
             .compile_payload(payload.as_bytes())
             .expect_err("the ceiling must be enforced");
         assert!(error.to_string().contains("keyword"), "{error}");
+    }
+
+    #[test]
+    fn domain_regex_budget_stops_before_a_malformed_tail() {
+        let provider = test_provider(RuleProviderBehavior::Domain);
+        let mut payload = "regexp:^test$\n".repeat(MAX_RULE_SET_REGEXES + 1);
+        payload.push_str("invalid/pattern\n");
+        let error = provider.compile_payload(payload.as_bytes()).unwrap_err();
+        assert!(
+            error.to_string().contains("regular expression limit"),
+            "{error}"
+        );
     }
 
     /// The same ceiling applies to the binary container, read from its own count.

@@ -41,6 +41,9 @@ impl OutboundProxy for MeteredOutbound {
     fn server_addr(&self) -> Option<(String, u16)> {
         self.inner.server_addr()
     }
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        self.inner.tcp_hop()
+    }
     fn as_direct(&self) -> Option<&super::DirectOutbound> {
         self.inner.as_direct()
     }
@@ -75,6 +78,10 @@ impl OutboundProxy for MeteredOutbound {
         }
         Ok(reply)
     }
+    fn supports_http_probe(&self) -> bool {
+        self.inner.supports_http_probe()
+    }
+
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         self.inner.test_http_latency(url, timeout)
     }

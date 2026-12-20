@@ -1,6 +1,95 @@
 # 性能与空闲开销
 
-下列测试分别测量 SOCKS5 直连转发、用户态 TCP/IP 协议栈和 TUN DNS 处理。各测试的输入、计时区间和进程边界不同。比较内核时，应使用同一驱动、相同负载和同一组采样口径。
+下列测试分别测量规则集加载、MMDB 共享读取、MASQUE HTTP/3 数据报往返延迟、WireGuard UDP 往返延迟与 TCP 吞吐量、SOCKS5 直连转发、用户态 TCP/IP 协议栈和 TUN DNS 处理。比较结果时应使用相同的驱动、负载、计时区间与进程边界。
+
+## 文本规则集加载
+
+### 按层构建域名索引
+
+2026-12-20 在 Windows 11 x64 10.0.26300、Intel Core i7-11850H 和 Rust 1.97.0 上，使用默认特性编译两份[规则集基准](../benches/rule_provider.rs)。两份源码都逐条读取文本，仅 `src/engine/ruleset/succinct.rs` 不同。A 保存已遍历的所有节点。B 只将待处理的键区间放进队列，直接计算每个节点的位图终止位，生成 rank/select 索引前释放队列与键。[逐轮记录、源码与程序摘要](../benches/rule-index-windows-x64-2026-12-20.txt)
+
+| 后缀数 | 四轮中位数 | A 保留全部节点 | B 按层处理 |
+| ---: | --- | ---: | ---: |
+| 300,000 | 进程峰值工作集 | 129.43 MiB | 43.42 MiB |
+| 300,000 | 加载 | 604.390 ms | 572.609 ms |
+| 300,000 | 100,000 次匹配 | 48.220 ms | 45.337 ms |
+| 1,000,000 | 进程峰值工作集 | 291.18 MiB | 119.59 MiB |
+| 1,000,000 | 加载 | 2,013.160 ms | 2,094.283 ms |
+| 1,000,000 | 100,000 次匹配 | 47.527 ms | 45.333 ms |
+
+设置 `CORDUIT_BENCH_RULES` 为 `300000` 或 `1000000`，运行 `cargo bench --locked --bench rule_provider`。每个规模下两组各预热一次，再按 `ABBAABBA` 顺序启动独立进程。16 轮各命中 50,000 次。两个规模的峰值工作集中位数分别下降 66.5% 和 58.9%。主机同时在编译，未清空系统缓存，加载与匹配耗时范围均重叠。该批次与下方早期对照的宿主负载不同，耗时仅在各批次内比较。
+
+### 逐条读取文本
+
+2026-12-20 在 Windows 11 x64 10.0.26300、Intel Core i7-11850H 和 Rust 1.97.0 上运行 `cargo bench --locked --bench rule_provider`。基线为 `2faf13d` 加入同一基准程序后的构建，两组使用相同的 Cargo 默认特性。每轮交替启动两个独立进程，加载 300,000 条合成域名后缀，然后执行 100,000 次交替命中与未命中的匹配。六个进程均命中 50,000 次。峰值工作集为 Windows 记录的进程驻留峰值。 [逐轮记录与可执行文件校验值](../benches/rule-provider-windows-x64-2026-12-20.txt)
+
+| 指标，中位数 | 基线 | 逐条构建索引 |
+| --- | ---: | ---: |
+| 规则集加载 | 372.945 ms | 284.783 ms |
+| 进程峰值工作集 | 162.13 MiB | 129.31 MiB |
+| 100,000 次匹配 | 29.521 ms | 31.500 ms |
+
+加载耗时下降 23.6%，峰值工作集下降 20.2%。纯文本解析逐条填充压缩索引，加载过程中减少了规则条目数组和域名字符串副本。匹配耗时两组范围重叠，当前样本无法确认匹配延迟变化。该基准覆盖独立内核进程，应用冷启动与多提供者并发的内存峰值需要分别测量。
+
+## MMDB 共享读取
+
+2026-12-20 在 Windows 11 x64 10.0.26300、Intel Core i7-11850H 上，使用 Rust 1.97.0 和 Cargo 默认特性编译同一个[基准程序](../benches/geo_database.rs)。每个进程依次打开两次 ArcadiaPlus 的 `Country.mmdb`（7,903,639 字节），直到记录进程峰值工作集后才释放两个读者。A 分别通过 `std::fs::read` 和 `load_from_bytes` 加载两份独立缓冲区。B 两次调用 `load_from_file`，第二次以 32 KiB 为单位核对同一路径的文件内容。[数据库、程序与源码摘要及原始样本](../benches/geo-database-windows-x64-2026-12-20.txt)
+
+| 四轮中位数（最小值至最大值） | A 独立分配 | B 共享原始字节 |
+| --- | ---: | ---: |
+| 两次加载耗时 | 12.231 ms（11.424–13.552） | 11.807 ms（9.654–14.302） |
+| 进程峰值工作集 | 20.08 MiB（20.07–20.09） | 12.58 MiB（12.58–12.61） |
+
+每种模式先各运行一次预热，再按 `ABBAABBA` 启动八个独立进程。两次加载计时结束后，两个读者均查询三个 IPv4 地址和一个 IPv6 地址。八轮结果依次为 `CN`、`CLOUDFLARE`、`GOOGLE`、`CLOUDFLARE`。峰值工作集中位数减少 7.50 MiB（37.3%）。主机有并行编译任务，未清空系统文件缓存，耗时范围重叠，无法确认加载加速。该测试没有启动 Flutter、VPN 或 DNS 服务，不能用于推算整应用 RSS。
+
+复测时将 `CORDUIT_MMDB_FILE` 指向同一份文件。分别设置 `CORDUIT_GEO_BENCH=independent` 和 `CORDUIT_GEO_BENCH=shared`，每轮运行 `cargo bench --locked --bench geo_database`。Windows 输出进程峰值工作集字节数，各平台均输出加载耗时和查询结果。
+
+## MASQUE HTTP/3 数据报回环
+
+2026-12-20 在 Windows x64 上使用 Rust 1.97.0 构建两份 Corduit 0.4.8 全特性 Release 测试程序。两份源码只在 QUIC 发送通知的初始化处不同。A 使用 `DriverWake::default()`，靠 10 ms 接收超时回退处理写入。B 使用 `DriverWake::new()`，等待网络输入、回环通知或协议定时器。两组使用相同的 QUIC 换钥实现，均通过 13 项定向测试。[程序摘要、逐轮结果与 1,600 个原始样本](../benches/masque-http3-udp-windows-x64-2026-12-20.txt)
+
+| 四轮分位数的中位数 | A 接收超时 | B 事件唤醒 |
+| --- | ---: | ---: |
+| P50 | 19.16345 ms | 1.34950 ms |
+| P95 | 40.73985 ms | 13.33245 ms |
+| P99 | 65.38820 ms | 39.18475 ms |
+
+按 `ABBAABBA` 交替启动独立测试进程和 masque-go v0.7.0 对端。每轮经同一个 CONNECT-UDP 请求串行回显 220 个含序号的 256 字节 UDP 数据报，检查双向内容和目标端看到的 UDP 映射。前 20 次用于预热。计时从 `udp_submit` 调用前到收到回包，包含两端协议处理、进程调度和 IPv4 回环传输，排除建连与最后一次内容比对。每轮将 200 个样本按升序排列，取第 100、190、198 位，分别计算四轮中位数。
+
+独立的互通用例还验证了证书拒绝、零长度报文、一次请求两次回复、1,150 字节送达、1,151 与 2,400 字节拒绝，以及同一 UDP 映射在 quic-go v0.67.0 首次换钥前后连续完成 220 次往返。早期构建在换钥时中断，未纳入对照。当前主机有并行编译任务，B 的单轮 P99 为 7.1170–57.3388 ms。这组数据只描述本机已建立的单关联，未测公网延迟、并发吞吐、CPU 或功耗。
+
+复测当前构建时将 `CORDUIT_MASQUE_GO` 指向 masque-go v0.7.0 的 `cmd/proxy` 可执行文件。[测试程序](../src/engine/outbound/quic_interop.rs)自行创建本地测试证书和回环目标。
+
+```sh
+cargo test --release --locked --all-features --lib -- reference_server_masque_http3_datagrams measure_masque_http3_datagrams --ignored --nocapture --test-threads=1
+```
+
+## WireGuard UDP 加密回环
+
+2026-12-20 在 Windows x64、Rust 1.97.0 上对比 Corduit 0.4.8 的两次默认特性 Release 构建。两组均启用批量接收。A 使用 5 ms 套接字接收超时。B 同时等待隧道报文、应用写入通知和 IP 栈定时器。两组按 `ABBAABBA` 顺序各运行四次，每次启动独立测试进程。[逐轮数据及测试程序 SHA-256](../benches/wireguard-udp-windows-x64-2026-12-20.txt)
+
+| 每轮分位数的中位数 | A 接收超时 | B 事件唤醒 |
+| --- | ---: | ---: |
+| P50 | 15,559.10 µs | 90.35 µs |
+| P95 | 16,708.95 µs | 186.90 µs |
+| P99 | 18,296.60 µs | 456.45 µs |
+
+复测当前构建可运行 `cargo test --release --locked --lib wireguard_udp_round_trip_benchmark -- --ignored --nocapture --test-threads=1`。[测试程序](../src/engine/outbound/ip_stack/wireguard_tests.rs)在同一进程中创建两个用户态 IP 栈和 IPv4 回环套接字，内层 MTU 为 1420。单个 UDP 关联预热 32 次，随后逐次发送并校验 512 个含序号的 256 字节报文。往返时间从调用 `udp_submit` 前算到验证回包后，包含加解密、两端协议栈、线程调度和回显，排除握手与 DNS。
+
+Windows 上的接收超时受定时器粒度和调度影响。B 的单轮 P99 在 213.2–1,236.6 µs 之间。测试期间宿主机另有 Android 构建任务。本批只测量本机串行往返，未测公网延迟、并发吞吐、CPU 占用或功耗。
+
+## WireGuard TCP 加密回环
+
+2026-12-20 在 Windows x64 使用 Rust 1.97.0、Corduit 0.4.8 默认特性 Release 构建和独立的 sing-box 1.14.10 对端。每轮重新启动两个进程并建立带预共享密钥的 IPv4 隧道。对端只将测试目标转发至本机回环监听器。[五轮原始数据及两个程序的 SHA-256](../benches/wireguard-tcp-windows-x64-2026-12-20.txt)
+
+| 方向 | 应用载荷速率中位数 | 五轮范围 | 测试进程 CPU 时间中位数 |
+| --- | ---: | ---: | ---: |
+| 上传 | 69.68 MiB/s | 58.61–70.46 MiB/s | 328.125 ms |
+| 下载 | 98.49 MiB/s | 94.95–101.48 MiB/s | 218.750 ms |
+
+[测试程序](../src/engine/outbound/ip_stack/wireguard_tests.rs)在同一条内层 TCP 连接上双向各预热 8 个 32 KiB 块，再依次上传和下载各 512 块（16 MiB）。每个方向从启动传输线程前计时至接收端验证全部序号和内容、发送线程退出。Windows `GetProcessTimes` 统计测试进程所有线程的用户态和内核态时间，包含 Corduit、目标套接字和数据校验，不含独立对端。多线程 CPU 时间可以高于实际耗时。测试期间宿主机还有其他构建任务。这组数据只反映单条本机连接，未测公网带宽、并发容量或功耗。
+
+复测时将 `CORDUIT_SING_BOX` 设为启用 WireGuard 和 gVisor 的 sing-box 可执行文件路径，运行 `cargo test --release --locked --lib wireguard_tcp_bulk_benchmark -- --ignored --nocapture --test-threads=1`。每轮两项速率分别按 16 MiB 除以实际秒数计算，再按方向取中位数。
 
 ## 四个内核的 SOCKS5 DIRECT 环回对照
 
@@ -467,29 +556,17 @@ flowchart TD
 - **判定分配问题要看分配器火焰，不要看业务函数。** 当 `malloc`/`free`/`realloc` 占据样本前列时，问题通常不在算得多的函数里，而在每次调用都分配的那个“无害”的辅助函数里。
 - **线程数稳定不等于没有循环。** 稳态线程数只能排除“反复建连”，无法排除“长命线程内部死循环”；后者的判据是 `voluntary_ctxt_switches` 与线程 `TIME+`。
 
-## 缺陷类型五：把「列表字段」的查找放进连接路径
+## 连接列表与 DNS 开销
 
-连接列表要显示“这个域名解析到了哪个 IP”，这是**展示**需求；而一个 CONNECT 或一次 SOCKS5 请求要成立，根本不需要这个地址。
+HTTP `CONNECT` 和 SOCKS5 可以直接把域名交给远端代理。本机为列表额外解析一次会暴露域名，所得地址也可能与实际出口不同。当前实现直接记录 IP 字面量。直连 TCP 建立后，从 `peer_addr()` 读取实际对端。远端解析且目标地址未知时，列表保留域名，目的 IP 留空。路由规则、代理节点及直连拨号所需的解析仍按正常策略执行。
 
-原先的实现把两者混在一起：
+`fill_destination_ip_in_background` 作为兼容接口保留，只接受 IP 字面量，不派生线程或发起 DNS 查询。`TrackedConnection::destination_ip()` 和 `set_destination_ip()` 负责读取和更新已知地址。
 
-- HTTP `CONNECT`：中继启动**之前**先算一次显示地址，且策略是 **engine resolver 优先**；
-- SOCKS5：在成功回复之后、中继第一字节之前，做一次系统解析（上界 3 s）。
+运行 `cargo test --locked --test connection_dns` 可在本机复测。[回环测试](../tests/connection_dns.rs)让 HTTP `CONNECT` 和 SOCKS5 各转发一个不同的域名，同时保留一条直连。测试代理收到两个完整域名。受控 DNS 只收到直连目标的 A 和 AAAA 查询。三条连接都完成双向数据传输，列表中只有直连一项显示实际对端 IP。
 
-后果在桌面上最明显。浏览器对 `CONNECT` 的目标**不会先解析**（它把域名直接交给代理），所以引擎解析缓存对这枚域名是冷的：profile 的上游若是远程 DoH，每个新域名都实付一个网络往返——上游不可达时更高，直到引擎解析器的整体预算——而它挡在中继启动之前。一个页面有几十个新域名、视频还要按清单逐个命中新主机。“手机很快、桌面很慢”的差异正来自这里：TUN 侧（手机）的同一字段用的是系统解析器，成本接近零；桌面走 HTTP `CONNECT`，付的是引擎解析器的冷查询。
+状态、流量摘要及连接列表均使用 `global_tracker()`。`active_count()` 统计跟踪器中的活动记录，关闭后回落。TCP 半连接与等待到期的 UDP 映射由网络栈独立维护。`total_count()` 用于累计建连统计。回归测试覆盖 4,096 条 TCP 和 UDP 记录的创建与回收。
 
-修复把两者拆开：
-
-- 先 `track`，中继立刻开始；
-- 地址交给 `fill_destination_ip_in_background`（`engine/connection_tracker.rs`）在独立的 `corduit-display-ip` 线程里补写，连接提前结束时它随 `Arc` 一起消失；并发同名查询由 RecurseX 的请求合并去重，代价有上界。
-
-字段因此必须可写：`TrackedConnection::destination_ip` 从公开字段变为 `RwLock<Option<String>>` + `destination_ip()` / `set_destination_ip()`，写入方（解析线程）与读取方（FFI DTO、RPC）就此解耦。
-
-### 同一次修复里补上的另一件事：接受套接字一律 `TCP_NODELAY`
-
-中继写出的是小块（请求头、记录层分片），Nagle 会把第二块压在第一块的 ACK 之后。`common/listener.rs` 的接受循环现在对每个连接设置 `TCP_NODELAY`：空闲时它不改变任何行为（没有未确认数据就不会延迟），有数据时它去掉的是本地这一跳的排队延迟。
-
-**通用规则：只服务展示的字段，只能在不挡路的地方计算。** 显示地址、进程名、命中规则这类字段，全部允许“稍后变正确”；把它们安排在连接路径上，就是对每一次连接收展示税。
+`common/listener.rs` 为接受的 TCP 套接字设置 `TCP_NODELAY`，减少小块请求头和记录层分片在本地等待前一块 ACK 的时间。
 
 ## 空转的可观测特征
 
@@ -574,7 +651,7 @@ TUN DNS 使用 64 个待处理报文的 FIFO，按需创建最多 4 个解析线
 
 对应的取舍写在代码里而不是文档里：
 
-- **文本规则集**（`RuleProviderBehavior::Domain` / `Classical`）不再用 `HashSet<Box<str>>` 存精确与后缀条目，而是构建同一个 `SuccinctSet`；`IP-CIDR` / `SRC-IP-CIDR` 也从 `Vec<IpNet>` 改为 `IpRangeSet`。收益是两处：常驻内存随前缀去重下降，加载期的峰值只保留一份字符串列表（构建完成后即释放，不再保留 `CompiledRuleEntry` 数组）。
+- **文本规则集**逐条写入域名压缩构建器和 `IpRangeSet`，加载时即检查条目、关键词与正则表达式上限。文件内容和构建缓冲仅在本次加载期间持有。匹配索引在完整验证后一次替换，失败时此前生效的索引仍可继续匹配。
 - **Geo 分类惰性编译**：`geosite.dat` 只常驻文件本体（零拷贝 `Arc<[u8]>`）与每个分类的「名字 + 字节区间」；分类首次被规则点名时才解码并缓存。一个 profile 通常只用十来个分类，其余上千个分类的常驻开销只是名字。
 - **二进制规则集**：`.srs` / `.mrs` 的域集直接就是压缩域集，解码时不经过中间文本形态；地址集直接合并成区间。
 

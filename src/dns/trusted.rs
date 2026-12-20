@@ -323,10 +323,18 @@ mod tests {
     /// the question are thrown away rather than trusted.
     fn spawn_responder(respond: impl Fn(&Message) -> Option<Message> + Send + 'static) -> u16 {
         let server = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind a loopback socket");
+        let port = server.local_addr().expect("bound address").port();
+        serve_udp(server, respond);
+        port
+    }
+
+    fn serve_udp(
+        server: std::net::UdpSocket,
+        respond: impl Fn(&Message) -> Option<Message> + Send + 'static,
+    ) {
         server
             .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("a read timeout, so the thread cannot outlive the test forever");
-        let port = server.local_addr().expect("bound address").port();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 4096];
             while let Ok((len, peer)) = server.recv_from(&mut buf) {
@@ -340,7 +348,28 @@ mod tests {
                 }
             }
         });
-        port
+    }
+
+    // A port selected for one transport may already be reserved for the other.
+    // Acquire both sockets before starting any worker or arming the resolver.
+    fn loopback_pair() -> (std::net::TcpListener, std::net::UdpSocket) {
+        for attempt in 1..=16 {
+            let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            match std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
+                Ok(udp) => return (tcp, udp),
+                Err(err)
+                    if attempt < 16
+                        && matches!(
+                            err.kind(),
+                            io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    continue;
+                }
+                Err(err) => panic!("cannot reserve a shared DNS port: {err}"),
+            }
+        }
+        unreachable!()
     }
 
     fn poisoned_answer() -> recurse_x::Record {
@@ -471,14 +500,14 @@ mod tests {
     fn truncated_udp_uses_the_same_tcp_endpoint() {
         use std::io::{Read, Write};
         let _exclusive = exclusive();
-        let port = spawn_responder(|query| {
+        let (server, udp) = loopback_pair();
+        serve_udp(udp, |query| {
             let mut reply = Message::new(query.id);
             reply.flags.qr = true;
             reply.flags.tc = true;
             reply.questions.clone_from(&query.questions);
             Some(reply)
         });
-        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
         let _armed = Armed::new(vec![server.local_addr().unwrap()]);
         let worker = std::thread::spawn(|| resolve("example.test", false));
         server.set_nonblocking(true).unwrap();

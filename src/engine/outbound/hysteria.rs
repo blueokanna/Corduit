@@ -48,7 +48,7 @@
 //!   alternative encapsulations of the UDP socket underneath (a fake TCP
 //!   stream, WeChat's UDP shape). A server expecting one drops plain QUIC in
 //!   silence, so a config naming one is a hard error carrying the reason.
-//! * `disable-mtu-discovery` has no equivalent here and warns.
+//! * Enabling `disable-mtu-discovery` fails configuration validation.
 
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
@@ -61,11 +61,10 @@ use crate::protocol::quic::{
     QuicSendStream, QuicStreamPair, XPlus,
 };
 use parking_lot::Mutex;
-use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// First byte of the control stream.
 const PROTOCOL_VERSION: u8 = 3;
@@ -79,6 +78,17 @@ const MAX_MESSAGE: usize = 8192;
 /// hello, and those reads happen under the connection mutex — an unbounded
 /// read would park every subsequent relay behind it forever.
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+// v1 rejects zero rates. The wire unit is bytes per second, whereas the
+// profile uses decimal megabits per second. This is a negotiation setting.
+const DEFAULT_RATE_MBPS: u64 = 100;
+const BYTES_PER_MEGABIT: u64 = 125_000;
+
+fn remaining(end: Instant) -> Result<Duration> {
+    end.checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| Error::network("Hysteria connection deadline exceeded"))
+}
 
 /// Hysteria 1 outbound settings (kept for introspection and tests).
 #[derive(Debug, Clone)]
@@ -116,21 +126,21 @@ pub struct HysteriaOutbound {
     config: OutboundConfig,
     hy_config: HysteriaConfig,
     connection: Mutex<Option<Arc<HysteriaConnection>>>,
+    #[cfg(test)]
+    pub(super) fixture_root: Option<&'static [u8]>,
 }
 
 /// An authenticated Hysteria 1 connection plus the control stream that keeps
 /// it alive. Every `relay_tcp` opens a fresh bi-stream on it.
 struct HysteriaConnection {
     conn: Arc<ClientConnection>,
-    /// The control stream's receive half. The server sends nothing after its
-    /// hello, but the stream has to stay open: a server that watches the
-    /// control stream treats a reset one as the client leaving.
-    #[allow(dead_code)]
-    control: Mutex<QuicRecvStream>,
+    // Both halves must stay open for the lifetime of the session.
+    _control: (QuicSendStream, QuicRecvStream),
 }
 
 impl HysteriaOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
+        crate::engine::config::validate_node_options(&config, &config.tag)?;
         let server = config
             .server
             .clone()
@@ -151,6 +161,9 @@ impl HysteriaOutbound {
                 "Hysteria 1 requires an `auth` string (the server's password-mode credential)",
             ));
         }
+        if auth.len() > usize::from(u16::MAX) {
+            return Err(Error::config("Hysteria auth exceeds 65535 bytes"));
+        }
 
         let obfs = config
             .options
@@ -169,19 +182,6 @@ impl HysteriaOutbound {
                 "Hysteria 1 obfs `{mode}` is a UDP packet encapsulation this build does not \
                      implement; only the default (XPlus) is available"
             )));
-        }
-
-        if config
-            .options
-            .get("disable-mtu-discovery")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            warn!(
-                "Hysteria outbound '{}': `disable-mtu-discovery` is a QUIC-internal knob with no \
-                 equivalent in this transport; ignoring",
-                config.tag
-            );
         }
 
         let hy_config = HysteriaConfig {
@@ -224,12 +224,22 @@ impl HysteriaOutbound {
                 .filter(|s| !s.trim().is_empty()),
         };
 
+        for key in ["up", "down", "up-mbps", "down-mbps"] {
+            if config.options.get(key).is_some_and(|v| {
+                v.as_u64()
+                    .is_none_or(|rate| rate == 0 || rate > u64::from(u32::MAX))
+            }) {
+                return Err(Error::config(
+                    "Hysteria requires positive integer rates in Mbps",
+                ));
+            }
+        }
         debug!(
             "Creating Hysteria outbound: server={}:{}, alpn={}, obfs={:?}, up={:?}, down={:?}",
             hy_config.server,
             hy_config.port,
             hy_config.alpn,
-            hy_config.obfs,
+            hy_config.obfs.is_some(),
             hy_config.up_mbps,
             hy_config.down_mbps
         );
@@ -238,6 +248,8 @@ impl HysteriaOutbound {
             config,
             hy_config,
             connection: Mutex::new(None),
+            #[cfg(test)]
+            fixture_root: None,
         })
     }
 
@@ -254,6 +266,10 @@ impl HysteriaOutbound {
             .unwrap_or_else(|| self.hy_config.server.clone());
 
         let mut cfg = QuicClientConfig::new(socket_addr, server_name);
+        #[cfg(test)]
+        {
+            cfg.fixture_root = self.fixture_root;
+        }
         cfg.alpn = vec![self.hy_config.alpn.clone()];
         cfg.skip_cert_verify = self.hy_config.skip_cert_verify;
         cfg.idle_timeout = Duration::from_secs(30);
@@ -261,16 +277,20 @@ impl HysteriaOutbound {
         // idle timeout. Ten seconds holds a NAT mapping open with no
         // measurable traffic.
         cfg.keep_alive_interval = Some(Duration::from_secs(10));
-        cfg.max_concurrent_bidi_streams = 100;
-        cfg.max_concurrent_uni_streams = 100;
+        cfg.max_concurrent_bidi_streams = 0;
+        cfg.max_concurrent_uni_streams = 0;
         if let Some(password) = &self.hy_config.obfs {
             cfg.obfs = Some(Arc::new(PacketObfs::XPlus(XPlus::new(password.as_bytes()))));
         }
         cfg
     }
 
-    fn get_or_create_connection(&self) -> Result<Arc<HysteriaConnection>> {
-        let mut guard = self.connection.lock();
+    fn get_or_create_connection(&self, timeout: Duration) -> Result<Arc<HysteriaConnection>> {
+        let end = Instant::now() + timeout.min(CONNECTION_TIMEOUT);
+        let mut guard = self
+            .connection
+            .try_lock_until(end)
+            .ok_or_else(|| Error::network("Hysteria connection lock timed out"))?;
         if let Some(conn) = guard.as_ref()
             && !conn.conn.is_closed()
         {
@@ -280,7 +300,7 @@ impl HysteriaOutbound {
         let socket_addr = crate::common::socket::resolve_host(
             &self.hy_config.server,
             self.hy_config.port,
-            Duration::from_secs(30),
+            remaining(end)?,
         )
         .map_err(|e| {
             Error::network(format!(
@@ -297,14 +317,32 @@ impl HysteriaOutbound {
             ))
         })?;
 
-        let client = QuicClient::new(self.build_quic_config(socket_addr));
+        let mut config = self.build_quic_config(socket_addr);
+        config.handshake_timeout = config.handshake_timeout.min(remaining(end)?);
+        let client = QuicClient::new(config);
         let conn = client
             .connect()
             .map_err(|e| Error::network(format!("QUIC handshake failed: {e}")))?;
         debug!("Hysteria QUIC connection established to {socket_addr}");
 
+        let control = self
+            .authenticate(&conn, end.min(Instant::now() + CONTROL_READ_TIMEOUT))
+            .inspect_err(|_| conn.close())?;
+        let hy = Arc::new(HysteriaConnection {
+            conn,
+            _control: control,
+        });
+        *guard = Some(hy.clone());
+        Ok(hy)
+    }
+
+    fn authenticate(
+        &self,
+        conn: &ClientConnection,
+        end: Instant,
+    ) -> Result<(QuicSendStream, QuicRecvStream)> {
         let (mut send, mut recv) = conn
-            .open_bi()
+            .open_bi_until(Some(end))
             .map_err(|e| Error::network(format!("Failed to open the control stream: {e}")))?;
 
         // The control stream is where the server decides whether we may enter.
@@ -312,17 +350,14 @@ impl HysteriaOutbound {
         // rejected credential fails once with the server's own reason instead
         // of every stream failing in turn.
         let hello = encode_client_hello(
-            self.hy_config.up_mbps.unwrap_or(0),
-            self.hy_config.down_mbps.unwrap_or(0),
+            self.hy_config.up_mbps.unwrap_or(DEFAULT_RATE_MBPS) * BYTES_PER_MEGABIT,
+            self.hy_config.down_mbps.unwrap_or(DEFAULT_RATE_MBPS) * BYTES_PER_MEGABIT,
             self.hy_config.auth.as_bytes(),
         );
-        send.write_all(&hello)
+        send.send_control(&hello, end)
             .map_err(|e| Error::network(format!("Failed to send the client hello: {e}")))?;
-        send.flush()
-            .map_err(|e| Error::network(format!("Failed to flush the client hello: {e}")))?;
 
-        let (ok, send_bps, recv_bps, message) =
-            read_server_hello(&mut recv, Instant::now() + CONTROL_READ_TIMEOUT)?;
+        let (ok, send_bps, recv_bps, message) = read_server_hello(&mut recv, end)?;
         if !ok {
             return Err(Error::network(format!(
                 "Hysteria server rejected the auth string: {}",
@@ -331,18 +366,13 @@ impl HysteriaOutbound {
         }
         debug!("Hysteria auth accepted (server send={send_bps} B/s recv={recv_bps} B/s)");
 
-        let hy = Arc::new(HysteriaConnection {
-            conn,
-            control: Mutex::new(recv),
-        });
-        *guard = Some(hy.clone());
-        Ok(hy)
+        Ok((send, recv))
     }
 }
 
 impl OutboundProxy for HysteriaOutbound {
     fn connect(&self) -> Result<()> {
-        let _conn = self.get_or_create_connection()?;
+        let _conn = self.get_or_create_connection(CONNECTION_TIMEOUT)?;
         info!(
             "Hysteria outbound '{}' connected to {}:{}",
             self.config.tag, self.hy_config.server, self.hy_config.port
@@ -380,63 +410,13 @@ impl OutboundProxy for HysteriaOutbound {
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
-        let url = crate::common::url::Url::parse(test_url)
-            .map_err(|e| Error::config(format!("Invalid test URL: {e}")))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::config("Test URL has no host"))?
-            .to_string();
-        let url_port = url
-            .port()
-            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-        let path = if url.path().is_empty() {
-            "/"
-        } else {
-            url.path()
-        };
-
-        let start = std::time::Instant::now();
-        let conn = self.get_or_create_connection()?;
-        let (mut send, mut recv) =
-            conn.open_tcp_stream(&TargetAddr::Domain(host.clone(), url_port))?;
-
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: Corduit/1.0\r\n\r\n"
-        );
-        send.write_all(request.as_bytes())
-            .map_err(|e| Error::network(format!("Failed to send probe request: {e}")))?;
-        send.flush()
-            .map_err(|e| Error::network(format!("Failed to flush probe request: {e}")))?;
-
-        // A QUIC stream read parks until data arrives; the control-plane
-        // reads carry a deadline, so a silent peer costs ten seconds rather
-        // than the caller's whole budget.
-        let deadline = Instant::now() + timeout;
-        let mut first = [0u8; 5];
-        let mut filled = 0usize;
-        while filled < first.len() {
-            let n = match recv.read_with_deadline(&mut first[filled..], deadline) {
-                Ok(0) => {
-                    return Err(Error::network(
-                        "Hysteria latency probe: the stream closed before a status line",
-                    ));
-                }
-                Ok(n) => n,
-                Err(e) => {
-                    return Err(Error::network(format!(
-                        "Failed to read probe response: {e}"
-                    )));
-                }
-            };
-            filled += n;
-        }
-        if first == *b"HTTP/" {
-            Ok(start.elapsed())
-        } else {
-            Err(Error::protocol(
-                "Hysteria latency probe did not get an HTTP status line",
-            ))
-        }
+        let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
+        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let conn = self.get_or_create_connection(probe.remaining()?)?;
+        let (send, recv) =
+            conn.open_tcp_stream(&target, probe.remaining()?.min(CONTROL_READ_TIMEOUT))?;
+        let pair = QuicStreamPair::new(send, recv);
+        probe.finish_stream(probe.bound_stream(Box::new(pair)))
     }
 
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
@@ -449,8 +429,8 @@ impl OutboundProxy for HysteriaOutbound {
         target: TargetAddr,
         connection: Option<Arc<TrackedConnection>>,
     ) -> Result<()> {
-        let conn = self.get_or_create_connection()?;
-        let (send, recv) = conn.open_tcp_stream(&target)?;
+        let conn = self.get_or_create_connection(CONNECTION_TIMEOUT)?;
+        let (send, recv) = conn.open_tcp_stream(&target, CONTROL_READ_TIMEOUT)?;
         debug!(
             "Hysteria: relaying TCP to {target} via {}:{}",
             self.hy_config.server, self.hy_config.port
@@ -461,19 +441,22 @@ impl OutboundProxy for HysteriaOutbound {
 
 impl HysteriaConnection {
     /// Open one bi-stream and negotiate a TCP target on it.
-    fn open_tcp_stream(&self, target: &TargetAddr) -> Result<(QuicSendStream, QuicRecvStream)> {
+    fn open_tcp_stream(
+        &self,
+        target: &TargetAddr,
+        timeout: Duration,
+    ) -> Result<(QuicSendStream, QuicRecvStream)> {
+        let end = Instant::now() + timeout;
         let (mut send, mut recv) = self
             .conn
-            .open_bi()
+            .open_bi_until(Some(end))
             .map_err(|e| Error::network(format!("Failed to open a TCP stream: {e}")))?;
 
         let request = encode_client_request(false, &target.host(), target.port());
-        send.write_all(&request)
+        send.send_control(&request, end)
             .map_err(|e| Error::network(format!("Failed to send the TCP request: {e}")))?;
-        send.flush()
-            .map_err(|e| Error::network(format!("Failed to flush the TCP request: {e}")))?;
 
-        let response = read_server_response(&mut recv, Instant::now() + CONTROL_READ_TIMEOUT)?;
+        let response = read_server_response(&mut recv, end)?;
         if !response.ok {
             return Err(Error::network(format!(
                 "Hysteria server refused {target}: {}",
@@ -661,6 +644,52 @@ mod tests {
     }
 
     #[test]
+    fn probe_budget_limits_lock_and_silent_quic_server() {
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut cfg = config(&[("auth", string("key")), ("sni", string("localhost"))]);
+        cfg.server = Some("127.0.0.1".into());
+        cfg.port = Some(peer.local_addr().unwrap().port());
+        let proxy = HysteriaOutbound::new(cfg).unwrap();
+        // The silent peer must receive a real Initial. Give the debug build
+        // time to prepare the first flight and schedule the QUIC driver.
+        for (locked, budget) in [
+            (true, Duration::from_millis(180)),
+            (false, Duration::from_secs(1)),
+        ] {
+            let _guard = locked.then(|| proxy.connection.lock());
+            let start = Instant::now();
+            let err = proxy
+                .test_http_latency("https://target.invalid/", budget)
+                .unwrap_err()
+                .to_string();
+            let elapsed = start.elapsed();
+            assert!(
+                err.contains(if locked {
+                    "lock timed out"
+                } else {
+                    "handshake timeout"
+                }),
+                "{err}"
+            );
+            assert!(
+                elapsed >= budget && elapsed < budget + Duration::from_secs(1),
+                "{elapsed:?} for {budget:?}"
+            );
+            if locked {
+                peer.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    peer.recv(&mut [0; 4096]).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                peer.set_nonblocking(false).unwrap();
+            }
+        }
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert!(peer.recv(&mut [0; 4096]).unwrap() >= 1200);
+        assert!(proxy.connection.lock().is_none());
+    }
+
+    #[test]
     fn the_client_hello_is_the_documented_byte_layout() {
         let hello = encode_client_hello(1_000_000, 2_000_000, b"secret");
         assert_eq!(hello[0], PROTOCOL_VERSION);
@@ -716,9 +745,14 @@ mod tests {
     fn the_password_spelling_is_accepted_as_auth() {
         let cfg = build(&[("password", string("hunter2"))]).unwrap();
         assert_eq!(cfg.auth, "hunter2");
-        // `auth` wins when both are present: it is v1's own name.
-        let cfg = build(&[("password", string("ignored")), ("auth", string("chosen"))]).unwrap();
-        assert_eq!(cfg.auth, "chosen");
+        assert!(build(&[("password", string("first")), ("auth", string("second"))]).is_err());
+        assert!(
+            build(&[
+                ("password", string("first")),
+                ("disable-mtu-discovery", true.into())
+            ])
+            .is_err()
+        );
     }
 
     #[test]

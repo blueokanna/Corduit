@@ -4,7 +4,7 @@ use crate::engine::geo::ipset::IpRangeSet;
 use crate::engine::ruleset::succinct::DomainMatcher;
 use crate::engine::ruleset::{
     DomainCondition, HeadlessRule, LogicalMode, MAX_LOGICAL_DEPTH, REGEX_SIZE_LIMIT, RuleBudget,
-    Transport, compile_regex, lowercase_mihomo_hostname, parse_port_ranges,
+    Transport, append_port_ranges, compile_regex, lowercase_mihomo_hostname,
 };
 use ipnet::IpNet;
 use std::borrow::Cow;
@@ -211,8 +211,19 @@ fn leaf(
                 "NETWORK" => rule
                     .network
                     .push(Transport::parse(pattern).ok_or_else(invalid)?),
-                "DST-PORT" => rule.ports = parse_port_ranges(pattern.split('/'))?,
-                "SRC-PORT" => rule.src_ports = parse_port_ranges(pattern.split('/'))?,
+                "DST-PORT" | "SRC-PORT" => {
+                    let ports = if kind == "DST-PORT" {
+                        &mut rule.ports
+                    } else {
+                        &mut rule.src_ports
+                    };
+                    for (i, part) in pattern.split('/').enumerate() {
+                        if i != 0 {
+                            budget.spend_entries(1)?;
+                        }
+                        append_port_ranges(ports, part, budget)?;
+                    }
+                }
                 _ => return Err(invalid()),
             }
             if rule.condition_count() == 0 {

@@ -1,6 +1,7 @@
 //! Strict, offline import. No runtime providers, listeners or global settings are touched.
 pub(crate) mod codec;
 mod nodes;
+pub(in crate::engine) use nodes::options as validate_node_options;
 pub(crate) use nodes::provider_nodes;
 mod providers;
 mod rules;
@@ -186,7 +187,11 @@ fn import_value(doc: Value) -> Result<ImportedConfig> {
     let string_rules = root
         .get("rules")
         .and_then(Value::as_array)
-        .is_some_and(|rules| rules.first().is_some_and(Value::is_string));
+        .is_some_and(|rules| {
+            rules.first().is_some_and(|v| {
+                v.is_string() || v.as_object().is_some_and(|o| o.contains_key("match"))
+            })
+        });
     let clash = !native
         && (string_rules
             || root.keys().any(|key| {
@@ -215,7 +220,9 @@ fn import_value(doc: Value) -> Result<ImportedConfig> {
         .enumerate()
         .map(|(i, value)| {
             let path = format!("rules[{i}]");
-            if clash {
+            if value.as_object().is_some_and(|m| m.contains_key("match")) {
+                rules::action(value, &path, &aliases)
+            } else if clash {
                 rules::parse(text(&value, &path)?, &path, &aliases)
             } else {
                 rules::native(value, &path)

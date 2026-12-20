@@ -439,12 +439,14 @@ impl EngineResolver {
             }
         }
 
-        let countries: Vec<String> = if explicit_fallback && settings.geoip {
-            vec![settings.geoip_code.trim().to_ascii_uppercase()]
+        let (countries, country) = if explicit_fallback && settings.geoip {
+            let countries = vec![settings.geoip_code.trim().to_ascii_uppercase()];
+            let manager = crate::engine::geoip::GeoIpManager::with_lazy_discovery();
+            let country = country_lookup(&countries, manager);
+            (countries, country)
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
-        let country = country_lookup(&countries);
         let suspect = SuspectPolicy {
             bogus: explicit_fallback,
             networks,
@@ -1146,24 +1148,21 @@ fn hosts_table(hosts: &HashMap<String, IpAddr>) -> (HostsTable, bool) {
     (table, pins_localhost_subtree)
 }
 
-/// Build the country matcher, if the filter needs one.
-///
-/// Loaded lazily so a profile that does not ask for country filtering never
-/// pays for a database read. When no database is present the matcher stays
-/// `None` and says so once — a filter that silently passed every answer would
-/// be worse than no filter, because the operator would believe the signal was
-/// working.
-fn country_lookup(codes: &[String]) -> Option<CountryLookup> {
-    if codes.is_empty() {
-        return None;
-    }
-    let manager = Arc::new(crate::engine::geoip::GeoIpManager::from_embedded_country_database());
-    if !manager.is_loaded() {
-        warn!(
-            "dns.fallback-filter.geoip is configured but no GeoIP database is available; country \
-             filtering is inactive (bogon, ipcidr and domain filtering still apply)"
-        );
-        return None;
+/// Keep other fallback signals active when a requested country is unavailable.
+fn country_lookup(
+    codes: &[String],
+    manager: crate::engine::geoip::GeoIpManager,
+) -> Option<CountryLookup> {
+    use crate::engine::geoip::CountryMatcher;
+    // A site-only installation reports is_loaded(), but cannot classify any
+    // IP. Arming that matcher would retry every public address via fallback.
+    for code in codes {
+        if let Err(error) = manager.validate_geoip(code) {
+            warn!(
+                "dns.fallback-filter.geoip is inactive: {error}. Bogon, ipcidr and domain filtering still apply"
+            );
+            return None;
+        }
     }
     Some(Arc::new(move |code: &str, ip: IpAddr| {
         manager.matches_country(code, ip)
@@ -1706,6 +1705,51 @@ mod tests {
                 "listener: {pattern}, {host}"
             );
             client.shutdown();
+        }
+    }
+
+    #[test]
+    fn country_filter_requires_an_address_source_for_the_configured_code() {
+        use crate::engine::geoip::{
+            GeoIpManager,
+            tests::{geoip_fixture, geosite_fixture},
+        };
+
+        let manager = GeoIpManager::new();
+        manager.load_database_from_bytes(geosite_fixture()).unwrap();
+        assert!(manager.is_loaded());
+        let codes = vec!["CN".to_owned()];
+        assert!(country_lookup(&codes, manager.clone()).is_none());
+        manager.load_database_from_bytes(geoip_fixture()).unwrap();
+        assert!(country_lookup(&["US".into()], manager.clone()).is_none());
+
+        let (primary, _primary) = spawn_udp_server(|name| {
+            Some(if name.to_ascii() == "inside.test" {
+                Ipv4Addr::new(36, 1, 2, 3)
+            } else {
+                Ipv4Addr::new(8, 8, 8, 8)
+            })
+        });
+        let (fallback, _fallback) = spawn_udp_server(|_| Some(Ipv4Addr::new(1, 1, 1, 1)));
+        let mut resolver = EngineResolver::from_settings(EngineDnsSettings {
+            nameservers: vec![format!("127.0.0.1:{primary}")],
+            fallback: vec![format!("127.0.0.1:{fallback}")],
+            geoip: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let plan = Arc::get_mut(&mut resolver.plan).unwrap();
+        plan.country = country_lookup(&codes, manager);
+        plan.suspect.countries = codes;
+        for _ in 0..2 {
+            assert_eq!(
+                resolver.resolve_ips("inside.test", false).unwrap(),
+                [v4("36.1.2.3")]
+            );
+            assert_eq!(
+                resolver.resolve_ips("outside.test", false).unwrap(),
+                [v4("1.1.1.1")]
+            );
         }
     }
 

@@ -28,6 +28,8 @@ const RELAY_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 pub struct TlsConnector {
     inner: Arc<TlsCache<Arc<courierust::courierust_tls::TlsConnector>>>,
     config: ClientConfig,
+    #[cfg(test)]
+    fixture_roots: Option<RootStore>,
 }
 
 impl TlsConnector {
@@ -36,7 +38,17 @@ impl TlsConnector {
         Ok(Self {
             inner: Arc::new(TlsCache::new()),
             config,
+            #[cfg(test)]
+            fixture_roots: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trust_fixture(&mut self, cert: &[u8]) {
+        let mut roots = RootStore::new();
+        roots.add_der(cert.to_vec());
+        self.fixture_roots = Some(roots);
+        self.inner = Arc::new(TlsCache::new());
     }
 
     fn build(&self, now: i64) -> Arc<courierust::courierust_tls::TlsConnector> {
@@ -46,6 +58,8 @@ impl TlsConnector {
         } else {
             system_root_store().clone()
         };
+        #[cfg(test)]
+        let roots = self.fixture_roots.clone().unwrap_or(roots);
         let inner = courierust::courierust_tls::TlsConnector::new(
             courierust::courierust_tls::ClientConfig {
                 roots,

@@ -25,15 +25,25 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+mod chain;
 mod direct;
 mod group;
+#[cfg(feature = "quic")]
+mod h3;
 mod http;
 #[cfg(feature = "hysteria")]
 mod hysteria;
 #[cfg(feature = "hysteria2")]
 mod hysteria2;
+#[cfg(feature = "ip-tunnel")]
+mod ip_stack;
+mod masque;
 mod metered;
 mod naive;
+#[cfg(all(test, feature = "quic"))]
+mod quic_interop;
+#[cfg(any(feature = "hysteria2", feature = "tuic"))]
+mod quic_relay;
 mod reject;
 mod shadowsocks;
 #[cfg(feature = "shadowtls")]
@@ -54,11 +64,50 @@ mod vmess;
 #[cfg(feature = "wireguard")]
 mod wireguard;
 
+pub use chain::TcpHop;
+pub(crate) use chain::validate_chains;
 pub use direct::DirectOutbound;
 pub use direct::relay_bidirectional_with_connection;
 pub(crate) use direct::relay_inbound;
 pub use group::{GroupOutbound, GroupStrategy};
 pub use http::HttpOutbound;
+pub use masque::MasqueOutbound;
+#[cfg(test)]
+mod test_tls {
+    use courierust::courierust_tls::{Identity, ServerConfig, TlsAcceptor, TlsVersion};
+    pub const CERT: &[u8] = include_bytes!("../protocol/tls13/testdata/ec_cert.der");
+
+    pub fn write_fixture(dir: &std::path::Path) {
+        let key = include_bytes!("../protocol/tls13/testdata/ec_key.der");
+        for (file, label, data) in [
+            ("cert.pem", "CERTIFICATE", CERT),
+            ("key.pem", "PRIVATE KEY", key.as_slice()),
+        ] {
+            let b64 = courierust::courierust_crypto::base64::encode(data);
+            std::fs::write(
+                dir.join(file),
+                format!("-----BEGIN {label}-----\n{b64}\n-----END {label}-----\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    pub fn acceptor(alpn: &[u8]) -> TlsAcceptor {
+        let key = include_bytes!("../protocol/tls13/testdata/ec_key.der");
+        TlsAcceptor::new(ServerConfig {
+            identity: Identity::from_der(vec![CERT.to_vec()], key.to_vec()).unwrap(),
+            alpn: if alpn.is_empty() {
+                vec![]
+            } else {
+                vec![alpn.to_vec()]
+            },
+            min_version: TlsVersion::Tls13,
+            max_version: TlsVersion::Tls13,
+            session_ticket_key: None,
+            client_auth: None,
+        })
+    }
+}
 #[cfg(feature = "hysteria")]
 pub use hysteria::HysteriaOutbound;
 #[cfg(feature = "hysteria2")]
@@ -257,6 +306,17 @@ pub trait OutboundProxy: Send + Sync {
         None
     }
 
+    /// Only manual selectors accept a persisted member selection.
+    fn is_selector(&self) -> bool {
+        false
+    }
+
+    /// A stream handshake that can run on an existing connection. Unsupported
+    /// leaves and policy groups cannot accidentally bypass a preceding hop.
+    fn tcp_hop(&self) -> Option<TcpHop<'_>> {
+        None
+    }
+
     /// Only an unwrapped DIRECT leaf may bypass the blocking protocol relay.
     fn as_direct(&self) -> Option<&DirectOutbound> {
         None
@@ -304,6 +364,11 @@ pub trait OutboundProxy: Send + Sync {
             sink.deliver(target, &response);
         }
         Ok(())
+    }
+
+    /// Health checks skip transports without an end-to-end HTTP probe.
+    fn supports_http_probe(&self) -> bool {
+        true
     }
 
     /// Measure HTTP latency through this outbound.
@@ -383,6 +448,16 @@ pub(crate) fn build_outbound_proxy(
             ));
         }
         OutboundType::Naive => Some(Arc::new(NaiveOutbound::new(config.clone())?)),
+        OutboundType::Masque => Some(Arc::new(MasqueOutbound::new(config.clone())?)),
+        #[cfg(feature = "ip-tunnel")]
+        OutboundType::ConnectIp => Some(Arc::new(masque::ConnectIpOutbound::new(config.clone())?)),
+        #[cfg(not(feature = "ip-tunnel"))]
+        OutboundType::ConnectIp => {
+            return Err(crate::engine::config::disabled_protocol_error(
+                &config.tag,
+                "ip-tunnel",
+            ));
+        }
         OutboundType::Selector
         | OutboundType::Urltest
         | OutboundType::Fallback
@@ -432,6 +507,7 @@ impl OutboundManager {
         config: &Config,
         provider_configs: Vec<ProxyProviderConfig>,
     ) -> Result<BuiltOutbounds> {
+        validate_chains(&config.outbounds)?;
         let provider_manager = ProxyProviderManager::new();
         let mut proxy_list: Vec<Arc<dyn OutboundProxy>> = Vec::new();
         let mut proxy_group_configs: Vec<OutboundConfig> = Vec::new();
@@ -674,6 +750,7 @@ impl OutboundManager {
 
         if proxies
             .get(group_tag)
+            .filter(|proxy| proxy.is_selector())
             .and_then(|p| p.group_members())
             .is_some_and(|members| members.iter().any(|name| name == proxy_tag))
         {
@@ -694,7 +771,9 @@ impl OutboundManager {
 
     /// Get the selected proxy in a selector group.
     pub fn get_selector_proxy(&self, group_tag: &str) -> Option<String> {
-        let group = self.get_proxy(group_tag)?;
+        let group = self
+            .get_proxy(group_tag)
+            .filter(|proxy| proxy.is_selector())?;
         let members = group.group_members()?;
         let selections = get_global_selector_selections();
         selections

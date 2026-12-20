@@ -253,6 +253,9 @@ pub(crate) fn relay_inbound(
             return Err(Error::network("relay cancelled"));
         }
         let server = direct.open_tcp(target)?;
+        if let Ok(peer) = server.peer_addr() {
+            tracked.set_destination_ip(Some(peer.ip().to_string()));
+        }
         return crate::common::stream::handoff_tcp(
             [client, server],
             token,
@@ -289,6 +292,9 @@ fn relay_classified(
 ) -> Result<()> {
     if token.is_cancelled() {
         return Err(Error::network("relay cancelled"));
+    }
+    if direct && let (Some(tracked), Some(peer)) = (&connection, b.peer_addr()) {
+        tracked.set_destination_ip(Some(peer.ip().to_string()));
     }
     let accounting = accounting(tracker, connection, direct);
     match crate::common::stream::relay_with(a, b, token.clone(), accounting) {

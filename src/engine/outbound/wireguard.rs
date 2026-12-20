@@ -1,100 +1,121 @@
+//! WireGuard transport shared by all flows of one outbound generation.
+//! The driver is the sole reader of the outer UDP socket. The inner IP
+//! interface owns TCP state, checksums, peer selection and UDP demultiplexing.
+
+use super::ip_stack::{self as stack, IpLink};
+
+use super::{OutboundProxy, TargetAddr, UdpReplySink};
+use crate::common::cancel::CancellationToken;
+use crate::common::driver_wake::{queued, transient};
+use crate::common::socket::{resolve_host, udp_bind_for};
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
-use crate::engine::connection_tracker::{TrackedConnection, global_tracker};
+use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
-use crate::engine::outbound::{OutboundProxy, TargetAddr};
-use crate::protocol::wireguard::WireGuardTunnel;
+use crate::protocol::wireguard::{
+    HandshakeFlight, MSG_TYPE_HANDSHAKE_RESP, MSG_TYPE_TRANSPORT, REKEY_TIMEOUT, WireGuardTunnel,
+    WireguardSession,
+};
+use courierust::courierust_net::outbound::generation;
 use parking_lot::Mutex;
-use std::io::{Read, Write};
+use smoltcp::wire::IpAddress;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const WG_HEADER_SIZE: usize = 32;
-const IP_HEADER_SIZE: usize = 20;
-const TCP_HEADER_SIZE: usize = 20;
-const UDP_HEADER_SIZE: usize = 8;
+pub(super) const SETUP: Duration = Duration::from_secs(10);
+const REKEY: Duration = Duration::from_secs(REKEY_TIMEOUT);
+pub(super) const POLL: Duration = Duration::from_millis(5);
 
 pub struct WireguardOutbound {
-    config: OutboundConfig,
+    tag: String,
     server: String,
     port: u16,
     private_key: [u8; 32],
     peer_public_key: [u8; 32],
     preshared_key: Option<[u8; 32]>,
     local_address: IpAddr,
-    mtu: u16,
-    tunnel: Arc<Mutex<Option<WireGuardTunnel>>>,
-    socket: Arc<Mutex<Option<UdpSocket>>>,
+    mtu: usize,
+    pub(super) link: Mutex<Option<Arc<Link>>>,
+}
+
+pub(super) struct Link {
+    inner: Arc<IpLink>,
+    pub(super) session: Mutex<std::sync::Weak<WireguardSession>>,
+}
+
+impl std::ops::Deref for Link {
+    type Target = Arc<IpLink>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+pub(super) fn decode_base64_key(s: &str) -> Result<[u8; 32]> {
+    crate::crypto::codec::base64_decode(s)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| Error::config("WireGuard keys must encode exactly 32 bytes"))
+}
+
+fn remaining(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| Error::network("WireGuard connection timed out"))
+}
+
+fn protocol(e: crate::protocol::wireguard::WireGuardError) -> Error {
+    Error::protocol(format!("WireGuard: {e}"))
 }
 
 impl WireguardOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
+        crate::engine::config::validate_node_options(&config, &config.tag)?;
         let server = config
             .server
-            .clone()
-            .ok_or_else(|| Error::config("Missing server address for WireGuard"))?;
-
+            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
+            .ok_or_else(|| Error::config("Invalid WireGuard server"))?;
         let port = config
             .port
-            .ok_or_else(|| Error::config("Missing port for WireGuard"))?;
-
-        let private_key_str = config
-            .options
-            .get("private-key")
-            .or_else(|| config.options.get("privateKey"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::config("Missing private-key for WireGuard"))?;
-
-        let private_key = decode_base64_key(private_key_str)
-            .map_err(|e| Error::config(format!("Invalid private-key: {}", e)))?;
-
-        let peer_public_key_str = config
-            .options
-            .get("public-key")
-            .or_else(|| config.options.get("publicKey"))
-            .or_else(|| config.options.get("peer-public-key"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::config("Missing public-key for WireGuard"))?;
-
-        let peer_public_key = decode_base64_key(peer_public_key_str)
-            .map_err(|e| Error::config(format!("Invalid public-key: {}", e)))?;
-
-        let preshared_key = config
-            .options
-            .get("preshared-key")
-            .or_else(|| config.options.get("presharedKey"))
-            .and_then(|v| v.as_str())
+            .filter(|p| *p != 0)
+            .ok_or_else(|| Error::config("Invalid WireGuard port"))?;
+        let option = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|k| config.options.get(*k))
+                .and_then(nextjson::Value::as_str)
+        };
+        let key = |names: &[&str]| {
+            let key = decode_base64_key(
+                option(names)
+                    .ok_or_else(|| Error::config(format!("WireGuard requires {}", names[0])))?,
+            )?;
+            if key == [0; 32] {
+                return Err(Error::config("WireGuard requires nonzero keys"));
+            }
+            Ok(key)
+        };
+        let private_key = key(&["private-key", "privateKey"])?;
+        let peer_public_key = key(&["public-key", "publicKey", "peer-public-key"])?;
+        let preshared_key = option(&["preshared-key", "presharedKey", "pre-shared-key"])
             .map(decode_base64_key)
-            .transpose()
-            .map_err(|e| Error::config(format!("Invalid preshared-key: {}", e)))?;
-
-        let local_address = config
-            .options
-            .get("local-address")
-            .or_else(|| config.options.get("localAddress"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.split('/').next().and_then(|ip| ip.parse::<IpAddr>().ok()))
-            .unwrap_or(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
-
+            .transpose()?;
+        let local_address = Self::inner_address(&config.options)?;
         let mtu = config
             .options
             .get("mtu")
-            .and_then(|v| v.as_i64())
-            .map(|n| n as u16)
-            .unwrap_or(1420);
-
-        // WARP-style `reserved` asks the client to write three bytes into
-        // its handshake packets; this outbound never rewrites them, so the
-        // option is refused rather than accepted and ignored.
-        if config.options.contains_key("reserved") {
+            .and_then(nextjson::Value::as_u64)
+            .unwrap_or(1420) as usize;
+        if !IpAddress::from(local_address).is_unicast()
+            || local_address.is_loopback()
+            || (local_address.is_ipv6() && mtu < 1280)
+        {
             return Err(Error::config(
-                "WireGuard 'reserved' is not supported by this outbound",
+                "WireGuard requires a unicast local address and IPv6 MTU of at least 1280",
             ));
         }
-
         Ok(Self {
-            config,
+            tag: config.tag,
             server,
             port,
             private_key,
@@ -102,582 +123,438 @@ impl WireguardOutbound {
             preshared_key,
             local_address,
             mtu,
-            tunnel: Arc::new(Mutex::new(None)),
-            socket: Arc::new(Mutex::new(None)),
+            link: Mutex::new(None),
         })
     }
 
-    fn ensure_tunnel(&self) -> Result<()> {
-        let mut tunnel_guard = self.tunnel.lock();
-
-        if let Some(tunnel) = tunnel_guard.as_ref()
-            && tunnel.has_session()
-            && !tunnel.is_session_expired()
+    fn inner_address(
+        options: &std::collections::HashMap<String, nextjson::Value>,
+    ) -> Result<IpAddr> {
+        match ["local-address", "localAddress", "ip", "ipv6"]
+            .iter()
+            .find_map(|k| options.get(*k))
+            .and_then(nextjson::Value::as_str)
         {
-            return Ok(());
+            Some(s) => s
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .parse()
+                .map_err(|_| Error::config("Invalid WireGuard local address")),
+            None => Ok(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
         }
+    }
 
-        let endpoint: SocketAddr = format!("{}:{}", self.server, self.port)
-            .parse()
-            .map_err(|e| Error::config(format!("Invalid endpoint: {}", e)))?;
+    fn accepts(local: IpAddr, remote: IpAddr) -> bool {
+        remote.is_ipv4() == local.is_ipv4()
+            && IpAddress::from(remote).is_unicast()
+            && remote != local
+            && !remote.is_loopback()
+    }
 
+    pub(super) fn accepts_hop(config: &OutboundConfig, host: &str) -> bool {
+        Self::inner_address(&config.options).is_ok_and(|local| {
+            host.parse()
+                .is_ok_and(|remote| Self::accepts(local, remote))
+        })
+    }
+
+    pub(super) fn open_hop(
+        &self,
+        next: &TargetAddr,
+        end: Instant,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<BoxStream> {
+        // WireGuard carries IP packets. Never resolve a later proxy on the host.
+        let TargetAddr::Ip(_) = next else {
+            return Err(Error::config(
+                "WireGuard requires a numeric next-hop address",
+            ));
+        };
+        let remote = self.destination(next, end)?;
+        let token = cancel.cloned().unwrap_or_default();
+        let stream = self
+            .connected(end, &token)?
+            .tcp(remote, end, &token, None)?;
+        if let Some(cancel) = cancel {
+            stream.cancel_on(cancel);
+        }
+        Ok(Box::new(stream))
+    }
+
+    pub(super) fn destination(&self, target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {
+        let valid =
+            |addr: &SocketAddr| addr.port() != 0 && Self::accepts(self.local_address, addr.ip());
+        match target {
+            TargetAddr::Ip(addr) => Some(*addr).filter(valid),
+            TargetAddr::Domain(host, port) => resolve_host(host, *port, remaining(deadline)?)?
+                .into_iter()
+                .find(valid),
+        }
+        .ok_or_else(|| Error::network("WireGuard target has no compatible unicast address"))
+    }
+
+    pub(super) fn connected(
+        &self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Link>> {
+        let mut current = loop {
+            if cancel.is_cancelled() {
+                return Err(Error::network("WireGuard connection cancelled"));
+            }
+            if let Some(guard) = self
+                .link
+                .try_lock_for(remaining(deadline)?.min(Duration::from_millis(100)))
+            {
+                break guard;
+            }
+        };
+        if let Some(link) = current.as_ref().filter(|link| link.reusable()) {
+            return Ok(link.clone());
+        }
+        if let Some(old) = current.take() {
+            old.stop();
+        }
+        let network = generation();
+        let endpoints = resolve_host(&self.server, self.port, remaining(deadline)?)?;
+        let mut failure = Error::network("WireGuard endpoint unavailable");
+        for (i, endpoint) in endpoints.iter().enumerate() {
+            if cancel.is_cancelled() || network != generation() {
+                return Err(Error::network("WireGuard connection cancelled"));
+            }
+            let share = remaining(deadline)? / (endpoints.len() - i) as u32;
+            match self.handshake(*endpoint, Instant::now() + share, cancel, network) {
+                Ok((socket, tunnel)) => {
+                    let link = Arc::new(Link::new(self.local_address, self.mtu, network, &tunnel));
+                    let worker = link.clone();
+                    let mtu = self.mtu;
+                    std::thread::Builder::new()
+                        .name("corduit-wireguard".into())
+                        .spawn(move || {
+                            struct Guard(Arc<Link>);
+                            impl Drop for Guard {
+                                fn drop(&mut self) {
+                                    self.0.stop();
+                                }
+                            }
+                            let guard = Guard(worker);
+                            if let Err(err) = guard.0.drive(socket, tunnel, mtu) {
+                                tracing::debug!(%err,"WireGuard driver stopped");
+                            }
+                        })?;
+                    *current = Some(link.clone());
+                    return Ok(link);
+                }
+                Err(err) => failure = err,
+            }
+        }
+        Err(failure)
+    }
+
+    fn handshake(
+        &self,
+        peer: SocketAddr,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        network: u64,
+    ) -> Result<(UdpSocket, WireGuardTunnel)> {
+        let read_slice = Duration::from_millis(100);
+        let socket = udp_bind_for(
+            SocketAddr::from(([0; 4], 0)),
+            remaining(deadline)?.min(read_slice),
+            Some(peer.ip()),
+        )?;
+        socket.connect(peer)?;
+        socket.set_write_timeout(Some(remaining(deadline)?.min(Duration::from_secs(1))))?;
         let mut tunnel = WireGuardTunnel::new(
             self.private_key,
             self.peer_public_key,
             self.preshared_key,
-            endpoint,
+            peer,
         );
-
-        let socket = crate::common::socket::udp_bind_for(
-            "0.0.0.0:0".parse().unwrap(),
-            Duration::from_millis(1000),
-            Some(endpoint.ip()),
-        )
-        .map_err(|e| Error::network(format!("Failed to bind UDP socket: {}", e)))?;
-
-        socket.connect(endpoint).map_err(|e| {
-            Error::network(format!("Failed to connect to WireGuard endpoint: {}", e))
-        })?;
-
-        let init_packet = tunnel
-            .initiate_handshake()
-            .map_err(|e| Error::protocol(format!("Failed to create handshake: {}", e)))?;
-
-        socket
-            .send(&init_packet)
-            .map_err(|e| Error::network(format!("Failed to send handshake: {}", e)))?;
-
-        let mut response_buf = vec![0u8; 256];
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let n = loop {
-            match socket.recv(&mut response_buf) {
-                Ok(n) => break n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if Instant::now() >= deadline {
-                        return Err(Error::network("Handshake timeout"));
+        let mut next = Instant::now();
+        let mut flight = HandshakeFlight::default();
+        let mut response = vec![0u8; 65536];
+        loop {
+            if cancel.is_cancelled() || network != generation() {
+                return Err(Error::network("WireGuard handshake cancelled"));
+            }
+            let left = remaining(deadline)?;
+            if left < read_slice {
+                socket.set_read_timeout(Some(left))?;
+            }
+            if Instant::now() >= next {
+                socket.send(&flight.begin(&mut tunnel).map_err(protocol)?)?;
+                next = Instant::now() + REKEY;
+            }
+            match socket.recv(&mut response) {
+                Ok(64) => {
+                    if !cancel.is_cancelled()
+                        && network == generation()
+                        && Instant::now() < deadline
+                        && let Some(retry) = flight
+                            .retry(&mut tunnel, &response[..64])
+                            .map_err(protocol)?
+                    {
+                        socket.send(&retry)?;
                     }
                 }
-                Err(e) => {
-                    return Err(Error::network(format!(
-                        "Failed to receive handshake response: {}",
-                        e
-                    )));
+                Ok(92)
+                    if response[..4] == [MSG_TYPE_HANDSHAKE_RESP, 0, 0, 0]
+                        && tunnel.process_handshake_response(&response[..92]).is_ok() =>
+                {
+                    if cancel.is_cancelled() || network != generation() {
+                        return Err(Error::network("WireGuard handshake cancelled"));
+                    }
+                    socket.send(&tunnel.create_keepalive().map_err(protocol)?)?;
+                    socket.set_read_timeout(Some(POLL))?;
+                    return Ok((socket, tunnel));
                 }
+                Ok(_) => (),
+                Err(e) if transient(&e) => (),
+                Err(e) => return Err(e.into()),
             }
-        };
-
-        tunnel
-            .process_handshake_response(&response_buf[..n])
-            .map_err(|e| Error::protocol(format!("Failed to process handshake response: {}", e)))?;
-
-        tracing::info!(
-            "WireGuard tunnel established to {}:{} (local: {})",
-            self.server,
-            self.port,
-            self.local_address
-        );
-
-        *tunnel_guard = Some(tunnel);
-        *self.socket.lock() = Some(socket);
-
-        Ok(())
-    }
-
-    fn send_ip_packet(&self, packet: &[u8]) -> std::io::Result<()> {
-        let tunnel_guard = self.tunnel.lock();
-        let tunnel = tunnel_guard
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("WireGuard tunnel not established"))?;
-
-        let encrypted = tunnel
-            .encrypt_packet(packet)
-            .map_err(|e| std::io::Error::other(format!("Failed to encrypt packet: {}", e)))?;
-
-        let socket_guard = self.socket.lock();
-        let socket = socket_guard
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("WireGuard socket not available"))?;
-
-        socket.send(&encrypted)?;
-
-        Ok(())
-    }
-
-    fn recv_ip_packet(&self) -> std::io::Result<Vec<u8>> {
-        let socket_guard = self.socket.lock();
-        let socket = socket_guard
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("WireGuard socket not available"))?;
-
-        let mut buf = vec![0u8; self.mtu as usize + WG_HEADER_SIZE];
-        let n = socket.recv(&mut buf)?;
-
-        drop(socket_guard);
-
-        let tunnel_guard = self.tunnel.lock();
-        let tunnel = tunnel_guard
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("WireGuard tunnel not established"))?;
-
-        let decrypted = tunnel
-            .decrypt_packet(&buf[..n])
-            .map_err(|e| std::io::Error::other(format!("Failed to decrypt packet: {}", e)))?;
-
-        Ok(decrypted)
+        }
     }
 
     pub fn relay_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        self.ensure_tunnel()?;
+        let deadline = Instant::now() + SETUP;
+        let remote = self.destination(target, deadline)?;
+        let link = self.connected(deadline, &CancellationToken::new())?;
+        link.exchange(remote, data)
+    }
+}
 
-        let dst_ip = match target {
-            TargetAddr::Ip(addr) => match addr.ip() {
-                IpAddr::V4(ip) => ip,
-                IpAddr::V6(_) => {
-                    return Err(Error::protocol("IPv6 not supported for WireGuard UDP"));
-                }
-            },
-            TargetAddr::Domain(_, _) => {
-                return Err(Error::protocol(
-                    "Domain targets require DNS resolution for WireGuard",
-                ));
+impl Link {
+    pub(super) fn new(local: IpAddr, mtu: usize, network: u64, tunnel: &WireGuardTunnel) -> Self {
+        Self {
+            inner: Arc::new(IpLink::new(local, mtu, network)),
+            session: Mutex::new(
+                tunnel
+                    .session
+                    .as_ref()
+                    .map(Arc::downgrade)
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
+    // The driver may still be asleep when the first post-expiry flow arrives.
+    pub(super) fn reusable(&self) -> bool {
+        self.active()
+            && self
+                .session
+                .lock()
+                .upgrade()
+                .is_some_and(|s| !s.is_expired())
+    }
+
+    pub(super) fn drive(
+        &self,
+        socket: UdpSocket,
+        mut tunnel: WireGuardTunnel,
+        mtu: usize,
+    ) -> Result<()> {
+        // Receive complete outer datagrams. On Windows truncation is an I/O
+        // error and must not tear down unrelated flows sharing this tunnel.
+        let mut buf = vec![0u8; 65536];
+        let mut next_handshake = Instant::now();
+        let mut flight = HandshakeFlight::default();
+        let batch = stack::receive_batch(mtu);
+        let mut incoming = Vec::with_capacity(batch);
+        let mut previous: Option<Arc<WireguardSession>> = None;
+        while self.active() {
+            if previous.as_ref().is_some_and(|old| old.is_expired()) {
+                previous = None;
             }
-        };
-        let dst_port = target.port();
-
-        let src_ip = match self.local_address {
-            IpAddr::V4(ip) => ip,
-            IpAddr::V6(_) => return Err(Error::protocol("IPv6 local address not supported")),
-        };
-        let src_port = 40000 + (crate::engine::random::u16() % 20000);
-
-        let udp_len = UDP_HEADER_SIZE + data.len();
-        let total_len = IP_HEADER_SIZE + udp_len;
-        let mut packet = vec![0u8; total_len];
-
-        packet[0] = 0x45;
-        packet[1] = 0x00;
-        packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-        packet[4..6].copy_from_slice(&crate::engine::random::u16().to_be_bytes());
-        packet[6] = 0x40;
-        packet[7] = 0x00;
-        packet[8] = 64;
-        packet[9] = 17;
-        packet[10..12].copy_from_slice(&[0, 0]);
-        packet[12..16].copy_from_slice(&src_ip.octets());
-        packet[16..20].copy_from_slice(&dst_ip.octets());
-
-        let ip_checksum = calculate_ip_checksum(&packet[..IP_HEADER_SIZE]);
-        packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
-
-        let udp_offset = IP_HEADER_SIZE;
-        packet[udp_offset..udp_offset + 2].copy_from_slice(&src_port.to_be_bytes());
-        packet[udp_offset + 2..udp_offset + 4].copy_from_slice(&dst_port.to_be_bytes());
-        packet[udp_offset + 4..udp_offset + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-        packet[udp_offset + 6..udp_offset + 8].copy_from_slice(&[0, 0]);
-        packet[udp_offset + 8..].copy_from_slice(data);
-
-        self.send_ip_packet(&packet)?;
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let response = match self.recv_ip_packet() {
-                Ok(r) => r,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
+            if tunnel.is_session_expired() {
+                break;
+            }
+            let (mut packets, deliveries, delay) = {
+                let mut stack = self.stack.lock();
+                if stack.idle()
+                    && incoming.is_empty()
+                    && self.active()
+                    && tunnel.handshake_state.is_none()
                 {
-                    if Instant::now() >= deadline {
-                        return Err(Error::network("UDP response timeout"));
+                    self.changed.wait_for(&mut stack, Duration::from_secs(1));
+                    if stack.idle() {
+                        continue;
                     }
-                    continue;
                 }
-                Err(e) => {
-                    return Err(Error::network(format!(
-                        "Failed to receive UDP response: {}",
-                        e
-                    )));
+                if !self.active() || tunnel.is_session_expired() {
+                    break;
                 }
+                let (packets, replies, changed) = stack.poll(incoming.drain(..));
+                if changed {
+                    self.changed.notify_all();
+                }
+                let delay = if packets.len() >= stack::MAX_BURST {
+                    Duration::ZERO
+                } else {
+                    self.wake.arm(stack.next_poll(), POLL)
+                };
+                (packets, replies, delay)
             };
-
-            if response.len() < IP_HEADER_SIZE + UDP_HEADER_SIZE {
-                return Err(Error::protocol("Response packet too short"));
+            let polled = Instant::now();
+            if tunnel.needs_rekey() && Instant::now() >= next_handshake && self.active() {
+                socket.send(&flight.begin(&mut tunnel).map_err(protocol)?)?;
+                next_handshake = Instant::now() + REKEY;
             }
+            for packet in &mut packets {
+                if !self.active() {
+                    return Ok(());
+                }
+                if packet.len() > mtu {
+                    return Err(Error::protocol("WireGuard IP packet exceeds MTU"));
+                }
+                packet.resize(packet.len().next_multiple_of(16).min(mtu), 0);
+                socket.send(&tunnel.encrypt_packet(packet).map_err(protocol)?)?;
+            }
+            for reply in deliveries {
+                if !self.active() {
+                    return Ok(());
+                }
+                reply.deliver();
+            }
+            // Only the first receive may wait. Feed already queued datagrams
+            // to smoltcp under one lock, then give senders and timers a turn.
+            // A full transmit burst may leave queued packets in the IP stack.
+            if !self.active()
+                || !self
+                    .wake
+                    .readable(&socket, delay.saturating_sub(polled.elapsed()))?
+            {
+                continue;
+            }
+            for index in 0..batch {
+                if !self.active() || (index != 0 && !queued(&socket)?) {
+                    break;
+                }
+                match socket.recv(&mut buf) {
+                    Ok(n)
+                        if (32..=mtu + 32).contains(&n)
+                            && buf[..4] == [MSG_TYPE_TRANSPORT, 0, 0, 0] =>
+                    {
+                        let decoded = match tunnel.decrypt_packet(&buf[..n]) {
+                            Err(crate::protocol::wireguard::WireGuardError::InvalidPacket) => {
+                                let Some(old) = &previous else {
+                                    continue;
+                                };
+                                old.decrypt_packet(&buf[..n])
+                            }
+                            result => result,
+                        };
+                        if let Ok(packet) = decoded
+                            && !packet.is_empty()
+                            && packet.len() <= mtu
+                        {
+                            incoming.push(packet);
+                        }
+                    }
+                    Ok(64) => {
+                        if let Some(retry) =
+                            flight.retry(&mut tunnel, &buf[..64]).map_err(protocol)?
+                            && self.active()
+                        {
+                            socket.send(&retry)?;
+                        }
+                    }
+                    Ok(92)
+                        if buf[..4] == [MSG_TYPE_HANDSHAKE_RESP, 0, 0, 0]
+                            && tunnel.handshake_state.is_some() =>
+                    {
+                        let old = tunnel.session.clone();
+                        if tunnel.process_handshake_response(&buf[..92]).is_ok()
+                            && self.active()
+                            && let Some(current) = tunnel.session.as_ref()
+                        {
+                            previous = old;
+                            *self.session.lock() = Arc::downgrade(current);
+                            socket.send(&tunnel.create_keepalive().map_err(protocol)?)?;
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(e) if transient(&e) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
-            let payload_start = IP_HEADER_SIZE + UDP_HEADER_SIZE;
-            return Ok(response[payload_start..].to_vec());
+impl Drop for WireguardOutbound {
+    fn drop(&mut self) {
+        if let Some(link) = self.link.get_mut().take() {
+            link.stop();
         }
     }
 }
 
 impl OutboundProxy for WireguardOutbound {
     fn connect(&self) -> Result<()> {
-        self.ensure_tunnel()?;
-        tracing::info!(
-            "WireGuard outbound '{}' connected to {}:{}",
-            self.config.tag,
-            self.server,
-            self.port
-        );
-        Ok(())
+        self.connected(Instant::now() + SETUP, &CancellationToken::new())
+            .map(drop)
     }
 
     fn disconnect(&self) -> Result<()> {
-        *self.tunnel.lock() = None;
-        *self.socket.lock() = None;
+        if let Some(link) = self.link.lock().take() {
+            link.stop();
+        }
         Ok(())
     }
 
     fn tag(&self) -> &str {
-        &self.config.tag
+        &self.tag
     }
-
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        Some(super::TcpHop::Wireguard(self))
+    }
     fn server_addr(&self) -> Option<(String, u16)> {
         Some((self.server.clone(), self.port))
     }
-
     fn supports_udp(&self) -> bool {
-        true // WireGuard supports UDP
+        true
     }
-
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
         self.relay_udp(target, data)
     }
 
-    fn test_http_latency(
-        &self,
-        _test_url: &str,
-        _timeout: std::time::Duration,
-    ) -> Result<std::time::Duration> {
-        use std::time::Instant;
-
-        let start = Instant::now();
-
-        self.ensure_tunnel()?;
-
-        let tunnel_guard = self.tunnel.lock();
-        if let Some(tunnel) = tunnel_guard.as_ref() {
-            let keepalive = tunnel
-                .create_keepalive()
-                .map_err(|e| Error::protocol(format!("Failed to create keepalive: {}", e)))?;
-
-            let socket_guard = self.socket.lock();
-            if let Some(socket) = socket_guard.as_ref() {
-                socket
-                    .send(&keepalive)
-                    .map_err(|e| Error::network(format!("Failed to send keepalive: {}", e)))?;
-            }
-        }
-
-        Ok(start.elapsed())
+    fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        let deadline = Instant::now() + SETUP;
+        let link = self.connected(deadline, &CancellationToken::new())?;
+        link.submit(target, data, sink, || self.destination(target, deadline))
     }
 
+    fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
+        let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
+        let deadline = Instant::now() + probe.remaining()?;
+        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let remote = self.destination(&target, deadline)?;
+        let token = CancellationToken::new();
+        let link = self.connected(deadline, &token)?;
+        let stream = link.tcp(remote, deadline, &token, Some(deadline))?;
+        probe.finish_stream(Box::new(stream))
+    }
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
         self.relay_tcp_with_connection(inbound, target, None)
     }
-
     fn relay_tcp_with_connection(
         &self,
-        mut inbound: BoxStream,
+        inbound: BoxStream,
         target: TargetAddr,
         connection: Option<Arc<TrackedConnection>>,
     ) -> Result<()> {
-        self.ensure_tunnel()?;
-
-        tracing::debug!(
-            "WireGuard: relaying TCP to {} via {}:{}",
-            target,
-            self.server,
-            self.port
-        );
-
-        let tracker = global_tracker();
-        let mut buf = vec![0u8; self.mtu as usize - IP_HEADER_SIZE - TCP_HEADER_SIZE - 50];
-        let mut seq: u32 = crate::engine::random::u32();
-
-        loop {
-            match inbound.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let data = &buf[..n];
-
-                    let dst_ip = match &target {
-                        TargetAddr::Ip(addr) => match addr.ip() {
-                            IpAddr::V4(ip) => ip,
-                            IpAddr::V6(_) => {
-                                return Err(Error::protocol("IPv6 not supported"));
-                            }
-                        },
-                        TargetAddr::Domain(_, _) => {
-                            return Err(Error::protocol("Domain targets require DNS resolution"));
-                        }
-                    };
-                    let dst_port = target.port();
-
-                    let src_ip = match self.local_address {
-                        IpAddr::V4(ip) => ip,
-                        IpAddr::V6(_) => {
-                            return Err(Error::protocol("IPv6 local address not supported"));
-                        }
-                    };
-                    let src_port = 40000 + (seq % 20000) as u16;
-
-                    let tcp_len = TCP_HEADER_SIZE + data.len();
-                    let total_len = IP_HEADER_SIZE + tcp_len;
-                    let mut packet = vec![0u8; total_len];
-
-                    packet[0] = 0x45;
-                    packet[1] = 0x00;
-                    packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-                    packet[4..6].copy_from_slice(&(seq as u16).to_be_bytes());
-                    packet[6] = 0x40;
-                    packet[7] = 0x00;
-                    packet[8] = 64;
-                    packet[9] = 6;
-                    packet[10..12].copy_from_slice(&[0, 0]);
-                    packet[12..16].copy_from_slice(&src_ip.octets());
-                    packet[16..20].copy_from_slice(&dst_ip.octets());
-
-                    let ip_checksum = calculate_ip_checksum(&packet[..IP_HEADER_SIZE]);
-                    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
-
-                    let tcp_offset = IP_HEADER_SIZE;
-                    packet[tcp_offset..tcp_offset + 2].copy_from_slice(&src_port.to_be_bytes());
-                    packet[tcp_offset + 2..tcp_offset + 4].copy_from_slice(&dst_port.to_be_bytes());
-                    packet[tcp_offset + 4..tcp_offset + 8].copy_from_slice(&seq.to_be_bytes());
-                    packet[tcp_offset + 8..tcp_offset + 12].copy_from_slice(&0u32.to_be_bytes());
-                    packet[tcp_offset + 12] = ((TCP_HEADER_SIZE / 4) as u8) << 4;
-                    packet[tcp_offset + 13] = 0x18;
-                    packet[tcp_offset + 14..tcp_offset + 16]
-                        .copy_from_slice(&65535u16.to_be_bytes());
-                    packet[tcp_offset + 16..tcp_offset + 18].copy_from_slice(&[0, 0]);
-                    packet[tcp_offset + 18..tcp_offset + 20].copy_from_slice(&[0, 0]);
-                    packet[tcp_offset + 20..].copy_from_slice(data);
-
-                    self.send_ip_packet(&packet)
-                        .map_err(|e| Error::network(format!("Failed to send packet: {}", e)))?;
-
-                    seq = seq.wrapping_add(data.len() as u32);
-                    tracker.add_global_upload(n as u64);
-                    if let Some(ref conn) = connection {
-                        conn.add_upload(n as u64);
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(e) => {
-                    tracing::debug!("WireGuard inbound read error: {}", e);
-                    break;
-                }
-            }
-
-            // Poll the tunnel receive side (bounded by the socket timeout).
-            match self.recv_ip_packet() {
-                Ok(ip_packet) => {
-                    if ip_packet.len() < IP_HEADER_SIZE + TCP_HEADER_SIZE {
-                        continue;
-                    }
-
-                    let protocol = ip_packet[9];
-                    if protocol != 6 {
-                        continue;
-                    }
-
-                    let tcp_offset = IP_HEADER_SIZE;
-                    let data_offset = tcp_offset + TCP_HEADER_SIZE;
-
-                    if ip_packet.len() > data_offset {
-                        let payload = &ip_packet[data_offset..];
-                        inbound.write_all(payload).map_err(|e| {
-                            Error::network(format!("Failed to write to inbound: {}", e))
-                        })?;
-
-                        tracker.add_global_download(payload.len() as u64);
-                        if let Some(ref conn) = connection {
-                            conn.add_download(payload.len() as u64);
-                        }
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(e) => {
-                    tracing::debug!("WireGuard recv error: {}", e);
-                    break;
-                }
-            }
+        let deadline = Instant::now() + SETUP;
+        let token = cancellation_for(connection.as_ref());
+        let peer = self.destination(&target, deadline)?;
+        let link = self.connected(deadline, &token)?;
+        let stream = link.tcp(peer, deadline, &token, None)?;
+        if let Some(tracked) = &connection {
+            tracked.set_destination_ip(Some(peer.ip().to_string()));
         }
-
-        Ok(())
-    }
-}
-
-fn decode_base64_key(s: &str) -> std::result::Result<[u8; 32], String> {
-    let bytes =
-        crate::crypto::codec::base64_decode(s).ok_or_else(|| "Base64 decode error".to_string())?;
-
-    if bytes.len() != 32 {
-        return Err(format!("Key must be 32 bytes, got {}", bytes.len()));
-    }
-
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&bytes);
-    Ok(key)
-}
-
-fn calculate_ip_checksum(header: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-
-    for i in (0..header.len()).step_by(2) {
-        if i == 10 {
-            continue;
-        }
-        let word = if i + 1 < header.len() {
-            ((header[i] as u32) << 8) | (header[i + 1] as u32)
-        } else {
-            (header[i] as u32) << 8
-        };
-        sum = sum.wrapping_add(word);
-    }
-
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-
-    !sum as u16
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::wireguard::generate_keypair;
-
-    #[test]
-    fn test_decode_base64_key() {
-        let valid_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-        let result = decode_base64_key(valid_key);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), [0u8; 32]);
-    }
-
-    #[test]
-    fn test_decode_base64_key_invalid() {
-        let invalid_key = "not-valid-base64!!!";
-        let result = decode_base64_key(invalid_key);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_decode_base64_key_wrong_length() {
-        let short_key = "AAAA";
-        let result = decode_base64_key(short_key);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_ip_checksum() {
-        let header = [
-            0x45, 0x00, 0x00, 0x28, 0x00, 0x01, 0x40, 0x00, 0x40, 0x06, 0x00, 0x00, 0x0a, 0x00,
-            0x00, 0x02, 0x0a, 0x00, 0x00, 0x01,
-        ];
-
-        let checksum = calculate_ip_checksum(&header);
-        assert_ne!(checksum, 0);
-    }
-
-    #[test]
-    fn test_wireguard_outbound_new() {
-        let (priv_key, _) = generate_keypair();
-        let (_, peer_pub) = generate_keypair();
-
-        let priv_key_b64 = courierust::courierust_crypto::base64::encode(&priv_key);
-        let peer_pub_b64 = courierust::courierust_crypto::base64::encode(&peer_pub);
-
-        let mut options = std::collections::HashMap::new();
-        options.insert(
-            "private-key".to_string(),
-            nextjson::Value::String(priv_key_b64),
-        );
-        options.insert(
-            "public-key".to_string(),
-            nextjson::Value::String(peer_pub_b64),
-        );
-        options.insert(
-            "local-address".to_string(),
-            nextjson::Value::String("10.0.0.2/32".to_string()),
-        );
-
-        let config = OutboundConfig {
-            tag: "wg-test".to_string(),
-            outbound_type: crate::engine::config::OutboundType::Wireguard,
-            server: Some("wg.example.com".to_string()),
-            port: Some(51820),
-            options,
-        };
-
-        let outbound = WireguardOutbound::new(config).unwrap();
-        assert_eq!(outbound.tag(), "wg-test");
-        assert_eq!(outbound.server, "wg.example.com");
-        assert_eq!(outbound.port, 51820);
-    }
-
-    #[test]
-    fn test_wireguard_outbound_missing_private_key() {
-        let mut options = std::collections::HashMap::new();
-        options.insert(
-            "public-key".to_string(),
-            nextjson::Value::String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string()),
-        );
-
-        let config = OutboundConfig {
-            tag: "wg-test".to_string(),
-            outbound_type: crate::engine::config::OutboundType::Wireguard,
-            server: Some("wg.example.com".to_string()),
-            port: Some(51820),
-            options,
-        };
-
-        let result = WireguardOutbound::new(config);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_wireguard_outbound_server_addr() {
-        let (priv_key, _) = generate_keypair();
-        let (_, peer_pub) = generate_keypair();
-
-        let mut options = std::collections::HashMap::new();
-        options.insert(
-            "private-key".to_string(),
-            nextjson::Value::String(courierust::courierust_crypto::base64::encode(&priv_key)),
-        );
-        options.insert(
-            "public-key".to_string(),
-            nextjson::Value::String(courierust::courierust_crypto::base64::encode(&peer_pub)),
-        );
-
-        let config = OutboundConfig {
-            tag: "wg-test".to_string(),
-            outbound_type: crate::engine::config::OutboundType::Wireguard,
-            server: Some("wg.example.com".to_string()),
-            port: Some(51820),
-            options,
-        };
-
-        let outbound = WireguardOutbound::new(config).unwrap();
-        let (server, port) = outbound.server_addr().unwrap();
-        assert_eq!(server, "wg.example.com");
-        assert_eq!(port, 51820);
+        relay_streams!(inbound, stream, connection)
     }
 }

@@ -214,33 +214,47 @@ frame-limit = 33554432
 | Shadowsocks | `shadowsocks` / `ss` | `password`, `cipher`（如 `aes-256-gcm`、`chacha20-poly1305`）, `plugin` + `plugin-opts`（SIP003：`obfs` / `simple-obfs` / `obfs-local`、`v2ray-plugin`、`shadow-tls`，见下） |
 | ShadowsocksR | `shadowsocksr` / `ssr` | `password`, `cipher`（SSR 方法名，如 `aes-256-cfb`、`chacha20-ietf`、`rc4-md5`）, `protocol`（`origin` / `auth_sha1_v4` / `auth_aes128_md5` / `auth_aes128_sha1`）, `obfs`（`plain` / `http_simple` / `http_post` / `tls1.2_ticket_auth`）, `obfs-host`（伪装域名；逗号分隔时每次连接随机取一个，末位是数字的域名会被丢弃——SNI 里出现 IP 本身就是特征；含空白/控制字节或超长的值在解析时直接报错）, `protocol-param`（`uid:key`） |
 | ShadowTLS v3（需 `shadowtls` feature） | `shadowtls` / `shadow-tls` | `password`, `sni`（要伪装成哪个真实站点，`;`/`,` 分隔可随机取一个；必填）, `fingerprint`（`chrome`/`randomized`/`off`，默认 `chrome`）, `alpn`, `insecure`/`skip-cert-verify`, `version`（只接受 `3`） |
-| NaiveProxy | `naive` / `naiveproxy` / `naive-proxy` / `naive+https` | `username`, `password`（两者要成对出现）, `sni`, `skip-cert-verify`/`insecure`, `alpn`（必须包含 `h2`）, `tls`（写 `false` 只对本地回环监听器有意义） |
+| NaiveProxy | `naive` / `naiveproxy` / `naive-proxy` / `naive+https` | 强制校验证书，仅支持 TCP 和 HTTP/2。可选 `username`（别名 `user`）与 `password` 必须成对提供，`sni` 与 `server-name` 互斥。显式指定时仅接受 `alpn: [h2]`、`tls: true` 和 `udp: false`。不接受 `skip-cert-verify` 或 `insecure`。 |
+| MASQUE | `masque` / `connect-udp` | `server`、`port`，可选 `sni`、`alpn` 和成对的 `username`、`password`。校验代理证书，支持 HTTP/3、HTTP/2 扩展 CONNECT 和 HTTP/1.1 Upgrade。仅适用于 UDP 路由 |
+| MASQUE IP | `connect-ip` | 与 CONNECT-UDP 使用相同的身份验证选项。只接受 HTTP/2 和 HTTP/1.1。需启用 `ip-tunnel`，可转发 TCP 和 UDP 并经隧道探测 HTTP 延迟 |
 | Snell | `snell` | `psk`, `version`（`4` 或 `5`，默认 4）, `obfs`（`http` / `tls`）, `obfs-host`（http 默认 `bing.com`，tls 默认 `cloudfront.net`）, `obfs-uri`（默认 `/`，必须以 `/` 开头）, `client-id`（默认空）, `reuse`（未实现，配了会警告） |
 | VMess | `vmess` | `uuid`、`alter-id` 或 `alterId`、`cipher`、`tls`、`sni`、`udp`、`network` 或 `transport`。`alterId` 为零时使用 AEAD，大于零时使用旧版握手。XHTTP 和 gRPC 需要 `tls: true` |
 | VLESS | `vless` | `uuid`、`server`、`port`、`sni`、`udp`、`security`、`network` 或 `transport`。省略 `flow` 或使用空字符串 |
 | Trojan | `trojan` | `password`、`sni`、`udp`、`network` 或 `transport`。TLS 默认开启且不能关闭 |
-| WireGuard | `wireguard` | `private-key`（或 `privateKey`）, `public-key`/`peer-public-key`（对端公钥）, `preshared-key?`, `local-address?`（默认 `10.0.0.2`）, `mtu?`（默认 1420）；`reserved` 不支持：出现即报错，不会被静默忽略 |
-| TUIC（需 `tuic` feature） | `tuic` | `uuid`, `password`, `alpn`（默认 `["h3"]`）, `sni`, `skip-cert-verify`, `congestion-controller`（`cubic`/`new_reno`/`bbr`，均驱动 NewReno 控制器）, `udp-relay-mode`（`native`/`quic`）, `heartbeat-interval`（驱动 QUIC 传输保活，而非独立心跳流） |
-| Hysteria2（需 `hysteria2` feature） | `hysteria2` / `hy2` | `password`/`auth`, `obfs`（`salamander` + `obfs-password`）, `sni`, `skip-cert-verify`, `alpn`, `up`/`down`（Mbps，仅用于 `hysteria-cc-rx` 速率提示）, `fingerprint`（解析但忽略）, `ports`/`hop-interval`（解析但忽略） |
-| Hysteria v1（需 `hysteria` feature） | `hysteria` / `hysteria1` / `hy1` | `auth`（或 `auth-str`/`password`）, `obfs`（即 XPlus 预共享串，留空表示不混淆）, `sni`, `skip-cert-verify`, `alpn`（默认 `hysteria`）, `up`/`down`（BPS 提示，服务器侧计费用）, `disable-mtu-discovery`（无对应项，配了会警告）；`obfs` 写成 `faketcp`/`wechat` 会报错（未实现，且猜错会静默超时） |
+| WireGuard | `wireguard` | 必填 `private-key`、`public-key`（对端公钥）。可选 `preshared-key`、`local-address`（默认 `10.0.0.2`）、`mtu`（IPv4 为 576 至 65,472，IPv6 最小 1,280，默认 1,420）。支持 TCP、UDP 和经隧道的 HTTP 延迟探测 |
+| TUIC v5（需 `tuic` 特性） | `tuic` | `uuid` 和 `password` 必填。支持 `alpn`（默认 `["h3"]`）、`sni`、`disable-sni`、`skip-cert-verify`、`udp-relay-mode`（`native` 或 `quic`）、`heartbeat-interval`（100 至 86,400,000 毫秒，默认 10,000）。拥塞控制默认使用 NewReno。`congestion-controller` 接受 `new-reno`、`new_reno` 和 `newreno`，拒绝 `cubic` 和 `bbr` |
+| Hysteria 2（需 `hysteria2` 特性） | `hysteria2` / `hy2` | `password` 或 `auth`、`sni`、`skip-cert-verify`，ALPN 固定为 `h3`。`salamander` 要求 `obfs-password` 至少 4 字节。`down` 为接收速率提示，`up` 限制单条 QUIC 连接上所有新发 STREAM 与 DATAGRAM 载荷的总速率，单位均为 Mbps。`up` 为零或省略时不额外限速。UDP 取决于服务端认证响应 |
+| Hysteria v1（需 `hysteria` 特性） | `hysteria` / `hysteria1` / `hy1` | `auth`（也可用 `auth-str` 或 `password`）、`obfs`（XPlus 预共享串）、`sni`、`skip-cert-verify`、`alpn`（默认 `hysteria`）。`up` 和 `down` 为正整数，单位 Mbps，各默认 100。协商时按每 Mbps 125,000 字节/秒换算。仅支持 TCP，拒绝 FakeTCP 和 WeChat 封装 |
 | VLESS / Trojan / VMess + REALITY（需 `reality` feature） | `vless` / `trojan` / `vmess` | 在这些出站的 options 里加 `security: "reality"`, `public-key`（服务端 X25519 公钥，base64 或 64 位 hex）, `short-id`（hex，≤8 字节）, `server-name`（伪装 SNI）, `fingerprint`（`chrome`/`randomized`/`off`，默认 `chrome`） |
 | SOCKS5 | `socks5` / `socks` | `username`, `password`, `udp` |
-| SOCKS4 / SOCKS4a | `socks4` / `socks4a` / `socks4-a` | `version`（`4` 或 `4a`，默认 `4a`）, `user-id`（也接受 `username`）。“走 4 还是 4a”由目标决定：目标是域名时默认用 4a 让服务器解析；写 `version: 4` 则在本机解析域名（会把目标名字泄露给本机解析器，这是该选项的唯一存在理由），IPv6 目标在两种方言下都直接报错——请求格式里没有位置放它。 |
-| HTTP / HTTPS | `http` | `username`, `password`, `tls`（`true` 即 HTTPS 代理；也接受 `security: tls`）, `sni`, `skip-cert-verify`, `alpn`（默认仅 `http/1.1`——宣告 `h2` 会让对端用 HTTP/2 回 `CONNECT`，而这个出站只会说 HTTP/1.1）, `fingerprint`（需 `tls13`） |
+| SOCKS4 / SOCKS4a | `socks4` / `socks4a` / `socks4-a` | `version` 可选 `4` 或 `4a`，默认 `4a`。`user-id` 也接受 `username`。默认由远端解析域名，`version: 4` 由本机解析。两者均拒绝 IPv6 目标 |
+| HTTP / HTTPS | `http` | `username`、`password`、`tls`、`sni`、`skip-cert-verify`、`alpn`、`fingerprint`（需 `tls13`）。HTTPS 使用 `tls: true` 或 `security: tls`。该出站使用 HTTP/1.1 CONNECT，ALPN 应保留 `http/1.1` |
 | 选择组 | `selector` / `select` | `outbounds: [tag,...]`，可选 `use: [provider]` |
 | 测速组 | `url-test` / `urltest` | `outbounds`, `url`, `interval` |
 | 回退组 | `fallback` | `outbounds`, `url` |
 | 负载均衡 | `load-balance` | `outbounds`、`use`、`strategy`。`smart` 可使用 `url` 或 `urls` |
 
-> `tuic`、`hysteria`（v1）与 `hysteria2`/`hy2` 是**默认关闭的可选 feature**：需在 Cargo.toml 中显式启用（三者都会启用 `quic`）。未启用时，这些类型在配置校验阶段就会被拒绝，并提示缺失的 feature——不会静默退回直连。
+> `tuic`、`hysteria` 和 `hysteria2` 默认关闭，启用其中任一特性时会同时启用 `quic`。配置校验会拒绝当前构建缺少的协议，并提示所需特性。
 >
-> **Hysteria v1 与 Hysteria2 是两个协议**，`hysteria` 不会被当成 `hysteria2` 的别名。差异不只在认证：v1 在控制流上发 struct 编码的 hello，每连接一条双向流，UDP 是 struct 编码的 QUIC 数据报；v2 在双向流上用 HTTP/3 `POST /auth`，TCP 请求帧带 `0x401` 前缀。两者的混淆器也不兼容（XPlus 是 SHA-256 + 16 字节盐，Salamander 是 BLAKE2b-256 + 8 字节盐）。
+> Hysteria v1 在控制流上协商认证和速率，每条 TCP 连接使用独立的双向流。Hysteria 2 通过 HTTP/3 `POST /auth` 认证，成功状态码为 233，TCP 请求帧带 `0x401` 前缀。两者的混淆方式分别为 XPlus 和 Salamander。
 
 > **ShadowsocksR 的边界**：实现 `origin` / `auth_sha1_v4` / `auth_aes128_md5` / `auth_aes128_sha1` 四个协议层，以及 `plain` / `http_simple` / `http_post` / `tls1.2_ticket_auth` 四个混淆层，线格式逐字段对照 `shadowsocksr-live/shadowsocksr`。`auth_chain_a/b` 会报错：它们的每帧填充长度不传输，靠双方各自按运行中的 HMAC 和一张 xorshift128+ 生成的表推算，猜错不会报错而是握手之后整体错位。`random_head` 也会报错：首包规则已知（随机串 + 其 CRC-32 的反码），但它要求把客户端整条流压住直到服务端自己的随机包到达，而中继的写路径没有第二个缓冲区。`table`（无密钥无 IV）与 AEAD 方法同样报错并给出替代（AEAD 请用 `shadowsocks` 出站）；UDP 不支持——SSR 的 UDP 帧带每关联的连接 id 与重放窗口，引擎的一次性 UDP 路径无处保存这份状态。填充长度在两种 `auth_*` 里都自描述（`0xFF` 转义 + 半字），所以不同的填充策略是协议合法的；本实现用参考实现的抽取规则，AES 族的填充分布简化为均匀取值，这一点写在模块文档里而不是假装复刻它的 MSS 启发式。
 
-> **ShadowTLS v3 的边界**：只实现 v3 的客户端（`version: 2` 报错——v1/v2 用另一种握手签名构造，规则不同）。它做一次**真实的 TLS 1.3 握手**取伪装，`ClientHello` 的 session id 由 `HMAC-SHA1(password, …)` 签名，握手完成后同一 socket 切换到 ShadowTLS 帧（两个方向各自的滚动 HMAC-SHA1）。服务器协商出非 `0` 的 padding 时会报错：`padding` 请求头的方向位掩码在 `naive_protocol.h` 里没有写明，猜错不会失败而是把隧道整体错位。握手期服务端帧里的 payload 是「整条 TLS 记录」，本实现把它原样交给 TLS 客户端；参考实现保留自己的 5 字节头再改长度，得到一条「内容又是记录」的记录，只有它 fork 过的 rustls 能读——线上字节完全相同，差的只是呈现方式。
+> **ShadowTLS v3** 仅支持 v3 客户端。v1 和 v2 使用不同的握手签名，配置校验会拒绝这些版本。客户端完成 TLS 1.3 握手后，在同一连接上切换到 ShadowTLS 帧。两个方向独立维护滚动 HMAC-SHA1。
 
-> **NaiveProxy 的边界**：ALPN 必须包含 `h2`（服务端用 HTTP/1.1 应答时这个隧道根本没法跑），`CONNECT` 只带 `:method` 与 `:authority`（RFC 9113 §8.3.1 禁止 `CONNECT` 携带 `:scheme`/`:path`），凭据走 `Proxy-Authorization: Basic`，并显式发 `padding-type-request: 0`。隧道是**自研的单流 h2 驱动**（帧编解码复用 `courierust_h2::frame` 与 HPACK，双向流控与窗口归还自己管）：仓库用的 h2 会话编解码器把 `CONNECT` 流当作无 body——收到 `DATA` 会回 `PROTOCOL_ERROR`——而 RFC 9113 §8.3.1 里 `DATA` 就是隧道本身，单流隧道需要的也不是复用与优先级。UDP 不支持：一条 `CONNECT` 只承载一条 TCP 流。
+> **NaiveProxy** 仅支持经验证的 TLS 和 HTTP/2。每个 CONNECT 隧道承载一条 TCP 流，伪头仅含 `:method` 和 `:authority`（RFC 9113 §8.3.1）。客户端发送 `padding` 和 `padding-type-request: 1, 0`。服务端用 `padding-type-reply` 选择类型 1 或 0，重复或未知类型会使握手失败。旧版服务端省略该字段时，响应中有 `padding` 就使用类型 1，否则使用类型 0。类型 1 在收发两个方向分别处理前 8 条记录，随后直接传输 TCP 数据。记录可以跨 HTTP/2 DATA 帧，流量控制计入记录头和填充字节。
+>
+**MASQUE 出站** 默认协商 HTTP/2 或 HTTP/1.1。显式选择 `alpn: [h2]` 或 `alpn: [http/1.1]` 后只允许该协议，协商失败即终止。只有 CONNECT-UDP 支持 `alpn: [h3]`，需要 `quic` 特性。代理地址为 IP 时需用 `sni` 指定证书对应的 DNS 名称。`udp` 可省略或设为 `true`。上文的 RecurseX DNS 上游仍使用 HTTP/1.1。
+
+HTTP/3 和 HTTP/2 均要求代理在初始 SETTINGS 中启用 `SETTINGS_ENABLE_CONNECT_PROTOCOL`，客户端随后才发送含 `:protocol = connect-udp` 或 `:protocol = connect-ip` 的请求及可选 Basic 凭据。代理须返回 2xx 并确认 `Capsule-Protocol: ?1`。HTTP/1.1 使用 Upgrade，要求返回 101、确认请求的协议和 Capsule。
+
+CONNECT-UDP 双方启用 `SETTINGS_H3_DATAGRAM` 且 QUIC 对端声明最大数据报帧长度时，通过 QUIC DATAGRAM 转发 UDP。每个目标和客户端关联共用一条请求流，数据报携带四分之一流编号与上下文编号 0。当前每条连接仅有一个请求，单次发送最多 1,150 字节 UDP 载荷，另受对端帧长度限制。超限时返回错误，原会话可继续使用。未协商 HTTP/3 数据报时使用请求流上的 RFC 9297 Capsule，与 HTTP/2 和 HTTP/1.1 一样，单个 UDP 载荷上限为 65,507 字节。
+
+**CONNECT-IP** 使用 RFC 9484 的 `/.well-known/masque/ip/*/*/`。代理须分配可用的源地址，并通告包含目标地址和传输协议的路由。域名由内核解析。IPv4 和 IPv6 按需分别建隧道，每条最多 256 个 TCP 和 UDP 会话。内层 MTU 为 1,280 字节，UDP 载荷上限分别为 1,252 和 1,232 字节。此出站只处理未分片的 TCP 和 UDP，暂不转发 IPv6 扩展头、ICMP 或其他 IP 协议。
+
+每次 `ROUTE_ADVERTISEMENT` 整体替换现有路由。已撤销范围内的报文停止转发，代理收回源地址时关闭对应隧道。路由只作用于进程内 IP 栈。每个 Capsule 至多 64 KiB，一次通告至多 4,096 个区间，按地址族、协议号和起始地址排序。同协议区间不得重叠，协议号 0 的区间也不得覆盖同族的特定协议区间。客户端不会向代理分配本地地址。每条隧道最多处理 1,024 个对端地址请求标识。
+
+用 `cargo test --locked --features ip-tunnel --lib outbound::masque::ip -- --test-threads=1` 运行[本地 TLS 对端测试](../src/engine/outbound/masque/ip/tests.rs)和[控制消息测试](../src/engine/outbound/masque/ip/control.rs)。
 >
 > **Snell 的边界**：实现 v4/v5（二者线格式相同）；`version: 6` 会报错（v6 的 shaped 记录需要按 Profile 生成盐块与记录前缀，猜错会表现为认证失败）；`obfs: http` / `obfs: tls` 均按 `sing-snell` 的实现复刻（tls 的首包是伪造 `ClientHello`，首个记录的载荷藏在 session ticket 里），三个长度字段由单测对着参考常量钉死。padding 长度由发送方自描述，因此任何一致策略都是协议正确的——本实现只用参考实现的初始区间，不复制其后继自适应算法，否则等于凭空发明一个指纹。
 >
@@ -248,9 +262,23 @@ frame-limit = 33554432
 >
 > 同样地，`fingerprint` 需要 `tls13` feature，`security: reality` 需要 `reality` feature（隐含 `tls13`）。REALITY 只实现客户端：session id 按参考格式密封（version/时间/short-id + AES-256-GCM，AAD 为 session-id 清零后的 ClientHello），服务端认证用临时证书证明（证书签名字段 = HMAC-SHA512）；`mldsa65-verify` 未实现，配置里出现会直接报错，收到真证书（回落/MITM）是硬错误。不宣告证书压缩（RFC 8879）与 ALPS。
 >
-> 三者跑在仓库内自研的 QUIC v1 客户端传输上（`protocol::quic`，RFC 9000/9001/9002，TLS 1.3-over-QUIC 握手，NewReno 拥塞控制）。TUIC 走 v5 线缆协议（uni 流认证 + bi 流 TCP + datagram UDP）；Hysteria2 按官方协议规范实现，认证是 HTTP/3 `POST /auth`；Hysteria v1 按 `apernet/hysteria` v1.3.5 的 `core/cs` 实现。
+> 三者复用进程内的 Rust QUIC v1 客户端。TUIC v5 使用当前 TLS 会话导出的 32 字节令牌，单向流发送认证命令，双向流承载 TCP。`native` 通过 QUIC DATAGRAM 承载 UDP，`quic` 使用单向流。关闭 SNI 仍按配置的证书身份校验。Hysteria 2 与 TUIC 的 UDP 分片均按会话号和包号重组，上限为 64 个未完成包，保留 10 秒。
 >
-> 明确不支持的选项（配置里出现会报错或警告、不会静默假装）：TUIC 的 `reduce-rtt`/`zero-rtt-handshake`（无 0-RTT）、Hysteria2 的 `fingerprint`/`ports`/`hop-interval`、Hysteria v1 的 UDP（需要每关联一条长活会话流 + 按会话号过滤数据报，引擎的一次性 UDP 路径无处保存这份状态）。
+> 配置校验拒绝启用 TUIC 的 `reduce-rtt` 或 `zero-rtt-handshake`，也拒绝 Hysteria 2 的 `fingerprint`、`ports` 和 `hop-interval`。Hysteria v1 仅支持 TCP。
+
+Hysteria 2 的上传限制采用令牌桶，突发容量为 20 毫秒的发送量，上限 64 KiB。重传、握手和报头不计入该额度。实际吞吐量还受流量控制、NewReno 和网络条件影响。UDP 分片与 TCP 数据共用额度。
+
+#### WireGuard 会话与地址
+
+WireGuard 出站仅连接已配置的对端。当前没有 Tailscale 和 EasyTier 的节点发现、控制面或组网客户端，也没有 IKEv2 和 SSTP 出站。
+
+每个出站配置一个对端和一个隧道内地址，地址可以带前缀长度。`ip`、`ipv6`、`localAddress` 与 `local-address` 互斥。`privateKey`、`publicKey` 或 `peer-public-key`、`presharedKey` 或 `pre-shared-key` 分别是对应密钥的别名。密钥由 32 字节经 Base64 编码。拒绝重复别名、`reserved` 和 `udp: false`。域名目标使用内核解析策略，选择与隧道内地址同族的单播地址。外层对端可独立使用 IPv4 或 IPv6。
+
+同一出站共享一个外层 UDP 套接字，内层最多 256 个 TCP 和 UDP 会话，包含尚未释放的关闭中连接。TCP 由进程内协议栈处理握手、重传、流量控制和半关闭。异步 UDP 按调用方与目标复用，闲置 60 秒或调用方释放后回收。单次 UDP 载荷上限为内层 MTU 减去 IPv4 的 28 字节或 IPv6 的 48 字节。网络切换会使旧会话失效。HTTP 测速要求目标返回成功或重定向状态，HTTPS 还需完成证书校验。
+
+`wireguard_interop_with_sing_box` 通过环境变量 `CORDUIT_SING_BOX` 读取独立参考程序。Windows x64 使用 sing-box 1.14.10 的用户态 WireGuard 端点，已验证预共享密钥、单次 UDP 请求的两次回复、带查询参数的 HTTP 204 和 HTTP 503。此程序只用于互通测试。
+
+出站在首次握手及换钥期间处理 Cookie 质询。每轮定时握手最多立即重试一次，缓存的 Cookie 在 115 秒后失效。换钥成功后，旧会话在原有效期内接收迟到报文，两个会话分别检查重放。Cookie、错误回复、换钥及过期行为由本地测试验证，未对独立对端施加高负载。
 
 ### VLESS、VMess 和 Trojan 传输
 
@@ -271,7 +299,17 @@ VLESS UDP 仅在初始请求写入目标地址，后续每帧使用两字节大�
 
 ### 策略组
 
-原生组用 `outbounds` 引用节点，Clash 组用 `proxies`。`use` 引用节点订阅，可单独使用。严格导入拒绝 `relay` 链式转发。`load-balance` 的 `strategy: smart` 使用 1 至 8 个不同的 HTTP(S) 探测地址，选路与退避规则见[策略组](Rules.md#7-策略组选择健康检查与防抖)。
+原生组用 `outbounds` 引用节点，Clash 组用 `proxies`。选择组可用 `use` 引用节点订阅。`load-balance` 的 `strategy: smart` 使用 1 至 8 个不同的 HTTP(S) 探测地址，选路与退避规则见[策略组](Rules.md#7-策略组选择健康检查与防抖)。
+
+`relay` 按列表顺序串联 2 至 8 个不同的静态节点，仅支持 TCP。每跳可使用 SOCKS5、SOCKS4a、明文 HTTP CONNECT 或不带插件的 Shadowsocks 2017 AEAD。首跳还可使用 HTTPS 代理、NaiveProxy 或 WireGuard。客户端只拨号首跳，随后通过已建立的隧道请求下一跳。整条链共享握手期限。缺失节点、重复节点、嵌套组、`use` 和不兼容的跳点都会使配置校验失败。任一跳拒绝连接时终止该请求。ArcadiaPlus 桥接使用 `relay-chain` 标记此语义，配置文件保持 `type: relay`。
+
+以 WireGuard 为首跳时，第二跳的 `server` 必须是与隧道内地址同族的单播 IP，不能是本机隧道地址、回环地址或域名。后续握手仍能将目标域名交给远端代理。链与同一 WireGuard 节点上的其他流共用外层 UDP 隧道，取消握手只关闭对应的内层 TCP 流。整链仍只转发 TCP。
+
+#### Shadowsocks 多跳互通
+
+链内 `ss` 节点要求非空字符串 `password`。`cipher` 和 `method` 最多指定一个，默认 `aes-256-gcm`。SIP003 插件会自行建立传输连接，链内节点出现 `plugin` 或 `plugin-opts` 时拒绝加载。节点的 `udp` 开关只影响单独使用该节点时的能力。Shadowsocks 发送目标地址后没有独立的成功确认，整链可达性应以实际响应为准。
+
+2026-12-20 在 Windows x64 上使用 sing-box 1.14.10 的三个独立回环监听器，按 `aes-128-gcm`、`chacha20-ietf-poly1305`、`aes-256-gcm` 顺序串联。每个入口只转发预期的下一跳地址及端口，目标依次为域名、IPv6 地址和域名。两个方向均逐字节验证了 1、16,382、16,383、16,384 和 131,073 字节的载荷。客户端关闭写方向后，目标仍能返回最后一条回复。复测时将 `CORDUIT_SING_BOX` 设为对端程序路径，运行 `cargo test --locked --lib reference_server_shadowsocks_chain -- --ignored --nocapture`。[测试源码](../src/engine/outbound/chain.rs)
 
 ## rules（规则）
 

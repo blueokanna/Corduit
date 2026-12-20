@@ -3,7 +3,7 @@
 use super::succinct::DomainMatcher;
 use super::{
     DomainCondition, HeadlessRule, LogicalMode, MAX_LOGICAL_DEPTH, RuleBudget, Transport,
-    compile_regex, parse_port_ranges, srs,
+    append_port_ranges, compile_regex, srs,
 };
 use crate::engine::error::{Error, Result};
 use crate::engine::geo::ipset::IpRangeSet;
@@ -207,7 +207,9 @@ fn ports(
             })?;
         ports.push((port, port));
     }
-    ports.extend(parse_port_ranges(strings(fields, range_key, budget)?)?);
+    for part in strings(fields, range_key, budget)? {
+        append_port_ranges(&mut ports, &part, budget)?;
+    }
     Ok(ports)
 }
 

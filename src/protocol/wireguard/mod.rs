@@ -1,5 +1,8 @@
+mod cookie;
 mod crypto;
 mod handshake;
+
+pub(crate) use cookie::HandshakeFlight;
 
 pub use crypto::{
     KEEPALIVE_TIMEOUT, REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME, REKEY_AFTER_MESSAGES,
@@ -39,6 +42,8 @@ pub enum WireGuardError {
 
 /// Number of distinct nonces kept in the receive replay window.
 const REPLAY_WINDOW_SIZE: u64 = 2048;
+// The oldest and newest partial words must never share a slot.
+const REPLAY_WORDS: usize = (REPLAY_WINDOW_SIZE / 64 + 1) as usize;
 
 /// Receive-side replay filter (WireGuard "counter mode").
 ///
@@ -47,18 +52,14 @@ const REPLAY_WINDOW_SIZE: u64 = 2048;
 /// while still tolerating the out-of-order delivery UDP can produce.
 struct ReplayFilter {
     highest: u64,
-    buffer: [u64; REPLAY_WINDOW_SIZE as usize],
-    count: usize,
-    initialized: bool,
+    bits: [u64; REPLAY_WORDS],
 }
 
 impl ReplayFilter {
     fn new() -> Self {
         Self {
             highest: 0,
-            buffer: [0; REPLAY_WINDOW_SIZE as usize],
-            count: 0,
-            initialized: false,
+            bits: [0; REPLAY_WORDS],
         }
     }
 
@@ -69,43 +70,25 @@ impl ReplayFilter {
     /// nonces at or above `REJECT_AFTER_MESSAGES`. The caller must reject the
     /// packet when this returns `false`.
     fn check_and_record(&mut self, nonce: u64) -> bool {
-        if nonce >= REJECT_AFTER_MESSAGES {
+        if nonce >= REJECT_AFTER_MESSAGES
+            || self.highest.saturating_sub(nonce) >= REPLAY_WINDOW_SIZE
+        {
             return false;
         }
-        if !self.initialized {
-            self.initialized = true;
-            self.highest = nonce;
-            self.buffer[0] = nonce;
-            self.count = 1;
-            return true;
-        }
+        let word = nonce / 64;
+        let slot = |i: u64| (i % REPLAY_WORDS as u64) as usize;
         if nonce > self.highest {
-            // New high-water mark: evict entries that slide out of the window.
-            // Accepted nonces are < REJECT_AFTER_MESSAGES (= u64::MAX - 2^13),
-            // so `n + REPLAY_WINDOW_SIZE` cannot overflow u64.
-            let mut write = 0usize;
-            for read in 0..self.count {
-                let n = self.buffer[read];
-                if n + REPLAY_WINDOW_SIZE > nonce && n != nonce {
-                    self.buffer[write] = n;
-                    write += 1;
-                }
+            let advanced = word - self.highest / 64;
+            for i in 0..advanced.min(REPLAY_WORDS as u64) {
+                self.bits[slot(word - i)] = 0;
             }
-            self.count = write;
-            self.buffer[self.count] = nonce;
-            self.count += 1;
             self.highest = nonce;
-            return true;
         }
-        if self.highest - nonce >= REPLAY_WINDOW_SIZE {
-            return false; // too old to accept
-        }
-        if self.buffer[..self.count].contains(&nonce) {
-            return false; // duplicate
-        }
-        self.buffer[self.count] = nonce;
-        self.count += 1;
-        true
+        let entry = &mut self.bits[slot(word)];
+        let bit = 1 << (nonce % 64);
+        let fresh = *entry & bit == 0;
+        *entry |= bit;
+        fresh
     }
 }
 
@@ -131,11 +114,15 @@ impl WireguardSession {
     }
 
     pub fn encrypt_packet(&self, plaintext: &[u8]) -> Result<Vec<u8>, WireGuardError> {
-        let nonce = self.send_nonce.fetch_add(1, Ordering::SeqCst);
-
-        if nonce >= REJECT_AFTER_MESSAGES {
-            return Err(WireGuardError::Crypto("Nonce exhausted".to_string()));
+        if self.is_expired() {
+            return Err(WireGuardError::NoSession);
         }
+        let nonce = self
+            .send_nonce
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < REJECT_AFTER_MESSAGES).then(|| n + 1)
+            })
+            .map_err(|_| WireGuardError::NoSession)?;
 
         let ciphertext = aead_encrypt(&self.transport_keys.send_key, nonce, plaintext, &[]);
 
@@ -158,11 +145,10 @@ impl WireguardSession {
     }
 
     pub fn decrypt_packet(&self, packet: &[u8]) -> Result<Vec<u8>, WireGuardError> {
-        if packet.len() < 32 {
-            return Err(WireGuardError::InvalidPacket);
+        if self.is_expired() {
+            return Err(WireGuardError::NoSession);
         }
-
-        if packet[0] != MSG_TYPE_TRANSPORT {
+        if packet.len() < 32 || packet[..4] != [MSG_TYPE_TRANSPORT, 0, 0, 0] {
             return Err(WireGuardError::InvalidPacket);
         }
 
@@ -444,6 +430,28 @@ mod tests {
         assert!(!filter.check_and_record(100));
         // Reject-after threshold is never accepted.
         assert!(!filter.check_and_record(REJECT_AFTER_MESSAGES));
+    }
+
+    #[test]
+    fn replay_bitmap_wraps_without_forgetting_partial_words() {
+        let mut filter = ReplayFilter::new();
+        assert!(std::mem::size_of::<ReplayFilter>() <= 280);
+        let mut seen = std::collections::HashSet::new();
+        let mut high = 0;
+        for n in (0..12000u64)
+            .step_by(7)
+            .chain([1 << 40, REJECT_AFTER_MESSAGES - 1])
+        {
+            for offset in [0, 1, 63, 64, 2047, 2048, 4096, 0] {
+                let v = n.saturating_sub(offset);
+                high = high.max(v);
+                assert_eq!(
+                    filter.check_and_record(v),
+                    high - v < REPLAY_WINDOW_SIZE && seen.insert(v),
+                    "{n}/{v}"
+                );
+            }
+        }
     }
 
     #[test]

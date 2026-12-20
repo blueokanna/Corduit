@@ -332,11 +332,33 @@ impl ConfigValidator {
                 | OutboundType::Hysteria
                 | OutboundType::Hysteria2
                 | OutboundType::ShadowTls
+                | OutboundType::Masque
+                | OutboundType::ConnectIp
                 | OutboundType::Naive => {
                     Self::require_outbound_endpoint(outbound)?;
                     if matches!(
                         outbound.outbound_type,
-                        OutboundType::Vless | OutboundType::Vmess | OutboundType::Trojan
+                        OutboundType::Snell | OutboundType::ShadowsocksR
+                    ) {
+                        super::import::validate_node_options(outbound, &outbound.tag)?;
+                    }
+                    if matches!(
+                        outbound.outbound_type,
+                        OutboundType::Vless
+                            | OutboundType::Vmess
+                            | OutboundType::Trojan
+                            | OutboundType::Masque
+                            | OutboundType::ConnectIp
+                            | OutboundType::Naive
+                            | OutboundType::Socks4
+                            | OutboundType::Snell
+                            | OutboundType::ShadowsocksR
+                            | OutboundType::Wireguard
+                            | OutboundType::Hysteria
+                            | OutboundType::Tuic
+                            | OutboundType::Hysteria2
+                            | OutboundType::Http
+                            | OutboundType::Socks5
                     ) {
                         tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
                             crate::engine::outbound::build_outbound_proxy(outbound)
@@ -444,11 +466,12 @@ impl ConfigValidator {
             }
         }
 
-        Ok(())
+        crate::engine::routing::Router::validate_predicates(rules)
     }
 
     /// Validate cross-references between configuration sections
     fn validate_cross_references(config: &Config, providers: &[ProxyProviderConfig]) -> Result<()> {
+        crate::engine::outbound::validate_chains(&config.outbounds)?;
         // Collect all outbound tags
         let outbound_tags: HashSet<_> = config.outbounds.iter().map(|o| o.tag.as_str()).collect();
 
@@ -841,8 +864,9 @@ mod tests {
             (OutboundType::Wireguard, "wireguard"),
             (OutboundType::Tuic, "tuic"),
             (OutboundType::Hysteria2, "hysteria2"),
+            (OutboundType::Hysteria, "hysteria"),
         ] {
-            let config = Config {
+            let mut config = Config {
                 general: GeneralConfig::default(),
                 dns: DnsConfig::default(),
                 inbounds: vec![InboundConfig {
@@ -882,8 +906,51 @@ mod tests {
                         "error must name the missing feature: {error}"
                     );
                 }
-                None => ConfigValidator::validate(&config)
-                    .expect("a compiled-in protocol must validate"),
+                None => {
+                    assert!(ConfigValidator::validate(&config).is_err());
+                    let options = &mut config.outbounds[1].options;
+                    if outbound_type == OutboundType::Wireguard {
+                        for (key, value) in [("private-key", 1), ("public-key", 2)] {
+                            options.insert(
+                                key.into(),
+                                nextjson::Value::String(
+                                    courierust::courierust_crypto::base64::encode(&[value; 32]),
+                                ),
+                            );
+                        }
+                    } else {
+                        options.insert("password".into(), nextjson::Value::from("test-pass"));
+                        if outbound_type == OutboundType::Tuic {
+                            options.insert(
+                                "uuid".into(),
+                                nextjson::Value::from("f8a3a191-6215-459d-9220-670f062f39a0"),
+                            );
+                        }
+                    }
+                    ConfigValidator::validate(&config).expect("valid feature configuration");
+                    if outbound_type == OutboundType::Tuic {
+                        for (name, valid) in [
+                            ("new_reno", true),
+                            ("new-reno", true),
+                            ("newreno", true),
+                            ("bbr", false),
+                            ("cubic", false),
+                        ] {
+                            config.outbounds[1].options.insert(
+                                "congestion-controller".into(),
+                                nextjson::Value::from(name),
+                            );
+                            assert_eq!(ConfigValidator::validate(&config).is_ok(), valid, "{name}");
+                        }
+                        config.outbounds[1].options.remove("congestion-controller");
+                    }
+                    if outbound_type != OutboundType::Wireguard {
+                        config.outbounds[1]
+                            .options
+                            .insert("skip-cert-verify".into(), nextjson::Value::from("false"));
+                        assert!(ConfigValidator::validate(&config).is_err());
+                    }
+                }
             }
         }
     }

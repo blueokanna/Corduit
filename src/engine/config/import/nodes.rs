@@ -277,9 +277,6 @@ pub(super) fn validate(profile: &ImportedConfig, clash: Option<usize>) -> Result
 }
 
 fn group(node: &OutboundConfig, path: &str) -> Result<()> {
-    if node.outbound_type == Relay {
-        return Err(invalid(path, "relay chaining is unsupported"));
-    }
     let strategy = node
         .options
         .get("strategy")
@@ -357,7 +354,7 @@ fn nested(value: &Value, path: &str, allowed: &str) -> Result<()> {
     Ok(())
 }
 
-fn options(node: &OutboundConfig, path: &str) -> Result<()> {
+pub(in crate::engine) fn options(node: &OutboundConfig, path: &str) -> Result<()> {
     let allowed = match node.outbound_type {
         Direct | Reject => "",
         Socks5 => "username password",
@@ -377,18 +374,19 @@ fn options(node: &OutboundConfig, path: &str) -> Result<()> {
         Trojan => {
             "password network transport ws-opts grpc-opts xhttp-opts tls sni servername server-name server_name skip-cert-verify alpn udp security fingerprint public-key short-id mldsa65-verify spider-x"
         }
-        Naive => "username user password tls sni server-name skip-cert-verify insecure alpn",
+        Naive => "username user password tls sni server-name alpn udp",
+        Masque | ConnectIp => "sni username password alpn udp",
         Wireguard => {
-            "private-key privateKey public-key publicKey peer-public-key preshared-key presharedKey local-address localAddress mtu"
+            "private-key privateKey public-key publicKey peer-public-key preshared-key presharedKey pre-shared-key local-address localAddress ip ipv6 mtu udp"
         }
         Tuic => {
-            "uuid password alpn sni skip-cert-verify disable-sni congestion-controller congestion_control udp-relay-mode reduce-rtt zero-rtt-handshake heartbeat-interval"
+            "uuid password alpn sni skip-cert-verify disable-sni congestion-controller congestion_control udp-relay-mode reduce-rtt zero-rtt-handshake heartbeat-interval udp"
         }
         Hysteria => {
             "auth auth-str password obfs disable-mtu-discovery alpn sni skip-cert-verify up up-mbps down down-mbps"
         }
         Hysteria2 => {
-            "password auth obfs obfs-password sni skip-cert-verify alpn up down disable-mtu-discovery"
+            "password auth obfs obfs-password sni skip-cert-verify alpn up down disable-mtu-discovery udp"
         }
         ShadowTls => {
             "password version sni server-name tls-host fingerprint client-fingerprint alpn insecure skip-cert-verify tls-insecure"
@@ -396,6 +394,29 @@ fn options(node: &OutboundConfig, path: &str) -> Result<()> {
         _ => return Err(invalid(path, "unexpected group")),
     };
     let opts = &node.options;
+    if node.outbound_type == Naive {
+        if opts.contains_key("sni") && opts.contains_key("server-name") {
+            return Err(invalid(path, "conflicting NaiveProxy server names"));
+        }
+        if (opts.contains_key("username") || opts.contains_key("user"))
+            != opts.contains_key("password")
+        {
+            return Err(invalid(
+                path,
+                "NaiveProxy requires both username and password or neither",
+            ));
+        }
+        if let Some(alpn) = opts.get("alpn")
+            && !alpn
+                .as_array()
+                .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some("h2"))
+        {
+            return Err(invalid(
+                path,
+                "NaiveProxy requires h2 as the only ALPN protocol",
+            ));
+        }
+    }
     let string = |key: &str| {
         opts.get(key)
             .and_then(Value::as_str)
@@ -416,9 +437,11 @@ fn options(node: &OutboundConfig, path: &str) -> Result<()> {
         "protocol-param protocol_param",
         "private-key privateKey",
         "public-key publicKey peer-public-key",
-        "preshared-key presharedKey",
-        "local-address localAddress",
+        "preshared-key presharedKey pre-shared-key",
+        "local-address localAddress ip ipv6",
         "congestion-controller congestion_control",
+        "reduce-rtt zero-rtt-handshake",
+        "client-id client_id user-id",
         "up up-mbps",
         "down down-mbps",
         "skip-cert-verify insecure tls-insecure",
@@ -437,6 +460,18 @@ fn options(node: &OutboundConfig, path: &str) -> Result<()> {
             return Err(unknown(path, key));
         }
         let valid = match key.as_str() {
+            "tls" if node.outbound_type == Naive => v.as_bool() == Some(true),
+            "udp" if node.outbound_type == Naive => v.as_bool() == Some(false),
+            "username" | "user" | "password" if node.outbound_type == Naive => {
+                v.as_str().is_some_and(|s| {
+                    !s.is_empty()
+                        && !s.contains(char::is_control)
+                        && (key == "password" || !s.contains(':'))
+                })
+            }
+            "server-name" if node.outbound_type == Naive => {
+                text(v, path).is_ok_and(|s| !s.contains(char::is_control))
+            }
             "security" => {
                 tls && (security == "tls" || (security == "reality" && node.outbound_type != Http))
             }
@@ -445,9 +480,37 @@ fn options(node: &OutboundConfig, path: &str) -> Result<()> {
             {
                 security == "reality" && v.is_string()
             }
-            "sni" | "servername" | "fingerprint" => tls && text(v, path).is_ok(),
+            "sni" | "servername" | "fingerprint" => {
+                tls && text(v, path).is_ok_and(|s| !s.contains(char::is_control))
+            }
+            "auth" | "auth-str" | "password"
+                if matches!(node.outbound_type, Hysteria | Hysteria2 | Tuic) =>
+            {
+                v.as_str()
+                    .is_some_and(|s| !s.is_empty() && !s.contains(char::is_control))
+            }
+            "alpn" if node.outbound_type == Hysteria => {
+                text(v, path).is_ok_and(|s| s.len() <= 255 && !s.contains(char::is_control))
+            }
+            "alpn" if matches!(node.outbound_type, Masque | ConnectIp) => {
+                v.as_array().is_some_and(|a| {
+                    a.len() == 1
+                        && (matches!(a[0].as_str(), Some("h2" | "http/1.1"))
+                            || node.outbound_type == Masque
+                                && cfg!(feature = "quic")
+                                && a[0].as_str() == Some("h3"))
+                })
+            }
             "skip-cert-verify" => v.is_bool() && (tls || v.as_bool() == Some(false)),
             "tls" | "insecure" | "tls-insecure" | "disable-sni" => v.is_bool(),
+            "udp"
+                if matches!(
+                    node.outbound_type,
+                    Tuic | Hysteria2 | Wireguard | Masque | ConnectIp
+                ) =>
+            {
+                v.as_bool() == Some(true)
+            }
             "udp" => {
                 v.is_bool()
                     && (v.as_bool() == Some(false)
@@ -457,16 +520,23 @@ fn options(node: &OutboundConfig, path: &str) -> Result<()> {
                 v.as_bool() == Some(false)
             }
             "alterId" | "alter-id" => v.as_u64().is_some_and(|n| n <= u16::MAX as u64),
-            "mtu" => v.as_u64().is_some_and(|n| (1..=65535).contains(&n)),
-            "local-address" | "localAddress" => v.as_str().is_some_and(|s| {
-                s.parse::<std::net::IpAddr>().is_ok() || s.parse::<ipnet::IpNet>().is_ok()
+            "mtu" => v.as_u64().is_some_and(|n| (576..=65472).contains(&n)),
+            "local-address" | "localAddress" | "ip" | "ipv6" => v.as_str().is_some_and(|s| {
+                let addr = s
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .or_else(|| s.parse::<ipnet::IpNet>().ok().map(|net| net.addr()));
+                addr.is_some_and(|addr| match key.as_str() {
+                    "ip" => addr.is_ipv4(),
+                    "ipv6" => addr.is_ipv6(),
+                    _ => true,
+                })
             }),
-            "heartbeat-interval" => v.as_u64().is_some_and(|n| n > 0),
+            "heartbeat-interval" => v.as_u64().is_some_and(|n| (100..=86_400_000).contains(&n)),
             "udp-relay-mode" => matches!(string(key).as_str(), "native" | "quic"),
-            "congestion-controller" | "congestion_control" => matches!(
-                string(key).as_str(),
-                "cubic" | "new-reno" | "newreno" | "bbr"
-            ),
+            "congestion-controller" | "congestion_control" => {
+                matches!(string(key).as_str(), "new_reno" | "new-reno" | "newreno")
+            }
             "obfs" if node.outbound_type == Hysteria2 => {
                 string(key) == "salamander" && opts.contains_key("obfs-password")
             }
@@ -476,9 +546,18 @@ fn options(node: &OutboundConfig, path: &str) -> Result<()> {
             }
             "version" if node.outbound_type == Snell => v.as_u64().is_some(),
             "alpn" if !matches!(node.outbound_type, ShadowTls | Hysteria) => {
-                tls && v
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty() && a.iter().all(|p| text(p, path).is_ok()))
+                tls && v.as_array().is_some_and(|a| {
+                    !a.is_empty()
+                        && a.iter().all(|p| {
+                            text(p, path)
+                                .is_ok_and(|s| s.len() <= 255 && !s.contains(char::is_control))
+                        })
+                        && a.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.len() + 1)
+                            .sum::<usize>()
+                            <= 16384
+                })
             }
             "transport" => v.is_object() || v.is_string(),
             "plugin" => text(v, path).is_ok(),

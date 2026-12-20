@@ -49,7 +49,24 @@ pub(super) fn read(
     }
     for (i, value) in entries(root, rule_key, clash)?.into_iter().enumerate() {
         let path = format!("{rule_key}[{i}]");
-        rules.push(strict(object(value, &path)?, &path)?);
+        let mut fields = object(value, &path)?;
+        if let Some(format) = fields.get("format").and_then(Value::as_str) {
+            match format {
+                "binary" | "srs" => {
+                    if !fields.contains_key("behavior") {
+                        fields.insert("behavior".into(), Value::from("classical"));
+                    }
+                }
+                "mrs" | "text" | "txt" => {}
+                _ => {
+                    return Err(invalid(
+                        &format!("{path}.format"),
+                        "expected srs, binary, mrs or text",
+                    ));
+                }
+            }
+        }
+        rules.push(strict(fields, &path)?);
     }
     Ok((proxies, rules))
 }

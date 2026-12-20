@@ -346,7 +346,7 @@ pub fn get_traffic_stats_dto() -> std::result::Result<TrafficStatsDto, String> {
                 download: vpn_stats.bytes_sent,
                 total_upload: vpn_stats.bytes_received,
                 total_download: vpn_stats.bytes_sent,
-                connection_count: (vpn_stats.tcp_connections + vpn_stats.udp_sessions) as u32,
+                connection_count: tracker.active_count() as u32,
                 uptime_secs: 0,
             });
         }
@@ -460,10 +460,14 @@ pub fn get_proxy_groups() -> std::result::Result<Vec<ProxyGroupDto>, String> {
                 .group_members()
                 .ok_or_else(|| "Expected a proxy group".to_owned())?
                 .to_vec();
-            let selected = outbound_manager
-                .get_selector_proxy(&outbound.tag)
-                .filter(|tag| proxies.contains(tag))
-                .unwrap_or_else(|| proxies.first().cloned().unwrap_or_default());
+            let selected = if outbound.outbound_type == crate::engine::OutboundType::Relay {
+                String::new()
+            } else {
+                outbound_manager
+                    .get_selector_proxy(&outbound.tag)
+                    .filter(|tag| proxies.contains(tag))
+                    .unwrap_or_else(|| proxies.first().cloned().unwrap_or_default())
+            };
 
             groups.push(ProxyGroupDto {
                 tag: outbound.tag.clone(),
@@ -1012,23 +1016,9 @@ fn running_status_of(corduit: &crate::engine::Corduit) -> Result<ProxyStatus> {
     };
 
     let uptime = corduit.uptime_secs();
-    let connection_count = {
-        let base_count = tracker.active_count() as u32;
-        #[cfg(target_os = "android")]
-        {
-            if let Some(processor) = crate::get_android_vpn_processor() {
-                let vpn_stats = processor.get_traffic_stats();
-                let vpn_connections = (vpn_stats.tcp_connections + vpn_stats.udp_sessions) as u32;
-                base_count.max(vpn_connections)
-            } else {
-                base_count
-            }
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            base_count
-        }
-    };
+    // TUN flows include idle UDP mappings and half-open TCP handshakes. The
+    // public count describes the same live relays as get_active_connections.
+    let connection_count = tracker.active_count() as u32;
 
     Ok(ProxyStatus {
         running: corduit.is_running().unwrap_or(false),
@@ -1925,7 +1915,17 @@ fn parse_outbound_type(value: &str, tag: &str) -> Result<crate::engine::Outbound
         "urltest" | "url-test" => Ok(OutboundType::Urltest),
         "fallback" => Ok(OutboundType::Fallback),
         "loadbalance" | "load-balance" => Ok(OutboundType::Loadbalance),
-        "relay" => Ok(OutboundType::Relay),
+        // Versioned spelling prevents clients from requesting a chain from an
+        // older engine that interpreted `relay` as its first member only.
+        "relay" | "relay-chain" => Ok(OutboundType::Relay),
+        "naive" | "naiveproxy" | "naive-proxy" | "naive+https" => Ok(OutboundType::Naive),
+        "masque" | "connect-udp" => Ok(OutboundType::Masque),
+        "connect-ip" => Ok(OutboundType::ConnectIp),
+        "socks4" | "socks4a" | "socks4-a" => Ok(OutboundType::Socks4),
+        "snell" => Ok(OutboundType::Snell),
+        "ssr" | "shadowsocksr" => Ok(OutboundType::ShadowsocksR),
+        #[cfg(feature = "hysteria")]
+        "hysteria" | "hy1" | "hysteria1" => Ok(OutboundType::Hysteria),
         unsupported => Err(CorduitError::Config(format!(
             "Unsupported outbound protocol '{unsupported}' for '{tag}'; refusing unsafe direct fallback"
         ))),
@@ -3580,7 +3580,7 @@ mod config_conversion_tests {
 
     #[test]
     fn unsupported_protocols_fail_closed() {
-        for protocol in ["hysteria", "naive", "typo"] {
+        for protocol in ["hysteria3", "naive+quic", "typo"] {
             let error = parse_outbound_type(protocol, "proxy").unwrap_err();
             assert!(matches!(error, CorduitError::Config(_)));
             assert!(error.to_string().contains(protocol));

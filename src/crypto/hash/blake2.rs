@@ -191,7 +191,8 @@ impl Digest for Blake2b {
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
             self.buf_len += take;
             data = &data[take..];
-            if self.buf_len == BLOCK_BYTES_B {
+            // The final block carries the finalization flag even when full.
+            if self.buf_len == BLOCK_BYTES_B && !data.is_empty() {
                 self.t = self.t.wrapping_add(BLOCK_BYTES_B as u128);
                 let block = self.buf;
                 self.compress(&block, false);
@@ -199,7 +200,7 @@ impl Digest for Blake2b {
             }
         }
 
-        while data.len() >= BLOCK_BYTES_B {
+        while data.len() > BLOCK_BYTES_B {
             self.t = self.t.wrapping_add(BLOCK_BYTES_B as u128);
             let block: [u8; BLOCK_BYTES_B] = data[..BLOCK_BYTES_B].try_into().expect("len");
             self.compress(&block, false);
@@ -373,7 +374,7 @@ impl Digest for Blake2s {
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
             self.buf_len += take;
             data = &data[take..];
-            if self.buf_len == BLOCK_BYTES_S {
+            if self.buf_len == BLOCK_BYTES_S && !data.is_empty() {
                 self.t = self.t.wrapping_add(BLOCK_BYTES_S as u64);
                 let block = self.buf;
                 self.compress(&block, false);
@@ -381,7 +382,7 @@ impl Digest for Blake2s {
             }
         }
 
-        while data.len() >= BLOCK_BYTES_S {
+        while data.len() > BLOCK_BYTES_S {
             self.t = self.t.wrapping_add(BLOCK_BYTES_S as u64);
             let block: [u8; BLOCK_BYTES_S] = data[..BLOCK_BYTES_S].try_into().expect("len");
             self.compress(&block, false);
@@ -482,6 +483,33 @@ mod tests {
         let mut out = [0u8; 16];
         h.finalize_into(&mut out);
         assert_eq!(hex(&out), "aa4938119b1dc7b87cbad0ffd200d0ae");
+    }
+
+    #[test]
+    fn full_final_blocks_include_the_finalization_flag() {
+        assert_eq!(
+            hex(&Blake2b::digest(&[b'a'; 128])),
+            "fc6c71f688f43ea7d60817478808f3cac753e61571865c95adbc2d9122c943a76b92c2cb1047ef3fe7bf6e436ec1d0a99a9e5b216780bf7fed9d7ca91d3a8f3b"
+        );
+        assert_eq!(
+            hex(&Blake2s::digest(&[b'a'; 64])),
+            "651d2f5f20952eacaea2fba2f2af2bcd633e511ea2d2e4c9ae2ac0d9ffb7b252"
+        );
+        let mut s = Blake2s::new();
+        for bytes in [b'a'; 128].chunks(32) {
+            s.update(bytes);
+            s.update(&[]);
+        }
+        assert_eq!(
+            hex(&s.finalize()),
+            "3ac477e27353f9019b81694afe60c8049403784f91a58288428ea318bfa82809"
+        );
+        let mut keyed = Blake2s::new_keyed(b"key").unwrap();
+        keyed.update(&[]);
+        assert_eq!(
+            hex(&keyed.finalize()),
+            "a65f92611fdc3722a305edf1ed575947aa86209290344f817e45c3a4edfddad9"
+        );
     }
 
     #[test]

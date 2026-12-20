@@ -11,7 +11,7 @@
 //! | `srs` (sing-box binary) | [`srs`] | zlib-compressed, versions 1–5 |
 //! | `mrs` (the other binary family) | [`mrs`] | one zstd frame, container version 1 |
 //! | `text` / `yaml` / `json` payloads | [`crate::engine::rule_provider`] | classical `RULE,TYPE` lines |
-//! | `mrs` (Mihomo binary) | — | recognised and refused, see [`Format::Mrs`] |
+//! | `mrs` (Mihomo binary) | [`mrs`] | zstd-compressed domain or IP sets |
 //!
 //! Detection is by content, never by file name: a `.txt` served as `text/plain`
 //! can hold any of these, and a subscription URL's extension is a suggestion, not
@@ -138,8 +138,6 @@ crate::impl_config_enum!(Format {
 
 /// Magic that starts a sing-box binary rule set: `SRS`.
 const SRS_MAGIC: [u8; 3] = [0x53, 0x52, 0x53];
-/// Trailer every MaxMind DB ends with.
-const MMDB_TRAILER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 
 /// Identify a payload by its bytes.
 ///
@@ -157,13 +155,14 @@ pub fn detect(bytes: &[u8]) -> Format {
         // see this format at all.
         return Format::Mrs;
     }
-    if bytes.len() >= MMDB_TRAILER.len() && bytes.ends_with(MMDB_TRAILER) {
-        return Format::Mmdb;
+    // Use the same metadata window as the database installer. The MaxMind
+    // marker precedes the metadata map, so checking only the suffix misses it.
+    use crate::engine::geo::{DatabaseKind, identify};
+    match identify(bytes) {
+        DatabaseKind::Mmdb => Format::Mmdb,
+        DatabaseKind::GeoIp | DatabaseKind::GeoSite => Format::GeoDatabase,
+        DatabaseKind::Unknown => Format::Text,
     }
-    if crate::engine::geo::looks_like_geodatabase(bytes) {
-        return Format::GeoDatabase;
-    }
-    Format::Text
 }
 
 /// Decode a binary rule set into evaluatable rules.
@@ -545,45 +544,61 @@ pub fn parse_port_ranges<S: AsRef<str>>(
     parts: impl IntoIterator<Item = S>,
 ) -> Result<Vec<(u16, u16)>> {
     let mut ranges = Vec::new();
+    let mut budget = RuleBudget::default();
     for part in parts {
-        for piece in part.as_ref().split(',') {
-            let piece = piece.trim();
-            if piece.is_empty() {
-                continue;
-            }
-            let parse = |bound: &str| {
-                bound
-                    .trim()
-                    .parse::<u16>()
-                    .map_err(|_| Error::config(format!("Rule set port '{bound}' is not a port")))
-            };
-            let (start, end) = if let Some((start, end)) = piece.split_once(':') {
-                let start = if start.trim().is_empty() {
-                    0
-                } else {
-                    parse(start)?
-                };
-                let end = if end.trim().is_empty() {
-                    u16::MAX
-                } else {
-                    parse(end)?
-                };
-                (start, end)
-            } else if let Some((start, end)) = piece.split_once(['-', '/']) {
-                (parse(start)?, parse(end)?)
-            } else {
-                let port = parse(piece)?;
-                (port, port)
-            };
-            if start > end {
-                return Err(Error::config(format!(
-                    "Rule set port range '{piece}' is inverted"
-                )));
-            }
-            ranges.push((start, end));
-        }
+        budget.spend_entries(1)?;
+        append_port_ranges(&mut ranges, part.as_ref(), &mut budget)?;
     }
     Ok(ranges)
+}
+
+/// The caller has already charged one entry for this string. Charge each
+/// extra range before growing the result, including in nested conditions.
+pub(super) fn append_port_ranges(
+    ranges: &mut Vec<(u16, u16)>,
+    part: &str,
+    budget: &mut RuleBudget,
+) -> Result<()> {
+    for (i, piece) in part.split(',').enumerate() {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            return Err(Error::config("Rule set contains an empty port range"));
+        }
+        if i != 0 {
+            budget.spend_entries(1)?;
+        }
+        let parse = |bound: &str| {
+            bound
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| Error::config(format!("Rule set port '{bound}' is not a port")))
+        };
+        let (start, end) = if let Some((start, end)) = piece.split_once(':') {
+            let start = if start.trim().is_empty() {
+                0
+            } else {
+                parse(start)?
+            };
+            let end = if end.trim().is_empty() {
+                u16::MAX
+            } else {
+                parse(end)?
+            };
+            (start, end)
+        } else if let Some((start, end)) = piece.split_once(['-', '/']) {
+            (parse(start)?, parse(end)?)
+        } else {
+            let port = parse(piece)?;
+            (port, port)
+        };
+        if start > end {
+            return Err(Error::config(format!(
+                "Rule set port range '{piece}' is inverted"
+            )));
+        }
+        ranges.push((start, end));
+    }
+    Ok(())
 }
 
 /// ASCII case-insensitive substring test, without allocating a lowercase copy.
@@ -692,10 +707,16 @@ mod tests {
         assert_eq!(detect(b"DOMAIN,example.com\n"), Format::Text);
         assert_eq!(detect(b"payload:\n  - '+.example.com'\n"), Format::Text);
         assert_eq!(detect(b"{\"payload\":[]}"), Format::Text);
-        // An mmdb is identified by its trailer, wherever the trailer sits.
+        // The metadata marker may be anywhere in the final 128 KiB.
         let mut mmdb = vec![0u8; 32];
-        mmdb.extend_from_slice(MMDB_TRAILER);
+        mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com\xe1\x4anode_count\xc1\x01");
         assert_eq!(detect(&mmdb), Format::Mmdb);
+        let error = decode(&mmdb, None).unwrap_err().to_string();
+        assert!(error.contains("MaxMind DB"), "{error}");
+        mmdb.resize(32 + crate::engine::mmdb::METADATA_SEARCH_WINDOW, 0);
+        assert_eq!(detect(&mmdb), Format::Mmdb);
+        mmdb.push(0);
+        assert_eq!(detect(&mmdb), Format::Text);
     }
 
     /// A zstd frame whose inner magic is not MRS is refused by name; it is not
@@ -812,6 +833,9 @@ mod tests {
         assert!(parse_port_ranges(vec!["8100-8000".to_string()]).is_err());
         assert!(parse_port_ranges(vec!["http".to_string()]).is_err());
         assert!(parse_port_ranges(vec!["80-".to_string()]).is_err());
+        for invalid in ["", ",", "80,", "80,,443", " ,443"] {
+            assert!(parse_port_ranges([invalid]).is_err(), "{invalid}");
+        }
     }
 
     #[test]

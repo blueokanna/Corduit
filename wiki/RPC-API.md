@@ -122,7 +122,7 @@ req = urllib.request.Request(
              "Authorization": "Bearer my-secret-token"},
 )
 print(json.load(urllib.request.urlopen(req)))
-# {'code': 0, 'data': 'Corduit v0.2.6'}
+# {'code': 0, 'data': 'Corduit v0.4.8'}
 ```
 
 ## 限制与安全
@@ -139,4 +139,4 @@ print(json.load(urllib.request.urlopen(req)))
 - CORS 全放开（本地服务 + token 门控），允许 `Authorization` 头；
 - 响应里的错误消息由 `nextjson` 转义，不会破坏 JSON。
 
-完整方法见 [Methods-Reference](Methods-Reference)。
+完整方法见[方法参考](Methods-Reference.md)。

@@ -53,9 +53,9 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 | 领域 | 已实现 |
 |---|---|
 | **入站** | `http`、`socks5`、`mixed`（协议自动识别）；Linux/Android TCP `redir`、`tproxy`；以及基于用户态协议栈的 TUN |
-| **出站** | `direct`、`reject`、`socks5`、`socks4`/`socks4a`、`http`（明文或 TLS）、`shadowsocks`（2017 AEAD + SIP003 插件）、`shadowsocksr`、`snell` v4/v5、`vmess`、`vless`、`trojan`、`wireguard`、`naive`，以及需显式开启的 `shadowtls` v3、`tuic` v5、`hysteria` v1、`hysteria2` |
-| **策略组** | `selector`、`url-test`（带切换容差）、`fallback`、`load-balance`（轮询、一致性哈希、会话保持或 `smart` 自适应选择） |
-| **规则类型** | `domain`、`domain-suffix`、`domain-keyword`、`domain-regex`、`geosite`、`geoip`、`ip-cidr`、`src-ip-cidr`、`src-port`、`dst-port`、`in-port`/`in-type`/`in-name`/`in-user`、`process-name`、`process-path`、`network`、`rule-set`、`proxy-mode`、`and`/`or`/`not`、`match` |
+| **出站** | `direct`、`reject`、`socks5`、`socks4`/`socks4a`、`http`（明文或 TLS）、`shadowsocks`（2017 AEAD + SIP003 插件）、`shadowsocksr`、`snell` v4/v5、`vmess`、`vless`、`trojan`、`wireguard`、`naive`、`masque`、`connect-ip`，以及需显式开启的 `shadowtls` v3、`tuic` v5、`hysteria` v1、`hysteria2` |
+| **策略组** | `selector`、`url-test`（带切换容差）、`fallback`、`load-balance`（轮询、一致性哈希、会话保持或 `smart` 自适应选择）、`relay`（有序 TCP 链） |
+| **规则类型** | `domain`、`domain-suffix`、`domain-keyword`、`domain-regex`、`geosite`、`geoip`、`ip-cidr`、`src-ip-cidr`、`src-port`、`dst-port`、`in-port`/`in-type`/`in-name`/`in-user`、`process-name`、`process-path`、`network`、`rule-set`、`proxy-mode`、`wasm`、`and`/`or`/`not`、`match` |
 | **规则集** | sing-box 源格式 JSON 与 SRS v1–5。Mihomo 文本和 YAML/JSON 载荷，以及域名和 CIDR 类型的 MRS v1 |
 | **Geo 数据** | `geosite.dat`（分类）、`geoip.dat` 与 `Country.mmdb`（地址归属） |
 | **DNS** | [RecurseX 0.2.7](https://crates.io/crates/recurse-x/0.2.7) 支持双栈引导解析、分域策略、DNSSEC 验证、MASQUE CONNECT-UDP、持久化缓存和 UDP/TCP 监听 |
@@ -88,13 +88,37 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 | `vmess` | TCP 和 WebSocket 可选 TLS，XHTTP 和 gRPC 必须开启 TLS。支持 TCP 与 UDP，按目标复用 UDP 流并限制缓存容量。 |
 | `vless` | 原生 TLS、WebSocket、XHTTP 和 gRPC 均可承载 TCP 与长度分帧的 UDP。持久 UDP 关联按客户端和目标地址隔离。 |
 | `trojan` | 通过原生 TLS、WebSocket、XHTTP 或 gRPC 转发 TCP 和 UDP，必须开启 TLS。 |
-| `wireguard` | 用户态 WireGuard 客户端（feature `wireguard`） |
-| `naive` | NaiveProxy 客户端 |
+| `wireguard` | TCP 与 UDP 共享用户态隧道。每个出站使用一个 IPv4 或 IPv6 内层地址，最多 256 个会话。需启用 `wireguard` |
+| `naive` | 每条 HTTP/2 CONNECT 隧道承载一条 TCP 流，强制校验 TLS 证书，支持可选 Basic 认证、填充类型 1 和 0 及旧版 `Padding` 协商 |
+| `masque` / `connect-udp` | 校验 TLS 证书，默认通过 HTTP/2 或 HTTP/1.1 建立 CONNECT-UDP。启用 `quic` 后可用 `alpn: [h3]` 选择 HTTP/3 数据报或 RFC 9297 Capsule。 |
+| `connect-ip` | 在校验 TLS 证书的 HTTP/2 或 HTTP/1.1 连接上用 RFC 9484 Capsule 转发 TCP 和 UDP。需启用 `ip-tunnel`。 |
 | `shadowtls` v3、`tuic` v5、`hysteria` v1、`hysteria2` | 由 feature 门控（`shadowtls`、`tuic`、`hysteria`、`hysteria2`） |
+
+WireGuard 连接配置中指定的对端。当前未提供 IKEv2、SSTP、Tailscale 和 EasyTier 原生客户端。
+
+[NaiveProxy 互通测试](src/engine/outbound/naive.rs)使用独立的 sing-box 1.14.10 服务端，验证了不受信任的证书被拒绝、错误凭据返回 HTTP 407，以及最大 131,073 字节的双向逐字节传输。填充类型 1 在收发两个方向各处理前 8 条记录。
+
+`relay` 按顺序串联 2 至 8 个不同的静态节点。每跳支持 SOCKS5、SOCKS4a、HTTP CONNECT 和不带插件的 Shadowsocks 2017 AEAD。首跳还支持 HTTPS 代理、NaiveProxy 和 WireGuard。使用 WireGuard 时，第二跳须填写与隧道内地址同族的单播 IP。客户端只拨号首跳，建连和测速均在同一时限内完成逐跳握手。配置校验会拒绝不兼容的跳点、动态成员和嵌套组。任一跳失败即终止请求。[三跳互通实测](wiki/Configuration.md#shadowsocks-多跳互通)
+
+[WireGuard 测试](src/engine/outbound/ip_stack/wireguard_tests.rs)覆盖 IPv4、IPv6 内层 TCP 重传、半关闭、并发 UDP 关联和换钥时的迟到报文。Windows x64 使用独立的 sing-box 1.14.10 对端验证了预共享密钥、单次 UDP 请求的两次回复，以及经隧道发起的 HTTP 204 成功和 503 失败判定。参考程序仅用于测试。[Cookie 质询测试](src/protocol/wireguard/cookie.rs)在本地验证了认证、重试限制和过期处理。
+
+MASQUE CONNECT-UDP 显式指定 ALPN 时只接受 `h3`、`h2`、`http/1.1` 中的一项。HTTP/3 和 HTTP/2 在初始 SETTINGS 中确认代理支持扩展 CONNECT 后才发送凭据。双方启用 HTTP/3 数据报时使用 QUIC DATAGRAM。按当前 1,200 字节的报文预算，首条请求可用的 UDP 载荷最多为 1,150 字节，对端限制更小时取较小值。超限会返回错误并保留会话。对端未启用 HTTP/3 数据报时，通过请求流发送 Capsule。
+
+[CONNECT-IP](src/engine/outbound/masque/ip.rs) 在 `/.well-known/masque/ip/*/*/` 申请地址并等待路由通告。IPv4 和 IPv6 分别建立 MTU 为 1,280 字节的隧道，每条隧道最多承载 256 条 TCP 和 UDP 流。路由仅在进程内生效。代理撤销当前地址时关闭对应隧道。此出站暂不支持 HTTP/3。
+
+[masque-go 0.7.0 互通测试](src/engine/outbound/quic_interop.rs)验证了证书拒绝、空载荷和多次回复。1,150 字节载荷成功送达，1,151 和 2,400 字节载荷被拒绝。随后同一 UDP 映射跨越 QUIC 换钥，连续完成 220 次往返。在 Windows x64 上回显 256 字节载荷，接收超时和事件唤醒两组的四轮 P50 中位数分别为 19.16 ms 和 1.35 ms。测试期间宿主机有并行构建任务。[测量方法与 1,600 个样本](wiki/Performance.md#masque-http3-数据报回环)
+
+WireGuard 驱动在网络数据到达、应用读写或 IP 栈定时器到期时唤醒。Windows x64 已建加密隧道的 256 字节 UDP 回环测试中，四轮 P50 往返延迟的中位数从 15,559.10 µs 降至 90.35 µs。[方法、分位数与逐轮数据](wiki/Performance.md#wireguard-udp-加密回环)
+
+使用独立 sing-box 对端时，每轮在一条 IPv4 回环 TCP 连接上依次上传和下载各 16 MiB，五轮有效载荷速率中位数为**上传 69.68 MiB/s、下载 98.49 MiB/s**。链式测试还验证了隧道内 CONNECT，以及单条流超时或取消后的隧道复用。[TCP 实测与进程 CPU 时间](wiki/Performance.md#wireguard-tcp-加密回环)
 
 [Xray 互通测试](src/engine/outbound/vless/interop.rs) 在 Windows 环回环境中验证了 21 组配置。VLESS、VMess、Trojan 分别通过原生 TLS、WebSocket、XHTTP 的 `stream-one`、`stream-up`、`packet-up` 和 gRPC 的 `Tun`、`TunMulti`，向 IPv4 与 IPv6 目标收发 TCP 和 UDP 数据。VLESS `Tun` 另行验证了 40 条并存关联和 120 个回包。Xray `v26.11.9` 监听 IPv4 环回地址，测试未覆盖 REALITY。
 
 XHTTP 和 gRPC 要求 ALPN 协商为 `h2`，WebSocket 使用 HTTP/1.1。导入器拒绝 XTLS Vision、XUDP、XMUX、独立下载配置、基于 HTTP/3 的 XHTTP 和 Shadowsocks 2022 密码套件。
+
+[QUIC 互通测试](src/engine/outbound/quic_interop.rs)在 Windows x64 环回环境中使用 Hysteria 1.3.5、Hysteria 2.14.1 和 tuic-server 1.0.0。三组均拒绝错误密码和未受信任的证书，连续两次通过 HTTP 204 探测，并将 503 判为失败。Hysteria 1 仅支持 TCP。Hysteria 2 和 TUIC v5 的两种 UDP 模式均完整收回 17 字节与 2,400 字节载荷。TUIC 单向流模式随后又完成了 105 次收发。TUIC 测试服务端的外部 UDP 报文上限设为 4,096 字节。
+
+TUIC v5 使用 NewReno，拒绝 BBR、CUBIC 和 0-RTT。Hysteria 2 的 `up` 对同一连接中新发的 STREAM 和 DATAGRAM 载荷合计限速，重传不重复扣除额度。`down` 向服务端通告接收速率。两者单位均为 Mbps。
 
 ## 架构
 
@@ -141,8 +165,9 @@ cargo build --locked --release --no-default-features --features std
 |---|---|---|
 | `std` | 开 | 线程化引擎层（隐含 `tls`） |
 | `tls` | 开 | 依赖 TLS 的出站所用的客户端 / 服务端层 |
-| `wireguard` | 开 | WireGuard 协议与出站 |
-| `quic` | 关 | 仓库内 QUIC v1 传输（RFC 9000/9001/9002） |
+| `ip-tunnel` | 由 `wireguard` 启用 | 进程内 IP 栈与 MASQUE CONNECT-IP |
+| `wireguard` | 开 | WireGuard 协议与出站，启用 `ip-tunnel` |
+| `quic` | 关 | 仓库内 QUIC v1 传输（RFC 9000/9001/9002）与 MASQUE 出站的 HTTP/3 支持 |
 | `tuic`、`hysteria`、`hysteria2` | 关 | 对应出站（隐含 `quic`） |
 | `tls13-core` | 关 | TLS 1.3 `ClientHello` 生成与线路编解码 |
 | `reality-core` | 关 | REALITY 线路处理（隐含 `tls13-core`） |
@@ -161,7 +186,11 @@ cargo run --locked --example json_api
 
 ## 配置
 
-`Config::import_file`、`import_json`、`import_yaml`、`import_toml` 和 `import_binary` 可离线校验原生与 Clash 风格配置。`ImportedConfig::to_yaml()` 和 `to_binary()` 导出原生配置，保留两类订阅声明和明文凭据。配置与节点订阅的输入上限均为 16 MiB。重复键、未支持的设置、策略组循环引用、未知规则和缺失的目标会使整份导入失败。导入器不会丢弃无效节点或将失效引用改写为 `DIRECT`。启动与重载还会检查逻辑规则引用的 Geo 资源。
+`Config::import_file`、`import_json`、`import_yaml`、`import_toml` 和 `import_binary` 可离线校验原生与 Clash 风格配置。`ImportedConfig::to_yaml()` 和 `to_binary()` 导出原生配置，保留两类订阅声明和明文凭据。配置与节点订阅的输入上限均为 16 MiB。重复键、未支持的设置、策略组循环引用、未知规则和缺失的目标会使整份导入失败。导入器不会丢弃无效节点或将失效引用改写为 `DIRECT`。
+
+启动与重载会在启用新规则表前检查嵌套条件引用的 Geo 资源。规则表非空且无需外部 Geo 数据时，路由器跳过默认数据库加载。`GEOIP,LAN` 和 `GEOIP,PRIVATE` 使用本地地址判定。空规则表仍为 CN 自动直连准备数据库。宿主显式安装和 DNS 应答过滤可独立加载数据库。
+
+同一路径的读者在核对完整内容后共享不可变的原始字节。最后一个读者退出后即可释放数据。Windows x64 上两个读者同时持有 7,903,639 字节的 `Country.mmdb` 时，进程峰值工作集中位数从 **20.08 MiB 降至 12.58 MiB**。两组加载耗时范围重叠。[方法与八轮记录](wiki/Performance.md#mmdb-共享读取)
 
 启动与重载使用待加载配置的 DNS 解析订阅地址，后续刷新使用当前解析器。刷新失败时保留上一版有效节点和规则。新注册表生效时，引用订阅的 `use` 策略组同步更新成员。
 
@@ -192,6 +221,8 @@ RecurseX 0.2.7 处理配置指定的 DNS 查询及桌面 TUN 启动前捕获的�
 
 引擎、独立 DNS 监听器与 TUN 采用相同的 RecurseX 静态映射规则，精确域名优先于通配符。`use-hosts: false` 关闭静态映射。`fake-ip-filter` 中的裸域名仍匹配域名本身及其子域。
 
+状态和流量摘要与连接列表使用同一批活动记录。`get_connection_stats()` 的第四项为活动数，第一项为累计数。HTTP CONNECT 和 SOCKS5 不再为展示地址额外查询 DNS。直连 TCP 记录实际对端地址，远端代理解析域名时目的 IP 可以为空。
+
 `dns.enable` 只控制独立 UDP/TCP 监听器。引擎拨号和 TUN 拦截可独立使用 DNS 策略。RecurseX 负责编解码报文，Corduit 维护可反查的 Fake-IP 租约。TUN 返回真实地址时沿用剩余 TTL，最长 60 秒，过期地址的 TTL 为零。`native` 模式下，TXT、MX 等其他 IN 记录交由引擎解析器处理，遵循配置的 TTL 上限。`query-budget-ms` 和 `stale-window-secs` 分别限制查询耗时与过期复用窗口。`get_dns_stats` 读取解析统计，不触发查询。
 
 - **DNSSEC** 在本地验证签名链，默认采用 RecurseX 信任锚，也可用 `dns.dnssec-trust-anchors` 指定 DS 记录。使用域名上游时必须提供可引导解析的 IP 地址。TUN 合成的地址应答始终清除 AD 位。
@@ -202,7 +233,13 @@ RecurseX 0.2.7 处理配置指定的 DNS 查询及桌面 TUN 启动前捕获的�
 
 ## 规则引擎
 
-规则按配置顺序求值，首次匹配决定出站。域名及后缀索引缩小候选范围，同时保持求值顺序。`no-resolve` 禁止相应的 IP 规则触发 DNS 解析。规则集和 Geo 数据库按文件内容识别格式。MRS 帧携带 Zstandard 校验和时，加载器会验证校验和。
+文本规则逐条编译到域名和地址索引。域名索引按层构建，及时释放已处理的键区间。Windows x64 独立内核进程的峰值工作集中位数，30 万条域名后缀从 **129.43 降至 43.42 MiB**，100 万条从 **291.18 降至 119.59 MiB**。两组加载与匹配耗时范围重叠。[方法与逐轮数据](wiki/Performance.md#文本规则集加载)
+
+规则按配置顺序求值，首次匹配决定出站。域名及后缀索引缩小候选范围，同时保持求值顺序。`no-resolve` 禁止相应的 IP 规则触发 DNS 解析。Clash 配置可混用字符串和结构化规则，例如 `{match: 'NETWORK,udp', action: route, outbound: datagrams}`。`route` 必须指定已声明的出站，`direct` 和 `reject` 禁止填写 `outbound`。条件允许嵌套逻辑和规则集引用。
+
+`WASM,<模块十六进制>,<出站>` 由内核的 [Rust 解释器](src/engine/routing/wasm.rs)执行。WebAssembly v1 模块仅导出 `matches`，接收 14 个 `i32`，返回非零值表示匹配。模块读取已有协议、端口和地址，支持前向分支、`br_table` 索引跳转与提前返回，禁止导入、调用、循环、内存访问和 DNS 查询。每个模块最多 4 KiB、1,024 条指令，每份配置最多 64 个模块、16,384 条指令。每个 `br_table` 目标额外占用一个指令名额。[参数顺序和指令范围](wiki/Rules.md#webassembly-路由条件)
+
+规则集默认按内容识别格式。显式 `format` 可用 `srs` 或 `binary` 指定 sing-box SRS，`mrs` 指定 Mihomo MRS，`text` 或 `txt` 指定文本。显式 SRS 默认采用 `behavior: classical`。声明 `domain` 或 `ipcidr` 时，每条规则只能包含对应的单一条件。校验失败保留当前索引。MRS 帧携带 Zstandard 校验和时，加载器会验证校验和。
 
 Mihomo 域名载荷中，`example.com` 只匹配该域名，`+.example.com` 同时匹配根域和子域。支持的 classical 规则及 sing-box 条件见[规则集说明](wiki/Rules.md#41-rule-provider规则集)。
 

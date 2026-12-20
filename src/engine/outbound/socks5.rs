@@ -16,6 +16,10 @@ pub struct Socks5Outbound {
 }
 
 impl OutboundProxy for Socks5Outbound {
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        Some(super::TcpHop::Socks5(self))
+    }
+
     fn connect(&self) -> Result<()> {
         let _stream =
             crate::common::socket::connect_host(&self.server, self.port, Duration::from_secs(30))
@@ -46,12 +50,10 @@ impl OutboundProxy for Socks5Outbound {
         let tcp = crate::common::socket::connect_host(&self.server, self.port, probe.remaining()?)
             .map_err(|e| Error::network(format!("Probe connect failed: {e}")))?;
         let mut transport = probe.transport(&tcp);
-        self.perform_handshake(&mut transport)?;
-        self.send_connect_request_target(
+        self.connect_over(
             &mut transport,
             &TargetAddr::Domain(probe.url.host.clone(), probe.url.port),
         )?;
-        self.read_connect_response(&mut transport)?;
         probe.finish(&tcp)
     }
 
@@ -88,14 +90,7 @@ impl OutboundProxy for Socks5Outbound {
             target
         );
 
-        // Perform SOCKS5 handshake
-        self.perform_handshake(&mut outbound)?;
-
-        // Send CONNECT request with domain support
-        self.send_connect_request_target(&mut outbound, &target)?;
-
-        // Read response
-        self.read_connect_response(&mut outbound)?;
+        self.connect_over(&mut outbound, &target)?;
 
         tracing::debug!("SOCKS5: tunnel established to {}", target);
 
@@ -105,6 +100,16 @@ impl OutboundProxy for Socks5Outbound {
 }
 
 impl Socks5Outbound {
+    pub(super) fn connect_over<S: Read + Write>(
+        &self,
+        stream: &mut S,
+        target: &TargetAddr,
+    ) -> Result<()> {
+        self.perform_handshake(stream)?;
+        self.send_connect_request_target(stream, target)?;
+        self.read_connect_response(stream)
+    }
+
     pub fn new(config: OutboundConfig) -> Result<Self> {
         let server = config
             .server

@@ -4,10 +4,56 @@ use RuleType::*;
 
 const MAX_DEPTH: usize = 8;
 
+/// Lower a terminal routing action once, before compiling the normal rule
+/// indexes. Parsing the predicate separately keeps its target unambiguous.
+pub(super) fn action(value: Value, path: &str, aliases: &Map) -> Result<RuleConfig> {
+    let mut fields = object(value, path)?;
+    let predicate = fields
+        .remove("match")
+        .ok_or_else(|| invalid(path, "missing match"))?;
+    let action = fields
+        .remove("action")
+        .ok_or_else(|| invalid(path, "missing action"))?;
+    let outbound = fields.remove("outbound");
+    let target = match (text(&action, path)?, outbound.as_ref()) {
+        ("route", Some(name)) => text(name, path)?,
+        ("direct", None) => "DIRECT",
+        ("reject", None) => "REJECT",
+        _ => {
+            return Err(invalid(
+                path,
+                "expected route with outbound, direct or reject",
+            ));
+        }
+    };
+    if target.trim() != target
+        || target.contains([',', '(', ')'])
+        || target.contains(char::is_control)
+    {
+        return Err(invalid(path, "invalid action target"));
+    }
+    let no_resolve = match fields.remove("no-resolve") {
+        Some(Value::Bool(flag)) => flag,
+        None => false,
+        _ => return Err(invalid(path, "no-resolve must be a boolean")),
+    };
+    if let Some(key) = fields.keys().next() {
+        return Err(unknown(path, key));
+    }
+    let predicate = text(&predicate, path)?;
+    if predicate.contains(char::is_control) {
+        return Err(invalid(path, "invalid control character in predicate"));
+    }
+    let mut rule = condition(predicate.trim(), target, path, 0, aliases)?;
+    rule.no_resolve = no_resolve;
+    Ok(rule)
+}
+
 /// Parse one Clash routing rule. Profile import additionally checks target and provider names.
 pub fn parse_clash_rule(line: &str) -> Result<RuleConfig> {
     let rule = parse(line, "rule", &Map::new())?;
     validate(&rule, "rule", 0, None)?;
+    crate::engine::routing::Router::validate_predicates(std::slice::from_ref(&rule))?;
     Ok(rule)
 }
 

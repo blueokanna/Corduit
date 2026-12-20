@@ -14,6 +14,7 @@
 //! * metadata is a data-section-format map starting at the **last** occurrence
 //!   of `\xab\xcd\xefMaxMind.com`.
 
+use crate::engine::geo::file::Bytes;
 use crate::engine::geoip::CountryCode;
 use std::cmp::Ordering;
 use std::net::IpAddr;
@@ -118,7 +119,7 @@ fn read_pointer(size_bits: u8, payload: &[u8]) -> Option<(u64, usize)> {
 
 /// A ready-to-query MMDB reader over an in-memory byte blob.
 pub struct MmdbReader {
-    data: Vec<u8>,
+    data: Bytes,
     meta: Metadata,
     /// File offset where the data section begins.
     data_start: usize,
@@ -128,6 +129,10 @@ impl MmdbReader {
     /// Parse a complete MMDB blob. Fails loudly on an unparseable database,
     /// not on a merely-missing record.
     pub fn open(data: Vec<u8>) -> Result<Self, String> {
+        Self::from_shared(data.into())
+    }
+
+    pub(super) fn from_shared(data: Bytes) -> Result<Self, String> {
         if data.len() < 28 {
             return Err("MMDB: file too small".to_string());
         }
