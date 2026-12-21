@@ -87,7 +87,7 @@ jobs:
       - name: Install Rust 1.95
         uses: dtolnay/rust-toolchain@1.95.0
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, thumbv6m-none-eabi
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -100,6 +100,9 @@ jobs:
 
       - name: Check no_std (MSRV)
         run: cargo +1.95.0 check --locked --no-default-features
+
+      - name: Check portable protocol cores on Cortex-M0 (MSRV)
+        run: cargo +1.95.0 check --locked --no-default-features --features solidtcp-core,wireguard-core,ikev2-core,sstp-core,tailscale-core,easytier-core,tls13-core,reality-core --target thumbv6m-none-eabi
 
       - &cross-llvm
         name: Prepare Clang and LLVM for cross checks

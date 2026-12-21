@@ -32,7 +32,9 @@ impl ChaCha20 {
         permute(&mut words, 20);
         let mut out = [0; 32];
         for (dst, word) in out
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip(words[..4].iter().chain(&words[12..]))
         {
             dst.copy_from_slice(&word.to_le_bytes());

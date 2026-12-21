@@ -33,7 +33,7 @@ impl HandshakeFlight {
         ));
         if let Some((cookie, when)) = self.cookie {
             if when.elapsed() < Duration::from_secs(115) {
-                let tag = mac(&cookie, &init[..132]);
+                let tag = mac(&cookie, &init[..132])?;
                 init[132..].copy_from_slice(&tag);
             } else {
                 self.cookie = None;
@@ -99,9 +99,9 @@ mod tests {
 
     #[test]
     fn only_a_bound_cookie_retries_the_handshake_and_mac2_expires() {
-        let (private, public) = generate_keypair();
+        let (private, public) = generate_keypair().unwrap();
         let mut client = WireGuardTunnel::new(
-            generate_keypair().0,
+            generate_keypair().unwrap().0,
             public,
             None,
             "127.0.0.1:51820".parse().unwrap(),
@@ -121,8 +121,8 @@ mod tests {
         let retry = flight.retry(&mut client, &response).unwrap().unwrap();
         assert!(flight.retry(&mut client, &response).unwrap().is_none());
         assert_ne!(init[8..40], retry[8..40]);
-        assert_eq!(retry[132..], mac(&cookie, &retry[..132]));
-        let mut peer = HandshakeState::new_responder(private, public, None);
+        assert_eq!(retry[132..], mac(&cookie, &retry[..132]).unwrap());
+        let mut peer = HandshakeState::new_responder(private, public, None).unwrap();
         peer.process_initiation(&HandshakeInitiation::from_bytes(&retry).unwrap())
             .unwrap();
         client

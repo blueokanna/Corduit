@@ -1,20 +1,31 @@
+#[cfg(feature = "std")]
 mod cookie;
 mod crypto;
 mod handshake;
 
+#[cfg(feature = "std")]
 pub(crate) use cookie::HandshakeFlight;
 
+use alloc::string::String;
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
+pub use crypto::timestamp;
 pub use crypto::{
     KEEPALIVE_TIMEOUT, REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME, REKEY_AFTER_MESSAGES,
-    REKEY_AFTER_TIME, REKEY_TIMEOUT, aead_decrypt, aead_encrypt, generate_keypair,
-    public_key_from_private,
+    REKEY_AFTER_TIME, REKEY_TIMEOUT, RandomSource, aead_decrypt, aead_encrypt,
+    generate_keypair_with, public_key_from_private, timestamp_from_unix,
 };
+#[cfg(any(feature = "std", test))]
+pub use crypto::{SystemRandom, generate_keypair};
 pub use handshake::{
     HandshakeInitiation, HandshakeResponse, HandshakeState, MSG_TYPE_COOKIE_REPLY,
     MSG_TYPE_HANDSHAKE_INIT, MSG_TYPE_HANDSHAKE_RESP, MSG_TYPE_TRANSPORT, TransportKeys,
 };
+#[cfg(feature = "std")]
 use std::net::SocketAddr;
+#[cfg(feature = "std")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "std")]
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -92,6 +103,7 @@ impl ReplayFilter {
     }
 }
 
+#[cfg(feature = "std")]
 pub struct WireguardSession {
     pub transport_keys: TransportKeys,
     pub send_nonce: AtomicU64,
@@ -101,6 +113,7 @@ pub struct WireguardSession {
     pub last_received: std::sync::atomic::AtomicU64,
 }
 
+#[cfg(feature = "std")]
 impl WireguardSession {
     pub fn new(keys: TransportKeys) -> Self {
         Self {
@@ -113,6 +126,7 @@ impl WireguardSession {
         }
     }
 
+    #[allow(deprecated)]
     pub fn encrypt_packet(&self, plaintext: &[u8]) -> Result<Vec<u8>, WireGuardError> {
         if self.is_expired() {
             return Err(WireGuardError::NoSession);
@@ -124,7 +138,7 @@ impl WireguardSession {
             })
             .map_err(|_| WireGuardError::NoSession)?;
 
-        let ciphertext = aead_encrypt(&self.transport_keys.send_key, nonce, plaintext, &[]);
+        let ciphertext = aead_encrypt(&self.transport_keys.send_key, nonce, plaintext, &[])?;
 
         let mut packet = Vec::with_capacity(16 + ciphertext.len());
         packet.push(MSG_TYPE_TRANSPORT);
@@ -136,7 +150,7 @@ impl WireguardSession {
         self.last_sent.store(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs(),
             Ordering::SeqCst,
         );
@@ -179,7 +193,7 @@ impl WireguardSession {
         self.last_received.store(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs(),
             Ordering::SeqCst,
         );
@@ -212,6 +226,111 @@ impl WireguardSession {
     }
 }
 
+/// Portable authenticated WireGuard transport state.
+///
+/// A firmware integration owns this value and calls the methods with a
+/// monotonic Unix-relative seconds counter. The core deliberately uses `&mut`
+/// access so interrupt or task synchronization remains the board's explicit
+/// responsibility.
+#[cfg(not(feature = "std"))]
+pub struct WireguardSession {
+    /// Keys and peer indices produced by the Noise handshake.
+    pub transport_keys: TransportKeys,
+    /// Next outgoing transport nonce.
+    pub send_nonce: u64,
+    recv_filter: ReplayFilter,
+    /// Creation time supplied by the caller, in seconds.
+    pub created_at: u64,
+    /// Last outgoing packet time supplied by the caller, in seconds.
+    pub last_sent: u64,
+    /// Last incoming packet time supplied by the caller, in seconds.
+    pub last_received: u64,
+}
+
+#[cfg(not(feature = "std"))]
+impl WireguardSession {
+    /// Create a session with a zero creation timestamp.
+    pub fn new(keys: TransportKeys) -> Self {
+        Self::new_at(keys, 0)
+    }
+
+    /// Create a session at the caller's monotonic seconds timestamp.
+    pub fn new_at(keys: TransportKeys, now: u64) -> Self {
+        Self {
+            transport_keys: keys,
+            send_nonce: 0,
+            recv_filter: ReplayFilter::new(),
+            created_at: now,
+            last_sent: now,
+            last_received: now,
+        }
+    }
+
+    /// Encrypt one transport packet and advance the outgoing nonce.
+    pub fn encrypt_packet(
+        &mut self,
+        plaintext: &[u8],
+        now: u64,
+    ) -> Result<Vec<u8>, WireGuardError> {
+        if self.is_expired(now) || self.send_nonce >= REJECT_AFTER_MESSAGES {
+            return Err(WireGuardError::NoSession);
+        }
+        let nonce = self.send_nonce;
+        self.send_nonce = self
+            .send_nonce
+            .checked_add(1)
+            .ok_or(WireGuardError::NoSession)?;
+        let ciphertext = aead_encrypt(&self.transport_keys.send_key, nonce, plaintext, &[])?;
+        let mut packet = Vec::with_capacity(16 + ciphertext.len());
+        packet.extend_from_slice(&[MSG_TYPE_TRANSPORT, 0, 0, 0]);
+        packet.extend_from_slice(&self.transport_keys.recv_index.to_le_bytes());
+        packet.extend_from_slice(&nonce.to_le_bytes());
+        packet.extend_from_slice(&ciphertext);
+        self.last_sent = now;
+        Ok(packet)
+    }
+
+    /// Authenticate and decrypt one transport packet.
+    pub fn decrypt_packet(&mut self, packet: &[u8], now: u64) -> Result<Vec<u8>, WireGuardError> {
+        if self.is_expired(now) {
+            return Err(WireGuardError::NoSession);
+        }
+        if packet.len() < 32 || packet[..4] != [MSG_TYPE_TRANSPORT, 0, 0, 0] {
+            return Err(WireGuardError::InvalidPacket);
+        }
+        let receiver_index = u32::from_le_bytes(packet[4..8].try_into().unwrap());
+        if receiver_index != self.transport_keys.send_index {
+            return Err(WireGuardError::InvalidPacket);
+        }
+        let nonce = u64::from_le_bytes(packet[8..16].try_into().unwrap());
+        let plaintext = aead_decrypt(&self.transport_keys.recv_key, nonce, &packet[16..], &[])
+            .ok_or(WireGuardError::DecryptionFailed)?;
+        if !self.recv_filter.check_and_record(nonce) {
+            return Err(WireGuardError::ReplayDetected);
+        }
+        self.last_received = now;
+        Ok(plaintext)
+    }
+
+    /// Return whether the message or time rekey threshold has been reached.
+    pub fn needs_rekey(&self, now: u64) -> bool {
+        self.send_nonce >= REKEY_AFTER_MESSAGES
+            || now.saturating_sub(self.created_at) >= REKEY_AFTER_TIME
+    }
+
+    /// Return whether this association must reject new traffic.
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.send_nonce >= REJECT_AFTER_MESSAGES
+            || now.saturating_sub(self.created_at) >= REJECT_AFTER_TIME
+    }
+
+    /// Encrypt an empty keepalive packet.
+    pub fn create_keepalive(&mut self, now: u64) -> Result<Vec<u8>, WireGuardError> {
+        self.encrypt_packet(&[], now)
+    }
+}
+
+#[cfg(feature = "std")]
 pub struct WireGuardTunnel {
     pub private_key: [u8; 32],
     pub public_key: [u8; 32],
@@ -222,6 +341,7 @@ pub struct WireGuardTunnel {
     pub handshake_state: Option<HandshakeState>,
 }
 
+#[cfg(feature = "std")]
 impl WireGuardTunnel {
     pub fn new(
         private_key: [u8; 32],
@@ -248,9 +368,9 @@ impl WireGuardTunnel {
             self.public_key,
             self.peer_public_key,
             self.preshared_key,
-        );
+        )?;
 
-        let init = state.create_initiation()?;
+        let init = state.create_initiation(timestamp()?)?;
         let bytes = init.to_bytes();
 
         self.handshake_state = Some(state);
@@ -310,14 +430,14 @@ impl WireGuardTunnel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 
     #[test]
     fn test_tunnel_handshake() {
-        let (client_priv, client_pub) = generate_keypair();
-        let (server_priv, server_pub) = generate_keypair();
+        let (client_priv, client_pub) = generate_keypair().unwrap();
+        let (server_priv, server_pub) = generate_keypair().unwrap();
 
         let endpoint: SocketAddr = "127.0.0.1:51820".parse().unwrap();
 
@@ -326,7 +446,8 @@ mod tests {
         let init_packet = client_tunnel.initiate_handshake().unwrap();
 
         let init = HandshakeInitiation::from_bytes(&init_packet).unwrap();
-        let mut server_state = HandshakeState::new_responder(server_priv, server_pub, None);
+        let mut server_state =
+            HandshakeState::new_responder(server_priv, server_pub, None).unwrap();
         let remote_pub = server_state.process_initiation(&init).unwrap();
         assert_eq!(remote_pub, client_pub);
 
@@ -342,8 +463,8 @@ mod tests {
 
     #[test]
     fn test_tunnel_encrypt_decrypt() {
-        let (client_priv, _client_pub) = generate_keypair();
-        let (server_priv, server_pub) = generate_keypair();
+        let (client_priv, _client_pub) = generate_keypair().unwrap();
+        let (server_priv, server_pub) = generate_keypair().unwrap();
 
         let endpoint: SocketAddr = "127.0.0.1:51820".parse().unwrap();
 
@@ -352,7 +473,8 @@ mod tests {
         let init_packet = client_tunnel.initiate_handshake().unwrap();
         let init = HandshakeInitiation::from_bytes(&init_packet).unwrap();
 
-        let mut server_state = HandshakeState::new_responder(server_priv, server_pub, None);
+        let mut server_state =
+            HandshakeState::new_responder(server_priv, server_pub, None).unwrap();
         server_state.process_initiation(&init).unwrap();
         let (response, server_keys) = server_state.create_response().unwrap();
 
@@ -382,8 +504,8 @@ mod tests {
 
     #[test]
     fn test_replay_filter_rejects_duplicates() {
-        let (client_priv, _client_pub) = generate_keypair();
-        let (server_priv, server_pub) = generate_keypair();
+        let (client_priv, _client_pub) = generate_keypair().unwrap();
+        let (server_priv, server_pub) = generate_keypair().unwrap();
 
         let endpoint: SocketAddr = "127.0.0.1:51820".parse().unwrap();
         let mut client_tunnel = WireGuardTunnel::new(client_priv, server_pub, None, endpoint);
@@ -391,7 +513,8 @@ mod tests {
         let init_packet = client_tunnel.initiate_handshake().unwrap();
         let init = HandshakeInitiation::from_bytes(&init_packet).unwrap();
 
-        let mut server_state = HandshakeState::new_responder(server_priv, server_pub, None);
+        let mut server_state =
+            HandshakeState::new_responder(server_priv, server_pub, None).unwrap();
         server_state.process_initiation(&init).unwrap();
         let (response, server_keys) = server_state.create_response().unwrap();
 
@@ -456,8 +579,8 @@ mod tests {
 
     #[test]
     fn test_keepalive() {
-        let (client_priv, _) = generate_keypair();
-        let (server_priv, server_pub) = generate_keypair();
+        let (client_priv, _) = generate_keypair().unwrap();
+        let (server_priv, server_pub) = generate_keypair().unwrap();
 
         let endpoint: SocketAddr = "127.0.0.1:51820".parse().unwrap();
 
@@ -466,7 +589,8 @@ mod tests {
         let init_packet = client_tunnel.initiate_handshake().unwrap();
         let init = HandshakeInitiation::from_bytes(&init_packet).unwrap();
 
-        let mut server_state = HandshakeState::new_responder(server_priv, server_pub, None);
+        let mut server_state =
+            HandshakeState::new_responder(server_priv, server_pub, None).unwrap();
         server_state.process_initiation(&init).unwrap();
         let (response, server_keys) = server_state.create_response().unwrap();
 
@@ -485,5 +609,54 @@ mod tests {
 
         let decrypted = server_session.decrypt_packet(&keepalive).unwrap();
         assert!(decrypted.is_empty());
+    }
+}
+
+#[cfg(all(test, not(feature = "std")))]
+mod core_tests {
+    use super::*;
+
+    fn paired_sessions() -> (WireguardSession, WireguardSession) {
+        let client = TransportKeys {
+            send_key: [1; 32],
+            recv_key: [2; 32],
+            send_index: 11,
+            recv_index: 22,
+        };
+        let server = TransportKeys {
+            send_key: [2; 32],
+            recv_key: [1; 32],
+            send_index: 22,
+            recv_index: 11,
+        };
+        (
+            WireguardSession::new_at(client, 100),
+            WireguardSession::new_at(server, 100),
+        )
+    }
+
+    #[test]
+    fn portable_transport_round_trip_and_replay_protection() {
+        let (mut client, mut server) = paired_sessions();
+        let packet = client.encrypt_packet(b"portable wireguard", 101).unwrap();
+        assert_eq!(
+            server.decrypt_packet(&packet, 101).unwrap(),
+            b"portable wireguard"
+        );
+        assert!(matches!(
+            server.decrypt_packet(&packet, 101),
+            Err(WireGuardError::ReplayDetected)
+        ));
+    }
+
+    #[test]
+    fn portable_transport_rejects_wrong_receiver_index() {
+        let (mut client, mut server) = paired_sessions();
+        let mut packet = client.encrypt_packet(b"x", 101).unwrap();
+        packet[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            server.decrypt_packet(&packet, 101),
+            Err(WireGuardError::InvalidPacket)
+        ));
     }
 }

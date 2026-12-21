@@ -38,13 +38,17 @@ impl Wake {
     }
 }
 
-pub(in crate::netstack::solidtcp) struct Signal {
+struct Signal {
     wake: Arc<Wake>,
     dirty: AtomicBool,
 }
 
-impl Signal {
-    pub(in crate::netstack::solidtcp) fn notify(&self) {
+impl std::task::Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
         if !self.dirty.swap(true, Ordering::AcqRel) {
             self.wake.notify();
         }
@@ -100,7 +104,7 @@ impl Pool {
                 if connection.is_closed() {
                     return Ok(());
                 }
-                connection.attach_relay(Arc::clone(&signal));
+                connection.attach_relay(Arc::clone(&signal).into());
                 drop(connection);
                 pending.push(Flow {
                     conn,
@@ -205,7 +209,8 @@ impl Group {
             let sweep = now >= recheck;
             // Clear before reading the inbox and dirty bits so a concurrent producer
             // either appears in this pass or leaves a wakeup for the next one.
-            if self.wake.pending.swap(false, Ordering::AcqRel) || sweep {
+            let notified = self.wake.pending.swap(false, Ordering::AcqRel) || sweep;
+            if notified {
                 let mut inbox = self.inbox.lock();
                 flows.append(inbox.as_mut().unwrap());
                 if flows.is_empty() && sweep {
@@ -229,8 +234,7 @@ impl Group {
                 )
             };
             flows.retain_mut(|flow| {
-                let dirty = flow.signal.dirty.swap(false, Ordering::AcqRel);
-                if dirty
+                if (notified && flow.signal.dirty.load(Ordering::Acquire))
                     || flow.ready.read
                     || flow.ready.write
                     || flow.deadline.is_some_and(|t| t <= now)
@@ -305,6 +309,8 @@ struct Flow {
 impl Flow {
     fn advance(&mut self, proxy: &StackProxy, scratch: &mut [u8], now: Instant) -> Result<bool> {
         let mut conn = self.conn.write();
+        // Producers hold this same lock. A later change will set the bit again.
+        self.signal.dirty.store(false, Ordering::Release);
         if conn.reader_finished() {
             return Ok(false);
         }

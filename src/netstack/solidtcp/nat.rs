@@ -2,6 +2,7 @@
 
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -64,6 +65,23 @@ impl Default for NatConfig {
     }
 }
 
+impl NatConfig {
+    /// Validate the bounded port allocator before starting a stack.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_entries == 0 {
+            return Err(SolidTcpError::Unsupported(
+                "NAT max_entries must be greater than zero".into(),
+            ));
+        }
+        if self.port_end <= self.port_start {
+            return Err(SolidTcpError::Unsupported(
+                "NAT port_end must be greater than port_start".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// NAT table
 pub struct NatTable {
     tcp: DashMap<NatKey, NatEntry>,
@@ -72,6 +90,7 @@ pub struct NatTable {
     reverse_udp: DashMap<u16, NatKey>,
     config: NatConfig,
     next_port: AtomicU64,
+    admission: Mutex<()>,
 }
 
 impl NatTable {
@@ -86,14 +105,24 @@ impl NatTable {
             reverse_tcp: DashMap::new(),
             reverse_udp: DashMap::new(),
             next_port: AtomicU64::new(config.port_start as u64),
+            admission: Mutex::new(()),
             config,
         }
     }
 
-    fn alloc_port(&self) -> u16 {
-        let range = (self.config.port_end - self.config.port_start) as u64;
-        let port = self.next_port.fetch_add(1, Ordering::Relaxed);
-        self.config.port_start + ((port - self.config.port_start as u64) % range) as u16
+    fn alloc_port(&self, reverse: &DashMap<u16, NatKey>) -> Option<u16> {
+        let start = u64::from(self.config.port_start);
+        let end = u64::from(self.config.port_end);
+        let range = end.checked_sub(start)?;
+
+        for _ in 0..range {
+            let cursor = self.next_port.fetch_add(1, Ordering::Relaxed);
+            let port = (start + cursor.wrapping_sub(start) % range) as u16;
+            if !reverse.contains_key(&port) {
+                return Some(port);
+            }
+        }
+        None
     }
 
     pub fn insert_tcp(
@@ -102,6 +131,7 @@ impl NatTable {
         dst: SocketAddr,
         domain: Option<String>,
     ) -> Result<NatEntry> {
+        let _admission = self.admission.lock();
         let key = NatKey::new(src, dst);
         if let Some(e) = self.tcp.get(&key) {
             return Ok(e.clone());
@@ -110,11 +140,14 @@ impl NatTable {
             return Err(SolidTcpError::NatTableFull(self.config.max_entries));
         }
 
+        let local_port = self
+            .alloc_port(&self.reverse_tcp)
+            .ok_or(SolidTcpError::NatTableFull(self.config.max_entries))?;
         let now = Instant::now();
         let entry = NatEntry {
             src,
             dst,
-            local_port: self.alloc_port(),
+            local_port,
             created: now,
             last_active: now,
             bytes_tx: 0,
@@ -133,6 +166,7 @@ impl NatTable {
         dst: SocketAddr,
         domain: Option<String>,
     ) -> Result<NatEntry> {
+        let _admission = self.admission.lock();
         let key = NatKey::new(src, dst);
         if let Some(e) = self.udp.get(&key) {
             return Ok(e.clone());
@@ -141,11 +175,14 @@ impl NatTable {
             return Err(SolidTcpError::NatTableFull(self.config.max_entries));
         }
 
+        let local_port = self
+            .alloc_port(&self.reverse_udp)
+            .ok_or(SolidTcpError::NatTableFull(self.config.max_entries))?;
         let now = Instant::now();
         let entry = NatEntry {
             src,
             dst,
-            local_port: self.alloc_port(),
+            local_port,
             created: now,
             last_active: now,
             bytes_tx: 0,
@@ -234,11 +271,64 @@ impl NatTable {
         self.udp.clear();
         self.reverse_tcp.clear();
         self.reverse_udp.clear();
+        self.next_port
+            .store(u64::from(self.config.port_start), Ordering::Relaxed);
     }
 }
 
 impl Default for NatTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(seed: u16) -> (SocketAddr, SocketAddr) {
+        (
+            SocketAddr::from(([192, 0, 2, 1], seed)),
+            SocketAddr::from(([198, 51, 100, 1], 443)),
+        )
+    }
+
+    #[test]
+    fn invalid_port_ranges_are_rejected_before_runtime_use() {
+        let mut config = NatConfig {
+            port_start: 5000,
+            port_end: 5000,
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
+
+        config.port_end = 4999;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn allocator_skips_live_ports_and_reports_exhaustion() {
+        let table = NatTable::with_config(NatConfig {
+            max_entries: 3,
+            port_start: 40000,
+            port_end: 40003,
+            ..Default::default()
+        });
+        let (src1, dst) = endpoint(10001);
+        let (src2, _) = endpoint(10002);
+        let (src3, _) = endpoint(10003);
+        let (src4, _) = endpoint(10004);
+
+        let first = table.insert_tcp(src1, dst, None).unwrap();
+        let second = table.insert_tcp(src2, dst, None).unwrap();
+        let third = table.insert_tcp(src3, dst, None).unwrap();
+        assert_ne!(first.local_port, second.local_port);
+        assert_ne!(first.local_port, third.local_port);
+        assert_ne!(second.local_port, third.local_port);
+        assert!(table.insert_tcp(src4, dst, None).is_err());
+
+        table.remove_tcp(src2, dst);
+        let recycled = table.insert_tcp(src4, dst, None).unwrap();
+        assert_eq!(recycled.local_port, second.local_port);
     }
 }

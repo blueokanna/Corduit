@@ -3,7 +3,7 @@
 mod relay;
 mod tcp_dns;
 mod tcp_open;
-pub(super) mod tcp_relay;
+mod tcp_relay;
 
 use crate::common::LogThrottle;
 use crate::engine::inbound::sniff::{self, Probe};

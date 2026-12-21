@@ -7,11 +7,49 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
 use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::protocol::error::{ProtocolError, Result};
+
+/// Minimal append-only sink used by the address encoder.
+pub trait AddressBuffer {
+    fn push_byte(&mut self, byte: u8);
+    fn push_bytes(&mut self, bytes: &[u8]);
+}
+
+impl AddressBuffer for Vec<u8> {
+    #[inline]
+    fn push_byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+#[cfg(feature = "std")]
+struct BufMutAdapter<'a, B: ?Sized>(&'a mut B);
+
+#[cfg(feature = "std")]
+impl<B: bytes::BufMut + ?Sized> AddressBuffer for BufMutAdapter<'_, B> {
+    #[inline]
+    fn push_byte(&mut self, byte: u8) {
+        self.0.put_u8(byte);
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.0.put_slice(bytes);
+    }
+}
+
+#[cfg(feature = "std")]
+pub type AddressBytes = bytes::Bytes;
+#[cfg(not(feature = "std"))]
+pub type AddressBytes = Vec<u8>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -82,17 +120,17 @@ impl Address {
         }
     }
 
-    pub fn write_to(&self, buf: &mut impl BufMut) -> Result<()> {
+    fn write_wire(&self, buf: &mut impl AddressBuffer) -> Result<()> {
         match self {
             Self::Ipv4(ip, port) => {
-                buf.put_u8(AddressType::IPv4 as u8);
-                buf.put_slice(&ip.octets());
-                buf.put_u16(*port);
+                buf.push_byte(AddressType::IPv4 as u8);
+                buf.push_bytes(&ip.octets());
+                buf.push_bytes(&port.to_be_bytes());
             }
             Self::Ipv6(ip, port) => {
-                buf.put_u8(AddressType::IPv6 as u8);
-                buf.put_slice(&ip.octets());
-                buf.put_u16(*port);
+                buf.push_byte(AddressType::IPv6 as u8);
+                buf.push_bytes(&ip.octets());
+                buf.push_bytes(&port.to_be_bytes());
             }
             Self::Domain(domain, port) => {
                 let domain_bytes = domain.as_bytes();
@@ -102,19 +140,29 @@ impl Address {
                         domain_bytes.len()
                     )));
                 }
-                buf.put_u8(AddressType::Domain as u8);
-                buf.put_u8(domain_bytes.len() as u8);
-                buf.put_slice(domain_bytes);
-                buf.put_u16(*port);
+                buf.push_byte(AddressType::Domain as u8);
+                buf.push_byte(domain_bytes.len() as u8);
+                buf.push_bytes(domain_bytes);
+                buf.push_bytes(&port.to_be_bytes());
             }
         }
         Ok(())
     }
 
+    #[cfg(feature = "std")]
+    pub fn write_to(&self, buf: &mut impl bytes::BufMut) -> Result<()> {
+        self.write_wire(&mut BufMutAdapter(buf))
+    }
+
+    #[cfg(not(feature = "std"))]
+    pub fn write_to(&self, buf: &mut Vec<u8>) -> Result<()> {
+        self.write_wire(buf)
+    }
+
     /// Encode into a plain `Vec<u8>`, returning an error for over-long
     /// domain names instead of truncating the wire length byte.
     pub fn write_to_vec(&self, buf: &mut Vec<u8>) -> Result<()> {
-        self.write_to(buf)
+        self.write_wire(buf)
     }
 
     pub fn write_address_to(&self, buf: &mut Vec<u8>) -> Result<()> {
@@ -140,12 +188,19 @@ impl Address {
         Ok(())
     }
 
-    /// Encode into a `Bytes` buffer, returning an error for over-long domain
+    /// Encode into an owned byte buffer, returning an error for over-long domain
     /// names instead of truncating the wire length byte.
-    pub fn to_bytes(&self) -> Result<Bytes> {
-        let mut buf = BytesMut::with_capacity(self.serialized_len());
-        self.write_to(&mut buf)?;
-        Ok(buf.freeze())
+    pub fn to_bytes(&self) -> Result<AddressBytes> {
+        let mut buf = Vec::with_capacity(self.serialized_len());
+        self.write_wire(&mut buf)?;
+        #[cfg(feature = "std")]
+        {
+            Ok(buf.into())
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Ok(buf)
+        }
     }
 
     #[inline]
@@ -231,6 +286,23 @@ pub enum AddressRef<'a> {
     Ipv6(Ipv6Addr, u16),
 }
 
+fn take<'a>(buf: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    if buf.len() < len {
+        return Err(ProtocolError::BufferTooSmall);
+    }
+    let (head, tail) = buf.split_at(len);
+    *buf = tail;
+    Ok(head)
+}
+
+fn take_byte(buf: &mut &[u8]) -> Result<u8> {
+    Ok(*take(buf, 1)?.first().unwrap())
+}
+
+fn take_u16(buf: &mut &[u8]) -> Result<u16> {
+    Ok(u16::from_be_bytes(take(buf, 2)?.try_into().unwrap()))
+}
+
 impl<'a> AddressRef<'a> {
     pub fn parse(buf: &'a [u8]) -> Result<(Self, usize)> {
         let mut rest: &[u8] = buf;
@@ -239,41 +311,23 @@ impl<'a> AddressRef<'a> {
     }
 
     fn parse_buf(buf: &mut &'a [u8]) -> Result<Self> {
-        if !buf.has_remaining() {
-            return Err(ProtocolError::BufferTooSmall);
-        }
-        let addr_type = AddressType::try_from(buf.get_u8())?;
+        let addr_type = AddressType::try_from(take_byte(buf)?)?;
         match addr_type {
             AddressType::IPv4 => {
-                if buf.remaining() < 6 {
-                    return Err(ProtocolError::BufferTooSmall);
-                }
-                let mut ip = [0u8; 4];
-                buf.copy_to_slice(&mut ip);
-                let port = buf.get_u16();
+                let ip: [u8; 4] = take(buf, 4)?.try_into().unwrap();
+                let port = take_u16(buf)?;
                 Ok(Self::Ipv4(Ipv4Addr::from(ip), port))
             }
             AddressType::IPv6 => {
-                if buf.remaining() < 18 {
-                    return Err(ProtocolError::BufferTooSmall);
-                }
-                let mut ip = [0u8; 16];
-                buf.copy_to_slice(&mut ip);
-                let port = buf.get_u16();
+                let ip: [u8; 16] = take(buf, 16)?.try_into().unwrap();
+                let port = take_u16(buf)?;
                 Ok(Self::Ipv6(Ipv6Addr::from(ip), port))
             }
             AddressType::Domain => {
-                if !buf.has_remaining() {
-                    return Err(ProtocolError::BufferTooSmall);
-                }
-                let len = buf.get_u8() as usize;
-                if buf.remaining() < len + 2 {
-                    return Err(ProtocolError::BufferTooSmall);
-                }
-                let domain = core::str::from_utf8(&buf[..len])
+                let len = usize::from(take_byte(buf)?);
+                let domain = core::str::from_utf8(take(buf, len)?)
                     .map_err(|_| ProtocolError::AddressParse("Invalid UTF-8 domain".into()))?;
-                buf.advance(len);
-                let port = buf.get_u16();
+                let port = take_u16(buf)?;
                 Ok(Self::Domain(domain, port))
             }
         }

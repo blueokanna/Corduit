@@ -70,8 +70,8 @@ profiles and C ABI messages. The lockfile excludes the Serde family.
 
 | Area | What is implemented |
 | --- | --- |
-| **Inbounds** | `http`, `socks5`, `mixed` (protocol auto-detection); Linux/Android TCP `redir` and `tproxy`; TUN through the in-tree userspace stack |
-| **Outbounds** | `direct`, `reject`, `socks5`, `socks4`/`socks4a`, `http` (plain or TLS), `shadowsocks` (2017 AEAD + SIP003 plugins), `shadowsocksr`, `snell` v4/v5, `vmess`, `vless`, `trojan`, `wireguard`, `naive`, `masque`, `connect-ip`, and the opt-in `shadowtls` v3, `tuic` v5, `hysteria` v1, `hysteria2` |
+| **Inbounds** | `http`, `socks5`, `mixed` (protocol auto-detection), `mitm` (TLS interception with a local CA); Linux/Android TCP `redir` and `tproxy`; TUN through the in-tree userspace stack |
+| **Outbounds** | `direct`, `reject`, `socks5`, `socks4`/`socks4a`, `http` (plain or TLS), `shadowsocks` (2017 AEAD + SIP003 plugins), `shadowsocksr`, `snell` v4/v5, `vmess`, `vless`, `trojan`, `wireguard`, `ikev2`, `sstp`, `tailscale`, `easytier`, `naive`, `masque`, `connect-ip`, and the opt-in `shadowtls` v3, `tuic` v5, `hysteria` v1, `hysteria2` |
 | **Policy groups** | `selector`, `url-test` with hysteresis, `fallback`, `load-balance` with round-robin, consistent hashing, sticky sessions or `smart` selection, and ordered TCP `relay` chains |
 | **Rule types** | `domain`, `domain-suffix`, `domain-keyword`, `domain-regex`, `geosite`, `geoip`, `ip-cidr`, `src-ip-cidr`, `src-port`, `dst-port`, `in-port`/`in-type`/`in-name`/`in-user`, `process-name`, `process-path`, `network`, `rule-set`, `proxy-mode`, `wasm`, `and`/`or`/`not`, `match` |
 | **Rule sets** | sing-box source JSON and SRS v1–5. Mihomo text and YAML/JSON payloads, plus domain and CIDR MRS v1 |
@@ -92,6 +92,7 @@ profiles and C ABI messages. The lockfile excludes the Serde family.
 | `redir` | Linux/Android TCP REDIRECT inbound. Reads the original destination from `SO_ORIGINAL_DST` and shares the router and outbound relay with SOCKS5 |
 | `tproxy` | Linux/Android TCP TPROXY inbound. Sets `IP_TRANSPARENT` before bind and obtains the preserved destination through `getsockname`. The host must install policy routing and netfilter rules |
 | `tun` (as an `inbounds` entry) | Rejected during validation. TUN is started through the platform API |
+| `mitm` (`tls-mitm`) | Local TLS interception proxy: accepts HTTP `CONNECT`, terminates client TLS with a certificate signed by a configured or generated local CA (`ca-cert`/`ca-key` or `ca-cert-file`/`ca-key-file`, optional `upstream-ca-cert`), and forwards HTTP/1.1 through normal routing to the selected outbound over verified TLS. Request and response bodies are streamed with bounded buffers (Content-Length and chunked framing are validated and forwarded incrementally; per-message streaming limit 4 GiB). Decrypted request metadata is logged on `corduit::mitm` |
 
 ### Outbounds
 
@@ -111,8 +112,14 @@ profiles and C ABI messages. The lockfile excludes the Serde family.
 | `masque` / `connect-udp` | CONNECT-UDP over verified TLS. Defaults to HTTP/2 or HTTP/1.1. With `quic`, set `alpn: [h3]` for HTTP/3 Datagrams or RFC 9297 capsules. |
 | `connect-ip` | TCP and UDP over RFC 9484 capsules on HTTP/2 or HTTP/1.1 with verified TLS. Requires `ip-tunnel`. |
 | `shadowtls` v3, `tuic` v5, `hysteria` v1, `hysteria2` | Feature-gated (`shadowtls`, `tuic`, `hysteria`, `hysteria2`) |
+| `ikev2` | Native IKEv2/IPsec client over UDP 500/4500 (NAT-T detection and explicit `nat-t`, non-ESP marker and keepalives, INVALID_KE and cookie retries) with ESP AES-GCM-16, ChaCha20-Poly1305 or AES-CBC+HMAC-SHA2 (X25519/MODP-2048). Without NAT-T, IKE stays on UDP 500 and ESP uses raw IP protocol 50 sockets (fail-closed when the platform/privilege is unavailable). Authentication: pre-shared key, EAP-MSCHAPv2, or X.509 certificates with RFC 7427 SHA-2 signatures (RSA, ECDSA P-256/P-384, Ed25519; legacy ECDSA 9/10 fallback) and SPKI SHA-1 CERTREQ. Post-handshake INFORMATIONAL/DPD responses and probes, peer-initiated IKE SA rekey (new DH exchange, role switch, old-SA DELETE and message-counter reset), peer-initiated CHILD_SA rekey, DELETE handling. Inner TCP/UDP traffic uses the shared in-process IP stack. Requires `ikev2` |
+| `sstp` | Native MS-SSTP v1 client over verified TLS (`ca-cert`/`sni`), HTTP `SSTP_DUPLEX_POST` upgrade, Call Connect ACK/Connected crypto binding (SHA-1/SHA-256), and PPP with LCP + PAP, MS-CHAPv2 (including RFC 3079 HLAK) or EAP-MSCHAPv2 + IPCP. TCP/UDP relay over the shared IP stack. Requires `sstp` |
+| `tailscale` | Official Tailscale control plane and Headscale via ts2021 Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`) over HTTP upgrade, HTTP/2 register and streaming `/machine/map` (zstd frame support), WireGuard data plane over direct UDP with DERP relay fallback (trusted TLS/`ca-cert` and `sha256-raw:` pinning). The home DERP connection is kept warm so peers can initiate relayed traffic, DERP handshake waits for ServerInfo admission, and IPv4/IPv6 DERP endpoints are tried in turn. Also supports a static WireGuard peer (`peer-public-key`/`private-key` + `server`/`port` or `endpoint`). Options: `auth-key`, `control-url`, `hostname`, `state-file`, `node-key`/`machine-key`, `control-key`, `mtu`, `advertise-exit-node`. Requires `tailscale` |
+| `easytier` | Native EasyTier peer protocol over TCP (`tcp://host:port`): `HandShake` protobuf handshake with network-secret digest, default AES-128-GCM payload encryption (plus AES-256-GCM/ChaCha20/XOR primitives), OSPF route synchronization (`OspfRouteRpc` / `SyncRouteInfo` with fragmented RPC packets and peer/connection topology), and Data packets carrying inner IP traffic to peers or through a seed/static peer. `secure-mode`/`secureMode` enables the Noise XX handshake (`Noise_XX_25519_ChaChaPoly_SHA256`, secret proof, root-key session) and per-direction/per-epoch AEAD traffic keys with `epoch || seq` nonces and replay protection; it requires `network-secret`. Options: `network-name`, `network-secret`, `local-address`, `peer-id`, `hostname`, `mtu`, `secure-mode`, `server`/`port` (or `peer`/`static-peer`). Requires `easytier` |
 
-WireGuard uses a configured peer. Native IKEv2, SSTP, Tailscale and EasyTier clients are unavailable.
+The default feature set enables `std`, `tls`, `wireguard`, `ikev2`, `sstp`, `tailscale`, `easytier` and `tls-mitm`. The IKEv2 handshake/ESP/authentication/rekey/DPD paths, SSTP control/crypto-binding/PPP paths, Tailscale ts2021/HTTP2/WireGuard/DERP paths, EasyTier classic and secure-mode handshake/route-sync/data paths, and TLS MITM streaming relay are covered by in-tree protocol and loopback integration tests.
+
+Opt-in interoperability tests cover real external peers and services (`#[ignore]`, run with `-- --ignored`): `ikev2_psk_interop_with_strongswan`, `ikev2_cert_interop_with_strongswan` (RSA/ECDSA certificates) and `ikev2_eap_interop_with_strongswan` against strongSwan 6.1.0; `ikev2_session_control_interop_with_strongswan` verifies DPD and peer-initiated CHILD_SA rekey with short timers; `ikev2_ike_rekey_interop_with_strongswan` verifies repeated peer-initiated IKE SA rekeys, old-SA deletion, role reversal and uninterrupted inner traffic while keeping the same tunnel generation (and the PSK suite also passes with `NAT_T=false` over raw IP protocol 50 ESP); `sstp_interop_with_external_server` against accel-ppp 1.15.0; `control_plane_interop_with_headscale` and `derp_relay_interop_with_headscale` against Headscale 0.29.8 (the latter registers two nodes and exercises real embedded DERP relay plus the full outbound UDP data plane); and `easytier_interop_with_reference_node` plus `easytier_secure_mode_interop_with_reference_node` against official EasyTier 2.6.4 in classic and secure modes. The environment variables for each test are listed in the configuration wiki.
 
 The [NaiveProxy test](src/engine/outbound/naive.rs) used a separate sing-box 1.14.10 server. It verified certificate rejection, HTTP 407 for invalid credentials, and byte-for-byte transfers in both directions up to 131,073 bytes. Padding type 1 applies to the first eight records in each direction independently.
 
@@ -206,6 +213,17 @@ cargo build --locked --release --no-default-features --features std
 | Feature | Default | Effect |
 | --- | --- | --- |
 | `std` | yes | The threaded engine layer (implies `tls`) |
+| `ikev2` | yes | Native IKEv2/IPsec outbound (implies `std`, `ip-tunnel` and `ikev2-core`) |
+| `sstp` | yes | Native MS-SSTP outbound (implies `std`, `ip-tunnel` and `sstp-core`) |
+| `tailscale` | yes | Tailscale/Headscale control plane, DERP and WireGuard data plane (implies `std`, `ip-tunnel` and `wireguard`) |
+| `easytier` | yes | EasyTier peer protocol, classic and secure modes (implies `std`, `ip-tunnel` and `easytier-core`) |
+| `tls-mitm` | yes | TLS interception `mitm` inbound with a local CA (implies `std` and `tls`) |
+| `solidtcp-core` | no | `no_std + alloc` SolidTCP packet codec, TCP send queue and sparse reassembly |
+| `ikev2-core` | no | `no_std + alloc` IKEv2 packet, DH, ESP and SA codecs |
+| `sstp-core` | no | `no_std + alloc` SSTP frame, control and PPP codecs |
+| `wireguard-core` | no | `no_std + alloc` WireGuard Noise handshake and authenticated transport |
+| `tailscale-core` | no | `no_std + alloc` Tailscale key and NaCl box primitives |
+| `easytier-core` | no | `no_std + alloc` EasyTier framing, protobuf messages and packet crypto |
 | `tls` | yes | TLS client/server layers used by the TLS-based outbounds |
 | `ip-tunnel` | via `wireguard` | In-process IP stack and MASQUE CONNECT-IP |
 | `wireguard` | yes | WireGuard protocol and outbound, enables `ip-tunnel` |
@@ -218,7 +236,15 @@ cargo build --locked --release --no-default-features --features std
 
 Use `default-features = false` for `no_std + alloc`. The base build includes
 SOCKS-style address and STUN codecs and cryptographic primitives. Enable
-`tls13-core` or `reality-core` to add their portable protocol code.
+`solidtcp-core`, `ikev2-core`, `sstp-core`, `tls13-core` or `reality-core` to add portable protocol code.
+`solidtcp-core` exposes the same checked IPv4/IPv6/TCP/UDP wire codec used by
+the desktop stack, plus its cumulative-ACK sender and bounded out-of-order
+reassembly primitives. Firmware supplies the device and monotonic timestamp.
+IKEv2 and SSTP operations that create private keys, nonces or challenges return
+an explicit entropy error until the board integration supplies a secure random
+source. No deterministic fallback is used.
+WireGuard, Tailscale and EasyTier expose caller-provided entropy adapters or
+explicit-nonce APIs for the same board integration boundary.
 
 ## Running the engine
 

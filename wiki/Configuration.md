@@ -274,7 +274,7 @@ Hysteria 2 的上传限制采用令牌桶，突发容量为 20 毫秒的发送�
 
 #### WireGuard 会话与地址
 
-WireGuard 出站仅连接已配置的对端。当前没有 Tailscale 和 EasyTier 的节点发现、控制面或组网客户端，也没有 IKEv2 和 SSTP 出站。
+WireGuard 出站仅连接已配置的对端；节点发现、控制面和组网分别由独立的 `tailscale` 与 `easytier` 出站提供。
 
 每个出站配置一个对端和一个隧道内地址，地址可以带前缀长度。`ip`、`ipv6`、`localAddress` 与 `local-address` 互斥。`privateKey`、`publicKey` 或 `peer-public-key`、`presharedKey` 或 `pre-shared-key` 分别是对应密钥的别名。密钥由 32 字节经 Base64 编码。拒绝重复别名、`reserved` 和 `udp: false`。域名目标使用内核解析策略，选择与隧道内地址同族的单播地址。外层对端可独立使用 IPv4 或 IPv6。
 
@@ -283,6 +283,28 @@ WireGuard 出站仅连接已配置的对端。当前没有 Tailscale 和 EasyTie
 `wireguard_interop_with_sing_box` 通过环境变量 `CORDUIT_SING_BOX` 读取独立参考程序。Windows x64 使用 sing-box 1.14.10 的用户态 WireGuard 端点，已验证预共享密钥、单次 UDP 请求的两次回复、带查询参数的 HTTP 204 和 HTTP 503。此程序只用于互通测试。
 
 出站在首次握手及换钥期间处理 Cookie 质询。每轮定时握手最多立即重试一次，缓存的 Cookie 在 115 秒后失效。换钥成功后，旧会话在原有效期内接收迟到报文，两个会话分别检查重放。Cookie、错误回复、换钥及过期行为由本地测试验证，未对独立对端施加高负载。
+
+#### IKEv2、SSTP、Tailscale 与 EasyTier
+
+默认 feature 集启用 `ikev2`、`sstp`、`tailscale`、`easytier` 与 `tls-mitm`；关闭对应 feature 时，配置校验会明确拒绝该出站/入站，而不是回退直连。
+
+| 出站 | 类型写法 | 选项与行为 |
+|---|---|---|
+| IKEv2 | `ikev2` / `ike` / `ipsec` | `server`/`port`（默认 500，NAT-T 为 4500，自动探测 NAT-T 与 4 字节 Non-ESP 标记，`nat-t` 可强制开启或关闭探测）、`auth`/`auth-method`（`psk`、`cert`、`eap`）、`psk`/`preshared-key`、`username`/`password`、`client-cert`/`client-key`、`ca-cert`（校验服务端/响应者证书）、`server-id`、`local-id`、`local-address`、`mtu`、`nat-t`、`request-internal-ip`。支持 IKE_SA_INIT 的 INVALID_KE/Cookie 重试、IKE_AUTH（PSK/证书/EAP-MSCHAPv2，EAP 含 Identity/Challenge/Response/Success 全流程）、CP 内层地址分配；证书认证实现 RFC 7427 SHA-2 数字签名（RSA、ECDSA P-256/P-384、Ed25519）及传统 ECDSA 9/10，CERTREQ 发送信任锚 SPKI 的 SHA-1；建连后应答 INFORMATIONAL/DPD、发起 DPD 探测、处理对端发起的 CREATE_CHILD_SA IKE SA 换钥（`SKEYSEED = prf(SK_d_old, g^ir_new | Ni | Nr)`、新旧 SA 角色切换与消息计数器重置、旧 SA 上的 DELETE 应答）和 CHILD_SA 换钥（含旧 SA 过渡期）与 DELETE。未协商 NAT-T 时 IKE 使用 UDP 500，ESP 使用原始 IP 协议 50 套接字并在接收时校验外层 IPv4/IPv6 头（需要 `CAP_NET_RAW` 或管理员权限；不可用时明确失败关闭，不回退错误封装）。ESP 支持 AES-GCM-16、ChaCha20-Poly1305 与 AES-CBC+HMAC-SHA2，IKE DH 支持 X25519 与 MODP-2048。NAT-T 下每 15 秒发送 RFC 3948 0xFF 保活 |
+| SSTP | `sstp` | `server`/`port`、`username`/`password`、`auth`（`mschapv2` 默认、`pap`、`eap`）、`ca-cert`、`sni`、`local-address`、`mtu`。强制校验 TLS 证书；完成 HTTP `SSTP_DUPLEX_POST` 升级、Call Connect ACK/Connected 加密绑定（SHA-256 优先，SHA-1 兼容）、LCP、PAP/MS-CHAPv2（含 RFC 3079 HLAK）/EAP-MSCHAPv2 与 IPCP（服务器拒绝 DNS 选项时自动降级请求）；IP 数据经 PPP 帧进入共享 IP 栈 |
+| Tailscale | `tailscale` / `ts` | 控制面模式：`auth-key`/`preauth-key`、`control-url`（官方默认 `https://controlplane.tailscale.com`，Headscale 填其 HTTP/HTTPS 地址）、`hostname`、`state-file`（持久化 machine/node/disco 密钥）、`machine-key`/`node-key`、`control-key`/`server-public-key`、`ca-cert`、`mtu`、`advertise-exit-node`。静态 WireGuard 模式：`peer-public-key`（或 `static-peer`）、`private-key`、`preshared-key`、`local-address` 与 `server`/`port`（或 `endpoint`）。控制面支持 ts2021 Noise IK、`/key` 获取服务端公钥、HTTP/2 注册和流式 `/machine/map`（zstd 帧）、已解析的节点/AllowedIPs/Endpoint/DERP 拓扑；数据面使用 WireGuard，UDP 直连失败时回退到 DERP 中继（支持 `ca-cert` 与 `CertName: "sha256-raw:<hex>"` 固定）。后台主动维持 home DERP 连接以接收对端发起的中继流量，DERP 握手等待服务端 ServerInfo 完成 ClientInfo 验证，并按 IPv4→IPv6 顺序尝试节点端点 |
+| EasyTier | `easytier` / `et` | `server`/`port`（或 `peer`/`static-peer` 的 `tcp://host:port`）、`network-name`、`network-secret`、`local-address`/`ip`/`ipv4`/`ipv6`、`peer-id`、`hostname`、`mtu`（默认 1380，上限 1900）、`secure-mode`/`secureMode`（需 `network-secret`）。使用 TCP 4 字节小端长度帧 + 16 字节 PeerManagerHeader；普通模式以 `HandShake` 校验 magic、网络名和 SipHash-1-3 摘要，默认 AES-128-GCM 载荷加密与 `ENCRYPTED` 标记；安全模式执行 `Noise_XX_25519_ChaChaPoly_SHA256`（prologue `easytier-peerconn-noise`、消息 1/2/3 protobuf、HMAC-SHA256 网络密钥证明、root-key 会话），流量按对端 ID 方向与纪元从 root key 经 HKDF-SHA256 派生密钥（支持 AES-128-GCM、AES-256-GCM、ChaCha20 非对称算法协商），使用 `epoch||seq` 12 字节随机数尾部与 256 位重放窗口（并按包数/时间轮换纪元）。通过 `OspfRouteRpc` 同步 `RoutePeerInfo` 与连接关系（RPC 分片自动合并），Data 报文按目标 IP 映射到节点 ID 并经种子/静态节点转发 |
+
+**TLS MITM 入站**：类型 `mitm` / `tls-mitm`，选项 `ca-cert`/`ca-key`（内联 PEM）或 `ca-cert-file`/`ca-key-file`（文件），以及可选 `upstream-ca-cert`（追加到上游 TLS 校验信任锚）。未配置 CA 时自动生成临时 CA 并保存于内存；签发叶子证书按 SNI 缓存。它是一条标准代理入站：客户端先发 HTTP `CONNECT host:port`，随后进行 TLS（ALPN 仅 `http/1.1`）；入站终止客户端 TLS 后，按请求头确定无体/Content-Length/chunked 分帧，以固定 64 KiB 缓冲区流式转发请求体（chunked 原始分帧逐块校验后转发），经路由引擎选中的出站以校验过证书的 TLS 连接访问目标，再流式转发响应（逐块校验 chunked/Content-Length，响应头过滤 hop-by-hop，支持 keep-alive；升级响应 101 明确拒绝）。单条请求/响应流式上限为 4 GiB，不会整包缓冲到内存。因此 MITM 可与任意出站组合使用。
+
+**真实对端互通测试**：以下测试均为 `#[ignore]`，需加 `-- --ignored` 运行：
+- `ikev2_psk_interop_with_strongswan` / `ikev2_cert_interop_with_strongswan` / `ikev2_eap_interop_with_strongswan`：`CORDUIT_STRONGSWAN_PSK_PORT`（或 `_CERT_PORT` / `_EAP_PORT`，默认服务器 `127.0.0.1`，可用 `CORDUIT_STRONGSWAN_SERVER`），证书模式需 `CORDUIT_STRONGSWAN_CLIENT_CERT` / `CORDUIT_STRONGSWAN_CLIENT_KEY` / `CORDUIT_STRONGSWAN_CA_CERT`，可选 `CORDUIT_STRONGSWAN_CLIENT_ID`（证书模式默认 `client-cert.example.com`）、`SERVER_ID`、`PSK_SECRET`、`EAP_USER`、`EAP_PASSWORD`、`TARGET`、`HTTP_URL`、`NAT_T`。已在 strongSwan 6.1.0 上通过 PSK、RSA/ECDSA 证书（RFC 7427）、EAP-MSCHAPv2，以及 CBC+HMAC/MODP-2048 协商（含 UDP 回显与 HTTP over ESP）；PSK 套件另在 `CORDUIT_STRONGSWAN_NAT_T=false`、独立网络命名空间下通过 strongSwan 实测非 NAT-T 的 UDP 500 握手与原始 IP 协议 50 ESP 数据面（UDP 回显 + HTTP over ESP）。
+- `ikev2_session_control_interop_with_strongswan`：需 `CORDUIT_STRONGSWAN_PSK_PORT` 与短定时器的 strongSwan 配置（`dpd_delay=3s`、child `rekey_time=7s`），可选 `CORDUIT_STRONGSWAN_SESSION_SECONDS`（默认 18），验证 DPD 应答及连续对端发起 CHILD_SA 换钥期间数据不中断。
+- `ikev2_ike_rekey_interop_with_strongswan`：需 `CORDUIT_STRONGSWAN_PSK_PORT` 与短 IKE 换钥定时器的 strongSwan 配置（如 `rekey_time=10s`、`over_time=5s`、`rand_time=2s`、child `rekey_time=7s`），可选 `CORDUIT_STRONGSWAN_IKE_REKEY_SECONDS`（默认 26）。验证多次对端发起 IKE SA 换钥、旧 SA DELETE、角色反转和后续 Child SA 换钥期间内层回显不中断，且全程复用同一 `Link` 代（未断线重连）。
+- `sstp_interop_with_external_server`：`CORDUIT_SSTP_PORT`、`CORDUIT_SSTP_CA_CERT`，可选 `CORDUIT_SSTP_SERVER`、`AUTH`（`mschapv2` 默认/`pap`/`eap`）、`USER`、`PASS`、`SNI`、`UDP_TARGET`、`HTTP_URL`；已在 accel-ppp 1.15.0 上通过 MS-CHAPv2（SHA-256 与 SHA-1 加密绑定）与 PAP 实测。
+- `easytier_interop_with_reference_node` 与 `easytier_secure_mode_interop_with_reference_node`：`CORDUIT_EASYTIER_CORE` 指向官方 `easytier-core` 可执行文件；分别验证普通 `HandShake` 与 `secure-mode` Noise XX、网络密钥证明、双向安全数据帧及 OSPF 路由同步（已在 EasyTier 2.6.4 上通过，后者启用 `--secure-mode true`）。
+- `control_plane_interop_with_headscale`：`CORDUIT_HEADSCALE_URL`、`CORDUIT_HEADSCALE_AUTHKEY`；可选 `CORDUIT_HEADSCALE_CA_CERT`（HTTPS 自签证书）。验证 `/key`、ts2021 Noise、EarlyNoise、HTTP/2 注册、`/machine/map` 及 `state-file` 持久化。
+- `derp_relay_interop_with_headscale`：`CORDUIT_HEADSCALE_URL`、`CORDUIT_HEADSCALE_AUTHKEY`、`CORDUIT_HEADSCALE_CA_CERT`。注册两个节点并验证真实 Headscale 内嵌 DERP 的 `/derp` 升级、ServerInfo 准入、节点间加密帧转发，以及经真实 DERP 的两个 Corduit 出站间完整 WireGuard + 内层 UDP 数据面（已在 Headscale 0.29.8 上通过）。
 
 ### VLESS、VMess 和 Trojan 传输
 

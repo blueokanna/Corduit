@@ -18,4 +18,4 @@ pub use aes::Aes;
 pub use chacha20::{ChaCha20, ChaCha20Legacy};
 pub use modes::{Cbc, Cfb128, Ctr};
 pub use rc4::Rc4;
-pub use salsa20::Salsa20;
+pub use salsa20::{Salsa20, hsalsa20};

@@ -52,12 +52,23 @@ impl TlsConnector {
     }
 
     fn build(&self, now: i64) -> Arc<courierust::courierust_tls::TlsConnector> {
+        self.build_with_roots(now, &[])
+    }
+
+    fn build_with_roots(
+        &self,
+        now: i64,
+        extra_roots: &[Vec<u8>],
+    ) -> Arc<courierust::courierust_tls::TlsConnector> {
         let config = &self.config;
-        let roots = if config.skip_cert_verify {
+        let mut roots = if config.skip_cert_verify {
             RootStore::new()
         } else {
             system_root_store().clone()
         };
+        for root in extra_roots {
+            roots.add_der(root.clone());
+        }
         #[cfg(test)]
         let roots = self.fixture_roots.clone().unwrap_or(roots);
         let inner = courierust::courierust_tls::TlsConnector::new(
@@ -78,12 +89,32 @@ impl TlsConnector {
     /// Perform a TLS handshake over `stream`, authenticating `server_name`
     /// (or the configured SNI override). Returns a boxed synchronous stream.
     pub fn connect(&self, stream: TcpStream, server_name: &str) -> Result<BoxStream> {
+        self.connect_capture(stream, server_name, &[])
+            .map(|(stream, _)| stream)
+    }
+
+    /// Perform a TLS handshake with additional PEM/DER trust anchors and
+    /// return the peer leaf certificate (DER) alongside the stream.
+    pub(crate) fn connect_capture(
+        &self,
+        stream: TcpStream,
+        server_name: &str,
+        extra_roots: &[Vec<u8>],
+    ) -> Result<(BoxStream, Option<Vec<u8>>)> {
         let name = self
             .config
             .server_name
             .clone()
             .unwrap_or_else(|| server_name.to_string());
-        let connector = self.inner.current(|now| self.build(now));
+        let connector = if extra_roots.is_empty() {
+            self.inner.current(|now| self.build(now))
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            self.build_with_roots(now, extra_roots)
+        };
 
         let _ = stream.set_nodelay(true);
         let read_timeout = stream
@@ -106,7 +137,9 @@ impl TlsConnector {
         // never starved by a blocked reader.
         arc.set_read_timeout(Some(RELAY_READ_TIMEOUT.min(read_timeout)))?;
 
-        Ok(Box::new(TlsStream::new(tls, arc)) as BoxStream)
+        let tls_stream = TlsStream::new(tls, arc);
+        let peer_cert = tls_stream.peer_certificate();
+        Ok((Box::new(tls_stream) as BoxStream, peer_cert))
     }
 
     /// The underlying configuration.

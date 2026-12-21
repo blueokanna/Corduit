@@ -49,6 +49,14 @@ impl TlsStream {
             .and_then(|g| g.alpn().map(|a| a.to_vec()))
     }
 
+    /// The server certificate chain leaf DER, if the peer presented one.
+    pub fn peer_certificate(&self) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.peer_certificate().map(|cert| cert.to_vec()))
+    }
+
     /// The negotiated TLS version.
     pub fn version(&self) -> courierust::courierust_tls::TlsVersion {
         self.inner

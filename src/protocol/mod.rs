@@ -14,10 +14,14 @@
 //! | `reality` | REALITY wire helpers (`reality-core`) and the client (`reality`) |
 //! | `tls` | TLS client/server layers over courierust — feature `tls` |
 //! | `ws` | WebSocket (RFC 6455) transport over any `SyncStream`, client and server — feature `std` |
-//! | `wireguard` | WireGuard handshake & data-path primitives (curve25519, ChaCha20Poly1305) — feature `wireguard` |
+//! | `wireguard-core` | Portable WireGuard handshake and authenticated transport core |
+//! | `wireguard` | WireGuard handshake & data-path primitives plus the desktop session layer — feature `wireguard` |
+//! | `tailscale-core` | Portable Tailscale key, NaCl box and netmap codecs |
+//! | `easytier-core` | Portable EasyTier framing, protobuf messages and packet crypto |
+//! | `ikev2` | Bounded IKEv2 packet and security-association codecs — feature `ikev2` |
 //!
 //! Feature-gated modules are marked with the corresponding crate feature
-//! (`tls`, `wireguard`, `quic`, `tls13`, `reality`) or with `std`, which the
+//! (`tls`, `wireguard-core`, `wireguard`, `quic`, `tls13`, `reality`) or with `std`, which the
 //! WebSocket transport needs for its sockets and timeouts.
 //!
 //! ## Quick start
@@ -80,9 +84,23 @@ macro_rules! impl_protocol_enum {
 }
 
 pub mod address;
+#[cfg(all(feature = "std", feature = "tls"))]
+pub mod cert;
 pub mod error;
+pub mod mschap;
 #[cfg(feature = "std")]
 pub mod obfs;
+#[cfg(any(
+    feature = "ikev2-core",
+    feature = "ikev2",
+    feature = "sstp-core",
+    feature = "sstp",
+    feature = "easytier-core",
+    feature = "easytier",
+    feature = "tailscale-core",
+    feature = "tailscale"
+))]
+pub mod random;
 
 #[cfg(all(feature = "std", feature = "quic"))]
 pub mod quic;
@@ -93,7 +111,15 @@ pub mod tls;
 #[cfg(feature = "tls13-core")]
 pub mod tls13;
 
-#[cfg(all(feature = "std", feature = "wireguard"))]
+#[cfg(any(feature = "easytier-core", feature = "easytier"))]
+pub mod easytier;
+#[cfg(any(feature = "ikev2-core", feature = "ikev2"))]
+pub mod ikev2;
+#[cfg(any(feature = "sstp-core", feature = "sstp"))]
+pub mod sstp;
+#[cfg(any(feature = "tailscale-core", feature = "tailscale"))]
+pub mod tailscale;
+#[cfg(any(feature = "wireguard-core", feature = "wireguard"))]
 pub mod wireguard;
 #[cfg(feature = "std")]
 pub mod ws;

@@ -260,10 +260,14 @@ fn start_child(mode: &str) -> (Proxy, TcpListener, TcpStream) {
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--serve") => return serve(std::env::args().nth(2).unwrap().parse().unwrap()),
-        Some("--solidtcp-child") => {
-            return relay::solidtcp::child(std::env::args().nth(2).unwrap().parse().unwrap());
+        Some(mode @ ("--solidtcp-child" | "--solidtcp-loss-child")) => {
+            return relay::solidtcp::child(
+                std::env::args().nth(2).unwrap().parse().unwrap(),
+                mode == "--solidtcp-loss-child",
+            );
         }
-        Some("--solidtcp") => return relay::solidtcp::run(),
+        Some("--solidtcp") => return relay::solidtcp::run(false),
+        Some("--solidtcp-loss") => return relay::solidtcp::run(true),
         Some("--tun-dns-child") => {
             return relay::dns::child(std::env::args().nth(2).unwrap().parse().unwrap());
         }

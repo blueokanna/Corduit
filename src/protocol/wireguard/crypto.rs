@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use super::WireGuardError;
 use crate::crypto::aead::{Aead, ChaCha20Poly1305};
 use crate::crypto::dh::{public_key, x25519};
@@ -17,6 +19,38 @@ pub const REJECT_AFTER_TIME: u64 = 180;
 pub const REKEY_TIMEOUT: u64 = 5;
 pub const KEEPALIVE_TIMEOUT: u64 = 10;
 
+/// Entropy provider used by the portable WireGuard core.
+///
+/// Firmware should implement this trait with the board's hardware-backed
+/// random source. The core never substitutes a deterministic value when the
+/// provider fails.
+pub trait RandomSource {
+    /// Fill `bytes` with fresh unpredictable bytes.
+    fn fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), WireGuardError>;
+}
+
+#[cfg(any(feature = "std", test))]
+/// System entropy adapter used by the desktop session layer.
+#[derive(Default)]
+pub struct SystemRandom;
+
+#[cfg(feature = "std")]
+impl RandomSource for SystemRandom {
+    fn fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), WireGuardError> {
+        getrandom::fill(bytes).map_err(|_| WireGuardError::Crypto("RNG failed".into()))
+    }
+}
+
+#[cfg(all(test, not(feature = "std")))]
+impl RandomSource for SystemRandom {
+    fn fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), WireGuardError> {
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = 0x31u8.wrapping_add(index as u8);
+        }
+        Ok(())
+    }
+}
+
 pub fn hash(data: &[u8]) -> [u8; 32] {
     let mut hasher = Blake2s::new();
     hasher.update(data);
@@ -30,11 +64,14 @@ pub fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     tag
 }
 
-pub fn mac(key: &[u8], data: &[u8]) -> [u8; 16] {
-    let mut mac = Blake2s::with_params(16, key).expect("BLAKE2s accepts any key size");
+pub fn mac(key: &[u8], data: &[u8]) -> Result<[u8; 16], WireGuardError> {
+    let mut mac = Blake2s::with_params(16, key)
+        .map_err(|_| WireGuardError::Crypto("WireGuard MAC key is too long".into()))?;
     mac.update(data);
     let d = mac.finalize();
-    d[..16].try_into().expect("16 bytes")
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    Ok(out)
 }
 
 pub fn kdf1(key: &[u8], input: &[u8]) -> [u8; 32] {
@@ -75,13 +112,18 @@ pub fn public_key_from_private(private_key: &[u8; 32]) -> [u8; 32] {
     public_key(private_key)
 }
 
-pub fn aead_encrypt(key: &[u8; 32], counter: u64, plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+pub fn aead_encrypt(
+    key: &[u8; 32],
+    counter: u64,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, WireGuardError> {
     let cipher = ChaCha20Poly1305::new(key);
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
     cipher
         .encrypt(&nonce, plaintext, aad)
-        .expect("Encryption failed")
+        .map_err(|_| WireGuardError::Crypto("WireGuard AEAD encryption failed".into()))
 }
 
 pub fn aead_decrypt(
@@ -96,27 +138,39 @@ pub fn aead_decrypt(
     cipher.decrypt(&nonce, ciphertext, aad).ok()
 }
 
-pub fn generate_keypair() -> ([u8; 32], [u8; 32]) {
+pub fn generate_keypair_with<R: RandomSource>(
+    random: &mut R,
+) -> Result<([u8; 32], [u8; 32]), WireGuardError> {
     let mut secret_bytes = [0u8; 32];
-    getrandom::fill(&mut secret_bytes).expect("Failed to generate random bytes");
+    random.fill_bytes(&mut secret_bytes)?;
     let pub_bytes = public_key(&secret_bytes);
-    (secret_bytes, pub_bytes)
+    Ok((secret_bytes, pub_bytes))
 }
 
-pub fn timestamp() -> [u8; 12] {
+#[cfg(any(feature = "std", test))]
+pub fn generate_keypair() -> Result<([u8; 32], [u8; 32]), WireGuardError> {
+    generate_keypair_with(&mut SystemRandom)
+}
+
+/// Encode a Unix timestamp in WireGuard's TAI64N representation.
+pub fn timestamp_from_unix(secs: u64, nanos: u32) -> Result<[u8; 12], WireGuardError> {
+    let tai_secs = secs
+        .checked_add(4_611_686_018_427_387_914)
+        .ok_or_else(|| WireGuardError::Crypto("timestamp overflow".into()))?;
+    let mut tai64n = [0u8; 12];
+    tai64n[0..8].copy_from_slice(&tai_secs.to_be_bytes());
+    tai64n[8..12].copy_from_slice(&nanos.to_be_bytes());
+    Ok(tai64n)
+}
+
+#[cfg(feature = "std")]
+pub fn timestamp() -> Result<[u8; 12], WireGuardError> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards");
-
-    let secs = now.as_secs();
-    let nanos = now.subsec_nanos();
-
-    let mut tai64n = [0u8; 12];
-    tai64n[0..8].copy_from_slice(&(secs + 4611686018427387914u64).to_be_bytes());
-    tai64n[8..12].copy_from_slice(&nanos.to_be_bytes());
-    tai64n
+        .map_err(|_| WireGuardError::Crypto("system clock is before Unix epoch".into()))?;
+    timestamp_from_unix(now.as_secs(), now.subsec_nanos())
 }
 
 #[cfg(test)]
@@ -168,8 +222,8 @@ mod tests {
 
     #[test]
     fn test_dh() {
-        let (priv1, pub1) = generate_keypair();
-        let (priv2, pub2) = generate_keypair();
+        let (priv1, pub1) = generate_keypair().unwrap();
+        let (priv2, pub2) = generate_keypair().unwrap();
 
         let shared1 = dh(&priv1, &pub2).unwrap();
         let shared2 = dh(&priv2, &pub1).unwrap();
@@ -184,7 +238,7 @@ mod tests {
         let plaintext = b"hello world";
         let aad = b"additional data";
 
-        let ciphertext = aead_encrypt(&key, 0, plaintext, aad);
+        let ciphertext = aead_encrypt(&key, 0, plaintext, aad).unwrap();
         let decrypted = aead_decrypt(&key, 0, &ciphertext, aad).unwrap();
 
         assert_eq!(plaintext.as_slice(), decrypted.as_slice());

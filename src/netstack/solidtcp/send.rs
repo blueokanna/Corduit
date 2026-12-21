@@ -4,19 +4,44 @@
 //! not mean the application's socket accepted the segment. No window scaling
 //! is negotiated by this stack, so the peer window is the raw 16-bit value.
 
-use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use alloc::collections::VecDeque;
+use core::time::Duration;
+
+#[cfg(feature = "std")]
+pub type Timestamp = std::time::Instant;
+#[cfg(not(feature = "std"))]
+pub type Timestamp = u64;
+
+#[cfg(feature = "std")]
+fn timestamp_after(now: Timestamp, duration: Duration) -> Timestamp {
+    now + duration
+}
+
+#[cfg(not(feature = "std"))]
+fn timestamp_after(now: Timestamp, duration: Duration) -> Timestamp {
+    now.saturating_add(duration.as_millis().min(u128::from(u64::MAX)) as u64)
+}
 
 const INITIAL_RTO: Duration = Duration::from_millis(300);
 const MAX_RTO: Duration = Duration::from_secs(8);
 
-pub(super) struct Segment {
+pub struct Segment {
     pub seq: u32,
     pub len: usize,
     pub fin: bool,
 }
 
-pub(super) struct SendQueue {
+/// Loss recovery for the oldest unacknowledged byte. Only an advancing ACK
+/// permits a new round of fast retransmission.
+#[derive(Clone, Copy)]
+enum Recovery {
+    Counting(u8),
+    Probe,
+    Pending,
+    Retried,
+}
+
+pub struct SendQueue {
     bytes: VecDeque<u8>,
     capacity: usize,
     base: u32,
@@ -24,8 +49,9 @@ pub(super) struct SendQueue {
     window: u32,
     window_seq: Option<u32>,
     window_ack: u32,
-    deadline: Option<Instant>,
+    deadline: Option<Timestamp>,
     rto: Duration,
+    recovery: Recovery,
     eof: bool,
     fin_seq: Option<u32>,
     fin_acked: bool,
@@ -47,6 +73,7 @@ impl SendQueue {
             window_ack: sequence,
             deadline: None,
             rto: INITIAL_RTO,
+            recovery: Recovery::Counting(0),
             eof: false,
             fin_seq: None,
             fin_acked: false,
@@ -66,7 +93,7 @@ impl SendQueue {
     pub fn outstanding(&self) -> bool {
         self.base != self.next
     }
-    pub fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Timestamp> {
         self.deadline
     }
     pub fn remaining(&self) -> usize {
@@ -120,40 +147,82 @@ impl SendQueue {
         [&front[offset..offset + n], &back[..segment.len - n]]
     }
 
-    /// Report whether the relay needs to revisit a blocked read, unsent data,
-    /// a retransmission timer or a pending FIN.
-    pub fn acknowledge(&mut self, seq: u32, ack: u32, window: u16, now: Instant) -> bool {
+    /// Report whether the relay has work to do. A partial ACK moves the timer
+    /// later, so the existing wakeup can recheck it without a separate signal.
+    pub fn on_ack(
+        &mut self,
+        seq: u32,
+        ack: u32,
+        window: u16,
+        pure_ack: bool,
+        now: Timestamp,
+    ) -> bool {
         if before(ack, self.base) || before(self.next, ack) {
             return false;
         }
         let was_readable = self.can_read();
         let old_window = self.window;
-        if self
+        let current = self
             .window_seq
-            .is_none_or(|old| before(old, seq) || (old == seq && !before(ack, self.window_ack)))
-        {
+            .is_none_or(|old| before(old, seq) || (old == seq && !before(ack, self.window_ack)));
+        if current {
             self.window = window as u32;
             self.window_seq = Some(seq);
             self.window_ack = ack;
         }
         let acknowledged = ack.wrapping_sub(self.base) as usize;
-        if acknowledged == 0 && old_window == self.window {
-            return false;
-        }
-        if acknowledged > 0 {
+        if acknowledged == 0 {
+            if !current {
+                return false;
+            }
+            if old_window == self.window {
+                if pure_ack
+                    && self.window != 0
+                    && self.outstanding()
+                    && !self.fin_sent()
+                    && let Recovery::Counting(count) = self.recovery
+                {
+                    if count == 2 {
+                        self.recovery = Recovery::Pending;
+                        return true;
+                    }
+                    self.recovery = Recovery::Counting(count + 1);
+                }
+                return false;
+            }
+            match self.recovery {
+                Recovery::Probe if self.window != 0 => {
+                    // The peer reopened without accepting the probe byte.
+                    self.recovery = Recovery::Pending;
+                    self.rto = INITIAL_RTO;
+                    return true;
+                }
+                Recovery::Pending if self.window == 0 => self.recovery = Recovery::Probe,
+                Recovery::Counting(_) => self.recovery = Recovery::Counting(0),
+                _ => (),
+            }
+        } else {
             self.bytes.drain(..acknowledged.min(self.bytes.len()));
             self.base = ack;
             self.fin_acked = self.fin_seq.is_some_and(|fin| ack == fin.wrapping_add(1));
+            self.recovery = Recovery::Counting(0);
             self.rto = INITIAL_RTO;
-            self.deadline = self.outstanding().then_some(now + self.rto);
+            let previous = self.deadline;
+            self.deadline = self.outstanding().then_some(timestamp_after(now, self.rto));
+            if self.deadline.is_some() && self.deadline < previous {
+                return true;
+            }
         }
-        self.eof || !self.bytes.is_empty() || (!was_readable && self.can_read())
+        let in_flight = self.next.wrapping_sub(self.base) as usize;
+        let can_send = self.bytes.len() > in_flight && in_flight < self.window.max(1) as usize;
+        can_send || (!was_readable && self.can_read()) || (self.eof && self.bytes.is_empty())
     }
 
-    pub fn next_segment(&mut self, now: Instant, mss: usize) -> Option<Segment> {
+    pub fn next_segment(&mut self, now: Timestamp, mss: usize) -> Option<Segment> {
         let mss = mss.max(1);
         let in_flight = self.next.wrapping_sub(self.base) as usize;
-        if self.deadline.is_some_and(|deadline| now >= deadline) && in_flight > 0 {
+        let immediate = matches!(self.recovery, Recovery::Pending);
+        if in_flight > 0 && (immediate || self.deadline.is_some_and(|deadline| now >= deadline)) {
             let fin = self.fin_seq == Some(self.base);
             let count = if fin {
                 0
@@ -163,8 +232,15 @@ impl SendQueue {
                     .min(mss)
                     .min(self.window.max(1) as usize)
             };
-            self.rto = (self.rto * 2).min(MAX_RTO);
-            self.deadline = Some(now + self.rto);
+            self.recovery = if self.window == 0 && !fin {
+                Recovery::Probe
+            } else {
+                Recovery::Retried
+            };
+            if !immediate {
+                self.rto = (self.rto * 2).min(MAX_RTO);
+            }
+            self.deadline = Some(timestamp_after(now, self.rto));
             return Some(Segment {
                 seq: self.base,
                 len: count,
@@ -178,6 +254,7 @@ impl SendQueue {
         let unsent = self.bytes.len().saturating_sub(in_flight);
         if unsent > 0 {
             let allowance = if self.window == 0 && in_flight == 0 {
+                self.recovery = Recovery::Probe;
                 1
             } else {
                 available
@@ -193,7 +270,7 @@ impl SendQueue {
             };
             self.next = self.next.wrapping_add(count as u32);
             if self.deadline.is_none() {
-                self.deadline = Some(now + self.rto);
+                self.deadline = Some(timestamp_after(now, self.rto));
             }
             return Some(segment);
         }
@@ -205,7 +282,7 @@ impl SendQueue {
                 fin: true,
             };
             self.next = self.next.wrapping_add(1);
-            self.deadline = Some(now + self.rto);
+            self.deadline = Some(timestamp_after(now, self.rto));
             return Some(segment);
         }
         if self.eof
@@ -213,7 +290,7 @@ impl SendQueue {
             && self.bytes.is_empty()
             && self.deadline.is_none_or(|deadline| now >= deadline)
         {
-            self.deadline = Some(now + self.rto);
+            self.deadline = Some(timestamp_after(now, self.rto));
             self.rto = (self.rto * 2).min(MAX_RTO);
             return Some(Segment {
                 seq: self.next.wrapping_sub(1),
@@ -225,9 +302,16 @@ impl SendQueue {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    impl SendQueue {
+        fn acknowledge(&mut self, seq: u32, ack: u32, window: u16, now: Instant) -> bool {
+            self.on_ack(seq, ack, window, true, now)
+        }
+    }
 
     fn next_bytes(queue: &mut SendQueue, now: Instant, mss: usize) -> Vec<u8> {
         let segment = queue.next_segment(now, mss).unwrap();
@@ -255,6 +339,7 @@ mod tests {
         assert!(queue.enqueue(b"xy"));
         assert_eq!(next_bytes(&mut queue, now, 8), b"x");
         assert!(queue.acknowledge(6, 110, 8, now));
+        assert_eq!(next_bytes(&mut queue, now, 8), b"x");
         assert_eq!(next_bytes(&mut queue, now, 8), b"y");
         queue.finish();
         assert!(queue.acknowledge(7, 112, 8, now));

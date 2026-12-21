@@ -27,6 +27,8 @@ use std::sync::OnceLock;
 
 mod chain;
 mod direct;
+#[cfg(feature = "easytier")]
+mod easytier;
 mod group;
 #[cfg(feature = "quic")]
 mod h3;
@@ -35,6 +37,8 @@ mod http;
 mod hysteria;
 #[cfg(feature = "hysteria2")]
 mod hysteria2;
+#[cfg(feature = "ikev2")]
+mod ikev2;
 #[cfg(feature = "ip-tunnel")]
 mod ip_stack;
 mod masque;
@@ -53,6 +57,10 @@ mod snell;
 mod socks4;
 mod socks5;
 mod ssr;
+#[cfg(feature = "sstp")]
+mod sstp;
+#[cfg(feature = "tailscale")]
+mod tailscale;
 mod transport;
 mod trojan;
 #[cfg(feature = "tuic")]
@@ -69,6 +77,8 @@ pub(crate) use chain::validate_chains;
 pub use direct::DirectOutbound;
 pub use direct::relay_bidirectional_with_connection;
 pub(crate) use direct::relay_inbound;
+#[cfg(feature = "easytier")]
+pub use easytier::EasytierOutbound;
 pub use group::{GroupOutbound, GroupStrategy};
 pub use http::HttpOutbound;
 #[cfg(feature = "ip-tunnel")]
@@ -114,6 +124,8 @@ mod test_tls {
 pub use hysteria::HysteriaOutbound;
 #[cfg(feature = "hysteria2")]
 pub use hysteria2::Hysteria2Outbound;
+#[cfg(feature = "ikev2")]
+pub use ikev2::Ikev2Outbound;
 pub use naive::NaiveOutbound;
 pub use reject::RejectOutbound;
 pub use shadowsocks::ShadowsocksOutbound;
@@ -123,6 +135,10 @@ pub use snell::SnellOutbound;
 pub use socks4::Socks4Outbound;
 pub use socks5::Socks5Outbound;
 pub use ssr::SsrOutbound;
+#[cfg(feature = "sstp")]
+pub use sstp::SstpOutbound;
+#[cfg(feature = "tailscale")]
+pub use tailscale::TailscaleOutbound;
 pub use trojan::TrojanOutbound;
 #[cfg(feature = "tuic")]
 pub use tuic::TuicOutbound;
@@ -411,6 +427,42 @@ pub(crate) fn build_outbound_proxy(
             return Err(crate::engine::config::disabled_protocol_error(
                 &config.tag,
                 "wireguard",
+            ));
+        }
+        #[cfg(feature = "ikev2")]
+        OutboundType::Ikev2 => Some(Arc::new(Ikev2Outbound::new(config.clone())?)),
+        #[cfg(not(feature = "ikev2"))]
+        OutboundType::Ikev2 => {
+            return Err(crate::engine::config::disabled_protocol_error(
+                &config.tag,
+                "ikev2",
+            ));
+        }
+        #[cfg(feature = "sstp")]
+        OutboundType::Sstp => Some(Arc::new(SstpOutbound::new(config.clone())?)),
+        #[cfg(not(feature = "sstp"))]
+        OutboundType::Sstp => {
+            return Err(crate::engine::config::disabled_protocol_error(
+                &config.tag,
+                "sstp",
+            ));
+        }
+        #[cfg(feature = "tailscale")]
+        OutboundType::Tailscale => Some(Arc::new(TailscaleOutbound::new(config.clone())?)),
+        #[cfg(not(feature = "tailscale"))]
+        OutboundType::Tailscale => {
+            return Err(crate::engine::config::disabled_protocol_error(
+                &config.tag,
+                "tailscale",
+            ));
+        }
+        #[cfg(feature = "easytier")]
+        OutboundType::Easytier => Some(Arc::new(EasytierOutbound::new(config.clone())?)),
+        #[cfg(not(feature = "easytier"))]
+        OutboundType::Easytier => {
+            return Err(crate::engine::config::disabled_protocol_error(
+                &config.tag,
+                "easytier",
             ));
         }
         #[cfg(feature = "tuic")]

@@ -84,6 +84,9 @@ pub(crate) mod json_map;
 pub mod listener;
 #[cfg(feature = "std")]
 pub mod lru;
+#[cfg(not(feature = "std"))]
+#[path = "lru_core.rs"]
+pub mod lru;
 #[cfg(all(feature = "std", any(unix, windows)))]
 pub(crate) mod readiness;
 #[cfg(feature = "std")]

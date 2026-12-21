@@ -26,16 +26,23 @@
 //!
 //! With `default-features = false`, the [`crypto`] primitives, [`common::url`],
 //! [`protocol::address`] and [`nat::stun`] codecs compile on `no_std + alloc`
-//! targets. Enable `tls13-core` or `reality-core` for their portable protocol
-//! code. The `std` feature enables the threaded networking layer.
+//! targets. Enable `solidtcp-core`, `ikev2-core`, `sstp-core`, `wireguard-core`, `tls13-core` or `reality-core` for their
+//! portable protocol code. The `std` feature enables the threaded networking
+//! layer.
 //!
 //! ## Cargo features
 //!
 //! | Feature | Default | Adds |
 //! |---|---|---|
 //! | `std` | yes | the threaded engine layer (implies `tls`) |
+//! | `solidtcp-core` | no | checked SolidTCP wire codecs and portable TCP buffering |
+//! | `ikev2-core` | no | no_std IKEv2/ESP codecs and cryptographic helpers |
+//! | `sstp-core` | no | no_std SSTP framing, control messages and PPP codecs |
+//! | `wireguard-core` | no | no_std WireGuard Noise handshake and authenticated transport |
+//! | `tailscale-core` | no | no_std Tailscale key and NaCl box primitives |
+//! | `easytier-core` | no | no_std EasyTier framing, protobuf messages and packet crypto |
 //! | `tls` | yes | `protocol::tls` client/server layers |
-//! | `wireguard` | yes | `protocol::wireguard` and the WireGuard outbound |
+//! | `wireguard` | yes | desktop `protocol::wireguard` session layer and WireGuard outbound |
 //! | `quic` | no | `protocol::quic`, the in-repo QUIC v1 client transport |
 //! | `tuic` | no | TUIC v5 outbound (implies `quic`) |
 //! | `hysteria2` | no | Hysteria2 outbound (implies `quic`) |
@@ -104,7 +111,7 @@ mod types;
 pub mod dns;
 #[cfg(feature = "std")]
 pub mod engine;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "solidtcp-core"))]
 pub mod netstack;
 
 #[cfg(all(feature = "std", target_os = "android"))]

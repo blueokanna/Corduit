@@ -20,7 +20,7 @@ fn config(local: &str, server: SocketAddr, peer: [u8; 32]) -> OutboundConfig {
         server: Some(server.ip().to_string()),
         port: Some(server.port()),
         options: [
-            ("private-key", encode(&generate_keypair().0)),
+            ("private-key", encode(&generate_keypair().unwrap().0)),
             ("public-key", encode(&peer)),
             ("local-address", local.into()),
         ]
@@ -32,7 +32,7 @@ fn config(local: &str, server: SocketAddr, peer: [u8; 32]) -> OutboundConfig {
 
 #[test]
 fn test_decode_base64_key() {
-    let key = generate_keypair().0;
+    let key = generate_keypair().unwrap().0;
     assert_eq!(decode_base64_key(&encode(&key)).unwrap(), key);
 }
 #[test]
@@ -49,7 +49,7 @@ fn test_wireguard_outbound_new() {
     let cfg = config(
         "10.0.0.2/32",
         "127.0.0.1:51820".parse().unwrap(),
-        generate_keypair().1,
+        generate_keypair().unwrap().1,
     );
     for (key, value) in [
         ("mtu", 0.into()),
@@ -90,7 +90,7 @@ fn test_wireguard_outbound_missing_private_key() {
     let mut cfg = config(
         "10.0.0.2",
         "127.0.0.1:51820".parse().unwrap(),
-        generate_keypair().1,
+        generate_keypair().unwrap().1,
     );
     cfg.options.remove("private-key");
     assert!(WireguardOutbound::new(cfg).is_err());
@@ -101,7 +101,7 @@ fn test_wireguard_outbound_server_addr() {
     let mut cfg = config(
         "10.0.0.2",
         "127.0.0.1:51820".parse().unwrap(),
-        generate_keypair().1,
+        generate_keypair().unwrap().1,
     );
     cfg.server = Some("wg.example.com".into());
     let proxy = WireguardOutbound::new(cfg).unwrap();
@@ -115,7 +115,7 @@ fn handshake_deadline_and_cancellation_release_the_setup_lock() {
     let proxy = WireguardOutbound::new(config(
         "10.0.0.2",
         silent.local_addr().unwrap(),
-        generate_keypair().1,
+        generate_keypair().unwrap().1,
     ))
     .unwrap();
     let cancel = CancellationToken::new();
@@ -196,16 +196,16 @@ fn rekey_delivers_late_packets_once_and_keeps_the_association() {
     peer.connect(client.local_addr().unwrap()).unwrap();
     client.set_read_timeout(Some(POLL)).unwrap();
     peer.set_read_timeout(Some(SETUP)).unwrap();
-    let (secret, public) = generate_keypair();
+    let (secret, public) = generate_keypair().unwrap();
     let respond = |request: &[u8]| {
-        let mut state = HandshakeState::new_responder(secret, public, None);
+        let mut state = HandshakeState::new_responder(secret, public, None).unwrap();
         state
             .process_initiation(&HandshakeInitiation::from_bytes(request).unwrap())
             .unwrap();
         let (response, keys) = state.create_response().unwrap();
         (response.to_bytes(), WireguardSession::new(keys))
     };
-    let mut tunnel = WireGuardTunnel::new(generate_keypair().0, public, None, endpoint);
+    let mut tunnel = WireGuardTunnel::new(generate_keypair().unwrap().0, public, None, endpoint);
     let (response, before) = respond(&tunnel.initiate_handshake().unwrap());
     tunnel.process_handshake_response(&response).unwrap();
     let old = tunnel.session.as_ref().unwrap().clone();
@@ -333,7 +333,7 @@ fn wireguard_udp_round_trip_benchmark() {
     const SAMPLES: usize = 512;
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket.set_read_timeout(Some(SETUP)).unwrap();
-    let keys = generate_keypair();
+    let keys = generate_keypair().unwrap();
     let proxy =
         WireguardOutbound::new(config("10.0.0.2", socket.local_addr().unwrap(), keys.1)).unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -348,7 +348,7 @@ fn wireguard_udp_round_trip_benchmark() {
         let mut buf = [0; 2048];
         let (n, addr) = socket.recv_from(&mut buf).unwrap();
         socket.connect(addr).unwrap();
-        let mut state = HandshakeState::new_responder(keys.0, keys.1, None);
+        let mut state = HandshakeState::new_responder(keys.0, keys.1, None).unwrap();
         state
             .process_initiation(&HandshakeInitiation::from_bytes(&buf[..n]).unwrap())
             .unwrap();
@@ -436,7 +436,7 @@ fn peer(socket: UdpSocket, keys: ([u8; 32], [u8; 32]), ip: IpAddr, done: mpsc::R
     socket.set_read_timeout(Some(SETUP)).unwrap();
     let (n, addr) = socket.recv_from(&mut packet).unwrap();
     socket.connect(addr).unwrap();
-    let mut responder = HandshakeState::new_responder(keys.0, keys.1, None);
+    let mut responder = HandshakeState::new_responder(keys.0, keys.1, None).unwrap();
     responder
         .process_initiation(&HandshakeInitiation::from_bytes(&packet[..n]).unwrap())
         .unwrap();
@@ -515,7 +515,7 @@ fn peer(socket: UdpSocket, keys: ([u8; 32], [u8; 32]), ip: IpAddr, done: mpsc::R
 fn encrypted_tunnel_demultiplexes_concurrent_udp_and_tcp_half_close_in_both_families() {
     for (source, dest) in [("10.0.0.2", "10.0.0.1"), ("2001:db8::2", "2001:db8::1")] {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let keys = generate_keypair();
+        let keys = generate_keypair().unwrap();
         let proxy =
             WireguardOutbound::new(config(source, socket.local_addr().unwrap(), keys.1)).unwrap();
         let (done, shutdown) = mpsc::channel();
@@ -576,9 +576,9 @@ fn with_sing_box(run: impl FnOnce(Arc<WireguardOutbound>, UdpSocket, TcpListener
     http.set_nonblocking(true).unwrap();
     let tcp_port = http.local_addr().unwrap().port();
     let udp_port = echo.local_addr().unwrap().port();
-    let (secret, public) = generate_keypair();
-    let (client, identity) = generate_keypair();
-    let psk = encode(&generate_keypair().0);
+    let (secret, public) = generate_keypair().unwrap();
+    let (client, identity) = generate_keypair().unwrap();
+    let psk = encode(&generate_keypair().unwrap().0);
     let mut cfg = config("10.73.0.2/32", addr, public);
     cfg.options
         .insert("private-key".into(), encode(&client).into());
@@ -634,8 +634,8 @@ fn wireguard_relay_validates_position_and_inner_peer_before_dialling() {
       "proxy-groups":[{{"type":"relay","name":"chain","proxies":["entry","exit"]}}],
       "rules":["MATCH,chain"]
     }}"#,
-        encode(&generate_keypair().0),
-        encode(&generate_keypair().1)
+        encode(&generate_keypair().unwrap().0),
+        encode(&generate_keypair().unwrap().1)
     );
     Config::import_json(&profile).unwrap();
     let v6 = profile.replace(r#""ip":"10.73.0.2/32""#, r#""ipv6":"2001:db8::2/128""#);

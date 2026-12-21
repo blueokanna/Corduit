@@ -52,8 +52,8 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 
 | 领域 | 已实现 |
 |---|---|
-| **入站** | `http`、`socks5`、`mixed`（协议自动识别）；Linux/Android TCP `redir`、`tproxy`；以及基于用户态协议栈的 TUN |
-| **出站** | `direct`、`reject`、`socks5`、`socks4`/`socks4a`、`http`（明文或 TLS）、`shadowsocks`（2017 AEAD + SIP003 插件）、`shadowsocksr`、`snell` v4/v5、`vmess`、`vless`、`trojan`、`wireguard`、`naive`、`masque`、`connect-ip`，以及需显式开启的 `shadowtls` v3、`tuic` v5、`hysteria` v1、`hysteria2` |
+| **入站** | `http`、`socks5`、`mixed`（协议自动识别）、`mitm`（使用本地 CA 的 TLS 中间人解密）；Linux/Android TCP `redir`、`tproxy`；以及基于用户态协议栈的 TUN |
+| **出站** | `direct`、`reject`、`socks5`、`socks4`/`socks4a`、`http`（明文或 TLS）、`shadowsocks`（2017 AEAD + SIP003 插件）、`shadowsocksr`、`snell` v4/v5、`vmess`、`vless`、`trojan`、`wireguard`、`ikev2`、`sstp`、`tailscale`、`easytier`、`naive`、`masque`、`connect-ip`，以及需显式开启的 `shadowtls` v3、`tuic` v5、`hysteria` v1、`hysteria2` |
 | **策略组** | `selector`、`url-test`（带切换容差）、`fallback`、`load-balance`（轮询、一致性哈希、会话保持或 `smart` 自适应选择）、`relay`（有序 TCP 链） |
 | **规则类型** | `domain`、`domain-suffix`、`domain-keyword`、`domain-regex`、`geosite`、`geoip`、`ip-cidr`、`src-ip-cidr`、`src-port`、`dst-port`、`in-port`/`in-type`/`in-name`/`in-user`、`process-name`、`process-path`、`network`、`rule-set`、`proxy-mode`、`wasm`、`and`/`or`/`not`、`match` |
 | **规则集** | sing-box 源格式 JSON 与 SRS v1–5。Mihomo 文本和 YAML/JSON 载荷，以及域名和 CIDR 类型的 MRS v1 |
@@ -74,6 +74,7 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 | `redir` | Linux/Android TCP REDIRECT 入站。通过 `SO_ORIGINAL_DST` 读取原始目标地址，并复用 SOCKS5 的路由和出站中继 |
 | `tproxy` | Linux/Android TCP TPROXY 入站。在绑定前设置 `IP_TRANSPARENT`，通过 `getsockname` 读取内核保留的目标地址。宿主必须自行安装策略路由与 Netfilter 规则 |
 | `inbounds` 中的 `tun` | 配置校验拒绝该类型。TUN 通过平台 API 启动 |
+| `mitm`（`tls-mitm`） | 本地 TLS 中间人代理：接受 HTTP `CONNECT`，使用配置或自动生成的本地 CA（`ca-cert`/`ca-key` 或 `ca-cert-file`/`ca-key-file`，可选 `upstream-ca-cert`）签发证书终止客户端 TLS，再经正常路由和所选出站以校验证书的 TLS 转发 HTTP/1.1。请求体和响应体均采用有界缓冲的流式转发（逐段校验并转发 Content-Length 与 chunked 分帧，单条消息流式上限 4 GiB）。解密后的请求信息记录在 `corduit::mitm` 日志目标 |
 
 ### 出站
 
@@ -93,8 +94,14 @@ Corduit 是网络工程工具，涵盖代理协议、规则路由、DNS 与用�
 | `masque` / `connect-udp` | 校验 TLS 证书，默认通过 HTTP/2 或 HTTP/1.1 建立 CONNECT-UDP。启用 `quic` 后可用 `alpn: [h3]` 选择 HTTP/3 数据报或 RFC 9297 Capsule。 |
 | `connect-ip` | 在校验 TLS 证书的 HTTP/2 或 HTTP/1.1 连接上用 RFC 9484 Capsule 转发 TCP 和 UDP。需启用 `ip-tunnel`。 |
 | `shadowtls` v3、`tuic` v5、`hysteria` v1、`hysteria2` | 由 feature 门控（`shadowtls`、`tuic`、`hysteria`、`hysteria2`） |
+| `ikev2` | 原生 IKEv2/IPsec 客户端，使用 UDP 500/4500（自动探测 NAT-T 及显式 `nat-t`、Non-ESP 标记与保活、INVALID_KE 与 Cookie 重试），ESP 支持 AES-GCM-16、ChaCha20-Poly1305 与 AES-CBC+HMAC-SHA2（X25519/MODP-2048）。未启用 NAT-T 时 IKE 保持在 UDP 500，ESP 使用原始 IP 协议 50 套接字（平台或权限不可用时失败关闭）。认证支持预共享密钥、EAP-MSCHAPv2 或 X.509 客户端证书（RFC 7427 SHA-2 签名：RSA、ECDSA P-256/P-384、Ed25519，保留传统 ECDSA 9/10；SPKI SHA-1 CERTREQ）。建连后处理 INFORMATIONAL/DPD 请求与探测、对端发起的 IKE SA 换钥（新 DH 交换、角色切换、旧 SA DELETE 与消息计数器重置）、对端发起的 CHILD_SA 换钥及 DELETE。内层 TCP/UDP 经共享用户态 IP 栈处理。需启用 `ikev2` |
+| `sstp` | 原生 MS-SSTP v1 客户端：校验 TLS（`ca-cert`/`sni`）、HTTP `SSTP_DUPLEX_POST` 升级、Call Connect ACK/Connected 加密绑定（SHA-1/SHA-256）、PPP（LCP + PAP、MS-CHAPv2（含 RFC 3079 HLAK）或 EAP-MSCHAPv2 + IPCP），内层 TCP/UDP 共享用户态 IP 栈。需启用 `sstp` |
+| `tailscale` | 官方 Tailscale 控制面与 Headscale：ts2021 Noise IK（`Noise_IK_25519_ChaChaPoly_BLAKE2s`）HTTP 升级、HTTP/2 注册与流式 `/machine/map`（支持 zstd 帧），WireGuard 数据面支持直连 UDP 与 DERP 中继回退（校验证书/`ca-cert` 及 `sha256-raw:` 固定）。主动保持 home DERP 连接以便对端发起中继流量，DERP 握手等待 ServerInfo 准入，并依次尝试 IPv4/IPv6 端点。也可作为静态 WireGuard 对端（`peer-public-key`/`private-key` + `server`/`port` 或 `endpoint`）。选项：`auth-key`、`control-url`、`hostname`、`state-file`、`node-key`/`machine-key`、`control-key`、`mtu`、`advertise-exit-node`。需启用 `tailscale` |
+| `easytier` | 原生 EasyTier 节点协议（TCP）：`HandShake` protobuf 握手与网络密钥摘要、默认 AES-128-GCM 载荷加密（另实现 AES-256-GCM/ChaCha20/XOR 原语）、OSPF 路由同步（`OspfRouteRpc` / `SyncRouteInfo`，支持分片 RPC 与节点/连接拓扑），Data 报文承载内层 IP 流量至目标或经种子/静态节点转发。`secure-mode`/`secureMode` 启用 Noise XX 握手（`Noise_XX_25519_ChaChaPoly_SHA256`、密钥证明、root-key 会话）与按方向/纪元派生的 AEAD 流量密钥（`epoch || seq` 随机数尾部及重放保护），需要配置 `network-secret`。选项：`network-name`、`network-secret`、`local-address`、`peer-id`、`hostname`、`mtu`、`secure-mode`、`server`/`port`（或 `peer`/`static-peer`）。需启用 `easytier` |
 
-WireGuard 连接配置中指定的对端。当前未提供 IKEv2、SSTP、Tailscale 和 EasyTier 原生客户端。
+默认 feature 集已启用 `std`、`tls`、`wireguard`、`ikev2`、`sstp`、`tailscale`、`easytier` 与 `tls-mitm`。IKEv2 握手/ESP/认证/换钥/DPD、SSTP 控制/加密绑定/PPP、Tailscale ts2021/HTTP2/WireGuard/DERP、EasyTier 普通与安全模式握手/路由同步/数据面，以及 TLS MITM 流式中继均包含仓内协议与回环集成测试。
+
+另有多项需手动启用的真实对端/服务互通测试（`#[ignore]`，使用 `-- --ignored` 运行）：`ikev2_psk_interop_with_strongswan`、`ikev2_cert_interop_with_strongswan`（RSA/ECDSA 证书）与 `ikev2_eap_interop_with_strongswan` 对 strongSwan 6.1.0；`ikev2_session_control_interop_with_strongswan` 用短定时器验证 DPD 与对端发起的 CHILD_SA 换钥；`ikev2_ike_rekey_interop_with_strongswan` 验证连续对端发起的 IKE SA 换钥、旧 SA 删除、角色互换及内层流量不中断且保持同一隧道代（PSK 套件在 `NAT_T=false` 下亦通过原始 IP 协议 50 ESP 实测）；`sstp_interop_with_external_server` 对 accel-ppp 1.15.0；`control_plane_interop_with_headscale` 与 `derp_relay_interop_with_headscale` 对 Headscale 0.29.8（后者注册两个节点并通过真实内嵌 DERP 验证完整出站 UDP 数据面）；以及 `easytier_interop_with_reference_node` 与 `easytier_secure_mode_interop_with_reference_node` 对官方 EasyTier 2.6.4 的普通与安全模式。各测试的环境变量见配置 wiki。
 
 [NaiveProxy 互通测试](src/engine/outbound/naive.rs)使用独立的 sing-box 1.14.10 服务端，验证了不受信任的证书被拒绝、错误凭据返回 HTTP 407，以及最大 131,073 字节的双向逐字节传输。填充类型 1 在收发两个方向各处理前 8 条记录。
 
@@ -166,6 +173,17 @@ cargo build --locked --release --no-default-features --features std
 | Feature | 默认 | 作用 |
 |---|---|---|
 | `std` | 开 | 线程化引擎层（隐含 `tls`） |
+| `ikev2` | 开 | 原生 IKEv2/IPsec 出站（隐含 `std`、`ip-tunnel` 与 `ikev2-core`） |
+| `sstp` | 开 | 原生 MS-SSTP 出站（隐含 `std`、`ip-tunnel` 与 `sstp-core`） |
+| `tailscale` | 开 | Tailscale/Headscale 控制面、DERP 与 WireGuard 数据面（隐含 `std`、`ip-tunnel` 与 `wireguard`） |
+| `easytier` | 开 | EasyTier 节点协议，含普通与安全模式（隐含 `std`、`ip-tunnel` 与 `easytier-core`） |
+| `tls-mitm` | 开 | 使用本地 CA 的 TLS 中间人 `mitm` 入站（隐含 `std` 与 `tls`） |
+| `solidtcp-core` | 关 | `no_std + alloc` SolidTCP 报文编解码、TCP 发送队列与稀疏重组 |
+| `ikev2-core` | 关 | `no_std + alloc` IKEv2 报文、DH、ESP 与 SA 编解码 |
+| `sstp-core` | 关 | `no_std + alloc` SSTP 帧、控制消息与 PPP 编解码 |
+| `wireguard-core` | 关 | `no_std + alloc` WireGuard Noise 握手与认证传输核心 |
+| `tailscale-core` | 关 | `no_std + alloc` Tailscale 密钥与 NaCl box 原语 |
+| `easytier-core` | 关 | `no_std + alloc` EasyTier 帧、protobuf 消息与报文加密 |
 | `tls` | 开 | 依赖 TLS 的出站所用的客户端 / 服务端层 |
 | `ip-tunnel` | 由 `wireguard` 启用 | 进程内 IP 栈与 MASQUE CONNECT-IP |
 | `wireguard` | 开 | WireGuard 协议与出站，启用 `ip-tunnel` |
@@ -176,7 +194,9 @@ cargo build --locked --release --no-default-features --features std
 | `tls13` | 关 | 同步 TLS 1.3 客户端（隐含 `std` 和 `tls13-core`） |
 | `reality`、`shadowtls` | 关 | REALITY 与 ShadowTLS v3 客户端（隐含 `tls13`） |
 
-设置 `default-features = false` 即可使用 `no_std + alloc` 基础构建，其中包含 SOCKS 地址编解码、STUN 编解码与密码学原语。启用 `tls13-core` 或 `reality-core` 可使用相应的协议核心。
+设置 `default-features = false` 即可使用 `no_std + alloc` 基础构建，其中包含 SOCKS 地址编解码、STUN 编解码与密码学原语。启用 `solidtcp-core`、`ikev2-core`、`sstp-core`、`tls13-core` 或 `reality-core` 可使用相应的可移植协议核心。`solidtcp-core` 复用桌面 SolidTCP 使用的严格 IPv4/IPv6/TCP/UDP 报文校验、累计 ACK 发送队列和有界乱序重组逻辑，固件只需提供设备适配和单调时钟。
+IKEv2 与 SSTP 在创建私钥、nonce 或挑战值时，如果板级适配没有提供安全熵源会明确返回熵源错误，不会使用确定性回退值。
+WireGuard、Tailscale 与 EasyTier 也提供调用方熵源适配或显式 nonce 接口，板级代码可以在同一边界注入随机性。
 
 ## 驱动引擎
 

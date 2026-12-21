@@ -1,10 +1,16 @@
 //! Packet parsing and building using smoltcp wire types
 
-use crate::netstack::solidtcp::error::{Result, SolidTcpError};
-use smoltcp::wire::{IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-pub const DEFAULT_MTU: usize = crate::netstack::DEFAULT_TUN_MTU as usize;
+use crate::netstack::solidtcp::error::{Result, SolidTcpError};
+use smoltcp::wire::{
+    IpAddress, IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket,
+};
+
+pub const DEFAULT_MTU: usize = 1400;
 pub const DEFAULT_MSS_V4: u16 = 1360;
 pub const DEFAULT_MSS_V6: u16 = 1340;
 
@@ -147,7 +153,21 @@ impl ParsedPacket {
 
     /// Conventional UDP/53 only. Configurable TUN interception is decided by the stack.
     pub fn is_dns(&self) -> bool {
-        matches!(&self.transport, TransportInfo::Udp(u) if u.dst_port == super::dns::DEFAULT_DNS_PORT)
+        matches!(
+            &self.transport,
+            TransportInfo::Udp(u)
+                if u.dst_port
+                    == {
+                        #[cfg(feature = "std")]
+                        {
+                            super::dns::DEFAULT_DNS_PORT
+                        }
+                        #[cfg(not(feature = "std"))]
+                        {
+                            53
+                        }
+                    }
+        )
     }
 }
 
@@ -169,11 +189,28 @@ pub fn parse_packet(data: &[u8]) -> Result<ParsedPacket> {
 }
 
 fn parse_ipv4(data: &[u8]) -> Result<ParsedPacket> {
-    let pkt = Ipv4Packet::new_checked(data)
+    if data.len() < 20 {
+        return Err(SolidTcpError::PacketTooShort {
+            expected: 20,
+            actual: data.len(),
+        });
+    }
+    let ihl = ((data[0] & 0x0F) as usize) * 4;
+    let total_len = usize::from(u16::from_be_bytes([data[2], data[3]]));
+    if ihl < 20 || total_len < ihl || total_len > data.len() {
+        return Err(SolidTcpError::InvalidPacket(
+            "Invalid IPv4 header or total length".into(),
+        ));
+    }
+    let pkt = Ipv4Packet::new_checked(&data[..total_len])
         .map_err(|e| SolidTcpError::InvalidPacket(format!("IPv4: {}", e)))?;
 
-    let ihl = ((data[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || pkt.more_frags() || pkt.frag_offset() != 0 {
+    if !pkt.verify_checksum() {
+        return Err(SolidTcpError::InvalidPacket(
+            "Invalid IPv4 header checksum".into(),
+        ));
+    }
+    if pkt.more_frags() || pkt.frag_offset() != 0 {
         return Err(SolidTcpError::InvalidPacket(
             "Invalid or fragmented IPv4 datagram".into(),
         ));
@@ -183,8 +220,12 @@ fn parse_ipv4(data: &[u8]) -> Result<ParsedPacket> {
 
     let src = pkt.src_addr();
     let dst = pkt.dst_addr();
-
-    let transport = parse_transport(protocol, payload)?;
+    let transport = parse_transport(
+        protocol,
+        payload,
+        IpAddress::Ipv4(src),
+        IpAddress::Ipv4(dst),
+    )?;
 
     Ok(ParsedPacket {
         version: IpVersion::Ipv4,
@@ -198,7 +239,19 @@ fn parse_ipv4(data: &[u8]) -> Result<ParsedPacket> {
 }
 
 fn parse_ipv6(data: &[u8]) -> Result<ParsedPacket> {
-    let pkt = Ipv6Packet::new_checked(data)
+    if data.len() < 40 {
+        return Err(SolidTcpError::PacketTooShort {
+            expected: 40,
+            actual: data.len(),
+        });
+    }
+    let total_len = 40usize + usize::from(u16::from_be_bytes([data[4], data[5]]));
+    if total_len > data.len() {
+        return Err(SolidTcpError::InvalidPacket(
+            "Truncated IPv6 payload".into(),
+        ));
+    }
+    let pkt = Ipv6Packet::new_checked(&data[..total_len])
         .map_err(|e| SolidTcpError::InvalidPacket(format!("IPv6: {}", e)))?;
 
     let mut payload = pkt.payload();
@@ -255,12 +308,19 @@ fn parse_ipv6(data: &[u8]) -> Result<ParsedPacket> {
         payload = &payload[len..];
     }
     let protocol = IpProtocol::from(next);
-    let transport = parse_transport(protocol, payload)?;
+    let src = pkt.src_addr();
+    let dst = pkt.dst_addr();
+    let transport = parse_transport(
+        protocol,
+        payload,
+        IpAddress::Ipv6(src),
+        IpAddress::Ipv6(dst),
+    )?;
 
     Ok(ParsedPacket {
         version: IpVersion::Ipv6,
-        src_addr: IpAddr::V6(pkt.src_addr()),
-        dst_addr: IpAddr::V6(pkt.dst_addr()),
+        src_addr: IpAddr::V6(src),
+        dst_addr: IpAddr::V6(dst),
         protocol,
         payload_offset: offset,
         payload_len: payload.len(),
@@ -285,18 +345,26 @@ fn validate_ipv6_options(mut options: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn parse_transport(protocol: IpProtocol, payload: &[u8]) -> Result<TransportInfo> {
+fn parse_transport(
+    protocol: IpProtocol,
+    payload: &[u8],
+    src: IpAddress,
+    dst: IpAddress,
+) -> Result<TransportInfo> {
     match protocol {
-        IpProtocol::Tcp => parse_tcp(payload),
-        IpProtocol::Udp => parse_udp(payload),
+        IpProtocol::Tcp => parse_tcp(payload, &src, &dst),
+        IpProtocol::Udp => parse_udp(payload, &src, &dst),
         IpProtocol::Icmp | IpProtocol::Icmpv6 => Ok(TransportInfo::Icmp),
         _ => Ok(TransportInfo::Other(protocol.into())),
     }
 }
 
-fn parse_tcp(data: &[u8]) -> Result<TransportInfo> {
+fn parse_tcp(data: &[u8], src: &IpAddress, dst: &IpAddress) -> Result<TransportInfo> {
     let pkt = TcpPacket::new_checked(data)
         .map_err(|e| SolidTcpError::InvalidPacket(format!("TCP: {}", e)))?;
+    if !pkt.verify_checksum(src, dst) {
+        return Err(SolidTcpError::InvalidPacket("Invalid TCP checksum".into()));
+    }
 
     let header_len = pkt.header_len() as usize;
     let mut mss = None;
@@ -341,9 +409,12 @@ fn parse_tcp(data: &[u8]) -> Result<TransportInfo> {
     }))
 }
 
-fn parse_udp(data: &[u8]) -> Result<TransportInfo> {
+fn parse_udp(data: &[u8], src: &IpAddress, dst: &IpAddress) -> Result<TransportInfo> {
     let pkt = UdpPacket::new_checked(data)
         .map_err(|e| SolidTcpError::InvalidPacket(format!("UDP: {}", e)))?;
+    if !pkt.verify_checksum(src, dst) {
+        return Err(SolidTcpError::InvalidPacket("Invalid UDP checksum".into()));
+    }
 
     Ok(TransportInfo::Udp(UdpInfo {
         src_port: pkt.src_port(),
@@ -393,12 +464,20 @@ fn build_ipv4_tcp_parts(
     payload: [&[u8]; 2],
     mss: Option<u16>,
 ) -> Vec<u8> {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static IP_ID: AtomicU16 = AtomicU16::new(1);
-
     let tcp_opts_len = if flags.syn && mss.is_some() { 4 } else { 0 };
-    let tcp_hdr_len = 20 + tcp_opts_len;
-    let total_len = 20 + tcp_hdr_len + payload[0].len() + payload[1].len();
+    let tcp_hdr_len = 20usize + tcp_opts_len;
+    let payload_len = payload[0]
+        .len()
+        .checked_add(payload[1].len())
+        .expect("TCP payload length overflow");
+    let total_len = 20usize
+        .checked_add(tcp_hdr_len)
+        .and_then(|length| length.checked_add(payload_len))
+        .expect("IPv4 packet length overflow");
+    assert!(
+        total_len <= usize::from(u16::MAX),
+        "IPv4 TCP packet exceeds the 16-bit total length field"
+    );
     let mut pkt = Vec::with_capacity(total_len);
     pkt.resize(20 + tcp_hdr_len, 0);
 
@@ -407,9 +486,10 @@ fn build_ipv4_tcp_parts(
     pkt[1] = 0x00;
     pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
 
-    let ip_id = IP_ID.fetch_add(1, Ordering::Relaxed);
-    pkt[4..6].copy_from_slice(&ip_id.to_be_bytes());
-
+    // DF is set below, so no fragment reassembly can depend on this field.
+    // Keeping it zero also makes the codec usable on targets without hardware
+    // atomic operations.
+    pkt[4..6].copy_from_slice(&0u16.to_be_bytes());
     pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     pkt[8] = 64;
     pkt[9] = 6;
@@ -491,8 +571,18 @@ fn build_ipv6_tcp_parts(
     mss: Option<u16>,
 ) -> Vec<u8> {
     let tcp_opts_len = if flags.syn && mss.is_some() { 4 } else { 0 };
-    let tcp_hdr_len = 20 + tcp_opts_len;
-    let tcp_len = tcp_hdr_len + payload[0].len() + payload[1].len();
+    let tcp_hdr_len = 20usize + tcp_opts_len;
+    let payload_len = payload[0]
+        .len()
+        .checked_add(payload[1].len())
+        .expect("TCP payload length overflow");
+    let tcp_len = tcp_hdr_len
+        .checked_add(payload_len)
+        .expect("IPv6 TCP payload length overflow");
+    assert!(
+        tcp_len <= usize::from(u16::MAX),
+        "IPv6 TCP packet exceeds the 16-bit payload length field"
+    );
     let mut pkt = Vec::with_capacity(40 + tcp_len);
     pkt.resize(40 + tcp_hdr_len, 0);
 
@@ -538,17 +628,24 @@ pub fn build_ipv6_udp(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let total_len = 40 + 8 + payload.len();
+    let udp_len = 8usize
+        .checked_add(payload.len())
+        .expect("UDP payload length overflow");
+    assert!(
+        udp_len <= usize::from(u16::MAX),
+        "IPv6 UDP packet exceeds the 16-bit payload length field"
+    );
+    let total_len = 40 + udp_len;
     let mut pkt = vec![0u8; total_len];
 
     pkt[0] = 0x60;
-    pkt[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
     pkt[6] = 17;
     pkt[7] = 64;
     pkt[8..24].copy_from_slice(&src_ip.octets());
     pkt[24..40].copy_from_slice(&dst_ip.octets());
 
-    let udp_len = (8 + payload.len()) as u16;
+    let udp_len = udp_len as u16;
     pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
     pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
     pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
@@ -652,7 +749,18 @@ pub fn build_ipv4_udp(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let total_len = 20 + 8 + payload.len();
+    let udp_len = 8usize
+        .checked_add(payload.len())
+        .expect("UDP payload length overflow");
+    assert!(
+        udp_len <= usize::from(u16::MAX),
+        "IPv4 UDP packet exceeds the 16-bit payload length field"
+    );
+    let total_len = 20 + udp_len;
+    assert!(
+        total_len <= usize::from(u16::MAX),
+        "IPv4 UDP packet exceeds the 16-bit total length field"
+    );
     let mut pkt = vec![0u8; total_len];
 
     pkt[0] = 0x45;
@@ -666,7 +774,7 @@ pub fn build_ipv4_udp(
     let ip_cksum = checksum(&pkt[..20]);
     pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
 
-    let udp_len = (8 + payload.len()) as u16;
+    let udp_len = udp_len as u16;
     pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
     pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
     pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
@@ -1036,6 +1144,38 @@ mod tests {
             &IpAddress::Ipv4(Ipv4Address::new(203, 0, 113, 7)),
             &IpAddress::Ipv4(Ipv4Address::new(198, 18, 0, 1)),
         ));
+    }
+
+    #[test]
+    fn parser_rejects_corrupted_ip_and_transport_checksums() {
+        let mut ipv4 = build_ipv4_udp(
+            Ipv4Addr::new(203, 0, 113, 7),
+            Ipv4Addr::new(198, 18, 0, 1),
+            53,
+            40001,
+            b"dns",
+        );
+        ipv4[10] ^= 0x01;
+        assert!(parse_packet(&ipv4).is_err(), "IPv4 checksum corruption");
+
+        let mut tcp = build_ipv4_tcp(
+            Ipv4Addr::new(203, 0, 113, 7),
+            Ipv4Addr::new(198, 18, 0, 1),
+            443,
+            40000,
+            5,
+            6,
+            TcpFlags::psh_ack(),
+            64240,
+            b"payload",
+            None,
+        );
+        tcp[36] ^= 0x01;
+        assert!(parse_packet(&tcp).is_err(), "TCP checksum corruption");
+
+        let mut ipv6 = build_ipv6_udp(v6("2001:db8::1"), v6("2001:db8::2"), 53, 40001, b"dns");
+        ipv6[46] ^= 0x01;
+        assert!(parse_packet(&ipv6).is_err(), "IPv6 UDP checksum corruption");
     }
 
     /// The dispatchers pick the family from the addresses; a mixed pair is a

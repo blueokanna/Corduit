@@ -12,10 +12,20 @@ keywords = ["proxy", "protocol", "network", "tun", "vpn"]
 categories = ["network-programming", "web-programming", "no-std"]
 
 [features]
-default = ["std", "tls", "wireguard"]
+default = [
+    "std",
+    "tls",
+    "wireguard",
+    "ikev2",
+    "sstp",
+    "tailscale",
+    "easytier",
+    "tls-mitm",
+]
 
 std = [
     "tls",
+    "dep:ring",
     "dep:dashmap",
     "dep:flate2",
     "dep:getrandom",
@@ -30,6 +40,7 @@ std = [
     "dep:mach2",
     "dep:tracing",
     "dep:tracing-subscriber",
+    "dep:bytes",
     "bytes/std",
     "courierust/std",
     "dep:recurse-x",
@@ -51,10 +62,22 @@ std = [
     "dep:tracing-android",
     "thiserror/std",
 ]
+
+solidtcp-core = ["dep:smoltcp", "smoltcp/alloc"]
 tls = []
 
 ip-tunnel = ["std", "smoltcp/alloc", "smoltcp/socket-tcp", "smoltcp/socket-tcp-reno"]
-wireguard = ["ip-tunnel"]
+wireguard = ["ip-tunnel", "wireguard-core"]
+wireguard-core = []
+ikev2-core = []
+ikev2 = ["std", "ip-tunnel", "ikev2-core"]
+sstp-core = []
+sstp = ["std", "ip-tunnel", "sstp-core"]
+tailscale = ["std", "ip-tunnel", "wireguard"]
+tailscale-core = ["dep:nextjson"]
+easytier = ["std", "ip-tunnel", "easytier-core"]
+easytier-core = []
+tls-mitm = ["std", "tls"]
 quic = ["std", "tls13-core"]
 tuic = ["quic"]
 hysteria = ["quic"]
@@ -108,9 +131,10 @@ ipnet = { version = "2.12.3", optional = true }
 
 # --- crypto ------------------------------------------------------------------
 getrandom = { version = "0.4.4", features = ["std"], optional = true }
+ring = { version = "0.17.14", optional = true }
 
 # --- networking / system (std only) -----------------------------------------
-bytes = { version = "1", default-features = false }
+bytes = { version = "1", default-features = false, optional = true }
 regex = { version = "1", optional = true }
 # IPv6 wire types require a medium, which in turn requires one socket feature.
 smoltcp = { version = "0.14.0", default-features = false, features = [
@@ -140,7 +164,6 @@ fastun = { version = "0.1.0", default-features = false, features = [
 ], optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
-# Keep historical relay measurements on the same process sampler.
 sysinfo = { version = "0.40.5", default-features = false, features = [
     "system",
 ] }
@@ -169,7 +192,6 @@ jni = { version = "0.22.5", default-features = false, optional = true }
 tracing-android = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]
-# The SRS and protocol interoperability fixtures also run on non-Windows hosts.
 tempfile = "3.27"
 proptest = { version = "1.8.0", default-features = false, features = [
     "std",

@@ -596,6 +596,7 @@ pub enum InboundType {
     Redir,
     Tproxy,
     Tun,
+    Mitm,
 }
 
 impl_config_enum!(InboundType {
@@ -605,7 +606,18 @@ impl_config_enum!(InboundType {
     Redir => "redir",
     Tproxy => "tproxy",
     Tun => "tun",
+    Mitm => "mitm" | "tls-mitm" | "tls_mitm" | "https-mitm" | "ssl-mitm",
 });
+
+impl InboundType {
+    /// Cargo feature required for this inbound type, if any.
+    pub const fn disabled_feature(self) -> Option<&'static str> {
+        match self {
+            Self::Mitm if !cfg!(feature = "tls-mitm") => Some("tls-mitm"),
+            _ => None,
+        }
+    }
+}
 
 /// Outbound protocol types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -626,6 +638,10 @@ pub enum OutboundType {
     Naive,
     Masque,
     ConnectIp,
+    Ikev2,
+    Sstp,
+    Tailscale,
+    Easytier,
     Socks5,
     Socks4,
     Http,
@@ -658,6 +674,10 @@ impl_config_enum!(OutboundType {
     Naive => "naive" | "naiveproxy" | "naive-proxy" | "naive+https",
     Masque => "masque" | "connect-udp",
     ConnectIp => "connect-ip",
+    Ikev2 => "ikev2" | "ike" | "ipsec" | "ipsec-ikev2",
+    Sstp => "sstp",
+    Tailscale => "tailscale" | "ts",
+    Easytier => "easytier" | "et",
     Socks5 => "socks5" | "socks",
     // `socks4a` names the same outbound: the dialect is chosen per target
     // (`version` in the options pins it when a server needs the 4 form).
@@ -695,6 +715,10 @@ impl OutboundType {
         match self {
             OutboundType::Wireguard if !cfg!(feature = "wireguard") => Some("wireguard"),
             OutboundType::ConnectIp if !cfg!(feature = "ip-tunnel") => Some("ip-tunnel"),
+            OutboundType::Ikev2 if !cfg!(feature = "ikev2") => Some("ikev2"),
+            OutboundType::Sstp if !cfg!(feature = "sstp") => Some("sstp"),
+            OutboundType::Tailscale if !cfg!(feature = "tailscale") => Some("tailscale"),
+            OutboundType::Easytier if !cfg!(feature = "easytier") => Some("easytier"),
             OutboundType::Tuic if !cfg!(feature = "tuic") => Some("tuic"),
             OutboundType::Hysteria if !cfg!(feature = "hysteria") => Some("hysteria"),
             OutboundType::Hysteria2 if !cfg!(feature = "hysteria2") => Some("hysteria2"),

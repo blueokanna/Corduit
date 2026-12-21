@@ -12,6 +12,8 @@ use std::os::fd::AsRawFd;
 mod auth;
 mod forward;
 mod http;
+#[cfg(feature = "tls-mitm")]
+mod mitm;
 mod mixed;
 pub(crate) mod sniff;
 mod socks5;
@@ -279,6 +281,23 @@ impl InboundManager {
                         inbound_config.inbound_type
                     );
                     continue;
+                }
+                InboundType::Mitm => {
+                    #[cfg(feature = "tls-mitm")]
+                    {
+                        Box::new(mitm::MitmInbound::new(
+                            inbound_config.clone(),
+                            Arc::clone(router),
+                            Arc::clone(outbound_manager),
+                            Arc::clone(&auth),
+                            Arc::clone(&ready),
+                        ))
+                    }
+                    #[cfg(not(feature = "tls-mitm"))]
+                    {
+                        tracing::warn!("MITM inbound requires the tls-mitm feature");
+                        continue;
+                    }
                 }
             };
             listeners.push(listener);

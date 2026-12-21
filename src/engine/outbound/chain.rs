@@ -24,6 +24,8 @@ pub enum TcpHop<'a> {
     ConnectIp(&'a super::ConnectIpOutbound),
     #[cfg(feature = "wireguard")]
     Wireguard(&'a super::WireguardOutbound),
+    #[cfg(feature = "ikev2")]
+    Ikev2(&'a super::Ikev2Outbound),
 }
 
 pub(super) fn check_members(members: &[String]) -> Result<()> {
@@ -82,6 +84,11 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                             .get(members[1].as_str())
                             .and_then(|next| next.server.as_deref())
                             .is_some_and(|host| super::WireguardOutbound::accepts_hop(node, host)),
+                        #[cfg(feature = "ikev2")]
+                        Ikev2 if index == 0 => by_tag
+                            .get(members[1].as_str())
+                            .and_then(|next| next.server.as_deref())
+                            .is_some_and(|host| super::Ikev2Outbound::accepts_hop(node, host)),
                         _ => false,
                     });
             if !supported {
@@ -215,6 +222,8 @@ pub(super) fn open_cancellable(
         TcpHop::ConnectIp(ip) => (ip.open_hop(&hops[1].1, end, cancel.as_ref())?, None),
         #[cfg(feature = "wireguard")]
         TcpHop::Wireguard(wg) => (wg.open_hop(&hops[1].1, end, cancel.as_ref())?, None),
+        #[cfg(feature = "ikev2")]
+        TcpHop::Ikev2(ip) => (ip.open_hop(&hops[1].1, end, cancel.as_ref())?, None),
         _ => {
             let entry = &hops[0].1;
             let tcp = crate::common::socket::connect_host(&entry.host(), entry.port(), left(end)?)?;
@@ -246,6 +255,8 @@ pub(super) fn open_cancellable(
             TcpHop::ConnectIp(_) => continue,
             #[cfg(feature = "wireguard")]
             TcpHop::Wireguard(_) => continue,
+            #[cfg(feature = "ikev2")]
+            TcpHop::Ikev2(_) => continue,
             TcpHop::Socks5(socks) => socks.connect_over(&mut io, next)?,
             TcpHop::Socks4a(socks) => socks.connect_over(&mut io, next)?,
             TcpHop::Shadowsocks(ss) => stream = ss.tunnel_over(stream, next, end)?,

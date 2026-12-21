@@ -1,7 +1,12 @@
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
 use super::WireGuardError;
+#[cfg(feature = "std")]
+use super::crypto::SystemRandom;
 use super::crypto::{
-    CONSTRUCTION, IDENTIFIER, LABEL_MAC1, aead_decrypt, aead_encrypt, dh, hash, kdf1, kdf2, kdf3,
-    mac, timestamp,
+    CONSTRUCTION, IDENTIFIER, LABEL_MAC1, RandomSource, aead_decrypt, aead_encrypt, dh, hash, kdf1,
+    kdf2, kdf3, mac,
 };
 use crate::crypto::util::ct_eq;
 
@@ -53,25 +58,32 @@ pub struct HandshakeState {
     pub remote_index: Option<u32>,
 }
 
+fn nonzero_index(bytes: [u8; 4]) -> u32 {
+    let index = u32::from_le_bytes(bytes);
+    if index == 0 { 1 } else { index }
+}
+
 impl HandshakeState {
-    pub fn new_initiator(
+    /// Construct an initiator with caller-provided entropy.
+    pub fn new_initiator_with_rng<R: RandomSource>(
         static_private: [u8; 32],
         static_public: [u8; 32],
         remote_static: [u8; 32],
         preshared_key: Option<[u8; 32]>,
-    ) -> Self {
+        random: &mut R,
+    ) -> Result<Self, WireGuardError> {
         let initial_hash = hash(CONSTRUCTION);
         let chaining_key = initial_hash;
         let hash_val = hash(&[&initial_hash[..], IDENTIFIER].concat());
         let hash_val = hash(&[&hash_val[..], &remote_static[..]].concat());
 
-        let (ephemeral_private, ephemeral_public) = super::crypto::generate_keypair();
+        let (ephemeral_private, ephemeral_public) = super::crypto::generate_keypair_with(random)?;
 
         let mut local_index_bytes = [0u8; 4];
-        getrandom::fill(&mut local_index_bytes).expect("Failed to generate random index");
-        let local_index = u32::from_le_bytes(local_index_bytes);
+        random.fill_bytes(&mut local_index_bytes)?;
+        let local_index = nonzero_index(local_index_bytes);
 
-        Self {
+        Ok(Self {
             hash: hash_val,
             chaining_key,
             ephemeral_private,
@@ -83,26 +95,28 @@ impl HandshakeState {
             preshared_key,
             local_index,
             remote_index: None,
-        }
+        })
     }
 
-    pub fn new_responder(
+    /// Construct a responder with caller-provided entropy.
+    pub fn new_responder_with_rng<R: RandomSource>(
         static_private: [u8; 32],
         static_public: [u8; 32],
         preshared_key: Option<[u8; 32]>,
-    ) -> Self {
+        random: &mut R,
+    ) -> Result<Self, WireGuardError> {
         let initial_hash = hash(CONSTRUCTION);
         let chaining_key = initial_hash;
         let hash_val = hash(&[&initial_hash[..], IDENTIFIER].concat());
         let hash_val = hash(&[&hash_val[..], &static_public[..]].concat());
 
-        let (ephemeral_private, ephemeral_public) = super::crypto::generate_keypair();
+        let (ephemeral_private, ephemeral_public) = super::crypto::generate_keypair_with(random)?;
 
         let mut local_index_bytes = [0u8; 4];
-        getrandom::fill(&mut local_index_bytes).expect("Failed to generate random index");
-        let local_index = u32::from_le_bytes(local_index_bytes);
+        random.fill_bytes(&mut local_index_bytes)?;
+        let local_index = nonzero_index(local_index_bytes);
 
-        Self {
+        Ok(Self {
             hash: hash_val,
             chaining_key,
             ephemeral_private,
@@ -114,7 +128,42 @@ impl HandshakeState {
             preshared_key,
             local_index,
             remote_index: None,
-        }
+        })
+    }
+
+    #[cfg(any(feature = "std", test))]
+    /// Construct an initiator with the desktop system entropy source.
+    pub fn new_initiator(
+        static_private: [u8; 32],
+        static_public: [u8; 32],
+        remote_static: [u8; 32],
+        preshared_key: Option<[u8; 32]>,
+    ) -> Result<Self, WireGuardError> {
+        #[cfg(feature = "std")]
+        let mut random = SystemRandom;
+        #[cfg(all(test, not(feature = "std")))]
+        let mut random = super::crypto::SystemRandom;
+        Self::new_initiator_with_rng(
+            static_private,
+            static_public,
+            remote_static,
+            preshared_key,
+            &mut random,
+        )
+    }
+
+    #[cfg(any(feature = "std", test))]
+    /// Construct a responder with the desktop system entropy source.
+    pub fn new_responder(
+        static_private: [u8; 32],
+        static_public: [u8; 32],
+        preshared_key: Option<[u8; 32]>,
+    ) -> Result<Self, WireGuardError> {
+        #[cfg(feature = "std")]
+        let mut random = SystemRandom;
+        #[cfg(all(test, not(feature = "std")))]
+        let mut random = super::crypto::SystemRandom;
+        Self::new_responder_with_rng(static_private, static_public, preshared_key, &mut random)
     }
 
     fn mix_hash(&mut self, data: &[u8]) {
@@ -132,7 +181,20 @@ impl HandshakeState {
         key
     }
 
-    pub fn create_initiation(&mut self) -> Result<HandshakeInitiation, WireGuardError> {
+    pub fn create_initiation(
+        &mut self,
+        timestamp: [u8; 12],
+    ) -> Result<HandshakeInitiation, WireGuardError> {
+        let mut next = self.clone();
+        let initiation = next.create_initiation_inner(timestamp)?;
+        *self = next;
+        Ok(initiation)
+    }
+
+    fn create_initiation_inner(
+        &mut self,
+        timestamp: [u8; 12],
+    ) -> Result<HandshakeInitiation, WireGuardError> {
         let ephemeral_public = self.ephemeral_public;
         self.mix_hash(&ephemeral_public);
 
@@ -142,15 +204,14 @@ impl HandshakeState {
         let (ck, key) = kdf2(&self.chaining_key, &dh_result);
         self.chaining_key = ck;
 
-        let encrypted_static = aead_encrypt(&key, 0, &self.static_public, &self.hash);
+        let encrypted_static = aead_encrypt(&key, 0, &self.static_public, &self.hash)?;
         self.mix_hash(&encrypted_static);
 
         let dh_result2 = dh(&self.static_private, &self.remote_static)?;
         let (ck2, key2) = kdf2(&self.chaining_key, &dh_result2);
         self.chaining_key = ck2;
 
-        let ts = timestamp();
-        let encrypted_timestamp = aead_encrypt(&key2, 0, &ts, &self.hash);
+        let encrypted_timestamp = aead_encrypt(&key2, 0, &timestamp, &self.hash)?;
         self.mix_hash(&encrypted_timestamp);
 
         let mut msg_for_mac = Vec::with_capacity(116);
@@ -162,7 +223,7 @@ impl HandshakeState {
         msg_for_mac.extend_from_slice(&encrypted_timestamp);
 
         let mac1_key = hash(&[LABEL_MAC1, &self.remote_static[..]].concat());
-        let mac1 = mac(&mac1_key, &msg_for_mac);
+        let mac1 = mac(&mac1_key, &msg_for_mac)?;
 
         let mac2 = [0u8; 16];
 
@@ -193,7 +254,7 @@ impl HandshakeState {
         }
 
         let mac1_key = hash(&[LABEL_MAC1, &self.static_public[..]].concat());
-        if !ct_eq(&mac(&mac1_key, &response.to_bytes()[..60]), &response.mac1) {
+        if !ct_eq(&mac(&mac1_key, &response.to_bytes()[..60])?, &response.mac1) {
             return Err(WireGuardError::Handshake("Invalid MAC1".into()));
         }
         // Delayed or invalid responses must leave the current flight usable.
@@ -247,6 +308,16 @@ impl HandshakeState {
         &mut self,
         init: &HandshakeInitiation,
     ) -> Result<[u8; 32], WireGuardError> {
+        let mut next = self.clone();
+        let remote_static = next.process_initiation_inner(init)?;
+        *self = next;
+        Ok(remote_static)
+    }
+
+    fn process_initiation_inner(
+        &mut self,
+        init: &HandshakeInitiation,
+    ) -> Result<[u8; 32], WireGuardError> {
         let mac1_key = hash(&[LABEL_MAC1, &self.static_public[..]].concat());
 
         let mut msg_for_mac = Vec::with_capacity(116);
@@ -257,7 +328,7 @@ impl HandshakeState {
         msg_for_mac.extend_from_slice(&init.encrypted_static);
         msg_for_mac.extend_from_slice(&init.encrypted_timestamp);
 
-        let expected_mac1 = mac(&mac1_key, &msg_for_mac);
+        let expected_mac1 = mac(&mac1_key, &msg_for_mac)?;
         if !ct_eq(&expected_mac1, &init.mac1) {
             return Err(WireGuardError::Handshake("Invalid MAC1".to_string()));
         }
@@ -292,8 +363,13 @@ impl HandshakeState {
         let (ck2, key2) = kdf2(&self.chaining_key, &dh_result2);
         self.chaining_key = ck2;
 
-        let _decrypted_timestamp = aead_decrypt(&key2, 0, &init.encrypted_timestamp, &self.hash)
+        let decrypted_timestamp = aead_decrypt(&key2, 0, &init.encrypted_timestamp, &self.hash)
             .ok_or_else(|| WireGuardError::Handshake("Failed to decrypt timestamp".to_string()))?;
+        if decrypted_timestamp.len() != 12 {
+            return Err(WireGuardError::Handshake(
+                "Invalid timestamp length".to_string(),
+            ));
+        }
 
         self.mix_hash(&init.encrypted_timestamp);
 
@@ -301,6 +377,15 @@ impl HandshakeState {
     }
 
     pub fn create_response(
+        &mut self,
+    ) -> Result<(HandshakeResponse, TransportKeys), WireGuardError> {
+        let mut next = self.clone();
+        let response = next.create_response_inner()?;
+        *self = next;
+        Ok(response)
+    }
+
+    fn create_response_inner(
         &mut self,
     ) -> Result<(HandshakeResponse, TransportKeys), WireGuardError> {
         let remote_ephemeral = self
@@ -323,7 +408,7 @@ impl HandshakeState {
         let psk = self.preshared_key.unwrap_or([0u8; 32]);
         let key = self.mix_key_and_hash(&psk);
 
-        let encrypted_nothing = aead_encrypt(&key, 0, &[], &self.hash);
+        let encrypted_nothing = aead_encrypt(&key, 0, &[], &self.hash)?;
         self.mix_hash(&encrypted_nothing);
 
         let mut msg_for_mac = Vec::with_capacity(92);
@@ -335,7 +420,7 @@ impl HandshakeState {
         msg_for_mac.extend_from_slice(&encrypted_nothing);
 
         let mac1_key = hash(&[LABEL_MAC1, &self.remote_static[..]].concat());
-        let mac1 = mac(&mac1_key, &msg_for_mac);
+        let mac1 = mac(&mac1_key, &msg_for_mac)?;
 
         let mac2 = [0u8; 16];
 
@@ -474,22 +559,26 @@ impl HandshakeResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::super::crypto::generate_keypair;
+    use super::super::crypto::{generate_keypair, timestamp_from_unix};
     use super::*;
 
     #[test]
     fn test_handshake_roundtrip() {
-        let (initiator_priv, initiator_pub) = generate_keypair();
-        let (responder_priv, responder_pub) = generate_keypair();
+        let (initiator_priv, initiator_pub) = generate_keypair().unwrap();
+        let (responder_priv, responder_pub) = generate_keypair().unwrap();
 
         let mut initiator =
-            HandshakeState::new_initiator(initiator_priv, initiator_pub, responder_pub, None);
+            HandshakeState::new_initiator(initiator_priv, initiator_pub, responder_pub, None)
+                .unwrap();
 
-        let init_msg = initiator.create_initiation().unwrap();
+        let init_msg = initiator
+            .create_initiation(timestamp_from_unix(1, 0).unwrap())
+            .unwrap();
         let init_bytes = init_msg.to_bytes();
         let init_parsed = HandshakeInitiation::from_bytes(&init_bytes).unwrap();
 
-        let mut responder = HandshakeState::new_responder(responder_priv, responder_pub, None);
+        let mut responder =
+            HandshakeState::new_responder(responder_priv, responder_pub, None).unwrap();
 
         let remote_static = responder.process_initiation(&init_parsed).unwrap();
         assert_eq!(remote_static, initiator_pub);
@@ -503,7 +592,7 @@ mod tests {
         assert!(initiator.consume_response(&invalid).is_err());
         invalid.encrypted_nothing[0] ^= 1;
         let key = hash(&[LABEL_MAC1, &initiator_pub[..]].concat());
-        invalid.mac1 = mac(&key, &invalid.to_bytes()[..60]);
+        invalid.mac1 = mac(&key, &invalid.to_bytes()[..60]).unwrap();
         assert!(initiator.consume_response(&invalid).is_err());
         assert!(HandshakeResponse::from_bytes(&[resp_bytes.as_slice(), &[0]].concat()).is_err());
 
@@ -515,16 +604,20 @@ mod tests {
 
     #[test]
     fn test_handshake_with_psk() {
-        let (initiator_priv, initiator_pub) = generate_keypair();
-        let (responder_priv, responder_pub) = generate_keypair();
+        let (initiator_priv, initiator_pub) = generate_keypair().unwrap();
+        let (responder_priv, responder_pub) = generate_keypair().unwrap();
         let psk = [42u8; 32];
 
         let mut initiator =
-            HandshakeState::new_initiator(initiator_priv, initiator_pub, responder_pub, Some(psk));
+            HandshakeState::new_initiator(initiator_priv, initiator_pub, responder_pub, Some(psk))
+                .unwrap();
 
-        let init_msg = initiator.create_initiation().unwrap();
+        let init_msg = initiator
+            .create_initiation(timestamp_from_unix(1, 0).unwrap())
+            .unwrap();
 
-        let mut responder = HandshakeState::new_responder(responder_priv, responder_pub, Some(psk));
+        let mut responder =
+            HandshakeState::new_responder(responder_priv, responder_pub, Some(psk)).unwrap();
 
         responder.process_initiation(&init_msg).unwrap();
         let (resp_msg, responder_keys) = responder.create_response().unwrap();

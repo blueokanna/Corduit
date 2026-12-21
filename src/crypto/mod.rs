@@ -66,6 +66,8 @@
 pub mod aead;
 pub mod checksum;
 pub mod codec;
+/// DES single-block cipher for MS-CHAPv2 interoperability only.
+pub mod des;
 pub mod dh;
 pub mod digest;
 pub mod hash;

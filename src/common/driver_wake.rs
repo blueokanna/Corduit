@@ -96,7 +96,13 @@ impl DriverWake {
         self.wait_socket(&socket2::SockRef::from(source.0.as_ref()), delay)
     }
 
-    #[cfg(any(test, feature = "quic", feature = "wireguard"))]
+    #[cfg(any(
+        test,
+        feature = "quic",
+        feature = "wireguard",
+        feature = "ikev2",
+        feature = "tailscale"
+    ))]
     pub(crate) fn readable(&self, transport: &UdpSocket, delay: Duration) -> io::Result<bool> {
         #[cfg(any(unix, windows))]
         if self.socket.is_some() {
@@ -108,6 +114,51 @@ impl DriverWake {
             Ok(true)
         }
     }
+
+    /// Wait until either the UDP transport or an optional raw protocol socket
+    /// is readable. Returns `(udp_ready, raw_ready)`.
+    #[cfg(feature = "ikev2")]
+    pub(crate) fn readable_pair(
+        &self,
+        transport: &UdpSocket,
+        raw: Option<&socket2::Socket>,
+        delay: Duration,
+    ) -> io::Result<(bool, bool)> {
+        #[cfg(any(unix, windows))]
+        {
+            let Some(raw) = raw else {
+                return self.readable(transport, delay).map(|ready| (ready, false));
+            };
+            let mut set = super::readiness::PollSet::default();
+            let udp_index = set.watch(transport, READ);
+            let raw_index = set.watch(raw, READ);
+            let signal_index = self
+                .socket
+                .as_ref()
+                .and_then(|signal| set.watch(signal, READ));
+            match set.poll(delay) {
+                Ok(()) => {}
+                Err(err) if transient(&err) => return Ok((false, false)),
+                Err(err) => return Err(err),
+            }
+            if let Some(index) = signal_index
+                && set.ready(Some(index)).read
+                && let Some(signal) = &self.socket
+            {
+                let _ = signal.recv(&mut [0]);
+            }
+            self.armed.store(false, Ordering::Release);
+            Ok((
+                udp_index.is_some_and(|index| set.ready(Some(index)).read),
+                raw_index.is_some_and(|index| set.ready(Some(index)).read),
+            ))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = raw;
+            self.readable(transport, delay).map(|ready| (ready, false))
+        }
+    }
 }
 
 pub(crate) fn transient(err: &io::Error) -> bool {
@@ -117,7 +168,13 @@ pub(crate) fn transient(err: &io::Error) -> bool {
     )
 }
 
-#[cfg(any(test, feature = "quic", feature = "wireguard"))]
+#[cfg(any(
+    test,
+    feature = "quic",
+    feature = "wireguard",
+    feature = "ikev2",
+    feature = "tailscale"
+))]
 pub(crate) fn queued(socket: &UdpSocket) -> io::Result<bool> {
     #[cfg(any(unix, windows))]
     match wait([socket], [READ], Duration::ZERO) {

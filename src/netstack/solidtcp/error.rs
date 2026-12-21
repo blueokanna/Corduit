@@ -1,16 +1,21 @@
 //! Error types for Corduit SolidTCP stack
 
-use std::io;
+use alloc::string::String;
 use thiserror::Error;
 
 /// Result type alias for SolidTCP operations
-pub type Result<T> = std::result::Result<T, SolidTcpError>;
+pub type Result<T> = core::result::Result<T, SolidTcpError>;
 
 /// Main error type for the SolidTCP stack
 #[derive(Error, Debug)]
 pub enum SolidTcpError {
     #[error("I/O error: {0}")]
-    Io(#[from] io::Error),
+    #[cfg(feature = "std")]
+    Io(#[from] std::io::Error),
+
+    #[cfg(not(feature = "std"))]
+    #[error("I/O error")]
+    Io,
 
     #[error("Invalid packet: {0}")]
     InvalidPacket(String),

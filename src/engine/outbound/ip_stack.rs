@@ -111,6 +111,8 @@ pub(super) struct Stack {
     next: u16,
     udp: HashMap<(usize, TargetAddr), Association>,
     closing: Vec<(SocketHandle, u16, Instant)>,
+    #[cfg(test)]
+    echo: Option<SocketHandle>,
 }
 
 impl Stack {
@@ -143,6 +145,8 @@ impl Stack {
             next: random::u16() | 0xc000,
             udp: HashMap::new(),
             closing: vec![],
+            #[cfg(test)]
+            echo: None,
         }
     }
 
@@ -240,8 +244,36 @@ impl Stack {
             input: input.into_iter(),
             output: Vec::new(),
         };
-        let changed = self.interface.poll(stamp, &mut dev, &mut self.sockets)
+        #[allow(unused_mut)]
+        let mut changed = self.interface.poll(stamp, &mut dev, &mut self.sockets)
             == PollResult::SocketStateChanged;
+        #[cfg(test)]
+        if let Some(handle) = self.echo {
+            let mut echoed = Vec::new();
+            {
+                let socket = self.sockets.get_mut::<udp::Socket>(handle);
+                while let Ok((bytes, meta)) = socket.recv() {
+                    echoed.push((bytes.to_vec(), meta.endpoint));
+                }
+            }
+            if !echoed.is_empty() {
+                let socket = self.sockets.get_mut::<udp::Socket>(handle);
+                for (bytes, endpoint) in echoed {
+                    let _ = socket.send_slice(&bytes, endpoint);
+                }
+                let mut dev2 = InterfacePort {
+                    mtu: self.mtu,
+                    input: std::iter::empty(),
+                    output: Vec::new(),
+                };
+                if self.interface.poll(stamp, &mut dev2, &mut self.sockets)
+                    == PollResult::SocketStateChanged
+                {
+                    changed = true;
+                }
+                dev.output.extend(dev2.output);
+            }
+        }
         let mut replies = vec![];
         self.udp.retain(|(_, target), flow| {
             if !flow.sink.active() || now.duration_since(flow.active) >= UDP_IDLE {
@@ -302,6 +334,27 @@ impl IpLink {
 
     pub(super) fn active(&self) -> bool {
         !self.stopped.load(Ordering::Acquire) && self.network == generation()
+    }
+
+    /// Bind a UDP echo service on the tunnel address for in-process tests.
+    #[cfg(test)]
+    pub(super) fn enable_udp_echo(&self, port: u16) -> Result<()> {
+        let mut stack = self.stack.lock();
+        let local = stack.local;
+        let buffer = || {
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; 8],
+                vec![0; (stack.mtu * UDP_QUEUE_PACKETS).min(UDP_QUEUE_BYTES)],
+            )
+        };
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        socket
+            .bind(SocketAddr::new(local, port))
+            .map_err(|_| Error::network("IP tunnel UDP echo bind failed"))?;
+        let handle = stack.sockets.add(socket);
+        stack.ports.insert(port);
+        stack.echo = Some(handle);
+        Ok(())
     }
 
     pub(super) fn stop(&self) {

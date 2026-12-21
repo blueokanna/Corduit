@@ -272,6 +272,46 @@ impl ConfigValidator {
                             .to_string(),
                     ));
                 }
+                InboundType::Mitm => {
+                    if let Some(feature) = inbound.inbound_type.disabled_feature() {
+                        return Err(Error::config(format!(
+                            "Inbound '{}' requires the `{feature}` cargo feature, which this build \
+                             disabled; rebuild with `--features {feature}`",
+                            inbound.tag
+                        )));
+                    }
+                    for (key, value) in &inbound.options {
+                        if !matches!(
+                            key.as_str(),
+                            "ca-cert"
+                                | "ca-key"
+                                | "ca-cert-file"
+                                | "ca-key-file"
+                                | "upstream-ca-cert"
+                        ) {
+                            return Err(Error::config(format!(
+                                "Inbound '{}': unknown MITM option '{key}'",
+                                inbound.tag
+                            )));
+                        }
+                        if !value.is_string() {
+                            return Err(Error::config(format!(
+                                "Inbound '{}': MITM option '{key}' must be a string",
+                                inbound.tag
+                            )));
+                        }
+                    }
+                    let has_cert = inbound.options.contains_key("ca-cert")
+                        || inbound.options.contains_key("ca-cert-file");
+                    let has_key = inbound.options.contains_key("ca-key")
+                        || inbound.options.contains_key("ca-key-file");
+                    if has_cert != has_key {
+                        return Err(Error::config(format!(
+                            "Inbound '{}': MITM ca-cert and ca-key must be configured together",
+                            inbound.tag
+                        )));
+                    }
+                }
             }
         }
 
@@ -334,8 +374,17 @@ impl ConfigValidator {
                 | OutboundType::ShadowTls
                 | OutboundType::Masque
                 | OutboundType::ConnectIp
+                | OutboundType::Ikev2
+                | OutboundType::Sstp
+                | OutboundType::Tailscale
+                | OutboundType::Easytier
                 | OutboundType::Naive => {
-                    Self::require_outbound_endpoint(outbound)?;
+                    if outbound.outbound_type != OutboundType::Tailscale
+                        || outbound.server.is_some()
+                        || outbound.port.is_some()
+                    {
+                        Self::require_outbound_endpoint(outbound)?;
+                    }
                     if matches!(
                         outbound.outbound_type,
                         OutboundType::Snell | OutboundType::ShadowsocksR
@@ -354,6 +403,10 @@ impl ConfigValidator {
                             | OutboundType::Snell
                             | OutboundType::ShadowsocksR
                             | OutboundType::Wireguard
+                            | OutboundType::Ikev2
+                            | OutboundType::Sstp
+                            | OutboundType::Tailscale
+                            | OutboundType::Easytier
                             | OutboundType::Hysteria
                             | OutboundType::Tuic
                             | OutboundType::Hysteria2
@@ -806,7 +859,10 @@ mod tests {
                         );
                     }
                 }
-                InboundType::Http | InboundType::Socks5 | InboundType::Mixed => unreachable!(),
+                InboundType::Http
+                | InboundType::Socks5
+                | InboundType::Mixed
+                | InboundType::Mitm => unreachable!(),
             }
         }
     }

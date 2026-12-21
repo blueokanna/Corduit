@@ -135,6 +135,44 @@ fn load_u32_le(src: &[u8], offset: usize) -> u32 {
     ])
 }
 
+/// HSalsa20 core for a 16-byte input (used by XSalsa20 and NaCl box).
+///
+/// The input fills the four state words normally occupied by the nonce and
+/// block counter; after the 20 rounds the output is the four constant words
+/// plus those four input words. This matches NaCl's `crypto_core_hsalsa20`.
+pub fn hsalsa20(key: &[u8; 32], input: &[u8; 16]) -> [u8; 32] {
+    let mut state = [0u32; 16];
+    state[0] = CONSTANTS[0];
+    state[5] = CONSTANTS[1];
+    state[10] = CONSTANTS[2];
+    state[15] = CONSTANTS[3];
+    for (i, word) in state[1..5].iter_mut().enumerate() {
+        *word = load_u32_le(key, i * 4);
+    }
+    for (i, word) in state[11..15].iter_mut().enumerate() {
+        *word = load_u32_le(key, 16 + i * 4);
+    }
+    for (i, word) in state[6..10].iter_mut().enumerate() {
+        *word = load_u32_le(input, i * 4);
+    }
+    let mut x = state;
+    for _ in 0..10 {
+        quarter_round(&mut x, 0, 4, 8, 12);
+        quarter_round(&mut x, 5, 9, 13, 1);
+        quarter_round(&mut x, 10, 14, 2, 6);
+        quarter_round(&mut x, 15, 3, 7, 11);
+        quarter_round(&mut x, 0, 1, 2, 3);
+        quarter_round(&mut x, 5, 6, 7, 4);
+        quarter_round(&mut x, 10, 11, 8, 9);
+        quarter_round(&mut x, 15, 12, 13, 14);
+    }
+    let mut out = [0u8; 32];
+    for (i, &index) in [0usize, 5, 10, 15, 6, 7, 8, 9].iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&x[index].to_le_bytes());
+    }
+    out
+}
+
 /// The Salsa20 quarter-round: rotate counts 7, 9, 13, 18, and the operands
 /// arrive as `(b, c, d, a)` relative to the notation in the specification.
 #[inline]

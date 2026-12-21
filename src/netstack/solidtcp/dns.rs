@@ -15,13 +15,13 @@ use crate::dns::pattern::{
     LOCAL_HOSTNAME_SUFFIXES, any_suffix_matches, normalize_suffix, suffix_matches,
 };
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
+use alloc::borrow::Cow;
+use alloc::collections::{BTreeMap, VecDeque};
 use parking_lot::{Mutex, RwLock};
 use recurse_x::hosts::HostsTable;
 use recurse_x::pattern::DomainPattern;
 use recurse_x::wire::WireBytes;
 use recurse_x::{Rcode, RrClass};
-use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -120,7 +120,7 @@ struct Lease {
 }
 
 struct Leases {
-    names: HashMap<Arc<str>, Ipv4Addr>,
+    names: BTreeMap<Arc<str>, Ipv4Addr>,
     addresses: LruCache<Ipv4Addr, Lease>,
     next: u32,
     unused: u32,
@@ -131,7 +131,7 @@ impl Leases {
     fn new(config: &FakeIpConfig, next: u32) -> Self {
         let unused = config.pool_size.saturating_sub(FIRST_FAKE_IP_OFFSET);
         Self {
-            names: HashMap::new(),
+            names: BTreeMap::new(),
             addresses: LruCache::new(
                 NonZeroUsize::new(unused as usize).unwrap_or(NonZeroUsize::MIN),
             ),

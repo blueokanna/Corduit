@@ -102,6 +102,7 @@ dependencies = [
  "proptest",
  "recurse-x",
  "regex",
+ "ring",
  "rustbinary",
  "smoltcp",
  "socket2",

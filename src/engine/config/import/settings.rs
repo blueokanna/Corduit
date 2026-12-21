@@ -276,8 +276,21 @@ pub(super) fn validate(config: &Config) -> Result<()> {
     let mut binds = HashSet::new();
     for (i, inbound) in config.inbounds.iter().enumerate() {
         let path = format!("inbounds[{i}]");
-        if let Some(key) = inbound.options.keys().next() {
+        if inbound.inbound_type != InboundType::Mitm
+            && let Some(key) = inbound.options.keys().next()
+        {
             return Err(unknown(&path, key));
+        }
+        if inbound.inbound_type == InboundType::Mitm {
+            for (key, value) in &inbound.options {
+                if !matches!(
+                    key.as_str(),
+                    "ca-cert" | "ca-key" | "ca-cert-file" | "ca-key-file" | "upstream-ca-cert"
+                ) || !value.is_string()
+                {
+                    return Err(unknown(&path, key));
+                }
+            }
         }
         let addr = ip(&inbound.listen)
             .ok_or_else(|| invalid(&format!("{path}.listen"), "expected an IP address"))?;
@@ -287,7 +300,7 @@ pub(super) fn validate(config: &Config) -> Result<()> {
             || inbound.port == 0
             || !matches!(
                 inbound.inbound_type,
-                InboundType::Http | InboundType::Socks5 | InboundType::Mixed
+                InboundType::Http | InboundType::Socks5 | InboundType::Mixed | InboundType::Mitm
             )
         {
             return Err(invalid(&path, "unsupported or duplicate listener"));

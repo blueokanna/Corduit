@@ -129,6 +129,9 @@ fn check_endpoint(node: &OutboundConfig, p: &str) -> Result<()> {
         if node.server.is_some() || node.port.is_some() {
             return Err(invalid(p, "unexpected endpoint"));
         }
+    } else if node.outbound_type == Tailscale && node.server.is_none() && node.port.is_none() {
+        // Static WireGuard peers and official/Headscale control planes carry
+        // their endpoint either in `server` or in control/static options.
     } else {
         if node.server.as_deref().is_none_or(|s| {
             s.is_empty() || s.contains(char::is_whitespace) || s.contains(['/', '@', '\0'])
@@ -355,6 +358,69 @@ fn nested(value: &Value, path: &str, allowed: &str) -> Result<()> {
 }
 
 pub(in crate::engine) fn options(node: &OutboundConfig, path: &str) -> Result<()> {
+    let extended = match node.outbound_type {
+        Ikev2 => Some(
+            "auth auth-method method psk preshared-key pre-shared-key preSharedKey shared-secret secret \
+             username user eap-username password eap-password client-cert client-certificate certificate cert \
+             client-key private-key privateKey key ca-cert ca server-ca server-cert root-ca ca-certificate \
+             server-id remote-id remote-identity local-id local-identity identity local-address localAddress \
+             ip ipv6 inner-address mtu nat-t request-internal-ip",
+        ),
+        Sstp => Some(
+            "username user password auth auth-method method ca-cert ca server-ca server-cert root-ca \
+             ca-certificate skip-cert-verify sni server-name servername local-address localAddress ip mtu",
+        ),
+        Tailscale => Some(
+            "auth-key authKey authkey preauth-key preAuthKey control-url controlUrl control-server server-url \
+             serverUrl login-server hostname state state-file stateFile private-key privateKey machine-key machineKey \
+             node-key nodeKey control-key controlKey server-public-key serverPublicKey peer-public-key \
+             peerPublicKey public-key publicKey static-peer endpoint preshared-key presharedKey local-address \
+             localAddress ip ipv6 mtu advertise-exit-node ca-cert ca server-ca server-cert root-ca control-ca \
+             ca-certificate",
+        ),
+        Easytier => Some(
+            "network-name networkName network-secret networkSecret secret peer-id peerId hostname \
+             instance-name local-address localAddress ip ipv4 ipv6 mtu protocol peer server-url control-url \
+             public-server relay-server credential static-peer secure-mode secureMode",
+        ),
+        _ => None,
+    };
+    if let Some(allowed) = extended {
+        let bools = [
+            "nat-t",
+            "request-internal-ip",
+            "skip-cert-verify",
+            "advertise-exit-node",
+            "secure-mode",
+            "secureMode",
+        ];
+        let numbers = ["mtu"];
+        for (key, value) in &node.options {
+            if !allowed.split_ascii_whitespace().any(|k| k == key) {
+                return Err(unknown(path, key));
+            }
+            let ok = if bools.contains(&key.as_str()) {
+                value.is_bool()
+            } else if numbers.contains(&key.as_str()) {
+                value.as_u64().is_some()
+            } else {
+                value.is_string() || value.as_u64().is_some()
+            };
+            if !ok {
+                return Err(invalid(&format!("{path}.{key}"), "invalid protocol option"));
+            }
+        }
+        if node.outbound_type == Sstp
+            && let Some(v) = node.options.get("skip-cert-verify")
+            && v.as_bool() == Some(true)
+        {
+            return Err(invalid(
+                &format!("{path}.skip-cert-verify"),
+                "SSTP requires certificate verification",
+            ));
+        }
+        return Ok(());
+    }
     let allowed = match node.outbound_type {
         Direct | Reject => "",
         Socks5 => "username password",

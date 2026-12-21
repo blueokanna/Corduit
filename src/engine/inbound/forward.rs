@@ -32,6 +32,20 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+#[cfg(feature = "tls-mitm")]
+pub(crate) fn is_hop_by_hop(name: &str) -> bool {
+    HOP_BY_HOP.contains(&name)
+}
+
+/// Framing for a streamed request body (used by the TLS MITM inbound).
+#[cfg(feature = "tls-mitm")]
+#[derive(Clone, Copy)]
+pub(crate) enum StreamRequestFraming {
+    None { had_content_length: bool },
+    Length(u64),
+    Chunked,
+}
+
 /// Upper bound for a single forwarded response body (64 MiB). Prevents a
 /// hostile origin from exhausting memory with an unbounded download.
 const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -147,6 +161,82 @@ pub(crate) fn build_request_head(
 
     out.extend_from_slice(b"\r\n");
     out
+}
+
+/// Build a request head for a streamed body. Unlike [`build_request_head`],
+/// the body length may be unknown (chunked), and the client's original
+/// `Content-Length`/`Transfer-Encoding` are replaced by the requested framing.
+#[cfg(feature = "tls-mitm")]
+pub(crate) fn build_streaming_request_head(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    host: &str,
+    port: u16,
+    framing: StreamRequestFraming,
+) -> Vec<u8> {
+    let mut connection_named: Vec<String> = Vec::new();
+    if let Some(value) = headers.get("connection").and_then(|v| v.to_str().ok()) {
+        for token in value.split(',') {
+            let token = token.trim();
+            if !token.is_empty() {
+                connection_named.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(method.as_str().as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(path.as_bytes());
+    out.extend_from_slice(b" HTTP/1.1\r\n");
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&lower.as_str())
+            || connection_named.contains(&lower)
+            || lower == "host"
+            || lower == "content-length"
+            || lower == "transfer-encoding"
+        {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            out.extend_from_slice(name.as_str().as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"Connection: close\r\nHost: ");
+    if host.contains(':') {
+        out.extend_from_slice(format!("[{host}]").as_bytes());
+    } else {
+        out.extend_from_slice(host.as_bytes());
+    }
+    out.extend_from_slice(format!(":{port}\r\n").as_bytes());
+    match framing {
+        StreamRequestFraming::None { had_content_length } => {
+            if had_content_length {
+                out.extend_from_slice(b"Content-Length: 0\r\n");
+            }
+        }
+        StreamRequestFraming::Length(length) => {
+            out.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
+        }
+        StreamRequestFraming::Chunked => {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// Parse a response head block (status line + headers) accumulated by a
+/// streaming reader.
+#[cfg(feature = "tls-mitm")]
+pub(crate) fn parse_response_head(
+    head: &[u8],
+) -> Result<(StatusCode, HeaderMap, bool, Option<u64>)> {
+    parse_head(head)
 }
 
 /// Read and parse the origin's raw HTTP/1.x response into a courierust
