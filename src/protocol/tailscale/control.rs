@@ -101,7 +101,7 @@ impl ControlEndpoint {
         })
     }
 
-    /// Host[:port] for HTTP/1.1 Host headers and TLS authority.
+    /// `Host[:port]` for HTTP/1.1 `Host` headers and TLS authority.
     pub fn authority(&self) -> String {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)

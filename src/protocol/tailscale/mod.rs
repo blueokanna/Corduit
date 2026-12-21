@@ -1,11 +1,12 @@
 //! Native Tailscale client protocol support.
 //!
-//! * [`key`] 鈥?typed Curve25519 key encodings and helpers.
-//! * [`noise`] 鈥?ts2021 control transport (`Noise_IK_25519_ChaChaPoly_BLAKE2s`).
-//! * [`map`] 鈥?network map (MapResponse) state and streaming frame decoder.
-//! * [`box`] 鈥?NaCl `crypto_box` used by DERP relay framing.
-//! * [`control`] 鈥?control plane HTTP upgrade, `/key`, register and map calls.
-//! * [`derp`] 鈥?DERP relay client for NAT-restricted peers.
+//! * [`key`] provides typed Curve25519 key encodings and helpers.
+//! * [`map`] tracks network map (MapResponse) state and decodes streaming frames.
+//! * [`nacl_box`] implements the NaCl `crypto_box` used by DERP.
+//!
+//! The `tailscale` feature adds the `noise` transport adapter for ts2021,
+//! the `control` client for HTTP upgrade, key discovery, registration and map
+//! requests, and the `derp` relay client for NAT-restricted peers.
 
 #[cfg(feature = "tailscale")]
 pub mod control;
