@@ -691,6 +691,10 @@ impl_config_enum!(OutboundType {
 });
 
 impl OutboundType {
+    pub(super) const fn validates_own_endpoint(self) -> bool {
+        matches!(self, Self::Tailscale | Self::Easytier)
+    }
+
     /// Whether this is a policy *over* outbounds rather than a way out of the
     /// machine.
     ///

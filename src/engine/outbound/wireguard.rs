@@ -409,8 +409,8 @@ impl Link {
                 if packet.len() > mtu {
                     return Err(Error::protocol("WireGuard IP packet exceeds MTU"));
                 }
-                packet.resize(packet.len().next_multiple_of(16).min(mtu), 0);
-                socket.send(&tunnel.encrypt_packet(packet).map_err(protocol)?)?;
+                tunnel.encrypt_packet_in_place(packet).map_err(protocol)?;
+                socket.send(packet)?;
             }
             for reply in deliveries {
                 if !self.active() {

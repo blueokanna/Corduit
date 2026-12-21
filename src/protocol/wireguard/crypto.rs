@@ -57,6 +57,13 @@ pub fn hash(data: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
+pub fn hash2(first: &[u8], second: &[u8]) -> [u8; 32] {
+    let mut hasher = Blake2s::new();
+    hasher.update(first);
+    hasher.update(second);
+    hasher.finalize()
+}
+
 pub fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     // Noise HKDF uses HMAC. WireGuard's MAC1 uses keyed BLAKE2s below.
     let mut tag = [0; 32];
@@ -82,8 +89,9 @@ pub fn kdf1(key: &[u8], input: &[u8]) -> [u8; 32] {
 pub fn kdf2(key: &[u8], input: &[u8]) -> ([u8; 32], [u8; 32]) {
     let prk = hmac(key, input);
     let t0 = hmac(&prk, &[0x01]);
-    let mut t1_input = t0.to_vec();
-    t1_input.push(0x02);
+    let mut t1_input = [0u8; 33];
+    t1_input[..32].copy_from_slice(&t0);
+    t1_input[32] = 0x02;
     let t1 = hmac(&prk, &t1_input);
     (t0, t1)
 }
@@ -91,11 +99,13 @@ pub fn kdf2(key: &[u8], input: &[u8]) -> ([u8; 32], [u8; 32]) {
 pub fn kdf3(key: &[u8], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
     let prk = hmac(key, input);
     let t0 = hmac(&prk, &[0x01]);
-    let mut t1_input = t0.to_vec();
-    t1_input.push(0x02);
+    let mut t1_input = [0u8; 33];
+    t1_input[..32].copy_from_slice(&t0);
+    t1_input[32] = 0x02;
     let t1 = hmac(&prk, &t1_input);
-    let mut t2_input = t1.to_vec();
-    t2_input.push(0x03);
+    let mut t2_input = [0u8; 33];
+    t2_input[..32].copy_from_slice(&t1);
+    t2_input[32] = 0x03;
     let t2 = hmac(&prk, &t2_input);
     (t0, t1, t2)
 }

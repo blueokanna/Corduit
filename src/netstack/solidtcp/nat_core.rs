@@ -114,12 +114,16 @@ impl NatTable {
     }
 
     pub fn with_config(config: NatConfig) -> Self {
-        let _ = config.validate();
-        Self {
+        Self::try_with_config(config).expect("invalid NAT configuration")
+    }
+
+    pub fn try_with_config(config: NatConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
             next_port: config.port_start,
             records: Vec::new(),
             config,
-        }
+        })
     }
 
     pub fn config(&self) -> &NatConfig {
@@ -330,5 +334,12 @@ mod tests {
         let error = table.insert_udp(addr(1002), addr(53), None, 0).unwrap_err();
         assert!(matches!(error, SolidTcpError::NatTableFull(2)));
         assert!(table.get_tcp(addr(1000), addr(443)).is_some());
+    }
+
+    #[test]
+    fn invalid_configuration_is_rejected_by_constructor() {
+        let mut config = config();
+        config.port_end = config.port_start;
+        assert!(NatTable::try_with_config(config).is_err());
     }
 }

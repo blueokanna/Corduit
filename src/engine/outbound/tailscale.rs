@@ -16,8 +16,9 @@ use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
 use crate::protocol::tailscale::control::{self, ControlConnection, ControlEndpoint};
 use crate::protocol::tailscale::derp::{DerpClient, DerpEvent};
+use crate::protocol::tailscale::disco;
 use crate::protocol::tailscale::key;
-use crate::protocol::tailscale::map::{IpPrefix, Netmap, Peer};
+use crate::protocol::tailscale::map::{Netmap, Peer};
 use crate::protocol::wireguard::{
     HandshakeFlight, HandshakeInitiation, HandshakeState, WireGuardTunnel, WireguardSession,
 };
@@ -576,10 +577,25 @@ impl ControlOutbound {
             .local_addr()
             .map_err(|e| Error::network(format!("Tailscale UDP address: {e}")))?
             .port();
-        let mut endpoints = Vec::new();
-        if let Some(ip) = local_interface_ip(&self.endpoint) {
-            endpoints.push(SocketAddr::new(ip, local_port));
+        let local_port_v6 = udp_v6
+            .as_ref()
+            .and_then(|socket| socket.local_addr().ok())
+            .map(|addr| addr.port());
+        let endpoints: Vec<SocketAddr> = local_interface_ips(&self.endpoint)
+            .into_iter()
+            .filter_map(|ip| {
+                let port = if ip.is_ipv4() {
+                    Some(local_port)
+                } else {
+                    local_port_v6
+                }?;
+                Some(SocketAddr::new(ip, port))
+            })
+            .collect();
+        if endpoints.is_empty() {
+            tracing::debug!("Tailscale control endpoint has no local interface address");
         }
+        let local_endpoints = endpoints.clone();
         let runtime = Arc::new(Runtime::new(network));
         let control_config = ControlThreadConfig {
             endpoint: self.endpoint.clone(),
@@ -669,6 +685,9 @@ impl ControlOutbound {
         let driver_keys = DriverKeys {
             node_private: self.node_private,
             node_public: self.node_public,
+            disco_private: self.disco_private,
+            disco_public: key::public_from_private(&self.disco_private),
+            local_endpoints,
             extra_roots: self.extra_roots.clone(),
             mtu: self.mtu,
         };
@@ -700,14 +719,33 @@ impl ControlOutbound {
     }
 }
 
-fn local_interface_ip(endpoint: &ControlEndpoint) -> Option<IpAddr> {
+fn local_interface_ips(endpoint: &ControlEndpoint) -> Vec<IpAddr> {
     let timeout = Duration::from_secs(2);
-    let addrs = crate::common::socket::resolve_host(&endpoint.host, endpoint.port, timeout).ok()?;
-    let target = addrs.into_iter().find(|addr| addr.is_ipv4())?;
-    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    probe.connect(target).ok()?;
-    let local = probe.local_addr().ok()?.ip();
-    Some(local)
+    let Ok(addrs) = crate::common::socket::resolve_host(&endpoint.host, endpoint.port, timeout)
+    else {
+        return Vec::new();
+    };
+    let mut local = Vec::new();
+    for target in addrs {
+        let probe = if target.is_ipv4() {
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let Ok(probe) = probe else {
+            continue;
+        };
+        if probe.connect(target).is_err() {
+            continue;
+        }
+        let Ok(ip) = probe.local_addr().map(|addr| addr.ip()) else {
+            continue;
+        };
+        if !ip.is_unspecified() && !local.contains(&ip) {
+            local.push(ip);
+        }
+    }
+    local
 }
 
 struct Runtime {
@@ -930,6 +968,9 @@ impl ControlLink {
 struct DriverKeys {
     node_private: [u8; 32],
     node_public: [u8; 32],
+    disco_private: [u8; 32],
+    disco_public: [u8; 32],
+    local_endpoints: Vec<SocketAddr>,
     extra_roots: Vec<Vec<u8>>,
     mtu: usize,
 }
@@ -948,6 +989,8 @@ struct PeerState {
     previous: Option<Arc<WireguardSession>>,
     handshake_via_derp: bool,
     handshake_target: Option<SocketAddr>,
+    disco_shared: Option<[u8; 32]>,
+    next_disco: Instant,
 }
 
 struct DerpConn {
@@ -962,7 +1005,9 @@ struct DataDriver {
     udp: UdpSocket,
     keys: DriverKeys,
     peers: HashMap<[u8; 32], PeerState>,
-    routes: Vec<(IpPrefix, [u8; 32])>,
+    session_indices: HashMap<u32, [u8; 32]>,
+    handshake_indices: HashMap<u32, [u8; 32]>,
+    route_index: HashMap<[u8; 18], [u8; 32]>,
     seen_generation: Option<u64>,
     derp: Option<DerpConn>,
     derp_failed_at: Option<Instant>,
@@ -971,6 +1016,7 @@ struct DataDriver {
     incoming_v6: Vec<Vec<u8>>,
     incoming_v4_bytes: usize,
     incoming_v6_bytes: usize,
+    work_keys: Vec<[u8; 32]>,
 }
 
 fn direct_endpoints(peer: &Peer) -> Vec<SocketAddr> {
@@ -1004,7 +1050,9 @@ impl DataDriver {
             udp_v6,
             keys,
             peers: HashMap::new(),
-            routes: Vec::new(),
+            session_indices: HashMap::new(),
+            handshake_indices: HashMap::new(),
+            route_index: HashMap::new(),
             seen_generation: None,
             derp: None,
             derp_failed_at: None,
@@ -1012,6 +1060,7 @@ impl DataDriver {
             incoming_v6: Vec::new(),
             incoming_v4_bytes: 0,
             incoming_v6_bytes: 0,
+            work_keys: Vec::new(),
         }
     }
 
@@ -1032,8 +1081,7 @@ impl DataDriver {
             self.service_timers();
             match self.udp.recv_from(&mut buf) {
                 Ok((n, src)) => {
-                    let packet = buf[..n].to_vec();
-                    self.handle_datagram(&packet, Some(src), None);
+                    self.handle_datagram(&buf[..n], Some(src), None);
                 }
                 Err(e) if transient(&e) => {}
                 Err(e) => return Err(Error::network(format!("Tailscale UDP read: {e}"))),
@@ -1041,8 +1089,7 @@ impl DataDriver {
             if let Some(udp_v6) = &self.udp_v6 {
                 match udp_v6.recv_from(&mut buf) {
                     Ok((n, src)) => {
-                        let packet = buf[..n].to_vec();
-                        self.handle_datagram(&packet, Some(src), None);
+                        self.handle_datagram(&buf[..n], Some(src), None);
                     }
                     Err(e) if transient(&e) => {}
                     Err(e) => return Err(Error::network(format!("Tailscale IPv6 UDP read: {e}"))),
@@ -1060,6 +1107,7 @@ impl DataDriver {
         }
         self.seen_generation = Some(generation);
         let netmap = self.runtime.netmap.lock().clone();
+        self.route_index.clear();
         let mut routes = Vec::new();
         for peer in netmap.peers.values() {
             for prefix in &peer.allowed_ips {
@@ -1073,7 +1121,11 @@ impl DataDriver {
                 .cmp(&left.0.bits)
                 .then_with(|| left.1.cmp(&right.1))
         });
-        self.routes = routes;
+        for (prefix, key) in routes {
+            self.route_index
+                .entry(route_key(prefix.addr, prefix.bits))
+                .or_insert(key);
+        }
         let live: HashMap<[u8; 32], Peer> = netmap
             .peers
             .values()
@@ -1082,8 +1134,16 @@ impl DataDriver {
         self.peers.retain(|key, _| live.contains_key(key));
         for (key, peer) in live {
             let endpoints = direct_endpoints(&peer);
+            let disco_shared = peer.disco_key.and_then(|disco_key| {
+                crate::protocol::tailscale::nacl_box::beforenm(&self.keys.disco_private, &disco_key)
+                    .ok()
+            });
             match self.peers.get_mut(&key) {
                 Some(state) => {
+                    if state.info.disco_key != peer.disco_key {
+                        state.disco_shared = disco_shared;
+                        state.next_disco = Instant::now();
+                    }
                     state.info = peer;
                     state.direct = endpoints.first().copied();
                     if state.direct.is_none() {
@@ -1114,9 +1174,26 @@ impl DataDriver {
                             previous: None,
                             handshake_via_derp: false,
                             handshake_target: direct,
+                            disco_shared,
+                            next_disco: Instant::now(),
                         },
                     );
                 }
+            }
+        }
+        self.session_indices.clear();
+        self.handshake_indices.clear();
+        for (key, peer) in &self.peers {
+            if let Some(session) = &peer.tunnel.session {
+                self.session_indices
+                    .insert(session.transport_keys.send_index, *key);
+            }
+            if let Some(previous) = &peer.previous {
+                self.session_indices
+                    .insert(previous.transport_keys.send_index, *key);
+            }
+            if let Some(handshake) = &peer.tunnel.handshake_state {
+                self.handshake_indices.insert(handshake.local_index, *key);
             }
         }
         if let Some(home) = netmap.home_region()
@@ -1172,16 +1249,21 @@ impl DataDriver {
             let Some(dst) = destination_ip(&packet) else {
                 continue;
             };
-            let Some(key) = self
-                .routes
-                .iter()
-                .find(|(prefix, _)| prefix.contains(dst))
-                .map(|(_, key)| *key)
-            else {
+            let Some(key) = self.route_for(dst) else {
                 continue;
             };
             self.send_ip_packet(&key, packet);
         }
+    }
+
+    fn route_for(&self, address: IpAddr) -> Option<[u8; 32]> {
+        let max = if address.is_ipv4() { 32u8 } else { 128u8 };
+        for bits in (0..=max).rev() {
+            if let Some(key) = self.route_index.get(&route_key(address, bits)) {
+                return Some(*key);
+            }
+        }
+        None
     }
 
     fn send_ip_packet(&mut self, key: &[u8; 32], packet: Vec<u8>) {
@@ -1202,7 +1284,8 @@ impl DataDriver {
                 peer.tunnel.session = None;
             }
             if let Some(session) = session {
-                if let Ok(encrypted) = session.encrypt_packet(&packet) {
+                let mut encrypted = packet;
+                if session.encrypt_packet_in_place(&mut encrypted).is_ok() {
                     action = Some((peer.use_derp, peer.direct, encrypted));
                 }
                 if session.needs_rekey()
@@ -1280,7 +1363,39 @@ impl DataDriver {
             peer.handshake_target = target.or(peer.direct);
             (peer.use_derp, target.or(peer.direct), message)
         };
+        if let Some(index) = self
+            .peers
+            .get(key)
+            .and_then(|peer| peer.tunnel.handshake_state.as_ref())
+            .map(|state| state.local_index)
+        {
+            self.handshake_indices.retain(|_, value| value != key);
+            self.handshake_indices.insert(index, *key);
+        }
+        if message.0 {
+            self.send_call_me_maybe(key);
+        }
         self.send_message(key, message.0, message.1, &message.2);
+    }
+
+    fn send_call_me_maybe(&mut self, key: &[u8; 32]) {
+        let Some((shared, endpoints)) = self.peers.get(key).and_then(|peer| {
+            peer.disco_shared.zip(
+                (!self.keys.local_endpoints.is_empty()).then(|| self.keys.local_endpoints.clone()),
+            )
+        }) else {
+            return;
+        };
+        let Ok(packet) =
+            disco::seal_call_me_maybe_precomputed(&shared, &self.keys.disco_public, &endpoints)
+        else {
+            return;
+        };
+        if self.ensure_derp()
+            && let Some(conn) = self.derp.as_mut()
+        {
+            let _ = conn.client.send_packet(key, &packet);
+        }
     }
 
     fn ensure_derp(&mut self) -> bool {
@@ -1379,9 +1494,9 @@ impl DataDriver {
             };
             let pending = std::mem::take(&mut peer.pending);
             peer.pending_bytes = 0;
-            for packet in pending {
-                if let Ok(bytes) = session.encrypt_packet(&packet) {
-                    encrypted.push(bytes);
+            for mut packet in pending {
+                if session.encrypt_packet_in_place(&mut packet).is_ok() {
+                    encrypted.push(packet);
                 }
             }
         }
@@ -1435,6 +1550,10 @@ impl DataDriver {
         src: Option<SocketAddr>,
         derp_source: Option<[u8; 32]>,
     ) {
+        if disco::looks_like(data) {
+            self.handle_disco(data, src, derp_source);
+            return;
+        }
         if data.len() < 4 {
             return;
         }
@@ -1444,6 +1563,92 @@ impl DataDriver {
             3 => self.handle_cookie(data),
             4 => self.handle_transport(data, src, derp_source),
             _ => {}
+        }
+    }
+
+    fn handle_disco(
+        &mut self,
+        data: &[u8],
+        src: Option<SocketAddr>,
+        derp_source: Option<[u8; 32]>,
+    ) {
+        let Some(sender) = disco::source(data) else {
+            return;
+        };
+        let key = self
+            .peers
+            .iter()
+            .find_map(|(key, peer)| (peer.info.disco_key == Some(sender)).then_some(*key));
+        let Some(key) = key else {
+            return;
+        };
+        let Some(shared) = self.peers.get(&key).and_then(|peer| peer.disco_shared) else {
+            return;
+        };
+        let Ok(Some(message)) = disco::open_precomputed(&shared, data) else {
+            return;
+        };
+        match message {
+            disco::Message::Ping { txid, .. } => {
+                let Some(observed) = src else {
+                    return;
+                };
+                let Ok(reply) =
+                    disco::seal_pong_precomputed(&shared, &self.keys.disco_public, txid, observed)
+                else {
+                    return;
+                };
+                if derp_source.is_some() {
+                    self.send_message(&key, true, None, &reply);
+                } else {
+                    self.send_discovery_packet(observed, &reply);
+                }
+                if let Some(peer) = self.peers.get_mut(&key) {
+                    peer.direct = Some(observed);
+                    peer.use_derp = false;
+                    peer.next_disco = Instant::now() + Duration::from_secs(5);
+                }
+            }
+            disco::Message::Pong {
+                source: observed, ..
+            } => {
+                let endpoint = src.unwrap_or(observed);
+                if let Some(peer) = self.peers.get_mut(&key) {
+                    peer.direct = Some(endpoint);
+                    peer.use_derp = false;
+                    peer.next_handshake = Instant::now();
+                    peer.next_disco = Instant::now() + Duration::from_secs(5);
+                }
+            }
+            disco::Message::CallMeMaybe { endpoints } => {
+                self.send_discovery_probes(&shared, &endpoints);
+            }
+        }
+    }
+
+    fn send_discovery_packet(&self, endpoint: SocketAddr, packet: &[u8]) {
+        let socket = if endpoint.is_ipv6() {
+            self.udp_v6.as_ref()
+        } else {
+            Some(&self.udp)
+        };
+        if let Some(socket) = socket {
+            let _ = socket.send_to(packet, endpoint);
+        }
+    }
+
+    fn send_discovery_probes(&self, shared: &[u8; 32], endpoints: &[SocketAddr]) {
+        let txid = crate::engine::random::bytes::<{ disco::PING_TXID_LEN }>();
+        let Ok(packet) = disco::seal_ping_precomputed(
+            shared,
+            &self.keys.disco_public,
+            txid,
+            &self.keys.node_public,
+        ) else {
+            return;
+        };
+        for endpoint in endpoints {
+            self.send_discovery_packet(*endpoint, &packet);
         }
     }
 
@@ -1485,6 +1690,16 @@ impl DataDriver {
             }
             peer.next_handshake = Instant::now() + HANDSHAKE_RETRY;
         }
+        if let Some(peer) = self.peers.get(&remote) {
+            if let Some(session) = &peer.tunnel.session {
+                self.session_indices
+                    .insert(session.transport_keys.send_index, remote);
+            }
+            if let Some(previous) = &peer.previous {
+                self.session_indices
+                    .insert(previous.transport_keys.send_index, remote);
+            }
+        }
         let _ = self.send_message(&remote, via_derp, target.or(src), &response.to_bytes());
         self.flush_pending(&remote, via_derp, target.or(src));
     }
@@ -1499,25 +1714,24 @@ impl DataDriver {
             return;
         }
         let receiver_index = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-        let key = self.peers.iter().find_map(|(key, peer)| {
-            peer.tunnel
-                .handshake_state
-                .as_ref()
-                .filter(|state| state.local_index == receiver_index)
-                .map(|_| *key)
-        });
+        let key = self.handshake_indices.get(&receiver_index).copied();
         let Some(key) = key else {
             return;
         };
         let via_derp = derp_source.is_some();
-        let ok = {
+        let (ok, current_index, previous_index) = {
             let Some(peer) = self.peers.get_mut(&key) else {
                 return;
             };
+            let previous_index = peer
+                .tunnel
+                .session
+                .as_ref()
+                .map(|session| session.transport_keys.send_index);
+            let previous = peer.tunnel.session.clone();
             let result = peer.tunnel.process_handshake_response(data).is_ok();
             if result {
-                let previous = peer.previous.take();
-                let _ = previous;
+                peer.previous = previous;
                 if via_derp {
                     peer.use_derp = true;
                 } else if let Some(src) = src {
@@ -1527,10 +1741,22 @@ impl DataDriver {
                 peer.handshake_via_derp = via_derp;
                 peer.next_handshake = Instant::now() + HANDSHAKE_RETRY;
             }
-            result
+            let current_index = peer
+                .tunnel
+                .session
+                .as_ref()
+                .map(|session| session.transport_keys.send_index);
+            (result, current_index, previous_index)
         };
         if !ok {
             return;
+        }
+        self.handshake_indices.remove(&receiver_index);
+        if let Some(index) = current_index {
+            self.session_indices.insert(index, key);
+        }
+        if let Some(index) = previous_index {
+            self.session_indices.insert(index, key);
         }
         let target = if via_derp { None } else { src };
         if let Some(peer) = self.peers.get(&key)
@@ -1546,21 +1772,19 @@ impl DataDriver {
         if data.len() != 64 {
             return;
         }
-        let keys: Vec<[u8; 32]> = self.peers.keys().copied().collect();
-        for key in keys {
-            let Some(peer) = self.peers.get_mut(&key) else {
-                continue;
-            };
-            match peer.flight.retry(&mut peer.tunnel, data) {
-                Ok(Some(retry)) => {
-                    let via_derp = peer.handshake_via_derp;
-                    let target = peer.handshake_target;
-                    self.send_message(&key, via_derp, target, &retry);
-                    break;
-                }
-                Ok(None) => {}
-                Err(_) => {}
-            }
+        let index = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let Some(key) = self.handshake_indices.get(&index).copied() else {
+            return;
+        };
+        let retry = self.peers.get_mut(&key).and_then(|peer| {
+            peer.flight
+                .retry(&mut peer.tunnel, data)
+                .ok()
+                .flatten()
+                .map(|retry| (retry, peer.handshake_via_derp, peer.handshake_target))
+        });
+        if let Some((retry, via_derp, target)) = retry {
+            self.send_message(&key, via_derp, target, &retry);
         }
     }
 
@@ -1574,14 +1798,7 @@ impl DataDriver {
             return;
         }
         let receiver_index = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-        let key = self.peers.iter().find_map(|(key, peer)| {
-            let matches = |session: &Arc<WireguardSession>| {
-                session.transport_keys.send_index == receiver_index
-            };
-            let current = peer.tunnel.session.as_ref().is_some_and(matches);
-            let previous = peer.previous.as_ref().is_some_and(matches);
-            (current || previous).then_some(*key)
-        });
+        let key = self.session_indices.get(&receiver_index).copied();
         let Some(key) = key else {
             return;
         };
@@ -1639,8 +1856,21 @@ impl DataDriver {
 
     fn service_timers(&mut self) {
         let now = Instant::now();
-        let keys: Vec<[u8; 32]> = self.peers.keys().copied().collect();
-        for key in keys {
+        self.work_keys.clear();
+        self.work_keys.extend(self.peers.keys().copied());
+        for index in 0..self.work_keys.len() {
+            let key = self.work_keys[index];
+            let discovery = self.peers.get(&key).and_then(|peer| {
+                (now >= peer.next_disco)
+                    .then(|| peer.disco_shared.zip(Some(direct_endpoints(&peer.info))))
+                    .flatten()
+            });
+            if let Some((shared, endpoints)) = discovery {
+                self.send_discovery_probes(&shared, &endpoints);
+                if let Some(peer) = self.peers.get_mut(&key) {
+                    peer.next_disco = now + Duration::from_secs(5);
+                }
+            }
             let action = {
                 let Some(peer) = self.peers.get(&key) else {
                     continue;
@@ -1661,6 +1891,32 @@ impl DataDriver {
             }
         }
     }
+}
+
+fn route_key(address: IpAddr, bits: u8) -> [u8; 18] {
+    let mut key = [0u8; 18];
+    match address {
+        IpAddr::V4(address) => {
+            key[0] = 4;
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits as u32)
+            };
+            key[13..17].copy_from_slice(&(u32::from(address) & mask).to_be_bytes());
+        }
+        IpAddr::V6(address) => {
+            key[0] = 6;
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits as u32)
+            };
+            key[1..17].copy_from_slice(&(u128::from(address) & mask).to_be_bytes());
+        }
+    }
+    key[17] = bits;
+    key
 }
 
 fn destination_ip(packet: &[u8]) -> Option<IpAddr> {
@@ -1884,6 +2140,62 @@ mod tests {
         ))
     }
 
+    type ParsedUdp6 = ([u8; 16], [u8; 16], u16, u16, Vec<u8>);
+
+    fn build_udp_reply_v6(
+        src_ip: [u8; 16],
+        dst_ip: [u8; 16],
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = 8 + payload.len();
+        let mut udp = Vec::with_capacity(udp_len);
+        udp.extend_from_slice(&src_port.to_be_bytes());
+        udp.extend_from_slice(&dst_port.to_be_bytes());
+        udp.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        udp.extend_from_slice(&0u16.to_be_bytes());
+        udp.extend_from_slice(payload);
+        let mut pseudo = Vec::with_capacity(40 + udp_len);
+        pseudo.extend_from_slice(&src_ip);
+        pseudo.extend_from_slice(&dst_ip);
+        pseudo.extend_from_slice(&(udp_len as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(&udp);
+        let csum = checksum(&pseudo);
+        udp[6..8].copy_from_slice(&if csum == 0 { 0xffff } else { csum }.to_be_bytes());
+        let mut ip = vec![0u8; 40];
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        ip[6] = 17;
+        ip[7] = 64;
+        ip[8..24].copy_from_slice(&src_ip);
+        ip[24..40].copy_from_slice(&dst_ip);
+        ip.extend_from_slice(&udp);
+        ip
+    }
+
+    fn parse_udp_v6(packet: &[u8]) -> Option<ParsedUdp6> {
+        if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 17 {
+            return None;
+        }
+        let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+        if payload_len < 8 || 40 + payload_len > packet.len() {
+            return None;
+        }
+        let mut src = [0u8; 16];
+        src.copy_from_slice(&packet[8..24]);
+        let mut dst = [0u8; 16];
+        dst.copy_from_slice(&packet[24..40]);
+        let src_port = u16::from_be_bytes([packet[40], packet[41]]);
+        let dst_port = u16::from_be_bytes([packet[42], packet[43]]);
+        let len = u16::from_be_bytes([packet[44], packet[45]]) as usize;
+        if len < 8 || len > payload_len {
+            return None;
+        }
+        Some((src, dst, src_port, dst_port, packet[48..40 + len].to_vec()))
+    }
+
     #[test]
     fn control_plane_and_wireguard_data_path_with_mock_peer() {
         let (peer_priv, peer_pub) = generate_keypair().unwrap();
@@ -1975,6 +2287,104 @@ mod tests {
         let reply = outbound
             .relay_udp_packet(
                 &TargetAddr::Ip(SocketAddr::new("100.64.0.2".parse().unwrap(), 9999)),
+                b"ping",
+            )
+            .unwrap();
+        assert_eq!(reply, b"pong");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), b"ping");
+        outbound.disconnect().unwrap();
+        stop.store(true, Ordering::Release);
+        let _ = peer_thread.join();
+    }
+
+    #[test]
+    fn control_plane_and_ipv6_wireguard_data_path_with_mock_peer() {
+        let (peer_priv, peer_pub) = generate_keypair().unwrap();
+        let peer_socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        peer_socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let peer_addr = peer_socket.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let peer_thread = std::thread::spawn(move || {
+            let mut session: Option<WireguardSession> = None;
+            let mut buf = vec![0u8; 65536];
+            while !stop_thread.load(Ordering::Acquire) {
+                let Ok((n, src)) = peer_socket.recv_from(&mut buf) else {
+                    continue;
+                };
+                let packet = buf[..n].to_vec();
+                if packet.len() == 148 && packet[0] == 1 {
+                    let Ok(init) = HandshakeInitiation::from_bytes(&packet) else {
+                        continue;
+                    };
+                    let Ok(mut state) = HandshakeState::new_responder(peer_priv, peer_pub, None)
+                    else {
+                        continue;
+                    };
+                    if state.process_initiation(&init).is_err() {
+                        continue;
+                    }
+                    let Ok((response, keys)) = state.create_response() else {
+                        continue;
+                    };
+                    session = Some(WireguardSession::new(keys));
+                    let _ = peer_socket.send_to(&response.to_bytes(), src);
+                } else if packet.len() >= 32 && packet[0] == 4 {
+                    let Some(session) = session.as_ref() else {
+                        continue;
+                    };
+                    let Ok(plain) = session.decrypt_packet(&packet) else {
+                        continue;
+                    };
+                    let Some((src_ip, dst_ip, src_port, dst_port, payload)) = parse_udp_v6(&plain)
+                    else {
+                        continue;
+                    };
+                    if src_ip != Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1).octets()
+                        || dst_ip != Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2).octets()
+                    {
+                        continue;
+                    }
+                    let _ = tx.send(payload.clone());
+                    if payload == b"ping" {
+                        let reply = build_udp_reply_v6(dst_ip, src_ip, dst_port, src_port, b"pong");
+                        if let Ok(encrypted) = session.encrypt_packet(&reply) {
+                            let _ = peer_socket.send_to(&encrypted, src);
+                        }
+                    }
+                }
+            }
+        });
+        let selector = |peer_key: [u8; 32], endpoint: SocketAddr| {
+            format!(
+                r#"{{
+                    "Node": {{"ID": 1, "StableID": "self", "Name": "self.tail.ts.net.", "Key": "nodekey:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Addresses": ["fd7a:115c:a1e0::1/128"]}},
+                    "Peers": [{{"ID": 7, "Name": "peer.tail.ts.net.", "Key": "{}", "Addresses": ["fd7a:115c:a1e0::2/128"], "AllowedIPs": ["fd7a:115c:a1e0::2/128"], "Endpoints": ["[{}]:{}"]}}]
+                }}"#,
+                key::format_node_public(&peer_key),
+                endpoint.ip(),
+                endpoint.port()
+            )
+        };
+        let mock = MockControl::spawn(Some(selector(peer_pub, peer_addr)));
+        let mut options = HashMap::new();
+        options.insert("control-url".to_string(), Value::from(mock.url.clone()));
+        options.insert("auth-key".to_string(), Value::from("tskey-auth-test"));
+        options.insert("hostname".to_string(), Value::from("corduit-test-v6"));
+        let config = OutboundConfig {
+            outbound_type: OutboundType::Tailscale,
+            tag: "TS-V6".to_string(),
+            server: None,
+            port: None,
+            options,
+        };
+        let outbound = TailscaleOutbound::new(config).unwrap();
+        let reply = outbound
+            .relay_udp_packet(
+                &TargetAddr::Ip(SocketAddr::new("fd7a:115c:a1e0::2".parse().unwrap(), 9999)),
                 b"ping",
             )
             .unwrap();

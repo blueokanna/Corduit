@@ -315,8 +315,13 @@ impl StackBuilder {
         self
     }
 
+    pub fn try_build(self) -> Result<SolidStack> {
+        SolidStack::try_new(self.config)
+    }
+
     pub fn build(self) -> SolidStack {
-        SolidStack::new(self.config)
+        self.try_build()
+            .expect("invalid SolidTCP stack configuration")
     }
 }
 
@@ -354,8 +359,12 @@ impl Drop for SolidStack {
 }
 
 impl SolidStack {
-    pub fn new(mut config: StackConfig) -> Self {
-        // Reserve enough header space for IPv6 as well as IPv4 on the same interface.
+    pub fn new(config: StackConfig) -> Self {
+        Self::try_new(config).expect("invalid SolidTCP stack configuration")
+    }
+
+    pub fn try_new(mut config: StackConfig) -> Result<Self> {
+        config.nat.validate()?;
         let mtu_mss = config
             .device
             .mtu
@@ -369,7 +378,7 @@ impl SolidStack {
         ));
 
         let stats = Arc::new(StackStats::new());
-        Self {
+        Ok(Self {
             tcp_manager: Arc::new(TcpManager::with_stats(
                 config.tcp.clone(),
                 Arc::clone(&stats),
@@ -378,7 +387,7 @@ impl SolidStack {
                 config.udp.clone(),
                 Arc::clone(&stats),
             )),
-            nat_table: Arc::new(NatTable::with_config(config.nat.clone())),
+            nat_table: Arc::new(NatTable::try_with_config(config.nat.clone())?),
             fake_ip_pool,
             dns_handler,
             stats,
@@ -391,7 +400,7 @@ impl SolidStack {
             tcp_relays: Arc::default(),
             lifecycle: Mutex::new(()),
             config,
-        }
+        })
     }
 
     pub fn with_defaults() -> Self {

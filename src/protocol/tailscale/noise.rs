@@ -5,11 +5,15 @@
 //! (`X-Tailscale-Handshake`); everything after the `101 Switching Protocols`
 //! response is a sequence of Noise records carrying HTTP/2 frames.
 
+#[cfg(test)]
 use super::key::{public_from_private, shared_secret};
 use crate::common::stream::BoxStream;
 use crate::crypto::aead::{Aead, ChaCha20Poly1305};
+#[cfg(test)]
 use crate::crypto::digest::Digest;
+#[cfg(test)]
 use crate::crypto::hash::Blake2s;
+#[cfg(test)]
 use crate::crypto::kdf::Hkdf;
 use crate::protocol::ProtocolError;
 use std::collections::VecDeque;
@@ -17,9 +21,12 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(test)]
 const PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s";
+#[cfg(test)]
 const PROTOCOL_VERSION_PREFIX: &[u8] = b"Tailscale Control Protocol v";
 
+#[cfg(test)]
 const MSG_INITIATION: u8 = 1;
 const MSG_RESPONSE: u8 = 2;
 const MSG_ERROR: u8 = 3;
@@ -34,34 +41,40 @@ const HEADER_LEN: usize = 3;
 const TAG_LEN: usize = 16;
 const MAX_PLAINTEXT: usize = MAX_MESSAGE_SIZE - HEADER_LEN - TAG_LEN;
 
+#[cfg(test)]
 fn hash(data: &[u8]) -> [u8; 32] {
     let mut h = Blake2s::new();
     h.update(data);
     h.finalize()
 }
 
+#[cfg(test)]
 fn hkdf(ikm: &[u8], salt: &[u8; 32], out: &mut [u8]) -> Result<(), ProtocolError> {
     Hkdf::<Blake2s>::derive(Some(salt), ikm, &[], out)
         .map_err(|_| ProtocolError::Crypto("Noise HKDF output too long".into()))
 }
 
+#[cfg(test)]
 fn encrypt_with(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, ProtocolError> {
     ChaCha20Poly1305::new(key)
         .encrypt(&[0u8; 12], plaintext, aad)
         .map_err(|_| ProtocolError::Crypto("Noise encryption failed".into()))
 }
 
+#[cfg(test)]
 fn decrypt_with(key: &[u8; 32], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, ProtocolError> {
     ChaCha20Poly1305::new(key)
         .decrypt(&[0u8; 12], ciphertext, aad)
         .map_err(|_| ProtocolError::Crypto("Noise authentication failed".into()))
 }
 
+#[cfg(test)]
 struct SymmetricState {
     h: [u8; 32],
     ck: [u8; 32],
 }
 
+#[cfg(test)]
 impl SymmetricState {
     fn new() -> Self {
         let h = hash(PROTOCOL_NAME);
@@ -118,6 +131,7 @@ impl SymmetricState {
     }
 }
 
+#[cfg(test)]
 fn prologue(version: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(PROTOCOL_VERSION_PREFIX.len() + 5);
     out.extend_from_slice(PROTOCOL_VERSION_PREFIX);
@@ -128,14 +142,12 @@ fn prologue(version: u16) -> Vec<u8> {
 /// Result of deriving the client initiation message. Completing the handshake
 /// after the HTTP `101` response consumes this value.
 pub struct ClientHandshake {
-    state: SymmetricState,
-    machine_private: [u8; 32],
-    ephemeral_private: [u8; 32],
+    inner: super::noise_core::ClientHandshake,
 }
 
 impl ClientHandshake {
     /// Complete the handshake by reading the server response record.
-    pub fn complete(mut self, stream: BoxStream) -> Result<NoiseConn, ProtocolError> {
+    pub fn complete(self, stream: BoxStream) -> Result<NoiseConn, ProtocolError> {
         let mut inner = NoiseInner::new(stream, [0; 32], [0; 32]);
         let mut header = [0u8; HEADER_LEN];
         read_exact_blocking(&mut inner, &mut header)
@@ -152,39 +164,20 @@ impl ClientHandshake {
                 .map_err(|e| ProtocolError::Network(format!("Noise error message: {e}")))?;
             return Err(ProtocolError::AuthFailed);
         }
-        if header[0] != MSG_RESPONSE {
-            return Err(ProtocolError::Protocol(format!(
-                "unexpected Noise response message type {}",
-                header[0]
-            )));
-        }
-        if len != RESPONSE_LEN - HEADER_LEN {
-            return Err(ProtocolError::Protocol(format!(
-                "unexpected Noise response length {len}"
-            )));
-        }
-        let mut payload = [0u8; 48];
-        read_exact_blocking(&mut inner, &mut payload)
-            .map_err(|e| ProtocolError::Network(format!("Noise response payload: {e}")))?;
-        let mut server_ephemeral = [0u8; 32];
-        server_ephemeral.copy_from_slice(&payload[..32]);
-        let tag = &payload[32..];
-        self.state.mix_hash(&server_ephemeral);
-        let _ = self
-            .state
-            .mix_dh(&self.ephemeral_private, &server_ephemeral)?;
-        let key = self
-            .state
-            .mix_dh(&self.machine_private, &server_ephemeral)?;
-        let plain = self.state.decrypt_and_hash(&key, tag)?;
-        if !plain.is_empty() {
+        if header[0] != MSG_RESPONSE || len != RESPONSE_LEN - HEADER_LEN {
             return Err(ProtocolError::Protocol(
-                "Noise response carried unexpected payload".into(),
+                "unexpected Noise response message".into(),
             ));
         }
-        let (c1, c2) = self.state.split()?;
-        inner.tx_key = c1;
-        inner.rx_key = c2;
+        let mut response = Vec::with_capacity(RESPONSE_LEN);
+        response.extend_from_slice(&header);
+        let mut payload = [0u8; RESPONSE_LEN - HEADER_LEN];
+        read_exact_blocking(&mut inner, &mut payload)
+            .map_err(|e| ProtocolError::Network(format!("Noise response payload: {e}")))?;
+        response.extend_from_slice(&payload);
+        let keys = self.inner.complete_response(&response)?;
+        inner.tx_key = keys.tx_key;
+        inner.rx_key = keys.rx_key;
         inner.raw_mode = false;
         Ok(NoiseConn {
             inner: Arc::new(Mutex::new(inner)),
@@ -199,45 +192,9 @@ pub fn client_initiation(
     control_public: &[u8; 32],
     version: u16,
 ) -> Result<(Vec<u8>, ClientHandshake), ProtocolError> {
-    let mut state = SymmetricState::new();
-    state.mix_hash(&prologue(version));
-    state.mix_hash(control_public);
-
-    let client_ephemeral = super::key::generate_private_key()?;
-    let client_ephemeral_pub = public_from_private(&client_ephemeral);
-    let machine_public = public_from_private(machine_private);
-
-    let mut message = Vec::with_capacity(INITIATION_LEN);
-    message.extend_from_slice(&version.to_be_bytes());
-    message.push(MSG_INITIATION);
-    message.extend_from_slice(&96u16.to_be_bytes());
-    message.extend_from_slice(&client_ephemeral_pub);
-
-    state.mix_hash(&client_ephemeral_pub);
-    let key = state.mix_dh(&client_ephemeral, control_public)?;
-    let encrypted_machine = state.encrypt_and_hash(&key, &machine_public)?;
-    if encrypted_machine.len() != 48 {
-        return Err(ProtocolError::Crypto(
-            "Noise encrypted static key has wrong length".into(),
-        ));
-    }
-    message.extend_from_slice(&encrypted_machine);
-    let key = state.mix_dh(machine_private, control_public)?;
-    let tag = state.encrypt_and_hash(&key, &[])?;
-    message.extend_from_slice(&tag);
-    if message.len() != INITIATION_LEN {
-        return Err(ProtocolError::Protocol(
-            "Noise initiation has wrong length".into(),
-        ));
-    }
-    Ok((
-        message,
-        ClientHandshake {
-            state,
-            machine_private: *machine_private,
-            ephemeral_private: client_ephemeral,
-        },
-    ))
+    let (message, inner) =
+        super::noise_core::client_initiation(machine_private, control_public, version)?;
+    Ok((message, ClientHandshake { inner }))
 }
 
 struct NoiseInner {

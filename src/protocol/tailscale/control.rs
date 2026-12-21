@@ -458,7 +458,7 @@ impl ControlConnection {
         }
         let noise_conn = handshake.complete(stream)?;
         let (reader, writer) = noise_conn.into_halves();
-        let h2 = H2Client::new(reader, writer)?;
+        let h2 = H2Client::new(reader, writer, &endpoint.scheme)?;
         Ok(Self {
             endpoint: endpoint.clone(),
             h2,

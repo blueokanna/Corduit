@@ -31,6 +31,7 @@ const UDP_IDLE: Duration = Duration::from_secs(60);
 pub(super) const MAX_BURST: usize = 32;
 const UDP_QUEUE_PACKETS: usize = 4;
 const UDP_QUEUE_BYTES: usize = 65536;
+const WIREGUARD_HEADROOM: usize = 32;
 
 // Even if every incoming packet targets the same UDP socket, its empty
 // receive queue can hold a complete batch of full-size datagrams.
@@ -55,7 +56,7 @@ impl RxToken for Incoming {
 impl TxToken for Outgoing<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         // The transport adds up to fifteen bytes of padding after IP framing.
-        let mut bytes = Vec::with_capacity(len.next_multiple_of(16));
+        let mut bytes = Vec::with_capacity(len.next_multiple_of(16) + WIREGUARD_HEADROOM);
         bytes.resize(len, 0);
         let result = f(&mut bytes);
         self.0.push(bytes);
@@ -242,7 +243,7 @@ impl Stack {
         let mut dev = InterfacePort {
             mtu: self.mtu,
             input: input.into_iter(),
-            output: Vec::new(),
+            output: Vec::with_capacity(MAX_BURST),
         };
         #[allow(unused_mut)]
         let mut changed = self.interface.poll(stamp, &mut dev, &mut self.sockets)

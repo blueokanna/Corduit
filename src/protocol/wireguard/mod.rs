@@ -6,6 +6,7 @@ mod handshake;
 #[cfg(feature = "std")]
 pub(crate) use cookie::HandshakeFlight;
 
+use crate::crypto::aead::{AeadInPlace, ChaCha20Poly1305};
 use alloc::string::String;
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
@@ -55,6 +56,34 @@ pub enum WireGuardError {
 const REPLAY_WINDOW_SIZE: u64 = 2048;
 // The oldest and newest partial words must never share a slot.
 const REPLAY_WORDS: usize = (REPLAY_WINDOW_SIZE / 64 + 1) as usize;
+
+fn encrypt_transport_in_place(
+    key: &[u8; 32],
+    receiver_index: u32,
+    nonce: u64,
+    packet: &mut Vec<u8>,
+) -> Result<(), WireGuardError> {
+    let plaintext_len = packet.len();
+    packet.reserve(32);
+    packet.resize(plaintext_len + 32, 0);
+    packet.copy_within(..plaintext_len, 16);
+    packet[..4].copy_from_slice(&[MSG_TYPE_TRANSPORT, 0, 0, 0]);
+    packet[4..8].copy_from_slice(&receiver_index.to_le_bytes());
+    packet[8..16].copy_from_slice(&nonce.to_le_bytes());
+    let mut wire_nonce = [0u8; 12];
+    wire_nonce[4..].copy_from_slice(&nonce.to_le_bytes());
+    let mut tag = [0u8; 16];
+    ChaCha20Poly1305::new(key)
+        .encrypt_in_place_detached(
+            &wire_nonce,
+            &[],
+            &mut packet[16..16 + plaintext_len],
+            &mut tag,
+        )
+        .map_err(|_| WireGuardError::Crypto("WireGuard AEAD encryption failed".into()))?;
+    packet[16 + plaintext_len..].copy_from_slice(&tag);
+    Ok(())
+}
 
 /// Receive-side replay filter (WireGuard "counter mode").
 ///
@@ -126,26 +155,24 @@ impl WireguardSession {
         }
     }
 
-    #[allow(deprecated)]
     pub fn encrypt_packet(&self, plaintext: &[u8]) -> Result<Vec<u8>, WireGuardError> {
         if self.is_expired() {
             return Err(WireGuardError::NoSession);
         }
         let nonce = self
             .send_nonce
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < REJECT_AFTER_MESSAGES).then(|| n + 1)
             })
             .map_err(|_| WireGuardError::NoSession)?;
 
-        let ciphertext = aead_encrypt(&self.transport_keys.send_key, nonce, plaintext, &[])?;
-
-        let mut packet = Vec::with_capacity(16 + ciphertext.len());
-        packet.push(MSG_TYPE_TRANSPORT);
-        packet.extend_from_slice(&[0u8; 3]);
-        packet.extend_from_slice(&self.transport_keys.recv_index.to_le_bytes());
-        packet.extend_from_slice(&nonce.to_le_bytes());
-        packet.extend_from_slice(&ciphertext);
+        let mut packet = plaintext.to_vec();
+        encrypt_transport_in_place(
+            &self.transport_keys.send_key,
+            self.transport_keys.recv_index,
+            nonce,
+            &mut packet,
+        )?;
 
         self.last_sent.store(
             std::time::SystemTime::now()
@@ -156,6 +183,33 @@ impl WireguardSession {
         );
 
         Ok(packet)
+    }
+
+    /// Encrypt a transport packet in the caller's buffer.
+    pub fn encrypt_packet_in_place(&self, packet: &mut Vec<u8>) -> Result<(), WireGuardError> {
+        if self.is_expired() {
+            return Err(WireGuardError::NoSession);
+        }
+        let nonce = self
+            .send_nonce
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < REJECT_AFTER_MESSAGES).then(|| n + 1)
+            })
+            .map_err(|_| WireGuardError::NoSession)?;
+        encrypt_transport_in_place(
+            &self.transport_keys.send_key,
+            self.transport_keys.recv_index,
+            nonce,
+            packet,
+        )?;
+        self.last_sent.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            Ordering::SeqCst,
+        );
+        Ok(())
     }
 
     pub fn decrypt_packet(&self, packet: &[u8]) -> Result<Vec<u8>, WireGuardError> {
@@ -280,14 +334,39 @@ impl WireguardSession {
             .send_nonce
             .checked_add(1)
             .ok_or(WireGuardError::NoSession)?;
-        let ciphertext = aead_encrypt(&self.transport_keys.send_key, nonce, plaintext, &[])?;
-        let mut packet = Vec::with_capacity(16 + ciphertext.len());
-        packet.extend_from_slice(&[MSG_TYPE_TRANSPORT, 0, 0, 0]);
-        packet.extend_from_slice(&self.transport_keys.recv_index.to_le_bytes());
-        packet.extend_from_slice(&nonce.to_le_bytes());
-        packet.extend_from_slice(&ciphertext);
+        let mut packet = plaintext.to_vec();
+        encrypt_transport_in_place(
+            &self.transport_keys.send_key,
+            self.transport_keys.recv_index,
+            nonce,
+            &mut packet,
+        )?;
         self.last_sent = now;
         Ok(packet)
+    }
+
+    /// Encrypt a transport packet in the caller's buffer.
+    pub fn encrypt_packet_in_place(
+        &mut self,
+        packet: &mut Vec<u8>,
+        now: u64,
+    ) -> Result<(), WireGuardError> {
+        if self.is_expired(now) || self.send_nonce >= REJECT_AFTER_MESSAGES {
+            return Err(WireGuardError::NoSession);
+        }
+        let nonce = self.send_nonce;
+        self.send_nonce = self
+            .send_nonce
+            .checked_add(1)
+            .ok_or(WireGuardError::NoSession)?;
+        encrypt_transport_in_place(
+            &self.transport_keys.send_key,
+            self.transport_keys.recv_index,
+            nonce,
+            packet,
+        )?;
+        self.last_sent = now;
+        Ok(())
     }
 
     /// Authenticate and decrypt one transport packet.
@@ -399,6 +478,11 @@ impl WireGuardTunnel {
     pub fn encrypt_packet(&self, plaintext: &[u8]) -> Result<Vec<u8>, WireGuardError> {
         let session = self.session.as_ref().ok_or(WireGuardError::NoSession)?;
         session.encrypt_packet(plaintext)
+    }
+
+    pub fn encrypt_packet_in_place(&self, packet: &mut Vec<u8>) -> Result<(), WireGuardError> {
+        let session = self.session.as_ref().ok_or(WireGuardError::NoSession)?;
+        session.encrypt_packet_in_place(packet)
     }
 
     pub fn decrypt_packet(&self, packet: &[u8]) -> Result<Vec<u8>, WireGuardError> {

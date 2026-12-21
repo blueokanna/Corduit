@@ -379,10 +379,7 @@ impl ConfigValidator {
                 | OutboundType::Tailscale
                 | OutboundType::Easytier
                 | OutboundType::Naive => {
-                    if outbound.outbound_type != OutboundType::Tailscale
-                        || outbound.server.is_some()
-                        || outbound.port.is_some()
-                    {
+                    if !outbound.outbound_type.validates_own_endpoint() {
                         Self::require_outbound_endpoint(outbound)?;
                     }
                     if matches!(

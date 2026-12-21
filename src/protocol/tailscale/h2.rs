@@ -145,6 +145,7 @@ pub struct H2Client {
     conn: Connection<EarlyNoiseReader, NoiseWriter>,
     next_stream: u32,
     goaway: bool,
+    scheme: String,
 }
 
 fn protocol_error(e: impl std::fmt::Display) -> ProtocolError {
@@ -152,7 +153,11 @@ fn protocol_error(e: impl std::fmt::Display) -> ProtocolError {
 }
 
 impl H2Client {
-    pub fn new(reader: NoiseReader, writer: NoiseWriter) -> Result<Self, ProtocolError> {
+    pub fn new(
+        reader: NoiseReader,
+        writer: NoiseWriter,
+        scheme: &str,
+    ) -> Result<Self, ProtocolError> {
         reader.set_poll_timeout(std::time::Duration::from_millis(5));
         // Clients MUST NOT advertise ENABLE_PUSH=1 (RFC 9113 §6.5.2).
         let local = Settings {
@@ -175,6 +180,7 @@ impl H2Client {
             conn,
             next_stream: 1,
             goaway: false,
+            scheme: scheme.to_string(),
         })
     }
 
@@ -216,7 +222,7 @@ impl H2Client {
         ));
         fields.push(HeaderField::new(
             header_name(":scheme")?,
-            HeaderValue::from_static("https"),
+            header_value(&self.scheme)?,
         ));
         fields.push(HeaderField::new(header_name(":path")?, header_value(path)?));
         fields.push(HeaderField::new(

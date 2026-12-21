@@ -99,7 +99,12 @@ impl NatTable {
     }
 
     pub fn with_config(config: NatConfig) -> Self {
-        Self {
+        Self::try_with_config(config).expect("invalid NAT configuration")
+    }
+
+    pub fn try_with_config(config: NatConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
             tcp: DashMap::new(),
             udp: DashMap::new(),
             reverse_tcp: DashMap::new(),
@@ -107,7 +112,7 @@ impl NatTable {
             next_port: AtomicU64::new(config.port_start as u64),
             admission: Mutex::new(()),
             config,
-        }
+        })
     }
 
     fn alloc_port(&self, reverse: &DashMap<u16, NatKey>) -> Option<u16> {
@@ -136,7 +141,7 @@ impl NatTable {
         if let Some(e) = self.tcp.get(&key) {
             return Ok(e.clone());
         }
-        if self.tcp.len() >= self.config.max_entries {
+        if self.total_count() >= self.config.max_entries {
             return Err(SolidTcpError::NatTableFull(self.config.max_entries));
         }
 
@@ -171,7 +176,7 @@ impl NatTable {
         if let Some(e) = self.udp.get(&key) {
             return Ok(e.clone());
         }
-        if self.udp.len() >= self.config.max_entries {
+        if self.total_count() >= self.config.max_entries {
             return Err(SolidTcpError::NatTableFull(self.config.max_entries));
         }
 
@@ -211,6 +216,7 @@ impl NatTable {
     }
 
     pub fn remove_tcp(&self, src: SocketAddr, dst: SocketAddr) {
+        let _admission = self.admission.lock();
         let key = NatKey::new(src, dst);
         if let Some((_, e)) = self.tcp.remove(&key) {
             self.reverse_tcp.remove(&e.local_port);
@@ -218,6 +224,7 @@ impl NatTable {
     }
 
     pub fn remove_udp(&self, src: SocketAddr, dst: SocketAddr) {
+        let _admission = self.admission.lock();
         let key = NatKey::new(src, dst);
         if let Some((_, e)) = self.udp.remove(&key) {
             self.reverse_udp.remove(&e.local_port);
@@ -225,6 +232,7 @@ impl NatTable {
     }
 
     pub fn cleanup(&self) {
+        let _admission = self.admission.lock();
         let now = Instant::now();
         let tcp_timeout = self.config.tcp_timeout;
         let udp_timeout = self.config.udp_timeout;
@@ -267,6 +275,7 @@ impl NatTable {
     }
 
     pub fn clear(&self) {
+        let _admission = self.admission.lock();
         self.tcp.clear();
         self.udp.clear();
         self.reverse_tcp.clear();
@@ -304,6 +313,7 @@ mod tests {
 
         config.port_end = 4999;
         assert!(config.validate().is_err());
+        assert!(NatTable::try_with_config(config).is_err());
     }
 
     #[test]
@@ -330,5 +340,19 @@ mod tests {
         table.remove_tcp(src2, dst);
         let recycled = table.insert_tcp(src4, dst, None).unwrap();
         assert_eq!(recycled.local_port, second.local_port);
+    }
+
+    #[test]
+    fn max_entries_limits_tcp_and_udp_together() {
+        let table = NatTable::with_config(NatConfig {
+            max_entries: 2,
+            port_start: 40000,
+            port_end: 40004,
+            ..Default::default()
+        });
+        let (src, dst) = endpoint(10001);
+        table.insert_tcp(src, dst, None).unwrap();
+        table.insert_udp(endpoint(10002).0, dst, None).unwrap();
+        assert!(table.insert_tcp(endpoint(10003).0, dst, None).is_err());
     }
 }

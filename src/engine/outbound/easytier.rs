@@ -46,9 +46,14 @@ const MAX_INCOMING_BYTES: usize = 256 * 1024;
 const MAX_RPC_ENTRIES: usize = 64;
 const MAX_RPC_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FRAME_BODY: usize = 1 << 20;
+const MAX_ROUTE_PEERS: usize = 4096;
+const MAX_ROUTE_CIDRS: usize = 8192;
 const RPC_ENTRY_TTL: Duration = Duration::from_secs(30);
-const CLIENT_ENCRYPTION_ALGORITHM: &str = "aes-256-gcm";
+const CLIENT_ENCRYPTION_ALGORITHM: &str = "aes-gcm";
 const SECURE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const FLAG_LIVENESS_PROBE: u8 = 0x20;
+const FLAG_LIVENESS_ECHO: u8 = 0x80;
+const RPC_COMPRESSION_NONE: u32 = 0;
 
 fn option<'a>(config: &'a OutboundConfig, names: &[&str]) -> Option<&'a str> {
     names
@@ -142,26 +147,48 @@ impl Cidr {
     }
 }
 
-fn parse_peer_endpoint(server: &str, port: u16) -> (String, u16) {
-    let value = server.trim();
-    let value = value
-        .strip_prefix("tcp://")
-        .or_else(|| value.strip_prefix("udp://"))
-        .unwrap_or(value);
-    let value = value.trim_end_matches('/');
-    if let Some(rest) = value.strip_prefix('[')
-        && let Some((host, suffix)) = rest.split_once(']')
-        && let Some(port) = suffix.strip_prefix(':').and_then(|p| p.parse::<u16>().ok())
+fn parse_peer_endpoint(server: &str, default_port: u16) -> Result<(String, u16)> {
+    let invalid = || Error::config("Invalid EasyTier endpoint");
+    let server = server.trim();
+    let authority = match server.split_once("://") {
+        Some((scheme, value)) if scheme.eq_ignore_ascii_case("tcp") => {
+            value.strip_suffix('/').unwrap_or(value)
+        }
+        Some(_) => {
+            return Err(Error::config(
+                "EasyTier outbound supports the tcp transport",
+            ));
+        }
+        None => server,
+    };
+    if authority.contains(char::is_whitespace)
+        || authority.contains(char::is_control)
+        || authority.contains(['/', '@', '?', '#', '\\'])
     {
-        return (host.to_string(), port);
+        return Err(invalid());
     }
-    if let Some((host, p)) = value.rsplit_once(':')
-        && let Ok(port) = p.parse::<u16>()
-        && !host.contains(':')
+    if let Ok(endpoint) = authority.parse::<SocketAddr>() {
+        return (endpoint.port() != 0)
+            .then(|| (endpoint.ip().to_string(), endpoint.port()))
+            .ok_or_else(invalid);
+    }
+    let (host, port) = if authority.parse::<Ipv6Addr>().is_ok() {
+        (authority, default_port)
+    } else if let Some(host) = authority
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
     {
-        return (host.to_string(), port);
+        host.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+        (host, default_port)
+    } else if let Some((host, port)) = authority.split_once(':') {
+        (host, port.parse::<u16>().map_err(|_| invalid())?)
+    } else {
+        (authority, default_port)
+    };
+    if host.is_empty() || host.contains(['[', ']']) || port == 0 {
+        return Err(invalid());
     }
-    (value.to_string(), port)
+    Ok((host.to_owned(), port))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,20 +265,10 @@ impl EasytierOutbound {
                 ],
             );
             let server = endpoint_option
-                .map(str::to_string)
-                .or_else(|| config.server.clone())
-                .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
+                .or(config.server.as_deref())
                 .ok_or_else(|| Error::config("Invalid EasyTier server"))?;
-            let port = config.port.filter(|p| *p != 0).unwrap_or_else(|| {
-                endpoint_option
-                    .and_then(|s| s.rsplit_once(':')?.1.parse::<u16>().ok())
-                    .unwrap_or(11010)
-            });
-            parse_peer_endpoint(&server, port)
+            parse_peer_endpoint(server, config.port.unwrap_or(11010))?
         };
-        if server_raw.is_empty() || port == 0 {
-            return Err(Error::config("Invalid EasyTier endpoint"));
-        }
         if let Some(protocol) = option(&config, &["protocol"])
             && !matches!(protocol.trim().to_ascii_lowercase().as_str(), "tcp")
         {
@@ -314,7 +331,7 @@ impl EasytierOutbound {
                 }
             }
         };
-        let mtu = option_u64(&config, &["mtu"]).unwrap_or(1380) as usize;
+        let mtu = option_u64(&config, &["mtu"]).unwrap_or(1380);
         if !(576..=1900).contains(&mtu) {
             return Err(Error::config("Invalid EasyTier MTU (576..=1900)"));
         }
@@ -334,7 +351,7 @@ impl EasytierOutbound {
             instance_id,
             peer_route_id,
             local,
-            mtu,
+            mtu: mtu as usize,
             link: Mutex::new(None),
         })
     }
@@ -355,52 +372,6 @@ impl EasytierOutbound {
             local: self.local,
             mtu: self.mtu,
         }
-    }
-
-    fn destination(&self, target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {
-        let current = self
-            .link
-            .lock()
-            .as_ref()
-            .map(|link| link.runtime.table.lock().clone());
-        let table = current.unwrap_or_default();
-        let ip = match target {
-            TargetAddr::Ip(addr) => addr.ip(),
-            TargetAddr::Domain(host, port) => {
-                if let Ok(ip) = host.parse::<IpAddr>() {
-                    ip
-                } else if let Some(ip) = table.resolve_hostname(host) {
-                    ip
-                } else {
-                    crate::common::socket::resolve_host(host, *port, remaining(deadline)?)?
-                        .into_iter()
-                        .find_map(|addr| table.route_peer(addr.ip()).map(|_| addr.ip()))
-                        .ok_or_else(|| {
-                            Error::network(format!(
-                                "EasyTier target '{host}' has no route in the network"
-                            ))
-                        })?
-                }
-            }
-        };
-        let port = match target {
-            TargetAddr::Ip(addr) => addr.port(),
-            TargetAddr::Domain(_, port) => *port,
-        };
-        if port == 0 || !IpAddress::from(ip).is_unicast() || ip.is_loopback() {
-            return Err(Error::network("EasyTier target is not a unicast address"));
-        }
-        if table.route_peer(ip).is_none() {
-            return Err(Error::network(
-                "EasyTier target has no route in the network",
-            ));
-        }
-        if ip.is_ipv4() != self.local.ip.is_ipv4() {
-            return Err(Error::network(
-                "EasyTier target address family does not match local-address",
-            ));
-        }
-        Ok(SocketAddr::new(ip, port))
     }
 
     fn connected(&self, deadline: Instant, cancel: &CancellationToken) -> Result<Arc<Link>> {
@@ -428,7 +399,7 @@ impl EasytierOutbound {
             runtime: runtime.clone(),
             inner: inner.clone(),
             local: self.local,
-            handles: Mutex::new(Vec::new()),
+            worker: Mutex::new(None),
         });
         let config = self.session_config();
         let worker_runtime = runtime.clone();
@@ -436,40 +407,37 @@ impl EasytierOutbound {
             .name("corduit-easytier".into())
             .stack_size(crate::common::stream::RELAY_THREAD_STACK)
             .spawn(move || {
-                if let Err(err) = worker_loop(config, worker_runtime.clone()) {
-                    tracing::debug!(%err, "EasyTier worker stopped");
-                }
-                worker_runtime.stopped.store(true, Ordering::Release);
-                worker_runtime.stop_link();
-                worker_runtime.changed.notify_all();
+                worker_loop(config, worker_runtime, deadline);
             })?;
-        link.handles.lock().push(handle);
-        // Wait for the handshake and initial route synchronization.
-        loop {
-            if let Some(message) = runtime.fatal.lock().clone() {
-                link.stop();
-                return Err(Error::network(format!("EasyTier: {message}")));
-            }
-            if cancel.is_cancelled() {
-                link.stop();
-                return Err(Error::network("EasyTier connection cancelled"));
-            }
+        *link.worker.lock() = Some(handle);
+        let ready = (|| {
             let mut guard = runtime.table.lock();
-            if guard.seed_ready() {
-                runtime.session_ready.store(true, Ordering::Release);
-                break;
+            loop {
+                if let Some(error) = runtime.error.lock().take() {
+                    return Err(error);
+                }
+                if cancel.is_cancelled() || !runtime.active() {
+                    return Err(Error::network("EasyTier connection cancelled"));
+                }
+                let left = remaining(deadline)?;
+                if guard.seed_ready() {
+                    return Ok(());
+                }
+                runtime
+                    .changed
+                    .wait_for(&mut guard, left.min(Duration::from_millis(100)));
             }
-            let left = remaining(deadline)?;
-            runtime
-                .changed
-                .wait_for(&mut guard, left.min(Duration::from_millis(100)));
+        })();
+        if let Err(error) = ready {
+            link.stop();
+            return Err(error);
         }
         *current = Some(link.clone());
         Ok(link)
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct RouteTable {
     peers: HashMap<u32, RoutePeerInfo>,
     ipv4_map: HashMap<Ipv4Addr, u32>,
@@ -507,16 +475,12 @@ impl RouteTable {
     }
 
     fn resolve_hostname(&self, host: &str) -> Option<IpAddr> {
-        let wanted = host.trim_end_matches('.').to_ascii_lowercase();
+        let wanted = host.trim_end_matches('.');
         self.peers
             .values()
             .filter_map(|peer| {
-                let name = peer
-                    .hostname
-                    .as_deref()?
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase();
-                (name == wanted).then_some(peer)
+                let name = peer.hostname.as_deref()?.trim_end_matches('.');
+                name.eq_ignore_ascii_case(wanted).then_some(peer)
             })
             .min_by_key(|peer| peer.peer_id)
             .and_then(|peer| {
@@ -528,6 +492,9 @@ impl RouteTable {
 
     fn update_peer(&mut self, info: RoutePeerInfo) -> bool {
         if info.peer_id == 0 {
+            return false;
+        }
+        if !self.peers.contains_key(&info.peer_id) && self.peers.len() >= MAX_ROUTE_PEERS {
             return false;
         }
         if let Some(old) = self.peers.get(&info.peer_id)
@@ -546,8 +513,11 @@ impl RouteTable {
         if let Some(ip) = info.ipv6_addr {
             self.ipv6_map.insert(ip, info.peer_id);
         }
-        for cidr in &info.proxy_cidrs {
+        for cidr in info.proxy_cidrs.iter().take(MAX_ROUTE_CIDRS) {
             if let Some(cidr) = Cidr::parse(cidr) {
+                if self.proxy_cidrs.len() >= MAX_ROUTE_CIDRS {
+                    break;
+                }
                 self.proxy_cidrs.push((cidr, info.peer_id));
             }
         }
@@ -559,11 +529,10 @@ impl RouteTable {
 struct Runtime {
     table: Mutex<RouteTable>,
     changed: Condvar,
-    session_ready: AtomicBool,
     stopped: AtomicBool,
     network: u64,
-    fatal: Mutex<Option<String>>,
-    last_error: Mutex<Option<String>>,
+    error: Mutex<Option<Error>>,
+    socket: Mutex<Option<TcpStream>>,
     link: Arc<IpLink>,
 }
 
@@ -572,11 +541,10 @@ impl Runtime {
         Self {
             table: Mutex::new(RouteTable::default()),
             changed: Condvar::new(),
-            session_ready: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             network,
-            fatal: Mutex::new(None),
-            last_error: Mutex::new(None),
+            error: Mutex::new(None),
+            socket: Mutex::new(None),
             link,
         }
     }
@@ -586,8 +554,13 @@ impl Runtime {
             && self.network == courierust::courierust_net::outbound::generation()
     }
 
-    fn stop_link(&self) {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(socket) = self.socket.lock().take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
         self.link.stop();
+        self.changed.notify_all();
     }
 }
 
@@ -595,7 +568,7 @@ struct Link {
     runtime: Arc<Runtime>,
     inner: Arc<IpLink>,
     local: LocalAddress,
-    handles: Mutex<Vec<JoinHandle<()>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::ops::Deref for Link {
@@ -611,13 +584,39 @@ impl Link {
     }
 
     fn stop(&self) {
-        self.runtime.stopped.store(true, Ordering::Release);
-        self.runtime.stop_link();
-        self.runtime.changed.notify_all();
-        let handles: Vec<JoinHandle<()>> = self.handles.lock().drain(..).collect();
-        for handle in handles {
+        self.runtime.stop();
+        if let Some(handle) = self.worker.lock().take() {
             let _ = handle.join();
         }
+    }
+
+    fn destination(&self, target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {
+        let local_v4 = self.local.ip.is_ipv4();
+        let usable = |addr: &SocketAddr| {
+            addr.port() != 0
+                && addr.is_ipv4() == local_v4
+                && IpAddress::from(addr.ip()).is_unicast()
+                && !addr.ip().is_loopback()
+        };
+        let routed = |addr: &SocketAddr| {
+            usable(addr) && self.runtime.table.lock().route_peer(addr.ip()).is_some()
+        };
+        match target {
+            TargetAddr::Ip(addr) => Some(*addr).filter(routed),
+            TargetAddr::Domain(host, port) => {
+                let local = host
+                    .parse()
+                    .ok()
+                    .or_else(|| self.runtime.table.lock().resolve_hostname(host));
+                match local {
+                    Some(ip) => Some(SocketAddr::new(ip, *port)).filter(routed),
+                    None => crate::common::socket::resolve_host(host, *port, remaining(deadline)?)?
+                        .into_iter()
+                        .find(routed),
+                }
+            }
+        }
+        .ok_or_else(|| Error::network("EasyTier target has no compatible unicast route"))
     }
 
     fn check_family(&self, remote: SocketAddr) -> Result<()> {
@@ -657,27 +656,36 @@ impl Link {
     }
 }
 
-fn worker_loop(config: SessionConfig, runtime: Arc<Runtime>) -> Result<()> {
+fn worker_loop(config: SessionConfig, runtime: Arc<Runtime>, first_deadline: Instant) {
+    let mut connected = false;
     let mut backoff = Duration::from_millis(250);
     while runtime.active() {
-        let attempt = connect_and_run(&config, &runtime);
-        if !runtime.active() {
-            break;
-        }
-        match attempt {
+        let deadline = if connected {
+            Instant::now() + SETUP
+        } else {
+            first_deadline
+        };
+        match connect_and_run(&config, &runtime, deadline) {
+            Ok(()) if !runtime.active() => break,
             Ok(()) => backoff = Duration::from_millis(250),
-            Err(err) => {
-                tracing::debug!(%err, "EasyTier session ended");
-                *runtime.last_error.lock() = Some(err.to_string());
+            Err(error) => {
+                tracing::debug!(%error, "EasyTier session ended");
+                let ready = connected || runtime.table.lock().seed_ready();
+                if !ready {
+                    *runtime.error.lock() = Some(error);
+                    runtime.stop();
+                    break;
+                }
+                connected = true;
             }
         }
+        connected = connected || runtime.table.lock().seed_ready();
         let end = Instant::now() + backoff.min(Duration::from_secs(5));
         while Instant::now() < end && runtime.active() {
             std::thread::sleep(Duration::from_millis(25));
         }
         backoff = (backoff * 2).min(Duration::from_secs(5));
     }
-    Ok(())
 }
 
 fn write_wire_frame(
@@ -822,7 +830,7 @@ fn send_rpc_pieces(
 
 struct PartialRpc {
     first: Option<RpcPacket>,
-    pieces: Vec<Option<RpcPacket>>,
+    pieces: HashMap<u32, Vec<u8>>,
     total: u32,
     bytes: usize,
     last_seen: Instant,
@@ -832,7 +840,7 @@ impl Default for PartialRpc {
     fn default() -> Self {
         Self {
             first: None,
-            pieces: Vec::new(),
+            pieces: HashMap::new(),
             total: 0,
             bytes: 0,
             last_seen: Instant::now(),
@@ -853,7 +861,7 @@ impl RpcAssembler {
         }
     }
 
-    fn feed(&mut self, packet: RpcPacket) -> Option<RpcPacket> {
+    fn feed(&mut self, mut packet: RpcPacket) -> Option<RpcPacket> {
         let now = Instant::now();
         let expired: Vec<_> = self
             .entries
@@ -889,36 +897,39 @@ impl RpcAssembler {
         let entry = self.entries.entry(key).or_default();
         entry.last_seen = now;
         if entry.total == 0 {
-            entry.pieces = vec![None; total as usize];
             entry.total = total;
-            entry.first = None;
         }
-        let piece_idx = packet.piece_idx as usize;
-        if let Some(old) = entry.pieces[piece_idx].as_ref() {
-            entry.bytes = entry.bytes.saturating_sub(old.body.len());
-            self.bytes = self.bytes.saturating_sub(old.body.len());
-        }
-        let new_bytes = entry.bytes.saturating_add(packet.body.len());
-        if new_bytes > MAX_RPC_BYTES || self.bytes.saturating_add(packet.body.len()) > MAX_RPC_BYTES
-        {
+        let piece_idx = packet.piece_idx;
+        let piece_body = std::mem::take(&mut packet.body);
+        let old_bytes = entry.pieces.get(&piece_idx).map_or(0, Vec::len);
+        let new_bytes = entry
+            .bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(piece_body.len());
+        let retained_bytes = self
+            .bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(piece_body.len());
+        if new_bytes > MAX_RPC_BYTES || retained_bytes > MAX_RPC_BYTES {
             self.remove(&key);
             return None;
         }
-        entry.bytes = new_bytes;
-        self.bytes = self.bytes.saturating_add(packet.body.len());
-        if piece_idx == 0 {
-            entry.first = Some(packet.clone());
+        if piece_idx == 0 && entry.first.is_none() {
+            entry.first = Some(packet);
         }
-        entry.pieces[piece_idx] = Some(packet);
-        if !entry.pieces.iter().all(|p| p.is_some()) {
+        entry.bytes = new_bytes;
+        self.bytes = retained_bytes;
+        entry.pieces.insert(piece_idx, piece_body);
+        if entry.pieces.len() != entry.total as usize {
             return None;
         }
         let entry = self.entries.remove(&key)?;
         self.bytes = self.bytes.saturating_sub(entry.bytes);
-        let mut merged = entry.first.or_else(|| entry.pieces[0].clone())?;
+        let mut merged = entry.first?;
         let mut body = Vec::new();
-        for piece in entry.pieces.into_iter().flatten() {
-            body.extend_from_slice(&piece.body);
+        for piece_idx in 0..entry.total {
+            let piece = entry.pieces.get(&piece_idx)?;
+            body.extend_from_slice(piece);
         }
         merged.body = body;
         merged.total_pieces = 1;
@@ -1131,13 +1142,23 @@ fn secure_handshake(
     Ok((session, remote_peer_id))
 }
 
-fn connect_and_run(config: &SessionConfig, runtime: &Runtime) -> Result<()> {
-    let tcp =
-        crate::common::socket::connect_host(&config.server, config.port, Duration::from_secs(8))
-            .map_err(|e| Error::network(format!("EasyTier connect: {e}")))?;
-    tcp.set_nodelay(true).ok();
-    tcp.set_read_timeout(Some(POLL)).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
+fn connect_and_run(config: &SessionConfig, runtime: &Runtime, deadline: Instant) -> Result<()> {
+    let tcp = crate::common::socket::connect_host(
+        &config.server,
+        config.port,
+        remaining(deadline)?.min(Duration::from_secs(8)),
+    )
+    .map_err(|e| Error::network(format!("EasyTier connect: {e}")))?;
+    tcp.set_nodelay(true)?;
+    tcp.set_read_timeout(Some(POLL))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
+    {
+        let mut socket = runtime.socket.lock();
+        if !runtime.active() {
+            return Ok(());
+        }
+        *socket = Some(tcp.try_clone()?);
+    }
     let mut stream = tcp;
     let own_info = RoutePeerInfo {
         peer_id: config.my_peer_id,
@@ -1207,7 +1228,7 @@ fn connect_and_run(config: &SessionConfig, runtime: &Runtime) -> Result<()> {
         let (session, remote_peer_id) = secure_handshake(
             &mut stream,
             config,
-            Instant::now() + SECURE_HANDSHAKE_TIMEOUT,
+            deadline.min(Instant::now() + SECURE_HANDSHAKE_TIMEOUT),
         )?;
         state.secure = Some(session);
         state.seed_peer_id = remote_peer_id;
@@ -1316,8 +1337,8 @@ fn send_sync_request(
         piece_idx: 0,
         trace_id: 0,
         compression_info: Some(RpcCompressionInfo {
-            algo: 1,
-            accepted_algo: 1,
+            algo: RPC_COMPRESSION_NONE,
+            accepted_algo: RPC_COMPRESSION_NONE,
         }),
     };
     send_rpc_pieces(stream, config, state, config.my_peer_id, seed, packet)
@@ -1375,12 +1396,11 @@ fn handle_frame(
 ) -> Result<()> {
     let header =
         PeerHeader::decode(frame).ok_or_else(|| Error::protocol("EasyTier short peer header"))?;
-    if header.from_peer_id == 0
-        || header.reserved != 0
-        || header.flags & !FLAG_ENCRYPTED != 0
-        || header.len as usize > MAX_FRAME_BODY
-    {
+    if header.from_peer_id == 0 || header.len as usize > MAX_FRAME_BODY {
         return Err(Error::protocol("EasyTier peer header has invalid fields"));
+    }
+    if header.reserved != 0 && header.flags & (FLAG_LIVENESS_PROBE | FLAG_LIVENESS_ECHO) == 0 {
+        return Err(Error::protocol("EasyTier peer header has an invalid token"));
     }
     let wire_payload_len = frame.len() - proto::PEER_MANAGER_HEADER_SIZE;
     if header.len as usize > wire_payload_len {
@@ -1457,9 +1477,9 @@ fn handle_frame(
                 from_peer_id: header.from_peer_id,
                 to_peer_id: header.to_peer_id,
                 packet_type: PacketType::Pong as u8,
-                flags: 0,
+                flags: header.flags,
                 forward_counter: header.forward_counter,
-                reserved: 0,
+                reserved: header.reserved,
                 len: payload.len() as u32,
             };
             write_frame(stream, header, &payload, None, false)?;
@@ -1512,7 +1532,6 @@ fn handle_frame(
                 if changed {
                     runtime.changed.notify_all();
                 }
-                runtime.session_ready.store(true, Ordering::Release);
                 runtime.changed.notify_all();
             }
             let response = SyncRouteInfoResponse {
@@ -1533,8 +1552,8 @@ fn handle_frame(
                 piece_idx: 0,
                 trace_id: packet.trace_id,
                 compression_info: Some(RpcCompressionInfo {
-                    algo: 1,
-                    accepted_algo: 1,
+                    algo: RPC_COMPRESSION_NONE,
+                    accepted_algo: RPC_COMPRESSION_NONE,
                 }),
             };
             send_rpc_pieces(
@@ -1574,7 +1593,6 @@ fn handle_frame(
                 let ready = table.seed_ready();
                 drop(table);
                 if ready {
-                    runtime.session_ready.store(true, Ordering::Release);
                     runtime.changed.notify_all();
                 }
             }
@@ -1634,14 +1652,14 @@ impl OutboundProxy for EasytierOutbound {
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
         let deadline = Instant::now() + SETUP;
         let link = self.connected(deadline, &CancellationToken::new())?;
-        let remote = self.destination(target, deadline)?;
+        let remote = link.destination(target, deadline)?;
         link.exchange(remote, data)
     }
 
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
         let deadline = Instant::now() + SETUP;
         let link = self.connected(deadline, &CancellationToken::new())?;
-        let remote = self.destination(target, deadline)?;
+        let remote = link.destination(target, deadline)?;
         link.submit(target, data, sink, remote)
     }
 
@@ -1651,7 +1669,7 @@ impl OutboundProxy for EasytierOutbound {
         let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
         let token = CancellationToken::new();
         let link = self.connected(deadline, &token)?;
-        let remote = self.destination(&target, deadline)?;
+        let remote = link.destination(&target, deadline)?;
         let stream = link.tcp(remote, deadline, &token, Some(deadline))?;
         probe.finish_stream(Box::new(stream))
     }
@@ -1669,7 +1687,7 @@ impl OutboundProxy for EasytierOutbound {
         let deadline = Instant::now() + SETUP;
         let token = cancellation_for(connection.as_ref());
         let link = self.connected(deadline, &token)?;
-        let peer = self.destination(&target, deadline)?;
+        let peer = link.destination(&target, deadline)?;
         let stream = link.tcp(peer, deadline, &token, None)?;
         if let Some(tracked) = &connection {
             tracked.set_destination_ip(Some(peer.ip().to_string()));
@@ -1687,6 +1705,19 @@ mod tests {
     };
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn peer_endpoint_parser_accepts_tcp_and_ipv6_forms() {
+        assert_eq!(
+            parse_peer_endpoint("tcp://127.0.0.1:11010", 1).unwrap(),
+            ("127.0.0.1".to_string(), 11010)
+        );
+        assert_eq!(
+            parse_peer_endpoint("[2001:db8::1]", 11010).unwrap(),
+            ("2001:db8::1".to_string(), 11010)
+        );
+        assert!(parse_peer_endpoint("udp://127.0.0.1:11010", 1).is_err());
+    }
 
     fn checksum(data: &[u8]) -> u16 {
         let mut sum = 0u32;
@@ -1947,8 +1978,8 @@ mod tests {
                             piece_idx: 0,
                             trace_id: 0,
                             compression_info: Some(RpcCompressionInfo {
-                                algo: 1,
-                                accepted_algo: 1,
+                                algo: RPC_COMPRESSION_NONE,
+                                accepted_algo: RPC_COMPRESSION_NONE,
                             }),
                         };
                         write_server_frame(
@@ -1990,8 +2021,8 @@ mod tests {
                             piece_idx: 0,
                             trace_id: 0,
                             compression_info: Some(RpcCompressionInfo {
-                                algo: 1,
-                                accepted_algo: 1,
+                                algo: RPC_COMPRESSION_NONE,
+                                accepted_algo: RPC_COMPRESSION_NONE,
                             }),
                         };
                         write_server_frame(

@@ -448,6 +448,7 @@ fn parse_derp_region(value: &Value) -> Result<Option<DerpRegion>, ProtocolError>
 /// iterator yields one uncompressed JSON byte vector per frame.
 pub struct MapFrameDecoder {
     buffer: Vec<u8>,
+    offset: usize,
 }
 
 const MAX_MAP_FRAME: usize = 16 << 20;
@@ -461,11 +462,31 @@ impl Default for MapFrameDecoder {
 
 impl MapFrameDecoder {
     pub fn new() -> Self {
-        Self { buffer: Vec::new() }
+        Self {
+            buffer: Vec::new(),
+            offset: 0,
+        }
     }
 
     /// Feed bytes from the HTTP response body. Returns every complete frame.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
+        self.push_with(data, decode_frame)
+    }
+
+    /// Feed bytes with a caller-provided compressed-frame decoder.
+    ///
+    /// The framing and allocation policy remain in this no_std core. A
+    /// firmware integration can provide its zstd implementation without
+    /// pulling the desktop decompressor into the binary.
+    pub fn push_with<F>(
+        &mut self,
+        data: &[u8],
+        mut decode: F,
+    ) -> Result<Vec<Vec<u8>>, ProtocolError>
+    where
+        F: FnMut(&[u8]) -> Result<Vec<u8>, ProtocolError>,
+    {
+        self.compact();
         if data.len() > MAX_MAP_BUFFER.saturating_sub(self.buffer.len()) {
             return Err(ProtocolError::Protocol(
                 "map response buffer exceeds limit".into(),
@@ -473,29 +494,31 @@ impl MapFrameDecoder {
         }
         self.buffer.extend_from_slice(data);
         let mut frames = Vec::new();
+        let mut cursor = 0;
         loop {
-            if self.buffer.len() < 4 {
+            if self.buffer.len() - cursor < 4 {
                 break;
             }
             let len = u32::from_le_bytes([
-                self.buffer[0],
-                self.buffer[1],
-                self.buffer[2],
-                self.buffer[3],
+                self.buffer[cursor],
+                self.buffer[cursor + 1],
+                self.buffer[cursor + 2],
+                self.buffer[cursor + 3],
             ]) as usize;
             if len > MAX_MAP_FRAME {
                 return Err(ProtocolError::Protocol(format!(
                     "map response message too large: {len}"
                 )));
             }
-            if self.buffer.len() < 4 + len {
+            if self.buffer.len() - cursor < 4 + len {
                 break;
             }
-            let payload = self.buffer[4..4 + len].to_vec();
-            self.buffer.drain(..4 + len);
-            frames.push(decode_frame(payload)?);
+            let payload = &self.buffer[cursor + 4..cursor + 4 + len];
+            frames.push(decode(payload)?);
+            cursor += 4 + len;
         }
-        if self.buffer.len() > MAX_MAP_BUFFER {
+        self.offset = cursor;
+        if self.buffer.len() - self.offset > MAX_MAP_BUFFER {
             return Err(ProtocolError::Protocol(
                 "map response buffer exceeds limit".into(),
             ));
@@ -505,7 +528,7 @@ impl MapFrameDecoder {
 
     /// Finish the stream and reject a truncated length prefix or payload.
     pub fn finish(&self) -> Result<(), ProtocolError> {
-        if self.buffer.is_empty() {
+        if self.buffer.len() == self.offset {
             Ok(())
         } else {
             Err(ProtocolError::Protocol(
@@ -513,15 +536,29 @@ impl MapFrameDecoder {
             ))
         }
     }
+
+    fn compact(&mut self) {
+        if self.offset == 0 {
+            return;
+        }
+        if self.offset == self.buffer.len() {
+            self.buffer.clear();
+            self.offset = 0;
+            return;
+        }
+        self.buffer.copy_within(self.offset.., 0);
+        self.buffer.truncate(self.buffer.len() - self.offset);
+        self.offset = 0;
+    }
 }
 
-fn decode_frame(payload: Vec<u8>) -> Result<Vec<u8>, ProtocolError> {
+fn decode_frame(payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
     if payload.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
         || payload.starts_with(&[0x50, 0x2a, 0x4d, 0x18])
     {
         #[cfg(feature = "std")]
         {
-            return crate::engine::ruleset::zstd::decompress(&payload, 64 << 20)
+            return crate::engine::ruleset::zstd::decompress(payload, 64 << 20)
                 .map_err(|e| ProtocolError::Protocol(format!("map response zstd: {e}")));
         }
         #[cfg(not(feature = "std"))]
@@ -531,7 +568,7 @@ fn decode_frame(payload: Vec<u8>) -> Result<Vec<u8>, ProtocolError> {
             ));
         }
     }
-    Ok(payload)
+    Ok(payload.to_vec())
 }
 
 #[cfg(test)]

@@ -199,7 +199,9 @@ impl TunPacketProcessor {
         if let Some((username, password)) = credentials {
             builder = builder.proxy_auth(username, password);
         }
-        let mut stack = builder.build();
+        let mut stack = builder
+            .try_build()
+            .map_err(|error| NetStackError::InvalidConfig(error.to_string()))?;
         stack.set_tun_tx(tun_tx);
         stack.start();
 

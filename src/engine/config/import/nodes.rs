@@ -129,10 +129,7 @@ fn check_endpoint(node: &OutboundConfig, p: &str) -> Result<()> {
         if node.server.is_some() || node.port.is_some() {
             return Err(invalid(p, "unexpected endpoint"));
         }
-    } else if node.outbound_type == Tailscale && node.server.is_none() && node.port.is_none() {
-        // Static WireGuard peers and official/Headscale control planes carry
-        // their endpoint either in `server` or in control/static options.
-    } else {
+    } else if !node.outbound_type.validates_own_endpoint() {
         if node.server.as_deref().is_none_or(|s| {
             s.is_empty() || s.contains(char::is_whitespace) || s.contains(['/', '@', '\0'])
         }) {
@@ -403,8 +400,10 @@ pub(in crate::engine) fn options(node: &OutboundConfig, path: &str) -> Result<()
                 value.is_bool()
             } else if numbers.contains(&key.as_str()) {
                 value.as_u64().is_some()
-            } else {
+            } else if matches!(key.as_str(), "peer-id" | "peerId") {
                 value.is_string() || value.as_u64().is_some()
+            } else {
+                value.is_string()
             };
             if !ok {
                 return Err(invalid(&format!("{path}.{key}"), "invalid protocol option"));

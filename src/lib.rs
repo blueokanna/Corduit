@@ -39,7 +39,7 @@
 //! | `ikev2-core` | no | no_std IKEv2/ESP codecs and cryptographic helpers |
 //! | `sstp-core` | no | no_std SSTP framing, control messages and PPP codecs |
 //! | `wireguard-core` | no | no_std WireGuard Noise handshake and authenticated transport |
-//! | `tailscale-core` | no | no_std Tailscale key and NaCl box primitives |
+//! | `tailscale-core` | no | no_std Tailscale key, Disco, netmap and ts2021 Noise primitives |
 //! | `easytier-core` | no | no_std EasyTier framing, protobuf messages and packet crypto |
 //! | `tls` | yes | `protocol::tls` client/server layers |
 //! | `wireguard` | yes | desktop `protocol::wireguard` session layer and WireGuard outbound |

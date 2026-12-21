@@ -5,8 +5,8 @@ use super::WireGuardError;
 #[cfg(feature = "std")]
 use super::crypto::SystemRandom;
 use super::crypto::{
-    CONSTRUCTION, IDENTIFIER, LABEL_MAC1, RandomSource, aead_decrypt, aead_encrypt, dh, hash, kdf1,
-    kdf2, kdf3, mac,
+    CONSTRUCTION, IDENTIFIER, LABEL_MAC1, RandomSource, aead_decrypt, aead_encrypt, dh, hash,
+    hash2, kdf1, kdf2, kdf3, mac,
 };
 use crate::crypto::util::ct_eq;
 
@@ -74,8 +74,8 @@ impl HandshakeState {
     ) -> Result<Self, WireGuardError> {
         let initial_hash = hash(CONSTRUCTION);
         let chaining_key = initial_hash;
-        let hash_val = hash(&[&initial_hash[..], IDENTIFIER].concat());
-        let hash_val = hash(&[&hash_val[..], &remote_static[..]].concat());
+        let hash_val = hash2(&initial_hash, IDENTIFIER);
+        let hash_val = hash2(&hash_val, &remote_static);
 
         let (ephemeral_private, ephemeral_public) = super::crypto::generate_keypair_with(random)?;
 
@@ -107,8 +107,8 @@ impl HandshakeState {
     ) -> Result<Self, WireGuardError> {
         let initial_hash = hash(CONSTRUCTION);
         let chaining_key = initial_hash;
-        let hash_val = hash(&[&initial_hash[..], IDENTIFIER].concat());
-        let hash_val = hash(&[&hash_val[..], &static_public[..]].concat());
+        let hash_val = hash2(&initial_hash, IDENTIFIER);
+        let hash_val = hash2(&hash_val, &static_public);
 
         let (ephemeral_private, ephemeral_public) = super::crypto::generate_keypair_with(random)?;
 
@@ -167,7 +167,7 @@ impl HandshakeState {
     }
 
     fn mix_hash(&mut self, data: &[u8]) {
-        self.hash = hash(&[&self.hash[..], data].concat());
+        self.hash = hash2(&self.hash, data);
     }
 
     fn mix_key(&mut self, input: &[u8]) {
@@ -222,7 +222,7 @@ impl HandshakeState {
         msg_for_mac.extend_from_slice(&encrypted_static);
         msg_for_mac.extend_from_slice(&encrypted_timestamp);
 
-        let mac1_key = hash(&[LABEL_MAC1, &self.remote_static[..]].concat());
+        let mac1_key = hash2(LABEL_MAC1, &self.remote_static);
         let mac1 = mac(&mac1_key, &msg_for_mac)?;
 
         let mac2 = [0u8; 16];
@@ -253,7 +253,7 @@ impl HandshakeState {
             ));
         }
 
-        let mac1_key = hash(&[LABEL_MAC1, &self.static_public[..]].concat());
+        let mac1_key = hash2(LABEL_MAC1, &self.static_public);
         if !ct_eq(&mac(&mac1_key, &response.to_bytes()[..60])?, &response.mac1) {
             return Err(WireGuardError::Handshake("Invalid MAC1".into()));
         }
@@ -419,7 +419,7 @@ impl HandshakeState {
         msg_for_mac.extend_from_slice(&self.ephemeral_public);
         msg_for_mac.extend_from_slice(&encrypted_nothing);
 
-        let mac1_key = hash(&[LABEL_MAC1, &self.remote_static[..]].concat());
+        let mac1_key = hash2(LABEL_MAC1, &self.remote_static);
         let mac1 = mac(&mac1_key, &msg_for_mac)?;
 
         let mac2 = [0u8; 16];

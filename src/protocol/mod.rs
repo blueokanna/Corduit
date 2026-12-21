@@ -16,7 +16,7 @@
 //! | `ws` | WebSocket (RFC 6455) transport over any `SyncStream`, client and server — feature `std` |
 //! | `wireguard-core` | Portable WireGuard handshake and authenticated transport core |
 //! | `wireguard` | WireGuard handshake & data-path primitives plus the desktop session layer — feature `wireguard` |
-//! | `tailscale-core` | Portable Tailscale key, NaCl box and netmap codecs |
+//! | `tailscale-core` | Portable Tailscale key, Disco, netmap and ts2021 Noise codecs |
 //! | `easytier-core` | Portable EasyTier framing, protobuf messages and packet crypto |
 //! | `ikev2` | Bounded IKEv2 packet and security-association codecs — feature `ikev2` |
 //!
