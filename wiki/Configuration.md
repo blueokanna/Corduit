@@ -307,7 +307,7 @@ Rust 宿主可调用 `OutboundConfig::icon_metadata()` 读取完整设置。DTO 
 | Mieru | `mieru` | v3，必填 `username`、`password`。`protocol` 只允许 `tcp`，可在该连接上传送 UDP 数据报。 |
 | SSH | `ssh` | 必填 `username` 和 `host-key`。主机公钥接受 OpenSSH `SHA256:` 指纹或 `ssh-ed25519` 公钥。`password` 与内联未加密 OpenSSH Ed25519 `private-key` 二选一。只支持 TCP 转发。 |
 | ShadowQUIC | `shadowquic` | 需 `quic` 特性。必填 `username`、`password` 及域名形式的 `sni` 或 `server-name`。`udp` 默认开启。 |
-| OpenVPN | `openvpn` | 需 `ip-tunnel` 特性。IPv4 TUN，AES-GCM，`proto` 可选 `tcp` 或 `udp`，默认 TCP。`mtu` 为 576 至 1500，默认 1400。可使用成对的 `username` 和 `password`、成对的 `client-cert` 和 `client-key`，或同时使用两组凭据。`ca-cert` 替换系统信任根。必须验证服务器证书。按服务端设置选填 `tls-auth` 或 `tls-crypt`，两者互斥。仅 `tls-auth` 接受 `auth` 和 `key-direction`，详见[控制通道配置](Transports.zh-CN.md#openvpn-控制通道)。 |
+| OpenVPN | `openvpn` | 需 `ip-tunnel` 特性。支持 IPv4 或双栈 TUN、AES-GCM。`proto` 可选 `tcp` 或 `udp`，默认 TCP。`mtu` 为 576 至 1500，默认 1400。服务端分配 IPv6 时至少需要 1280。可使用成对的 `username` 和 `password`、成对的 `client-cert` 和 `client-key`，或同时使用两组凭据。客户端证书需要 TLS 1.3。`ca-cert` 替换系统信任根。必须验证服务器证书。按服务端设置选填 `tls-auth` 或 `tls-crypt`，两者互斥。仅 `tls-auth` 接受 `auth` 和 `key-direction`。[控制通道配置](Transports.zh-CN.md#openvpn-控制通道) |
 | SOCKS4 / SOCKS4a | `socks4` / `socks4a` / `socks4-a` | `version` 可选 `4` 或 `4a`，默认 `4a`。`user-id` 也接受 `username`。默认由远端解析域名，`version: 4` 由本机解析。两者均拒绝 IPv6 目标 |
 | HTTP / HTTPS | `http` | `username`、`password`、`tls`、`sni`、`skip-cert-verify`、`alpn`、`fingerprint`（需 `tls13`）。HTTPS 使用 `tls: true` 或 `security: tls`。该出站使用 HTTP/1.1 CONNECT，ALPN 应保留 `http/1.1` |
 | 选择组 | `selector` / `select` | `outbounds: [tag,...]`，可选 `use: [provider]` |
@@ -434,11 +434,13 @@ VMess 的 `udp_submit` 按回包接收端、目标和网络代次复用连接。
 
 客户端只拨号首跳，随后通过已建立的隧道请求下一跳。整条链共享握手期限。缺失节点、重复节点、嵌套组、`use` 和不兼容的跳点都会使配置校验失败。任一跳拒绝连接时终止该请求。桥接接口使用 `relay-chain` 标记此语义，配置文件保持 `type: relay`。
 
+末跳为 SOCKS5 或无插件 Shadowsocks 时，可显式设置 `udp-over-tcp: true` 令整链转发 UDP。末跳须支持选定的 UoT 版本，默认 v2。原生 SOCKS5 UDP ASSOCIATE 和 Shadowsocks 原生 UDP 仍用于单独使用节点的路径。`disable-udp: true` 可关闭组上的数据报转发。
+
 首跳为 IP 隧道时，第二跳的 `server` 必须是兼容的单播 IP。OpenVPN 和 SSTP 要求直接填写 IPv4 地址和非零端口，配置校验和实际拨号前都会检查，避免在本机解析第二跳域名。WireGuard 要求地址与隧道内地址同族。CONNECT-IP 在建连时还会检查代理是否通告了允许该地址使用 TCP 的路由。后续握手仍可将目标域名交给远端代理。隧道建立后，取消单条链只关闭对应的内层 TCP 流。
 
 #### Shadowsocks 多跳互通
 
-链内 `ss` 节点要求非空字符串 `password`。`cipher` 和 `method` 最多指定一个，默认 `aes-256-gcm`。SIP003 插件会自行建立传输连接，链内节点出现 `plugin` 或 `plugin-opts` 时拒绝加载。节点的 `udp` 开关只影响单独使用该节点时的能力。Shadowsocks 发送目标地址后没有独立的成功确认，整链可达性应以实际响应为准。
+链内 `ss` 节点要求非空字符串 `password`。`cipher` 和 `method` 最多指定一个，默认 `aes-256-gcm`。SIP003 插件会自行建立传输连接，链内节点出现 `plugin` 或 `plugin-opts` 时拒绝加载。末跳的 `udp: false` 禁止启用 UoT。Shadowsocks 发送目标地址后没有独立的成功确认，整链可达性应以实际响应为准。
 
 2026-12-20 在 Windows x64 上使用 sing-box 1.14.10 的三个独立回环监听器，按 `aes-128-gcm`、`chacha20-ietf-poly1305`、`aes-256-gcm` 顺序串联。每个入口只转发预期的下一跳地址及端口，目标依次为域名、IPv6 地址和域名。两个方向均逐字节验证了 1、16,382、16,383、16,384 和 131,073 字节的载荷。客户端关闭写方向后，目标仍能返回最后一条回复。复测时将 `CORDUIT_SING_BOX` 设为对端程序路径，运行 `cargo test --locked --lib reference_server_shadowsocks_chain -- --ignored --nocapture`。[测试源码](../src/engine/outbound/group/chain.rs)
 

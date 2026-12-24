@@ -1,4 +1,4 @@
-//! TLS application messages for key method 2, NCP and IPv4 TUN push.
+//! TLS application messages for key method 2, NCP and TUN address assignment.
 
 use super::config::{MAX_MTU, MIN_MTU, Options, Proto};
 use super::control::Channel;
@@ -6,9 +6,10 @@ use super::data::{Cipher, DataChannel};
 use super::transport::Transport;
 use super::{Setup, valid_ip};
 use crate::crypto::util::zeroize;
+use crate::engine::config::chain_options::connect_ip_unicast;
 use crate::engine::error::{Error, Result};
 use courierust::courierust_tls::{TlsError, TlsStream};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 type Tls = TlsStream<Channel, Channel>;
@@ -178,6 +179,7 @@ impl Messages {
 
 struct Push {
     local: Ipv4Addr,
+    ipv6: Option<Ipv6Addr>,
     cipher: Cipher,
     peer_id: u32,
     mtu: usize,
@@ -194,6 +196,7 @@ fn number(value: Option<&str>, max: u32) -> Result<u32> {
 
 fn parse_push(text: &str, mut mtu: usize) -> Result<Push> {
     let mut local = None;
+    let mut ipv6 = None;
     let mut cipher = None;
     let mut peer_id = None;
     let mut ping = Duration::from_secs(10);
@@ -225,7 +228,29 @@ fn parse_push(text: &str, mut mtu: usize) -> Result<Push> {
                 });
             }
             "peer-id" if peer_id.is_none() => peer_id = Some(number(args.next(), 0xff_ff_fe)?),
-            "cipher" | "peer-id" | "ifconfig" => return Err(malformed()),
+            "ifconfig-ipv6" if ipv6.is_none() => {
+                let (address, prefix) = args
+                    .next()
+                    .and_then(|value| value.split_once('/'))
+                    .ok_or_else(malformed)?;
+                let address: Ipv6Addr = address.parse().map_err(|_| malformed())?;
+                let peer: Ipv6Addr = args
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(malformed)?;
+                if !connect_ip_unicast(address.into())
+                    || peer == address
+                    || peer.is_unspecified()
+                    || peer.is_multicast()
+                    || peer.is_loopback()
+                    || peer.to_ipv4_mapped().is_some()
+                    || number(Some(prefix), 128)? == 0
+                {
+                    return Err(malformed());
+                }
+                ipv6 = Some(address);
+            }
+            "cipher" | "peer-id" | "ifconfig" | "ifconfig-ipv6" => return Err(malformed()),
             "tun-mtu" => {
                 let pushed = number(args.next(), 65535)? as usize;
                 if pushed < MIN_MTU {
@@ -245,8 +270,9 @@ fn parse_push(text: &str, mut mtu: usize) -> Result<Push> {
                     restart = Some(interval);
                 }
             }
+            "tun-ipv6" => (),
             "compress" | "comp-lzo" | "fragment" | "key-derivation" | "protocol-flags"
-            | "data-ciphers" | "secret" | "tun-ipv6" => {
+            | "data-ciphers" | "secret" => {
                 return Err(Error::protocol("Unsupported OpenVPN data channel option"));
             }
             _ => continue,
@@ -255,8 +281,14 @@ fn parse_push(text: &str, mut mtu: usize) -> Result<Push> {
             return Err(malformed());
         }
     }
+    if ipv6.is_some() && mtu < 1280 {
+        return Err(Error::protocol(
+            "OpenVPN IPv6 requires an inner MTU of at least 1280",
+        ));
+    }
     Ok(Push {
         local: local.ok_or_else(|| Error::protocol("OpenVPN did not assign an IPv4 address"))?,
+        ipv6,
         cipher: cipher.ok_or_else(|| Error::protocol("OpenVPN did not select a cipher"))?,
         peer_id: peer_id.ok_or_else(|| Error::protocol("OpenVPN requires P_DATA_V2 peer-id"))?,
         mtu,
@@ -296,6 +328,7 @@ pub(super) struct Session {
     pub channel: Channel,
     pub data: DataChannel,
     pub local: Ipv4Addr,
+    pub ipv6: Option<Ipv6Addr>,
     pub mtu: usize,
     pub ping: Duration,
     pub restart: Option<Duration>,
@@ -330,6 +363,7 @@ impl Session {
                 channel,
                 data,
                 local: push.local,
+                ipv6: push.ipv6,
                 mtu: push.mtu,
                 ping: push.ping,
                 restart: push.restart,
@@ -339,6 +373,23 @@ impl Session {
         })();
         zeroize(&mut client);
         result
+    }
+
+    pub(super) fn accepts_packet(&self, packet: &[u8]) -> bool {
+        if packet.len() > self.mtu {
+            return false;
+        }
+        match packet.first().map(|byte| byte >> 4) {
+            Some(4) if packet.len() >= 20 => {
+                packet[16..20] == self.local.octets()
+                    && usize::from(u16::from_be_bytes([packet[2], packet[3]])) == packet.len()
+            }
+            Some(6) if packet.len() >= 40 => {
+                self.ipv6.is_some_and(|ip| packet[24..40] == ip.octets())
+                    && 40 + usize::from(u16::from_be_bytes([packet[4], packet[5]])) == packet.len()
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn control_messages(&mut self) -> Result<bool> {
@@ -388,6 +439,32 @@ mod tests {
             ("cipher AES-128-GCM", ""),
         ] {
             assert!(parse_push(&base.replace(before, after), 1400).is_err());
+        }
+    }
+
+    #[test]
+    fn push_validates_the_ipv6_assignment_and_mtu() {
+        let base = "ifconfig 10.81.0.2 255.255.255.0,peer-id 0,cipher AES-128-GCM";
+        let ip = "ifconfig-ipv6 fd81:ab::2/64 fd81:ab::1";
+        let dual = format!("{base},{ip},tun-ipv6");
+        assert_eq!(
+            parse_push(&dual, 1280).unwrap().ipv6,
+            Some("fd81:ab::2".parse().unwrap())
+        );
+        assert!(parse_push(&dual, 1279).is_err());
+        assert!(parse_push(&format!("{dual},{ip}"), 1400).is_err());
+        for invalid in [
+            "::/64 fd81:ab::1",
+            "fe80::2/64 fd81:ab::1",
+            "fd81:ab::2/129 fd81:ab::1",
+            "fd81:ab::2/64 fd81:ab::2",
+            "fd81:ab::2/64 ::ffff:192.0.2.1",
+            "fd81:ab::2/64",
+        ] {
+            assert!(
+                parse_push(&format!("{base},ifconfig-ipv6 {invalid}"), 1400).is_err(),
+                "{invalid}"
+            );
         }
     }
 }

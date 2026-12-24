@@ -156,10 +156,28 @@ fn exercise(input: &[u8]) {
     } else {
         "{source: 'material:public', family: outlined, fill: true, weight: 500, grade: -20, optical-size: 40}"
     };
+    let (chain_nodes, chain_group) = if input[0] & 8 == 0 {
+        (String::new(), String::new())
+    } else {
+        let version = if input.last().unwrap() & 8 == 0 { 1 } else { 2 };
+        (
+            format!(
+                concat!(
+                    "  - {{name: transit, type: http, server: transit.example, port: 8080}}\n",
+                    "  - {{name: exit, type: socks5, server: exit.example, port: 1080, ",
+                    "udp-over-tcp: true, udp-over-tcp-version: {version}}}\n",
+                ),
+                version = version,
+            ),
+            format!(
+                "  - {{name: chain, type: relay, proxies: [transit, exit], disable-udp: {disabled}}}\n"
+            ),
+        )
+    };
     let source = format!(
-        "{nodes}  - {{name: reroute, type: rematch, {destination}}}\n\
+        "{nodes}{chain_nodes}  - {{name: reroute, type: rematch, {destination}}}\n\
          proxy-groups:\n  - {{name: pool, type: {strategy}, proxies: [{}], disable-udp: {disabled}, icon: {icon}}}\n\
-         dns:\n  direct-nameserver: ['127.0.0.1:5301']\n  direct-nameserver-follow-policy: {follow}\n  proxy-server-hosts: {{'s0.example': '2001:db8::7'}}\n  proxy-server-nameserver-policy: {{'+.example': '127.0.0.1:5302'}}\n  fake-ip-filter: [{filter}]\n\
+         {chain_group}dns:\n  direct-nameserver: ['127.0.0.1:5301']\n  direct-nameserver-follow-policy: {follow}\n  proxy-server-hosts: {{'s0.example': '2001:db8::7'}}\n  proxy-server-nameserver-policy: {{'+.example': '127.0.0.1:5302'}}\n  fake-ip-filter: [{filter}]\n\
          {providers}sub-rules:\n  children:\n{rules}    - 'MATCH,pool'\nrules:\n  - 'REMATCH-NAME,checked,pool'\n  - 'SUB-RULE,(NETWORK,tcp),children'\n  - 'MATCH,reroute'\n",
         names.join(", ")
     );

@@ -2,42 +2,117 @@ use super::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-// Expand a source wildcard only for retained proxy endpoints. A subscription
-// must never install a wildcard covering arbitrary application lookups.
-fn scoped<'a>(table: Option<&'a Map>, endpoints: &BTreeSet<String>) -> BTreeMap<String, &'a Value> {
-    let mut result = BTreeMap::new();
-    let Some(table) = table else { return result };
-    let index: BTreeMap<_, _> = table
-        .iter()
-        .flat_map(|(key, value)| {
-            key.split(',').map(move |pattern| {
-                (
-                    pattern.trim().trim_end_matches('.').to_ascii_lowercase(),
-                    value,
-                )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selectors {
+    Subscription,
+    Corduit,
+}
+
+#[derive(Default)]
+struct DomainIndex<'a> {
+    labels: BTreeMap<String, DomainIndex<'a>>,
+    exact: Option<&'a Value>,
+    suffix: Option<&'a Value>,
+    subdomains: Option<&'a Value>,
+}
+
+type Match<'a> = ((usize, usize, u8), &'a Value);
+
+impl<'a> DomainIndex<'a> {
+    fn insert(&mut self, pattern: &str, value: &'a Value, selectors: Selectors) {
+        let pattern = pattern.trim().trim_end_matches('.');
+        let (body, suffix, subdomains) = if let Some(body) = pattern.strip_prefix("+.") {
+            (body, true, false)
+        } else if let Some(body) = pattern.strip_prefix('.') {
+            (
+                body,
+                selectors == Selectors::Corduit,
+                selectors == Selectors::Subscription,
+            )
+        } else if selectors == Selectors::Corduit
+            && let Some(body) = pattern.strip_prefix("*.")
+        {
+            (body, true, false)
+        } else {
+            (pattern, false, false)
+        };
+        if body.len() > 253
+            || body.split('.').any(|label| {
+                if label == "*" {
+                    return selectors == Selectors::Subscription && (suffix || subdomains);
+                }
+                label.is_empty()
+                    || label.len() > 63
+                    || !label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
             })
-        })
-        .collect();
-    for name in endpoints {
-        let mut suffix = name.as_str();
-        let mut hit = index.get(name);
-        while hit.is_none() {
-            hit = index.get(&format!("+.{suffix}"));
-            if suffix != name {
-                hit = hit
-                    .or_else(|| index.get(&format!("*.{suffix}")))
-                    .or_else(|| index.get(&format!(".{suffix}")));
-            }
-            let Some((_, rest)) = suffix.split_once('.') else {
-                break;
-            };
-            suffix = rest;
+        {
+            return;
         }
-        if let Some(value) = hit {
-            result.insert(name.clone(), *value);
+        let mut index = self;
+        for label in body.rsplit('.') {
+            index = index.labels.entry(label.to_ascii_lowercase()).or_default();
+        }
+        let target = if suffix {
+            &mut index.suffix
+        } else if subdomains {
+            &mut index.subdomains
+        } else {
+            &mut index.exact
+        };
+        target.get_or_insert(value);
+    }
+
+    fn find(&self, name: &str, literals: usize, depth: usize, best: &mut Option<Match<'a>>) {
+        let remainder = !name.is_empty();
+        let candidate = match (remainder, self.exact, self.subdomains) {
+            (false, Some(value), _) => Some((2, value)),
+            (true, _, Some(value)) => Some((1, value)),
+            _ => self.suffix.map(|value| (0, value)),
+        };
+        if let Some((specificity, value)) = candidate {
+            // Prefer literal labels, then more steps, then an exact match.
+            let rank = (literals, depth, specificity);
+            if best.is_none_or(|(previous, _)| rank > previous) {
+                *best = Some((rank, value));
+            }
+        }
+        if remainder {
+            let (name, label) = name.rsplit_once('.').unwrap_or(("", name));
+            if let Some(child) = self.labels.get(label) {
+                child.find(name, literals + 1, depth + 1, best);
+            }
+            if let Some(child) = self.labels.get("*") {
+                child.find(name, literals, depth + 1, best);
+            }
         }
     }
-    result
+}
+
+// Expand source selectors only to names that the transformed profile retains.
+fn scoped<'a, 'b>(
+    table: Option<&'a Map>,
+    endpoints: &'b BTreeSet<String>,
+    selectors: Selectors,
+) -> Vec<(&'b str, &'a Value)> {
+    let Some(table) = table else {
+        return Vec::new();
+    };
+    let mut index = DomainIndex::default();
+    for (patterns, value) in table.iter() {
+        for pattern in patterns.split(',') {
+            index.insert(pattern, value, selectors);
+        }
+    }
+    endpoints
+        .iter()
+        .filter_map(|name| {
+            let mut best = None;
+            index.find(name, 0, 0, &mut best);
+            best.map(|(_, value)| (name.as_str(), value))
+        })
+        .collect()
 }
 
 fn strings(value: &Value) -> impl Iterator<Item = &str> {
@@ -113,7 +188,7 @@ fn literal_upstream(server: &str) -> bool {
 }
 
 /// Preserve explicit node DNS only when enabled in the local policy. Keep the
-/// server name for TLS. Local static mappings and exact DNS policy take priority.
+/// server name for TLS. A local endpoint mapping or policy always takes priority.
 pub(super) fn merge(profile: &mut Value, source: &Value, nodes: &[Value]) -> Option<()> {
     let names: BTreeSet<_> = nodes
         .iter()
@@ -134,6 +209,16 @@ pub(super) fn merge(profile: &mut Value, source: &Value, nodes: &[Value]) -> Opt
         None => Map::new(),
         _ => return None,
     };
+    let mut policy = match dns.remove("proxy-server-nameserver-policy") {
+        Some(Value::Object(m)) => m,
+        None => Map::new(),
+        _ => return None,
+    };
+    let protected: BTreeSet<_> = [Some(&hosts), Some(&policy)]
+        .into_iter()
+        .flat_map(|table| scoped(table, &names, Selectors::Corduit))
+        .map(|(name, _)| name)
+        .collect();
     let root = source.as_object()?;
     let source_dns = root.get("dns").and_then(Value::as_object);
     for original in [
@@ -141,27 +226,27 @@ pub(super) fn merge(profile: &mut Value, source: &Value, nodes: &[Value]) -> Opt
         root.get("hosts"),
         source_dns.and_then(|m| m.get("hosts")),
     ] {
-        for (name, value) in scoped(original.and_then(Value::as_object), &names) {
-            if !hosts.contains_key(&name)
+        for (name, value) in scoped(
+            original.and_then(Value::as_object),
+            &names,
+            Selectors::Subscription,
+        ) {
+            if !protected.contains(name)
+                && !hosts.contains_key(name)
                 && let Some(ip) = strings(value)
                     .filter_map(|s| s.parse::<IpAddr>().ok())
                     .find(|ip| usable(*ip))
             {
-                hosts.insert(name, Value::String(ip.to_string()));
+                hosts.insert(name.into(), Value::String(ip.to_string()));
             }
         }
     }
-    let mut policy = match dns.remove("proxy-server-nameserver-policy") {
-        Some(Value::Object(m)) => m,
-        None => Map::new(),
-        _ => return None,
-    };
     for key in ["proxy-server-nameserver-policy", "nameserver-policy"] {
         let original = source_dns
             .and_then(|m| m.get(key))
             .and_then(Value::as_object);
-        for (name, value) in scoped(original, &names) {
-            if hosts.contains_key(&name) || policy.contains_key(&name) {
+        for (name, value) in scoped(original, &names, Selectors::Subscription) {
+            if protected.contains(name) || hosts.contains_key(name) || policy.contains_key(name) {
                 continue;
             }
             let servers: Vec<_> = strings(value)
@@ -172,7 +257,7 @@ pub(super) fn merge(profile: &mut Value, source: &Value, nodes: &[Value]) -> Opt
                 .map(Value::from)
                 .collect();
             if !servers.is_empty() {
-                policy.insert(name, Value::Array(servers));
+                policy.insert(name.into(), Value::Array(servers));
             }
         }
     }
@@ -186,4 +271,83 @@ pub(super) fn merge(profile: &mut Value, source: &Value, nodes: &[Value]) -> Opt
         );
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_label_wildcards_match_only_the_expected_retained_names() {
+        let table: Value = nextjson::from_str(
+            r#"{
+            "+.example": "suffix", "node.*.example, *.edge.test": "wildcard",
+            "node.a.example": "exact", ".private.test": "subdomains"
+        }"#,
+        )
+        .unwrap();
+        let names = [
+            "node.a.example",
+            "node.b.example",
+            "node.deep.b.example",
+            "edge.test",
+            "one.edge.test",
+            "a.one.edge.test",
+            "private.test",
+            "a.b.private.test",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let got: BTreeMap<_, _> = scoped(table.as_object(), &names, Selectors::Subscription)
+            .into_iter()
+            .map(|(name, value)| (name, value.as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            BTreeMap::from([
+                ("node.a.example", "exact"),
+                ("node.b.example", "wildcard"),
+                ("node.deep.b.example", "suffix"),
+                ("one.edge.test", "wildcard"),
+                ("a.b.private.test", "subdomains"),
+            ])
+        );
+    }
+
+    #[test]
+    fn local_proxy_dns_wins_over_imported_hosts_and_upstreams() {
+        let mut local: Value = nextjson::from_str(
+            r#"{"dns": {
+            "proxy-server-nameserver-policy": {"*.local.test, edge.*.example": ["192.0.2.53"]},
+            "proxy-server-hosts": {"+.pinned.test": "192.0.2.7"}
+        }}"#,
+        )
+        .unwrap();
+        let source: Value = nextjson::from_str(r#"{
+            "hosts": {"local.test, edge.a.example, node.pinned.test, node.public.test": "192.0.2.17"},
+            "dns":{"nameserver-policy": {"+.test": ["192.0.2.54"]}}
+        }"#).unwrap();
+        let nodes: Value = nextjson::from_str(
+            r#"[
+            {"server":"LOCAL.TEST."}, {"server":"edge.a.example"}, {"server":"node.pinned.test"},
+            {"server":"node.public.test"}, {"server":"dns.public.test"}
+        ]"#,
+        )
+        .unwrap();
+        merge(&mut local, &source, nodes.as_array().unwrap()).unwrap();
+        let hosts = local["dns"]["proxy-server-hosts"].as_object().unwrap();
+        let policy = local["dns"]["proxy-server-nameserver-policy"]
+            .as_object()
+            .unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts["+.pinned.test"].as_str(), Some("192.0.2.7"));
+        assert_eq!(hosts["node.public.test"].as_str(), Some("192.0.2.17"));
+        assert_eq!(policy.len(), 2);
+        assert_eq!(policy["dns.public.test"][0].as_str(), Some("192.0.2.54"));
+        assert_eq!(
+            policy["*.local.test, edge.*.example"][0].as_str(),
+            Some("192.0.2.53")
+        );
+    }
 }

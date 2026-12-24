@@ -1,8 +1,9 @@
 #![cfg(feature = "std")]
 
 use corduit::api;
+use corduit::engine::{Config, Corduit};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -82,4 +83,99 @@ fn literal_cidr_forwards_large_response_without_waiting_for_origin_eof() {
     let head = headers(&mut client);
     assert!(head.starts_with("HTTP/1.1 502"), "{head}");
     api::stop_corduit().unwrap();
+}
+
+#[test]
+fn http_and_mixed_route_get_and_connect_by_listener_and_socket_peer() {
+    for kind in ["http", "mixed"] {
+        let listen = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listen.local_addr().unwrap();
+        let target = origin.local_addr().unwrap();
+        let bind_client = || {
+            let socket =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            socket
+                .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                .unwrap();
+            let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+            (socket, port)
+        };
+        let (get, get_port) = bind_client();
+        let (connect, connect_port) = bind_client();
+        let (blocked, _) = bind_client();
+        let port = address.port();
+        let profile = Config::import_yaml(&format!(
+            "inbounds: [{{type: {kind}, tag: edge, listen: 127.0.0.1, port: {port}}}]\n\
+             outbounds: [{{type: direct, tag: DIRECT}}, {{type: reject, tag: REJECT}}]\n\
+             rules:\n  - {{match: 'AND,((IN-NAME,edge),(IN-TYPE,HTTP),(IN-PORT,{port}),(SRC-IP-CIDR,127.0.0.1/32),(SRC-PORT,{get_port}/{connect_port}))', action: direct}}\n  - {{type: match, outbound: REJECT}}"
+        )).unwrap();
+        let proxy = Corduit::from_profile(profile).unwrap();
+        drop(listen);
+        proxy.start().unwrap();
+
+        origin.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let accept = || {
+                let end = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    match origin.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(5)))
+                                .unwrap();
+                            return stream;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < end, "origin was not reached");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("cannot accept origin connection: {error}"),
+                    }
+                }
+            };
+            let mut get = BufReader::new(accept());
+            assert!(headers(&mut get).starts_with("GET /path HTTP/1.1\r\n"));
+            get.get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            let mut tunnel = accept();
+            let mut payload = [0; 2];
+            tunnel.read_exact(&mut payload).unwrap();
+            assert_eq!(&payload, b"hi");
+            tunnel.write_all(b"ok").unwrap();
+        });
+        let client = |socket: socket2::Socket| {
+            socket.connect(&address.into()).unwrap();
+            let stream = TcpStream::from(socket);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            BufReader::new(stream)
+        };
+
+        for (mut stream, request) in [
+            (
+                client(get),
+                format!("GET http://{target}/path HTTP/1.1\r\nHost: {target}\r\n\r\n"),
+            ),
+            (
+                client(connect),
+                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\nhi"),
+            ),
+        ] {
+            stream.get_mut().write_all(request.as_bytes()).unwrap();
+            assert!(headers(&mut stream).starts_with("HTTP/1.1 200"));
+            let mut payload = [0; 2];
+            stream.read_exact(&mut payload).unwrap();
+            assert_eq!(&payload, b"ok");
+        }
+        server.join().unwrap();
+
+        let mut stream = client(blocked);
+        write!(stream.get_mut(), "GET http://{target}/path HTTP/1.1\r\nHost: {target}\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n").unwrap();
+        assert!(headers(&mut stream).starts_with("HTTP/1.1 502"));
+        proxy.stop().unwrap();
+    }
 }

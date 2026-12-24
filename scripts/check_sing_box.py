@@ -15,6 +15,7 @@ TESTS = (
     'authenticated_socks5_tcp_and_udp',
     'authenticated_socks5_uot_versions',
     'socks5_ingress_uot_with_sing_box',
+    'relay_uot_with_sing_box',
     'shadowsocks_tcp_and_udp',
     'shadowsocks_2022_tcp_and_udp',
     'vmess_tcp_and_udp',

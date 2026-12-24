@@ -1,17 +1,21 @@
-//! Ordered CONNECT handshakes. Only the entry socket is dialled locally.
+//! Ordered CONNECT handshakes for TCP and explicit UoT exits.
+use super::GroupOutbound;
 use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
 use crate::common::stream::handshake::{interrupt, left};
 use crate::engine::config::chain_options::endpoint;
 #[cfg(test)]
 pub(in crate::engine::outbound) use crate::engine::config::chain_options::validate_chains;
+use crate::engine::config::proxy_options::UotVersion;
 #[cfg(test)]
 use crate::engine::config::{OutboundConfig, OutboundType};
 use crate::engine::error::{Error, Result};
 #[cfg(test)]
 use crate::engine::outbound;
 use crate::engine::outbound::tcp::RelayHandshake;
-use crate::engine::outbound::{OutboundProxy, ProxyRegistry, TargetAddr};
+use crate::engine::outbound::{
+    OutboundProxy, ProxyRegistry, TargetAddr, TcpHop, UdpReplySink, uot,
+};
 #[cfg(test)]
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -34,27 +38,39 @@ pub(in crate::engine::outbound) fn open_cancellable(
     cancel: Option<CancellationToken>,
 ) -> Result<BoxStream> {
     crate::engine::config::group_options::check_relay_members(members)?;
+    let end = Instant::now() + timeout.min(Duration::from_secs(30));
+    // Pin one generation, then release the registry before doing network I/O.
+    let hops = snapshot(&registry.read(), members)?;
+    open_pinned(&hops, target, end, &cancel.unwrap_or_default())
+}
+
+type RegistryView = std::collections::HashMap<String, Arc<dyn OutboundProxy>>;
+
+fn snapshot(view: &RegistryView, members: &[String]) -> Result<Vec<Arc<dyn OutboundProxy>>> {
+    members
+        .iter()
+        .map(|tag| {
+            view.get(tag)
+                .cloned()
+                .ok_or_else(|| Error::config(format!("Missing relay hop '{tag}'")))
+        })
+        .collect()
+}
+
+fn open_pinned(
+    proxies: &[Arc<dyn OutboundProxy>],
+    target: &TargetAddr,
+    end: Instant,
+    cancel: &CancellationToken,
+) -> Result<BoxStream> {
     let check = || {
-        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        if cancel.is_cancelled() {
             Err(Error::network("TCP relay handshake cancelled"))
         } else {
             Ok(())
         }
     };
     check()?;
-    let end = Instant::now() + timeout.min(Duration::from_secs(30));
-    // Pin one generation, then release the registry before doing network I/O.
-    let proxies: Vec<Arc<dyn OutboundProxy>> = {
-        let view = registry.read();
-        members
-            .iter()
-            .map(|tag| {
-                view.get(tag)
-                    .cloned()
-                    .ok_or_else(|| Error::config(format!("Missing relay hop '{tag}'")))
-            })
-            .collect::<Result<_>>()?
-    };
     let mut hops = Vec::with_capacity(proxies.len());
     for (i, proxy) in proxies.iter().enumerate() {
         let hop = proxy
@@ -87,19 +103,18 @@ pub(in crate::engine::outbound) fn open_cancellable(
     }
     check()?;
     left(end)?;
-    let token = cancel.clone().unwrap_or_default();
     let connect = || -> Result<_> {
         let entry = &hops[0].1;
         let tcp = crate::common::socket::connect_host(&entry.host(), entry.port(), left(end)?)?;
         // Keep cancellation and the absolute deadline active below every stream wrapper.
-        let guard = interrupt(&tcp, end, &token)?;
+        let guard = interrupt(&tcp, end, cancel)?;
         check()?;
         tcp.set_read_timeout(Some(left(end)?))?;
         tcp.set_write_timeout(Some(left(end)?))?;
         Ok((tcp, guard))
     };
     let (mut stream, _handshake_socket) = match hops[0].0 {
-        RelayHandshake::Entry(entry) => (entry.dial_entry(&token, next(0), end)?, None),
+        RelayHandshake::Entry(entry) => (entry.dial_entry(cancel, next(0), end)?, None),
         RelayHandshake::Socket(hop) => {
             let (tcp, guard) = connect()?;
             (hop.handshake_socket(tcp, next(0), end)?, Some(guard))
@@ -122,6 +137,103 @@ pub(in crate::engine::outbound) fn open_cancellable(
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     Ok(stream)
+}
+
+fn uot_version(proxy: &dyn OutboundProxy) -> Option<UotVersion> {
+    match proxy.tcp_hop()? {
+        TcpHop::Socks5(proxy) => proxy.uot_version(),
+        TcpHop::Shadowsocks(proxy) => proxy.uot_version(),
+        _ => None,
+    }
+}
+
+pub(super) struct DatagramPath {
+    proxies: Vec<Arc<dyn OutboundProxy>>,
+    client: uot::Client,
+    cancel: CancellationToken,
+}
+
+impl DatagramPath {
+    pub(super) fn stop(&self) {
+        self.cancel.cancel();
+        self.client.disconnect();
+    }
+
+    fn open(&self, target: &TargetAddr, end: Instant) -> Result<BoxStream> {
+        open_pinned(&self.proxies, target, end, &self.cancel)
+    }
+
+    pub(super) fn exchange(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+        self.client
+            .exchange(target, data, |host, end| self.open(host, end))
+    }
+
+    pub(super) fn submit(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &Arc<UdpReplySink>,
+    ) -> Result<()> {
+        self.client
+            .submit(target, data, sink, |host, end| self.open(host, end))
+    }
+}
+
+impl GroupOutbound {
+    pub(super) fn chain_supports_udp(&self) -> bool {
+        self.members
+            .last()
+            .and_then(|tag| self.find(tag))
+            .is_some_and(|exit| uot_version(exit.as_ref()).is_some())
+    }
+
+    pub(super) fn chain_udp<T>(&self, send: impl FnOnce(&DatagramPath) -> Result<T>) -> Result<T> {
+        if self.disable_udp {
+            return Err(Error::protocol("UDP disabled for this group"));
+        }
+        let (path, retired) = {
+            let registry = self.registry.read();
+            let mut active = self.chain_datagrams.lock();
+            let current = active.as_ref().filter(|path| {
+                self.members
+                    .iter()
+                    .zip(&path.proxies)
+                    .all(|(tag, previous)| {
+                        registry
+                            .get(tag)
+                            .is_some_and(|proxy| Arc::ptr_eq(proxy, previous))
+                    })
+            });
+            if let Some(path) = current {
+                (Ok(Arc::clone(path)), None)
+            } else {
+                let retired = active.take();
+                let path = snapshot(&registry, &self.members).and_then(|proxies| {
+                    let version = proxies
+                        .last()
+                        .and_then(|exit| uot_version(exit.as_ref()))
+                        .ok_or_else(|| {
+                            Error::protocol(
+                                "Relay exit requires explicit SOCKS5 or Shadowsocks UoT",
+                            )
+                        })?;
+                    let path = Arc::new(DatagramPath {
+                        proxies,
+                        client: uot::Client::new(version),
+                        cancel: CancellationToken::new(),
+                    });
+                    *active = Some(Arc::clone(&path));
+                    Ok(path)
+                });
+                (path, retired)
+            }
+        };
+        if let Some(retired) = retired {
+            retired.stop();
+        }
+        let path = path?;
+        self.dial.try_scope(|| send(&path))
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +310,44 @@ pub(in crate::engine::outbound) mod tests {
             }
         }
         GroupOutbound::new(profile.config.outbounds[2].clone(), registry).unwrap()
+    }
+
+    #[test]
+    fn uot_paths_are_isolated_and_retire_when_a_hop_is_replaced() {
+        let registry = ProxyRegistry::default();
+        let entry =
+            nextjson::from_str(r#"{"type":"http","tag":"entry","server":"127.0.0.1","port":8080}"#)
+                .unwrap();
+        let exit = nextjson::from_str(r#"{"type":"socks5","tag":"exit","server":"127.0.0.1","port":1080,"udp-over-tcp":true}"#).unwrap();
+        let config: OutboundConfig =
+            nextjson::from_str(r#"{"type":"relay","tag":"one","outbounds":["entry","exit"]}"#)
+                .unwrap();
+        let build = |config| build_outbound_proxy(config).unwrap().unwrap();
+        registry.write().insert("entry".into(), build(&entry));
+        registry.write().insert("exit".into(), build(&exit));
+        let first = GroupOutbound::new(config.clone(), registry.clone()).unwrap();
+        let mut second_config = config;
+        second_config.tag = "two".into();
+        let second = GroupOutbound::new(second_config, registry.clone()).unwrap();
+        let prepare = |group: &GroupOutbound| {
+            assert!(group.supports_udp());
+            group.chain_udp(|_| Ok(())).unwrap();
+            group.chain_datagrams.lock().as_ref().unwrap().clone()
+        };
+
+        let a = prepare(&first);
+        let b = prepare(&second);
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &prepare(&first)));
+        first.disconnect().unwrap();
+        assert!(a.cancel.is_cancelled());
+        assert!(!b.cancel.is_cancelled());
+        let a = prepare(&first);
+        registry.write().insert("entry".into(), build(&entry));
+        let fresh = prepare(&first);
+        assert!(!Arc::ptr_eq(&a, &fresh));
+        assert!(a.cancel.is_cancelled());
+        assert!(!fresh.cancel.is_cancelled());
     }
 
     fn receive(stream: &mut TcpStream, expected: &[u8]) {

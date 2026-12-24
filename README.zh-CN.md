@@ -73,6 +73,8 @@ rules:
 
 `relay` 按顺序连接 2 至 8 个不同的静态 TCP 节点，本机只拨号首跳。Snell、ShadowsocksR、Mieru 和未启用 TLS 的 GOST Relay 可用于任意一跳。启用 TLS 的 GOST Relay、OpenVPN 和 SSTP 仅限首跳。使用 OpenVPN 或 SSTP 时，第二跳须直接填写单播 IPv4 地址。完整限制见[各跳协议说明](wiki/Transports.zh-CN.md#故障切换与多跳代理)。
 
+末跳为 SOCKS5 或无插件 Shadowsocks 且设置 `udp-over-tcp: true` 时，UDP 可沿整条链转发。末跳要求旧版封装时选用 v1。各条链独立维护 UDP 关联，前置节点只需支持 TCP。[多跳 UDP 配置](wiki/Transports.zh-CN.md#故障切换与多跳代理)
+
 转发 UDP 时，自动组先检查节点能否处理目标地址和回包来源。Snell 入口即使请求域名，回包也需要源 IP。UoT v2 在这种情况下逐包携带地址。对端要求见 [UDP 路径选择](wiki/Transports.zh-CN.md#udp-路径选择)。
 
 ### 桌面流量接管与 DNS
@@ -128,7 +130,7 @@ TUN 使用 Fake-IP 时，`fake-ip-filter` 支持域名模式、`rule-set:<域名
 | Naive 与 MASQUE | Naive 使用 HTTP/2 CONNECT，可选 UoT v1/v2。MASQUE 的 CONNECT-UDP 支持 HTTP/1.1、HTTP/2 和可选的 HTTP/3。CONNECT-IP 需要 `ip-tunnel`，支持 HTTP/1.1 和 HTTP/2。 |
 | 其他出站 | AnyTLS 支持 UoT v1/v2。另支持 GOST Relay v1、TCP 上的 Mieru v3，以及固定主机公钥的 SSH `direct-tcpip`。SSH 只转发 TCP。ShadowQUIC 需要 `quic` 特性。 |
 | 系统流量策略 | Linux 和已取得 root 权限的 Android 可通过 cgroup v2 eBPF 按 UID 标记新建 TCP、UDP 套接字，双栈策略路由可由 Corduit 或宿主管理。Windows 使用 IP Helper 管理 Wintun 路由，可选用动态 WFP 过滤器将指定程序的连接限制在 Wintun 与回环接口上。详见[平台验收](wiki/Verification.zh-CN.md#系统流量策略)。 |
-| IP 隧道与组网 | 支持 WireGuard、IKEv2/IPsec、Tailscale/Headscale 和 EasyTier。[SSTP](wiki/Transports.zh-CN.md#sstp) 通过校验证书的 TLS 和 PPP 转发 IPv4 TCP 与 UDP。OpenVPN 客户端使用 `ip-tunnel`，支持用户态 IPv4 TUN、AES-GCM 和 [tls-auth、tls-crypt v1](wiki/Transports.zh-CN.md#openvpn-控制通道)。部分模式依赖系统权限或原生网络接口。 |
+| IP 隧道与组网 | 支持 WireGuard、IKEv2/IPsec、Tailscale/Headscale 和 EasyTier。SSTP 通过校验证书的 TLS 和 PPP 转发 IPv4 TCP 和 UDP。OpenVPN 使用 `ip-tunnel`，支持用户态 IPv4 或双栈 TUN、AES-GCM、`tls-auth` 和 `tls-crypt` v1。部分模式依赖系统权限或原生网络接口。[OpenVPN 配置](wiki/Transports.zh-CN.md#openvpn-控制通道) |
 | 可选传输 | ShadowTLS v3 只承载 TCP。TUIC v4 使用令牌，v5 使用 UUID 与密码，两者均支持原生数据报和 QUIC 流封装的 UDP。Hysteria v1 和 Hysteria2 均支持 TCP 与 UDP。Hysteria2 的 UDP 需服务端明确许可并协商 QUIC DATAGRAM。 |
 
 [免 root 的 tailnet 服务](wiki/Transports.zh-CN.md#免-root-的-tailnet-服务)通过 Rust 用户态协议栈将指定 TCP、UDP 端口映射到本机回环服务。每个节点使用独立身份，无需创建系统 TUN 设备。接管整机流量仍需满足相应平台的权限要求。

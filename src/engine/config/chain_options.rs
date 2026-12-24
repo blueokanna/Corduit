@@ -1,5 +1,5 @@
 //! Validate ordered TCP hops without dialing or resolving later endpoints.
-use super::proxy_options::{Socks4Options, Socks4Version, wants_tls};
+use super::proxy_options::{Socks4Options, Socks4Version, UotVersion, wants_tls};
 use super::shadowsocks_options::ShadowsocksOptions;
 use super::{OutboundConfig, OutboundType};
 use crate::engine::error::{Error, Result};
@@ -38,6 +38,15 @@ pub(crate) fn socks4a_target(target: &TargetAddr) -> bool {
                 && !host.contains(':')
         }
     }
+}
+
+pub(super) fn supports_uot_exit(node: &OutboundConfig) -> bool {
+    let compatible = match node.outbound_type {
+        OutboundType::Socks5 => true,
+        OutboundType::Shadowsocks => ShadowsocksOptions::supports_hop(node),
+        _ => false,
+    };
+    compatible && UotVersion::parse(node, false).is_ok_and(|version| version.is_some())
 }
 
 pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {

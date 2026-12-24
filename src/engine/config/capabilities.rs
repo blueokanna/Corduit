@@ -87,12 +87,23 @@ impl Config {
                 udp,
             }
         });
-        inbounds.chain(
-            self.outbounds
-                .iter()
-                .enumerate()
-                .map(|(index, node)| node.capabilities(index)),
-        )
+        inbounds.chain(self.outbounds.iter().enumerate().map(|(index, node)| {
+            let mut caps = node.capabilities(index);
+            if node.outbound_type == OutboundType::Relay
+                && caps.missing_feature.is_none()
+                && super::proxy_options::flag(node, "disable-udp", false)
+                    .is_ok_and(|disabled| !disabled)
+                && let Some(exit) = node
+                    .options
+                    .get("outbounds")
+                    .and_then(|members| members.as_array()?.last()?.as_str())
+                    .and_then(|tag| self.outbounds.iter().find(|hop| hop.tag == tag))
+                && super::chain_options::supports_uot_exit(exit)
+            {
+                caps.udp = UdpDelivery::Association;
+            }
+            caps
+        }))
     }
 }
 

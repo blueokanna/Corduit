@@ -158,6 +158,13 @@ impl super::TcpDialer for Socks5Outbound {
 }
 
 impl Socks5Outbound {
+    pub(super) fn uot_version(&self) -> Option<crate::engine::config::proxy_options::UotVersion> {
+        match self.datagrams.as_ref()? {
+            Datagrams::Stream(client) => client.version(),
+            Datagrams::Native(_) => None,
+        }
+    }
+
     fn connect_proxy(&self) -> Result<std::net::TcpStream> {
         crate::common::socket::connect_host(&self.server, self.port, Duration::from_secs(30))
             .map_err(Error::from)

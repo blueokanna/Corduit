@@ -15,6 +15,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
   RUSTDOCFLAGS: "-D warnings"
+  CORDUIT_RUST_STABLE: '1.97.0'
 
 jobs:
   # ---- Native matrix: build + full test on the three desktop OSes ----------
@@ -24,15 +25,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 2
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.CORDUIT_RUST_STABLE }}
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -77,10 +80,12 @@ jobs:
           export CORDUIT_SING_BOX="$work/$archive/sing-box"
           python3 scripts/check_sing_box.py
 
-      - name: Check Shadowsocks ingress against Concord and mihomo
+      - name: Check sing-box, Concord and mihomo interoperability
         if: runner.os == 'Windows'
-        timeout-minutes: 8
+        timeout-minutes: 12
         shell: pwsh
+        env:
+          RUST_MIN_STACK: '16777216'
         run: |
           $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'clash-peers')
           function Get-PeerAsset($url, $file, $sha256) {
@@ -89,6 +94,16 @@ jobs:
               throw "Could not verify $file"
             }
           }
+          $singBox = 'sing-box-1.14.10-windows-amd64'
+          $archive = Join-Path $work.FullName "$singBox.zip"
+          Get-PeerAsset "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/$singBox.zip" $archive 'd7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77'
+          Expand-Archive -LiteralPath $archive -DestinationPath $work.FullName
+          $env:CORDUIT_SING_BOX = Join-Path $work.FullName "$singBox/sing-box.exe"
+          if ((Get-FileHash -LiteralPath $env:CORDUIT_SING_BOX).Hash -ne '60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663') {
+            throw 'Could not verify extracted sing-box.exe'
+          }
+          python scripts/check_sing_box.py
+          if ($LASTEXITCODE -ne 0) { throw 'The sing-box matrix must pass' }
           $env:CORDUIT_CONCORD = Join-Path $work.FullName 'concord.exe'
           Get-PeerAsset 'https://github.com/concord-net/concord/releases/download/v0.1.0%2B3/concord-v0.1.0.3-x86_64-pc-windows-msvc.exe' $env:CORDUIT_CONCORD '6ddccdbb94b4fb5de537ea2f649142a4fca306826711729fd099ef42cbb94d42'
           $archive = Join-Path $work.FullName 'mihomo.zip'
@@ -102,6 +117,7 @@ jobs:
           }
 
       - name: Linux dual-stack TUN, cgroup eBPF and transparent UDP in isolated network namespaces
+        id: linux_capture
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -125,6 +141,20 @@ jobs:
           "$library" --ignored --exact "$test_name" --list | grep -Fx "$test_name: test"
           sudo -n timeout 60s unshare --net -- sh -ec 'ip link set lo up && exec "$@"' sh \
             "$library" --ignored --exact "$test_name" --nocapture
+          echo "library=$library" >> "$GITHUB_OUTPUT"
+
+      - name: Verify OpenSSH and OpenVPN 2.6 with independent servers
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          TEST_LIBRARY: ${{ steps.linux_capture.outputs.library }}
+        run: |
+          sudo -n apt-get update -qq
+          sudo -n apt-get install --no-install-recommends -y openssh-server openvpn openssl
+          sudo -n install -d -m 0755 /run/sshd
+          sudo -n env CORDUIT_TEST_SSH_PAM=yes unshare --net -- \
+            sh scripts/check_native_peers.sh "$TEST_LIBRARY" "$(id -un)"
 
       - name: Verify Windows WFP sessions and dual-stack traffic on a disposable Wintun
         if: runner.os == 'Windows'
@@ -177,7 +207,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust 1.95
         uses: dtolnay/rust-toolchain@1.95.0
@@ -219,56 +249,63 @@ jobs:
           CFLAGS_aarch64_linux_android: -ffreestanding -nostdlibinc -DRING_CORE_NOSTDLIBINC
         run: cargo +1.95.0 check --locked --all-targets --all-features --target aarch64-linux-android
 
-  # ---- Android: cross-check via `cross` (handles the NDK in Docker) --------
+  # ---- Android: check the four supported ABIs against the same NDK --------
   android:
-    name: Android (aarch64 + armv7 + x86_64)
+    name: Android (${{ matrix.target }})
     if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-linux-android, clang: aarch64-linux-android21-clang }
+          - { target: armv7-linux-androideabi, clang: armv7a-linux-androideabi21-clang }
+          - { target: x86_64-linux-android, clang: x86_64-linux-android21-clang }
+          - { target: i686-linux-android, clang: i686-linux-android21-clang }
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+          toolchain: ${{ env.CORDUIT_RUST_STABLE }}
+          targets: ${{ matrix.target }}
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-${{ matrix.target }}
+
+      - name: Select Android NDK r28c
+        shell: bash
+        env:
+          ANDROID_TARGET: ${{ matrix.target }}
+          ANDROID_CLANG: ${{ matrix.clang }}
+        run: |
+          ndk=28.2.13676358
+          bin="$ANDROID_HOME/ndk/$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          if [[ ! -x "$bin/$ANDROID_CLANG" ]]; then
+            sdkmanager "ndk;$ndk"
+          fi
+          test -x "$bin/$ANDROID_CLANG"
+          test -x "$bin/llvm-ar"
+          suffix=${ANDROID_TARGET//-/_}
+          echo "CC_$suffix=$bin/$ANDROID_CLANG" >> "$GITHUB_ENV"
+          echo "AR_$suffix=$bin/llvm-ar" >> "$GITHUB_ENV"
 
       - name: Cross check (Android)
-        uses: houseabsolute/actions-rust-cross@v1
-        with:
-          command: check
-          target: aarch64-linux-android
-          args: --locked --workspace --all-targets --all-features
-
-      - name: Cross check x86_64 (Android)
-        uses: houseabsolute/actions-rust-cross@v1
-        with:
-          command: check
-          target: x86_64-linux-android
-          args: --locked --workspace --all-targets --all-features
-
-      - name: Cross check armv7 (Android)
-        uses: houseabsolute/actions-rust-cross@v1
-        with:
-          command: check
-          target: armv7-linux-androideabi
-          args: --locked --workspace --all-targets --all-features
+        run: cargo check --locked --workspace --all-targets --all-features --target ${{ matrix.target }}
 
       # Full-feature Android at the declared MSRV, with the NDK toolchain.
       - name: Install Rust 1.95 (MSRV)
+        if: matrix.target == 'aarch64-linux-android'
         uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: aarch64-linux-android
 
       - name: Cross check (Android, MSRV, all features)
-        uses: houseabsolute/actions-rust-cross@v1
-        with:
-          command: check
-          target: aarch64-linux-android
-          toolchain: 1.95.0
-          args: --locked --workspace --all-targets --all-features
+        if: matrix.target == 'aarch64-linux-android'
+        run: cargo +1.95.0 check --locked --workspace --all-targets --all-features --target aarch64-linux-android
 
   # ---- iOS: cross-check on macOS (needs the Xcode toolchain) ---------------
   ios:
@@ -276,11 +313,12 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: ${{ env.CORDUIT_RUST_STABLE }}
           targets: aarch64-apple-ios
 
       - name: Cache cargo
@@ -318,9 +356,10 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: ${{ env.CORDUIT_RUST_STABLE }}
           targets: aarch64-unknown-linux-ohos
       - uses: Swatinem/rust-cache@v2
       - *cross-llvm
@@ -337,12 +376,12 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.97.0"
+          toolchain: ${{ env.CORDUIT_RUST_STABLE }}
           components: clippy, rustfmt
 
       - name: Cache cargo
@@ -350,6 +389,9 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy (profile policy)
+        run: cargo clippy --locked --manifest-path scripts/profile-policy/Cargo.toml --all-targets -- -D warnings
 
       - name: Format check
         run: |
@@ -363,10 +405,12 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.CORDUIT_RUST_STABLE }}
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -413,10 +457,12 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.CORDUIT_RUST_STABLE }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
@@ -446,7 +492,7 @@ jobs:
           python3 scripts/fuzz_profiles.py --target "$TARGET" --runs "$RUNS" --seed "$seed" --work "$RUNNER_TEMP/corduit-fuzz"
       - name: Retain failing input
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: fuzz-${{ matrix.target }}-${{ github.run_attempt }}
           path: |
@@ -465,7 +511,7 @@ jobs:
     env:
       WIKI_TOKEN: ${{ secrets.WIKI_PAT || github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Prepare wiki pages and validate internal links
         run: python3 scripts/prepare_wiki.py

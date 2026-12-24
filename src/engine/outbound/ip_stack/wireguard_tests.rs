@@ -217,7 +217,7 @@ fn rekey_delivers_late_packets_once_and_keeps_the_association() {
     let (tx, rx) = mpsc::channel();
     let sink = UdpReplySink::new(move |_, data| tx.send(data.to_vec()).unwrap());
     let mut server = Stack::new("10.0.0.1".parse().unwrap(), 1420);
-    let (socket, port) = server.open_udp().unwrap();
+    let (socket, port) = server.open_udp(server.local).unwrap();
     let remote = SocketAddr::new(server.local, port);
     let target = TargetAddr::Ip(remote);
     assert!(!stale.reusable());
@@ -291,7 +291,7 @@ fn rekey_delivers_late_packets_once_and_keeps_the_association() {
 #[cfg(any(unix, windows))]
 fn idle_driver_rechecks_generation_and_polls_pending_packets() {
     let mut stack = Stack::new("10.0.0.2".parse().unwrap(), 1420);
-    let (udp, _) = stack.open_udp().unwrap();
+    let (udp, _) = stack.open_udp(stack.local).unwrap();
     assert_eq!(stack.next_poll(), Duration::from_secs(1));
     stack
         .send_udp(udp, "10.0.0.1:53".parse().unwrap(), b"pending")
@@ -304,8 +304,8 @@ fn one_poll_delivers_a_full_udp_batch_in_order_at_each_mtu() {
     for mtu in [576, 1420, 16384, 20000, 32768, 65472] {
         let mut client = Stack::new("10.0.0.2".parse().unwrap(), mtu);
         let mut server = Stack::new("10.0.0.1".parse().unwrap(), mtu);
-        let (a, port) = client.open_udp().unwrap();
-        let (b, peer) = server.open_udp().unwrap();
+        let (a, port) = client.open_udp(client.local).unwrap();
+        let (b, peer) = server.open_udp(server.local).unwrap();
         let remote = SocketAddr::new(server.local, peer);
         let local = SocketAddr::new(client.local, port);
         let count = receive_batch(mtu);
@@ -341,7 +341,7 @@ fn wireguard_udp_round_trip_benchmark() {
     let (ready, target) = mpsc::channel();
     let peer = thread::spawn(move || {
         let mut server = Stack::new("10.0.0.1".parse().unwrap(), 1420);
-        let (handle, port) = server.open_udp().unwrap();
+        let (handle, port) = server.open_udp(server.local).unwrap();
         ready
             .send(TargetAddr::Ip(SocketAddr::new(server.local, port)))
             .unwrap();
@@ -399,8 +399,8 @@ fn udp_discards_wrong_peer_bad_checksum_truncation_and_padding() {
     for (source, peer) in [("10.0.0.2", "10.0.0.1"), ("2001:db8::2", "2001:db8::1")] {
         let mut client = Stack::new(source.parse().unwrap(), 1420);
         let mut server = Stack::new(peer.parse().unwrap(), 1420);
-        let (a, port) = client.open_udp().unwrap();
-        let (b, p) = server.open_udp().unwrap();
+        let (a, port) = client.open_udp(client.local).unwrap();
+        let (b, p) = server.open_udp(server.local).unwrap();
         let remote = SocketAddr::new(server.local, p);
         let local = SocketAddr::new(client.local, port);
         server.send_udp(b, local, b"payload").unwrap();

@@ -4,8 +4,13 @@
 
 use corduit::engine::connection_tracker::global_tracker;
 use recurse_x::{Message, Name, RData, Record, RrType, qtype::RrClass};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,24 +66,66 @@ fn dns_reply(query: &Message, address: Ipv4Addr) -> Vec<u8> {
     reply.to_bytes().unwrap()
 }
 
-fn nameserver(address: Ipv4Addr) -> (SocketAddr, std::thread::JoinHandle<()>) {
+struct Nameserver {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<[bool; 2]>>,
+}
+
+impl Nameserver {
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::Release);
+        assert_eq!(self.worker.take().unwrap().join().unwrap(), [true, true]);
+    }
+}
+
+impl Drop for Nameserver {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn nameserver(address: Ipv4Addr) -> (SocketAddr, Nameserver) {
     let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
-    dns.set_read_timeout(Some(TIMEOUT)).unwrap();
+    dns.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
     let endpoint = dns.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
+    let stop = Arc::new(AtomicBool::new(false));
+    let running = stop.clone();
+    let worker = std::thread::spawn(move || {
         let mut buf = [0; 4096];
-        let mut expected = vec![RrType::A, RrType::AAAA];
-        while !expected.is_empty() {
-            let (n, from) = dns.recv_from(&mut buf).unwrap();
+        let mut seen = [false; 2];
+        // An empty AAAA answer without an SOA need not be cached. Keep
+        // answering while the test uses this upstream across roles and dials.
+        while !running.load(Ordering::Acquire) {
+            let (n, from) = match dns.recv_from(&mut buf) {
+                Ok(packet) => packet,
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    continue;
+                }
+                Err(e) => panic!("loopback DNS receive failed: {e}"),
+            };
             let query = Message::parse(&buf[..n]).unwrap();
             let q = query.question().unwrap();
             assert_eq!(q.qname, Name::from_ascii("shared.test").unwrap());
-            assert!(expected.contains(&q.qtype));
-            expected.retain(|kind| *kind != q.qtype);
+            match q.qtype {
+                RrType::A => seen[0] = true,
+                RrType::AAAA => seen[1] = true,
+                other => panic!("unexpected query type {other:?}"),
+            }
             dns.send_to(&dns_reply(&query, address), from).unwrap();
         }
+        seen
     });
-    (endpoint, server)
+    (
+        endpoint,
+        Nameserver {
+            stop,
+            worker: Some(worker),
+        },
+    )
 }
 
 fn profile(port: u16, dns: SocketAddr, concurrent: bool) -> corduit::engine::Config {
@@ -140,7 +187,7 @@ rules: ['MATCH,DIRECT']"#
     let source = source.replace(&general.to_string(), &second.to_string()).replace(&direct.to_string(), &spare.to_string()).replace("  hosts:", &format!("  direct-nameserver-follow-policy: true\n  proxy-server-nameserver-policy: {{'shared.test': '{policy}'}}\n  hosts:"));
     check(&source, [5, 5, 4]);
     for task in [a, b, c, d, e] {
-        task.join().unwrap();
+        task.finish();
     }
     unused.set_nonblocking(true).unwrap();
     assert_eq!(
@@ -206,7 +253,7 @@ rules: ['MATCH,DIRECT']"#
             .unwrap(),
         [Ipv4Addr::new(192, 0, 2, 1)]
     );
-    worker.join().unwrap();
+    worker.finish();
     config.dns.use_hosts = false;
     assert!(config.dns.resolver_settings().proxy_hosts.is_empty());
     assert!(Config::import_yaml(&source.replace("2001:db8::1", "invalid")).is_err());
@@ -289,9 +336,9 @@ fn direct_udp_and_proxy_policy_misses_use_their_own_upstreams() {
         outbound.relay_udp_packet(&target, b"ping").unwrap(),
         b"pong"
     );
-    for task in [a, b, echo] {
-        task.join().unwrap();
-    }
+    echo.join().unwrap();
+    a.finish();
+    b.finish();
     unused.set_nonblocking(true).unwrap();
     assert_eq!(
         unused.recv(&mut [0; 512]).unwrap_err().kind(),
@@ -302,7 +349,6 @@ fn direct_udp_and_proxy_policy_misses_use_their_own_upstreams() {
 #[test]
 fn embedded_engines_keep_distinct_dns_and_live_connections_across_reload_and_stop() {
     use corduit::dns::engine_resolver::resolver;
-    use std::sync::Arc;
 
     let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
     let a_port = reserve();
@@ -328,7 +374,7 @@ fn embedded_engines_keep_distinct_dns_and_live_connections_across_reload_and_sto
         a_dial.resolve_host_all("shared.test", TIMEOUT).unwrap(),
         [Ipv4Addr::new(192, 0, 2, 1)]
     );
-    a_server.join().unwrap();
+    a_server.finish();
 
     let client = std::thread::spawn(move || connect(b_addr, "shared.test", target.port(), false));
     peer.set_nonblocking(true).unwrap();
@@ -352,7 +398,6 @@ fn embedded_engines_keep_distinct_dns_and_live_connections_across_reload_and_sto
     assert_eq!(&message, b"ping");
     upstream.write_all(b"pong").unwrap();
     let mut client = client.join().unwrap();
-    b_server.join().unwrap();
     let active = b.connection_tracker().get_all();
     assert_eq!(active.len(), 1);
     assert!(a.connection_tracker().get_all().is_empty());
@@ -373,7 +418,7 @@ fn embedded_engines_keep_distinct_dns_and_live_connections_across_reload_and_sto
         a_dial.resolve_host_all("shared.test", TIMEOUT).unwrap(),
         [Ipv4Addr::new(192, 0, 2, 2)]
     );
-    next_server.join().unwrap();
+    next_server.finish();
     a.stop().unwrap();
     assert_eq!(
         a_dial
@@ -394,6 +439,7 @@ fn embedded_engines_keep_distinct_dns_and_live_connections_across_reload_and_sto
         b_dial.resolve_host_all("shared.test", TIMEOUT).unwrap(),
         [Ipv4Addr::LOCALHOST]
     );
+    b_server.finish();
     assert!(!b_dial.tcp_concurrent());
     assert!(b.connection_tracker().get(&active[0].id).is_some());
     client.write_all(b"more").unwrap();
@@ -480,7 +526,7 @@ fn remote_names_do_not_reach_local_dns_and_direct_records_the_peer() {
     }
     let direct = direct.join().unwrap();
     let peers = server.join().unwrap();
-    node_server.join().unwrap();
+    node_server.finish();
     general.set_nonblocking(true).unwrap();
     assert_eq!(
         general.recv(&mut buf).unwrap_err().kind(),

@@ -324,7 +324,7 @@ mod tests {
         let mut inbound = Inbound::new(local, 1280, &[rule]);
         let mut peer = Stack::new(remote, 1280);
         let mut request = |inbound: &mut Inbound| {
-            let (socket, port) = peer.open_udp().unwrap();
+            let (socket, port) = peer.open_udp(peer.local).unwrap();
             peer.send_udp(socket, SocketAddr::new(local, rule.port), b"request")
                 .unwrap();
             let (packets, _, _) = peer.poll([]);

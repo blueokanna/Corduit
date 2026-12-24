@@ -1,11 +1,12 @@
-//! Native OpenVPN 2.6 client for IPv4 TUN servers using TLS 1.2/1.3,
+//! Native OpenVPN 2.6 client for IPv4 or dual-stack TUN servers using TLS 1.2/1.3,
 //! key method 2, NCP AES-GCM and P_DATA_V2. Both outer transports carry
 //! TCP and UDP through Corduit's user-mode stack. No OS interface is opened.
 //!
 //! `proto` is `tcp` (default) or `udp`. `sni` defaults to `server`. `ca-cert`
 //! replaces system roots. Supply `client-cert` and `client-key` (PEM text or
-//! paths, like `ca-cert`), `username` and `password`, or both pairs. `mtu`
-//! caps the inner packet size (576..=1500, default 1400). Control packets can
+//! paths, like `ca-cert`) for TLS 1.3, `username` and `password`, or both pairs.
+//! `mtu` caps the inner packet size (576..=1500, default 1400). An assigned
+//! IPv6 address requires an MTU of at least 1280. Control packets can
 //! use `tls-auth` or `tls-crypt` v1 with an OpenVPN static key. Compression,
 //! fragmentation, tls-crypt-v2 and mandatory TLS-EKM are unsupported.
 //! Rekey ends the link. The next flow performs a fresh authenticated setup.
@@ -25,21 +26,19 @@ mod transport;
 use self::config::Options;
 use self::data::PING;
 use self::negotiate::Session;
-use super::ip_stack::{
-    IpLink, MAX_BURST, ipv4_destination as destination, ipv4_hop, valid_ipv4 as valid_ip,
-};
+use super::ip_stack::{IpLink, MAX_BURST, ipv4_destination, ipv4_hop, valid_ipv4 as valid_ip};
 use super::{OutboundProxy, RelayEntry, TargetAddr, TcpDialer, TcpHop, UdpReplySink};
 use crate::common::CancellationToken;
-use crate::common::socket::resolve_host;
+use crate::common::socket::{resolve_destination, resolve_host};
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
 #[cfg(test)]
 use crate::engine::config::OutboundType;
+use crate::engine::config::chain_options::connect_ip_unicast;
 use crate::engine::error::{Error, Result};
 use courierust::courierust_net::outbound::generation;
 use parking_lot::Mutex;
-#[cfg(test)]
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -67,6 +66,28 @@ fn remaining(deadline: Instant) -> Result<Duration> {
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
         .ok_or_else(|| Error::network("OpenVPN setup timed out"))
+}
+
+fn destination(target: &TargetAddr, deadline: Instant, link: &IpLink) -> Result<SocketAddr> {
+    if !link.has_ipv6() {
+        return ipv4_destination(target, deadline);
+    }
+    let valid = |address: &SocketAddr| {
+        address.port() != 0
+            && match address.ip() {
+                IpAddr::V4(ip) => valid_ip(ip),
+                ip => connect_ip_unicast(ip),
+            }
+    };
+    match target {
+        TargetAddr::Ip(address) => Some(*address).filter(valid),
+        TargetAddr::Domain(host, port) => resolve_destination(host, *port, remaining(deadline)?)?
+            .into_iter()
+            .find(valid),
+    }
+    .ok_or_else(|| {
+        Error::protocol("OpenVPN target requires a unicast address in a negotiated family")
+    })
 }
 
 /// Authenticated, shared OpenVPN tunnel for this outbound's flows.
@@ -127,11 +148,10 @@ impl OpenVpnOutbound {
                 }
             };
             setup.check()?;
-            let link = Arc::new(IpLink::new(
-                session.local.into(),
-                session.mtu,
-                setup.network,
-            ));
+            let link = Arc::new(match session.ipv6 {
+                Some(ip) => IpLink::dual_stack(session.local, ip, session.mtu, setup.network)?,
+                None => IpLink::new(session.local.into(), session.mtu, setup.network),
+            });
             let worker = link.clone();
             std::thread::Builder::new()
                 .name("corduit-openvpn".into())
@@ -213,11 +233,7 @@ fn drive(link: &IpLink, mut session: Session) -> Result<()> {
             && let Some(plain) = session.data.open(packet)
         {
             last_in = Instant::now();
-            if (20..=session.mtu).contains(&plain.len())
-                && plain[0] >> 4 == 4
-                && plain[16..20] == session.local.octets()
-                && usize::from(u16::from_be_bytes([plain[2], plain[3]])) == plain.len()
-            {
+            if session.accepts_packet(&plain) {
                 incoming = Some(plain);
             }
         }
@@ -251,8 +267,8 @@ impl RelayEntry for OpenVpnOutbound {
         super::tcp::check_cancelled(cancel)?;
         let deadline = end.min(Instant::now() + SETUP);
         remaining(deadline)?;
-        let remote = destination(target, deadline)?;
         let link = self.connected(deadline, cancel)?;
+        let remote = destination(target, deadline, &link)?;
         let channel = link.tcp(remote, deadline, cancel, None)?;
         channel.cancel_on(cancel);
         Ok(Box::new(channel))
@@ -290,22 +306,21 @@ impl OutboundProxy for OpenVpnOutbound {
     }
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
         let deadline = Instant::now() + SETUP;
-        let remote = destination(target, deadline)?;
-        self.connected(deadline, &CancellationToken::new())?
-            .exchange(remote, data)
+        let link = self.connected(deadline, &CancellationToken::new())?;
+        link.exchange(destination(target, deadline, &link)?, data)
     }
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
         let deadline = Instant::now() + SETUP;
-        self.connected(deadline, &CancellationToken::new())?
-            .submit(target, data, sink, || destination(target, deadline))
+        let link = self.connected(deadline, &CancellationToken::new())?;
+        link.submit(target, data, sink, || destination(target, deadline, &link))
     }
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
         let deadline = Instant::now() + probe.remaining()?;
         let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
-        let remote = destination(&target, deadline)?;
         let cancel = CancellationToken::new();
         let link = self.connected(deadline, &cancel)?;
+        let remote = destination(&target, deadline, &link)?;
         let stream = link.tcp(remote, deadline, &cancel, Some(deadline))?;
         probe.finish_stream(Box::new(stream))
     }

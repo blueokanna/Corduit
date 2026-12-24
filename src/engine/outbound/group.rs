@@ -246,6 +246,7 @@ pub struct GroupOutbound {
     cursor: AtomicUsize,
     udp_cursor: AtomicUsize,
     disable_udp: bool,
+    chain_datagrams: parking_lot::Mutex<Option<Arc<chain::DatagramPath>>>,
     /// Hysteresis for `url-test`, and the choice it is currently sticking to.
     tolerance: Duration,
     sticky: AtomicUsize,
@@ -388,6 +389,7 @@ impl GroupOutbound {
             cursor: AtomicUsize::new(0),
             udp_cursor: AtomicUsize::new(0),
             disable_udp,
+            chain_datagrams: parking_lot::Mutex::new(None),
             tolerance,
             sticky: AtomicUsize::new(usize::MAX),
             udp_sticky: AtomicUsize::new(usize::MAX),
@@ -726,6 +728,10 @@ impl OutboundProxy for GroupOutbound {
     }
 
     fn disconnect(&self) -> Result<()> {
+        let path = self.chain_datagrams.lock().take();
+        if let Some(path) = path {
+            path.stop();
+        }
         Ok(())
     }
 
@@ -769,6 +775,9 @@ impl OutboundProxy for GroupOutbound {
     }
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+        if self.strategy == GroupStrategy::Relay {
+            return self.chain_udp(|path| path.exchange(target, data));
+        }
         self.with_udp(target, udp::Delivery::Exchange, |proxy| {
             proxy.relay_udp_packet(target, data)
         })
@@ -778,6 +787,9 @@ impl OutboundProxy for GroupOutbound {
     /// is what the rules selected; the default implementation here would fall
     /// back to the member's blocking one-shot relay instead.
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        if self.strategy == GroupStrategy::Relay {
+            return self.chain_udp(|path| path.submit(target, data, sink));
+        }
         let delivery = if sink.needs_ip_reply(target) {
             udp::Delivery::IpReply
         } else {

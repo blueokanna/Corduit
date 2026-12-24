@@ -10,8 +10,8 @@ use courierust::courierust_tls::{
 use courierust::{courierust_error as tls_io, courierust_io};
 use smoltcp::socket::tcp;
 use std::collections::VecDeque;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc;
 use std::thread;
 
@@ -687,7 +687,7 @@ fn tcp_framer_keeps_partial_reads_and_rejects_oversize_before_body() {
 }
 
 #[test]
-#[ignore = "requires a configured OpenVPN 2.6 server, tunneled HTTP URL and UDP echo service"]
+#[ignore = "requires the OpenVPN 2.6 fixture or a configured server and tunneled origins"]
 fn openvpn_26_external_peer() {
     let required = |name: &str| {
         std::env::var(format!("CORDUIT_OPENVPN_{name}"))
@@ -720,13 +720,80 @@ fn openvpn_26_external_peer() {
         options,
     })
     .unwrap();
-    let udp = TargetAddr::Ip(required("UDP_ECHO").parse().unwrap());
-    let http = required("HTTP_URL");
     outbound.connect().unwrap();
-    let data = b"Corduit OpenVPN echo";
-    assert_eq!(outbound.relay_udp_packet(&udp, data).unwrap(), data);
-    outbound
-        .test_http_latency(&http, Duration::from_secs(10))
-        .unwrap();
+    if let Ok(addresses) = std::env::var("CORDUIT_OPENVPN_TEST_ORIGIN") {
+        for ip in addresses.split(',') {
+            check_origins(&outbound, ip.parse().unwrap());
+        }
+    } else {
+        let target = TargetAddr::Ip(required("UDP_ECHO").parse().unwrap());
+        let http = required("HTTP_URL");
+        let data = b"Corduit OpenVPN echo";
+        assert_eq!(outbound.relay_udp_packet(&target, data).unwrap(), data);
+        outbound.test_http_latency(&http, WAIT).unwrap();
+    }
     outbound.disconnect().unwrap();
+}
+
+fn check_origins(outbound: &OpenVpnOutbound, ip: IpAddr) {
+    let tcp = TcpListener::bind((ip, 0)).unwrap();
+    let udp = UdpSocket::bind((ip, 0)).unwrap();
+    let target = TargetAddr::Ip(udp.local_addr().unwrap());
+    let origin = tcp.local_addr().unwrap();
+    let data = b"Corduit OpenVPN echo";
+    tcp.set_nonblocking(true).unwrap();
+    udp.set_read_timeout(Some(WAIT)).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut packet = [0; 64];
+            let (len, source) = udp.recv_from(&mut packet).unwrap();
+            assert_eq!(&packet[..len], data);
+            udp.send_to(data, source).unwrap();
+            let (len, source) = udp.recv_from(&mut packet).unwrap();
+            assert_eq!(&packet[..len], data);
+            for reply in [b"first".as_slice(), b"second"] {
+                udp.send_to(reply, source).unwrap();
+            }
+        });
+        scope.spawn(move || {
+            let deadline = Instant::now() + WAIT;
+            let mut stream = loop {
+                match tcp.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(err)
+                        if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("OpenVPN HTTP origin: {err}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            let request =
+                format!("GET /probe HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
+            let mut received = vec![0; request.len()];
+            stream.read_exact(&mut received).unwrap();
+            assert_eq!(received, request.as_bytes());
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(outbound.relay_udp_packet(&target, data).unwrap(), data);
+        let (send, recv) = mpsc::channel();
+        let sink = UdpReplySink::new(move |address, reply| {
+            let _ = send.send((address.clone(), reply.to_vec()));
+        });
+        outbound.udp_submit(&target, data, &sink).unwrap();
+        for reply in [b"first".as_slice(), b"second"] {
+            assert_eq!(
+                recv.recv_timeout(WAIT).unwrap(),
+                (target.clone(), reply.to_vec())
+            );
+        }
+        outbound
+            .test_http_latency(&format!("http://{origin}/probe"), WAIT)
+            .unwrap();
+    });
 }

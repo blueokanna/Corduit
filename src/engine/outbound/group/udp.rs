@@ -127,8 +127,11 @@ impl GroupOutbound {
     }
 
     pub(super) fn udp_capability(&self, walk: &mut UdpEligibility) -> bool {
-        if self.disable_udp || self.strategy == GroupStrategy::Relay {
+        if self.disable_udp {
             return false;
+        }
+        if self.strategy == GroupStrategy::Relay {
+            return self.chain_supports_udp();
         }
         if walk.depth >= MAX_GROUP_DEPTH {
             return walk.include_denials;

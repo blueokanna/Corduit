@@ -48,10 +48,10 @@ use courierust::courierust_http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
 };
 use courierust::courierust_io::{BufReader, SliceReader};
-use courierust::courierust_server::{Handler, ServerConfig, serve_connection};
+use courierust::courierust_server::{ConnectionInfo, Handler, ServerConfig, serve_connection};
 use parking_lot::Mutex;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -88,7 +88,7 @@ pub(crate) fn proxy_server_config() -> ServerConfig {
 /// answer a request form courierust's parser refuses, everything else is the
 /// server's business.
 pub(crate) fn serve_proxy_connection(
-    Accepted { stream, slot, .. }: Accepted,
+    Accepted { stream, slot, peer }: Accepted,
     handler: &HttpProxyHandler,
     config: &ServerConfig,
 ) -> std::result::Result<(), String> {
@@ -100,7 +100,7 @@ pub(crate) fn serve_proxy_connection(
         Some(head_len) => {
             let _ = stream.set_read_timeout(Some(PROXY_READ_TIMEOUT));
             let _ = stream.set_write_timeout(Some(PROXY_READ_TIMEOUT));
-            serve_connect(stream, slot, handler, head_len)
+            serve_connect(stream, slot, handler, head_len, peer)
         }
         None => serve_connection(stream, handler, config).map_err(|e| e.to_string()),
     }
@@ -160,6 +160,7 @@ fn serve_connect(
     slot: Slot,
     handler: &HttpProxyHandler,
     head_len: usize,
+    peer: SocketAddr,
 ) -> std::result::Result<(), String> {
     let mut head = vec![0u8; head_len];
     stream
@@ -206,18 +207,7 @@ fn serve_connect(
     let outbound_tag = handler
         .router
         .route_with_hint(
-            &RouteRequest {
-                domain: destination.is_none().then_some(&host),
-                dst_ip: destination,
-                dst_port: Some(port),
-                inbound: InboundContext {
-                    name: Some(handler.kind),
-                    inbound_type: Some("HTTP"),
-                    user: user.as_deref(),
-                    port: Some(handler.listen_port),
-                },
-                ..RouteRequest::default()
-            },
+            &handler.route_request(&host, destination, port, Some(peer), user.as_deref()),
             hint.as_deref(),
         )
         .outbound;
@@ -243,7 +233,7 @@ fn serve_connect(
         outbound_tag,
         host,
         port,
-        kind: handler.kind,
+        tag: &handler.tag,
     }
     .relay(stream, slot, handler.outbound_manager.connection_tracker());
     Ok(())
@@ -340,19 +330,19 @@ fn write_text(
 }
 
 /// Route one `CONNECT` tunnel and track it through the final socket close.
-struct ConnectRelay {
+struct ConnectRelay<'a> {
     outbound: Arc<dyn OutboundProxy>,
     outbound_tag: String,
     host: String,
     port: u16,
-    kind: &'static str,
+    tag: &'a str,
 }
 
-impl ConnectRelay {
+impl ConnectRelay<'_> {
     fn relay(&self, client: TcpStream, slot: Slot, tracker: Arc<ConnectionTracker>) {
         let ip = self.host.parse::<IpAddr>().ok();
         let tracked = tracker.track(TrackedConnection::new_with_ip(
-            self.kind.to_string(),
+            self.tag.to_owned(),
             self.outbound_tag.clone(),
             self.host.clone(),
             ip.map(|address| address.to_string()),
@@ -400,10 +390,9 @@ impl Drop for HttpExchange {
 
 /// The HTTP proxy surface: authenticate, route, then forward.
 ///
-/// Shared by the `http` and `mixed` inbounds; `kind` only labels the
-/// connections they report to the tracker (`http` / `mixed`).
+/// Shared by HTTP listeners and the HTTP side of mixed listeners.
 pub(crate) struct HttpProxyHandler {
-    kind: &'static str,
+    tag: String,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     auth: Arc<InboundAuth>,
@@ -416,14 +405,14 @@ pub(crate) struct HttpProxyHandler {
 impl HttpProxyHandler {
     /// Build the handler for one listener.
     pub(crate) fn new(
-        kind: &'static str,
+        tag: String,
         router: Arc<Router>,
         outbound_manager: Arc<OutboundManager>,
         auth: Arc<InboundAuth>,
         listen_port: u16,
     ) -> Self {
         Self {
-            kind,
+            tag,
             router,
             outbound_manager,
             auth,
@@ -436,27 +425,49 @@ impl HttpProxyHandler {
         self.listen_port
     }
 
+    pub(crate) fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn route_request<'a>(
+        &'a self,
+        host: &'a str,
+        destination: Option<IpAddr>,
+        port: u16,
+        peer: Option<SocketAddr>,
+        user: Option<&'a str>,
+    ) -> RouteRequest<'a> {
+        RouteRequest {
+            domain: destination.is_none().then_some(host),
+            dst_ip: destination,
+            dst_port: Some(port),
+            src_ip: peer.map(|peer| peer.ip().to_canonical()),
+            src_port: peer.map(|peer| peer.port()),
+            inbound: InboundContext {
+                name: Some(&self.tag),
+                inbound_type: Some("HTTP"),
+                user,
+                port: Some(self.listen_port),
+            },
+            ..RouteRequest::default()
+        }
+    }
+
     /// Forward a plain proxy request and return the origin's response.
-    fn forward(&self, req: Request<Body>, user: Option<&str>) -> Result<Response<Body>> {
+    fn forward(
+        &self,
+        req: Request<Body>,
+        peer: Option<SocketAddr>,
+        user: Option<&str>,
+    ) -> Result<Response<Body>> {
         let (host, port) = parse_http_target(&req)
             .ok_or_else(|| Error::protocol("Invalid HTTP proxy request: missing host"))?;
 
         let destination = host.parse::<IpAddr>().ok();
-        let outbound_tag = {
-            let decision = self.router.route(&RouteRequest {
-                domain: destination.is_none().then_some(&host),
-                dst_ip: destination,
-                dst_port: Some(port),
-                inbound: InboundContext {
-                    name: Some(self.kind),
-                    inbound_type: Some("HTTP"),
-                    user,
-                    port: Some(self.listen_port),
-                },
-                ..RouteRequest::default()
-            });
-            decision.outbound
-        };
+        let outbound_tag = self
+            .router
+            .route(&self.route_request(&host, destination, port, peer, user))
+            .outbound;
         tracing::debug!(%host, port, %outbound_tag, "HTTP route");
 
         let outbound = self
@@ -474,7 +485,7 @@ impl HttpProxyHandler {
         };
         let tracker = self.outbound_manager.connection_tracker();
         let tracked = tracker.track(TrackedConnection::new_with_ip(
-            self.kind.to_owned(),
+            self.tag.clone(),
             outbound_tag,
             host.clone(),
             destination.map(|ip| ip.to_string()),
@@ -518,22 +529,31 @@ impl HttpProxyHandler {
 
         forward::read_http_response(&mut client_side, is_head)
     }
-}
 
-impl Handler for HttpProxyHandler {
-    fn handle(&self, req: Request<Body>) -> Response<Body> {
+    fn handle_request(&self, req: Request<Body>, peer: Option<SocketAddr>) -> Response<Body> {
         let Ok(user) = self.auth.authenticate_http(&req.headers) else {
             tracing::info!("Rejecting unauthenticated HTTP request");
             return proxy_auth_required();
         };
 
-        match self.forward(req, user.as_deref()) {
+        match self.forward(req, peer, user.as_deref()) {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::error!("HTTP proxy error: {}", e);
                 error_response(StatusCode::BAD_GATEWAY, &format!("Proxy error: {e}"))
             }
         }
+    }
+}
+
+impl Handler for HttpProxyHandler {
+    fn handle(&self, req: Request<Body>) -> Response<Body> {
+        self.handle_request(req, None)
+    }
+
+    fn handle_connected(&self, info: &ConnectionInfo, req: Request<Body>) -> Response<Body> {
+        let peer = (info.peer.port() != 0 && !info.peer.ip().is_unspecified()).then_some(info.peer);
+        self.handle_request(req, peer)
     }
 }
 
@@ -589,7 +609,7 @@ impl HttpInbound {
 
         let (listener, addr) = bind_tcp_listener(&self.config.listen, self.config.port, "HTTP")?;
         let handler = Arc::new(HttpProxyHandler::new(
-            "http",
+            self.config.tag.clone(),
             Arc::clone(&self.router),
             Arc::clone(&self.outbound_manager),
             Arc::clone(&self.auth),

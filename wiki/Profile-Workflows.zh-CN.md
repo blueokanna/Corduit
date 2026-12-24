@@ -32,7 +32,7 @@ RUST_MIN_STACK=16777216 cargo test --locked --all-features --test profile_policy
 
 [策略文件](../scripts/profile-policy/policy.json)在编译时嵌入，修改后需要重新构建。模块读取输入的 `proxies`，重新生成仅监听回环地址的配置。它会清理不可见字符、合并连续空白、剔除流量提示，按地区、倍率和家宽标签生成非空分组。归一化后名称相同且内容一致的节点合并。内容冲突则转换失败。`custom-proxies` 用于增加本地节点，`exclude-groups` 可按分类排除节点。嵌入私人节点凭据后，模块文件本身也应按密钥管理。
 
-节点名称归一化后再解析 `dialer-proxy`。出口名称保留给静态 TCP 中继组。缺失中继、循环引用或超过八跳会使转换失败。内核还会检查每一跳可使用的传输协议。
+节点名称归一化后再解析 `dialer-proxy`。出口名称保留给静态中继组。缺失中继、循环引用或超过八跳会使转换失败。内核检查各跳允许的传输协议。末跳符合条件并显式启用 UoT 时，生成的多跳组也可转发 UDP。[多跳传输约束](Transports.zh-CN.md#故障切换与多跳代理)
 
 | 策略选项 | 作用 |
 | --- | --- |
@@ -40,9 +40,11 @@ RUST_MIN_STACK=16777216 cargo test --locked --all-features --test profile_policy
 | `remote-rules` | 从经 jsDelivr 分发的 `appshubcc/bett-rules` 生成 MRS 声明。关闭后只保留 `profile` 中的本地规则。启用前应审查来源和缓存目录。 |
 | `minimal`、`include-all-in-services` | 极简模式省略区域和服务组。生成服务组时，可以将单个节点也加入备选项。 |
 | `block-foreign-quic` | 启用远程规则时，根据 CN 域名及 IP 规则集增加 UDP 443 拒绝规则。使用相同端口的其他 UDP 协议也受影响。 |
-| `import-node-dns` | 默认关闭。仅对保留的订阅服务器名称展开原订阅的 hosts 和分组 DNS 匹配项。已有的本地精确映射优先。IP 字面量上游可保留完整限定的 TLS 身份。启用前应审查服务器地址及解析器。 |
+| `import-node-dns` | 默认关闭。仅对保留的订阅服务器名称展开 hosts 和分组 DNS 选择器。本地节点的 hosts 和 DNS 策略优先。IP 字面量上游可保留完整限定的 TLS 身份。 |
 
 策略依据参考脚本用 Rust 编写，为生成配置中已声明的域名提供器添加 Fake-IP 排除项。导入节点 DNS 时使用域名模式。按规则集或 GeoSite 类别选择 DNS 上游仍未支持。模块使用本地策略设置生成回环监听配置。[参考脚本](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js)
+
+导入使用参考脚本的域名标签语义。`+.example` 匹配域名本身及其子域，`.example` 匹配子域。`node.*.example` 和 `*.edge.test` 中的每个星号只匹配一级。导入结果只写入保留节点的精确名称，已匹配本地 Corduit 节点策略的名称继续使用本地设置。
 
 ## WebAssembly 接口
 
@@ -64,12 +66,12 @@ Corduit 的 [wasm32 解释器](../src/engine/wasm_vm.rs)先校验再执行，使
 
 `apply_metered` 和 `apply_trusted_metered` 返回通过校验的配置和本次调用的 `ScriptUsage`。执行预算包括实例初始化、启动函数、`alloc` 和 `transform`。线性内存按执行结束时的字节数统计。统计不包括宿主内存、宿主函数和配置校验开销。
 
-在策略测试命令中加入 `--nocapture` 即可查看 fuel 和内存用量。下表使用合成的 SOCKS5 节点、Windows x64 上的 0.4.9 解释器，以及 SHA-256 为 `ffd5f0c72f0b7773638e9badcacb23b716f190a41961029904940505aae90a55` 的策略模块。[测试源码](../tests/profile_policy.rs)
+在策略测试命令中加入 `--nocapture` 即可查看 fuel 和内存用量。下表使用合成的 SOCKS5 节点、Windows x64 上的 0.4.9 解释器，以及 SHA-256 为 `c0ed6370ffad212e5479b4f1693e27bb417c286910044def1bedee69256529f0` 的策略模块。[测试源码](../tests/profile_policy.rs)
 
 | 节点数 | 执行入口 | 输入 JSON 字节 | 输出 JSON 字节 | 消耗的 fuel | 线性内存字节 |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 512 | 默认 | 38,193 | 163,779 | 30,888,499 | 2,621,440 |
-| 10,000 | 受信 | 767,793 | 3,023,787 | 667,382,428 | 25,493,504 |
+| 512 | 默认 | 38,193 | 163,779 | 30,888,500 | 2,621,440 |
+| 10,000 | 受信 | 767,793 | 3,023,787 | 667,382,429 | 25,493,504 |
 
 一万个节点的测试输入超过默认 600,000,000 fuel 上限。实际消耗还取决于订阅内容和策略逻辑。对未经审核的模块应保留默认限制。
 

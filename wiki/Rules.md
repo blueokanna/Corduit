@@ -119,6 +119,10 @@ rules:
 
 Clash 端口条件可写 `53`、`80-90` 或 `53/80-90/443`。`IN-USER` 也可用 `/` 分隔多个用户名。
 
+HTTP 转发和 CONNECT 都使用配置中的入站标签与套接字对端地址。混合监听的 HTTP 分支沿用混合监听的标签，协议为 `HTTP`。`SRC-IP-CIDR` 与 `SRC-PORT` 根据内核获得的对端信息判定。
+
+导入 Concord 配置时，`URL-REGEX`、`USER-AGENT` 和命名 `SCRIPT` 仍会触发未知规则错误。Corduit 的自定义路由条件使用 `WASM`，输入为下文列出的连接元数据。[Concord v0.1.0+3 规则定义](https://github.com/concord-net/concord/blob/v0.1.0%2B3/crates/config/src/rule.rs)
+
 ```yaml
 sub-rules:
   web:

@@ -73,6 +73,8 @@ Nodes and groups can carry Material Symbols metadata, including family, fill, we
 
 A `relay` group chains two to eight distinct static TCP hops. Only the first hop is dialed locally. Snell, ShadowsocksR, Mieru and GOST Relay without TLS can run at any position. GOST Relay over TLS, OpenVPN and SSTP must come first. OpenVPN and SSTP require a unicast IPv4 literal for the second hop. See [hop restrictions](wiki/Transports.md#failover-and-ordered-chains) for the full list.
 
+A SOCKS5 or plugin-free Shadowsocks exit with `udp-over-tcp: true` can carry UDP through the entire chain. Select v1 when the exit requires it. Each chain keeps its own associations and the earlier hops need only TCP. [Relay UDP configuration](wiki/Transports.md#failover-and-ordered-chains)
+
 For UDP, automatic groups check destination and reply address support before selecting a member. A Snell listener needs a numeric reply source even for a domain target. UoT v2 uses per-packet addresses in this case. See [UDP routing](wiki/Transports.md#choosing-a-udp-path) for peer requirements.
 
 ### Desktop capture and DNS
@@ -128,7 +130,7 @@ The [protocol guide](wiki/Transports.md) covers UDP framing, authenticated liste
 | Naive and MASQUE | Naive uses HTTP/2 CONNECT with optional UoT v1/v2. MASQUE supports CONNECT-UDP over HTTP/1.1, HTTP/2 or optional HTTP/3 and CONNECT-IP over HTTP/1.1 or HTTP/2 with `ip-tunnel`. |
 | Stream protocols | AnyTLS over TLS with UoT v1/v2, GOST Relay v1, Mieru v3 over TCP and SSH `direct-tcpip` with a pinned host key. SSH forwards TCP only. ShadowQUIC requires `quic`. |
 | Native traffic policy | On Linux and rooted Android, cgroup v2 eBPF marks new TCP and UDP sockets by UID. Corduit or the host can manage dual-stack policy routes. Windows uses IP Helper for Wintun routing and optional dynamic WFP filters to restrict selected executables to Wintun and loopback. See [platform checks](wiki/Verification.md#native-traffic-policy). |
-| IP tunnels and overlays | WireGuard, IKEv2/IPsec, Tailscale/Headscale and EasyTier. [SSTP](wiki/Transports.md#sstp) uses verified TLS and PPP for IPv4 TCP and UDP. OpenVPN uses `ip-tunnel` for userspace IPv4 TUN with AES-GCM and supports [tls-auth and tls-crypt v1](wiki/Transports.md#openvpn-control-channel). Some modes require elevated privileges or access to native network APIs. |
+| IP tunnels and overlays | WireGuard, IKEv2/IPsec, Tailscale/Headscale and EasyTier. SSTP uses verified TLS and PPP for IPv4 TCP and UDP. OpenVPN uses `ip-tunnel` for IPv4 or dual-stack userspace TUN with AES-GCM and supports `tls-auth` and `tls-crypt` v1. Some modes require elevated privileges or native network APIs. [OpenVPN settings](wiki/Transports.md#openvpn-control-channel) |
 | Optional transports | ShadowTLS v3 carries TCP. TUIC v4 uses a token and v5 uses a UUID and password. Both support native datagrams and UDP over QUIC streams. Hysteria v1 and Hysteria2 support TCP and UDP. Hysteria2 requires server permission and QUIC DATAGRAM for UDP. |
 
 [Rootless tailnet services](wiki/Transports.md#rootless-tailnet-services) map selected TCP and UDP ports to loopback services through the Rust userspace stack. Each node has its own identity and does not need a system TUN device. Network-wide traffic capture has separate platform requirements.

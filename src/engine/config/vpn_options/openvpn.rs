@@ -1,7 +1,7 @@
 use crate::crypto::util::zeroize;
 use crate::engine::config::{OutboundConfig, OutboundType, validate_node_options};
 use crate::engine::error::{Error, Result};
-use courierust::courierust_tls::{Identity, RootStore, x509};
+use courierust::courierust_tls::{Identity, RootStore, crypto::ecdsa::Curve, x509};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -24,7 +24,12 @@ pub(in crate::engine) struct Options {
     pub credentials: Option<(String, Vec<u8>)>,
     pub protection: Option<Arc<Keys>>,
     pub roots: Option<RootStore>,
-    pub identity: Option<Identity>,
+    pub identity: Option<ClientIdentity>,
+}
+
+pub(in crate::engine) struct ClientIdentity {
+    pub certificate: Identity,
+    pub curve: Option<Curve>,
 }
 
 impl Drop for Options {
@@ -132,9 +137,20 @@ impl Options {
                 let key = pem(key)?;
                 let identity = Identity::from_pem(&cert, &key);
                 zeroize(&mut key.into_bytes());
-                Some(identity.map_err(|_| {
+                let certificate = identity.map_err(|_| {
                     Error::config("Invalid or mismatched OpenVPN client certificate and key")
-                })?)
+                })?;
+                let curve = certificate
+                    .leaf_certificate()
+                    .map_err(|_| Error::config("Invalid OpenVPN client certificate"))?
+                    .spki
+                    .ec_curve;
+                if curve == Some(Curve::P521) {
+                    return Err(Error::config(
+                        "OpenVPN client certificates support ECDSA P-256 and P-384",
+                    ));
+                }
+                Some(ClientIdentity { certificate, curve })
             }
             _ => {
                 return Err(Error::config(

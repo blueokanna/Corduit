@@ -32,7 +32,7 @@ The artifact is `scripts/profile-policy/target/wasm32-unknown-unknown/release/co
 
 The [policy file](../scripts/profile-policy/policy.json) is part of the compiled module. Rebuild after changes. The module reads the `proxies` list and builds a new profile with a loopback listener. It normalizes labels, drops informational entries, rejects conflicting normalized names, and only creates populated regional, cost and residential groups. Identical duplicates collapse into one entry. `custom-proxies` adds local nodes. `exclude-groups` takes category names. Treat a module containing private node credentials as a secret.
 
-`dialer-proxy` references are resolved after label normalization. The public exit name points to a static TCP relay. Cycles, missing hops and chains longer than eight nodes fail. Corduit checks the transport allowed at each hop.
+`dialer-proxy` references are resolved after label normalization. The public exit name points to a static relay. Cycles, missing hops and chains longer than eight nodes fail. Corduit checks the transport allowed at each hop. An eligible exit that explicitly enables UoT also carries UDP over the generated chain. [Relay transport rules](Transports.md#failover-and-ordered-chains)
 
 | Policy option | Effect |
 | --- | --- |
@@ -40,9 +40,11 @@ The [policy file](../scripts/profile-policy/policy.json) is part of the compiled
 | `remote-rules` | Generate MRS declarations from `appshubcc/bett-rules` via jsDelivr. When disabled, only the local rules in `profile` remain. Review the source and cache paths before activation. |
 | `minimal`, `include-all-in-services` | Omit regional and service groups in minimal mode, or include individual nodes in the generated service selectors. |
 | `block-foreign-quic` | With remote rules enabled, add a UDP port 443 rejection rule using the CN domain and IP sets. Other protocols using UDP 443 are affected too. |
-| `import-node-dns` | Off by default. Expands subscription hosts and grouped DNS selectors only for retained server names. Local exact mappings take precedence. Literal upstreams can retain a qualified TLS identity. Review the resolvers and addresses before enabling. |
+| `import-node-dns` | Off by default. Expands subscription hosts and grouped DNS selectors only for retained server names. Local endpoint hosts and DNS selectors take precedence. Literal upstreams can retain a qualified TLS identity. |
 
 This Rust policy adapts the reference script to Corduit. It adds Fake-IP exclusions for domain providers present in the generated profile. Imported endpoint DNS uses domain patterns. Selecting DNS upstreams by a rule-set or GeoSite key remains unsupported. The module generates a loopback profile from local policy settings. [Reference script](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js)
+
+Imported DNS uses the reference script's label semantics. `+.example` includes the apex and descendants. `.example` includes descendants. Each `*` in `node.*.example` or `*.edge.test` replaces one label. The module emits only exact names for retained nodes and preserves the operator's existing Corduit endpoint matches.
 
 ## WebAssembly interfaces
 
@@ -66,12 +68,12 @@ Use `ProfileScript::apply_trusted` only for reviewed code controlled by the oper
 
 `apply_metered` and `apply_trusted_metered` return the validated profile and a `ScriptUsage` record. Fuel includes instance setup, the start function, `alloc` and `transform`. Linear memory reports the guest's final byte length. These counters exclude host memory, host calls and profile validation.
 
-Add `--nocapture` to the policy test command to display the fuel and memory measurements. The 0.4.9 interpreter produced the following results on Windows x64 using synthetic SOCKS5 nodes and policy SHA-256 `ffd5f0c72f0b7773638e9badcacb23b716f190a41961029904940505aae90a55`. [Test source](../tests/profile_policy.rs)
+Add `--nocapture` to the policy test command to display the fuel and memory measurements. The 0.4.9 interpreter produced the following results on Windows x64 using synthetic SOCKS5 nodes and policy SHA-256 `c0ed6370ffad212e5479b4f1693e27bb417c286910044def1bedee69256529f0`. [Test source](../tests/profile_policy.rs)
 
 | Nodes | Execution | Input JSON bytes | Output JSON bytes | Fuel | Guest memory bytes |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 512 | Default | 38,193 | 163,779 | 30,888,499 | 2,621,440 |
-| 10,000 | Trusted | 767,793 | 3,023,787 | 667,382,428 | 25,493,504 |
+| 512 | Default | 38,193 | 163,779 | 30,888,500 | 2,621,440 |
+| 10,000 | Trusted | 767,793 | 3,023,787 | 667,382,429 | 25,493,504 |
 
 The larger fixture exceeds the default 600,000,000 fuel ceiling. Node counts alone cannot predict whether a different subscription fits. Keep downloaded modules on the bounded path.
 

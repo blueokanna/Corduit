@@ -29,7 +29,7 @@
 | ShadowTLS | 仅支持 TCP，需 `shadowtls` 特性，使用 v3。`sni`、`server-name`、`tls-host` 三选一，最多填写 256 个不含端口的主机名，以逗号或分号分隔。`alpn` 使用逗号分隔的字符串。默认开启证书校验。 |
 | ShadowQUIC | 需 `quic` 特性。填写 `username`、`password` 和域名形式的 `sni` 或 `server-name`。使用 JLS v3、QUIC v1、`h3` 和 1-RTT。UDP 走 RFC 9221 数据报，负载上限为 1,150 字节。 |
 | SSH | 仅支持 TCP `direct-tcpip`。用 `host-key` 固定 Ed25519 主机公钥，接受 OpenSSH 公钥或 `SHA256:` 指纹。填写 `username`，再提供 `password` 或内联、未加密的 OpenSSH Ed25519 `private-key`。对端需支持 Curve25519、Ed25519 和 AES-128-GCM。 |
-| OpenVPN | 需 `ip-tunnel` 特性。使用 IPv4 TUN、密钥方法 2、AES-GCM 和 `P_DATA_V2`，外层为 `proto: tcp` 或 `udp`。强制校验服务端证书。用户名和密码、`client-cert` 和 `client-key` 两组凭据可提供任一组或同时提供。`ca-cert` 替换系统信任根。详见[控制通道配置](#openvpn-控制通道)。 |
+| OpenVPN | 需 `ip-tunnel` 特性。支持用户态 IPv4 或双栈 TUN、密钥方法 2、AES-GCM 和 `P_DATA_V2`，外层为 `proto: tcp` 或 `udp`。强制校验服务端证书。用户名和密码、`client-cert` 和 `client-key` 两组凭据可提供任一组或同时提供。`ca-cert` 替换系统信任根。[控制通道配置](#openvpn-控制通道) |
 
 SOCKS5、Shadowsocks 和 Naive 节点可设置 `udp-over-tcp: true` 启用 UoT，默认使用 v2。若对端要求 v1，设置 `udp-over-tcp-version: 1`。v2 默认采用连接模式。Snell、XUDP、Trojan 或逐包寻址的 UoT 入口请求域名目标时，内核选择 v2 非连接模式，使回包能携带源地址。v1 始终逐包携带地址。底层流丢包可能阻塞后续数据报。支持 `udp` 开关的节点可通过 `udp: false` 关闭 UDP。
 
@@ -58,6 +58,10 @@ PacketAddr 只接受 IPv4 或 IPv6 目标。需要远端解析域名时使用普
 `auth` 默认为 `mschapv2`，还可选择 `eap-mschapv2` 或 `pap`。服务端请求的认证方式必须与配置一致。PAP 在 TLS 隧道内直接传输密码，用户名和密码各限 255 字节。客户端通过 IPCP 协商 IPv4 地址。`local-address` 指定初始申请地址，服务端可以建议其他地址。暂不支持 IPv6CP 和压缩。`mtu` 范围为 576 至 4087 字节，默认 1400。实际发送上限还受对端接收能力限制。
 
 ## OpenVPN 控制通道
+
+使用客户端证书时需启用 TLS 1.3。仅使用用户名和密码时支持 TLS 1.2 或 1.3。ECDSA 客户端证书使用 P-256 时，选择基于 SHA-256 的 TLS 1.3 套件。使用 P-384 时，选择 `TLS_AES_256_GCM_SHA384`。这些套件用于控制连接，OpenVPN 独立协商数据通道算法。
+
+服务端须分配 IPv4 地址。若同时推送 `ifconfig-ipv6`，同一会话可转发双栈 TCP 和 UDP，生效的隧道 MTU 至少为 1280 字节。只有发往已分配隧道地址的报文才会进入用户态协议栈。
 
 控制通道保护方式必须与服务端一致。两种模式均使用 2048 位 OpenVPN Static key V1。可在本地配置中填写密钥文件路径或完整密钥块。订阅只能内嵌密钥块。含密钥的配置应按凭据保管，控制通道密钥与客户端证书私钥分开管理。
 
@@ -149,7 +153,9 @@ HTTP/1.x CONNECT 接受最终的 2xx 响应。临时响应和最终响应头共�
 
 Smart 分别记录 TCP 拨号耗时和 TLS ClientHello 到 ServerHello 的首响应耗时。每个方向最多检查前 6 字节。单个站点变慢只影响该目标后续的 TCP 选路。60 秒内两个不同主机在同一阶段变慢，才会影响其他目标的评分。每组最多保留 2,048 条记录，最长保留一小时，切换网络后失效。已建立的连接和 UDP 选路不受影响。
 
-`relay` 按顺序协商 2 至 8 个不同的静态 TCP 节点。内核仅在本地拨入首跳，后续握手均沿已建链路进行。任一跳失败即终止整条链。链不接受动态成员或 UDP。连接 GOST 服务端应使用 `gost-relay`。
+`relay` 按顺序协商 2 至 8 个不同的静态 TCP 节点。内核仅在本地拨入首跳，后续握手均沿已建链路进行。任一跳失败即终止整条链。连接 GOST 服务端应使用 `gost-relay`。
+
+转发 UDP 时，须在支持 UoT 的 SOCKS5 或无插件 Shadowsocks 末跳设置 `udp-over-tcp: true`。默认使用 v2，旧版末跳可设置 `udp-over-tcp-version: 1`。UoT 流经过整条链，关联与单独使用末跳及其他链路的关联隔离。组内 `disable-udp: true` 可关闭数据报转发。替换任意一跳都会使受影响的关联失效。
 
 | 位置 | 支持的协议 |
 | --- | --- |

@@ -50,9 +50,11 @@ Fake-IP 回归测试涵盖提供器引用校验、GeoSite 匹配与规则集热�
 python3 scripts/check_sing_box.py
 ```
 
-[验收脚本](../scripts/check_sing_box.py)按名称核对三个测试程序中的 20 项测试。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。Vision 还会在隧道内建立 TLS 1.3 连接，逐字节核验三轮 12,000 字节的往返传输。其他测试交换 VLESS 客户端与服务端的角色，并覆盖 TUIC v5 和两个版本的 Hysteria。
+验收脚本按名称核对三个测试程序中的 21 项测试。Linux 和 Windows CI 均先校验发行包再启动对端。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。Vision 还会在隧道内建立 TLS 1.3 连接，逐字节核验三轮 12,000 字节的往返传输。其他测试交换 VLESS 客户端与服务端的角色，并覆盖 TUIC v5 和两个版本的 Hysteria。[验收脚本](../scripts/check_sing_box.py)
 
 SOCKS5 测试双向验证 UoT v1/v2。`authenticated_socks5_uot_versions` 连接带认证的 sing-box 服务端，核对 IPv4、IPv6、远端 DNS、多次回复及客户端隔离。`socks5_ingress_uot_with_sing_box` 由 sing-box 接入 Corduit 的 SOCKS5 和混合监听。只有同时匹配入站标签、认证用户和回环目标的 UDP 请求才能到达目标端。测试核对 IPv4、IPv6 应答、映射稳定性和双客户端隔离。省略 `udp-over-tcp` 时使用标准 UDP ASSOCIATE。[测试源码](../tests/transport_interop.rs)
+
+`relay_uot_with_sing_box` 分别验证 SOCKS5、Shadowsocks 2017 和 Shadowsocks 2022 AES-128 末跳的两版 UoT，末跳域名只由首跳解析器识别。用例覆盖 TCP、IPv4 和 IPv6 UDP、对端解析域名、多次回复与双客户端隔离。库测试另行核对替换任一跳后的关联回收。`http_forwarding` 验证 HTTP 和混合监听的普通请求与 CONNECT 均按配置标签、协议和实际源端口选路。[多跳互通用例](../tests/transport_interop.rs) · [HTTP 路由用例](../tests/http_forwarding.rs)
 
 [Shadowsocks 2022 入站测试](../src/engine/inbound/protocol/tests/sip022.rs)对 AES-128、AES-256、ChaCha20 分别验证原生 UDP、UoT v1 和 v2。反向的七组出站配置覆盖三种算法的原生 UDP、两种 AES 算法各使用一个 SIP023 身份密钥、AES-128 搭配 UoT v1 和 ChaCha20 搭配 UoT v2。每组检查 IPv4、IPv6、远端域名解析和双客户端隔离。三跳链分别使用 2017 和 2022，检查写入 65,535 和 65,536 字节及半关闭后的回包。本地测试另行验证 UDP 源端口迁移和监听器重启后拒绝重放。更长的身份密钥链尚未用独立对端验证。
 
@@ -97,21 +99,23 @@ DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映�
 
 [三跳回环测试](../src/engine/outbound/mieru/wire.rs)在同一条连接上依次完成 SOCKS5、GOST Relay CONNECT 和 Mieru v3 握手。测试覆盖 GOST 立即应答和延迟应答，核对后续域名、随 Mieru 应答到达的首段业务数据及反向写入。对端运行在测试进程内。
 
-[代理链测试](../src/engine/outbound/group/chain.rs)使用本地对端，让 Snell v3 至 v5、ShadowsocksR AES-256-CFB 和用户态 OpenVPN 分别转发第二跳的 HTTP CONNECT 握手，并核对紧随成功响应的业务字节。Snell v4、v5 对端在收到 CONNECT 后合并发送隧道状态和 HTTP 响应。另行检查 Snell v3 等待应答时的取消，以及 OpenVPN 在拨号前拒绝不兼容的第二跳。以上代理链和 GOST Relay 的回环测试均未使用官方服务端。Smart 测试将 TLS 头拆分到多次读取中，检查后续选路。证书校验由独立测试覆盖。
+代理链测试验证 Snell v3 至 v5、ShadowsocksR AES-256-CFB 和用户态 OpenVPN 转发第二跳的 HTTP CONNECT，并核对紧随成功响应的业务字节。Snell v4、v5 对端在收到 CONNECT 后合并发送隧道状态和 HTTP 响应。另行检查 Snell v3 等待应答时取消，以及 OpenVPN 在拨号前拒绝不兼容的第二跳。链路用例使用进程内对端。GOST Relay v1 已覆盖本地报文交互，独立服务端仍待验收。Smart 测试将 TLS 头拆分到多次读取中，检查后续选路。[代理链用例](../src/engine/outbound/group/chain.rs)
 
 执行 `cargo test --locked --all-features --lib -- socks5_udp_across mesh_tests service_tests failed_publication` 可在本地完成无需额外程序的测试。双引擎用例检查源端口绑定、远端解析、多次回包、字节计数和两端控制连接的回收。组网测试使用隔离的控制服务和 WireGuard 对端。部署[端口映射](Transports.zh-CN.md)前，应在获授权的 tailnet 上复核注册结果和 ACL。
 
 ### SSH 与 Mieru 独立回环对端
 
-[SSH 测试](../src/engine/outbound/ssh/tests.rs)连接 `127.0.0.1`，固定服务端的 Ed25519 主机公钥。设置 `CORDUIT_SSH_TEST_PORT`、`CORDUIT_SSH_TEST_USER`、`CORDUIT_SSH_TEST_HOST_KEY`，再从 `CORDUIT_SSH_TEST_PASSWORD` 和 `CORDUIT_SSH_TEST_PRIVATE_KEY` 中选择一项。服务端需允许 `direct-tcpip` 访问本机回显端口。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::ssh::tests::sshd_loopback`。目标端等到读出 EOF 才回传全部 3,145,741 字节。使用 `golang.org/x/crypto/ssh` v0.62.0 搭建的独立服务端已通过两种认证测试，本次未使用 OpenSSH `sshd`。
+SSH 测试连接 `127.0.0.1`，固定服务端的 Ed25519 主机公钥。设置 `CORDUIT_SSH_TEST_PORT`、`CORDUIT_SSH_TEST_USER`、`CORDUIT_SSH_TEST_HOST_KEY`，再从 `CORDUIT_SSH_TEST_PASSWORD` 和 `CORDUIT_SSH_TEST_PRIVATE_KEY` 中选择一项。服务端需允许 `direct-tcpip` 访问回环目标。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::ssh::tests::sshd_loopback`。目标端等到 EOF 后回传全部 3,145,741 字节。Alpine 虚拟机中的 OpenSSH 10.2p1 已通过两种认证测试。Linux CI 在独立网络命名空间运行公钥用例。[测试](../src/engine/outbound/ssh/tests.rs) · [验收脚本](../scripts/check_native_peers.sh)
 
-[Mieru v3 测试](../tests/transport_interop.rs)读取 `CORDUIT_MIERU_PORT`、`CORDUIT_MIERU_USER` 和 `CORDUIT_MIERU_PASSWORD`。隔离对端应在 `127.0.0.1` 上监听 TCP，允许连接 IPv4 回环 TCP 目标，并允许向 `127.0.0.1` 和 `::1` 发送 UDP。执行 `cargo test --locked --all-features --test transport_interop -- --ignored --exact mieru_v3_loopback`。本次使用 Mieru v3.41.0 的服务端 API 和 UDP 封装，转发范围限定为回环地址。用例覆盖 TCP CONNECT、HTTP CONNECT 第二跳、UDP 映射复用、双客户端交错回包及单次交换，未覆盖 `mita` 服务管理或 UDP 外层传输。
+Mieru v3 测试读取 `CORDUIT_MIERU_PORT`、`CORDUIT_MIERU_USER` 和 `CORDUIT_MIERU_PASSWORD`。对端在 `127.0.0.1` 上监听 TCP，并为测试用户启用 `allowLoopbackIP`。执行 `cargo test --locked --all-features --test transport_interop -- --ignored --exact mieru_v3_loopback`。官方 `mita` v3.41.0 Linux amd64 发行版已在仅开放回环网络的虚拟机中通过，覆盖 TCP CONNECT、HTTP CONNECT 第二跳、UDP 映射复用、双客户端回包和单次交换，外层均为 TCP。[测试](../tests/transport_interop.rs) · [Mieru 发行版](https://github.com/enfein/mieru/releases/tag/v3.41.0)
 
 ### OpenVPN 控制通道保护
 
 执行 `cargo test --locked --features ip-tunnel --lib openvpn::`，检查本地 TLS 连接和用户态隧道。五组[控制报文向量](../src/engine/outbound/openvpn/protection.rs)的预期字节由 Node 的 HMAC 与 AES-CTR 接口独立计算。回环对端与客户端共用控制通道保护实现，覆盖篡改、重放、乱序和首份 UDP 重置报文丢失。重传必须使用新的外层报文序号。
 
-使用独立 OpenVPN 2.6 服务端时，设置 `CORDUIT_OPENVPN_SERVER`、`CORDUIT_OPENVPN_PORT`、`CORDUIT_OPENVPN_UDP_ECHO`（隧道内 IPv4 地址与端口）及 `CORDUIT_OPENVPN_HTTP_URL`。其余[节点配置](Transports.zh-CN.md#openvpn-控制通道)采用相同前缀，字段名转为大写，连字符换成下划线，例如 `CORDUIT_OPENVPN_TLS_CRYPT`。执行 `cargo test --locked --features ip-tunnel --lib openvpn_26_external_peer -- --ignored`，确认实际运行了一项测试。密钥使用本地文件，日志中不得包含凭据。
+Linux 验收脚本在同一隔离网络命名空间启动 OpenVPN 2.6。OpenVPN 2.6.23 已通过三组采用 TLS 1.3 和 `tls-crypt` 的双栈用例，覆盖 P-256 搭配 TCP 和 UDP 外层，以及 P-384 搭配 UDP 外层。内层按地址族核对 HTTP、单次 UDP 交换和异步 UDP 的两份回包。第四组验证使用 TLS 1.2 和密码认证的 IPv4 隧道。[验收脚本](../scripts/check_native_peers.sh)
+
+使用其他独立服务端时，设置 `CORDUIT_OPENVPN_SERVER`、`CORDUIT_OPENVPN_PORT`、`CORDUIT_OPENVPN_UDP_ECHO` 和 `CORDUIT_OPENVPN_HTTP_URL`。其余节点字段采用相同前缀，字段名转为大写，连字符换成下划线，例如 `CORDUIT_OPENVPN_TLS_CRYPT`。执行 `cargo test --locked --features ip-tunnel --lib openvpn_26_external_peer -- --ignored`。[节点配置](Transports.zh-CN.md#openvpn-控制通道)
 
 ### SOCKS5 回环测量
 
@@ -139,7 +143,7 @@ Linux CI 使用 Clang 和 compiler-rt 分别执行三个目标。每周任务更
 
 [执行脚本](../scripts/fuzz_profiles.py)检查 LLVM 边覆盖率计数器、非零覆盖率和实际完成次数。语料和失败输入分别存放在 `target/profile-fuzz`、`target/wasm-fuzz` 与 `target/wire-fuzz`。用 `--work` 设置独立目录，用 `--runs` 增加次数。`CLANG` 指定编译器，`CORDUIT_LIBFUZZER` 指定运行库归档路径。Windows x64 的 MSVC 构建会自动查找 `clang_rt.asan_dynamic_runtime_thunk-x86_64.lib` 来链接计数器边界，可用 `--runtime` 覆盖路径。AddressSanitizer 需要另行插桩。语料库不得包含生产凭据。
 
-Windows x64 使用种子 `20261224` 完成了三项扩展测试的全部迭代。该构建的 LLVM 覆盖计数分别为配置 10,203、WebAssembly 3,670、数据包 1,234。加入 Fake-IP 规则引用和 Material Symbols 字形参数后，配置目标复用本地语料与同一随机种子，另完成 8,192 次迭代。
+Windows x64 使用种子 `20261224` 完成了三项扩展测试的全部迭代。该构建的 LLVM 覆盖计数分别为配置 10,203、WebAssembly 3,670、数据包 1,234。加入 UoT 中继组后，配置目标使用同一种子运行了 16,384 次，检查 YAML 和 RustBinary 往返后组能力是否一致。
 
 ## 系统流量策略
 
@@ -158,9 +162,9 @@ Windows x64 使用种子 `20261224` 完成了三项扩展测试的全部迭代�
 
 托管路由需预留空表和空闲优先级。表号不能为 0 或 253 至 255，优先级范围为 1 至 32,765。已有套接字保留标记，复用标记位前需等待旧连接关闭。进程异常退出会关闭 BPF link，但可能残留路由和规则，重启前应检查两个地址族。[Linux 特权测试](../tests/linux_tun/ebpf.rs)在独立网络命名空间和临时 cgroup 中检查冲突、回滚、UID 筛选、双栈 TCP SYN、UDP 负载、DNS 回包与重复启停。隔离调用见 [CI](../.github/workflows/ci.yml)。
 
-x86_64 Alpine 隔离虚拟机在 Linux 6.12.123 上通过了 1,871 项全特性库测试，以及单独运行的 TUN、eBPF 和透明 UDP 特权测试。Android 验收需使用对应 ABI 的 NDK 编译器链接 `linux_tun` 测试。在提供可写 cgroup v2 和 `/dev/net/tun` 的专用设备上，以 root 在 `unshare -n` 内运行 `--ignored --exact ebpf::runtime_uid_policy_forwards_dns_and_cleans_up_on_stop`。测试核对有标记与无标记的路由查询、双栈 DNS 回复、卸载，以及单独关闭 TUN 或停止内核后的清理结果。[测试源码](../tests/linux_tun/ebpf.rs)
+x86_64 Alpine 隔离虚拟机在 Linux 6.12.123 上通过了 1,874 项全特性库测试、六项 DNS 联调、两项 HTTP 转发测试和 TUN、eBPF、透明 UDP 特权测试。Android 验收需使用对应 ABI 的 NDK 编译器链接 `linux_tun` 测试。在提供可写 cgroup v2 和 `/dev/net/tun` 的专用设备上，以 root 在 `unshare -n` 内运行 `--ignored --exact ebpf::runtime_uid_policy_forwards_dns_and_cleans_up_on_stop`。测试核对有标记与无标记的路由查询、双栈 DNS 回复、卸载，以及单独关闭 TUN 或停止内核后的清理结果。[测试源码](../tests/linux_tun/ebpf.rs)
 
-x86_64 Android 15 模拟器使用 6.6.50 内核，通过了 `ebpf::rooted_tun_forwards_host_routed_dns_and_stops`。该测试用宿主添加的路由验证了 fastun 双栈 DNS 转发，并确认停止内核后接口已移除。同一内核加载了 BPF 程序并通过策略路由校验，随后以 `EPERM` 拒绝 `BPF_LINK_CREATE`。Android 的 UID 接管仍需在允许挂载的设备上验证。
+Android 全特性交叉检查覆盖 arm64、armv7、x86_64 和 i686。独立运行时测试使用内核为 6.6.50 的 x86_64 Android 15 模拟器，通过了 `ebpf::rooted_tun_forwards_host_routed_dns_and_stops`。该测试用宿主添加的路由验证了 fastun 双栈 DNS 转发，并确认停止内核后接口已移除。同一内核加载了 BPF 程序并通过策略路由校验，随后以 `EPERM` 拒绝 `BPF_LINK_CREATE`。Android 的 UID 接管仍需在允许挂载的设备上验证。[Android CI 矩阵](../.github/workflows/ci.yml)
 
 **Windows** 启动 Wintun 后，通过 `api::get_windows_route_manager()` 获取当前路由管理器并调用 `guard_applications(&paths)`。立即释放管理器的读锁，保留返回的 [WFP 句柄](../src/netstack/wfp.rs)。宿主可传入 1 至 256 个可执行文件的绝对路径，不能包含内核进程本身。WFP 阻止指定程序通过其他下一跳接口建立非回环连接，也会阻止走物理接口的排除路由。下一跳仍由路由表决定。系统 DNS 等独立服务代发的连接需要单独配置策略。
 

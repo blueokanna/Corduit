@@ -284,7 +284,7 @@ fn services(policy: &Value, profile: &mut Value, selectors: &[Value]) -> Option<
         "geosite-googlefcm",
     ]
     .into_iter()
-    .filter(|name| providers.contains_key(*name))
+    .filter(|name| providers.contains_key(name))
     .map(|name| Value::String(format!("rule-set:{name}")))
     .peekable();
     if exceptions.peek().is_some() {

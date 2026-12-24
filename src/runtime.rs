@@ -5,7 +5,15 @@ use crate::error::{CorduitError, Result};
 use crate::logging::BridgeLogLayer;
 use crate::types::*;
 mod handles;
+use handles::get_corduit_instance;
+#[cfg(any(
+    windows,
+    target_os = "android",
+    target_os = "linux",
+    target_env = "ohos"
+))]
 pub use handles::*;
+pub(crate) use handles::{CORDUIT_INSTANCE, TUN_LIFECYCLE_LOCK};
 mod traffic;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

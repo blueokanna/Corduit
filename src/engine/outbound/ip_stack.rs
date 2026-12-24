@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -109,6 +109,7 @@ impl<I: Iterator<Item = Vec<u8>>> Device for InterfacePort<I> {
 
 struct Association {
     remote: SocketAddr,
+    local: IpAddr,
     handle: SocketHandle,
     port: u16,
     sink: SessionSink,
@@ -124,6 +125,7 @@ impl Reply {
 
 pub(super) struct Stack {
     local: IpAddr,
+    ipv6: Option<Ipv6Addr>,
     mtu: usize,
     started: Instant,
     interface: Interface,
@@ -154,10 +156,11 @@ impl Stack {
         interface.update_ip_addrs(|addrs| {
             addrs
                 .push(IpCidr::new(local.into(), 0))
-                .expect("single tunnel address")
+                .expect("single tunnel address");
         });
         Self {
             local,
+            ipv6: None,
             mtu,
             started: Instant::now(),
             interface,
@@ -213,7 +216,19 @@ impl Stack {
         }
     }
 
-    fn open_udp(&mut self) -> Result<(SocketHandle, u16)> {
+    fn local_for(&self, remote: SocketAddr) -> Result<IpAddr> {
+        match (self.local, remote.ip()) {
+            (local @ IpAddr::V4(_), IpAddr::V4(_)) | (local @ IpAddr::V6(_), IpAddr::V6(_)) => {
+                Ok(local)
+            }
+            (IpAddr::V4(_), IpAddr::V6(_)) if let Some(ip) = self.ipv6 => Ok(ip.into()),
+            _ => Err(Error::protocol(
+                "IP tunnel has no address in the target family",
+            )),
+        }
+    }
+
+    fn open_udp(&mut self, local: IpAddr) -> Result<(SocketHandle, u16)> {
         let port = self.reserve()?;
         let buffer = || {
             udp::PacketBuffer::new(
@@ -222,7 +237,7 @@ impl Stack {
             )
         };
         let mut socket = udp::Socket::new(buffer(), buffer());
-        if socket.bind(SocketAddr::new(self.local, port)).is_err() {
+        if socket.bind(SocketAddr::new(local, port)).is_err() {
             self.ports.remove(&port);
             return Err(Error::network("IP tunnel UDP bind failed"));
         }
@@ -303,7 +318,7 @@ impl Stack {
                 return false;
             }
             let socket = self.sockets.get_mut::<udp::Socket>(flow.handle);
-            while let Some(bytes) = Self::receive_udp(socket, self.local, flow.remote) {
+            while let Some(bytes) = Self::receive_udp(socket, flow.local, flow.remote) {
                 if let Some(sink) = flow.sink.upgrade() {
                     flow.active = now;
                     let source = sink
@@ -343,13 +358,42 @@ fn remaining(end: Instant) -> Result<Duration> {
 
 impl IpLink {
     pub(super) fn new(local: IpAddr, mtu: usize, network: u64) -> Self {
+        Self::with_stack(Stack::new(local, mtu), network)
+    }
+
+    pub(super) fn dual_stack(
+        local: Ipv4Addr,
+        ipv6: Ipv6Addr,
+        mtu: usize,
+        network: u64,
+    ) -> Result<Self> {
+        let mut stack = Stack::new(local.into(), mtu);
+        stack.interface.update_ip_addrs(|addrs| {
+            if addrs.push(IpCidr::new(ipv6.into(), 0)).is_ok() {
+                stack.ipv6 = Some(ipv6);
+            }
+        });
+        if stack.ipv6.is_none() {
+            return Err(Error::config(
+                "IP stack has no capacity for the assigned IPv6 address",
+            ));
+        }
+        Ok(Self::with_stack(stack, network))
+    }
+
+    fn with_stack(stack: Stack, network: u64) -> Self {
         Self {
-            stack: Mutex::new(Stack::new(local, mtu)),
+            stack: Mutex::new(stack),
             changed: Condvar::new(),
             wake: crate::common::driver_wake::DriverWake::new(),
             network,
             stopped: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn has_ipv6(&self) -> bool {
+        let stack = self.stack.lock();
+        stack.local.is_ipv6() || stack.ipv6.is_some()
     }
 
     fn notify(&self) {
@@ -447,7 +491,8 @@ impl IpLink {
         if self.reuse_udp(&mut stack, &key, data, |_| Ok(()))? {
             return Ok(());
         }
-        let (handle, port) = stack.open_udp()?;
+        let local = stack.local_for(remote)?;
+        let (handle, port) = stack.open_udp(local)?;
         if let Err(err) = stack.send_udp(handle, remote, data) {
             stack.sockets.remove(handle);
             stack.ports.remove(&port);
@@ -459,6 +504,7 @@ impl IpLink {
                 handle,
                 port,
                 remote,
+                local,
                 sink: SessionSink::new(sink),
                 active: Instant::now(),
             },
@@ -470,8 +516,8 @@ impl IpLink {
 
     pub(super) fn exchange(&self, remote: SocketAddr, data: &[u8]) -> Result<Vec<u8>> {
         let mut stack = self.stack.lock();
-        let local = stack.local;
-        let (handle, port) = stack.open_udp()?;
+        let local = stack.local_for(remote)?;
+        let (handle, port) = stack.open_udp(local)?;
         let result = (|| {
             stack.send_udp(handle, remote, data)?;
             self.notify();
@@ -500,8 +546,9 @@ impl IpLink {
         io_deadline: Option<Instant>,
     ) -> Result<Channel> {
         let mut stack = self.stack.lock();
+        let address = stack.local_for(remote)?;
         let port = stack.reserve()?;
-        let local = SocketAddr::new(stack.local, port);
+        let local = SocketAddr::new(address, port);
         let buffer = || tcp::SocketBuffer::new(vec![0; TCP_BUFFER]);
         let mut socket = tcp::Socket::new(buffer(), buffer());
         socket.set_congestion_control(tcp::CongestionControl::Reno);

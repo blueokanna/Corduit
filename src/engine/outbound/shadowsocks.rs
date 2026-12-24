@@ -162,6 +162,10 @@ impl super::StreamHandshake for ShadowsocksOutbound {
 }
 
 impl ShadowsocksOutbound {
+    pub(super) fn uot_version(&self) -> Option<crate::engine::config::proxy_options::UotVersion> {
+        self.uot.as_ref()?.version()
+    }
+
     fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
         let transport = self.plugin.wrap(&self.server, self.port, timeout)?;
         transport.set_read_timeout(Some(timeout))?;

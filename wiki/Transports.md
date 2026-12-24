@@ -29,7 +29,7 @@ Manual selectors follow the user's choice. Automatic groups filter for UDP befor
 | ShadowTLS | TCP only. Enable `shadowtls` and use version 3. Set one of `sni`, `server-name` or `tls-host` to a list of up to 256 hostnames separated by commas or semicolons. Each name must omit the port. `alpn` accepts a comma-separated string. Certificate verification is on by default. |
 | ShadowQUIC | Enable `quic`. Requires `username`, `password` and a DNS server name in `sni` or `server-name`. Uses JLS v3, QUIC v1, `h3` and 1-RTT. UDP uses RFC 9221 datagrams with up to 1,150 payload bytes. |
 | SSH | TCP `direct-tcpip` only. Pin an Ed25519 host key with `host-key` as an OpenSSH public key or `SHA256:` fingerprint. Supply `username` and either `password` or an inline, unencrypted OpenSSH Ed25519 `private-key`. Requires Curve25519, Ed25519 and AES-128-GCM. |
-| OpenVPN | Enable `ip-tunnel`. IPv4 TUN, key method 2, AES-GCM and `P_DATA_V2` over `proto: tcp` or `udp`. The client verifies the server certificate. Supply a username/password pair, `client-cert` and `client-key`, or both pairs. `ca-cert` replaces system roots. See [control channel settings](#openvpn-control-channel). |
+| OpenVPN | Enable `ip-tunnel`. IPv4 or dual-stack userspace TUN, key method 2, AES-GCM and `P_DATA_V2` over `proto: tcp` or `udp`. The client verifies the server certificate. Supply a username/password pair, `client-cert` and `client-key`, or both pairs. `ca-cert` replaces system roots. [Control channel settings](#openvpn-control-channel) |
 
 Set `udp-over-tcp: true` on SOCKS5, Shadowsocks or Naive nodes to enable UoT. The default wire version is 2. Set `udp-over-tcp-version: 1` for a peer that requires v1. Version 2 defaults to connected mode. For a domain destination from Snell, XUDP, Trojan or addressed UoT, Corduit selects unconnected v2 so each reply can carry its source. Version 1 always carries per-packet addresses. Packet loss on an ordered stream can delay later datagrams. `udp: false` disables UDP on nodes that expose that switch.
 
@@ -58,6 +58,10 @@ Enable `sstp` and supply `server`, `port`, `username` and `password`. Use `sni` 
 `auth` defaults to `mschapv2`. Other supported values are `eap-mschapv2` and `pap`. The server must request the configured method. PAP transmits the password inside TLS and limits each credential to 255 bytes. The client uses IPCP for IPv4. `local-address` proposes an initial address and the server may suggest another one. IPv6CP and compression are unsupported. Set `mtu` between 576 and 4087 bytes, default 1400. The peer's receive limit can further reduce the transmit size.
 
 ## OpenVPN control channel
+
+Client certificates require TLS 1.3. Password-only client authentication works over TLS 1.2 or 1.3. For an ECDSA client certificate, use P-256 with a SHA-256 TLS 1.3 suite or P-384 with `TLS_AES_256_GCM_SHA384`. These suites apply to the control connection. The OpenVPN data cipher is negotiated separately.
+
+The server must assign IPv4. If it also pushes `ifconfig-ipv6`, Corduit carries TCP and UDP over both families on the same session. IPv6 requires an effective tunnel MTU of at least 1280 bytes. Only packets addressed to the assigned tunnel IPs enter the userspace stack.
 
 Match the server's control protection settings. Both options accept a 2048-bit OpenVPN Static key V1 block. Local profiles can also name a file. Subscriptions must include the key inline. Treat the profile as a secret and never reuse a control key as a client private key.
 
@@ -149,7 +153,9 @@ Subscription refreshes preserve nodes and probe results when their complete pars
 
 Smart scores successful TCP setup and the delay between the initial TLS ClientHello and ServerHello headers separately. Each direction contributes at most six bytes for classification. A slow site affects future TCP connections to that destination. Two distinct hosts slow at the same stage within 60 seconds can also affect other destinations. The cache holds up to 2,048 observations for up to one hour. A network change invalidates them. Existing streams and UDP selection are unaffected.
 
-`relay` negotiates 2–8 distinct static TCP hops in order. Corduit dials the entry locally and reaches each subsequent hop through the established path. A failed hop aborts the chain. Dynamic membership and UDP are excluded. Use `gost-relay` for a GOST server.
+`relay` negotiates 2–8 distinct static TCP hops in order. Corduit dials the entry locally and reaches each subsequent hop through the established path. A failed hop aborts the chain. Use `gost-relay` for a GOST server.
+
+For datagrams, set `udp-over-tcp: true` on a SOCKS5 or plugin-free Shadowsocks exit that supports UoT. Use `udp-over-tcp-version: 1` for a v1 exit. The default is v2. The chain opens the UoT stream through all its hops and keeps associations separate from direct use of the exit and from other chains. Setting `disable-udp: true` on the group disables this path. Replacing any hop retires the affected associations.
 
 | Position | Supported transports |
 | --- | --- |

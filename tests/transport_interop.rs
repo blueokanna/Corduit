@@ -444,6 +444,87 @@ fn socks5_ingress_uot_with_sing_box() {
 
 #[test]
 #[ignore = "requires CORDUIT_SING_BOX"]
+fn relay_uot_with_sing_box() {
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    for (kind, properties, inbound) in [
+        (
+            "socks5",
+            "username: tester, password: local-test",
+            r#""type":"socks","users":[{"username":"tester","password":"local-test"}]"#,
+        ),
+        (
+            "ss",
+            "cipher: aes-128-gcm, password: local-test",
+            r#""type":"shadowsocks","method":"aes-128-gcm","password":"local-test""#,
+        ),
+        (
+            "ss",
+            "cipher: 2022-blake3-aes-128-gcm, password: 'AAECAwQFBgcICQoLDA0ODw=='",
+            r#""type":"shadowsocks","method":"2022-blake3-aes-128-gcm","password":"AAECAwQFBgcICQoLDA0ODw==""#,
+        ),
+    ] {
+        for version in [1, 2] {
+            eprintln!(
+                "{kind} relay exit ({}) with UoT v{version}",
+                properties.split_once(',').unwrap().0
+            );
+            let udp4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let udp6 = UdpSocket::bind("[::1]:0").unwrap();
+            let exit = TcpListener::bind("127.0.0.1:0").unwrap();
+            let entry = TcpListener::bind("127.0.0.1:0").unwrap();
+            let exit_port = exit.local_addr().unwrap().port();
+            let entry_port = entry.local_addr().unwrap().port();
+            let entry_engine = Corduit::from_profile(Config::import_yaml(&format!(
+                "socks-port: {entry_port}\n\
+                 dns: {{nameserver: [], hosts: {{exit.invalid: 127.0.0.1}}}}\n\
+                 rules: ['AND,((DOMAIN,exit.invalid),(DST-PORT,{exit_port}),(NETWORK,tcp)),DIRECT', 'MATCH,REJECT']"
+            )).unwrap()).unwrap();
+            drop(entry);
+            entry_engine.start().unwrap();
+            let settings = test_peer::addressed_settings(
+                &format!(r#"{inbound},"listen":"127.0.0.1","listen_port":{exit_port}"#),
+                http.local_addr().unwrap().port(),
+                udp4.local_addr().unwrap().port(),
+                udp6.local_addr().unwrap().port(),
+            );
+            drop(exit);
+            let (peer, _directory) = test_peer::temporary(settings);
+
+            let profile = Config::import_yaml(&format!(
+                "dns: {{nameserver: []}}\n\
+                 proxies:\n  - {{name: entry, type: socks5, server: 127.0.0.1, port: {entry_port}, udp: false}}\n  - {{name: exit, type: {kind}, server: exit.invalid, port: {exit_port}, {properties}, udp-over-tcp: true, udp-over-tcp-version: {version}}}\n\
+                 proxy-groups:\n  - {{name: path, type: relay, proxies: [entry, exit]}}\n\
+                 rules: ['MATCH,path']"
+            )).unwrap();
+            let caps = profile
+                .config
+                .endpoint_capabilities()
+                .find(|caps| caps.protocol == "relay")
+                .unwrap();
+            assert_eq!(caps.udp, UdpDelivery::Association);
+            let client = Corduit::from_profile(profile).unwrap();
+            let path = client
+                .proxy_manager()
+                .outbound_manager()
+                .get_proxy("path")
+                .unwrap();
+            assert!(path.supports_udp());
+            check_tcp(&*path, &http, false);
+            for (socket, name) in [(&udp4, "v4.test"), (&udp6, "v6.test")] {
+                let addr = socket.local_addr().unwrap();
+                check_udp(&*path, socket, TargetAddr::Ip(addr));
+                check_udp(&*path, socket, TargetAddr::Domain(name.into(), addr.port()));
+            }
+            check_isolated_datagrams(&*path, udp4);
+            path.disconnect().unwrap();
+            drop(peer);
+            entry_engine.stop().unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CORDUIT_SING_BOX"]
 fn shadowsocks_tcp_and_udp() {
     check_peer(
         r#""type":"shadowsocks","method":"aes-128-gcm","password":"local-test""#,

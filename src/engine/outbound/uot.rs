@@ -34,6 +34,14 @@ pub(super) struct Client {
 }
 
 impl Client {
+    pub(super) fn version(&self) -> Option<UotVersion> {
+        match self.wire {
+            Wire::V1 => Some(UotVersion::V1),
+            Wire::V2 | Wire::V2Addressed => Some(UotVersion::V2),
+            Wire::LengthPrefixed | Wire::Trojan => None,
+        }
+    }
+
     pub(super) fn has_connect_request(&self) -> bool {
         self.wire == Wire::V2
     }
