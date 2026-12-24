@@ -7,6 +7,7 @@ param(
     [ValidateSet('0.1.0+3', '0.1.1+3')][string]$ConcordVersion = '0.1.0+3',
     [switch]$ConcordOnly,
     [switch]$Socks5Udp,
+    [string]$UdpBaseline,
     [switch]$RouteRules,
     [switch]$Record
 )
@@ -15,6 +16,10 @@ $ErrorActionPreference = 'Stop'
 if (($RouteRules -or $Record) -and ($Socks5Udp -or $ConcordOnly)) {
     throw 'Use -Record or -RouteRules separately from -Socks5Udp and -ConcordOnly.'
 }
+if ($UdpBaseline -and (!$Socks5Udp -or $ConcordOnly)) {
+    throw 'Use -UdpBaseline with -Socks5Udp to compare two Corduit builds and Concord.'
+}
+if ($UdpBaseline -and !$PSBoundParameters.ContainsKey('Rounds')) { $Rounds = 12 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function Assert-ReleaseHash([string]$Path, [string]$Expected) {
@@ -54,6 +59,7 @@ function Invoke-RelayTrial($Name, $Round, $Policy = '') {
     try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
     $arguments = switch ($Name) {
         'corduit' { "--serve $port" }
+        'baseline' { "--serve $port" }
         'concord' { 'run -c bench.yaml -d .' }
         'mihomo' { '-d . -f bench.yaml' }
         'sing-box' { 'run -c bench.json' }
@@ -151,7 +157,7 @@ $routing
         }
     } finally {
         $proxy.StandardInput.Close()
-        if ($Name -eq 'corduit') { [void]$proxy.WaitForExit(2000) }
+        if ($Name -in 'corduit','baseline') { [void]$proxy.WaitForExit(2000) }
         if (!$proxy.HasExited) { $proxy.Kill(); $proxy.WaitForExit() }
         $proxy.Dispose()
     }
@@ -173,6 +179,27 @@ try {
     $concordAsset = "concord-v$($ConcordVersion.Replace('+', '.'))-x86_64-pc-windows-msvc.exe"
     Copy-Item -LiteralPath (Join-Path $Assets $concordAsset) -Destination (Join-Path $root 'concord.exe')
     Assert-ReleaseHash (Join-Path $root 'concord.exe') $concordDigest
+    if ($UdpBaseline) {
+        # All three proxies use the current driver. Balance every permutation over six rounds.
+        $previous = Join-Path $root 'baseline.exe'
+        Copy-Item -LiteralPath $UdpBaseline -Destination $previous
+        $currentHash = (Get-FileHash -LiteralPath (Join-Path $root 'corduit.exe')).Hash.ToLowerInvariant()
+        $baselineHash = (Get-FileHash -LiteralPath $previous).Hash.ToLowerInvariant()
+        if ($currentHash -eq $baselineHash) { throw 'UDP baseline and current build are identical' }
+        $order = 'baseline corduit concord','corduit concord baseline','concord baseline corduit',
+                 'concord corduit baseline','baseline concord corduit','corduit baseline concord'
+        $samples = @(for ($round = 1; $round -le $Rounds; $round++) {
+            foreach ($name in $order[($round - 1) % $order.Count].Split(' ')) {
+                "protocol=udp $(Invoke-RelayTrial $name $round)"
+            }
+        })
+        if ($samples.Count -ne 3 * $Rounds) { throw 'Incomplete UDP measurements' }
+        "Corduit server and shared client driver SHA-256: $currentHash"
+        "Corduit baseline SHA-256: $baselineHash"
+        "Concord v$ConcordVersion SHA-256: $concordDigest"
+        $samples
+        return
+    }
     if ($Record) {
         # Emit a self-contained log only after every workload has succeeded.
         $trial = @{Driver=(Join-Path $root 'corduit.exe'); Assets=$Assets; ConcordVersion=$ConcordVersion; Rounds=$Rounds}

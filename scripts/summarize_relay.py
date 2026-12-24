@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify an alternating Corduit/Concord trial log and print paired measurements."""
+"""Verify Corduit and Concord relay trials and print paired measurements."""
 
 import argparse
 import math
@@ -21,25 +21,34 @@ METRICS = {
 }
 ENGINES = ('corduit', 'concord')
 CASES = [(engine, policy) for engine in ENGINES for policy in ('native', 'script')]
+UDP_ORDER = ('baseline corduit concord', 'corduit concord baseline', 'concord baseline corduit',
+             'concord corduit baseline', 'baseline concord corduit', 'corduit baseline concord')
 
 
-def parse(lines, rounds, require_routes=False):
+def parse(lines, rounds, require_routes=False, udp_baseline=False):
     series = {}
     release = None
     driver = None
+    baseline = None
     for index, line in enumerate(lines, 1):
         if line.startswith('Corduit server and shared client driver SHA-256:'):
             digest = line.split(':', 1)[1].strip().lower()
             if not re.fullmatch('[a-f0-9]{64}', digest) or driver and driver != digest:
                 raise ValueError(f'invalid or inconsistent driver at line {index}')
             driver = digest
+        elif line.startswith('Corduit baseline'):
+            digest = line.removeprefix('Corduit baseline SHA-256: ').lower()
+            if (not udp_baseline or not driver or release or baseline
+                    or not re.fullmatch('[a-f0-9]{64}', digest) or digest == driver):
+                raise ValueError(f'invalid or unexpected UDP baseline at line {index}')
+            baseline = digest
         elif header := re.fullmatch(r'Concord (v\S+) SHA-256: [a-fA-F0-9]{64}', line):
             if not driver:
                 raise ValueError(f'missing driver before release at line {index}')
             release = header[1]
-            if release in series:
+            if release in series or udp_baseline and series:
                 raise ValueError(f'duplicate release at line {index}')
-            series[release] = {'tcp': [], 'udp': []}
+            series[release] = {'udp': []} if udp_baseline else {'tcp': [], 'udp': []}
         elif line.startswith('protocol='):
             fields = line.split()
             row = dict(field.split('=', 1) for field in fields)
@@ -47,7 +56,12 @@ def parse(lines, rounds, require_routes=False):
             if not release or protocol not in WORKLOAD:
                 raise ValueError(f'missing release or invalid protocol at line {index}')
             samples = series[release].setdefault(protocol, [])
-            if protocol == 'route':
+            if udp_baseline:
+                if not baseline or protocol != 'udp':
+                    raise ValueError(f'expected a three-way UDP trial at line {index}')
+                pair, position = divmod(len(samples), 3)
+                expected = (UDP_ORDER[pair % len(UDP_ORDER)].split()[position], None)
+            elif protocol == 'route':
                 pair, position = divmod(len(samples), 4)
                 expected = CASES[(pair + (0, 1, 3, 2)[position]) % 4]
             else:
@@ -74,7 +88,8 @@ def parse(lines, rounds, require_routes=False):
         if require_routes and 'route' not in group:
             raise ValueError('missing routing trials')
         for protocol, rows in group.items():
-            if len(rows) != (4 if protocol == 'route' else 2) * rounds:
+            width = 3 if udp_baseline else (4 if protocol == 'route' else 2)
+            if len(rows) != width * rounds:
                 raise ValueError(f'expected {rounds} complete {protocol} rounds per release')
     return series
 
@@ -85,19 +100,22 @@ def paired(version, workload, label, a, b):
           f'| {median(delta):+,.2f} | {min(delta):+,.2f} | {max(delta):+,.2f} |')
 
 
-def report(series):
-    print('| Release | Workload | Metric | Corduit | Concord | Median delta | Min delta | Max delta |')
+def report(series, udp_baseline=False):
+    reference = 'Reference' if udp_baseline else 'Concord'
+    print(f'| Release | Workload | Metric | Corduit | {reference} | Median delta | Min delta | Max delta |')
     print('|---|---|---|---:|---:|---:|---:|---:|')
     for version, group in series.items():
         for protocol, samples in group.items():
             for key in METRICS[protocol]:
                 scale = 2**20 if key in ('idle_private', 'loaded_rss') else 1
                 label = key + ('_MiB' if scale > 1 else '')
-                def values(policy):
+                def values(policy, peer='concord'):
                     return [[row[key] / scale for engine, kind, row in samples
-                             if engine == name and kind == policy] for name in ENGINES]
+                             if engine == name and kind == policy] for name in ('corduit', peer)]
 
                 if protocol != 'route':
+                    if udp_baseline:
+                        paired('baseline', protocol, label, *values(None, 'baseline'))
                     paired(version, protocol, label, *values(None))
                     continue
                 native, script = values('native'), values('script')
@@ -111,12 +129,17 @@ def report(series):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path)
-    parser.add_argument('--rounds', type=int, default=8)
-    parser.add_argument('--require-routes', action='store_true',
-                        help='require native and script trials for both engines in every round')
+    parser.add_argument('--rounds', type=int, help='expected rounds per release (8, or 12 with --udp-baseline)')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--require-routes', action='store_true',
+                      help='require native and script trials for both engines in every round')
+    mode.add_argument('--udp-baseline', action='store_true',
+                      help='verify three-way UDP rounds against a previous build and Concord')
     args = parser.parse_args()
+    if args.rounds is None:
+        args.rounds = 12 if args.udp_baseline else 8
     try:
         report(parse(args.log.read_text(encoding='utf-8-sig').splitlines(), args.rounds,
-                     args.require_routes))
+                     args.require_routes, args.udp_baseline), args.udp_baseline)
     except (OSError, ValueError, KeyError) as error:
         parser.error(f'invalid relay log ({error})')

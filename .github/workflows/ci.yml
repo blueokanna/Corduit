@@ -47,6 +47,10 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 scripts/prepare_wiki.py
 
+      - name: Verify published relay trials and parser checks
+        if: runner.os == 'Linux'
+        run: python3 scripts/test_relay_logs.py
+
       - name: Report Rust file sizes against the first parent
         if: runner.os == 'Linux'
         run: python3 scripts/source_sizes.py --base HEAD^ >> "$GITHUB_STEP_SUMMARY"
@@ -81,7 +85,7 @@ jobs:
           export CORDUIT_SING_BOX="$work/$archive/sing-box"
           python3 scripts/check_sing_box.py
 
-      - name: Check sing-box, Concord, mihomo and GOST interoperability
+      - name: Check sing-box, Concord, mihomo, GOST and independent QUIC servers
         if: runner.os == 'Windows'
         timeout-minutes: 12
         shell: pwsh
@@ -130,6 +134,25 @@ jobs:
           $result
           if ($LASTEXITCODE -ne 0 -or -not ($result -match '^test result: ok\. 1 passed;')) {
             throw 'The Concord v0.1.1+3 peer test must pass'
+          }
+          $env:CORDUIT_TUIC_V4 = Join-Path $work.FullName 'tuic-0.8.5.exe'
+          $env:CORDUIT_TUIC_V5 = Join-Path $work.FullName 'tuic-1.0.0.exe'
+          $env:CORDUIT_HYSTERIA_V2 = Join-Path $work.FullName 'hysteria.exe'
+          $env:CORDUIT_SHADOWQUIC = Join-Path $work.FullName 'shadowquic.exe'
+          Get-PeerAsset 'https://github.com/tuic-protocol/tuic/releases/download/0.8.5/tuic-server-0.8.5-x86_64-windows-msvc.exe' $env:CORDUIT_TUIC_V4 '2f073b34b4da510a561613c68bfd8ba667bb0ffba7a7b9870420b58d8811d1db'
+          Get-PeerAsset 'https://github.com/tuic-protocol/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-x86_64-pc-windows-msvc.exe' $env:CORDUIT_TUIC_V5 '09c3bf3790117bf4c0d0505ada439800f19b68a52a018ca2cda7e7f8125adeb6'
+          Get-PeerAsset 'https://github.com/HyNetworks/hysteria/releases/download/app/v2.9.0/hysteria-windows-amd64.exe' $env:CORDUIT_HYSTERIA_V2 '36771f0a6c41eb53f835dd9b0db6caa662b358848a779a03e852f4b1afd12389'
+          Get-PeerAsset 'https://github.com/spongebob888/shadowquic/releases/download/v0.4.16/shadowquic-x86_64-windows.exe' $env:CORDUIT_SHADOWQUIC '60a3b18ef91b581dc8b6a3695ae2c28f554787c219badfa1f3cc21d6b18f4791'
+          $cases = @(
+            'engine::outbound::quic_interop::tcp::reference_server_tuic_v4_roundtrip'
+            'engine::outbound::quic_interop::tcp::reference_server_tuic_roundtrip'
+            'engine::outbound::quic_interop::tcp::reference_server_v2_roundtrip'
+            'engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication'
+          )
+          $result = cargo test --locked --all-features --lib -- --ignored --exact --test-threads=1 --color=never @cases
+          $result
+          if ($LASTEXITCODE -ne 0 -or -not ($result -match '^test result: ok\. 4 passed;')) {
+            throw 'TUIC v4/v5, Hysteria2 and ShadowQUIC reference servers must all pass'
           }
 
       - name: Linux dual-stack TUN, cgroup eBPF and transparent UDP in isolated network namespaces

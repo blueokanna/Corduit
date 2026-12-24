@@ -153,10 +153,10 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## 部署与验证
 
-CI 使用固定版本的 Concord、GOST、mihomo 和 sing-box 进行回环互通测试。QUIC 矩阵覆盖 Hysteria、Hysteria2 和 TUIC v5 上的 IPv4、IPv6 TCP 和 UDP。配置、WebAssembly 和报文使用覆盖率引导模糊测试，并按周执行更长的测试。[集成验收](wiki/Verification.zh-CN.md)
+CI 使用固定版本的 Concord、GOST、mihomo 和 sing-box 进行回环互通测试。QUIC 矩阵覆盖 Hysteria、Hysteria2 和 TUIC v5 上的 IPv4、IPv6 TCP 和 UDP。Windows 还运行 TUIC v4/v5、Hysteria2 和 ShadowQUIC 独立服务端。配置、WebAssembly 和报文使用覆盖率引导模糊测试，每周增加测试轮次。[集成验收](wiki/Verification.zh-CN.md)
 
 只需本机访问时，监听地址应限制在回环接口。控制令牌、CA 私钥、订阅地址和提供器缓存均需限制访问。[TLS 检查](wiki/Profile-Workflows.zh-CN.md#授权范围内的-tls-检查) 要求客户端授权、独立签发 CA 和上游证书校验。该路径处理 CONNECT 隧道内的 HTTP/1.1，不覆盖 HTTP/2、HTTP/3 和协议升级。
 
-[SOCKS5 回环测试](wiki/Verification.zh-CN.md#socks5-回环测量)在 Windows 上对比 Corduit 0.4.9 与 Concord v0.1.0+3。[UDP 配对测量](wiki/Performance.md#socks5-udp-配对测量)记录每批 16 份应答全部校验完成的耗时。[四内核 TCP 对照](wiki/Performance.md#049-的十二轮-tcp-对照)记录吞吐、RTT 和每 GiB 的 CPU 时间。两组测量均单独采样代理进程，构建摘要与原始数据见[性能记录](wiki/Performance.md)。TUN、移动网络、加密出站和 DNS 需要分别测量。
+[SOCKS5 回环测试](wiki/Verification.zh-CN.md#socks5-回环测量)在 Windows 上对比 Corduit 0.4.9 与 Concord v0.1.1+3、v0.1.0+3，测量 TCP 吞吐、每批 16 份 UDP 应答的校验耗时，以及原生规则和脚本规则的建连延迟。驱动单独采样代理进程的 CPU 和内存，构建摘要与测试条件见[性能记录](wiki/Performance.md)。TUN、移动网络、加密出站和 DNS 需要分别测量。
 
 可复现的缺陷请提交至 [GitHub Issues](https://github.com/blueokanna/Corduit/issues)，附上源码版本、编译特性、目标平台、地址族和脱敏配置。请移除令牌、密码、订阅地址和私钥。分发条款见 [LICENSE](LICENSE)。

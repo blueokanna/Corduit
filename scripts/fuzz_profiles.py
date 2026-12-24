@@ -108,23 +108,25 @@ def exercise(binary, work, runs, target, seed):
                 strategy | (128 if strategy % 2 else 0), 1, 187, 141, 0, 53, 209, 0, strategy]))
     command = [binary, corpus, f'-runs={runs}', f'-seed={seed}', f'-max_len={limit}',
                '-rss_limit_mb=2048', '-timeout=30']
-    counters = coverage = False
+    counters = pcs = coverage = 0
     completed = 0
     with subprocess.Popen(command, cwd=work, stderr=subprocess.PIPE,
                           text=True, errors='replace') as process:
         for line in process.stderr:
             sys.stderr.write(line)
-            counters |= re.search(r'\b[1-9]\d* inline 8-bit counters', line) is not None
-            coverage |= re.search(r'\bcov: [1-9]\d*', line) is not None
+            if match := re.search(r'\((\d+) inline 8-bit counters\)', line):
+                counters = int(match[1])
+            if match := re.search(r'\((\d+) PCs\)', line):
+                pcs = int(match[1])
             # libFuzzer finishes replaying the seed corpus even when it alone
             # exceeds -runs. Require a final report, not just an INITED line.
-            if match := re.match(r'^#(\d+)\s+DONE\b', line):
-                completed = int(match[1])
+            if match := re.match(r'^#(\d+)\s+DONE\b.*?\bcov:\s*(\d+)', line):
+                completed, coverage = map(int, match.groups())
         if process.wait():
             raise subprocess.CalledProcessError(process.returncode, command)
-    if not counters or not coverage or completed < runs:
-        raise ValueError(f'Expected instrumented coverage and at least {runs} runs, '
-                         f'got counters={counters}, coverage={coverage}, runs={completed}')
+    if not counters or pcs != counters or not coverage or completed < runs:
+        raise ValueError(f'Expected matching coverage tables and at least {runs} runs, '
+                         f'got counters={counters}, PCs={pcs}, coverage={coverage}, runs={completed}')
 
 
 def main():

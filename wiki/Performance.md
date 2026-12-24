@@ -45,6 +45,28 @@
 
 另起 6 轮固定驱动复测。基线驱动通过 `CORDUIT_BENCH_PROXY` 和 `CORDUIT_BENCH_PID` 先后连接两个版本的独立代理进程，轮流调整先后顺序。代理 CPU 时间的中位数从 600.00 降至 562.40 ms/GiB，单路下载吞吐的中位数从 1,300.90 降至 815.30 MiB/s。这组 CPU 时间与前 12 轮的变化方向相反，两组的单路下载中位数均下降。配对差波动较大，当前样本不足以确定下载吞吐变化的原因。[驱动的外部代理入口](../benches/relay.rs)
 
+### DIRECT UDP 共享读取线程复测
+
+2026-12-25 在 Windows 11 x64、Intel Core i7-11850H 上，用 Rust 1.100.1 默认特性构建 `d46d1f6` 和 `dce417a`。两版 Corduit 和 Concord `v0.1.1+3` 均使用同一份新版[客户端驱动](../benches/relay/udp.rs)。三款程序的六种顺序各运行两次，每次启动新的代理和驱动。下表列出 12 轮中位数，最后两列为逐轮相减后的中位数。[36 次测量与程序摘要](../benches/relay/windows-x64-2026-12-25-grouped-udp.txt)
+
+| IPv4 回环指标 | 共享读取线程 | 原版 | Concord | 新版减原版 | 新版减 Concord |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 吞吐（次/秒） | 31,467.70 | 27,812.60 | 29,921.50 | +3,253.15 | +1,047.20 |
+| 批次 P50（µs） | 250.25 | 284.25 | 262.20 | −29.70 | −8.55 |
+| 批次 P95（µs） | 297.50 | 338.35 | 321.80 | −38.80 | −18.95 |
+| 批次 P99（µs） | 334.45 | 379.80 | 363.95 | −31.00 | −30.05 |
+| 代理 CPU（ms/轮） | 218.50 | 204.00 | 328.50 | +7.00 | −117.00 |
+| 计时结束工作集（MiB） | 11.02 | 11.29 | 19.16 | −0.24 | −8.14 |
+
+新版吞吐比原版高 13.14%，12 轮均领先。相比 Concord，中位数高 5.17%，11 轮领先，第二轮少 1,255.00 次/秒。新版代理 CPU 时间中位数比原版高 7.11%，比 Concord 低 33.49%。工作集为时点采样。
+
+测量使用 SOCKS5 DIRECT。8 个客户端在两个目标间交替发送，每批校验 16 份应答。每次预热 32 批、计时 512 批，核对 4,096 次请求、8,192 份应答及每个映射的源端口。结果仅覆盖此回环负载。按[构建和校验](#构建和校验)分别保存两版驱动，在新版目录执行以下命令。
+
+```powershell
+.\scripts\compare-relay.ps1 -Driver $relayExe -UdpBaseline $previousExe -Assets $releaseDirectory -ConcordVersion 0.1.1+3 -Rounds 12 -Socks5Udp | Set-Content -Encoding ascii target\grouped-udp.txt
+python scripts/summarize_relay.py target\grouped-udp.txt --rounds 12 --udp-baseline
+```
+
 ### HTTP 规则和动态 DNS 构建与 Concord 对照
 
 2026-12-25 在 Windows 11 x64、Intel Core i7-11850H 上，用 Rust 1.100.1 默认特性编译 `dce417a`。每次单独启动代理和同一份 Release 驱动。下表列出对照 Concord `v0.1.1+3` 的八轮中位数。差值先按轮计算 Corduit 减 Concord，再取中位数和最小、最大值。范围表示实测波动。[原始记录与程序摘要](../benches/relay/windows-x64-2026-12-25-policies.txt)
