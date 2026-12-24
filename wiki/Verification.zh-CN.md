@@ -193,6 +193,8 @@ Corduit 单路 TCP 下载八轮均较快，中位数为 1,358.15 对 1,126.50 Mi
 
 `f13b8e2` 与 Concord `v0.1.0+3`、`v0.1.1+3` 交替运行的 64 次 TCP 和 UDP 测量全部完成。对照 `v0.1.1+3`，两者的 TCP 下载中位数为 1,099.65 和 880.65 MiB/s，代理 CPU 为 687.60 和 912.40 ms/GiB。UDP 吞吐为每秒 27,071.75 和 29,028.80 次请求，工作集为 11.23 和 19.15 MiB。这四项差异在与新版配对的八轮中方向一致。结果覆盖 IPv4 回环直连。复测时传入 `-ConcordVersion 0.1.1+3 -Rounds 8`，加 `-ConcordOnly` 测 TCP，加 `-Socks5Udp` 测 UDP。[原始数据](../benches/relay/windows-x64-2026-12-25-concord-paired.txt) · [脚本](../scripts/compare-relay.ps1)
 
+[四内核 TCP 复测](../benches/relay/windows-x64-2026-12-25-four-tcp.txt)沿用 `b0fa3a8` 驱动，在 Windows IPv4 回环完成 32 次测量，校验 40 GiB。Corduit 代理 CPU 八轮均低于 Concord `v0.1.1+3`，中位数分别为 694.00 和 874.80 ms/GiB。八路下载各赢四轮，Corduit 中位数低 10.85%。mihomo 的全双工吞吐八轮均高于 Corduit，sing-box 的代理 CPU 中位数最低。用 `python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-25-four-tcp.txt --four-tcp` 核对顺位并复算[中位数和胜场](Performance.md#四内核八轮-tcp-复测)。
+
 ### 资源回归
 
 定时器测试保留一项更早到期的任务，同时取消 10,000 项待执行任务。取消后队列中应只剩一项任务和一条截止时间索引。另有一项测试在周期定时器重新排程后取消它，检查回调捕获的状态是否释放。[定时器测试](../src/common/timer.rs)

@@ -1,5 +1,6 @@
 """Check published relay measurements and the rejection of incomplete trials."""
 
+from hashlib import sha256
 import json
 from pathlib import Path
 import unittest
@@ -7,12 +8,15 @@ from unittest.mock import patch
 
 import compare_quic_receive
 import compare_solidtcp
-from summarize_relay import check_samples, parse
+from summarize_relay import check_samples, parse, parse_four_tcp
+
+
+def log_path(name, extension='txt'):
+    return Path(__file__).resolve().parents[1] / 'benches' / 'relay' / f'windows-x64-2026-12-25-{name}.{extension}'
 
 
 def log(name, extension='txt'):
-    path = Path(__file__).resolve().parents[1] / 'benches' / 'relay' / f'windows-x64-2026-12-25-{name}.{extension}'
-    return path.read_text(encoding='utf-8-sig').splitlines()
+    return log_path(name, extension).read_text(encoding='utf-8-sig').splitlines()
 
 
 def driver(name):
@@ -33,6 +37,29 @@ class RelayLogs(unittest.TestCase):
                 self.assertEqual(len(group['udp']), 16)
                 self.assertEqual(len(group['tcp']), 16)
                 self.assertEqual(len(group.get('route', [])), 32 if routes else 0)
+
+    def test_four_engine_tcp(self):
+        lines = log('four-tcp')
+        digest = sha256(log_path('four-tcp').read_bytes()).hexdigest()
+        self.assertEqual(digest, '879e4f4d9e4ea540e4cab5ad51e1c17014d2a392c717200d53bc87e4ee72d6b9')
+        self.assertEqual(lines[1].split()[0], driver('owned'))
+        runner = Path(__file__).with_name('compare-relay.ps1').read_text(encoding='utf-8')
+        for line in lines[2:5]:
+            self.assertIn(line.split()[0], runner)
+        series = parse_four_tcp(lines, 8)
+        self.assertEqual([len(samples) for samples in series.values()], [8] * 4)
+        rows = [line for line in lines if line.startswith('round=')]
+        self.assertEqual(parse_four_tcp(rows, 8), series)
+        for invalid in [rows[:-1], rows + rows[-1:], [rows[1], rows[0], *rows[2:]],
+                        [*rows, 'time="today" level=error msg="startup failed"']]:
+            with self.assertRaises(ValueError):
+                parse_four_tcp(invalid, 8)
+        with self.assertRaises(ValueError):
+            parse_four_tcp(rows[:12], 3)
+        for old, new in [('round=1', 'round=2'), ('name=corduit', 'name=corduit name=corduit'),
+                         ('connections=128', 'connections=127'), ('parallel_downloads=8', 'stream_0_ns=1')]:
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                parse_four_tcp([rows[0].replace(old, new), *rows[1:]], 8)
 
     def test_solidtcp_pairs(self):
         early = log('solidtcp-2k', 'jsonl')

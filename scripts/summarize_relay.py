@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Verify Corduit and Concord relay trials and print paired measurements."""
+"""Verify loopback relay trials and print medians and paired measurements."""
 
 import argparse
 import math
+import operator
 from pathlib import Path
 import re
 from statistics import median
@@ -21,6 +22,8 @@ METRICS = {
     'route': ('connect_p50_us', 'connect_p95_us', 'connect_p99_us', 'cpu_ms', 'loaded_rss'),
 }
 ENGINES = ('corduit', 'concord')
+TCP_ENGINES = (*ENGINES, 'mihomo', 'sing-box')
+ROTATION = (0, 1, 3, 2)
 CASES = [(engine, policy) for engine in ENGINES for policy in ('native', 'script')]
 UDP_ORDER = ('baseline corduit concord', 'corduit concord baseline', 'concord baseline corduit',
              'concord corduit baseline', 'baseline concord corduit', 'corduit baseline concord')
@@ -109,7 +112,7 @@ def parse(lines, rounds, require_routes=False, udp_baseline=False):
                 expected = (UDP_ORDER[pair % len(UDP_ORDER)].split()[position], None)
             elif protocol == 'route':
                 pair, position = divmod(len(samples), 4)
-                expected = CASES[(pair + (0, 1, 3, 2)[position]) % 4]
+                expected = CASES[(pair + ROTATION[position]) % 4]
             else:
                 pair, position = divmod(len(samples), 2)
                 expected = (ENGINES[(pair + position) % 2], None)
@@ -134,6 +137,46 @@ def parse(lines, rounds, require_routes=False, udp_baseline=False):
             if len(rows) != width * rounds:
                 raise ValueError(f'expected {rounds} complete {protocol} rounds per release')
     return series
+
+
+def parse_four_tcp(lines, rounds):
+    """Read the four-engine output of compare-relay.ps1 in complete cycles."""
+    if rounds <= 0 or rounds % 4:
+        raise ValueError('four-way TCP comparisons require a multiple of four rounds')
+    series = {name: [] for name in TCP_ENGINES}
+    count = 0
+    for index, line in enumerate(lines, 1):
+        # The archive includes the command and input file hashes. Some peers
+        # also write startup messages to the same output stream as the runner.
+        if not count and (line.startswith('powershell.exe ') or re.fullmatch(r'[a-f0-9]{64} \S+', line)):
+            continue
+        if line == '[INFO] started' or re.fullmatch(r'time="[^"]+" level=info msg="[^"]*"', line):
+            continue
+        fields = line.split()
+        row = dict(field.split('=', 1) for field in fields)
+        round_index, position = divmod(count, 4)
+        engine = TCP_ENGINES[(round_index + ROTATION[position]) % 4]
+        if (len(row) != len(fields) or row.pop('name', None) != engine
+                or row.pop('round', None) != str(round_index + 1)):
+            raise ValueError(f'unexpected TCP engine or round at line {index}')
+        series[engine].append(check_samples(row, 'tcp', index))
+        count += 1
+    if count != 4 * rounds:
+        raise ValueError(f'expected {rounds} complete four-engine TCP rounds')
+    return series
+
+
+def report_four_tcp(series):
+    print('| Metric | Corduit | Concord | mihomo | sing-box | Corduit wins vs Concord / mihomo / sing-box |')
+    print('|---|---:|---:|---:|---:|---:|')
+    for key in METRICS['tcp']:
+        scale = 2**20 if key.endswith(('_private', '_rss')) else 1
+        label = key + ('_MiB' if scale > 1 else '')
+        values = [[trial[key] / scale for trial in series[name]] for name in TCP_ENGINES]
+        medians = ' | '.join(f'{median(column):,.2f}' for column in values)
+        better = operator.gt if key.endswith('_MiB_s') else operator.lt
+        wins = [sum(map(better, values[0], peer)) for peer in values[1:]]
+        print(f'| {label} | {medians} | {" / ".join(map(str, wins))} |')
 
 
 def paired(version, workload, label, a, b):
@@ -177,11 +220,16 @@ if __name__ == '__main__':
                       help='require native and script trials for both engines in every round')
     mode.add_argument('--udp-baseline', action='store_true',
                       help='verify three-way UDP rounds against a previous build and Concord')
+    mode.add_argument('--four-tcp', action='store_true',
+                      help='verify balanced TCP rounds against Concord, mihomo and sing-box')
     args = parser.parse_args()
     if args.rounds is None:
         args.rounds = 12 if args.udp_baseline else 8
     try:
-        report(parse(args.log.read_text(encoding='utf-8-sig').splitlines(), args.rounds,
-                     args.require_routes, args.udp_baseline), args.udp_baseline)
+        lines = args.log.read_text(encoding='utf-8-sig').splitlines()
+        if args.four_tcp:
+            report_four_tcp(parse_four_tcp(lines, args.rounds))
+        else:
+            report(parse(lines, args.rounds, args.require_routes, args.udp_baseline), args.udp_baseline)
     except (OSError, ValueError, KeyError) as error:
         parser.error(f'invalid relay log ({error})')

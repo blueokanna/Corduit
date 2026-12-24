@@ -44,8 +44,8 @@ def main():
     if not version.startswith(f'sing-box version {VERSION}\n'):
         sys.exit(f'Expected sing-box {VERSION}')
 
-    # Cargo succeeds when a renamed test matches no filters. Use exact names
-    # and count executed cases across the three harnesses, excluding benchmarks.
+    # Cargo accepts filters that no longer match. A duplicate name in a
+    # different harness could also hide a missing case in the aggregate count.
     command = [
         'cargo', 'test', '--locked', '--all-features', '--lib', '--test', 'srs_interop',
         '--test', 'transport_interop', '--no-fail-fast', '--', '--ignored', '--exact',
@@ -56,7 +56,9 @@ def main():
     if run.returncode:
         sys.exit(run.returncode)
     passed = re.findall(rb'^test result: ok\. (\d+) passed;', run.stdout, re.MULTILINE)
-    if len(passed) != 3 or sum(map(int, passed)) != len(TESTS):
+    executed = re.findall(rb'^test ([\w:]+) \.\.\.', run.stdout, re.MULTILINE)
+    if (len(passed) != 3 or sum(map(int, passed)) != len(TESTS)
+            or sorted(executed) != sorted(name.encode() for name in TESTS)):
         sys.exit(f'Expected {len(TESTS)} peer tests across three harnesses. Check the test names.')
 
 
