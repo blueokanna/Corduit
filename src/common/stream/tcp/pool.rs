@@ -142,6 +142,7 @@ impl Worker {
 
     fn run(&self) -> io::Result<()> {
         let mut active = Vec::new();
+        let mut pump = super::Pump::default();
         let mut poll = PollSet::default();
         let mut next_check = Instant::now();
         let mut collect = true;
@@ -198,6 +199,7 @@ impl Worker {
                         ready,
                         &tunnel.token,
                         &tunnel.accounting,
+                        &mut pump,
                     )
                 }));
                 match result {

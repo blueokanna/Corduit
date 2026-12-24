@@ -44,7 +44,8 @@
 //! Platform calls and hardware intrinsics are isolated in small modules:
 //! `roots` (reading the Windows certificate store requires calling the
 //! Win32 API directly), the socket pin in `socket` (binding a socket to an
-//! interface needs `setsockopt`), `readiness` (`poll` and `WSAPoll`), and the two
+//! interface needs `setsockopt`), `readiness` (`poll` and `WSAPoll`),
+//! `stream::tcp::splice` (Linux TCP transfers), and the two
 //! instruction back ends inside [`crypto`](crate::crypto) (the AES rounds
 //! and the GHASH carry-less multiply — AES-NI / ARMv8 AES / PCLMULQDQ /
 //! PMULL have no safe form; each sits behind a safe wrapper that consults

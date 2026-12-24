@@ -134,6 +134,16 @@ impl Address {
 }
 
 impl AddressRef<'_> {
+    /// Encode an address into a caller-owned header, checking the full size
+    /// before advancing the slice.
+    #[cfg(feature = "std")]
+    pub(crate) fn write_to_slice(&self, output: &mut [u8]) -> Result<usize> {
+        let len = self.serialized_len();
+        let mut dst = output.get_mut(..len).ok_or(ProtocolError::BufferTooSmall)?;
+        self.write_wire(&mut BufMutAdapter(&mut dst))?;
+        Ok(len)
+    }
+
     pub fn serialized_len(&self) -> usize {
         match self {
             Self::Ipv4(..) => 7,

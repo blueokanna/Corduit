@@ -24,6 +24,8 @@ fn timestamp_after(now: Timestamp, duration: Duration) -> Timestamp {
 
 const INITIAL_RTO: Duration = Duration::from_millis(300);
 const MAX_RTO: Duration = Duration::from_secs(8);
+#[cfg(feature = "std")]
+const INITIAL_READ: usize = 256;
 
 pub struct Segment {
     pub seq: u32,
@@ -43,6 +45,8 @@ enum Recovery {
 
 pub struct SendQueue {
     bytes: VecDeque<u8>,
+    #[cfg(feature = "std")]
+    read_size: usize,
     capacity: usize,
     base: u32,
     next: u32,
@@ -65,6 +69,8 @@ impl SendQueue {
     pub fn new(sequence: u32, capacity: usize) -> Self {
         Self {
             bytes: VecDeque::new(),
+            #[cfg(feature = "std")]
+            read_size: INITIAL_READ,
             capacity,
             base: sequence,
             next: sequence,
@@ -107,6 +113,10 @@ impl SendQueue {
     }
     pub fn clear(&mut self) {
         self.bytes = VecDeque::new();
+        #[cfg(feature = "std")]
+        {
+            self.read_size = INITIAL_READ;
+        }
     }
     pub fn has_idle_storage(&self) -> bool {
         self.bytes.is_empty() && self.bytes.capacity() != 0
@@ -121,15 +131,49 @@ impl SendQueue {
         if self.eof || data.len() > self.remaining() {
             return false;
         }
-        let needed = self.bytes.len() + data.len();
+        self.reserve(data.len());
+        self.bytes.extend(data);
+        true
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        let needed = self.bytes.len() + additional;
         if needed > self.bytes.capacity() {
             let size = needed
                 .max(self.bytes.capacity().saturating_mul(2))
                 .min(self.capacity);
             self.bytes.reserve_exact(size - self.bytes.len());
         }
-        self.bytes.extend(data);
-        true
+    }
+
+    /// Read straight into the retransmission queue. Only expose storage after
+    /// the last queued byte, including when the free region wraps around.
+    #[cfg(feature = "std")]
+    pub(super) fn read_from(&mut self, source: &mut impl std::io::Read) -> std::io::Result<usize> {
+        use std::io::{ErrorKind, IoSliceMut};
+        if !self.can_read() {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        // Queue capacity alone doesn't predict the next read. Short replies
+        // should stay small even when the peer ACKs them slowly.
+        let available = self.read_size.min(self.remaining());
+        let start = self.bytes.len();
+        self.reserve(available);
+        self.bytes.resize(start + available, 0);
+        let (front, back) = self.bytes.as_mut_slices();
+        let result = if start >= front.len() {
+            source.read(&mut back[start - front.len()..])
+        } else if back.is_empty() {
+            source.read(&mut front[start..])
+        } else {
+            source.read_vectored(&mut [IoSliceMut::new(&mut front[start..]), IoSliceMut::new(back)])
+        };
+        self.bytes
+            .truncate(start + result.as_ref().copied().unwrap_or(0));
+        if matches!(result, Ok(n) if n == self.read_size) {
+            self.read_size = (self.read_size * 4).min(16 * 1024);
+        }
+        result
     }
 
     /// Borrow a segment before the next ACK can advance the queue head.
@@ -316,6 +360,90 @@ mod tests {
     fn next_bytes(queue: &mut SendQueue, now: Instant, mss: usize) -> Vec<u8> {
         let segment = queue.next_segment(now, mss).unwrap();
         queue.payload(&segment).concat()
+    }
+
+    #[test]
+    fn full_reads_grow_even_when_the_previous_response_has_been_acked() {
+        let mut q = SendQueue::new(0, 65536);
+        let now = Instant::now();
+        q.acknowledge(1, 0, 65535, now);
+        let mut total = 0;
+        for size in [1, 256, 1024, 4096, 16384, 16384] {
+            let mut input = &[17; 32768][..if size == 1 { 1 } else { 32768 }];
+            assert_eq!(q.read_from(&mut input).unwrap(), size);
+            if size == 1 {
+                assert_eq!(q.bytes.capacity(), INITIAL_READ);
+            }
+            assert_eq!(next_bytes(&mut q, now, 32768), vec![17; size]);
+            total += size as u32;
+            q.acknowledge(1, total, 65535, now);
+            assert!(q.has_idle_storage());
+        }
+        q.release_idle_storage();
+        assert_eq!(q.read_size, INITIAL_READ);
+        assert_eq!(q.bytes.capacity(), 0);
+    }
+
+    #[test]
+    fn short_reads_preserve_the_unacked_suffix_for_small_ring_layouts() {
+        let now = Instant::now();
+        let seq = u32::MAX - 7;
+        let bytes: Vec<u8> = (0..64).collect();
+        for capacity in 2..=24 {
+            for filled in 1..=capacity {
+                for ack in 1..=filled {
+                    for n in 0..=capacity - filled + ack {
+                        let mut q = SendQueue::new(seq, capacity);
+                        q.acknowledge(0, seq, 64, now);
+                        q.read_from(&mut &bytes[..filled]).unwrap();
+                        assert_eq!(next_bytes(&mut q, now, 64), &bytes[..filled]);
+                        q.acknowledge(1, seq.wrapping_add(ack as u32), 64, now);
+                        let mut tail = &bytes[filled..filled + n];
+                        assert_eq!(q.read_from(&mut tail).unwrap(), n);
+                        assert!(tail.is_empty());
+                        assert!(q.bytes.iter().eq(&bytes[ack..filled + n]));
+                        assert_eq!(q.remaining(), capacity - (filled + n - ack));
+                        if n != 0 {
+                            assert_eq!(next_bytes(&mut q, now, 64), &bytes[filled..filled + n]);
+                        }
+                        if q.outstanding() {
+                            assert_eq!(
+                                next_bytes(&mut q, now + INITIAL_RTO, 64),
+                                &bytes[ack..filled + n]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_read_preserves_wrapped_unacked_bytes_and_rolls_back_errors() {
+        let now = Instant::now();
+        let mut q = SendQueue::new(0, 8);
+        q.acknowledge(1, 0, 8, now);
+        assert_eq!(q.read_from(&mut &b"abcdef"[..]).unwrap(), 6);
+        assert_eq!(next_bytes(&mut q, now, 8), b"abcdef");
+        q.acknowledge(2, 4, 8, now);
+        struct Blocked;
+        impl std::io::Read for Blocked {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+        assert_eq!(
+            q.read_from(&mut Blocked).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(q.remaining(), 6);
+        assert_eq!(q.read_from(&mut &b"ghijklmn"[..]).unwrap(), 6);
+        assert_eq!(next_bytes(&mut q, now, 8), b"ghijkl");
+        assert_eq!(next_bytes(&mut q, now + INITIAL_RTO, 8), b"efghijkl");
+        assert!(q.read_from(&mut &b"more"[..]).is_err());
+        q.acknowledge(3, 12, 8, now);
+        assert_eq!(q.read_from(&mut std::io::empty()).unwrap(), 0);
+        assert_eq!(q.remaining(), 8);
     }
 
     #[test]

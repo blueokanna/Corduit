@@ -35,6 +35,12 @@ impl TargetAddr {
         }
     }
 
+    pub(super) fn valid_udp_destination(&self) -> bool {
+        self.port() != 0
+            && !matches!(self, Self::Domain(name, _) if name.is_empty()
+            || name.len() > 255 || crate::common::text::has_line_breaking_byte(name))
+    }
+
     pub fn port(&self) -> u16 {
         match self {
             TargetAddr::Domain(_, port) => *port,

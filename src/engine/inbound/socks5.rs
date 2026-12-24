@@ -18,6 +18,7 @@
 //! mapping on the receive thread. Workers handle setup and policy routing.
 //! Each reply returns to the pinned endpoint while the control session lives.
 
+use crate::common::datagram::{Datagram, QueuedPayload};
 use crate::common::listener::{Accepted, ConnectionListener};
 use crate::engine::config::InboundConfig;
 use crate::engine::connection_tracker::{ConnectionHandle, TrackedConnection};
@@ -26,6 +27,7 @@ use crate::engine::inbound::auth::{InboundAuth, SOCKS5_AUTH_USERPASS, socks5_use
 use crate::engine::inbound::{InboundListener, bind_tcp_listener, sniff};
 use crate::engine::outbound::{OutboundManager, TargetAddr, UdpReplySink};
 use crate::engine::routing::{InboundContext, Network, RouteRequest, Router};
+use crate::engine::socks5_udp::{Packet, decode};
 use crate::flow::tun_bridge::{Flow, Registration};
 use parking_lot::Mutex;
 use std::io::{Read, Write};
@@ -669,54 +671,9 @@ fn run_udp_relay(
             );
             continue;
         }
-        let len = buf.len();
-        if len < 5 || buf[..2] != [0, 0] {
+        let Some((target, header_len)) = decode(&buf) else {
             continue;
-        }
-        if buf[2] != 0 {
-            tracing::debug!("Dropping fragmented SOCKS5 UDP datagram");
-            continue;
-        }
-
-        let (target, header_len) = match buf[3] {
-            0x01 if len >= 10 => {
-                let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
-                let port = u16::from_be_bytes([buf[8], buf[9]]);
-                (
-                    TargetAddr::new_ip(SocketAddr::new(IpAddr::V4(ip), port)),
-                    10,
-                )
-            }
-            0x03 => {
-                let domain_len = buf[4] as usize;
-                if domain_len == 0 || len < 7 + domain_len {
-                    continue;
-                }
-                let Ok(domain) = String::from_utf8(buf[5..5 + domain_len].to_vec()) else {
-                    continue;
-                };
-                if crate::common::text::has_line_breaking_byte(&domain) {
-                    continue;
-                }
-                let port = u16::from_be_bytes([buf[5 + domain_len], buf[6 + domain_len]]);
-                (TargetAddr::new_domain(domain, port), 7 + domain_len)
-            }
-            0x04 if len >= 22 => {
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(&buf[4..20]);
-                let port = u16::from_be_bytes([buf[20], buf[21]]);
-                (
-                    TargetAddr::new_ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)),
-                    22,
-                )
-            }
-            _ => continue,
         };
-
-        if target.port() == 0 {
-            continue;
-        }
-        let payload = &buf[header_len..len];
         last_activity = Instant::now();
         pinned_peer = Some(src_addr);
         let pool = pool.get_or_insert_with(|| {
@@ -727,7 +684,9 @@ fn run_udp_relay(
                 if cancelled.is_cancelled() {
                     return;
                 }
-                match send_udp_reply(&reply_socket, src_addr, target, payload) {
+                match Packet::new(target, payload)
+                    .and_then(|p| p.send(&reply_socket, Some(src_addr)))
+                {
                     Ok(()) => delivery.add_download(payload.len() as u64),
                     Err(e) => tracing::debug!("Failed to send UDP reply to {src_addr}: {e}"),
                 }
@@ -743,14 +702,14 @@ fn run_udp_relay(
                 inbound: inbound.clone(),
             })
         });
-        pool.submit(target, payload);
+        pool.submit(target, buf, header_len);
     }
     Ok(())
 }
 
 struct UdpRelayJob {
     target: TargetAddr,
-    payload: crate::common::datagram::Frame,
+    payload: QueuedPayload,
 }
 
 struct UdpAssociation {
@@ -829,7 +788,8 @@ impl UdpRelayPool {
         Self(Arc::new(association))
     }
 
-    fn submit(&self, target: TargetAddr, payload: &[u8]) {
+    fn submit(&self, target: TargetAddr, packet: Datagram, offset: usize) {
+        let payload = &packet[offset..];
         if self.0.tracked.cancellation_token().is_cancelled() {
             return;
         }
@@ -862,7 +822,7 @@ impl UdpRelayPool {
         }
         let job = UdpRelayJob {
             target,
-            payload: crate::common::datagram::Frame::copy_from(payload),
+            payload: QueuedPayload::new(packet, offset),
         };
         if !self.0.queue.lock().enqueue(job) {
             self.0.ready.notify_one();
@@ -964,63 +924,9 @@ fn relay_udp_datagram(association: &UdpAssociation, job: UdpRelayJob) {
     }
 }
 
-/// Wrap an outbound reply in the SOCKS5 UDP response envelope.
-const MAX_REPLY_HEADER: usize = 7 + u8::MAX as usize;
-
-fn reply_header(target: &TargetAddr, header: &mut [u8; MAX_REPLY_HEADER]) -> usize {
-    header[..3].fill(0); // RSV, FRAG
-    let end = match target {
-        TargetAddr::Ip(SocketAddr::V4(addr)) => {
-            header[3] = 1;
-            header[4..8].copy_from_slice(&addr.ip().octets());
-            8
-        }
-        TargetAddr::Ip(SocketAddr::V6(addr)) => {
-            header[3] = 4;
-            header[4..20].copy_from_slice(&addr.ip().octets());
-            20
-        }
-        TargetAddr::Domain(domain, _) => {
-            let len = domain.len().min(u8::MAX as usize);
-            header[3] = 3;
-            header[4] = len as u8;
-            header[5..5 + len].copy_from_slice(&domain.as_bytes()[..len]);
-            5 + len
-        }
-    };
-    header[end..end + 2].copy_from_slice(&target.port().to_be_bytes());
-    end + 2
-}
-
-fn send_udp_reply(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    target: &TargetAddr,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    let mut buf = [0; MAX_REPLY_HEADER];
-    let size = reply_header(target, &mut buf);
-    let header = &buf[..size];
-    // Both slices form one datagram. Never retry a short datagram as a second packet.
-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
-    let sent = {
-        use std::io::IoSlice;
-        let slices = [IoSlice::new(header), IoSlice::new(payload)];
-        socket2::SockRef::from(socket).send_to_vectored(&slices, &peer.into())?
-    };
-    #[cfg(any(target_os = "redox", target_os = "wasi", target_os = "horizon"))]
-    let sent = socket.send_to(&[header, payload].concat(), peer)?;
-    if sent != size + payload.len() {
-        return Err(std::io::ErrorKind::WriteZero.into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 fn build_udp_reply(target: &TargetAddr, payload: &[u8]) -> Vec<u8> {
-    let mut buf = [0; MAX_REPLY_HEADER];
-    let size = reply_header(target, &mut buf);
-    [&buf[..size], payload].concat()
+    Packet::new(target, payload).unwrap().wire()
 }
 
 fn connect_reply(
@@ -1709,9 +1615,8 @@ rules:
             result
         });
         let target = TargetAddr::Ip(destination.local_addr().unwrap());
-        let zero_port = TargetAddr::Ip("127.0.0.1:0".parse().unwrap());
         control
-            .send_to(&build_udp_reply(&zero_port, b"bad"), endpoint)
+            .send_to(&[0, 0, 0, 1, 127, 0, 0, 1, 0, 0, 1], endpoint)
             .unwrap();
         let mut malformed = build_udp_reply(&target, b"bad");
         malformed[0] = 1;
@@ -1776,7 +1681,7 @@ rules:
     fn udp_queue_expands_when_a_worker_is_blocked_and_reclaims_buffer_capacity() {
         let job = |size| UdpRelayJob {
             target: TargetAddr::Ip("127.0.0.1:53".parse().unwrap()),
-            payload: crate::common::datagram::Frame::with_capacity(size),
+            payload: QueuedPayload::Compact(crate::common::datagram::Frame::with_capacity(size)),
         };
         let mut queue = RelayQueue::default();
         assert!(queue.enqueue(job(64)));

@@ -766,6 +766,14 @@ impl TcpConnection {
     pub(super) fn can_read_proxy(&self) -> bool {
         matches!(self.state, TcpState::Established | TcpState::CloseWait) && self.sender.can_read()
     }
+    pub(super) fn read_response(&mut self, socket: &mut std::net::TcpStream) -> io::Result<()> {
+        if self.sender.read_from(socket)? == 0 {
+            self.finish_response();
+        } else {
+            self.last_active = Instant::now();
+        }
+        Ok(())
+    }
     pub(super) fn response_deadline(&self) -> Option<Instant> {
         self.sender.deadline()
     }

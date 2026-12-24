@@ -6,7 +6,7 @@ use super::{
 #[cfg(any(unix, windows))]
 use crate::common::readiness::{Events, PollSet};
 use parking_lot::{Mutex, RwLock};
-use std::io::{self, Read};
+use std::io;
 use std::net::{Ipv4Addr, Shutdown, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
@@ -200,7 +200,6 @@ struct Group {
 
 impl Group {
     fn run(&self, flows: &mut Vec<Flow>) -> io::Result<()> {
-        let mut scratch = [0u8; 16 * 1024];
         #[cfg(any(unix, windows))]
         let mut poll = PollSet::default();
         let mut recheck = Instant::now() + RECHECK;
@@ -239,7 +238,7 @@ impl Group {
                     || flow.ready.write
                     || flow.deadline.is_some_and(|t| t <= now)
                 {
-                    match flow.advance(&self.proxy, &mut scratch, now) {
+                    match flow.advance(&self.proxy, now) {
                         Ok(true) => (),
                         outcome => {
                             if let Err(error) = outcome {
@@ -307,7 +306,7 @@ struct Flow {
 }
 
 impl Flow {
-    fn advance(&mut self, proxy: &StackProxy, scratch: &mut [u8], now: Instant) -> Result<bool> {
+    fn advance(&mut self, proxy: &StackProxy, now: Instant) -> Result<bool> {
         let mut conn = self.conn.write();
         // Producers hold this same lock. A later change will set the bit again.
         self.signal.dirty.store(false, Ordering::Release);
@@ -343,18 +342,12 @@ impl Flow {
             let _ = self.socket.shutdown(Shutdown::Write);
             self.write_closed = true;
         }
-        if self.ready.read && conn.can_read_proxy() {
-            let len = scratch.len().min(conn.send_capacity());
-            match self.socket.read(&mut scratch[..len]) {
-                Ok(0) => conn.finish_response(),
-                Ok(n) => {
-                    if !conn.enqueue_response(&scratch[..n]) {
-                        return Err(SolidTcpError::ChannelClosed);
-                    }
-                }
-                Err(e) if is_transient(&e) => (),
-                Err(e) => return Err(e.into()),
-            }
+        if self.ready.read
+            && conn.can_read_proxy()
+            && let Err(e) = conn.read_response(&mut self.socket)
+            && !is_transient(&e)
+        {
+            return Err(e.into());
         }
         let mut exhausted = true;
         for _ in 0..16 {
@@ -385,7 +378,7 @@ mod tests {
     use super::super::{SolidStack, TcpFlags, TcpInfo, TransportInfo, parse_packet};
     use super::*;
     use socket2::SockRef;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
 

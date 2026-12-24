@@ -2,8 +2,8 @@
 
 use super::{Arc, Duration, Error, Result, Socks5Outbound, TargetAddr, UdpReplySink, Write};
 use crate::common::{datagram, socket};
-use crate::engine::outbound::udp_sessions::{SessionSink, UdpSessions, matches_source, validate};
-use crate::protocol::address::AddressRef;
+use crate::engine::outbound::udp_sessions::{SessionSink, UdpSessions, matches_source};
+use crate::engine::socks5_udp::{Packet, decode};
 use parking_lot::Mutex;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -63,11 +63,11 @@ impl Association {
         matches!(self.control.peek(&mut [0]), Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted))
     }
 
-    fn send(&self, packet: &[u8]) -> Result<()> {
+    fn send(&self, packet: Packet<'_>) -> Result<()> {
         if !self.active() {
             return Err(Error::network("SOCKS5 UDP association closed"));
         }
-        datagram::send(&self.socket, packet)
+        packet.send(&self.socket, None)
     }
 
     fn receive(
@@ -87,17 +87,12 @@ impl Association {
             }
             Err(e) => return Err(e.into()),
         };
-        let [0, 0, 0, kind, mut_bytes @ ..] = &*packet else {
+        let Some((source, offset)) = decode(&packet) else {
             return Ok(None);
         };
-        let mut bytes = mut_bytes;
-        let Ok(source) = Socks5Outbound::read_address(*kind, &mut bytes) else {
-            return Ok(None);
-        };
-        if !matches_source(target, &source) || bytes.len() > source.udp_payload_limit() {
+        if !matches_source(target, &source) {
             return Ok(None);
         }
-        let offset = packet.len() - bytes.len();
         Ok(Some((source, packet, offset)))
     }
 }
@@ -131,24 +126,6 @@ impl Session {
 }
 
 impl Socks5Outbound {
-    fn packet(target: &TargetAddr, data: &[u8]) -> Result<datagram::Frame> {
-        validate(target, data.len())?;
-        let address = AddressRef::from(target);
-        let size = 3 + address.serialized_len() + data.len();
-        if size > datagram::MAX_PAYLOAD {
-            return Err(Error::protocol(
-                "Invalid SOCKS5 UDP destination or datagram size",
-            ));
-        }
-        let mut packet = datagram::Frame::with_capacity(size);
-        packet.extend_from_slice(&[0; 3]);
-        address
-            .write_to_vec(&mut packet)
-            .map_err(|_| Error::protocol("Invalid SOCKS5 UDP destination"))?;
-        packet.extend_from_slice(data);
-        Ok(packet)
-    }
-
     pub(super) fn submit_udp(
         &self,
         sessions: &UdpSessions<Session>,
@@ -156,7 +133,7 @@ impl Socks5Outbound {
         data: &[u8],
         sink: &Arc<UdpReplySink>,
     ) -> Result<()> {
-        let packet = Self::packet(target, data)?;
+        let packet = Packet::new(target, data)?;
         let session = sessions.get_or_open(sink, target, "corduit-socks5-udp", |sink| {
             Ok((
                 Session {
@@ -171,17 +148,15 @@ impl Socks5Outbound {
         if !session.sink.active() {
             return Err(Error::network("Stale SOCKS5 UDP association"));
         }
-        session.relay.send(&packet)?;
-        drop(packet);
+        session.relay.send(packet)?;
         *session.last.lock() = Instant::now();
         Ok(())
     }
 
     pub(super) fn exchange_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        let packet = Self::packet(target, data)?;
+        let packet = Packet::new(target, data)?;
         let relay = Association::open(self)?;
-        relay.send(&packet)?;
-        drop(packet);
+        relay.send(packet)?;
         let start = Instant::now();
         while start.elapsed() < TIMEOUT && relay.active() {
             let remaining = TIMEOUT.saturating_sub(start.elapsed());
@@ -208,14 +183,15 @@ mod tests {
     fn packet_size_depends_on_the_relay_family_after_framing() {
         let dst = TargetAddr::Ip("[2001:db8::1]:53".parse().unwrap());
         let max = 65_527 - 3 - 19;
-        let packet = Socks5Outbound::packet(&dst, &vec![0; max]).unwrap();
-        assert_eq!(packet.len(), 65_527);
-        assert!(Socks5Outbound::packet(&dst, &vec![0; max + 1]).is_err());
+        let data = vec![0; max + 1];
+        let packet = Packet::new(&dst, &data[..max]).unwrap();
+        assert_eq!(packet.wire().len(), 65_527);
+        assert!(Packet::new(&dst, &data).is_err());
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.connect(peer.local_addr().unwrap()).unwrap();
         assert!(matches!(
-            datagram::send(&socket, &packet),
+            packet.send(&socket, None),
             Err(Error::Protocol { .. })
         ));
     }
@@ -234,18 +210,21 @@ mod tests {
         let relay = Association { socket, control };
         let target = TargetAddr::Ip("[2001:db8::1]:53".parse().unwrap());
         let other = TargetAddr::Ip("[2001:db8::2]:53".parse().unwrap());
-        sender
-            .send(&Socks5Outbound::packet(&other, b"other").unwrap())
+        Packet::new(&other, b"other")
+            .unwrap()
+            .send(&sender, None)
             .unwrap();
         assert!(relay.receive(&target, TIMEOUT).unwrap().is_none());
-        sender
-            .send(&Socks5Outbound::packet(&target, b"answer").unwrap())
+        Packet::new(&target, b"answer")
+            .unwrap()
+            .send(&sender, None)
             .unwrap();
         let (source, packet, offset) = relay.receive(&target, TIMEOUT).unwrap().unwrap();
         assert_eq!(source, target);
         assert_eq!(&packet[offset..], b"answer");
-        sender
-            .send(&Socks5Outbound::packet(&target, b"").unwrap())
+        Packet::new(&target, b"")
+            .unwrap()
+            .send(&sender, None)
             .unwrap();
         let (_, empty, start) = relay.receive(&target, TIMEOUT).unwrap().unwrap();
         assert_eq!(empty.len(), start);
@@ -255,7 +234,7 @@ mod tests {
         while relay.active() && Instant::now() < deadline {
             std::thread::yield_now();
         }
-        assert!(relay.send(b"late").is_err());
+        assert!(relay.send(Packet::new(&target, b"late").unwrap()).is_err());
     }
 
     #[test]

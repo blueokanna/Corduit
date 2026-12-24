@@ -27,10 +27,7 @@ pub(super) fn validate(target: &TargetAddr, size: usize) -> Result<()> {
     if size > target.udp_payload_limit() {
         return Err(Error::protocol("UDP datagram too large"));
     }
-    if target.port() == 0
-        || matches!(target, TargetAddr::Domain(name, _) if name.is_empty()
-        || name.len() > 255 || name.bytes().any(|b| b <= b' ' || b == 127))
-    {
+    if !target.valid_udp_destination() {
         return Err(Error::protocol("Invalid UDP destination"));
     }
     Ok(())

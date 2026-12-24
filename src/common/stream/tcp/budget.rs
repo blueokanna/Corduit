@@ -1,0 +1,41 @@
+//! Nonblocking admission for optional kernel buffers. Exhaustion always
+//! leaves the ordinary relay available.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(super) struct Budget(AtomicUsize);
+pub(super) struct Permit(&'static AtomicUsize);
+
+impl Budget {
+    pub(super) const fn new(limit: usize) -> Self {
+        Self(AtomicUsize::new(limit))
+    }
+
+    pub(super) fn acquire(&'static self) -> Option<Permit> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .ok()?;
+        Some(Permit(&self.0))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_is_immediate_and_drop_restores_one_slot() {
+        static BUDGET: Budget = Budget::new(2);
+        let first = BUDGET.acquire().unwrap();
+        let _second = BUDGET.acquire().unwrap();
+        assert!(BUDGET.acquire().is_none());
+        drop(first);
+        let _third = BUDGET.acquire().unwrap();
+        assert!(BUDGET.acquire().is_none());
+    }
+}

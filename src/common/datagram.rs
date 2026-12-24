@@ -23,15 +23,59 @@ pub(crate) fn payload_limit(ip: IpAddr) -> usize {
 
 /// Check the complete wire packet against the connected peer. Only packets
 /// in the twenty-byte gap between families require a peer address query.
-pub(crate) fn send(socket: &UdpSocket, packet: &[u8]) -> Result<()> {
-    if packet.len() > MAX_PAYLOAD
-        || (packet.len() > MAX_IPV4 && packet.len() > payload_limit(socket.peer_addr()?.ip()))
+fn check_size(socket: &UdpSocket, peer: Option<SocketAddr>, size: usize) -> Result<()> {
+    if size > MAX_PAYLOAD
+        || (size > MAX_IPV4
+            && size
+                > payload_limit(match peer {
+                    Some(addr) => addr.ip(),
+                    None => socket.peer_addr()?.ip(),
+                }))
     {
         return Err(Error::protocol(
             "UDP packet exceeds the peer address family's limit",
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn send(socket: &UdpSocket, packet: &[u8]) -> Result<()> {
+    check_size(socket, None, packet.len())?;
     if socket.send(packet)? != packet.len() {
+        return Err(Error::network("Short UDP write"));
+    }
+    Ok(())
+}
+
+/// A header and its borrowed payload form one UDP message. A short write
+/// cannot be resumed without changing the datagram boundary.
+pub(crate) fn send_prefixed(
+    socket: &UdpSocket,
+    peer: Option<SocketAddr>,
+    header: &[u8],
+    payload: &[u8],
+) -> Result<()> {
+    let size = header.len().saturating_add(payload.len());
+    check_size(socket, peer, size)?;
+    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+    let sent = {
+        use std::io::IoSlice;
+        let slices = [IoSlice::new(header), IoSlice::new(payload)];
+        let socket = socket2::SockRef::from(socket);
+        match peer {
+            Some(addr) => socket.send_to_vectored(&slices, &addr.into())?,
+            None => socket.send_vectored(&slices)?,
+        }
+    };
+    #[cfg(any(target_os = "redox", target_os = "wasi", target_os = "horizon"))]
+    let sent = {
+        let packet = [header, payload].concat();
+        match peer {
+            Some(addr) => socket.send_to(&packet, addr)?,
+            None => socket.send(&packet)?,
+        }
+    };
+    if sent != size {
         return Err(Error::network("Short UDP write"));
     }
     Ok(())
@@ -93,6 +137,42 @@ impl Drop for Frame {
 pub(crate) struct Datagram {
     bytes: Box<[u8]>,
     len: usize,
+}
+
+/// Keep large packets in their original allocation. Compact small packets
+/// so a queue of DNS requests does not pin a full receive slab per request.
+pub(crate) enum QueuedPayload {
+    Compact(Frame),
+    Received(Datagram, usize),
+}
+
+impl QueuedPayload {
+    pub(crate) fn new(packet: Datagram, offset: usize) -> Self {
+        let payload = &packet[offset..];
+        if payload.len() >= packet.bytes.len().div_ceil(2) {
+            Self::Received(packet, offset)
+        } else {
+            Self::Compact(Frame::copy_from(payload))
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Self::Compact(frame) => frame.capacity(),
+            Self::Received(packet, _) => packet.bytes.len(),
+        }
+    }
+}
+
+impl Deref for QueuedPayload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Compact(frame) => frame,
+            Self::Received(packet, offset) => &packet[*offset..],
+        }
+    }
 }
 
 impl Datagram {
@@ -195,6 +275,28 @@ pub(crate) fn recv(socket: &UdpSocket, timeout: Duration) -> io::Result<Datagram
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_datagrams_charge_the_retained_slab_and_skip_the_header() {
+        for n in [0, 512, 32_767, 32_768, 65_497] {
+            let (packet, ()) = read_ready(|buf| {
+                buf[..10].fill(1);
+                buf[10..10 + n].fill(2);
+                Ok((10 + n, ()))
+            })
+            .unwrap();
+            let original = packet[10..].as_ptr();
+            let payload = QueuedPayload::new(packet, 10);
+            assert_eq!(payload.len(), n);
+            assert!(payload.iter().all(|b| *b == 2));
+            if n >= 32_768 {
+                assert_eq!(payload.as_ptr(), original);
+                assert_eq!(payload.capacity(), MAX_DATAGRAM);
+            } else {
+                assert_eq!(payload.capacity(), n.max(FRAME_SIZE));
+            }
+        }
+    }
 
     #[test]
     fn peer_limit_applies_after_encapsulation() {

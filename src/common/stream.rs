@@ -359,8 +359,11 @@ impl PrefixedStream {
     /// The wrapped transport, with the prefix still undelivered if there is
     /// any. Callers that need the raw transport must have drained the prefix
     /// first, or use [`PrefixedStream::remaining`] to check.
-    pub fn into_inner(self) -> (Vec<u8>, BoxStream) {
-        (self.prefix[self.offset..].to_vec(), self.inner)
+    pub fn into_inner(mut self) -> (Vec<u8>, BoxStream) {
+        if self.offset != 0 {
+            self.prefix.drain(..self.offset);
+        }
+        (self.prefix, self.inner)
     }
 }
 
@@ -2150,6 +2153,25 @@ mod tests {
     impl SyncStream for Chunk {
         fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn extracting_a_prefixed_stream_reuses_the_allocation_and_only_returns_unread_bytes() {
+        for n in [0, 2, 4] {
+            let (inner, _) = Chunk::new(b"body");
+            let prefix = b"head".to_vec();
+            let ptr = prefix.as_ptr();
+            let mut stream = PrefixedStream::new(prefix, Box::new(inner));
+            stream.read_exact(&mut [0; 4][..n]).unwrap();
+            let (rest, mut inner) = stream.into_inner();
+            assert_eq!(rest, &b"head"[n..]);
+            if n < 4 {
+                assert_eq!(rest.as_ptr(), ptr);
+            }
+            let mut body = [0; 4];
+            inner.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"body");
         }
     }
 

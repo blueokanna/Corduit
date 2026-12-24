@@ -1,7 +1,11 @@
 //! Duplex TCP for blocking callers and shared DIRECT workers. Only unsent
 //! bytes pin a buffer across readiness waits.
 
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+mod budget;
 mod pool;
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+mod splice;
 pub(crate) use pool::handoff_tcp;
 
 use super::{
@@ -17,6 +21,14 @@ static TCP_BUFFERS: RelayBuffers = RelayBuffers::new(32 * 1024);
 const BULK_SIZE: usize = 64 * 1024;
 const BULK_LIMIT: usize = super::RELAY_CACHE_BYTES / BULK_SIZE;
 static BULK_BUFFERS: RelayBuffers = RelayBuffers::new(BULK_SIZE);
+const BURST: usize = 8;
+
+/// Scratch state belongs to the polling loop, never to an idle connection.
+#[derive(Default)]
+struct Pump {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    splice: splice::Cache,
+}
 
 struct Pending {
     buf: RelayBuffer<'static>,
@@ -47,10 +59,19 @@ impl Direction {
         mut src: &TcpStream,
         mut dst: &TcpStream,
         token: &CancellationToken,
+        _pump: &mut Pump,
     ) -> io::Result<()> {
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        if self.bulk
+            && self.pending.is_none()
+            && self.prefix.0.is_none()
+            && _pump.splice.transfer(self, src, dst, token)?
+        {
+            return Ok(());
+        }
         let mut scratch: Option<RelayBuffer<'static>> = None;
         // Cap the burst so other tunnels and the reverse direction get a turn.
-        for _ in 0..8 {
+        for _ in 0..BURST {
             if token.is_cancelled() {
                 break;
             }
@@ -168,6 +189,7 @@ fn run(
         socket.set_nonblocking(true)?;
     }
     let mut duplex = Duplex::new(idle_timeout);
+    let mut pump = Pump::default();
     for (direction, prefix) in duplex.directions.iter_mut().zip(prefixes) {
         direction.prefix = prefix;
     }
@@ -178,7 +200,7 @@ fn run(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        if !duplex.advance(sockets, ready, token, accounting)? {
+        if !duplex.advance(sockets, ready, token, accounting, &mut pump)? {
             break;
         }
     }
@@ -221,6 +243,7 @@ impl Duplex {
         ready: [Events; 2],
         token: &CancellationToken,
         accounting: &RelayAccounting,
+        pump: &mut Pump,
     ) -> io::Result<bool> {
         if token.is_cancelled() {
             return Ok(false);
@@ -240,7 +263,7 @@ impl Duplex {
                 || (interests[other].write && ready[other].write)
             {
                 let before = direction.transferred;
-                let result = direction.pump(sockets[i], sockets[other], token);
+                let result = direction.pump(sockets[i], sockets[other], token, pump);
                 // Publish successful writes even if the last syscall in the burst failed.
                 let written = direction.transferred - before;
                 if written != 0 {
