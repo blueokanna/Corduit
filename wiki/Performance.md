@@ -624,10 +624,26 @@ Corduit 的私有提交内存低 55.6%，CPU 时间低 26.4%。单路上传比 C
 
 逆序合并时，队列将短块追加到环形缓冲区，再旋转到前端。按序接收的常规帧复用原分配，单字节帧需要合并，耗时上升。容量另取一批测量，统计载荷与描述符的预留字节，不含分配器开销。读前五种负载的容量分别比基线多 96、768、1,248、192 和 96 字节。读空后释放了载荷。表中数据不能推算端到端 QUIC 吞吐量或进程工作集。
 
+### 单字节帧复测
+
+没有乱序数据时跳过查找，合并单字节帧时直接调用 `Vec::push`。同一份程序连续跑两批，各自与 `4a4aeb9` 交替测 12 对。五项读前和读空后的容量均与上表一致。表中变化按各自耗时中位数之比计算。[第一批](../benches/relay/windows-x64-2026-12-25-quic-tiny-1.txt) · [第二批](../benches/relay/windows-x64-2026-12-25-quic-tiny-2.txt)
+
+| 帧大小 × 每批帧数 | 第一批变化 | 更快 | 第二批变化 | 更快 |
+| --- | ---: | ---: | ---: | ---: |
+| 1,152 B × 1 | −86.02% | 12/12 | −86.32% | 12/12 |
+| 1,152 B × 32 | −84.58% | 12/12 | −84.24% | 12/12 |
+| 1,152 B × 512，逆序 | −95.10% | 12/12 | −95.50% | 12/12 |
+| 64 B × 64 | −12.90% | 11/12 | −11.70% | 10/12 |
+| 1 B × 512 | −3.40% | 10/12 | −4.04% | 6/12 |
+
+单字节帧每次核对 262,144 字节。两批耗时中位数分别从 10.54545 降至 10.18710 ms、从 14.48015 降至 13.89545 ms。逐轮相减的中位数分别为 −0.33025 和 +0.04715 ms。第二批只赢一半，单字节负载的收益仍有波动。
+
 [复测脚本](../scripts/compare_quic_receive.py)从本地 Git 历史读取基线，校验源文件摘要后编译。原始记录首行依次为基线源文件、驱动、接收队列和可执行文件的 SHA-256。第 0 对为预热。
 
 ```powershell
 python scripts/compare_quic_receive.py benches/relay/windows-x64-2026-12-25-quic-receive.txt
+python scripts/compare_quic_receive.py benches/relay/windows-x64-2026-12-25-quic-tiny-1.txt
+python scripts/compare_quic_receive.py benches/relay/windows-x64-2026-12-25-quic-tiny-2.txt
 python scripts/compare_quic_receive.py target/quic-receive-new.txt --record
 ```
 

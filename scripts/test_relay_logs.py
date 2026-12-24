@@ -88,6 +88,14 @@ class RelayLogs(unittest.TestCase):
         for capacity, pairs in results.values():
             self.assertEqual(len(pairs), 12)
             self.assertLessEqual(capacity[3], capacity[2])
+        first, second = log('quic-tiny-1'), log('quic-tiny-2')
+        self.assertEqual(first[0], second[0])
+        self.assertEqual(first[0].split()[:3], lines[0].split()[:3])
+        self.assertNotEqual(first[0].split()[3], lines[0].split()[3])
+        self.assertNotEqual(first[1:], second[1:])
+        for retest in (first, second):
+            for case, (capacity, _) in compare_quic_receive.parse(retest).items():
+                self.assertEqual(capacity, results[case][0])
         for invalid in [lines[:-1], lines + lines[-1:], [*lines[:3], lines[4], lines[3], *lines[5:]]]:
             with self.assertRaises(ValueError):
                 compare_quic_receive.parse(invalid)

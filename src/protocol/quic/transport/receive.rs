@@ -106,6 +106,9 @@ impl ReceiveQueue {
             data.drain(..overlap as usize);
         }
         self.push(data);
+        if self.gaps.0.is_empty() {
+            return true;
+        }
         while let Some(bytes) = self.gaps.take_ready(read + self.len as u64) {
             self.push(bytes);
         }
@@ -118,7 +121,11 @@ impl ReceiveQueue {
             && let Some(tail) = self.ready.back_mut()
             && tail.len() < SMALL
         {
-            tail.extend_from_slice(&bytes);
+            if let [byte] = bytes.as_slice() {
+                tail.push(*byte);
+            } else {
+                tail.extend_from_slice(&bytes);
+            }
             return;
         }
         // A retransmission can overlap almost the entire frame or gap.
