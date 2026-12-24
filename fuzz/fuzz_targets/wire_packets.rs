@@ -1,6 +1,6 @@
 #![no_main]
 
-//! Offline invariants for the address codecs, SIP022, STUN, SSTP and SolidTCP's dual-stack
+//! Offline invariants for the address codecs, QUIC ACKs, SIP022, STUN, SSTP and SolidTCP's dual-stack
 //! packet path. Generated packets exercise checksums even for non-IP inputs.
 use corduit::nat::stun::Message;
 use corduit::netstack::solidtcp::packet::{
@@ -11,6 +11,10 @@ use corduit::protocol::address::{Address, AddressRef};
 use corduit::protocol::sstp::{self, ControlMessage, SstpStream, ppp::PppFrame};
 use corduit::protocol::uot;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+#[path = "../../src/protocol/quic/transport/ack.rs"]
+mod ack;
+mod solidtcp_sender;
 
 // Exercise the private parser *after* authentication. Random ciphertext
 // alone would almost always stop at the AEAD tag check.
@@ -80,6 +84,45 @@ fn packet_numbers(data: &[u8]) {
         assert_eq!(filter.check_and_record(number), fresh);
         high = high.max(number);
         seen[i] = number;
+    }
+}
+
+fn quic_acks(data: &[u8]) {
+    // Interpret a receive bitmap independently of the production range codec.
+    let mut bytes = [0; 16];
+    let len = data.len().min(bytes.len());
+    bytes[..len].copy_from_slice(&data[..len]);
+    let mut bits = u128::from_le_bytes(bytes);
+    let received = (0..128).filter(|&n| bits & (1u128 << n) != 0).collect();
+    let ranges = ack::encode(&received);
+    if let Some(&largest) = received.last() {
+        let intervals = ack::intervals(largest, ranges).unwrap();
+        assert!(intervals.len() <= 4);
+        for &(lo, hi) in &intervals {
+            assert_eq!(hi, u64::from(127 - bits.leading_zeros()));
+            let run = (bits << bits.leading_zeros()).leading_ones();
+            assert_eq!(hi - lo + 1, u64::from(run));
+            bits &= (1u128 << lo) - 1;
+        }
+        assert!(bits == 0 || intervals.len() == 4);
+    } else {
+        assert!(ranges.is_empty());
+    }
+
+    // Arbitrary gap/length pairs can underflow even when the first run fits.
+    // Use wider signed arithmetic as an independent validity check.
+    if let [high, len, rest @ ..] = data {
+        let mut low = i128::from(*high) - i128::from(*len);
+        let mut ranges = vec![(0, u64::from(*len))];
+        for pair in rest.chunks_exact(2).take(255) {
+            low -= 2 + i128::from(pair[0]) + i128::from(pair[1]);
+            ranges.push((u64::from(pair[0]), u64::from(pair[1])));
+        }
+        let decoded = ack::intervals(u64::from(*high), ranges);
+        assert_eq!(decoded.is_some(), low >= 0);
+        if let Some(decoded) = decoded {
+            assert_eq!(i128::from(decoded.last().unwrap().0), low);
+        }
     }
 }
 
@@ -275,6 +318,8 @@ pub unsafe extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) ->
         uot_address(data);
         session_headers(data);
         packet_numbers(data);
+        quic_acks(data);
+        solidtcp_sender::exercise(data);
         stun(data);
         sstp_frames(data);
         raw_packet(data);
