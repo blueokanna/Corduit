@@ -13,13 +13,26 @@ def log(name):
 
 class RelayLogs(unittest.TestCase):
     def test_published_workloads(self):
-        for name, routes in [('concord-paired', False), ('policies', True)]:
-            rows = parse(log(name), 8, require_routes=routes)
-            self.assertEqual(set(rows), {'v0.1.0+3', 'v0.1.1+3'})
+        for name, routes in [('concord-paired', False), ('policies', True), ('network', True)]:
+            lines = log(name)
+            rows = parse(lines, 8, require_routes=routes)
+            releases = {'v0.1.1+3'} if name == 'network' else {'v0.1.0+3', 'v0.1.1+3'}
+            self.assertEqual(set(rows), releases)
+            for version in releases:
+                header = next(line for line in log('policies') if line.startswith(f'Concord {version} SHA-256:'))
+                self.assertIn(header, lines)
             for group in rows.values():
                 self.assertEqual(len(group['udp']), 16)
                 self.assertEqual(len(group['tcp']), 16)
                 self.assertEqual(len(group.get('route', [])), 32 if routes else 0)
+
+    def test_excludes_diagnostic_timing_from_formal_trials(self):
+        for protocol, field in [('tcp', 'stream_0_ns'), ('route', 'p99_total_ns')]:
+            lines = log('network')
+            index = next(i for i, line in enumerate(lines) if line.startswith(f'protocol={protocol} '))
+            lines[index] += f' {field}=1000'
+            with self.subTest(protocol=protocol), self.assertRaisesRegex(ValueError, 'diagnostic'):
+                parse(lines, 8, require_routes=True)
 
     def test_three_way_udp(self):
         lines = log('grouped-udp')

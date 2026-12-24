@@ -131,6 +131,10 @@ Linux 验收脚本在同一隔离网络命名空间启动 OpenVPN 2.6。OpenVPN 
 
 ### SOCKS5 回环测量
 
+套接字初始化修复后，`18ac269` 与 Concord `v0.1.1+3` 在 Windows x64 的 IPv4 回环上完成了 [64 次测量](../benches/relay/windows-x64-2026-12-25-network.txt)。UDP 吞吐中位数为每秒 30,716.70 对 29,340.25 次请求。TCP 全双工八轮均较快，八路下载有六轮较慢，中位数为 4,316.70 对 6,098.05 MiB/s。脚本建连回显 P50 中位数为 457.05 对 1,092.40 µs。第六轮 Corduit 原生规则 P99 达到 14,767.0 µs，原始计时无法定位延迟来源。[中位数与配对差范围](Performance.md#网络初始化修复后的回环对照)
+
+另行诊断时，给[对照脚本](../scripts/compare-relay.ps1)传入 `-RouteRules -TraceStages`，可查看总耗时位于 P99 和最大值的两条连接各自的 TCP 建连、SOCKS5 方法协商、CONNECT 请求至应答、回显与关闭耗时。`-ConcordOnly -TraceStages` 记录八路下载从同一起点到各路完成的时间。单位均为纳秒。额外计时会影响测量，脚本将诊断与 `-Record` 分开执行。
+
 [UDP 复测](../benches/relay/windows-x64-2026-12-25-grouped-udp.txt)使用同一份驱动对照 `d46d1f6`、`dce417a` 和 Concord `v0.1.1+3`，六种顺序各运行两次。吞吐中位数分别为每秒 31,467.70、27,812.60 和 29,921.50 次请求。共享读取线程版 12 轮均快于原版，11 轮快于 Concord。批次 P99 中位数分别为 334.45、379.80 和 363.95 µs。代理 CPU 时间中位数从每轮 204 增至 218.5 ms，低于 Concord 的 328.5 ms。结果仅覆盖 Windows x64 的 IPv4 回环直连。
 
 复测时，给[对照脚本](../scripts/compare-relay.ps1)指定 `-Driver` 和 `-Assets`，再传入 `-Socks5Udp -UdpBaseline <previous.exe> -ConcordVersion 0.1.1+3 -Rounds 12`。将输出保存为 ASCII 文本，用 `python scripts/summarize_relay.py <log> --udp-baseline` 校验。[中位数与配对差](Performance.md#direct-udp-共享读取线程复测)

@@ -119,14 +119,25 @@ fn sample(_: u32) -> Sample {
 }
 
 fn connect(proxy: SocketAddr, ip: Ipv4Addr, port: u16) -> Option<TcpStream> {
+    connect_observed(proxy, ip, port, || {})
+}
+
+fn connect_observed(
+    proxy: SocketAddr,
+    ip: Ipv4Addr,
+    port: u16,
+    mut mark: impl FnMut(),
+) -> Option<TcpStream> {
     assert!(ip.is_loopback());
     let mut client = TcpStream::connect_timeout(&proxy, IO_TIMEOUT).unwrap();
     client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
     client.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    mark();
     client.write_all(&[5, 1, 0]).unwrap();
     let mut hello = [0; 2];
     client.read_exact(&mut hello).unwrap();
     assert_eq!(hello, [5, 0]);
+    mark();
     let [hi, lo] = port.to_be_bytes();
     let [a, b, c, d] = ip.octets();
     client.write_all(&[5, 1, 0, 1, a, b, c, d, hi, lo]).unwrap();
@@ -274,6 +285,7 @@ fn start_child(mode: &str) -> (Proxy, TcpListener, TcpStream) {
 }
 
 fn main() {
+    let trace = std::env::args().any(|arg| arg == "--trace-stages");
     match std::env::args().nth(1).as_deref() {
         Some("--serve") => {
             return serve(
@@ -281,7 +293,7 @@ fn main() {
                 std::env::args().nth(3).as_deref(),
             );
         }
-        Some("--route-rules") => return relay::rules::run(),
+        Some("--route-rules") => return relay::rules::run(trace),
         Some(mode @ ("--solidtcp-child" | "--solidtcp-loss-child")) => {
             return relay::solidtcp::child(
                 std::env::args().nth(2).unwrap().parse().unwrap(),
@@ -315,10 +327,16 @@ fn main() {
         transfer(server, client, 255, CHUNKS);
     });
     let duplex = (2 * CHUNK * CHUNKS) as f64 / 1048576.0 / start.elapsed().as_secs_f64();
+    let mut finished = [Duration::ZERO; PARALLEL];
     let start = Instant::now();
     std::thread::scope(|scope| {
-        for (i, (client, server)) in connections.iter().take(PARALLEL).enumerate() {
-            scope.spawn(move || transfer(server, client, i as u8, CHUNKS / PARALLEL));
+        for (i, ((client, server), end)) in connections.iter().zip(&mut finished).enumerate() {
+            scope.spawn(move || {
+                transfer(server, client, i as u8, CHUNKS / PARALLEL);
+                if trace {
+                    *end = start.elapsed();
+                }
+            });
         }
     });
     let parallel = (CHUNK * CHUNKS) as f64 / 1048576.0 / start.elapsed().as_secs_f64();
@@ -334,6 +352,11 @@ fn main() {
     drop(connections);
     std::thread::sleep(Duration::from_secs(4));
     let closed = sample(pid);
+    if trace {
+        for (i, elapsed) in finished.iter().enumerate() {
+            print!("stream_{i}_ns={} ", elapsed.as_nanos());
+        }
+    }
     #[cfg(windows)]
     print!(
         "warm_private={} idle_private={} delta_private={} loaded_private={} closed_private={} ",

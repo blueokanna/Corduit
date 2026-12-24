@@ -9,10 +9,14 @@ param(
     [switch]$Socks5Udp,
     [string]$UdpBaseline,
     [switch]$RouteRules,
+    [switch]$TraceStages,
     [switch]$Record
 )
 
 $ErrorActionPreference = 'Stop'
+if ($TraceStages -and ($Record -or $Socks5Udp -or !($RouteRules -or $ConcordOnly))) {
+    throw 'Use -TraceStages with -RouteRules or -ConcordOnly for a separate diagnostic run.'
+}
 if (($RouteRules -or $Record) -and ($Socks5Udp -or $ConcordOnly)) {
     throw 'Use -Record or -RouteRules separately from -Socks5Udp and -ConcordOnly.'
 }
@@ -131,6 +135,7 @@ $routing
         }
         $clientDir = (New-Item -ItemType Directory -Path (Join-Path $dir 'driver')).FullName
         $driverArgs = if ($RouteRules) { '--route-rules' } elseif ($Socks5Udp) { '--socks5-udp' } else { '' }
+        if ($TraceStages) { $driverArgs = "$driverArgs --trace-stages".Trim() }
         $load = New-RelayCommand (Join-Path $root 'corduit.exe') $driverArgs $clientDir
         $load.EnvironmentVariables['CORDUIT_BENCH_PROXY'] = "127.0.0.1:$port"
         $load.EnvironmentVariables['CORDUIT_BENCH_PID'] = [string]$proxy.Id
@@ -145,6 +150,10 @@ $routing
                 $line -match 'requests=4096 replies=8192 .*batch_p99_us='
             } else {
                 $line -match 'rtt_p99_us=' -and $line -match 'parallel_MiB_s='
+            }
+            if ($TraceStages) {
+                $marker = if ($RouteRules) { ' max_close_ns=' } else { 'stream_7_ns=' }
+                if (!$line.Contains($marker)) { throw 'Driver did not report the requested stages.' }
             }
             if ($client.ExitCode -ne 0 -or $proxy.HasExited -or !$complete) {
                 throw "Round $Round $Name trial failed $line"

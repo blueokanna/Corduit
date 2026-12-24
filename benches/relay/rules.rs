@@ -1,5 +1,5 @@
 //! Cost of opening a new tunnel and completing one echo under a routing rule.
-use super::super::{checkpoint, configure, connect, sample, start_proxy};
+use super::super::{checkpoint, configure, connect, connect_observed, sample, start_proxy};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::time::{Duration, Instant};
@@ -42,7 +42,29 @@ fn check_rejection(proxy: SocketAddr) {
     assert_eq!(trap.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }
 
-pub(crate) fn run() {
+// Keep the phases of a single request together. Independently sorted stage
+// percentiles would describe different connections and could hide a stall.
+fn trace_request(proxy: SocketAddr, port: u16, id: u8) -> (Duration, [Duration; 5]) {
+    let start = Instant::now();
+    let mut last = start;
+    let mut phases = [Duration::ZERO; 5];
+    let mut slots = phases.iter_mut();
+    let mut mark = || {
+        let now = Instant::now();
+        *slots.next().unwrap() = now - last;
+        last = now;
+    };
+    let mut stream = connect_observed(proxy, Ipv4Addr::LOCALHOST, port, &mut mark)
+        .expect("allowed address rejected");
+    mark();
+    checkpoint(&mut stream, id);
+    mark();
+    drop(stream);
+    mark();
+    (last - start, phases)
+}
+
+pub(crate) fn run(trace: bool) {
     assert!(
         std::env::var_os("CORDUIT_BENCH_PROXY").is_some(),
         "use compare-relay.ps1 -RouteRules"
@@ -70,21 +92,49 @@ pub(crate) fn run() {
     for i in 0..WARMUP {
         request(i);
     }
-    let before = sample(pid);
     let mut times = [Duration::ZERO; SAMPLES];
-    for (i, time) in times.iter_mut().enumerate() {
-        let start = Instant::now();
-        request(i + WARMUP);
-        *time = start.elapsed();
+    let mut traces = Vec::with_capacity(if trace { SAMPLES } else { 0 });
+    let before = sample(pid);
+    if trace {
+        for i in WARMUP..WARMUP + SAMPLES {
+            traces.push(trace_request(proxy, port, i as u8));
+        }
+    } else {
+        for (i, time) in times.iter_mut().enumerate() {
+            let start = Instant::now();
+            request(i + WARMUP);
+            *time = start.elapsed();
+        }
     }
     let after = sample(pid);
     echo.join().unwrap();
-    times.sort_unstable();
-    let [p50, p95, p99] =
-        [50, 95, 99].map(|p| times[(SAMPLES * p).div_ceil(100) - 1].as_secs_f64() * 1e6);
-    println!(
+    let rank = |p: usize| (SAMPLES * p).div_ceil(100) - 1;
+    if trace {
+        traces.sort_by_key(|row| row.0);
+        for (time, (total, phases)) in times.iter_mut().zip(&traces) {
+            assert_eq!(*total, phases.iter().sum::<Duration>());
+            *time = *total;
+        }
+    } else {
+        times.sort_unstable();
+    }
+    let [p50, p95, p99] = [50, 95, 99].map(|p| times[rank(p)].as_secs_f64() * 1e6);
+    print!(
         "warmup={WARMUP} echoes={SAMPLES} rejected=1 connect_p50_us={p50:.1} connect_p95_us={p95:.1} connect_p99_us={p99:.1} cpu_ms={} loaded_rss={}",
         after.cpu_ms.checked_sub(before.cpu_ms).unwrap(),
         after.rss
     );
+    if trace {
+        for (label, index) in [("p99", rank(99)), ("max", SAMPLES - 1)] {
+            let (total, phases) = traces[index];
+            print!(" {label}_total_ns={}", total.as_nanos());
+            for (phase, time) in ["tcp", "greeting", "connect", "echo", "close"]
+                .iter()
+                .zip(phases)
+            {
+                print!(" {label}_{phase}_ns={}", time.as_nanos());
+            }
+        }
+    }
+    println!();
 }

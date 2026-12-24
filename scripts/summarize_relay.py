@@ -81,6 +81,8 @@ def parse(lines, rounds, require_routes=False, udp_baseline=False):
             protocol = row['protocol']
             if not release or protocol not in WORKLOAD:
                 raise ValueError(f'missing release or invalid protocol at line {index}')
+            if any(key.endswith('_ns') for key in row):
+                raise ValueError(f'diagnostic sample in formal trials at line {index}')
             samples = series[release].setdefault(protocol, [])
             if udp_baseline:
                 if not baseline or protocol != 'udp':

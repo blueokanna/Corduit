@@ -131,6 +131,10 @@ To use a separate server, set `CORDUIT_OPENVPN_SERVER`, `CORDUIT_OPENVPN_PORT`, 
 
 ### SOCKS5 loopback measurements
 
+After the socket initialization fix, `18ac269` and Concord `v0.1.1+3` completed [64 trials](../benches/relay/windows-x64-2026-12-25-network.txt) on Windows x64 IPv4 loopback. Median UDP throughput was 30,716.70 versus 29,340.25 requests/s. TCP duplex throughput was higher in all eight pairs, while eight-stream download was lower in six (4,316.70 versus 6,098.05 MiB/s by median). Scripted connection and echo P50 was 457.05 versus 1,092.40 µs. Corduit's native-rule P99 reached 14,767.0 µs in round six. The original timing cannot identify which stage stalled. [Medians and paired ranges](Performance.md#网络初始化修复后的回环对照)
+
+For separate diagnostics, use `-RouteRules -TraceStages` with the [runner](../scripts/compare-relay.ps1). The P99 and slowest connections each report TCP setup, SOCKS5 greeting, CONNECT request through reply, echo and close in nanoseconds. `-ConcordOnly -TraceStages` reports the eight download completion times from a common start. The extra clock reads affect timing, so the runner keeps diagnostics separate from `-Record`.
+
 The [UDP retest](../benches/relay/windows-x64-2026-12-25-grouped-udp.txt) used one client driver for `d46d1f6`, `dce417a` and Concord `v0.1.1+3`. Each of the six orders ran twice. Median throughput was 31,467.70, 27,812.60 and 29,921.50 requests/s respectively. The shared readers were faster than the previous build in all 12 rounds and faster than Concord in 11. Median batch P99 was 334.45, 379.80 and 363.95 µs. Median proxy CPU rose from 204 to 218.5 ms per trial, below Concord's 328.5 ms. These results cover IPv4 loopback DIRECT on Windows x64.
 
 Pass `-Socks5Udp -UdpBaseline <previous.exe> -ConcordVersion 0.1.1+3 -Rounds 12` to the [runner](../scripts/compare-relay.ps1) with `-Driver` and `-Assets`. Save the output as ASCII and run `python scripts/summarize_relay.py <log> --udp-baseline`. [Medians and paired differences](Performance.md#direct-udp-共享读取线程复测)
