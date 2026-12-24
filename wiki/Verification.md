@@ -129,7 +129,33 @@ The Linux runner starts OpenVPN 2.6 in the same isolated namespace. OpenVPN 2.6.
 
 To use a separate server, set `CORDUIT_OPENVPN_SERVER`, `CORDUIT_OPENVPN_PORT`, `CORDUIT_OPENVPN_UDP_ECHO` and `CORDUIT_OPENVPN_HTTP_URL`. Supply profile fields as uppercase environment variables with the same prefix and convert hyphens to underscores, as in `CORDUIT_OPENVPN_TLS_CRYPT`. Run `cargo test --locked --features ip-tunnel --lib openvpn_26_external_peer -- --ignored`. [Profile fields](Transports.md#openvpn-control-channel)
 
+### Where the relay avoids copies
+
+On Linux, [plain TCP](../src/common/stream/tcp.rs) becomes eligible for [splice](../src/common/stream/tcp/splice.rs) after 256 KiB in one direction and a complete write of at least 16 KiB. Prefix inspection must finish first. Each polling loop can hold one empty pipe, with 32 pipes per process. A short write moves only the remaining bytes into the bounded pending buffer. If the kernel or the caller's signal mask prevents this path, regular socket I/O continues. This avoids moving eligible bytes through user space. The kernel may still copy pages.
+
+[SOCKS5 UDP](../src/engine/socks5_udp.rs) sends the header and borrowed payload as one vectored message on supported sockets. The queue retains the original receive buffer for payloads of at least 32 KiB and charges its full capacity. Smaller queued payloads use compact storage.
+
+[SolidTCP](../src/netstack/solidtcp/send.rs) reads proxy responses directly into its retransmission queue. A wrapped write uses both free slices. The read size starts at 256 bytes and grows on full reads up to 16 KiB. Only acknowledged bytes can leave the queue during normal transmission.
+
+In [eight Windows pairs](Performance.md#直接读入重传队列), the median paired difference in working set was −46 KiB at 128 idle connections and −36 KiB after transfer. Both elapsed medians were 174 ms. Median process CPU rose from 187.5 to 204 ms. Run `python scripts/compare_solidtcp.py benches/relay/windows-x64-2026-12-25-solidtcp.jsonl` to verify the records. Add `--record BASE CANDIDATE` with two relay executables and a new log path to repeat the test.
+
+[QUIC](../src/protocol/quic/transport.rs) removes header protection in the receive buffer and reuses decoded ACK ranges. With two-byte packet numbers, the sender copies only the first 18 ciphertext bytes for header protection. A vectored UDP write sends the protected header and the original ciphertext together. Salamander and XPlus transform both slices in place. Authentication, encryption and reassembly still require storage.
+
+Each packet number space tracks up to 8,192 outstanding packets, with 16 additional slots for timeout probes. [STREAM recovery](../src/protocol/quic/transport/transmit.rs) references byte ranges in the send queue. A probe resends only the first missing range of each STREAM frame and sets FIN only at the original final offset. A sent DATAGRAM still counts toward congestion control, but recovery drops its payload.
+
+The [QUIC chain and ShadowQUIC checks](../src/engine/outbound/quic_interop.rs) exchange four 65,537-byte blocks on the same stream. The origin changes each byte before replying. The client checks the complete response across packet boundaries.
+
+Run `cargo test --locked --all-features --lib -- common::stream::tcp:: engine::socks5_udp:: common::datagram:: protocol::quic::transport:: protocol::quic::obfs:: netstack::solidtcp::send::` on each target. The Linux cases check the bulk threshold, byte accounting, pipe reuse, backpressure, cancellation and prefix inspection. A child process restores the default `SIGPIPE` disposition before testing a broken write.
+
 ### SOCKS5 loopback measurements
+
+On Windows x64, `b0fa3a8` and Concord `v0.1.1+3` completed [64 trials](../benches/relay/windows-x64-2026-12-25-owned.txt). TCP download and duplex medians were 28.55% and 16.21% higher for Corduit. Upload was 3.41% lower and eight-stream download was 1.62% lower, with four wins each on the latter. Proxy CPU was lower in all eight TCP pairs (687.60 versus 912.80 ms/GiB by median). Median UDP throughput was 31,065.50 versus 29,898.80 requests/s. Scripted connection and echo P50 was 474.50 versus 1,142.90 µs. These default-feature IPv4 loopback trials exclude QUIC, Linux `splice` and system TUN. [Paired ranges](Performance.md#转发缓冲区调整后的回环对照)
+
+```powershell
+python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-25-owned.txt --rounds 8 --require-routes
+```
+
+Two [Windows TCP experiments](Performance.md#两项未采用的-windows-tcp-调整) were discarded after 12 pairs each. Shorter bursts won five eight-stream trials. Raising the loopback receive buffer to 1 MiB won one, and proxy CPU rose in all twelve. Single-stream download improved by 66.61% in the second experiment.
 
 After the socket initialization fix, `18ac269` and Concord `v0.1.1+3` completed [64 trials](../benches/relay/windows-x64-2026-12-25-network.txt) on Windows x64 IPv4 loopback. Median UDP throughput was 30,716.70 versus 29,340.25 requests/s. TCP duplex throughput was higher in all eight pairs, while eight-stream download was lower in six (4,316.70 versus 6,098.05 MiB/s by median). Scripted connection and echo P50 was 457.05 versus 1,092.40 µs. Corduit's native-rule P99 reached 14,767.0 µs in round six. The original timing cannot identify which stage stalled. [Medians and paired ranges](Performance.md#网络初始化修复后的回环对照)
 
@@ -175,13 +201,21 @@ python3 scripts/fuzz_profiles.py --target wire_packets --runs 32768
 
 Linux CI runs the targets independently with Clang and compiler-rt. The weekly workflow varies the recorded seed and runs 50,000 profile, 100,000 WebAssembly and 1,000,000 packet iterations. A failed run retains any crash, timeout or out-of-memory input as an artifact. Pass `--seed` to reproduce the mutation sequence.
 
-Profile generation includes quoted HTTP conditions, reusable scripts and live DNS policies. The Wasm target compares the result of a named JSON predicate against the original URL or User-Agent bytes, including invalid UTF-8 and characters that need JSON escaping.
+Profile generation includes quoted HTTP conditions, reusable scripts and live DNS policies. The Wasm target compares the result of a named JSON predicate against the original URL or User-Agent bytes, including invalid UTF-8 and characters that need JSON escaping. The packet target checks [QUIC ACK ranges](../src/protocol/quic/transport/ack.rs) against a receive bitmap and uses signed arithmetic to detect invalid gaps and lengths.
 
-On Windows x64, `18ac269` completed 50,000 profile, 100,000 WebAssembly and 1,000,000 packet iterations with seed `20261225` and fresh corpora. LLVM reported coverage counts of 11,767, 4,892 and 1,225 respectively. Each binary had matching counter and PC table sizes (88,969, 184,771 and 2,888). Counts depend on the build and corpus.
+Windows x64 runs used the targets in `b9678d5`, fresh corpora and seed `20261226`. Both packet runs included QUIC ACKs and the SolidTCP sender. The table reports libFuzzer's final `cov` and the number of entries in each of the two LLVM tables. Coverage varies between runs, even with the same seed. These runs used coverage instrumentation only.
+
+| Target | Iterations | `cov` | Counters and PCs |
+| --- | ---: | ---: | ---: |
+| `profile_roundtrip` | 50,000 | 11,723 | 88,601 |
+| `wasm_transform` | 100,000 | 4,921 | 184,635 |
+| `wire_packets` | 1,000,000 × 2 | 1,517 / 1,514 | 3,729 |
 
 - [Profiles](../fuzz/fuzz_targets/profile_roundtrip.rs) compares YAML and RustBinary round trips across `rematch`, both orders of `src` and `no-resolve`, nested rules, role-specific DNS, Fake-IP rule references, group strategies, `disable-udp`, Material Symbols axes and transport options.
 - [WebAssembly](../fuzz/fuzz_targets/wasm_transform.rs) feeds raw modules and mutated function bodies to the production decoder. Independent Rust models check integer expressions, fills, overlapping copies and unaligned loads. A 16-slot table model verifies initialization, growth, null entries and indirect calls after mutations. The guest has bounded memory and fuel and no host imports.
 - [Packets](../fuzz/fuzz_targets/wire_packets.rs) compares streaming and borrowed SOCKS and UoT address decoders, checks STUN normalization and exercises IPv4 and IPv6 TCP/UDP. It compares SIP022 plaintext headers with a separate streaming parser and the replay bitmap with a list of packet numbers. It also compares streaming and complete SSTP frames and checks control attributes and PPP round trips. Generated packets cover atomic IPv6 fragments, truncation and payload corruption. Ordinary IPv6 UDP requires a nonzero checksum.
+
+The [SolidTCP sender check](../fuzz/fuzz_targets/solidtcp_sender.rs) compares every emitted payload against the input using absolute offsets. It varies sequence wraparound, cumulative and duplicate ACKs, invalid ACKs, timeouts, window reopening and FIN. The model checks the remaining queue budget after each operation.
 
 The [runner](../scripts/fuzz_profiles.py) requires matching LLVM counter and PC table sizes, nonzero final coverage and the requested run count. Corpora and failing inputs live under `target/profile-fuzz`, `target/wasm-fuzz` and `target/wire-fuzz`. Use `--work` for a separate directory and `--runs` for longer runs. `CLANG` selects the compiler and `CORDUIT_LIBFUZZER` overrides the runtime archive path. On MSVC the runner locates `clang_rt.asan_dynamic_runtime_thunk-x86_64.lib` for x64 coverage boundaries. Use `--runtime` to override its path. AddressSanitizer requires separate instrumentation. Keep production credentials out of the corpus.
 

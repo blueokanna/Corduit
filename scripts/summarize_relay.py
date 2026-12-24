@@ -32,6 +32,12 @@ def check_samples(row, protocol, index):
     phases = {'route': ('loaded',), 'udp': ('warm', 'loaded', 'closed'),
               'tcp': ('warm', 'idle', 'loaded', 'closed')}[protocol]
     units = ('rss',) if protocol == 'route' else ('rss', 'private')
+    expected = {*WORKLOAD[protocol], *METRICS[protocol], 'cpu_ms'}
+    expected.update(f'{phase}_{unit}' for phase in phases for unit in units)
+    if protocol == 'tcp':
+        expected.update(('delta_bytes', 'delta_private'))
+    if row.keys() != expected:
+        raise ValueError(f'unexpected measurement fields at line {index}')
     for unit in units:
         samples = {phase: int(row[f'{phase}_{unit}']) for phase in phases}
         if min(samples.values()) <= 0:
@@ -44,6 +50,17 @@ def check_samples(row, protocol, index):
     # The driver transfers 256 MiB in each of five directions or phases.
     if cpu < 0 or cpu >= 2**64 or (protocol == 'tcp' and float(row['cpu_ms_per_GiB']) != cpu / 1.25):
         raise ValueError(f'inconsistent CPU time at line {index}')
+    if any(int(row[k]) != v for k, v in WORKLOAD[protocol].items()):
+        raise ValueError(f'unexpected workload at line {index}')
+    values = {k: float(row[k]) for k in METRICS[protocol]}
+    if any(not math.isfinite(v) or v < 0 or (v == 0 and k.endswith('_s'))
+           for k, v in values.items()):
+        raise ValueError(f'invalid measurement at line {index}')
+    prefix = {'route': 'connect', 'tcp': 'rtt', 'udp': 'batch'}[protocol]
+    p50, p95, p99 = (values[f'{prefix}_p{p}_us'] for p in (50, 95, 99))
+    if not p50 <= p95 <= p99:
+        raise ValueError(f'inconsistent percentiles at line {index}')
+    return values
 
 
 def parse(lines, rounds, require_routes=False, udp_baseline=False):
@@ -78,7 +95,8 @@ def parse(lines, rounds, require_routes=False, udp_baseline=False):
         elif line.startswith('protocol='):
             fields = line.split()
             row = dict(field.split('=', 1) for field in fields)
-            protocol = row['protocol']
+            count = len(row)
+            protocol = row.pop('protocol', None)
             if not release or protocol not in WORKLOAD:
                 raise ValueError(f'missing release or invalid protocol at line {index}')
             if any(key.endswith('_ns') for key in row):
@@ -96,21 +114,12 @@ def parse(lines, rounds, require_routes=False, udp_baseline=False):
                 pair, position = divmod(len(samples), 2)
                 expected = (ENGINES[(pair + position) % 2], None)
             try:
-                if (len(row) != len(fields) or (row['name'], row.get('policy')) != expected
-                        or int(row['round']) != pair + 1
-                        or any(int(row[k]) != v for k, v in WORKLOAD[protocol].items())):
-                    raise ValueError(f'unexpected fields, order or workload at line {index}')
-                check_samples(row, protocol, index)
-                values = {k: float(row[k]) for k in METRICS[protocol]}
+                identity = (row.pop('name'), row.pop('policy', None))
+                if count != len(fields) or identity != expected or int(row.pop('round')) != pair + 1:
+                    raise ValueError(f'unexpected fields or order at line {index}')
+                values = check_samples(row, protocol, index)
             except KeyError as error:
                 raise ValueError(f'missing {error.args[0]} at line {index}') from error
-            if any(not math.isfinite(v) or v < 0 or (v == 0 and k.endswith('_s'))
-                   for k, v in values.items()):
-                raise ValueError(f'invalid measurement at line {index}')
-            prefix = {'route': 'connect', 'tcp': 'rtt', 'udp': 'batch'}[protocol]
-            p50, p95, p99 = (values[f'{prefix}_p{p}_us'] for p in (50, 95, 99))
-            if not p50 <= p95 <= p99:
-                raise ValueError(f'inconsistent percentiles at line {index}')
             samples.append((*expected, values))
         elif line.startswith(('Concord v', 'round=')):
             raise ValueError(f'malformed header or trial at line {index}')

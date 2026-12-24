@@ -1,22 +1,29 @@
 """Check published relay measurements and the rejection of incomplete trials."""
 
+import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
-from summarize_relay import parse
+import compare_solidtcp
+from summarize_relay import check_samples, parse
 
 
-def log(name):
-    path = Path(__file__).resolve().parents[1] / 'benches' / 'relay' / f'windows-x64-2026-12-25-{name}.txt'
+def log(name, extension='txt'):
+    path = Path(__file__).resolve().parents[1] / 'benches' / 'relay' / f'windows-x64-2026-12-25-{name}.{extension}'
     return path.read_text(encoding='utf-8-sig').splitlines()
+
+
+def driver(name):
+    return next(line.split()[-1] for line in log(name) if line.startswith('Corduit server and'))
 
 
 class RelayLogs(unittest.TestCase):
     def test_published_workloads(self):
-        for name, routes in [('concord-paired', False), ('policies', True), ('network', True)]:
+        for name, routes in [('concord-paired', False), ('policies', True), ('network', True), ('owned', True)]:
             lines = log(name)
             rows = parse(lines, 8, require_routes=routes)
-            releases = {'v0.1.1+3'} if name == 'network' else {'v0.1.0+3', 'v0.1.1+3'}
+            releases = {'v0.1.1+3'} if name in ('network', 'owned') else {'v0.1.0+3', 'v0.1.1+3'}
             self.assertEqual(set(rows), releases)
             for version in releases:
                 header = next(line for line in log('policies') if line.startswith(f'Concord {version} SHA-256:'))
@@ -26,6 +33,67 @@ class RelayLogs(unittest.TestCase):
                 self.assertEqual(len(group['tcp']), 16)
                 self.assertEqual(len(group.get('route', [])), 32 if routes else 0)
 
+    def test_solidtcp_pairs(self):
+        early = log('solidtcp-2k', 'jsonl')
+        final = log('solidtcp', 'jsonl')
+        for lines in [early, final]:
+            samples = compare_solidtcp.parse(lines, 8)
+            self.assertEqual([len(rows) for rows in samples.values()], [8, 8])
+        self.assertEqual(json.loads(early[0])['base'], json.loads(final[0])['base'])
+        self.assertEqual(json.loads(final[0])['candidate'], driver('owned'))
+        for invalid in [final[:-1], final + final[-1:], [final[0], final[2], final[1], *final[3:]]]:
+            with self.assertRaises(ValueError):
+                compare_solidtcp.parse(invalid, 8)
+        for field in ['connections', 'echo_bytes_per_direction', 'idle_private', 'delta_private', 'elapsed_ms']:
+            row = json.loads(final[1])
+            row[field] = '-1'
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                compare_solidtcp.parse([final[0], json.dumps(row), *final[2:]], 8)
+
+    def test_solidtcp_recorder(self):
+        lines = log('solidtcp', 'jsonl')[:5]
+        binaries = {'base': Path('old.exe'), 'candidate': Path('new.exe')}
+        digests = list(json.loads(lines[0]).values())
+        output = [' '.join(f'{k}={v}' for k, v in json.loads(line).items() if k in compare_solidtcp.FIELDS)
+                  for line in lines[1:]]
+        with (
+            patch('compare_solidtcp.digest', side_effect=digests * 2),
+            patch('subprocess.check_output', side_effect=output) as run,
+        ):
+            self.assertEqual(compare_solidtcp.record(binaries, 2), lines)
+            order = [binaries[k] for k in ('base', 'candidate', 'candidate', 'base')]
+            self.assertEqual([call.args[0] for call in run.call_args_list], [[p, '--solidtcp'] for p in order])
+        with (
+            patch('compare_solidtcp.digest', side_effect=digests + digests[::-1]),
+            patch('subprocess.check_output', side_effect=output),
+            self.assertRaisesRegex(ValueError, 'changed'),
+        ):
+            compare_solidtcp.record(binaries, 2)
+        for invalid in ['no measurements', output[0] + ' cpu_ms=1', output[0] + ' round=2']:
+            with (
+                patch('compare_solidtcp.digest', side_effect=digests),
+                patch('subprocess.check_output', return_value=invalid),
+                self.assertRaises(ValueError),
+            ):
+                compare_solidtcp.record(binaries, 1)
+
+    def test_discarded_tcp_experiments(self):
+        early = json.loads(log('solidtcp-2k', 'jsonl')[0])
+        for name in ['tcp-window', 'tcp-burst']:
+            hashes, *trials = [json.loads(line, object_pairs_hook=compare_solidtcp.unique)
+                               for line in log(name, 'jsonl')]
+            self.assertEqual(hashes['driver'], driver('network'))
+            self.assertEqual(hashes['original'], early['base'])
+            self.assertEqual(len(set(hashes.values())), 3)
+            self.assertRegex(hashes['candidate'], r'^[0-9a-f]{64}$')
+            if name == 'tcp-window':
+                self.assertEqual(hashes['candidate'], early['candidate'])
+            self.assertEqual(len(trials), 24)
+            for i, trial in enumerate(trials):
+                self.assertEqual(trial['round'], 1 + i // 2)
+                self.assertEqual(trial['name'], ('original', 'candidate')[(i // 2 + i) % 2])
+                check_samples(trial['row'], 'tcp', i + 2)
+
     def test_excludes_diagnostic_timing_from_formal_trials(self):
         for protocol, field in [('tcp', 'stream_0_ns'), ('route', 'p99_total_ns')]:
             lines = log('network')
@@ -33,6 +101,10 @@ class RelayLogs(unittest.TestCase):
             lines[index] += f' {field}=1000'
             with self.subTest(protocol=protocol), self.assertRaisesRegex(ValueError, 'diagnostic'):
                 parse(lines, 8, require_routes=True)
+        lines = log('network')
+        lines[-1] += ' extra=1'
+        with self.assertRaisesRegex(ValueError, 'unexpected measurement fields'):
+            parse(lines, 8, require_routes=True)
 
     def test_three_way_udp(self):
         lines = log('grouped-udp')

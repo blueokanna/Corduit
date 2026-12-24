@@ -129,7 +129,33 @@ Linux 验收脚本在同一隔离网络命名空间启动 OpenVPN 2.6。OpenVPN 
 
 使用其他独立服务端时，设置 `CORDUIT_OPENVPN_SERVER`、`CORDUIT_OPENVPN_PORT`、`CORDUIT_OPENVPN_UDP_ECHO` 和 `CORDUIT_OPENVPN_HTTP_URL`。其余节点字段采用相同前缀，字段名转为大写，连字符换成下划线，例如 `CORDUIT_OPENVPN_TLS_CRYPT`。执行 `cargo test --locked --features ip-tunnel --lib openvpn_26_external_peer -- --ignored`。[节点配置](Transports.zh-CN.md#openvpn-控制通道)
 
+### 转发路径的复制边界
+
+Linux [明文 TCP](../src/common/stream/tcp.rs) 单向累计转发达到 256 KiB、最近一次完整写入至少 16 KiB，且前缀检查完成后，才尝试使用 [splice](../src/common/stream/tcp/splice.rs)。每个轮询循环最多缓存一条空管道，全进程上限为 32 条。短写时只有未发送的尾部进入有界缓冲区。内核不支持或调用方的信号掩码不允许时，继续使用普通套接字读写。符合条件的数据无需经过用户态，内核内部仍可能复制页面。
+
+[SOCKS5 UDP](../src/engine/socks5_udp.rs) 在支持分散写入的平台上将包头与借用的载荷一次发出。排队载荷达到 32 KiB 时移交原接收缓冲区，按实际容量计费。小包采用紧凑存储。
+
+[SolidTCP](../src/netstack/solidtcp/send.rs) 将代理响应直接读入重传队列。空闲区跨越环形缓冲区末端时，一次分散读取填入两段。初始读取上限为 256 字节，读满才扩容，最高 16 KiB。正常传输时只移除已确认的字节。
+
+[Windows 八轮对照](Performance.md#直接读入重传队列)中，128 条空闲连接和传输结束时的工作集配对差中位数分别为 −46 和 −36 KiB。两版耗时中位数均为 174 ms，进程 CPU 时间中位数从 187.5 增至 204 ms。用 `python scripts/compare_solidtcp.py benches/relay/windows-x64-2026-12-25-solidtcp.jsonl` 复核记录。复测时改用新日志路径，加上 `--record BASE CANDIDATE` 指定两份 relay 可执行文件。
+
+[QUIC](../src/protocol/quic/transport.rs) 在接收缓冲区原地解除头保护，复用解码后的 ACK 区间。使用两字节包号时，发送端只为头保护复制密文开头的 18 字节。支持分散写入的平台一次提交受保护的包头和原密文。Salamander 和 XPlus 原地处理这两段数据。载荷认证、加密和流重组仍需要存储空间。
+
+每个包号空间最多跟踪 8,192 个未确认包，另预留 16 个超时探测名额。[STREAM 重传记录](../src/protocol/quic/transport/transmit.rs)只保存发送队列中的字节范围。超时探测只补发每个 STREAM 帧的第一个缺口，仅在原始流末尾设置 FIN。已发送的 DATAGRAM 仍计入拥塞控制，丢包恢复队列不保留其载荷。
+
+[QUIC 链式代理和 ShadowQUIC 测试](../src/engine/outbound/quic_interop.rs)在同一条流上连续交换四个 65,537 字节的数据块。目标端逐字节变换后回传，客户端跨报文核对完整响应。
+
+各平台运行 `cargo test --locked --all-features --lib -- common::stream::tcp:: engine::socks5_udp:: common::datagram:: protocol::quic::transport:: protocol::quic::obfs:: netstack::solidtcp::send::`。Linux 专项覆盖切换阈值、字节计费、管道复用、回压、取消和前缀检查。独立子进程会恢复 `SIGPIPE` 默认行为，再测试写端断开。
+
 ### SOCKS5 回环测量
+
+`b0fa3a8` 与 Concord `v0.1.1+3` 在 Windows x64 上完成了 [64 次测量](../benches/relay/windows-x64-2026-12-25-owned.txt)。Corduit 的 TCP 下载和全双工吞吐中位数分别高 28.55% 和 16.21%，上传低 3.41%，八路下载低 1.62%，其中八路下载各赢四轮。TCP 代理 CPU 八轮均较低，中位数为 687.60 对 912.80 ms/GiB。UDP 吞吐中位数为每秒 31,065.50 对 29,898.80 次请求。脚本建连回显 P50 中位数为 474.50 对 1,142.90 µs。默认特性的 IPv4 回环测试不经过 QUIC、Linux `splice` 或系统 TUN。[配对差范围](Performance.md#转发缓冲区调整后的回环对照)
+
+```powershell
+python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-25-owned.txt --rounds 8 --require-routes
+```
+
+两项 [Windows TCP 实验](Performance.md#两项未采用的-windows-tcp-调整)各完成 12 轮对照。缩短转发批次后，八路下载只赢了五轮。回环接收缓冲区增至 1 MiB 后，单路下载中位数提高 66.61%，但八路下载只赢了一轮，且每轮代理 CPU 时间均增加。两项调整均已移除。
 
 套接字初始化修复后，`18ac269` 与 Concord `v0.1.1+3` 在 Windows x64 的 IPv4 回环上完成了 [64 次测量](../benches/relay/windows-x64-2026-12-25-network.txt)。UDP 吞吐中位数为每秒 30,716.70 对 29,340.25 次请求。TCP 全双工八轮均较快，八路下载有六轮较慢，中位数为 4,316.70 对 6,098.05 MiB/s。脚本建连回显 P50 中位数为 457.05 对 1,092.40 µs。第六轮 Corduit 原生规则 P99 达到 14,767.0 µs，原始计时无法定位延迟来源。[中位数与配对差范围](Performance.md#网络初始化修复后的回环对照)
 
@@ -175,15 +201,23 @@ python3 scripts/fuzz_profiles.py --target wire_packets --runs 32768
 
 Linux CI 使用 Clang 和 compiler-rt 分别执行三个目标。每周任务更换并记录随机种子，执行 50,000 次配置测试、100,000 次 WebAssembly 测试和 1,000,000 次报文测试。发生崩溃、超时或内存耗尽时，CI 保留生成的失败输入。使用 `--seed` 可复现变异序列。
 
-配置生成器覆盖带引号的 HTTP 条件、命名脚本和动态 DNS 策略。Wasm 测试将命名 JSON 条件的执行结果与原始 URL 或 User-Agent 字节对照，覆盖无效 UTF-8 和需要 JSON 转义的字符。
+配置生成器覆盖带引号的 HTTP 条件、命名脚本和动态 DNS 策略。Wasm 测试将命名 JSON 条件的执行结果与原始 URL 或 User-Agent 字节对照，覆盖无效 UTF-8 和需要 JSON 转义的字符。报文测试用接收位图核对 [QUIC ACK 区间](../src/protocol/quic/transport/ack.rs)，并通过有符号运算排查无效间隔和长度。
 
 - [配置](../fuzz/fuzz_targets/profile_roundtrip.rs)检查 YAML 与 RustBinary 往返后的 `rematch`、`src` 与 `no-resolve` 的两种顺序、嵌套规则、分角色 DNS、Fake-IP 规则引用、组策略、`disable-udp`、Material Symbols 字形参数及传输选项。
 - [WebAssembly](../fuzz/fuzz_targets/wasm_transform.rs)将原始模块和变异函数体交给内核解码器。用独立的 Rust 模型核对整数表达式、内存填充、重叠复制与非对齐读取。另用 16 个槽位的函数表模型核对初始化、增长、空引用和修改后的间接调用。执行期间限制内存和指令预算，禁止宿主导入。
 - [报文](../fuzz/fuzz_targets/wire_packets.rs)比对 SOCKS 与 UoT 地址的流式和切片解码结果，检查 STUN 规范化及双栈 TCP、UDP 报文。SIP022 明文头与独立流式解析结果比对，重放窗口与包号列表逐项核对。另行比对 SSTP 流式和整帧解码结果，核对控制属性和 PPP 编解码往返。生成的报文覆盖 IPv6 原子分片、截断和负载篡改。普通 IPv6 UDP 报文必须携带非零校验和。
 
+[SolidTCP 发送队列测试](../fuzz/fuzz_targets/solidtcp_sender.rs)按绝对偏移逐段核对发送内容与原始输入。操作序列覆盖序号回绕、累积确认、重复确认、无效确认、超时、窗口重开和 FIN。每步都会核对剩余队列容量。
+
 [执行脚本](../scripts/fuzz_profiles.py)要求 LLVM 计数器与 PC 表项数一致、最终覆盖计数非零，且实际完成次数达到目标。语料和失败输入分别存放在 `target/profile-fuzz`、`target/wasm-fuzz` 与 `target/wire-fuzz`。用 `--work` 设置独立目录，用 `--runs` 增加次数。`CLANG` 指定编译器，`CORDUIT_LIBFUZZER` 指定运行库归档路径。Windows x64 的 MSVC 构建会自动查找 `clang_rt.asan_dynamic_runtime_thunk-x86_64.lib` 来链接计数器边界，可用 `--runtime` 覆盖路径。AddressSanitizer 需要另行插桩。语料库不得包含生产凭据。
 
-在 Windows x64 上，`18ac269` 使用种子 `20261225` 和新建语料库完成了 50,000 次配置、100,000 次 WebAssembly 和 1,000,000 次报文测试。LLVM 覆盖计数依次为 11,767、4,892 和 1,225。三个程序的计数器数量与各自的 PC 表项数一致，依次为 88,969、184,771 和 2,888。计数受构建和语料影响。
+Windows x64 复测使用 `b9678d5` 的测试目标和种子 `20261226`，每次新建语料库。两次报文测试都覆盖 QUIC ACK 和 SolidTCP 发送队列。下表列出 libFuzzer 最终的 `cov` 以及两张 LLVM 表各自的项数。相同种子的覆盖计数也可能不同。本轮仅启用覆盖率插桩。
+
+| 目标 | 执行次数 | `cov` | 计数器与 PC 表项数 |
+| --- | ---: | ---: | ---: |
+| `profile_roundtrip` | 50,000 | 11,723 | 88,601 |
+| `wasm_transform` | 100,000 | 4,921 | 184,635 |
+| `wire_packets` | 1,000,000 × 2 | 1,517 / 1,514 | 3,729 |
 
 ## 兼容范围与设备验收
 
