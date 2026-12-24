@@ -16,6 +16,7 @@ cargo test --locked --no-default-features --features std --lib engine::config::v
 cargo test --locked --all-features --lib engine::config::
 cargo test --locked --no-default-features --features quic --lib outbound::quic_session::
 cargo test --locked --all-features --test connection_dns
+cargo test --locked --all-features --test udp_network_generation --test dns_socket_factory
 cargo test --locked --all-features --test http_forwarding
 cargo test --locked --all-features --lib -- shared_direct_reader udp_reply_uses_the_pinned_datagram_port
 cargo test --locked --all-features --lib -- live_listener_ live_refresh_ shared_trusted_code_ named_scripts_ wasm_rewrites_request_
@@ -32,6 +33,8 @@ cargo test --locked --all-features --lib inbound::mitm::policy::tests
 The [module test](../tests/module_layers.rs) scans platform and feature branches for imports, re-exports and qualified paths from `engine::config` into `inbound`, `outbound`, `routing` or `script`. It does not expand procedural macros. In a `std` build without `ip-tunnel`, the single-node validator must accept a valid CONNECT-UDP endpoint and reject CONNECT-IP with the missing feature name. The full build also checks ShadowTLS version, certificate verification aliases and every configured handshake name.
 
 `connection_dns` uses two resolvers with different answers for `shared.test`. Reloading or stopping one engine must leave the other engine's live connection and resolver intact. The selector test uses identical group names and checks the actual UDP capability after changing one selection.
+
+Install any custom Courierust socket factory before starting the first resolver or outbound session. Corduit retains an [existing factory](../tests/dns_socket_factory.rs). A [fresh-process test](../tests/udp_network_generation.rs) opens a UDP mapping before DNS initialization, verifies that the same port still works and then checks that a network change invalidates the mapping and discards late replies.
 
 Live DNS tests switch upstreams on an open TCP connection and over UDP, retain the previous index after refresh failure and isolate in-flight queries across membership changes. A staged subscription uses the candidate profile's domain provider. TLS routing tests check the method, source address, rewritten URL and User-Agent against the actual rule hit.
 
@@ -90,7 +93,7 @@ cargo test --locked --all-features --test transport_interop -- --ignored --exact
 
 The pinned sing-box tests run Hysteria v1, Hysteria2 and TUIC v5 with IPv4 and IPv6 QUIC endpoints and corresponding TCP and UDP origins. They also run an HTTP CONNECT second hop. Hysteria2 checks association retirement on a network change. Set `CORDUIT_TUIC_V4` to tuic-server 0.8.5 and select `reference_server_tuic_v4_roundtrip` for the older protocol. On Windows that server requires an IPv6 loopback UDP origin. Both TUIC versions exercise `native` and `quic` modes. With incorrect credentials, the peer can close the connection after authentication or when the first stream opens. The origin must receive no connection. [QUIC tests](../src/engine/outbound/quic_interop.rs)
 
-Windows CI verifies the release hashes and runs the standalone [TUIC v4 server](https://github.com/tuic-protocol/tuic/releases/tag/0.8.5), [TUIC v5 server](https://github.com/tuic-protocol/tuic/releases/tag/tuic-server-1.0.0), Hysteria2 and ShadowQUIC on loopback. To repeat the TUIC v5 case, set `CORDUIT_TUIC_V5` to tuic-server 1.0.0 and select `reference_server_tuic_roundtrip`. The [CI check](../.github/workflows/ci.yml) requires all four cases to run and pass.
+Windows CI verifies the release hashes and runs the standalone [TUIC v4 server](https://github.com/tuic-protocol/tuic/releases/tag/0.8.5), [TUIC v5 server](https://github.com/tuic-protocol/tuic/releases/tag/tuic-server-1.0.0), Hysteria2 and ShadowQUIC on loopback. Each case starts in a fresh test process. ShadowQUIC opens its first UDP association before TCP. To repeat the TUIC v5 case, set `CORDUIT_TUIC_V5` to tuic-server 1.0.0 and select `reference_server_tuic_roundtrip`. The [CI check](../.github/workflows/ci.yml) requires all four cases to run and pass.
 
 For [ShadowQUIC 0.4.16](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16), verify the release digest for your platform and set `CORDUIT_SHADOWQUIC` to the executable. Run `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication`. Confirm that one test ran. The [test](../src/engine/outbound/shadowquic/tests.rs) checks TCP in both directions, two independent UDP mappings to the same destination, two replies per request and rejection of an incorrect password. A rejected session must leave the cache empty.
 

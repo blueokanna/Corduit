@@ -14,7 +14,7 @@ pub(super) fn dial(
     end: Instant,
     configure: impl FnOnce(std::net::SocketAddr) -> crate::protocol::quic::ClientConfig,
 ) -> Result<(std::sync::Arc<crate::protocol::quic::ClientConnection>, u64)> {
-    let network = courierust::courierust_net::outbound::generation();
+    let network = crate::common::socket::transport::begin_dial();
     let addr = crate::common::socket::resolve_host(server, port, remaining(end)?)
         .map_err(|e| {
             Error::network(format!(

@@ -430,9 +430,16 @@ mod tests {
         manager.set_selector_proxy("group", "local").unwrap();
         let group = manager.get_proxy("group").unwrap();
         let tracker = manager.connection_tracker();
+        let gate = Arc::new(parking_lot::Mutex::new(()));
+        let held = gate.lock();
+        let reader = gate.clone();
         let (tx, rx) = mpsc::channel();
         let sink = UdpReplySink::with_tracker(tracker.clone(), move |addr, bytes| {
             tx.send((addr.clone(), bytes.to_vec())).unwrap();
+            if bytes == b"bc" {
+                // Hold the reader's socket open for the delayed reply.
+                drop(reader.lock());
+            }
         });
         let timeout = Duration::from_secs(3);
         let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -463,6 +470,8 @@ mod tests {
         manager.get_proxy("local").unwrap().disconnect().unwrap();
         origin.send_to(b"late", peer).unwrap();
         let replacement = submit(b"three");
+        assert_ne!(replacement, peer);
+        drop(held);
         assert_eq!(resolver.0.load(Ordering::Relaxed), 2);
         origin.send_to(b"ok", replacement).unwrap();
         assert_eq!(rx.recv_timeout(timeout).unwrap(), (target, b"ok".to_vec()));

@@ -83,7 +83,7 @@ impl ConnectIpOutbound {
     }
 
     fn session(&self, v6: bool, end: Instant, token: &CancellationToken) -> Result<Arc<Session>> {
-        let network = generation();
+        let network = crate::common::socket::transport::begin_dial();
         let check = || {
             if token.is_cancelled() || network != generation() {
                 Err(Error::network("CONNECT-IP setup cancelled"))

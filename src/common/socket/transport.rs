@@ -2,8 +2,17 @@
 use std::sync::Once;
 use std::time::Duration;
 
+/// Installing the process socket factory advances the network generation.
+/// Complete that one-time transition before any reusable transport snapshots
+/// its route, even if the first resolver is created concurrently.
+pub(crate) fn begin_dial() -> u64 {
+    install();
+    courierust::courierust_net::outbound::generation()
+}
+
 pub fn install() {
     static INSTALL: Once = Once::new();
+    let mut existing = false;
     INSTALL.call_once(|| {
         let factory = courierust::courierust_net::outbound::SocketFactory {
             tcp: |address, timeout| {
@@ -17,8 +26,10 @@ pub fn install() {
                 )
             },
         };
-        if courierust::courierust_net::outbound::install(factory).is_err() {
-            tracing::warn!("An outbound socket factory was installed before Corduit");
-        }
+        existing = courierust::courierust_net::outbound::install(factory).is_err();
     });
+    // A host logging callback may itself open a connection.
+    if existing {
+        tracing::warn!("An outbound socket factory was installed before Corduit");
+    }
 }

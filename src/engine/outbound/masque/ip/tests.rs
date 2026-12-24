@@ -261,12 +261,13 @@ fn ipv6_routes_match_the_final_protocol_and_invalid_extensions_are_dropped() {
     let mut config = assignment(true);
     config[35] = UDP;
     control.update(3, &config[2..36]).unwrap();
+    let network = crate::common::socket::transport::begin_dial();
     let session = Session {
-        link: Arc::new(IpLink::new(local, MTU, generation())),
+        link: Arc::new(IpLink::new(local, MTU, network)),
         routes: RwLock::new(control.routes.take().unwrap()),
         local,
     };
-    let peer = IpLink::new(remote, MTU, generation());
+    let peer = IpLink::new(remote, MTU, network);
     let target = TargetAddr::Ip(SocketAddr::new(local, 8123));
     let sink = UdpReplySink::new(|_, _| unreachable!());
     peer.submit(&target, b"hello", &sink, || {
@@ -315,8 +316,9 @@ fn install_session(proxy: &ConnectIpOutbound, v6: bool) -> (Arc<Session>, Socket
     control
         .update(3, &config[2..2 + config[1] as usize])
         .unwrap();
+    let network = crate::common::socket::transport::begin_dial();
     let session = Arc::new(Session {
-        link: Arc::new(IpLink::new(local, MTU, generation())),
+        link: Arc::new(IpLink::new(local, MTU, network)),
         routes: RwLock::new(control.routes.take().unwrap()),
         local,
     });

@@ -149,10 +149,13 @@ jobs:
             'engine::outbound::quic_interop::tcp::reference_server_v2_roundtrip'
             'engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication'
           )
-          $result = cargo test --locked --all-features --lib -- --ignored --exact --test-threads=1 --color=never @cases
-          $result
-          if ($LASTEXITCODE -ne 0 -or -not ($result -match '^test result: ok\. 4 passed;')) {
-            throw 'TUIC v4/v5, Hysteria2 and ShadowQUIC reference servers must all pass'
+          # Exercise each peer before any other test installs the process socket factory.
+          foreach ($case in $cases) {
+            $result = cargo test --locked --all-features --lib -- --ignored --exact --color=never $case
+            $result
+            if ($LASTEXITCODE -ne 0 -or -not ($result -match '^test result: ok\. 1 passed;')) {
+              throw "Reference server test failed or did not run for $case"
+            }
           }
 
       - name: Linux dual-stack TUN, cgroup eBPF and transparent UDP in isolated network namespaces

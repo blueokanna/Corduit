@@ -137,7 +137,7 @@ impl SstpOutbound {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<Arc<Link>> {
-        let network = generation();
+        let network = crate::common::socket::transport::begin_dial();
         let mut current = loop {
             check_setup(cancel, network)?;
             if let Some(guard) = self

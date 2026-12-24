@@ -323,7 +323,7 @@ impl ControlOutbound {
             old.stop();
         }
         self.persist_state()?;
-        let network = courierust::courierust_net::outbound::generation();
+        let network = crate::common::socket::transport::begin_dial();
         let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .map_err(|e| Error::network(format!("Tailscale UDP bind: {e}")))?;
         let udp_v6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok();

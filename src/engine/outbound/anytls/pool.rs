@@ -92,13 +92,14 @@ impl Pool {
     // Capture before checkout or DNS. One flag shared by all leases also
     // invalidates plaintext already buffered above a shut-down socket.
     pub(super) fn begin_dial(&self) -> Dial {
+        let network = crate::common::socket::transport::begin_dial();
         let mut state = self.state.lock();
         Dial {
             active: state
                 .active
                 .get_or_insert_with(|| Arc::new(AtomicBool::new(true)))
                 .clone(),
-            network: generation(),
+            network,
         }
     }
 

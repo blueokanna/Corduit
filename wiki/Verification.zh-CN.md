@@ -14,6 +14,7 @@ cargo test --locked --no-default-features --features std --lib engine::config::v
 cargo test --locked --all-features --lib engine::config::
 cargo test --locked --no-default-features --features quic --lib outbound::quic_session::
 cargo test --locked --all-features --test connection_dns
+cargo test --locked --all-features --test udp_network_generation --test dns_socket_factory
 cargo test --locked --all-features --test http_forwarding
 cargo test --locked --all-features --lib -- shared_direct_reader udp_reply_uses_the_pinned_datagram_port
 cargo test --locked --all-features --lib -- live_listener_ live_refresh_ shared_trusted_code_ named_scripts_ wasm_rewrites_request_
@@ -30,6 +31,8 @@ cargo test --locked --all-features --lib inbound::mitm::policy::tests
 [模块测试](../tests/module_layers.rs)扫描平台与特性分支中的导入、重导出和限定路径，禁止 `engine::config` 反向引用 `inbound`、`outbound`、`routing` 或 `script`。扫描不展开过程宏。仅启用 `std` 时，同一组合法的服务器参数应通过 CONNECT-UDP 校验，切换成 CONNECT-IP 后应明确提示缺少 `ip-tunnel`。全特性测试还检查 ShadowTLS 版本、证书校验开关的别名和每个候选握手域名。
 
 `connection_dns` 让两个解析器为 `shared.test` 返回不同地址。重载或停止一个引擎后，另一个引擎的连接和 DNS 策略应保持有效。选择器测试给两个实例创建同名组，切换其中一个实例的选择后检查实际 UDP 能力。
+
+自定义 Courierust 套接字工厂应在首次启动解析器或出站会话前安装。Corduit 会保留[已有工厂](../tests/dns_socket_factory.rs)。[独立进程测试](../tests/udp_network_generation.rs)先建立 UDP 映射，再初始化 DNS，确认原端口仍可用。随后模拟网络切换，验证旧映射失效并丢弃迟到回复。
 
 动态 DNS 测试在同一条 TCP 连接和 UDP 上切换上游，检查刷新失败后是否保留原索引，以及规则变化前后尚未完成的查询是否隔离。订阅下载使用待启用配置的域名提供器。TLS 路由测试核对请求方法、源地址、改写后的 URL 与 User-Agent，并检查实际命中次数。
 
@@ -90,7 +93,7 @@ cargo test --locked --all-features --test transport_interop -- --ignored --exact
 
 固定版本的 sing-box 测试对 Hysteria v1、Hysteria2 和 TUIC v5 分别验证 IPv4 和 IPv6 的 QUIC 外层、TCP 和 UDP 目标，以及 HTTP CONNECT 第二跳。Hysteria2 另行检查网络切换后的旧关联回收。测试 TUIC v4 时，将 `CORDUIT_TUIC_V4` 指向 tuic-server 0.8.5，选择 `reference_server_tuic_v4_roundtrip`。该服务端在 Windows 上使用 IPv6 回环 UDP 目标。两个版本的 TUIC 均测试 `native` 和 `quic`。凭据错误时，目标端不得收到连接。[QUIC 测试](../src/engine/outbound/quic_interop.rs)
 
-Windows CI 校验发行文件摘要，在回环上分别运行 [TUIC v4](https://github.com/tuic-protocol/tuic/releases/tag/0.8.5)、[TUIC v5](https://github.com/tuic-protocol/tuic/releases/tag/tuic-server-1.0.0)、Hysteria2 和 ShadowQUIC 独立服务端。复测 TUIC v5 时，将 `CORDUIT_TUIC_V5` 指向 tuic-server 1.0.0，选择 `reference_server_tuic_roundtrip`。[CI](../.github/workflows/ci.yml) 检查四项用例是否全部执行并通过，过滤器未命中也会失败。
+Windows CI 校验发行文件摘要，在回环上分别运行 [TUIC v4](https://github.com/tuic-protocol/tuic/releases/tag/0.8.5)、[TUIC v5](https://github.com/tuic-protocol/tuic/releases/tag/tuic-server-1.0.0)、Hysteria2 和 ShadowQUIC 独立服务端。每项用例使用新测试进程，ShadowQUIC 先建立 UDP 关联再测试 TCP。复测 TUIC v5 时，将 `CORDUIT_TUIC_V5` 指向 tuic-server 1.0.0，选择 `reference_server_tuic_roundtrip`。[CI](../.github/workflows/ci.yml) 检查四项用例是否全部执行并通过，过滤器未命中也会失败。
 
 核对 [ShadowQUIC 0.4.16](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16) 对应平台的发布文件摘要，将 `CORDUIT_SHADOWQUIC` 指向可执行文件。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication`，确认实际运行一项测试。[该用例](../src/engine/outbound/shadowquic/tests.rs)检查 TCP 双向收发、访问同一目标的两条独立 UDP 映射、每次请求的两份应答及错误口令拒绝。认证失败后缓存应为空。
 

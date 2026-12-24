@@ -119,13 +119,8 @@ fn start() -> (Peer, OutboundConfig) {
     (peer, config(address.port()))
 }
 
-#[test]
-#[ignore = "set CORDUIT_SHADOWQUIC to the ShadowQUIC 0.4.16 executable"]
-fn reference_server_tcp_udp_and_authentication() {
-    let (_peer, cfg) = start();
-    let proxy = ShadowQuicOutbound::new(cfg.clone()).unwrap();
+fn tcp_roundtrip(proxy: &ShadowQuicOutbound, timeout: Duration) {
     proxy.connect().unwrap();
-    let timeout = Duration::from_secs(5);
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = TargetAddr::Ip(tcp.local_addr().unwrap());
     let mut stream = proxy
@@ -152,10 +147,18 @@ fn reference_server_tcp_udp_and_authentication() {
     client.write_all(b"pong").unwrap();
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"pong");
-    drop(stream);
+}
 
+#[test]
+#[ignore = "set CORDUIT_SHADOWQUIC to the ShadowQUIC 0.4.16 executable"]
+fn reference_server_tcp_udp_and_authentication() {
+    let (_peer, cfg) = start();
+    let proxy = ShadowQuicOutbound::new(cfg.clone()).unwrap();
+    let timeout = Duration::from_secs(5);
+    // Create the first recipient before the first DNS lookup or QUIC dial.
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_read_timeout(Some(timeout)).unwrap();
+    let mut buf = [0; 4];
     let target = TargetAddr::Ip(udp.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
     let sinks = [0, 1].map(|id| {
@@ -185,6 +188,7 @@ fn reference_server_tcp_udp_and_authentication() {
     });
     assert_eq!(proxy.relay_udp_packet(&target, b"test").unwrap(), b"test");
     echo.join().unwrap();
+    tcp_roundtrip(&proxy, timeout);
     proxy.disconnect().unwrap();
     let mut bad = cfg;
     bad.options

@@ -104,7 +104,7 @@ impl ShadowQuicOutbound {
 
     fn connect_until(&self, end: Instant) -> Result<Arc<Session>> {
         self.session.get_or_connect(end, || {
-            let network = generation();
+            let network = crate::common::socket::transport::begin_dial();
             let server =
                 crate::common::socket::resolve_host(&self.server, self.port, remaining(end)?)
                     .map_err(|e| Error::network(format!("ShadowQUIC server resolution: {e}")))?

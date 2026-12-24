@@ -51,7 +51,8 @@ impl SessionSink {
     pub fn new(owner: &Arc<UdpReplySink>) -> Self {
         Self {
             owner: Arc::downgrade(owner),
-            network: generation(),
+            // ShadowQUIC creates the recipient before dialing its first session.
+            network: crate::common::socket::transport::begin_dial(),
             lifetime: None,
         }
     }
@@ -195,7 +196,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         open: impl FnOnce(SessionSink) -> Result<(T, R)>,
         schedule: impl FnOnce(Arc<T>, R, Register<T>) -> Result<()>,
     ) -> Result<Arc<T>> {
-        let generation = courierust::courierust_net::outbound::generation();
+        let generation = crate::common::socket::transport::begin_dial();
         let id = (Arc::as_ptr(sink) as usize, generation);
         let lifetime = {
             let table = self.0.read();

@@ -140,7 +140,8 @@ fn handshake_deadline_and_cancellation_release_the_setup_lock() {
 
 #[test]
 fn abandoned_associations_release_ports_and_disconnect_wakes_waiters() {
-    let link = Arc::new(IpLink::new("10.0.0.2".parse().unwrap(), 1420, generation()));
+    let network = crate::common::socket::transport::begin_dial();
+    let link = Arc::new(IpLink::new("10.0.0.2".parse().unwrap(), 1420, network));
     let target = "10.0.0.1:1234".parse().unwrap();
     let udp = TargetAddr::Ip(target);
     let sink = UdpReplySink::new(|_, _| panic!("unexpected reply"));
@@ -212,8 +213,9 @@ fn rekey_delivers_late_packets_once_and_keeps_the_association() {
     old.send_nonce
         .store(REKEY_AFTER_MESSAGES, Ordering::Relaxed);
     let local = "10.0.0.2".parse().unwrap();
-    let link = Link::new(local, 1420, generation(), &tunnel);
-    let stale = Link::new(local, 1420, generation().wrapping_add(1), &tunnel);
+    let network = crate::common::socket::transport::begin_dial();
+    let link = Link::new(local, 1420, network, &tunnel);
+    let stale = Link::new(local, 1420, network.wrapping_add(1), &tunnel);
     let (tx, rx) = mpsc::channel();
     let sink = UdpReplySink::new(move |_, data| tx.send(data.to_vec()).unwrap());
     let mut server = Stack::new("10.0.0.1".parse().unwrap(), 1420);

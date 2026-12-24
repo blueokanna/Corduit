@@ -81,7 +81,7 @@ impl<T: DatagramStream> Sessions<T> {
         open: impl FnOnce() -> Result<T>,
     ) -> Result<Vec<u8>> {
         let owner = self.registry().lifetime();
-        let network = courierust::courierust_net::outbound::generation();
+        let network = crate::common::socket::transport::begin_dial();
         let connected = || {
             if owner.strong_count() == 0
                 || network != courierust::courierust_net::outbound::generation()

@@ -129,7 +129,7 @@ impl WireguardOutbound {
         if let Some(old) = current.take() {
             old.stop();
         }
-        let network = generation();
+        let network = crate::common::socket::transport::begin_dial();
         let endpoints = resolve_host(
             &self.options.server,
             self.options.port,

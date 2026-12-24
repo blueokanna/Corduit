@@ -2632,7 +2632,7 @@ mod tests {
             peer,
             config,
             None,
-            courierust::courierust_net::outbound::generation(),
+            crate::common::socket::transport::begin_dial(),
         )
         .unwrap()
     }

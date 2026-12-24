@@ -570,7 +570,7 @@ impl VmessOutbound {
     pub fn send_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<()> {
         self.validate_datagram(target, data)?;
         let end = Instant::now() + BUDGET;
-        let network = courierust::courierust_net::outbound::generation();
+        let network = crate::common::socket::transport::begin_dial();
         let mut tunnel = self.open_udp(target, end)?;
         if network != courierust::courierust_net::outbound::generation() {
             return Err(Error::network("Network changed during VMess UDP setup"));

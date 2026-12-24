@@ -66,7 +66,7 @@ impl QuicClient {
         }
 
         // The UDP socket retains the route binding chosen at creation.
-        let network = courierust::courierust_net::outbound::generation();
+        let network = crate::common::socket::transport::begin_dial();
         let local = self.config.local_addr.unwrap_or_else(|| {
             if self.config.server_addr.is_ipv4() {
                 SocketAddr::from(([0, 0, 0, 0], 0))

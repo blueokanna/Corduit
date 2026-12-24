@@ -111,7 +111,7 @@ impl OpenVpnOutbound {
     fn connected(&self, deadline: Instant, cancel: &CancellationToken) -> Result<Arc<IpLink>> {
         let mut setup = Setup {
             deadline,
-            network: generation(),
+            network: crate::common::socket::transport::begin_dial(),
             cancel: cancel.clone(),
         };
         let mut current = loop {

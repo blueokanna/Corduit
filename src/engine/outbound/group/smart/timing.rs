@@ -159,7 +159,7 @@ impl Smart {
             owner: owner.clone(),
             index,
             route,
-            network: generation(),
+            network: crate::common::socket::transport::begin_dial(),
             start: Instant::now(),
         }
     }

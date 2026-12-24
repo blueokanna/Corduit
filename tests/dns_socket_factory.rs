@@ -22,6 +22,8 @@ fn dns_and_http_use_the_installed_socket_factory() {
     };
     assert!(courierust::courierust_net::outbound::install(factory).is_ok());
     let generation = courierust::courierust_net::outbound::generation();
+    corduit::dns::transport::install();
+    corduit::dns::transport::install();
     assert!(courierust::courierust_net::outbound::install(factory).is_err());
     assert_eq!(
         courierust::courierust_net::outbound::generation(),

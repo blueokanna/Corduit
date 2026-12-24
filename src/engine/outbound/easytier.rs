@@ -256,7 +256,7 @@ impl EasytierOutbound {
         if let Some(old) = current.take() {
             old.stop();
         }
-        let network = courierust::courierust_net::outbound::generation();
+        let network = crate::common::socket::transport::begin_dial();
         let inner = Arc::new(IpLink::new(self.local.ip, self.mtu, network));
         let runtime = Arc::new(Runtime::new(network, inner.clone()));
         let link = Arc::new(Link {
