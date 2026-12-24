@@ -1,0 +1,151 @@
+# 协议与转发
+
+[English](Transports.md) · [文档首页](Home.md) · [集成验收](Verification.zh-CN.md)
+
+## UDP 路径选择
+
+分别核对入口、规则选中的出站和远端服务。`Config::endpoint_capabilities()` 离线报告本地能力，策略组还需检查实际选中的成员。调用 `udp_submit` 后，应在客户端接收期间持有回包接收器。阻塞接口 `relay_udp_packet` 每次只返回一份应答。
+
+`Router::route_with_outbounds` 在发送前检查实际 UDP 能力和原始目标类型。仅支持 TCP 的出站、设有 `disable-udp: true` 的组、域名请求遇到的 PacketAddr 节点都会被跳过。Snell 入口还会跳过无法为域名请求返回源 IP 的路径。明确拒绝会终止匹配，跳过后没有其他匹配动作也会拒绝数据报。后续显式配置的 `MATCH,DIRECT` 仍允许直连。如需禁止这种回退，请使用 `MATCH,REJECT`。单独调用 `Router::route` 不查询实时出站。提交后不会通过其他成员重放数据报。
+
+手动组保留用户选择。自动组先筛选 UDP 能力，再比较健康状态。若所有候选成员的 HTTP 探测都失败，组内仍可重新选择这些成员。Smart 继续遵守目标退避时间。UDP 与 TCP 的轮转计数和延迟偏好彼此独立。
+
+| 出站 | 数据报格式与部署条件 |
+| --- | --- |
+| SOCKS5 | 使用 RFC 1928 UDP ASSOCIATE。TCP 控制连接须保持打开，中继地址须与控制连接对端一致。丢弃带分片标志的报文。 |
+| Shadowsocks 2017 和 2022 | 默认使用原生 UDP。启用 TCP 插件后，服务端须支持 UDP-over-TCP（UoT）。2022 版需使用[固定长度密钥](#shadowsocks-2022)。 |
+| ShadowsocksR | 每个原生 UDP 报文使用独立 IV。`auth_aes128_md5` 和 `auth_aes128_sha1` 校验数据报。`origin` 和 `auth_sha1_v4` 的 UDP 路径没有认证，TCP 混淆也不保护 UDP。 |
+| Snell | v3、v4、v5 均在 TCP 上承载 UDP 记录，默认 v4。v3 不接受非空 `client-id`。不支持连接复用。 |
+| VMess | 普通 UDP 和 PacketAddr 每包占用一个分块。空分块表示流结束，因此普通 UDP 拒绝空载荷。XUDP 帧可以跨分块传输，同一分块也可包含多帧。 |
+| VLESS | 普通 UDP 使用两字节长度前缀。Vision 自动选择 XUDP，要求原始 TCP 上的 TLS 1.3 或 REALITY。`xtls-rprx-vision` 拒绝 UDP 443，`xtls-rprx-vision-udp443` 允许该端口。 |
+| Trojan | 复用 TLS 流，每帧携带目标地址、长度、CRLF 和负载。分次到达的帧会保留到下一次读取。 |
+| NaiveProxy | 使用 HTTP/2 CONNECT。UDP 需要显式启用 UoT 并确认对端兼容。 |
+| AnyTLS | 在同一网络上可复用已认证的 TLS 会话，网络切换后旧会话失效。UDP 默认使用 UoT v2，域名请求需返回源 IP 时逐包携带地址。使用旧版封装可设置 `udp-over-tcp-version: 1`。关闭 UDP 时需移除版本字段。 |
+| Mieru | 使用 v3、`username` 和 `password`。TCP 连接和 UDP 关联均以 TCP 为外层传输。 |
+| GOST Relay | `gost-relay` 对接 Relay v1，每条 UDP 流绑定一个目标。携带凭据时应启用 `tls: true`。`nodelay: true` 会在拨号阶段等待对端确认。默认允许状态与首份应答一起到达，此时客户端可能已经发送数据。 |
+| TUIC | 需 `tuic` 特性。v4 使用 `version: 4` 和 `token`，v5 使用 `version: 5`、`uuid` 和 `password`。省略版本时按凭据推断。`udp-relay-mode` 的 `native` 使用数据报，`quic` 使用流。仅支持 NewReno，不发送 0-RTT 数据。 |
+| Hysteria | v1 的 TCP 和 UDP 需 `hysteria` 特性，上下行带宽按正整数 Mbps 填写。不支持 FakeTCP 和 WeChat 封装。Hysteria2 需 `hysteria2` 特性，UDP 要求协商 QUIC DATAGRAM 并取得服务端许可。两个版本均支持多回包和分片重组。 |
+| ShadowQUIC | 需 `quic` 特性。填写 `username`、`password` 和域名形式的 `sni` 或 `server-name`。使用 JLS v3、QUIC v1、`h3` 和 1-RTT。UDP 走 RFC 9221 数据报，负载上限为 1,150 字节。 |
+| SSH | 仅支持 TCP `direct-tcpip`。用 `host-key` 固定 Ed25519 主机公钥，接受 OpenSSH 公钥或 `SHA256:` 指纹。填写 `username`，再提供 `password` 或内联、未加密的 OpenSSH Ed25519 `private-key`。对端需支持 Curve25519、Ed25519 和 AES-128-GCM。 |
+| OpenVPN | 需 `ip-tunnel` 特性。使用 IPv4 TUN、密钥方法 2、AES-GCM 和 `P_DATA_V2`，外层为 `proto: tcp` 或 `udp`。强制校验服务端证书。用户名和密码、`client-cert` 和 `client-key` 两组凭据可提供任一组或同时提供。`ca-cert` 替换系统信任根。详见[控制通道配置](#openvpn-控制通道)。 |
+
+Shadowsocks 和 Naive 节点可设置 `udp-over-tcp: true`，再用 `udp-over-tcp-version` 选择 1 或 2。v2 默认采用连接模式。Snell、XUDP、Trojan 或逐包寻址的 UoT 入口请求域名目标时，内核选择 v2 非连接模式，使回包能携带源地址。v1 始终逐包携带地址。底层流丢包可能阻塞后续数据报。支持 `udp` 开关的节点可通过 `udp: false` 关闭 UDP。
+
+每个 Shadowsocks 2017 出站实例为 TCP、原生 UDP 和 UoT 共用一个包含 32,768 条记录的盐值窗口。发送前登记本地盐值，对端盐值通过认证后才登记。重放不会延长记录寿命。出站实例被替换时重新建立窗口，与入站监听器的窗口相互独立。
+
+对会返回 UDP 来源的单目标中继，Corduit 检查端口，将 IPv4 映射地址还原后比较 IP，并按 ASCII 大小写无关方式比较域名。域名目标允许中继返回解析得到的 IP。内核不在本地重复解析，因此无法独立验证该域名与 IP 的对应关系。IPv4 和 IPv6 的 UDP 负载上限分别为 65,507 和 65,527 字节。封装开销、路径 MTU 和具体传输协议可能进一步降低上限。
+
+普通 `UdpReplySink` 回调收到原目标。XUDP、Trojan 与逐包寻址的 UoT 入口优先使用对端返回的 IP，缺失时可以保留域名。Snell 回包必须使用 IP。因此，处理 Snell 的域名请求时，自动组在发送前排除普通 UDP 模式的 VMess 与 VLESS、GOST Relay、CONNECT-UDP 和 ShadowQUIC。PacketAddr 对所有入口都要求 IP 目标。手动选择的节点不兼容时直接失败，不替换成员。若逐包寻址的对端只返回域名或省略地址，Snell 会丢弃该回复。
+
+自定义出站应实现 `udp_submit`，只有能够返回经校验的源 IP 时才让 `accepts_udp_domain(true)` 返回真。默认适配器将空向量视为无回复。会话实现可直接投递零长度数据报。对于同一域名，Smart 分别记录要求源 IP 和允许使用域名的 UDP 选路结果。
+
+Snell v4、v5 的 TCP 客户端可以先发送业务数据。服务端可能将隧道状态与首段下行数据合并发送。Corduit 在首次读取时校验状态，丢弃诊断文本，收到拒绝后终止该流，不重放业务数据。v4、v5 的 UDP 会等待服务端确认后才发送首个数据报。
+
+## VMess 与 VLESS 数据报编码
+
+出站的 `packet-encoding` 可设为 `plain`、`packetaddr` 或 `xudp`。普通节点默认使用 `plain`，Vision 只允许 `xudp`。三种模式都按回包接收端和目标复用流。阻塞调用独立建流，只返回第一份应答。
+
+PacketAddr 只接受 IPv4 或 IPv6 目标。需要远端解析域名时使用普通 UDP 或 XUDP。握手标记 `sp.packet-addr.v2fly.arpa:0` 不参与 DNS 解析。每包携带独立的 IP 地址和非零端口，IPv4 头占 7 字节，IPv6 头占 19 字节。使用 16 字节认证标签的 VMess 加密分块最多承载 65,500 字节的 IPv6 PacketAddr 载荷。
+
+## SSTP
+
+启用 `sstp`，填写 `server`、`port`、`username` 和 `password`。使用 IP 拨号时，可用 `sni` 指定证书名称。`ca-cert` 在系统信任根的基础上增加证书。客户端拒绝 `skip-cert-verify: true`，HTTP 握手要求最终状态码为 200。
+
+`auth` 默认为 `mschapv2`，还可选择 `eap-mschapv2` 或 `pap`。服务端请求的认证方式必须与配置一致。PAP 在 TLS 隧道内直接传输密码，用户名和密码各限 255 字节。客户端通过 IPCP 协商 IPv4 地址。`local-address` 指定初始申请地址，服务端可以建议其他地址。暂不支持 IPv6CP 和压缩。`mtu` 范围为 576 至 4087 字节，默认 1400。实际发送上限还受对端接收能力限制。
+
+## OpenVPN 控制通道
+
+控制通道保护方式必须与服务端一致。两种模式均使用 2048 位 OpenVPN Static key V1。可在本地配置中填写密钥文件路径或完整密钥块。订阅只能内嵌密钥块。含密钥的配置应按凭据保管，控制通道密钥与客户端证书私钥分开管理。
+
+| 服务端设置 | Corduit 配置 |
+| --- | --- |
+| 仅 TLS | 省略 `tls-auth`、`tls-crypt`、`auth` 和 `key-direction`。 |
+| `tls-auth` | 填写 `tls-auth`。`auth` 按服务端选择 `SHA1`（兼容默认值）、`SHA256`、`SHA384` 或 `SHA512`。服务端方向为 `0` 时，客户端设 `key-direction: 1`，反之设为 `0`。两端均不指定方向时省略此项。 |
+| `tls-crypt` v1 | 只填写 `tls-crypt`。使用 AES-256-CTR 和 HMAC-SHA256，客户端和服务端的密钥方向固定。 |
+
+静态密钥保护外层控制报文及确认报文。服务端证书校验和客户端认证仍为必需。发生换钥时当前隧道关闭，下一条流重新连接。暂不支持 `tls-crypt-v2`、强制 TLS-EKM、压缩或 OpenVPN 分片。内核不会在宿主机上安装服务端推送的路由。
+
+## Shadowsocks 2022
+
+`cipher` 选择下表中的算法。使用密码学安全的随机数生成器生成密钥，按标准 Base64 编码后填入 `password`，可省略末尾的 `=`。两端使用相同的算法和密钥，时钟偏差应在 30 秒以内。
+
+| 算法 | 编码前字节数 | 出站 SIP023 |
+| --- | ---: | --- |
+| `2022-blake3-aes-128-gcm` | 16 | 支持 |
+| `2022-blake3-aes-256-gcm` | 32 | 支持 |
+| `2022-blake3-chacha20-poly1305` | 32 | 不支持 |
+
+连接启用 SIP023 的 AES 服务端时，在 `password` 中按转发顺序填写身份密钥，最后填写用户密钥，各项用 `:` 分隔。最多支持八个身份密钥，每个密钥均须符合上表长度。Corduit 监听器只接受单个用户密钥。暂不支持 ChaCha8。
+
+TCP 响应须通过请求盐值校验。监听器精确保存 61 秒内的请求盐值，上限为 32,768 项。全部占用时拒绝新握手。每个原生 UDP 会话独立记录 8,192 个包号。来自新地址的报文通过验证后更新回包地址，重放报文无法改变它。同一实例内，相同算法和密钥最多保留 1,024 个会话，空闲期限为 120 秒。客户端同时保留两个服务端会话以适应重启，旧会话静默 61 秒后可被新会话替换。
+
+## 监听器与隔离
+
+`shadowsocks`（`ss`）监听器使用一组 `password` 和 `cipher`。可选用[2022 版算法](#shadowsocks-2022)，或 2017 版的 `aes-128-gcm`、`aes-256-gcm` 和 `chacha20-ietf-poly1305`。通过认证后，可选的 `user` 用于匹配 `in-user` 规则。TCP 和原生 UDP 绑定同一端口。设置 `udp: false` 后不占用 UDP 端口，同时拒绝 UoT v1 和 v2。SIP003 插件仅供出站使用。
+
+原生 UDP 使用 4 个工作线程。同一客户端始终交给同一线程，每个线程最多排队 16 个报文、维护 128 个客户端与目标地址的组合，空闲 90 秒后回收。同一实例中使用相同密码的 2017 版监听器共享最近 32,768 个已认证或本地生成的盐值，覆盖 TCP、原生 UDP 和 UoT。两个版本在保留凭据的重载中均延续重放记录。记录仅在实例内共享，最后一个持有者释放或进程重启后失效。
+
+`snell` 入口使用原生 TCP 记录，每个监听器配置一个 `psk`。`version` 可选 3、4 或 5，默认 4。v4、v5 可指定 `client-id`，按字节精确匹配，最长 255 字节。v3 要求该字段为空。`in-user` 规则只使用监听器配置的 `user`。上游连接建立后才确认 TCP CONNECT。入站拒绝混淆和连接复用选项。
+
+每条 Snell UDP 记录携带一个目标，按包独立选路。单条记录最多 16,383 字节，含地址和封装字段。回复必须包含源 IP 和端口，IPv4 和 IPv6 的净载荷上限分别为 16,376 和 16,364 字节。域名目标应选用能返回实际 IP 的出站。缺少源 IP 时丢弃该回复，避免在本地重复解析。设置 `udp: false` 可拒绝 UDP 关联。同一实例中使用相同 PSK 的 Snell 监听器共享最近 32,768 个盐值，保留密钥重载时延续原窗口。Shadowsocks 使用独立窗口。
+
+SOCKS5 和混合入口为每条控制连接分配独立的 UDP 中继端口。即使客户端使用通配 IP，声明的非零源端口仍生效。源端口未知时，控制连接对端发来的首份合法报文确定客户端端点。每条关联的等待队列最多保存 256 帧，负载缓冲区总容量上限为 512 KiB。队列满时丢包。控制连接关闭后取消回包。
+
+`trojan`、`vless` 和 `gost-relay` 入口强制使用 TLS。在本地配置中填写 `listen`、`port`、`tag`、`cert-file` 和 `key-file`。Trojan 使用 `password`，VLESS 使用 `uuid`，GOST Relay 使用 `username` 和 `password`。多用户模式改用 `users` 数组，包含 1 至 256 项。每项填写 `name` 和协议所需的 `uuid` 或 `password`。名称和凭据均不得重复。GOST Relay 使用 `name` 登录。设置 `udp: false` 后仅接受 TCP。
+
+VLESS 入口默认接受 TCP、长度分帧 UDP、PacketAddr 和 XUDP。PacketAddr 按每个数据报内的 IP 和端口独立选路。在监听器上设置 `flow: xtls-rprx-vision` 后，该端口的所有用户必须协商 TLS 1.3，并在请求中声明相同的流控模式。普通 VLESS 与 Vision 客户端应分端口接入。REALITY 仅用于出站。
+
+对于 TCP，Vision 识别内层 TLS 1.3 握手后，可按方向独立切换到底层套接字。每个方向都要先处理完最后一个加密块和填充字节。Vision 的 UDP 只走 XUDP，始终由外层 TLS 保护。设置 `udp: false` 后也会拒绝 XUDP。
+
+每条 TLS 连接最多并发承载 64 个 XUDP 会话，活跃的会话与目标地址组合合计不超过 64 个。`NEW` 创建独立会话。`KEEP` 指定的地址只对当前报文生效，省略地址时恢复该会话的初始目标。`END` 只关闭指定会话。复用会话号时重新建立映射，丢弃旧会话的迟到回复。
+
+GOST Relay v1 接受经认证的 TCP CONNECT 和单目标 UDP，每帧以两字节大端长度开头。入口不支持 BIND、多路复用或匿名访问。
+
+仅供本机使用时绑定回环地址。宿主进程只应有权读取自身的身份文件。载入外部完整配置前应审查服务和路由。订阅节点不能声明 tailnet 服务、指定本地 Tailscale 状态文件或引用本地证书路径。
+
+## Linux 和 Android 透明 UDP
+
+在本地配置中声明 `tproxy` 或 `redir`，可移植配置导入会拒绝透明入口。`tproxy` 默认绑定 TCP。设置 `udp: true` 后，入口在同一地址和端口绑定 UDP。宿主需要授予透明套接字权限，配置策略路由和 Netfilter，并排除代理自身流量。使用通配地址时应为监听器保留独立端口。REDIRECT 仅支持 TCP。
+
+内核从 IPv4 或 IPv6 控制消息中读取原始目标。报文截断、目标缺失或冲突、组播、受限广播和 IPv6 链路本地流量都会被丢弃。每个客户端与目标地址组合独立接收回复。回包以原始目标地址和端口为源，不复制 DSCP。每个监听器有 4 个队列，每队列最多保留 16 个报文和 128 个活跃组合，空闲 90 秒后回收。
+
+## 免 root 的 tailnet 服务
+
+在本地 `tailscale` 控制面节点中配置 `mesh-inbound`，并为节点准备独立的注册身份。原生 Rust 节点通过用户态 IP 栈完成映射，无需引入 Go `tsnet`、创建系统隧道设备或修改系统路由。
+
+```yaml
+mesh-inbound:
+  - network: tcp
+    port: 443
+    target: "127.0.0.1:8443"
+  - network: udp
+    port: 5353
+    target: "[::1]:5353"
+```
+
+`port` 是节点 tailnet 地址上的端口。`target` 必须是本机回环 IP 和非零端口。允许 1 至 64 条映射，协议和端口的组合必须唯一。静态 WireGuard 对端模式不能发布服务。控制面优先使用 HTTPS，HTTP 必须固定控制面公钥。
+
+服务线程在配置生效后才开始连接控制面。内核启动成功后，仍需核对注册结果、网络映射、对端身份、访问策略和本地服务。只有通过身份校验且符合当前 ACL 的流量才能转发。每个地址族最多保留 128 个会话。策略变更可能关闭已有流。暂不接收 IP 分片或带扩展头的 IPv6 报文。Android 全设备流量接管仍需宿主取得 VPN 授权。
+
+## 故障切换与多跳代理
+
+`fallback`、`url-test` 和 `smart` 可在移交客户端流之前，针对暂时性 TCP 拨号错误重选成员。嵌套组共享最多 5 次尝试和 5 秒的重试窗口，已发起的握手按各自的超时处理。取消、明确拒绝和认证失败会终止选择。手动选择和亲和策略保留选定成员。数据流移交中继后不重放业务数据。
+
+嵌套组共享已尝试的节点名。自动子组因暂时性拨号错误耗尽可用节点时，父组可接回尚未读写的客户端流，继续尝试剩余成员。手动选择指向已失败的节点时，连接返回上一次拨号错误。TLS 身份校验失败、认证失败和明确拒绝会终止整条路径的重试。
+
+HTTP/1.x CONNECT 接受最终的 2xx 响应。临时响应和最终响应头共用 16 KiB 上限和同一截止时间。101 仅用于协商过的协议升级。401 和 407 表示认证失败。其他 4xx、SOCKS4 状态码 91、AnyTLS 告警和带拒绝信息的 SYNACK 都会终止重选。HTTP 5xx 可在剩余拨号预算内触发重试。OpenVPN 和 SSTP 收到凭据拒绝或证书验证失败后会停止尝试其余解析地址。这些拒绝不影响健康评分。
+
+切换网络后，原有的 QUIC 套接字和 UDP 关联失效，等待中的请求可能失败。下一次提交会使用新网络。内核丢弃迟到的回包，已提交的数据不会自动重发。
+
+订阅刷新会复用解析后配置完全相同的节点及其探测结果。同名节点更换地址或凭据后，内核清除该节点的健康记录。成员增删、重排和同名替换都会重建受影响的组及其祖先组，重置这些组的 Smart 样本、退避时间和 UDP 绑定。无关的组保留状态。手动选择的名称仍在组内时，选择继续生效。
+
+Smart 分别记录 TCP 拨号耗时和 TLS ClientHello 到 ServerHello 的首响应耗时。每个方向最多检查前 6 字节。单个站点变慢只影响该目标后续的 TCP 选路。60 秒内两个不同主机在同一阶段变慢，才会影响其他目标的评分。每组最多保留 2,048 条记录，最长保留一小时，切换网络后失效。已建立的连接和 UDP 选路不受影响。
+
+`relay` 按顺序协商 2 至 8 个不同的静态 TCP 节点。内核仅在本地拨入首跳，后续握手均沿已建链路进行。任一跳失败即终止整条链。链不接受动态成员或 UDP。连接 GOST 服务端应使用 `gost-relay`。
+
+| 位置 | 支持的协议 |
+| --- | --- |
+| 任意跳 | SOCKS5、SOCKS4a、明文 HTTP CONNECT、Snell v3 至 v5、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022 |
+| 仅首跳 | HTTPS 代理、NaiveProxy、AnyTLS、GOST Relay、Mieru、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 和 CONNECT-IP |
+
+SSH 要求第二跳主机名使用 ASCII。IP 隧道要求兼容的单播地址。OpenVPN 和 SSTP 要求直接填写 IPv4 地址和非零端口。第二跳使用域名时，内核在建立 VPN 前拒绝该配置，避免将域名交给本机 DNS。

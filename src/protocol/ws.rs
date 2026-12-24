@@ -259,13 +259,20 @@ impl<S: SyncStream> WebSocket<S> {
     /// retained, so the next call resumes exactly where this one stopped.
     pub fn read_message(&mut self) -> io::Result<Message> {
         loop {
-            match self.next_event()? {
-                Event::Text(text) => return Ok(Message::Text(text)),
-                Event::Binary(bytes) => return Ok(Message::Binary(bytes.to_vec())),
-                Event::Ping(_) | Event::Pong(_) => continue,
-                Event::Close(_) => return Ok(Message::Close),
+            if let Some(message) = self.read_event()? {
+                return Ok(message);
             }
         }
+    }
+
+    /// A handled Ping or Pong still counts as peer activity for an idle timer.
+    pub(crate) fn read_event(&mut self) -> io::Result<Option<Message>> {
+        Ok(match self.next_event()? {
+            Event::Text(text) => Some(Message::Text(text)),
+            Event::Binary(bytes) => Some(Message::Binary(bytes.to_vec())),
+            Event::Ping(_) | Event::Pong(_) => None,
+            Event::Close(_) => Some(Message::Close),
+        })
     }
 
     fn next_event(&mut self) -> io::Result<Event> {
@@ -770,7 +777,6 @@ mod tests {
                 stream.read_exact(&mut byte).unwrap();
                 head.push(byte[0]);
             }
-            // Correct shape, wrong accept value.
             stream
                 .write_all(
                     b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\

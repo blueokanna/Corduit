@@ -10,14 +10,14 @@ use std::time::Duration;
 /// resolver. Nothing is installed globally until the entire profile succeeds.
 #[derive(Default)]
 pub(super) struct ProviderClient<'a> {
-    dns: Option<&'a super::config::DnsConfig>,
-    resolver: std::cell::OnceCell<Option<Arc<crate::dns::engine_resolver::EngineResolver>>>,
+    candidate: Option<(&'a super::config::DnsConfig, bool)>,
+    dial: std::cell::OnceCell<crate::common::socket::DialContext>,
 }
 
 impl<'a> ProviderClient<'a> {
-    pub(super) fn staged(dns: &'a super::config::DnsConfig) -> Self {
+    pub(super) fn staged(dns: &'a super::config::DnsConfig, tcp_concurrent: bool) -> Self {
         Self {
-            dns: Some(dns),
+            candidate: Some((dns, tcp_concurrent)),
             ..Self::default()
         }
     }
@@ -27,17 +27,20 @@ impl<'a> ProviderClient<'a> {
         url: &str,
         limit: usize,
     ) -> std::result::Result<crate::common::HttpResponse, crate::common::HttpError> {
-        use crate::dns::engine_resolver::{self, EngineResolver};
-        let resolver = self.resolver.get_or_init(|| match self.dns {
-            Some(dns) => {
+        use crate::common::socket::{DialContext, HostResolver};
+        use crate::dns::engine_resolver::EngineResolver;
+        let dial = self.dial.get_or_init(|| match self.candidate {
+            Some((dns, tcp_concurrent)) => {
                 // A candidate profile must never replace a live resolver's snapshot.
                 let mut settings = dns.resolver_settings();
                 settings.persist = None;
-                EngineResolver::from_settings(settings).map(Arc::new)
+                let resolver = EngineResolver::from_settings(settings)
+                    .map(|resolver| Arc::new(resolver) as Arc<dyn HostResolver>);
+                DialContext::new(resolver, tcp_concurrent)
             }
-            None => engine_resolver::resolver(),
+            None => DialContext::current(),
         });
-        crate::common::HttpClient::download(url, limit, Duration::from_secs(30), resolver.clone())
+        crate::common::HttpClient::download(url, limit, Duration::from_secs(30), dial)
     }
 }
 
@@ -98,6 +101,7 @@ impl Default for ProviderUpdaterConfig {
 
 pub struct ProviderUpdater {
     config: ProviderUpdaterConfig,
+    network: super::network::InstanceNetwork,
     proxy_provider_manager: Option<Arc<ProxyProviderManager>>,
     rule_provider_manager: Option<Arc<RuleProviderManager>>,
     /// Re-syncs the live proxy registry after provider refreshes so refreshed
@@ -121,11 +125,17 @@ impl ProviderUpdater {
     pub fn new(config: ProviderUpdaterConfig) -> Self {
         Self {
             config,
+            network: Default::default(),
             proxy_provider_manager: None,
             rule_provider_manager: None,
             proxy_registry_sync: None,
             worker: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_network(mut self, network: super::network::InstanceNetwork) -> Self {
+        self.network = network;
+        self
     }
 
     pub fn with_proxy_provider_manager(mut self, manager: Arc<ProxyProviderManager>) -> Self {
@@ -159,11 +169,13 @@ impl ProviderUpdater {
         let proxy_manager = self.proxy_provider_manager.clone();
         let rule_manager = self.rule_provider_manager.clone();
         let proxy_registry_sync = self.proxy_registry_sync.clone();
+        let dial = self.network.dial_context();
         let handle = std::thread::Builder::new()
             .name("provider-updater".to_string())
             .spawn(move || {
                 Self::update_loop(
                     config,
+                    dial,
                     proxy_manager,
                     rule_manager,
                     proxy_registry_sync,
@@ -188,6 +200,7 @@ impl ProviderUpdater {
 
     fn update_loop(
         config: ProviderUpdaterConfig,
+        dial: crate::common::socket::DialContext,
         proxy_manager: Option<Arc<ProxyProviderManager>>,
         rule_manager: Option<Arc<RuleProviderManager>>,
         proxy_registry_sync: Option<Arc<dyn ProviderRegistrySync>>,
@@ -196,7 +209,7 @@ impl ProviderUpdater {
         while !cancel.wait(config.check_interval) {
             if config.enable_proxy_provider_update
                 && let Some(ref manager) = proxy_manager
-                && Self::update_proxy_providers(manager)
+                && dial.scope(|| Self::update_proxy_providers(manager))
                 && let Some(ref sync) = proxy_registry_sync
                 && let Err(error) = sync.sync_providers()
             {
@@ -207,14 +220,14 @@ impl ProviderUpdater {
                 && config.enable_rule_provider_update
                 && let Some(ref manager) = rule_manager
             {
-                Self::update_rule_providers(manager);
+                dial.scope(|| Self::update_rule_providers(manager));
             }
 
             if !cancel.is_cancelled()
                 && config.enable_health_check
                 && let Some(ref manager) = proxy_manager
             {
-                Self::health_check_proxies(manager);
+                dial.scope(|| Self::health_check_proxies(manager));
             }
         }
 
@@ -312,6 +325,12 @@ impl ProviderUpdater {
     }
 
     pub fn force_update_all(&self) -> Result<()> {
+        self.network
+            .dial_context()
+            .scope(|| self.refresh_providers())
+    }
+
+    fn refresh_providers(&self) -> Result<()> {
         let mut failure = None;
         if let Some(ref manager) = self.proxy_provider_manager {
             for provider in manager.get_all_providers() {
@@ -348,6 +367,12 @@ impl ProviderUpdater {
     }
 
     pub fn force_health_check_all(&self) -> Result<()> {
+        self.network
+            .dial_context()
+            .scope(|| self.check_provider_health())
+    }
+
+    fn check_provider_health(&self) -> Result<()> {
         if let Some(ref manager) = self.proxy_provider_manager {
             for provider in manager.get_all_providers() {
                 if let Err(e) = provider.health_check() {

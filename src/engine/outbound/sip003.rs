@@ -26,225 +26,17 @@
 //!   [`crate::engine::outbound::shadowtls`], which serves the standalone
 //!   `shadowtls` outbound — and then carries SS records inside its frames.
 //!
-//! None of the three carries UDP: simple-obfs is TCP-only by construction, and
-//! v2ray-plugin's and shadow-tls's UDP forms are different wires (QUIC
-//! datagrams / a UDP framing the server expects separately). The outbound
-//! therefore disables UDP whenever a plugin is present rather than sending
-//! datagrams the server will not answer.
-//!
-//! A plugin name this build does not implement is **refused by name**: dialling
-//! the node as plain Shadowsocks would connect and then fail every request,
-//! which is worse than a config error that says which plugin is missing.
+//! Native datagrams cannot cross these stream plugins. UoT v1 and v2 can use
+//! the wrapped stream when the server supports the configured version.
 
 use crate::common::stream::BoxStream;
+use crate::engine::config::shadowsocks_options::Plugin;
 use crate::engine::error::{Error, Result};
-use crate::engine::tls::yaml_value_to_string;
 use crate::protocol::obfs::{HttpObfsStream, TlsObfsStream};
-use nextjson::Value;
-use std::collections::HashMap;
 use std::time::Duration;
-use tracing::{debug, warn};
-
-/// The `obfs-host` simple-obfs's TLS mode falls back to when the profile names
-/// none. Its TLS mode only fabricates a `ClientHello`, so any plausible name
-/// works; this is the upstream default.
-pub(crate) const DEFAULT_SIMPLE_OBFS_TLS_HOST: &str = "www.bing.com";
-
-/// The `obfs-host` simple-obfs's HTTP mode falls back to.
-const DEFAULT_SIMPLE_OBFS_HTTP_HOST: &str = "bing.com";
-
-/// One resolved plugin command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Plugin {
-    /// No plugin: the socket carries raw Shadowsocks.
-    None,
-    /// simple-obfs in HTTP mode.
-    ObfsHttp {
-        host: String,
-        uri: String,
-        method: String,
-    },
-    /// simple-obfs in TLS mode.
-    ObfsTls { host: String },
-    /// `v2ray-plugin` in WebSocket mode.
-    V2rayWs {
-        tls: bool,
-        /// The `Host` header (defaults to the server name).
-        host: String,
-        path: String,
-        /// The TLS server name the handshake presents.
-        sni: String,
-        /// Whether the WebSocket carries mux session frames. On by default:
-        /// the reference server, the reference client and mihomo all run
-        /// their `mux` option on, and a mismatch is the silent
-        /// "connects, then every request fails" case.
-        mux: bool,
-        /// `skip-cert-verify` for the plugin's own TLS layer.
-        skip_cert_verify: bool,
-        /// Extra headers for the handshake request (`headers` in the option
-        /// map, as panels spell it).
-        headers: HashMap<String, String>,
-    },
-    /// ShadowTLS v3 under a Shadowsocks node.
-    #[cfg(feature = "shadowtls")]
-    ShadowTls { host: String, password: String },
-}
+use tracing::debug;
 
 impl Plugin {
-    /// Resolve `plugin` + `plugin-opts` from an outbound's option map.
-    ///
-    /// `server` supplies the defaults that depend on the node (a v2ray-plugin
-    /// WebSocket without an explicit `host` uses it for both the `Host` header
-    /// and the TLS name).
-    pub(crate) fn parse(options: &HashMap<String, Value>, server: &str) -> Result<Self> {
-        let name = options
-            .get("plugin")
-            .map(yaml_value_to_string)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let opts = options.get("plugin-opts");
-        if name.is_empty() {
-            if opts.is_some() {
-                warn!(
-                    "`plugin-opts` is set without a `plugin`; the options are ignored and the \
-                     node is dialled as plain Shadowsocks"
-                );
-            }
-            return Ok(Plugin::None);
-        }
-
-        let opt = |key: &str| -> Option<String> {
-            opts.and_then(|value| value.get(key))
-                .map(yaml_value_to_string)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
-        let flag = |key: &str| -> Option<bool> {
-            opt(key).and_then(|value| match value.to_ascii_lowercase().as_str() {
-                "true" | "1" => Some(true),
-                "false" | "0" => Some(false),
-                _ => None,
-            })
-        };
-
-        match name.as_str() {
-            "obfs" | "simple-obfs" | "obfs-local" => {
-                let mode = opt("mode")
-                    .unwrap_or_else(|| "http".to_string())
-                    .to_ascii_lowercase();
-                match mode.as_str() {
-                    "http" => {
-                        let host = opt("host")
-                            .unwrap_or_else(|| DEFAULT_SIMPLE_OBFS_HTTP_HOST.to_string());
-                        let uri = opt("uri")
-                            .or_else(|| opt("path"))
-                            .unwrap_or_else(|| "/".into());
-                        let method = opt("method").unwrap_or_else(|| "GET".to_string());
-                        crate::protocol::obfs::validate_obfs_host(&host)
-                            .and_then(|()| crate::protocol::obfs::validate_obfs_uri(&uri))
-                            .and_then(|()| crate::protocol::obfs::validate_obfs_method(&method))
-                            .map_err(|e| Error::config(format!("simple-obfs: {e}")))?;
-                        Ok(Plugin::ObfsHttp { host, uri, method })
-                    }
-                    "tls" => {
-                        let host =
-                            opt("host").unwrap_or_else(|| DEFAULT_SIMPLE_OBFS_TLS_HOST.to_string());
-                        crate::protocol::obfs::validate_obfs_host(&host)
-                            .map_err(|e| Error::config(format!("simple-obfs: {e}")))?;
-                        Ok(Plugin::ObfsTls { host })
-                    }
-                    other => Err(Error::config(format!(
-                        "simple-obfs mode `{other}` is not implemented; `http` and `tls` are"
-                    ))),
-                }
-            }
-            "v2ray-plugin" => {
-                let mode = opt("mode")
-                    .unwrap_or_else(|| "websocket".to_string())
-                    .to_ascii_lowercase();
-                if mode != "websocket" {
-                    return Err(Error::config(format!(
-                        "v2ray-plugin mode `{mode}` is not implemented; only `websocket` is \
-                         (its `quic` mode is a different wire)"
-                    )));
-                }
-
-                if flag("v2ray-http-upgrade").unwrap_or(false) {
-                    return Err(Error::config(
-                        "v2ray-plugin `v2ray-http-upgrade` is not implemented; this build \
-                         speaks the classic WebSocket handshake",
-                    ));
-                }
-                let tls = flag("tls").unwrap_or(false);
-                let skip_cert_verify = flag("skip-cert-verify").unwrap_or(false);
-                let host = opt("host")
-                    .map(|host| host.split(':').next().unwrap_or(&host).to_string())
-                    .unwrap_or_else(|| server.to_string());
-                let path = opt("path").unwrap_or_else(|| "/".to_string());
-                if !path.starts_with('/') || crate::common::text::has_line_breaking_byte(&path) {
-                    return Err(Error::config(format!(
-                        "v2ray-plugin path must start with '/' and hold no control byte: {path:?}"
-                    )));
-                }
-                let headers = parse_headers(opts);
-                let sni = opt("sni")
-                    .or_else(|| header_value(&headers, "Host"))
-                    .unwrap_or_else(|| host.clone());
-                let mux = flag("mux").unwrap_or(true);
-                Ok(Plugin::V2rayWs {
-                    tls,
-                    host,
-                    path,
-                    sni,
-                    mux,
-                    skip_cert_verify,
-                    headers,
-                })
-            }
-            "shadow-tls" => {
-                #[cfg(not(feature = "shadowtls"))]
-                {
-                    Err(Error::config(
-                        "the `shadow-tls` plugin needs the `shadowtls` build feature, which \
-                         this build does not carry",
-                    ))
-                }
-                #[cfg(feature = "shadowtls")]
-                {
-                    let host = opt("host").ok_or_else(|| {
-                        Error::config(
-                            "shadow-tls requires `plugin-opts.host`: the handshake impersonates a \
-                             real TLS session, so it has to name the site the server proxies to",
-                        )
-                    })?;
-                    let password = opt("password").ok_or_else(|| {
-                        Error::config("shadow-tls requires `plugin-opts.password`")
-                    })?;
-                    crate::protocol::obfs::validate_obfs_host(&host)
-                        .map_err(|e| Error::config(format!("shadow-tls: {e}")))?;
-                    let version = opt("version").unwrap_or_else(|| "3".to_string());
-                    if version.trim() != "3" {
-                        return Err(Error::config(format!(
-                            "shadow-tls version {version} is not implemented: v1 and v2 sign the \
-                             handshake differently, so speaking v3's rules to them fails like a \
-                             wrong password. Version 3 only."
-                        )));
-                    }
-                    Ok(Plugin::ShadowTls { host, password })
-                }
-            }
-            other => Err(Error::config(format!(
-                "the Shadowsocks plugin `{other}` is not implemented; this build implements \
-                 `obfs` (simple-obfs), `v2ray-plugin` (websocket) and `shadow-tls` (v3)"
-            ))),
-        }
-    }
-
-    /// Whether the plugin can carry UDP datagrams. Only "no plugin" can.
-    pub(crate) fn carries_udp(&self) -> bool {
-        matches!(self, Plugin::None)
-    }
-
     /// Dial `server:port` and apply the plugin's shaping.
     ///
     /// The dial happens here rather than in the caller because ShadowTLS has to
@@ -290,10 +82,9 @@ impl Plugin {
                             message: format!("v2ray-plugin TLS: {e}"),
                             source: None,
                         })?;
-                    connector.connect(tcp, sni).map_err(|e| Error::Tls {
-                        message: format!("v2ray-plugin TLS handshake failed: {e}"),
-                        source: None,
-                    })?
+                    connector
+                        .connect(tcp, sni)
+                        .map_err(crate::engine::tls::handshake_error)?
                 } else {
                     Box::new(tcp)
                 };
@@ -319,9 +110,10 @@ impl Plugin {
 /// A connected, timeout-armed socket for the non-ShadowTLS paths.
 fn dial(server: &str, port: u16, timeout: Duration) -> Result<std::net::TcpStream> {
     let tcp = crate::common::socket::connect_host(server, port, timeout).map_err(|e| {
-        Error::network(format!(
-            "Failed to connect to the Shadowsocks server {server}:{port} for its plugin: {e}"
-        ))
+        Error::network_io(
+            "Failed to connect to the Shadowsocks server for its plugin",
+            e,
+        )
     })?;
     tcp.set_read_timeout(Some(timeout))
         .map_err(|e| Error::network(format!("set read timeout: {e}")))?;
@@ -331,39 +123,14 @@ fn dial(server: &str, port: u16, timeout: Duration) -> Result<std::net::TcpStrea
     Ok(tcp)
 }
 
-/// The `headers` map of a v2ray-plugin profile, both sides stringified.
-///
-/// A malformed map is warned about and ignored rather than refused: the node
-/// still works with the default headers, and the WebSocket layer validates
-/// every entry it is actually handed (token names, no CR/LF).
-fn parse_headers(opts: Option<&Value>) -> HashMap<String, String> {
-    match opts.and_then(|value| value.get("headers")) {
-        None => HashMap::new(),
-        Some(Value::Object(map)) => map
-            .iter()
-            .map(|(name, value)| (name.to_string(), yaml_value_to_string(value)))
-            .filter(|(name, _)| !name.is_empty())
-            .collect(),
-        Some(_) => {
-            warn!("v2ray-plugin `headers` is not a map; it is ignored");
-            HashMap::new()
-        }
-    }
-}
-
-/// The value of `name` in a header map, case-insensitively.
-fn header_value(headers: &HashMap<String, String>, name: &str) -> Option<String> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.clone())
-        .filter(|value| !value.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::config::shadowsocks_options::{
+        DEFAULT_SIMPLE_OBFS_HTTP_HOST, DEFAULT_SIMPLE_OBFS_TLS_HOST,
+    };
     use nextjson::Value;
+    use std::collections::HashMap;
 
     fn options(pairs: &[(&str, Value)]) -> HashMap<String, Value> {
         pairs

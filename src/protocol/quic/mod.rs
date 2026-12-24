@@ -13,7 +13,8 @@
 //!
 //! * TLS 1.3-over-QUIC client handshake (RFC 8446 §4 + RFC 9001 §4):
 //!   ClientHello with `quic_transport_parameters`, key schedule, X.509 chain
-//!   validation (or `skip_cert_verify`), Finished.
+//!   validation (or `skip_cert_verify`), optional ShadowQUIC JLS hello
+//!   authentication, Finished.
 //! * QUIC v1 transport (RFC 9000 + RFC 9002): packet-number spaces, ACK /
 //!   loss detection (PTO + time threshold), NewReno congestion control,
 //!   flow control (`MAX_DATA` / `MAX_STREAM_DATA` / `MAX_STREAMS`), stream
@@ -47,6 +48,13 @@ pub use error::{QuicError, Result};
 pub use obfs::{PacketObfs, Salamander, XPlus};
 pub use stream::{QuicRecvStream, QuicSendStream, QuicStreamPair};
 
+/// Alternative peer authentication for JLS. Both inputs include the TLS handshake
+/// header. A failed ServerHello check terminates the handshake unconditionally.
+pub(crate) trait HelloAuth: Send + Sync {
+    fn client_random(&self, hello: &[u8]) -> Result<[u8; 32]>;
+    fn verify_server_hello(&self, hello: &[u8]) -> Result<()>;
+}
+
 /// QUIC version 1 (RFC 9000).
 pub(crate) const QUIC_VERSION: u32 = 0x0000_0001;
 /// Default initial congestion window (10 × 1200, RFC 9002 §7.2).
@@ -55,5 +63,8 @@ pub(crate) const INITIAL_CWND: u64 = 10 * 1200;
 pub(crate) const MIN_CWND: u64 = 2 * 1200;
 /// Default maximum datagram size we send.
 pub(crate) const MAX_UDP_PAYLOAD: u64 = 1200;
+/// The peer can negotiate a smaller RFC 9221 frame limit.
+pub(crate) const MAX_DATAGRAM_PAYLOAD: usize =
+    (MAX_UDP_PAYLOAD - transport::DATAGRAM_OVERHEAD) as usize;
 /// Hard cap for a single received datagram / packet (64 KiB + slack).
 pub(crate) const MAX_PACKET: usize = 65_527 + 64;

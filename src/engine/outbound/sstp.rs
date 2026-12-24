@@ -2,15 +2,15 @@
 //! (LCP + PAP / MS-CHAPv2 / EAP-MSCHAPv2 + IPCP), and the shared in-process
 //! IP stack for TCP/UDP relay.
 
-use super::ip_stack::IpLink;
+use super::ip_stack::{IpLink, ipv4_destination as destination, ipv4_hop, valid_ipv4};
 
 use super::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::common::cancel::CancellationToken;
 use crate::common::driver_wake::transient;
 use crate::common::socket::resolve_host;
-use crate::common::stream::BoxStream;
+use crate::common::stream::handshake::{Handshake, interrupt};
+use crate::common::stream::{BoxStream, PrefixedStream};
 use crate::engine::config::OutboundConfig;
-use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
 use crate::protocol::sstp::message_type;
 use crate::protocol::sstp::ppp::{self as ppp_mod, PppAuth, PppClient, PppFrame};
@@ -21,7 +21,6 @@ use crate::protocol::sstp::{
 use crate::protocol::tls::{ClientConfig, TlsConnector};
 use courierust::courierust_net::outbound::generation;
 use parking_lot::Mutex;
-use smoltcp::wire::IpAddress;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -40,7 +39,7 @@ pub struct SstpOutbound {
     password: String,
     auth: PppAuth,
     roots: Vec<Vec<u8>>,
-    local_address: Option<IpAddr>,
+    local_address: Option<std::net::Ipv4Addr>,
     mtu: usize,
     link: Mutex<Option<Arc<Link>>>,
 }
@@ -57,10 +56,18 @@ impl std::ops::Deref for Link {
 }
 
 fn remaining(deadline: Instant) -> Result<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| Error::network("SSTP connection timed out"))
+    crate::common::stream::handshake::left(deadline).map_err(Error::from)
+}
+
+fn check_setup(cancel: &CancellationToken, network: u64) -> Result<()> {
+    if cancel.is_cancelled() || network != generation() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "SSTP connection cancelled",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn option<'a>(config: &'a OutboundConfig, names: &[&str]) -> Option<&'a str> {
@@ -113,7 +120,11 @@ fn random_guid() -> String {
     )
 }
 
-fn http_upgrade(stream: &mut BoxStream, host: &str, deadline: Instant) -> Result<()> {
+fn http_upgrade(mut stream: BoxStream, host: &str, deadline: Instant) -> Result<BoxStream> {
+    let mut io = Handshake {
+        io: &mut *stream,
+        end: deadline,
+    };
     let request = format!(
         "SSTP_DUPLEX_POST /sra_{{BA195980-CD49-458b-9E23-C84EE0ADCD75}}/ HTTP/1.1\r\n\
          Host: {host}\r\n\
@@ -121,48 +132,55 @@ fn http_upgrade(stream: &mut BoxStream, host: &str, deadline: Instant) -> Result
          SSTPCORRELATIONID: {{{}}}\r\n\r\n",
         random_guid()
     );
-    stream
-        .write_all(request.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| Error::network(format!("SSTP HTTP request failed: {e}")))?;
-    let mut head = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        let left = remaining(deadline)?;
+    io.write_all(request.as_bytes())?;
+    io.flush()?;
+    let prefix = super::http::read_head(&mut io, deadline, |status, _| {
+        if status != 200 {
+            return Err(super::http::connect_failure(
+                status,
+                format!("SSTP HTTP upgrade refused with status {status}"),
+            ));
+        }
+        Ok(())
+    })?;
+    stream.set_read_timeout(Some(remaining(deadline)?.min(Duration::from_secs(1))))?;
+    stream.set_write_timeout(Some(remaining(deadline)?.min(Duration::from_secs(15))))?;
+    Ok(if prefix.is_empty() {
         stream
-            .set_read_timeout(Some(left.min(Duration::from_secs(5))))
-            .map_err(|e| Error::network(format!("SSTP HTTP timeout: {e}")))?;
-        match std::io::Read::read(stream, &mut byte) {
-            Ok(1) => head.push(byte[0]),
-            Ok(_) => return Err(Error::network("SSTP server closed during HTTP upgrade")),
-            Err(e) if transient(&e) => {
-                if remaining(deadline).is_err() {
-                    return Err(Error::network("SSTP HTTP upgrade timed out"));
-                }
-            }
-            Err(e) => return Err(Error::network(format!("SSTP HTTP response failed: {e}"))),
-        }
-        if head.len() > 64 * 1024 {
-            return Err(Error::protocol("SSTP HTTP response head is too large"));
-        }
-    }
-    let text = String::from_utf8_lossy(&head);
-    let status = text.lines().next().unwrap_or("");
-    let mut parts = status.split_whitespace();
-    let _version = parts.next();
-    let code = parts.next().unwrap_or("");
-    if code != "200" {
-        return Err(Error::network(format!(
-            "SSTP server rejected HTTP upgrade: {}",
-            status.trim()
-        )));
-    }
-    Ok(())
+    } else {
+        Box::new(PrefixedStream::new(prefix, stream))
+    })
 }
 
 impl SstpOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
         crate::engine::config::validate_node_options(&config, &config.tag)?;
+        for names in [
+            &["auth", "auth-method", "method"][..],
+            &["sni", "server-name", "servername"],
+            &["username", "user"],
+            &["local-address", "localAddress", "ip"],
+            &[
+                "ca-cert",
+                "ca",
+                "server-ca",
+                "server-cert",
+                "root-ca",
+                "ca-certificate",
+            ],
+        ] {
+            if names
+                .iter()
+                .filter(|name| config.options.contains_key(**name))
+                .nth(1)
+                .is_some()
+            {
+                return Err(Error::config(format!(
+                    "Conflicting SSTP {} options",
+                    names[0]
+                )));
+            }
+        }
         let server = config
             .server
             .clone()
@@ -201,6 +219,8 @@ impl SstpOutbound {
                 )));
             }
         };
+        auth.validate_credentials(&username, &password)
+            .map_err(|_| Error::config("SSTP PPP credential too long"))?;
         let roots = match option(
             &config,
             &[
@@ -215,30 +235,34 @@ impl SstpOutbound {
             Some(value) => read_roots(value)?,
             None => Vec::new(),
         };
-        let sni = option(&config, &["sni", "server-name", "servername"])
-            .unwrap_or(&server)
-            .to_string();
+        let sni = option(&config, &["sni", "server-name", "servername"]).unwrap_or(&server);
+        let sni = sni.strip_suffix('.').unwrap_or(sni);
+        let sni = match sni.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(literal) if literal.parse::<std::net::Ipv6Addr>().is_ok() => literal,
+            _ if sni.parse::<IpAddr>().is_ok() || crate::common::domain::is_hostname(sni) => sni,
+            _ => return Err(Error::config("Invalid SSTP TLS server name")),
+        }
+        .to_owned();
         let local_address = option(&config, &["local-address", "localAddress", "ip"])
             .map(|value| {
-                value
-                    .split('/')
-                    .next()
-                    .unwrap_or_default()
-                    .parse::<IpAddr>()
-                    .map_err(|_| Error::config("Invalid SSTP local address"))
+                let addr = match value.split_once('/') {
+                    Some((ip, bits)) if bits.parse::<u8>().is_ok_and(|n| n <= 32) => ip,
+                    Some(_) => return Err(Error::config("Invalid SSTP IPv4 prefix length")),
+                    None => value,
+                };
+                addr.parse::<std::net::Ipv4Addr>()
+                    .ok()
+                    .filter(|ip| valid_ipv4(*ip))
+                    .ok_or_else(|| Error::config("SSTP local address must be unicast IPv4"))
             })
             .transpose()?;
-        let mtu = option(&config, &["mtu"])
-            .and_then(|value| value.parse::<usize>().ok())
-            .or_else(|| {
-                config
-                    .options
-                    .get("mtu")
-                    .and_then(nextjson::Value::as_u64)
-                    .map(|v| v as usize)
-            })
+        let mtu = config
+            .options
+            .get("mtu")
+            .and_then(nextjson::Value::as_u64)
             .unwrap_or(1400);
-        if !(576..=65472).contains(&mtu) {
+        // The 12-bit SSTP length includes both the SSTP and PPP headers.
+        if !(576..=(sstp::MAX_PACKET_LEN - 8) as u64).contains(&mtu) {
             return Err(Error::config("Invalid SSTP MTU"));
         }
         Ok(Self {
@@ -251,26 +275,9 @@ impl SstpOutbound {
             auth,
             roots,
             local_address,
-            mtu,
+            mtu: mtu as usize,
             link: Mutex::new(None),
         })
-    }
-
-    pub(super) fn destination(&self, target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {
-        let local = self.local_address;
-        let valid = |addr: &SocketAddr| {
-            addr.port() != 0
-                && IpAddress::from(addr.ip()).is_unicast()
-                && !addr.ip().is_loopback()
-                && local.is_none_or(|l| l.is_ipv4() == addr.is_ipv4())
-        };
-        match target {
-            TargetAddr::Ip(addr) => Some(*addr).filter(valid),
-            TargetAddr::Domain(host, port) => resolve_host(host, *port, remaining(deadline)?)?
-                .into_iter()
-                .find(valid),
-        }
-        .ok_or_else(|| Error::network("SSTP target has no compatible unicast address"))
     }
 
     pub(super) fn connected(
@@ -278,10 +285,9 @@ impl SstpOutbound {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<Arc<Link>> {
+        let network = generation();
         let mut current = loop {
-            if cancel.is_cancelled() {
-                return Err(Error::network("SSTP connection cancelled"));
-            }
+            check_setup(cancel, network)?;
             if let Some(guard) = self
                 .link
                 .try_lock_for(remaining(deadline)?.min(Duration::from_millis(100)))
@@ -289,27 +295,30 @@ impl SstpOutbound {
                 break guard;
             }
         };
+        check_setup(cancel, network)?;
         if let Some(link) = current.as_ref().filter(|link| link.reusable()) {
             return Ok(link.clone());
         }
         if let Some(old) = current.take() {
             old.stop();
         }
-        let network = generation();
         let endpoints = resolve_host(&self.server, self.port, remaining(deadline)?)?;
         let mut failure = Error::network("SSTP endpoint unavailable");
         for (index, endpoint) in endpoints.iter().enumerate() {
-            if cancel.is_cancelled() || network != generation() {
-                return Err(Error::network("SSTP connection cancelled"));
-            }
+            check_setup(cancel, network)?;
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
             let share = left / (endpoints.len() - index) as u32;
-            match self.establish(*endpoint, Instant::now() + share, cancel, network) {
+            let attempt_end = deadline.min(Instant::now() + share);
+            let result = self.establish(*endpoint, attempt_end, cancel, network);
+            check_setup(cancel, network)?;
+            match result {
                 Ok((stream, assigned, ppp)) => {
-                    let link = Arc::new(Link::new(assigned, self.mtu, network));
-                    let mtu = self.mtu;
+                    remaining(attempt_end)?;
+                    let mtu = self.mtu.min(usize::from(ppp.transmit_mru()));
+                    let receive_mru = usize::from(ppp.receive_mru());
+                    let link = Arc::new(Link::new(assigned, mtu, network));
                     let worker = link.clone();
                     std::thread::Builder::new()
                         .name("corduit-sstp".into())
@@ -322,14 +331,19 @@ impl SstpOutbound {
                                 }
                             }
                             let guard = Guard(worker);
-                            if let Err(err) = guard.0.drive(stream, ppp, mtu) {
+                            if let Err(err) = guard.0.drive(stream, ppp, receive_mru) {
                                 tracing::debug!(%err, "SSTP driver stopped");
                             }
                         })?;
                     *current = Some(link.clone());
                     return Ok(link);
                 }
-                Err(err) => failure = err,
+                Err(err) if err.denied() => return Err(err),
+                Err(_) if Instant::now() >= attempt_end => {
+                    failure = std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+                }
+                Err(err) if err.retryable_dial() => failure = err,
+                Err(err) => return Err(err),
             }
         }
         Err(failure)
@@ -341,39 +355,46 @@ impl SstpOutbound {
         deadline: Instant,
         cancel: &CancellationToken,
         network: u64,
-    ) -> Result<(BoxStream, IpAddr, PppClient)> {
+    ) -> Result<(SstpStream<BoxStream>, IpAddr, PppClient)> {
         let tcp = crate::common::socket::connect(
             &server,
             remaining(deadline)?.min(Duration::from_secs(15)),
         )?;
-        tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
-        tcp.set_write_timeout(Some(Duration::from_secs(15)))?;
+        let _guard = interrupt(&tcp, deadline, cancel)?;
+        super::tcp::check_cancelled(cancel)?;
+        let timeout = remaining(deadline)?.min(Duration::from_secs(15));
+        tcp.set_read_timeout(Some(timeout))?;
+        tcp.set_write_timeout(Some(timeout))?;
         let connector = TlsConnector::new(ClientConfig {
             server_name: Some(self.sni.clone()),
             alpn: Vec::new(),
             skip_cert_verify: false,
             enable_sni: true,
         })
-        .map_err(|e| Error::network(format!("SSTP TLS setup failed: {e}")))?;
+        .map_err(crate::engine::tls::handshake_error)?;
         let (stream, peer_cert) = connector
             .connect_capture(tcp, &self.sni, &self.roots)
-            .map_err(|e| Error::network(format!("SSTP TLS handshake failed: {e}")))?;
-        let peer_cert =
-            peer_cert.ok_or_else(|| Error::network("SSTP server presented no certificate"))?;
-        let mut stream = stream;
-        http_upgrade(&mut stream, &self.sni, deadline)?;
+            .map_err(crate::engine::tls::handshake_error)?;
+        let peer_cert = peer_cert.ok_or_else(|| Error::Tls {
+            message: "SSTP server presented no certificate".into(),
+            source: None,
+        })?;
+        let host = if self.sni.contains(':') {
+            format!("[{}]", self.sni)
+        } else {
+            self.sni.clone()
+        };
+        let stream = http_upgrade(stream, &host, deadline)?;
         let mut sstp = SstpStream::new(stream);
         sstp.inner_mut()
             .write_all(&call_connect_request())
             .and_then(|()| sstp.inner_mut().flush())
-            .map_err(|e| Error::network(format!("SSTP connect request failed: {e}")))?;
+            .map_err(|e| Error::network_io("SSTP connect request failed", e))?;
         let mut ack: Option<sstp::ConnectAck> = None;
         let mut ppp: Option<PppClient> = None;
         let mut last_send = Instant::now();
         loop {
-            if cancel.is_cancelled() || network != generation() {
-                return Err(Error::network("SSTP connection cancelled"));
-            }
+            check_setup(cancel, network)?;
             if Instant::now() >= deadline {
                 return Err(Error::network("SSTP handshake timed out"));
             }
@@ -384,7 +405,7 @@ impl SstpOutbound {
                 if !pending.is_empty() {
                     for frame in &pending {
                         sstp.write_data(&frame.encode())
-                            .map_err(|e| Error::network(format!("SSTP resend failed: {e}")))?;
+                            .map_err(|e| Error::network_io("SSTP resend failed", e))?;
                     }
                     last_send = Instant::now();
                 }
@@ -393,7 +414,7 @@ impl SstpOutbound {
                 Ok(frame) => frame,
                 Err(err) if transient(&err) => continue,
                 Err(err) => {
-                    return Err(Error::network(format!("SSTP handshake read failed: {err}")));
+                    return Err(Error::network_io("SSTP handshake read failed", err));
                 }
             };
             if frame.control {
@@ -406,17 +427,21 @@ impl SstpOutbound {
                         }
                         let parsed = parse_connect_ack(&frame)
                             .map_err(|e| Error::protocol(format!("SSTP ACK: {e}")))?;
-                        let (client, initial) = PppClient::new(
+                        let (mut client, initial) = PppClient::new(
                             self.auth,
                             &self.username,
                             &self.password,
                             self.mtu as u16,
                         )
                         .map_err(|e| Error::protocol(format!("SSTP PPP entropy: {e}")))?;
+                        if let Some(address) = self.local_address {
+                            client
+                                .request_ipv4(address)
+                                .map_err(|_| Error::config("Invalid SSTP local address"))?;
+                        }
                         for ppp_frame in &initial {
-                            sstp.write_data(&ppp_frame.encode()).map_err(|e| {
-                                Error::network(format!("SSTP LCP request failed: {e}"))
-                            })?;
+                            sstp.write_data(&ppp_frame.encode())
+                                .map_err(|e| Error::network_io("SSTP LCP request failed", e))?;
                         }
                         // Sending the connect request counts as activity; the
                         // LCP retransmit timer starts now.
@@ -424,11 +449,12 @@ impl SstpOutbound {
                         ack = Some(parsed);
                         ppp = Some(client);
                     }
-                    msg::CALL_CONNECT_NAK | msg::CALL_ABORT => {
-                        return Err(Error::network(format!(
-                            "SSTP server rejected connection (message {:#06x})",
-                            message.msg_type
-                        )));
+                    msg::CALL_CONNECT_NAK | msg::CALL_ABORT | msg::CALL_DISCONNECT => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "SSTP server refused the connection",
+                        )
+                        .into());
                     }
                     msg::ECHO_REQUEST => {
                         let _ = sstp.write_control(&ControlMessage {
@@ -439,23 +465,20 @@ impl SstpOutbound {
                     _ => {}
                 }
             } else if let (Some(ack), Some(ppp_state)) = (ack.as_ref(), ppp.as_mut()) {
-                let ppp_frame = PppFrame::decode(&frame.payload)
+                let ppp_frame = PppFrame::decode_owned(frame.payload)
                     .map_err(|e| Error::protocol(format!("SSTP PPP frame: {e}")))?;
                 let out = ppp_state
                     .on_frame(&ppp_frame)
                     .map_err(|e| Error::protocol(format!("SSTP PPP negotiation: {e}")))?;
+                if ppp_state.failed() {
+                    return Err(Error::auth("SSTP PPP authentication failed"));
+                }
                 for send in &out.frames {
                     sstp.write_data(&send.encode())
-                        .map_err(|e| Error::network(format!("SSTP PPP send failed: {e}")))?;
+                        .map_err(|e| Error::network_io("SSTP PPP send failed", e))?;
                 }
                 if !out.frames.is_empty() {
                     last_send = Instant::now();
-                }
-                if ppp_state.failed() {
-                    return Err(Error::Auth {
-                        message: "SSTP PPP authentication failed".into(),
-                        username: Some(self.username.clone()),
-                    });
                 }
                 if out.established {
                     let hash_protocol = select_hash_protocol(ack.hash_mask)
@@ -468,18 +491,17 @@ impl SstpOutbound {
                     sstp.inner_mut()
                         .write_all(&connected)
                         .and_then(|()| sstp.inner_mut().flush())
-                        .map_err(|e| Error::network(format!("SSTP call connected failed: {e}")))?;
+                        .map_err(|e| Error::network_io("SSTP call connected failed", e))?;
                     let assigned = out
                         .assigned_ip
                         .map(IpAddr::V4)
-                        .or(self.local_address)
                         .ok_or_else(|| Error::network("SSTP server assigned no IPv4 address"))?;
-                    let stream = sstp.into_inner();
-                    stream
-                        .set_read_timeout(Some(READ_POLL))
-                        .map_err(|e| Error::network(format!("SSTP timeout setup: {e}")))?;
+                    sstp.inner_mut().set_read_timeout(Some(READ_POLL))?;
+                    sstp.inner_mut()
+                        .set_write_timeout(Some(Duration::from_secs(15)))?;
                     let ppp = ppp.take().unwrap();
-                    return Ok((stream, assigned, ppp));
+                    // Keep partial or coalesced frames read with the last IPCP ACK.
+                    return Ok((sstp, assigned, ppp));
                 }
             }
         }
@@ -497,8 +519,7 @@ impl Link {
         self.active()
     }
 
-    pub(super) fn drive(&self, stream: BoxStream, mut ppp: PppClient, mtu: usize) -> Result<()> {
-        let mut sstp = SstpStream::new(stream);
+    fn drive(&self, mut sstp: SstpStream<BoxStream>, mut ppp: PppClient, mtu: usize) -> Result<()> {
         let mut incoming: Vec<Vec<u8>> = Vec::new();
         while self.active() {
             let (mut packets, deliveries) = {
@@ -516,13 +537,8 @@ impl Link {
                 if !self.active() {
                     return Ok(());
                 }
-                let frame = if packet.first().map(|b| b >> 4) == Some(6) {
-                    ppp_mod::ipv6_frame(packet)
-                } else {
-                    ppp_mod::ipv4_frame(packet)
-                };
-                sstp.write_data(&frame.encode())
-                    .map_err(|e| Error::network(format!("SSTP send failed: {e}")))?;
+                sstp.write_ipv4(packet)
+                    .map_err(|e| Error::network_io("SSTP send failed", e))?;
             }
             for reply in deliveries {
                 reply.deliver();
@@ -556,26 +572,24 @@ impl Link {
                 }
                 continue;
             }
-            let ppp_frame = match PppFrame::decode(&frame.payload) {
+            let ppp_frame = match PppFrame::decode_owned(frame.payload) {
                 Ok(frame) => frame,
                 Err(_) => continue,
             };
-            if ppp_frame.protocol == ppp_mod::protocol::IPV4
-                || ppp_frame.protocol == ppp_mod::protocol::IPV6
-            {
-                if ppp_frame.payload.len() <= mtu {
+            if ppp_frame.protocol == ppp_mod::protocol::IPV4 {
+                if ppp_frame.payload.len() <= mtu
+                    && ppp_frame.payload.first().is_some_and(|b| b >> 4 == 4)
+                {
                     incoming.push(ppp_frame.payload);
                 }
                 continue;
             }
             if let Ok(out) = ppp.on_frame(&ppp_frame) {
                 for send in &out.frames {
-                    let _ = sstp.write_data(&send.encode());
+                    sstp.write_data(&send.encode())?;
                 }
-                for data in out.data {
-                    if data.len() <= mtu {
-                        incoming.push(data);
-                    }
+                if ppp.failed() {
+                    break;
                 }
             }
         }
@@ -591,7 +605,41 @@ impl Drop for SstpOutbound {
     }
 }
 
+impl super::RelayEntry for SstpOutbound {
+    fn returns_ip_channel(&self) -> bool {
+        true
+    }
+
+    fn accepts_next_hop(&self, next: &TargetAddr) -> bool {
+        ipv4_hop(next)
+    }
+
+    fn dial_entry(
+        &self,
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        super::tcp::check_cancelled(cancel)?;
+        let deadline = end.min(Instant::now() + SETUP);
+        remaining(deadline)?;
+        let remote = destination(target, deadline)?;
+        let link = self.connected(deadline, cancel)?;
+        let channel = link.tcp(remote, deadline, cancel, None)?;
+        channel.cancel_on(cancel);
+        Ok(Box::new(channel))
+    }
+}
+
 impl OutboundProxy for SstpOutbound {
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        Some(super::TcpHop::Entry(self))
+    }
+
+    fn tcp_dialer(&self) -> Option<&dyn super::TcpDialer> {
+        Some(self)
+    }
+
     fn connect(&self) -> Result<()> {
         self.connected(Instant::now() + SETUP, &CancellationToken::new())
             .map(drop)
@@ -612,13 +660,17 @@ impl OutboundProxy for SstpOutbound {
         Some((self.server.clone(), self.port))
     }
 
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
+    }
+
     fn supports_udp(&self) -> bool {
         true
     }
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
         let deadline = Instant::now() + SETUP;
-        let remote = self.destination(target, deadline)?;
+        let remote = destination(target, deadline)?;
         let link = self.connected(deadline, &CancellationToken::new())?;
         link.exchange(remote, data)
     }
@@ -626,39 +678,18 @@ impl OutboundProxy for SstpOutbound {
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
         let deadline = Instant::now() + SETUP;
         let link = self.connected(deadline, &CancellationToken::new())?;
-        link.submit(target, data, sink, || self.destination(target, deadline))
+        link.submit(target, data, sink, || destination(target, deadline))
     }
 
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
         let deadline = Instant::now() + probe.remaining()?;
         let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
-        let remote = self.destination(&target, deadline)?;
+        let remote = destination(&target, deadline)?;
         let token = CancellationToken::new();
         let link = self.connected(deadline, &token)?;
         let stream = link.tcp(remote, deadline, &token, Some(deadline))?;
         probe.finish_stream(Box::new(stream))
-    }
-
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
-    }
-
-    fn relay_tcp_with_connection(
-        &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<Arc<TrackedConnection>>,
-    ) -> Result<()> {
-        let deadline = Instant::now() + SETUP;
-        let token = cancellation_for(connection.as_ref());
-        let peer = self.destination(&target, deadline)?;
-        let link = self.connected(deadline, &token)?;
-        let stream = link.tcp(peer, deadline, &token, None)?;
-        if let Some(tracked) = &connection {
-            tracked.set_destination_ip(Some(peer.ip().to_string()));
-        }
-        relay_streams!(inbound, stream, connection)
     }
 }
 
@@ -675,6 +706,176 @@ mod tests {
     };
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn fixture(port: u16) -> SstpOutbound {
+        let mut config: OutboundConfig = nextjson::from_str(r#"{"type":"sstp","tag":"vpn","server":"127.0.0.1","sni":"localhost","auth":"pap","username":"u","password":"p"}"#).unwrap();
+        config.port = Some(port);
+        let mut out = SstpOutbound::new(config).unwrap();
+        out.roots
+            .push(crate::engine::outbound::test_tls::CERT.to_vec());
+        out
+    }
+
+    fn accept_before(listener: &TcpListener, end: Instant) -> Arc<std::net::TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(remaining(end).unwrap()))
+                        .unwrap();
+                    socket
+                        .set_write_timeout(Some(remaining(end).unwrap()))
+                        .unwrap();
+                    return Arc::new(socket);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => panic!("SSTP test did not connect: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sstp_stalled_handshake_releases_the_link_lock_on_cancel_or_expiry() {
+        for interrupt in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let out = fixture(listener.local_addr().unwrap().port());
+            let token = CancellationToken::new();
+            std::thread::scope(|scope| {
+                let now = Instant::now();
+                let end = now
+                    + if interrupt {
+                        SETUP
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (out, token) = (&out, &token);
+                scope.spawn(move || tx.send(out.connected(end, token).err().unwrap()).unwrap());
+                let _stalled = accept_before(&listener, now + Duration::from_secs(3));
+                if interrupt {
+                    token.cancel();
+                }
+                let err = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                if interrupt {
+                    assert!(!err.retryable_dial());
+                    assert_eq!(
+                        err.io_cause().unwrap().kind(),
+                        std::io::ErrorKind::NotConnected
+                    );
+                } else {
+                    assert!(err.retryable_dial(), "{err}");
+                }
+                assert!(out.link.try_lock().unwrap().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn sstp_retries_a_gateway_failure_then_stops_at_a_pap_refusal() {
+        use crate::common::socket::{DialContext, HostResolver};
+        use crate::engine::outbound::test_tls;
+        use std::io::Read;
+        struct Hosts([SocketAddr; 3]);
+        impl HostResolver for Hosts {
+            fn resolve(&self, name: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> {
+                assert_eq!(name, "vpn.invalid");
+                Ok(self.0.to_vec())
+            }
+        }
+        let peers: [TcpListener; 3] =
+            std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let dial = DialContext::new(
+            Some(Arc::new(Hosts(
+                peers.each_ref().map(|p| p.local_addr().unwrap()),
+            ))),
+            false,
+        );
+        let mut out = fixture(443);
+        out.server = "vpn.invalid".into();
+        let end = Instant::now() + Duration::from_secs(12);
+        std::thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| dial.scope(|| out.connected(end, &CancellationToken::new())));
+            for (i, peer) in peers[..2].iter().enumerate() {
+                let socket = accept_before(peer, end);
+                let tls = test_tls::acceptor(b"")
+                    .accept(socket.clone(), socket.clone())
+                    .unwrap();
+                let mut stream = crate::protocol::tls::TlsStream::new(tls, socket);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() < 1024);
+                }
+                if i == 0 {
+                    stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                        .unwrap();
+                    stream.flush().unwrap();
+                    continue;
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                stream.flush().unwrap();
+                let mut wire = SstpStream::new(stream);
+                assert_eq!(
+                    encode_frame(&wire.read_frame().unwrap()).unwrap(),
+                    call_connect_request()
+                );
+                let mut value = vec![0; 36];
+                value[3] = sstp::HASH_PROTOCOL_SHA256;
+                wire.write_control(&ControlMessage {
+                    msg_type: smsg::CALL_CONNECT_ACK,
+                    attributes: vec![Attribute {
+                        id: attribute_id::CRYPTO_BINDING_REQ,
+                        value,
+                    }],
+                })
+                .unwrap();
+                let mut lcp = PppFrame::decode(&wire.read_frame().unwrap().payload).unwrap();
+                assert_eq!(lcp.protocol, ppp_proto::LCP);
+                lcp.payload[0] = ppp_code::CONFIGURE_ACK;
+                wire.write_data(&lcp.encode()).unwrap();
+                wire.write_data(
+                    &PppFrame::new(
+                        ppp_proto::LCP,
+                        ctrl(ppp_code::CONFIGURE_REQUEST, 1, &[3, 4, 0xc0, 0x23]),
+                    )
+                    .encode(),
+                )
+                .unwrap();
+                assert_eq!(
+                    PppFrame::decode(&wire.read_frame().unwrap().payload)
+                        .unwrap()
+                        .protocol,
+                    ppp_proto::LCP
+                );
+                let pap = PppFrame::decode(&wire.read_frame().unwrap().payload).unwrap();
+                assert_eq!(pap.protocol, ppp_proto::PAP);
+                wire.write_data(
+                    &PppFrame::new(ppp_proto::PAP, ctrl(3, pap.payload[1], b"\x07private"))
+                        .encode(),
+                )
+                .unwrap();
+            }
+            let error = worker.join().unwrap().err().unwrap();
+            assert!(
+                matches!(error, Error::Auth { username: None, .. }),
+                "{error}"
+            );
+            assert!(!error.to_string().contains("private"));
+            peers[2].set_nonblocking(true).unwrap();
+            assert_eq!(
+                peers[2].accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        });
+    }
 
     fn checksum(data: &[u8]) -> u16 {
         let mut sum = 0u32;
@@ -788,6 +989,35 @@ mod tests {
     }
 
     #[test]
+    fn sstp_checks_authority_credentials_mtu_and_relay_addresses_before_dial() {
+        use crate::engine::outbound::RelayEntry;
+        let config: OutboundConfig = nextjson::from_str(r#"{"type":"sstp","tag":"vpn","server":"vpn.invalid","port":443,"auth":"pap","username":"u","password":"p","mtu":4087}"#).unwrap();
+        for (key, value) in [
+            ("mtu", nextjson::Value::from(4088u64)),
+            ("mtu", nextjson::Value::from((1u64 << 32) + 1400)),
+            ("password", "x".repeat(256).into()),
+            ("auth-method", "mschapv2".into()),
+            ("local-address", "10.0.0.1/33".into()),
+            ("sni", "invalid\r\nHost: other".into()),
+        ] {
+            let mut bad = config.clone();
+            bad.options.insert(key.into(), value);
+            assert!(SstpOutbound::new(bad).is_err(), "{key}");
+        }
+        let out = SstpOutbound::new(config).unwrap();
+        assert!(out.accepts_next_hop(&TargetAddr::Ip("10.1.0.2:443".parse().unwrap())));
+        assert!(!out.accepts_next_hop(&TargetAddr::Domain("exit.invalid".into(), 443)));
+        for addr in [
+            "[2001:db8::2]:443",
+            "127.0.0.1:443",
+            "224.0.0.1:443",
+            "10.0.0.2:0",
+        ] {
+            assert!(!out.accepts_next_hop(&TargetAddr::Ip(addr.parse().unwrap())));
+        }
+    }
+
+    #[test]
     fn sstp_outbound_pap_data_path_over_tls() {
         let (ca, _key) = CertificateAuthority::generate_with_key("SSTP Test CA").unwrap();
         let cert = ca
@@ -832,7 +1062,7 @@ mod tests {
                 assert!(String::from_utf8_lossy(&head).starts_with("SSTP_DUPLEX_POST "));
                 std::io::Write::write_all(
                     &mut tls_stream,
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n",
+                    b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n",
                 )
                 .unwrap();
                 std::io::Write::flush(&mut tls_stream).unwrap();
@@ -844,6 +1074,7 @@ mod tests {
                 let mut sent_lcp_req = false;
                 let mut sent_ipcp_req = false;
                 let mut sent_nak = false;
+                let mut echo_received = false;
                 let mut sample_message: Vec<u8> = Vec::new();
                 loop {
                     if stop_thread.load(Ordering::Acquire) {
@@ -859,6 +1090,7 @@ mod tests {
                             break;
                         };
                         match message.msg_type {
+                            smsg::ECHO_RESPONSE => echo_received = true,
                             smsg::CALL_CONNECT_REQUEST => {
                                 let mut value = vec![0, 0, 0, 0x03];
                                 value.extend_from_slice(&nonce);
@@ -905,7 +1137,11 @@ mod tests {
                                     sstp.write_data(
                                         &PppFrame::new(
                                             ppp_proto::LCP,
-                                            ctrl(ppp_code::CONFIGURE_REQUEST, 1, &[]),
+                                            ctrl(
+                                                ppp_code::CONFIGURE_REQUEST,
+                                                1,
+                                                &[3, 4, 0xc0, 0x23],
+                                            ),
                                         )
                                         .encode(),
                                     )
@@ -949,12 +1185,8 @@ mod tests {
                                     .unwrap();
                                     if !sent_ipcp_req {
                                         sent_ipcp_req = true;
-                                        let mut opts =
+                                        let opts =
                                             option_bytes(ipcp_option::IP_ADDRESS, &[10, 0, 0, 1]);
-                                        opts.extend_from_slice(&option_bytes(
-                                            ipcp_option::PRIMARY_DNS,
-                                            &[10, 0, 0, 1],
-                                        ));
                                         sstp.write_data(
                                             &PppFrame::new(
                                                 ppp_proto::IPCP,
@@ -965,14 +1197,18 @@ mod tests {
                                         .unwrap();
                                     }
                                 } else {
-                                    sstp.write_data(
-                                        &PppFrame::new(
+                                    let mut batch = encode_frame(&sstp::Frame {
+                                        control: false,
+                                        payload: PppFrame::new(
                                             ppp_proto::IPCP,
                                             ctrl(ppp_code::CONFIGURE_ACK, id, &data),
                                         )
                                         .encode(),
-                                    )
+                                    })
                                     .unwrap();
+                                    batch.extend(sstp::simple_control(smsg::ECHO_REQUEST).unwrap());
+                                    sstp.inner_mut().write_all(&batch).unwrap();
+                                    sstp.inner_mut().flush().unwrap();
                                     if !sent_ipcp_req {
                                         sent_ipcp_req = true;
                                         let opts =
@@ -1006,6 +1242,10 @@ mod tests {
                     }
                 }
                 if sample_message == b"ping" {
+                    assert!(
+                        echo_received,
+                        "lost the frame coalesced with the last IPCP ACK"
+                    );
                     break;
                 }
             }
@@ -1033,7 +1273,7 @@ mod tests {
         assert_eq!(reply, b"pong");
         outbound.disconnect().unwrap();
         stop.store(true, Ordering::Release);
-        let _ = server.join();
+        server.join().unwrap();
     }
 
     #[test]

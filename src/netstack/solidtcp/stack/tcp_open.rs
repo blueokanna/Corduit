@@ -18,6 +18,7 @@ pub(super) struct Job {
     pub conn: Arc<RwLock<TcpConnection>>,
     pub domain: Option<String>,
     pub observed: Option<String>,
+    pub dscp: u8,
     pub recover: bool,
     pub started: Instant,
     pub slot: ProxySlot,
@@ -109,6 +110,7 @@ impl Jobs {
                 conn,
                 domain,
                 observed,
+                dscp,
                 recover,
                 started,
                 slot,
@@ -140,6 +142,7 @@ impl Jobs {
                     key,
                     domain,
                     observed,
+                    dscp,
                     &conn,
                     started + PROXY_HANDSHAKE_TIMEOUT,
                 )?;

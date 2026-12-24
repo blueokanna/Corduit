@@ -47,11 +47,13 @@ private final class TunnelHost: @unchecked Sendable {
     func start(_ provider: PacketTunnelProvider, _ completion: @escaping Start) {
         guard active == nil else { return completion(Failure.busy) }
         do {
-            guard let proto = provider.protocolConfiguration as? NETunnelProviderProtocol,
-                  let reference = proto.passwordReference else { throw Failure.profileUnavailable }
+            guard let proto = provider.protocolConfiguration as? NETunnelProviderProtocol else {
+                throw Failure.profileUnavailable
+            }
             let config = try CorduitTunnelConfiguration.decode(proto)
+            try config.verifyRouting(provider.routingMethod, rules: provider.appRules)
             let settings = try config.networkSettings()
-            try CorduitCore.start(profile: Self.profile(reference))
+            try CorduitCore.start(profile: Self.profile(proto.passwordReference, config.perApp?.managedProfileID))
             let session = Session(provider, config, completion)
             active = session
             provider.setTunnelNetworkSettings(settings) { [weak session] error in
@@ -127,13 +129,20 @@ private final class TunnelHost: @unchecked Sendable {
         for stop in session.stops { stop() }
     }
 
-    private static func profile(_ reference: Data) throws -> Data {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecValuePersistentRef as String: reference,
-            kSecUseDataProtectionKeychain as String: true,
-            kSecReturnData as String: true
-        ]
+    private static func profile(_ reference: Data?, _ managedID: UUID?) throws -> Data {
+        var query: [String: Any]
+        if let managedID {
+            guard reference == nil else { throw Failure.profileUnavailable }
+            query = try CorduitTunnelConfiguration.managedProfileQuery(managedID)
+        } else {
+            guard let reference, !reference.isEmpty else { throw Failure.profileUnavailable }
+            query = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecValuePersistentRef as String: reference,
+                kSecUseDataProtectionKeychain as String: true
+            ]
+        }
+        query[kSecReturnData as String] = true
         var result: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data, !data.isEmpty else { throw Failure.profileUnavailable }

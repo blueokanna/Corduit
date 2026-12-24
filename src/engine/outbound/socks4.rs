@@ -34,6 +34,7 @@
 //! network"). We send `0.0.0.1`.
 
 use crate::common::stream::BoxStream;
+use crate::common::stream::handshake::{Handshake, cancel_handshake};
 use crate::engine::config::OutboundConfig;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
@@ -46,9 +47,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on the request/reply exchange. The relay takes over the socket
 /// timeouts afterwards, so this only has to cover the handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Largest user id accepted. The field is NUL-terminated and unbounded on the
-/// wire, so the cap is ours: an oversized id is a config bug, not a target.
-const MAX_USER_ID: usize = 255;
 /// Largest host name accepted. 255 is the DNS limit (RFC 1035 §2.3.4).
 const MAX_HOST_LEN: usize = 255;
 
@@ -60,29 +58,8 @@ const PLACEHOLDER_IP: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
 /// the connection already exists before the outbound is chosen.
 const CMD_CONNECT: u8 = 1;
 
-/// Which request form is allowed on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Socks4Version {
-    /// `socks4`: the address field must be a real IPv4 address.
-    V4,
-    /// `socks4a`: a name may be carried in the request and resolved by the
-    /// server.
-    V4a,
-}
-
-impl Socks4Version {
-    /// Parse the config spelling. `4a` is the default because it is a strict
-    /// superset on the wire: it only differs when the target is a name.
-    fn parse(raw: Option<&str>) -> Result<Self> {
-        match raw.map(str::trim) {
-            None | Some("") | Some("4a") | Some("socks4a") => Ok(Self::V4a),
-            Some("4") | Some("socks4") => Ok(Self::V4),
-            Some(other) => Err(Error::config(format!(
-                "SOCKS4 version must be `4` or `4a`, got `{other}`"
-            ))),
-        }
-    }
-}
+use crate::engine::config::proxy_options::Socks4Options;
+pub use crate::engine::config::proxy_options::Socks4Version;
 
 pub struct Socks4Outbound {
     config: OutboundConfig,
@@ -94,44 +71,12 @@ pub struct Socks4Outbound {
 
 impl Socks4Outbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .clone()
-            .ok_or_else(|| Error::config("Missing server address for SOCKS4"))?;
-        let port = config
-            .port
-            .ok_or_else(|| Error::config("Missing port for SOCKS4"))?;
-
-        // `username` is the SOCKS5 spelling and appears in profiles that
-        // switch dialects; accept both, prefer the SOCKS4 name.
-        let user_id = config
-            .options
-            .get("user-id")
-            .or_else(|| config.options.get("username"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .as_bytes()
-            .to_vec();
-
-        if user_id.len() > MAX_USER_ID {
-            return Err(Error::config(format!(
-                "SOCKS4 user id is {} bytes; the limit is {MAX_USER_ID}",
-                user_id.len()
-            )));
-        }
-        if user_id.contains(&0) {
-            return Err(Error::config(
-                "SOCKS4 user id must not contain a NUL byte: the field is NUL-terminated",
-            ));
-        }
-
-        let version = Socks4Version::parse(
-            config
-                .options
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::trim),
-        )?;
+        let Socks4Options {
+            server,
+            port,
+            user_id,
+            version,
+        } = Socks4Options::parse(&config)?;
 
         // SOCKS4 has no UDP ASSOCIATE. Say so once, at construction, rather
         // than dropping UDP silently at request time.
@@ -160,21 +105,27 @@ impl Socks4Outbound {
     /// Open a tunnel to `target`, leaving the socket positioned right after
     /// the server's reply (i.e. at the start of the relayed byte stream).
     fn open(&self, target: &TargetAddr, timeout: Duration) -> Result<TcpStream> {
-        let mut stream = crate::common::socket::connect_host(&self.server, self.port, timeout)
-            .map_err(|e| {
-                Error::network(format!(
-                    "Failed to connect to SOCKS4 server {}:{}: {e}",
-                    self.server, self.port
-                ))
-            })?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|e| Error::network(format!("set read timeout: {e}")))?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|e| Error::network(format!("set write timeout: {e}")))?;
+        self.open_with_cancel(target, timeout, None)
+    }
 
-        self.connect_over(&mut stream, target)?;
+    fn open_with_cancel(
+        &self,
+        target: &TargetAddr,
+        timeout: Duration,
+        cancel: Option<&crate::common::CancellationToken>,
+    ) -> Result<TcpStream> {
+        let mut stream = crate::common::socket::connect_host(&self.server, self.port, timeout)
+            .map_err(|e| Error::network_io("Failed to connect to SOCKS4 server", e))?;
+        let _guard = cancel
+            .map(|token| cancel_handshake(&stream, token))
+            .transpose()?;
+        let mut handshake = Handshake {
+            io: &mut stream,
+            end: std::time::Instant::now() + timeout,
+        };
+        self.connect_over(&mut handshake, target)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
         Ok(stream)
     }
 
@@ -186,12 +137,12 @@ impl Socks4Outbound {
         let request = self.encode_request(target)?;
         stream
             .write_all(&request)
-            .map_err(|e| Error::network(format!("Failed to send SOCKS4 request: {e}")))?;
+            .map_err(|e| Error::network_io("Failed to send SOCKS4 request", e))?;
 
         let mut reply = [0u8; 8];
         stream
             .read_exact(&mut reply)
-            .map_err(|e| Error::network(format!("Failed to read SOCKS4 reply: {e}")))?;
+            .map_err(|e| Error::network_io("Failed to read SOCKS4 reply", e))?;
         parse_reply(&reply)?;
 
         tracing::debug!("SOCKS4: tunnel established to {target}");
@@ -227,8 +178,8 @@ impl Socks4Outbound {
     /// lookup is reported with the name, since "we resolved it ourselves" is
     /// the surprising part of this path.
     fn resolve_v4(&self, domain: &str, port: u16) -> Result<Ipv4Addr> {
-        let addrs =
-            crate::common::socket::resolve_host(domain, port, CONNECT_TIMEOUT).map_err(|e| {
+        let addrs = crate::common::socket::resolve_destination(domain, port, CONNECT_TIMEOUT)
+            .map_err(|e| {
                 Error::network(format!(
                     "SOCKS4 `version: 4` resolved {domain} locally: {e}"
                 ))
@@ -248,6 +199,29 @@ impl Socks4Outbound {
     }
 }
 
+impl super::StreamHandshake for Socks4Outbound {
+    fn accepts_target(&self, target: &TargetAddr) -> bool {
+        self.version == Socks4Version::V4a
+            && crate::engine::config::chain_options::socks4a_target(target)
+    }
+
+    fn tunnel_over(
+        &self,
+        mut stream: BoxStream,
+        target: &TargetAddr,
+        end: std::time::Instant,
+    ) -> Result<BoxStream> {
+        self.connect_over(
+            &mut Handshake {
+                io: &mut *stream,
+                end,
+            },
+            target,
+        )?;
+        Ok(stream)
+    }
+}
+
 impl OutboundProxy for Socks4Outbound {
     fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
         (self.version == Socks4Version::V4a).then_some(super::TcpHop::Socks4a(self))
@@ -258,12 +232,7 @@ impl OutboundProxy for Socks4Outbound {
         // so the only honest check available at `connect()` time is
         // reachability. The real validation happens per request.
         let _probe = crate::common::socket::connect_host(&self.server, self.port, CONNECT_TIMEOUT)
-            .map_err(|e| {
-                Error::network(format!(
-                    "Failed to connect to SOCKS4 server {}:{}: {e}",
-                    self.server, self.port
-                ))
-            })?;
+            .map_err(|e| Error::network_io("Failed to connect to SOCKS4 server", e))?;
         Ok(())
     }
 
@@ -287,18 +256,23 @@ impl OutboundProxy for Socks4Outbound {
         probe.finish(&stream)
     }
 
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
+    fn tcp_dialer(&self) -> Option<&dyn super::TcpDialer> {
+        Some(self)
     }
+}
 
-    fn relay_tcp_with_connection(
+impl super::TcpDialer for Socks4Outbound {
+    fn dial_tcp(
         &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<std::sync::Arc<crate::engine::connection_tracker::TrackedConnection>>,
-    ) -> Result<()> {
-        let outbound = self.open(&target, HANDSHAKE_TIMEOUT)?;
-        relay_streams!(inbound, outbound, connection)
+        cancel: &crate::common::CancellationToken,
+        target: &TargetAddr,
+    ) -> Result<BoxStream> {
+        super::tcp::check_cancelled(cancel)?;
+        Ok(Box::new(self.open_with_cancel(
+            target,
+            HANDSHAKE_TIMEOUT,
+            Some(cancel),
+        )?))
     }
 }
 
@@ -375,14 +349,18 @@ fn parse_reply(reply: &[u8; 8]) -> Result<()> {
     }
     match reply[1] {
         90 => Ok(()),
-        91 => Err(Error::network(
+        // CD=91 can mean an ACL rejection. Treat it conservatively even
+        // when the server gives no further reason.
+        91 => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
             "SOCKS4 request rejected or failed (CD=91): the server could not reach the \
              target, or its identd lookup failed",
-        )),
-        92 => Err(Error::network(
+        )
+        .into()),
+        92 => Err(Error::auth(
             "SOCKS4 request rejected (CD=92): the server cannot reach identd on this host",
         )),
-        93 => Err(Error::network(
+        93 => Err(Error::auth(
             "SOCKS4 request rejected (CD=93): this host and identd disagree about the user id",
         )),
         other => Err(Error::protocol(format!(
@@ -408,6 +386,7 @@ fn target_form(target: &TargetAddr, version: Socks4Version) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::config::proxy_options::MAX_USER_ID;
     use std::collections::HashMap;
     use std::net::TcpListener;
 
@@ -485,8 +464,16 @@ mod tests {
         for (code, needle) in [(91, "rejected or failed"), (92, "identd"), (93, "disagree")] {
             let mut reply = [0u8; 8];
             reply[1] = code;
-            let err = parse_reply(&reply).unwrap_err().to_string();
-            assert!(err.contains(needle), "CD={code}: {err}");
+            let err = parse_reply(&reply).unwrap_err();
+            if code == 91 {
+                assert_eq!(
+                    err.io_cause().unwrap().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            } else {
+                assert!(matches!(err, Error::Auth { .. }));
+            }
+            assert!(err.to_string().contains(needle), "CD={code}: {err}");
         }
 
         let mut unknown = [0u8; 8];

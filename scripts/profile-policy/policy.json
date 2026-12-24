@@ -1,0 +1,67 @@
+{
+  "exclude": ["剩余流量", "套餐到期", "过期时间", "距离下次重置", "官网地址", "流量重置", "Traffic remaining", "Expires on"],
+  "exclude-groups": [],
+  "custom-proxies": [],
+  "region-flags": true,
+  "regional-auto": true,
+  "regional-smart": true,
+  "include-all-in-services": false,
+  "minimal": false,
+  "block-foreign-quic": false,
+  "import-node-dns": false,
+  "remote-rules": true,
+  "rules-base": "https://fastly.jsdelivr.net/gh/appshubcc/bett-rules@meta/geo/",
+  "direct-sites": ["private", "geolocation-cn", "category-games@cn", "category-game-platforms-download@cn", "synology", "nvidia@cn", "apple@cn", "microsoft@cn"],
+  "services": [
+    ["AdBlock", "category-ads", "", "REJECT"],
+    ["FCM", "googlefcm", "", "DIRECT"],
+    ["YouTube", "youtube"], ["Google", "google", "google"],
+    ["AI", "category-ai-!cn", "", "美国"], ["GitHub", "github"],
+    ["Microsoft", "microsoft", "microsoft"], ["Apple", "apple", "apple"],
+    ["Telegram", "telegram", "telegram"], ["Steam", "steam", "steam"],
+    ["TikTok", "tiktok", "tiktok", "日本"], ["Twitter", "twitter", "twitter"],
+    ["Reddit", "reddit"], ["Meta", "meta", "facebook"], ["Line", "line"],
+    ["Netflix", "netflix", "netflix"], ["Emby", "category-emby"],
+    ["PikPak", "pikpak"], ["Spotify", "spotify", "spotify"],
+    ["Crypto", "category-cryptocurrency", "", "日本"], ["PayPal", "paypal", "", "美国"],
+    ["Patreon", "patreon", "", "香港"], ["EHentai", "ehentai", "", "美国"]
+  ],
+  "groups": [
+    ["香港", "香港", "🇭🇰", "Hong Kong", "HongKong", "HK", "HKG"],
+    ["台湾", "台湾", "台灣", "台北", "高雄", "🇹🇼", "Taiwan", "TW", "TWN"],
+    ["日本", "日本", "东京", "大阪", "京都", "🇯🇵", "Japan", "JP", "JPN"],
+    ["新加坡", "新加坡", "狮城", "🇸🇬", "Singapore", "SG", "SGP"],
+    ["韩国", "韩国", "南韩", "首尔", "釜山", "🇰🇷", "Korea", "Seoul", "KR", "KOR"],
+    ["美国", "美国", "纽约", "洛杉矶", "旧金山", "芝加哥", "休斯顿", "迈阿密", "西雅图", "波士顿", "华盛顿", "拉斯维加斯", "圣何塞", "🇺🇸", "United States", "UnitedStates", "America", "US", "USA"],
+    ["英国", "英国", "伦敦", "🇬🇧", "United Kingdom", "GB", "UK"],
+    ["德国", "德国", "法兰克福", "🇩🇪", "Germany", "DE"],
+    ["低倍率", "低倍", "免费", "实验性", "Free"],
+    ["高倍率", "高倍"],
+    ["家宽", "家宽", "住宅", "原生IP", "原生 IP", "家庭宽带", "Residential"]
+  ],
+  "profile": {
+    "mixed-port": 7890,
+    "bind-address": "127.0.0.1",
+    "allow-lan": false,
+    "mode": "rule",
+    "tcp-concurrent": true,
+    "dns": {
+      "nameserver": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
+      "nameserver-policy": {"+.cn": ["https://223.5.5.5/dns-query"]}
+    },
+    "proxy-groups": [
+      {"name": "默认代理", "type": "select", "icon": "material:vpn_lock", "proxies": ["手动选择", "智能选择", "自动选择"]},
+      {"name": "直连", "type": "select", "icon": "material:near_me", "proxies": ["DIRECT", "默认代理", "REJECT"]},
+      {"name": "开发服务", "type": "select", "icon": "material:terminal", "proxies": ["默认代理", "DIRECT"]},
+      {"name": "漏网之鱼", "type": "select", "icon": "material:filter_alt", "proxies": ["默认代理", "DIRECT", "REJECT"]}
+    ],
+    "rule-providers": {},
+    "rules": [
+      "DOMAIN,localhost,DIRECT",
+      "GEOIP,LAN,DIRECT,no-resolve",
+      "DOMAIN-SUFFIX,crates.io,开发服务",
+      "DOMAIN-SUFFIX,cn,DIRECT",
+      "MATCH,漏网之鱼"
+    ]
+  }
+}

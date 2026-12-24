@@ -49,18 +49,18 @@
 //! and the GHASH carry-less multiply — AES-NI / ARMv8 AES / PCLMULQDQ /
 //! PMULL have no safe form; each sits behind a safe wrapper that consults
 //! the runtime detection). Every unsafe call is spelled out and justified at
-//! its site. iOS metrics also use Mach calls for the current task and host;
-//! the rest of this module stays under `deny(unsafe_code)`.
+//! its site. The rest of this module stays under `deny(unsafe_code)`.
 
 #![deny(unsafe_code)]
 
-#[cfg(all(
-    feature = "std",
-    any(target_os = "ios", all(test, target_os = "macos"))
-))]
-pub(crate) mod apple_metrics;
-#[cfg(all(feature = "std", windows))]
-pub(crate) mod windows_metrics;
+#[cfg(feature = "std")]
+pub mod bogon;
+#[cfg(feature = "std")]
+pub mod domain;
+#[cfg(feature = "std")]
+pub mod error;
+#[cfg(feature = "std")]
+pub mod zstd;
 
 pub mod url;
 

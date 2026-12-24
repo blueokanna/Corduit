@@ -96,7 +96,7 @@ pub use tcp::{TcpAction, TcpConfig, TcpConnection, TcpManager, TcpState};
 pub use udp::{UdpConfig, UdpManager, UdpSession, UdpSessionState};
 
 // Android/OHOS-specific exports for socket protection
-#[cfg(any(target_os = "android", target_env = "ohos"))]
+#[cfg(all(feature = "std", any(target_os = "android", target_env = "ohos")))]
 pub use stack::{
     clear_protect_callback, has_protect_callback, protect_socket, set_protect_callback,
 };

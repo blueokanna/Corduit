@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Run the Corduit tests that require the pinned sing-box peer on loopback."""
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = '1.14.10'
+TESTS = (
+    'sing_box_srs_matches_source_and_preserves_rules_on_unsupported_updates',
+    'authenticated_socks5_tcp_and_udp',
+    'shadowsocks_tcp_and_udp',
+    'shadowsocks_2022_tcp_and_udp',
+    'vmess_tcp_and_udp',
+    'engine::inbound::protocol::tests::sing_box_tcp_and_multi_reply_udp',
+    'engine::inbound::protocol::tests::sip022::sing_box_client_native_and_uot',
+    'engine::outbound::anytls::tests::reference_server_anytls_tcp_and_uot',
+    'engine::outbound::group::chain::tests::reference_server_shadowsocks_chain_carries_three_nested_aead_streams',
+    'engine::outbound::ip_stack::wireguard_tests::wireguard_interop_with_sing_box',
+    'engine::outbound::ip_stack::wireguard_tests::wireguard_interop_chain_negotiates_inside_the_tunnel_and_cancels_only_one_flow',
+    'engine::outbound::naive::interop::reference_server_stream_udp',
+    'engine::outbound::naive::tests::reference_server_naive_h2',
+    'engine::outbound::quic_interop::tcp::sing_box_hysteria_v1_tcp_and_udp',
+    'engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_tcp_and_udp',
+    'engine::outbound::quic_interop::tcp::sing_box_tuic_v5_tcp_and_udp',
+    'engine::outbound::snell::sing_box_snell_tcp_and_udp',
+    'engine::outbound::vless::interop::sing_box_vision_and_xudp_loopback',
+)
+
+
+def main():
+    peer = os.environ.get('CORDUIT_SING_BOX')
+    if not peer or not Path(peer).is_absolute() or not Path(peer).is_file():
+        sys.exit('Set CORDUIT_SING_BOX to the absolute path of a verified sing-box executable.')
+    version = subprocess.check_output([peer, 'version'], text=True, timeout=10)
+    if not version.startswith(f'sing-box version {VERSION}\n'):
+        sys.exit(f'Expected sing-box {VERSION}')
+
+    # Cargo succeeds when a renamed test matches no filters. Use exact names
+    # and count executed cases across the three harnesses, excluding benchmarks.
+    command = [
+        'cargo', 'test', '--locked', '--all-features', '--lib', '--test', 'srs_interop',
+        '--test', 'transport_interop', '--no-fail-fast', '--', '--ignored', '--exact',
+        '--test-threads=1', '--color=never', *TESTS,
+    ]
+    run = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE)
+    sys.stdout.buffer.write(run.stdout)
+    if run.returncode:
+        sys.exit(run.returncode)
+    passed = re.findall(rb'^test result: ok\. (\d+) passed;', run.stdout, re.MULTILINE)
+    if len(passed) != 3 or sum(map(int, passed)) != len(TESTS):
+        sys.exit(f'Expected {len(TESTS)} peer tests across three harnesses. Check the test names.')
+
+
+if __name__ == '__main__':
+    main()

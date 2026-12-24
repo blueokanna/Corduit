@@ -11,14 +11,13 @@
 //! from the default and fallback groups. DNSSEC requires a literal bootstrap when
 //! a hostname needs resolution. A policy miss never starts a recursive walk.
 
-pub mod bogon;
+pub use crate::common::{bogon, domain as pattern};
 pub mod engine_resolver;
-pub mod pattern;
 mod persistence;
 pub use persistence::DnsPersistence;
 pub use recurse_x::config::DnssecTrustAnchorJson as DnssecTrustAnchor;
 pub mod server;
-pub mod transport;
+pub use crate::common::socket::transport;
 pub mod trusted;
 pub mod upstream;
 

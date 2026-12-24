@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import NetworkExtension
+import Security
 
 /// Non-secret settings shared by the containing app and its packet tunnel extension.
 struct CorduitTunnelConfiguration: Codable, Sendable {
@@ -11,16 +12,60 @@ struct CorduitTunnelConfiguration: Codable, Sendable {
     var ipv6Address = "fd00:198:18::1"
     var mtu: UInt16 = 1400
     var mode: Int32 = 0
+    var perApp: CorduitAppScope? = nil
+
+    #if os(macOS)
+    private static let requiresSignature = true
+    #else
+    private static let requiresSignature = false
+    #endif
 
     func makeProtocol(providerBundleIdentifier: String, profileReference: Data) throws -> NETunnelProviderProtocol {
-        guard !providerBundleIdentifier.isEmpty, !profileReference.isEmpty else { throw Failure.invalidProfile }
-        _ = try networkSettings()
+        guard !providerBundleIdentifier.isEmpty, !profileReference.isEmpty,
+              perApp?.managedProfileID == nil else { throw Failure.invalidProfile }
         let configuration = NETunnelProviderProtocol()
         configuration.providerBundleIdentifier = providerBundleIdentifier
         configuration.serverAddress = remoteAddress
         configuration.passwordReference = profileReference
-        configuration.providerConfiguration = ["corduit": try PropertyListEncoder().encode(self)]
+        configuration.providerConfiguration = try vendorConfiguration()
         return configuration
+    }
+
+    func vendorConfiguration() throws -> [String: Data] {
+        _ = try networkSettings()
+        try perApp?.validate(requiresSignature: Self.requiresSignature)
+        return ["corduit": try PropertyListEncoder().encode(self)]
+    }
+
+    func verifyRouting(_ method: NETunnelProviderRoutingMethod, rules: [NEAppRule]?) throws {
+        guard method == .sourceApplication || method == .destinationIP else {
+            throw CorduitAppScope.Failure.wrongScope
+        }
+        let installed = (rules ?? []).map { rule in
+            #if os(macOS)
+            CorduitAppScope.Application(signingIdentifier: rule.matchSigningIdentifier,
+                                        designatedRequirement: rule.matchDesignatedRequirement)
+            #else
+            CorduitAppScope.Application(signingIdentifier: rule.matchSigningIdentifier)
+            #endif
+        }
+        try CorduitAppScope.verify(perApp, perApp: method == .sourceApplication,
+                                   installed: installed, requiresSignature: Self.requiresSignature)
+    }
+
+    /// Both targets must explicitly select the same signed Keychain group.
+    /// Never accept a service or access group supplied by a managed profile.
+    static func managedProfileQuery(_ id: UUID) throws -> [String: Any] {
+        guard let group = Bundle.main.object(forInfoDictionaryKey: "CorduitProfileAccessGroup") as? String,
+              !group.isEmpty, !group.contains("$("), !group.contains("*") else { throw Failure.invalidProfile }
+        return [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "Corduit.ManagedPacketTunnel",
+            kSecAttrAccount as String: id.uuidString,
+            kSecAttrAccessGroup as String: group,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecAttrSynchronizable as String: false
+        ]
     }
 
     static func decode(_ configuration: NETunnelProviderProtocol) throws -> Self {
@@ -95,6 +140,10 @@ struct CorduitTunnelConfiguration: Codable, Sendable {
     private static func address(_ text: String) throws -> Data {
         guard !text.contains("%"), !text.utf8.contains(0),
               let bytes = IPv4Address(text)?.rawValue ?? IPv6Address(text)?.rawValue else {
+            throw Failure.invalidAddress
+        }
+        if bytes.count == 16 && bytes.prefix(10).allSatisfy({ $0 == 0 })
+            && bytes[10] == 0xff && bytes[11] == 0xff {
             throw Failure.invalidAddress
         }
         return bytes

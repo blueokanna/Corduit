@@ -53,7 +53,7 @@ thread_local! {
 
 fn verify_factory() -> io::Result<()> {
     use courierust::courierust_net::outbound;
-    crate::dns::transport::install();
+    super::transport::install();
     let local = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
     let reached = |probe: &dyn Fn()| {
         PROBING.set(true);
@@ -73,7 +73,10 @@ fn verify_factory() -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn install_egress(names: [Option<&str>; 2]) -> io::Result<()> {
+pub(crate) fn install_egress(
+    names: [Option<&str>; 2],
+    capture: impl FnOnce([bool; 2]),
+) -> io::Result<()> {
     verify_factory()?;
     let interfaces = [
         names[0].map(interface).transpose()?,
@@ -93,15 +96,15 @@ pub(crate) fn install_egress(names: [Option<&str>; 2]) -> io::Result<()> {
             "TUN egress already installed",
         ));
     }
-    crate::dns::trusted::capture_desktop(interfaces.each_ref().map(Option::is_some));
+    capture(interfaces.each_ref().map(Option::is_some));
     *EGRESS.write() = Some(interfaces);
     courierust::courierust_net::outbound::network_changed();
     Ok(())
 }
 
-pub(crate) fn clear_egress() {
+pub(crate) fn clear_egress(release: impl FnOnce()) {
     let _transition = TRANSITION.lock();
-    crate::dns::trusted::clear();
+    release();
     *EGRESS.write() = None;
     courierust::courierust_net::outbound::network_changed();
 }

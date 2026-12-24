@@ -7,7 +7,8 @@ use std::time::Duration;
 // The server may buffer its response until the target sends data. A read
 // timeout can split either the two-byte prefix or the optional addons.
 pub(super) struct VlessStream {
-    inner: BoxStream,
+    pub(super) inner: BoxStream,
+    pub(super) vision: Option<Box<super::vision::Vision>>,
     prefix: [u8; 2],
     received: usize,
     skip: usize,
@@ -17,6 +18,7 @@ impl VlessStream {
     pub(super) fn new(inner: BoxStream) -> Self {
         Self {
             inner,
+            vision: None,
             prefix: [0; 2],
             received: 0,
             skip: 0,
@@ -51,20 +53,33 @@ impl Read for VlessStream {
             }
             self.skip -= n;
         }
-        self.inner.read(buf)
+        match &mut self.vision {
+            Some(vision) => vision.read(&mut self.inner, buf),
+            None => self.inner.read(buf),
+        }
     }
 }
 
 impl Write for VlessStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf)
+        match &mut self.vision {
+            Some(vision) => vision.write(&mut self.inner, buf),
+            None => self.inner.write(buf),
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
+        if self.vision.as_ref().is_some_and(|v| v.direct_write()) {
+            return Ok(());
+        }
         self.inner.flush()
     }
 }
 
 impl SyncStream for VlessStream {
+    #[cfg(any(unix, windows))]
+    fn poll_source(&self) -> Option<crate::common::stream::PollSource> {
+        self.inner.poll_source()
+    }
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.inner.shutdown(how)
     }

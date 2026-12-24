@@ -1,0 +1,31 @@
+[package]
+name = "corduit-profile-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[dependencies]
+corduit = { path = "..", default-features = false, features = ["std", "sstp-core"] }
+
+[[bin]]
+name = "profile_roundtrip"
+path = "fuzz_targets/profile_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wasm_transform"
+path = "fuzz_targets/wasm_transform.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_packets"
+path = "fuzz_targets/wire_packets.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

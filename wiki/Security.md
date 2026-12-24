@@ -5,12 +5,13 @@ Corduit 同时做**依赖图审计**与**源码级加固**。
 ## 依赖面
 
 - NextJson 0.1.6 原生解析 JSON、TOML 和 YAML。YAML 键在构树前按出现顺序隔离，解码后按原始语义判重，防止同名键被覆盖。RustBinary 0.1.10 用于 `.rbin` 配置、二进制 C ABI 和 RecurseX 快照。
-- `cargo tree --locked --all-features --edges normal,build` 按包名和版本去重，包含 Corduit，Windows x64 MSVC 为 81 个包，Linux x64 GNU 为 61 个。`Cargo.lock` 含开发依赖及其他平台，共 148 个包。RecurseX 的 DNSSEC 使用 `ring`，标准库构建需配备目标 C 工具链。`scripts/check_dependency_policy.py` 检查 Serde 系列包、本地依赖、源码属性和仓库内的第三方源码分发目录。
+- `cargo tree --locked --all-features --edges normal,build --target <目标三元组>` 列出指定平台的运行和构建依赖。锁文件还包含开发依赖与其他平台的包。RecurseX 的 DNSSEC 使用 `ring`，标准库构建需配备目标 C 工具链。`scripts/check_dependency_policy.py` 检查 Serde 系列包、本地依赖、源码属性和仓库内的第三方源码分发目录。
 - 严格配置导入限制输入为 16 MiB。文件读取最多接收上限加一个字节。YAML 只允许单文档，最多 48 层和 524,288 个解析事件。保存锚点和展开别名共享额外的 524,288 个节点及 16 MiB 文本预算，展开后仍受深度限制。`<<` 只接受单个映射别名。递归引用、标签、非标量键和重复键会被拒绝。JSON 按解码后的键名判重。
 - `ImportedConfig` 的调试输出仅包含计数。YAML 与 `.rbin` 导出均含明文凭据和订阅地址，应按敏感配置保管。离线校验不访问上游或本地数据库，资源可用性需在部署环境中验证。
 - 节点订阅最多 16 MiB，规则文本最多 32 MiB。规则文件、下载响应与解压载荷分别受 64 MiB 上限约束。下载完成后先构造节点或编译规则，成功后才替换缓存。
 - Linux、macOS 和 BSD 使用 `fastun` 创建和配置 TUN。Android 使用系统 VPN 描述符。[Apple Packet Tunnel](Apple-Packet-Tunnel.md) 通过公开的 `NEPacketTunnelFlow` 接口传递原始 IP 包，配置凭据通过共享 Keychain 的持久引用读取。
-- RustSec 使用 `cargo audit --file Cargo.lock --deny warnings` 扫描全部锁定依赖。公告匹配或版本撤回会使安全工作流失败。
+- RustSec 工作流分别检查根目录和 `scripts/profile-policy` 的 `Cargo.lock`，并启用 `--deny warnings`。结果取决于扫描时的公告库，不能排除未披露问题或应用逻辑缺陷。
+- [WASM 与 WebDAV](Profile-Workflows.zh-CN.md) 的信任边界不同。配置转换模块能读取节点凭据和完整规则。仅为受控代码提供 `apply_trusted` 的宿主导入。WebDAV 备份包含明文配置，覆盖时须使用同一资源的强 ETag。
 
 ## DNS 信任边界
 
@@ -25,27 +26,39 @@ Courierust 1.1.3 处理 HTTP 下载、常规 TLS 和 gRPC 的 protobuf、元数�
 
 Windows 自动下载仅接受固定的 Wintun 0.14.1 官方归档，上限为 8 MiB。内核在内存中核对整个 ZIP 的 SHA-256，再使用 Courierust 解压目标架构对应的固定 DEFLATE 字节段，复核 DLL 长度和 SHA-256，最后以不覆盖已有文件的方式发布。升级时须同时更新 URL、归档摘要和四种架构的字节范围、长度与摘要。可将 `CORDUIT_WINTUN_ARCHIVE` 指向官方 ZIP 后执行 `cargo test --locked --all-features --lib verified_wintun_members -- --ignored` 验证归档。
 
+## 监听器和组网服务
+
+将本地配置、可移植配置和远程节点订阅分开管理。外部节点不得指定本地 Tailscale 状态文件、证书路径、OpenVPN 控制密钥路径或 `mesh-inbound` 映射。OpenVPN 的 `tls-auth` 和 `tls-crypt` v1 保护外层控制报文。两者都不能替代服务端证书校验与客户端认证。内嵌密钥的订阅也需要按凭据保管。
+
+Trojan、VLESS 和 GOST Relay 入口均要求 TLS 和协议认证。仅向服务运行账户授予必要的证书与私钥读取权限。GOST Relay 出站使用普通 TCP 时会明文传送用户名和密码，跨越不可信网络时应启用 `tls: true` 并校验对端身份。SSH 转发必须固定服务端 Ed25519 主机公钥。
+
+Shadowsocks 2017 监听器应使用单独生成的高熵密码。同一实例内，相同密码对应的 TCP、UDP 和 UoT 路径共享 32,768 项盐值记录。接收端只登记通过认证的盐值，同时登记本地响应盐值以拒绝反射。连续保留凭据的重载和失败回滚会保留记录。窗口淘汰、全部持有者释放或进程重启后，较早报文可能再次通过检查。不同实例之间不共享记录。
+
+[Shadowsocks 2022](Transports.zh-CN.md#shadowsocks-2022) 使用随机生成的固定长度密钥。请为不同访问权限的监听器分配不同密钥，并保持两端时钟同步。时间偏差超过 30 秒时拒绝新握手和 UDP 报文。同一实例内，同算法、同密钥的监听器共享 TCP 请求盐值和 UDP 会话，包括补齐或省略 Base64 末尾 `=` 的配置。TCP 盐值保留 61 秒，达到 32,768 项上限时拒绝新握手。UDP 每个会话单独校验包号，只有通过认证、地址和重放检查的报文才能更新回包地址。重放记录不写入磁盘，进程重启会清空记录。
+
+Smart 仅用每个方向的前 6 字节识别 TLS 首响应，不解密连接。该信号用于后续选路，不能判定服务器身份或握手是否最终成功。
+
+[端口映射](Transports.zh-CN.md)会将原本仅监听回环地址的服务提供给获授权的 tailnet 对端。本机服务看到的连接来自回环地址，不能据此推断远端身份。应同时限制 tailnet ACL 和应用权限，尤其要检查依赖本机来源免认证的管理端口。停用映射时，确认新连接被拒绝并核查原有会话是否已关闭。
+
 ## 远程控制面
 
 | 面 | 边界 | 鉴权 |
 |---|---|---|
 | FFI（C ABI） | 仅同进程可调 | 进程身份 |
-| HTTP JSON-RPC | `127.0.0.1` 独占 | `Authorization: Bearer <token>` |
-| WebSocket JSON-RPC | `127.0.0.1` 独占 | `?token=<token>` |
+| HTTP RPC | 回环地址 | `Authorization: Bearer <token>`，`GET /health` 无需认证 |
+| WebSocket RPC | 回环地址 | `?token=<token>`，禁止在日志中记录完整 URL |
 | 入站代理（HTTP/SOCKS5） | 按配置绑定 | 可选 `authentication`（覆盖 HTTP 请求/CONNECT、SOCKS5 TCP/UDP，以及 TUN 栈自己的 SOCKS5 客户端） |
 
-要点：
-- RPC 服务**从不绑 `0.0.0.0`**，其它机器无法触达；
-- token 比较用常数时间 `ct_eq`，抗时序侧信道；空 token 会被**拒绝**（视为未设置并生成随机 token），`?token=` 空串不可能通过校验；
-- token 256 位随机（`getrandom`），自动生成时不落盘、不写日志；
-- `get_rpc_server_status` 只返回 `{running, addr, token_set}`，**永远不返回 token**；
+`api::start_rpc_server` 使用 `127.0.0.1`。令牌缺失或为空时，服务生成 256 位随机值。底层 `RpcServer::bind` 接受 IPv4 或 IPv6 回环地址，拒绝空令牌。`get_rpc_server_status` 只返回 `running`、`addr` 和 `token_set`。需要让客户端连接时，由宿主生成随机令牌，通过私有通道传给客户端。
+
+- 跨源策略允许浏览器访问本地服务。保护令牌，并限制对订阅日志、连接信息和配置内容的访问。
 - Android、Apple 和 HarmonyOS 的原始 VPN 描述符及 socket 保护开关只接受进程内 C ABI 调用，HTTP 和 WebSocket 控制面会拒绝这些方法。文件描述符是进程本地能力，不能作为网页 RPC 参数传递。
 
 ## 边界加固（对照 CWE）
 
 | 项 | 状态 |
 |---|---|
-| CWE-78 命令注入 | 接口名进 PowerShell/netsh 前经 `sanitize_interface_name` 校验 |
+| CWE-78 命令注入 | Windows 通过 IP Helper 按接口标识配置地址、路由、MTU、跃点数与 DNS。刷新缓存时直接调用系统目录下的 `ipconfig.exe`，参数固定。 |
 | CWE-74 URL 注入 | `Url::parse` 统一拒绝全部原始控制字节（CR/LF/NUL 等）：`path()` 会被拼进多处探测请求行（`GET {path} HTTP/1.1`），此前任何一处都可能被 CRLF 注入头；现在一类问题在解析器一层关掉 |
 | CWE-190 整数截断 | SOCKS5 凭据按 RFC 1929 校验长度；WebSocket 帧长与分片上限由 `courierust_ws` 会话强制（≤16 MiB） |
 | CWE-345 伪装升级 | 出站 WebSocket 握手校验 `Sec-WebSocket-Accept`（`base64(SHA-1(key‖GUID))`），不匹配即硬失败，绝不“告警后继续” |

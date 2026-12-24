@@ -1,60 +1,103 @@
 # 架构（Architecture）
 
-Corduit 将配置导入、代理引擎、协议实现和平台接管放在同一个 crate 中。宿主可通过 Rust API、C ABI 或控制接口管理同一套运行状态。
+Corduit 保留同步网络模型。协议核心支持 `no_std + alloc`，启用 `std` 后可直接嵌入多个代理引擎，也可通过 Rust API、C ABI 或 RPC 管理进程默认实例。
 
-## 模块结构
+## 依赖方向
+
+箭头从调用方指向它直接使用的模块。图中省略了编解码和错误类型等公共依赖，完整约束见[模块依赖测试](../tests/module_layers.rs)。
 
 ```mermaid
-flowchart TB
-    ROOT["corduit (单一 crate)<br/>crate 根 = src/lib.rs"]
-
-    ROOT --> LIB["lib.rs<br/>模块装配 / 全局单例 / 平台入口"]
-    ROOT --> API["api.rs<br/>类型化同步 API"]
-    ROOT --> FFI["ffi.rs<br/>手写 C ABI"]
-    ROOT --> RPC["rpc/<br/>分发表 + HTTP/WebSocket 服务"]
-    ROOT --> TYPES["types.rs<br/>共享 DTO"]
-    ROOT --> COMMON["common/<br/>同步调度器 + socket 原语 + 双向中继<br/>+ 定时器 + 取消 + URL 解析<br/>+ 阻塞监听器 + courierust HTTP 客户端 + 根证书"]
-    ROOT --> ENGINE["engine/<br/>代理引擎核心"]
-    ROOT --> CRYPTO["crypto/<br/>加密原语 + 文本编解码"]
-    ROOT --> PROTOCOL["protocol/<br/>线缆协议（QUIC v1 客户端、TLS 1.2/1.3、TLS 1.3+REALITY、WebSocket、HTTP/TLS obfs、WireGuard）"]
-    ROOT --> DNS["dns/<br/>profile → RecurseX 适配"]
-    ROOT --> NETSTACK["netstack/<br/>用户态 TCP/IP + TUN"]
-
-    ENGINE --> EC["config/<br/>校验过的配置模型"]
-    ENGINE --> EI["inbound/<br/>HTTP / SOCKS5 / mixed 监听"]
-    ENGINE --> EO["outbound/<br/>Direct / SS（含 SIP003 插件）/ SSR / Snell / NaiveProxy<br/>VMess / VLESS / Trojan / ShadowTLS / WireGuard<br/>HTTP(S) / SOCKS4·5 / MASQUE / 代理组 / TCP 链<br/>TUIC · Hysteria v1 · Hysteria2（可选 feature）"]
-    ENGINE --> ER["routing.rs<br/>有序规则、结构化动作与规则集引用"]
-    ER --> WASM["routing/wasm.rs<br/>WebAssembly 整数条件解释器"]
-    ENGINE --> EG["geoip.rs + mmdb.rs<br/>CountryMatcher：MMDB / geoip.dat / geosite.dat 的统一入口"]
-    ENGINE --> EGR["geo/<br/>Geo 数据库（protobuf 严格解码 + 压缩域集 + 地址区间集）"]
-    ENGINE --> ERS["ruleset/<br/>二进制规则集（SRS 1–5）+ headless 规则模型 + succinct 域集"]
-    ENGINE --> EP["proxy.rs<br/>ProxyManager 协调器"]
-    ENGINE --> EU["provider_updater.rs<br/>后台：订阅/规则刷新 + 健康检查"]
-    ENGINE --> EPP["proxy_provider.rs<br/>ProxyProviderManager（订阅节点）"]
-    ENGINE --> ET["traffic_stats.rs<br/>流量统计"]
+flowchart TD
+    FFI["ffi · C ABI"] --> API["api · Rust 公开入口"]
+    API --> RPC["rpc · 服务生命周期与分发"]
+    API --> RT["runtime · 默认实例与平台资源"]
+    RPC --> RT
+    RT --> E["engine · 入站、路由与出站"]
+    RT --> N["netstack · TUN 与用户态协议栈"]
+    E --> D["dns · 解析策略与监听器"]
+    E --> P["protocol · 协议实现"]
+    E --> F["flow · 流量识别"]
+    N --> F
+    N --> D
+    N --> T["tun_config · Fake-IP 与拦截规则"]
+    E --> T
+    E --> G["geodata · 地址与域名分类"]
+    D --> G
+    G --> I["rule_index · 二进制索引"]
+    E --> I
+    P --> C["common · 拨号、取消与中继"]
+    D --> C
+    C --> H["platform · 宿主套接字保护"]
+    N --> H
 ```
+
+[进程运行时](../src/runtime.rs)持有默认引擎的安装与重载逻辑。[控制服务](../src/rpc/lifecycle.rs)在启动失败时协调回滚。安装默认实例时，运行时把面板重载回调交给代理管理器，在替换配置前确认实例身份并检查 TUN 状态。独立管理器不需要访问进程单例。
+
+[实例网络策略](../src/engine/network.rs)将 DNS 解析器和 TCP 地址并发开关作为一组设置发布。路由覆盖、订阅、策略组选择和连接表由各自的管理器持有。[拨号接口](../src/common/socket/dial.rs)在一次操作开始时取快照。仍使用同步套接字函数的协议在调用期间绑定该快照，跨线程调度时由提交方传递。配置的解析器返回错误或空集时，拨号直接失败。桌面接管期间，系统解析路径只使用接管前记录的物理 DNS。
+
+[双实例测试](../tests/connection_dns.rs)使用两个本地上游回答同一个域名，并在一个实例重载失败、重载成功和停止后检查另一个实例的连接。进程级资源和兼容入口见 [Rust API](Rust-API.md#嵌入多个引擎)。
+
+[流量和连接接口](../src/runtime/traffic.rs)从默认引擎的连接表生成 Rust 和 RPC 视图。订阅事件读取累计字节数，不重置轮询接口的速率计算窗口。TUN 经入站转发的连接只统计一次。每个 WebSocket 连接分别保存订阅主题、下次发送时间和日志游标。
+
+运行 `cargo test --locked --no-default-features --test module_layers` 可检查顶层模块依赖。测试解析 Rust 源文件中的导入、重导出、限定路径和条件编译分支，并用违规样例验证诊断。它不会展开过程宏，也不能代替各目标平台的编译和设备测试。
 
 ## 配置与解析器
 
-[配置导入](../src/engine/config/import.rs) 将 JSON、YAML、TOML 和 RustBinary 统一为 NextJson 值，再校验出站、策略组、规则及订阅引用。YAML 保护层给映射键附加序号，并将锚点和引用记录在独立索引中。NextJson 原生 YAML 解码器构造值树后，导入器还原键名、检查重复项，再按预算展开已定义的别名。订阅预加载使用待安装配置的解析策略，不读写运行中的 DNS 快照。
+[配置导入](../src/engine/config/import.rs) 将 JSON、YAML、TOML 和 RustBinary 统一为 NextJson 值，再校验出站、策略组、规则及订阅引用。YAML 保护层给映射键附加序号，并将锚点和引用记录在独立索引中。NextJson 原生 YAML 解码器构造值树后，导入器还原键名、检查重复项，再按预算展开已定义的别名。
+
+[订阅声明](../src/engine/config/subscriptions.rs)定义来源、刷新间隔、健康检查和规则格式。离线导入和运行时管理器读取相同的声明。预加载使用待安装配置的解析策略，不读写运行中的 DNS 快照。
+
+HTTP CONNECT、SOCKS4/4a 和 SOCKS5 共用[类型化选项解析器](../src/engine/config/proxy_options.rs)。导入时只检查配置，建立出站时才分配 TLS 连接器和 UDP 会话表。[策略组配置](../src/engine/config/group_options.rs)负责检查 Smart 探测地址和静态链成员。部分协议仍复用出站构造器校验凭据。
 
 [引擎解析器](../src/dns/engine_resolver.rs) 在离线阶段编译 RecurseX 分域策略。拨号时先检查 IP 字面量，再按 DNS 标签匹配静态 hosts 和 `localhost` 子树。只有需要访问上游时才初始化解析器。不可达的分域组保留原有编号，避免请求落入其他组。
 
 [上游选择](../src/dns/address.rs) 由地址解析和 TUN 原生查询共用。一次双栈查询只选择一次分域策略，A 和 AAAA 共用同一组解析器。地址过滤和按国家或地区重试分别处理两族的应答。引擎与客户端监听器各自维护 RecurseX 缓存，SolidTCP 单独管理可反查的 Fake-IP 租约。
 
-启用持久化后，解析计划根据转发组、分域规则、静态映射、TTL 和信任锚生成缓存命名空间。重载先发布新解析器，在旧维护线程完成最后一次保存后再允许新实例恢复快照。磁盘操作期间不占用全局查找锁。独立监听器在 UDP 与 TCP 均绑定成功后启动维护线程，停止时等待服务循环退出，再关闭解析器并回收线程。
+启用持久化后，解析计划根据转发组、分域规则、静态映射、TTL 和信任锚生成缓存命名空间。重载时，旧解析器完成最后一次保存后，替换它的解析器才能恢复快照。独立实例之间不共用发布锁。独立监听器在 UDP 与 TCP 均绑定成功后启动维护线程，停止时等待服务循环退出，再关闭解析器并回收线程。
 
 [桌面路由](../src/netstack/route/desktop.rs) 先选择可用物理出口，再绑定出站套接字，最后安装排除路由与接管路由。每条变更在成功后记入日志。启动失败和正常关闭共用逆序撤销逻辑。Apple 扩展通过 [Packet Tunnel Provider](Apple-Packet-Tunnel.md) 管理系统网络设置，内核以会话 ID 隔离不同代次的报文队列。
 
 ## 路由与出站生命周期
 
-[结构化动作](Rules.md#结构化路由动作)和字符串规则共用有序路由表。导入时检查条件、目标与引用，生成新表失败时保留正在使用的表。[WebAssembly 解释器](../src/engine/routing/wasm.rs)在配置阶段检查栈深、局部变量、分支和总指令预算。每次求值只读取本次连接已有的元数据，使用固定长度的局部变量和操作数栈。
+[出站注册表](../src/engine/outbound.rs)持有静态节点发布的 tailnet 服务。校验配置和解析订阅时不注册服务。重载先为候选配置准备等待激活的工作线程，全部就绪后再撤销旧服务、替换路由所用的出站并激活新服务。任一线程创建失败时，注册表逆序清理候选服务，[入口管理器](../src/engine/inbound.rs)关闭候选监听器并尝试恢复旧端口。控制面注册在激活后异步进行，注册失败由服务线程退避重连。
 
-[Geo 数据库](../src/engine/geoip.rs)由路由器按需初始化。非空规则表若只含 `MATCH`、域名、CIDR 或本地 `GEOIP,LAN`、`GEOIP,PRIVATE` 等条件，路由器会跳过默认数据库的文件读取和索引构建。空规则表仍为 CN 自动直连准备数据库。启动和重载会递归检查逻辑规则中的外部 `GEOIP`、`GEOSITE` 引用，缺少资源时拒绝激活新表。宿主显式安装和 DNS 应答过滤有各自的加载路径。
+[SOCKS5 入口](../src/engine/inbound/socks5.rs)按控制连接维护 UDP 队列。调度器在同一把锁下核算待处理帧、缓冲容量和工作线程名额，路由、解析与网络 I/O 均在锁外执行。每条关联最多 24 个工作线程，额外线程空闲 10 秒后退出。控制连接关闭时取消关联、清空待处理帧并唤醒空闲线程。
 
-路由和 DNS 可通过[共享读取器](../src/engine/geo/file.rs)复用同一份 `Country.mmdb`、`geoip.dat` 或 `geosite.dat` 原始字节。读取器按路径串行核对文件内容，其他路径可以同时读取。文件内容变化后，已启用的读者继续使用原快照。索引直接持有输入缓冲区，分类编译结果仍由各索引单独维护。
+[结构化动作](Rules.md#结构化路由动作)和字符串规则共用有序路由表。导入时检查条件、目标与引用，生成新表失败时保留正在使用的表。[WebAssembly 条件](../src/engine/predicate.rs)读取当前连接的数值元数据。短整数条件使用固定栈，其他模块由[内核解释器](../src/engine/wasm_vm.rs)在独立实例中执行。[配置转换器](../src/engine/script.rs)只在宿主主动调用时运行，输出经过完整导入校验。
 
-[静态代理链](../src/engine/outbound/chain.rs)在一次注册表读取中取得全链节点的共享引用。释放读锁后仅拨号首跳，后续握手沿同一条流依次建立。每次读写共享一个截止时间，建立隧道后移除握手超时。HTTP CONNECT 响应后已经到达的字节交给下一跳或最终接收方。
+[Geo 数据库](../src/geodata/geoip.rs)由路由器按需初始化。非空规则表若只含 `MATCH`、域名、CIDR 或本地 `GEOIP,LAN`、`GEOIP,PRIVATE` 等条件，路由器会跳过默认数据库的文件读取和索引构建。空规则表仍为 CN 自动直连准备数据库。启动和重载会递归检查逻辑规则中的外部 `GEOIP`、`GEOSITE` 引用，缺少资源时拒绝激活新表。宿主显式安装和 DNS 应答过滤有各自的加载路径。
+
+路由和 DNS 可通过[共享读取器](../src/geodata/geo/file.rs)复用同一份 `Country.mmdb`、`geoip.dat` 或 `geosite.dat` 原始字节。读取器按路径串行核对文件内容，其他路径可以同时读取。文件内容变化后，已启用的读者继续使用原快照。索引直接持有输入缓冲区，分类编译结果仍由各索引单独维护。
+
+[同步 TCP 拨号器](../src/engine/outbound/tcp.rs)只接收取消信号和目标地址。DIRECT、SOCKS4/4a、SOCKS5、HTTP CONNECT、Shadowsocks 和静态链建立上游后，才把两端交给中继。握手失败不会读取入站业务字节。中继负责半关闭、取消和连接计量，不自动重放已发送的数据。需要专用流控的出站继续使用各自的转发实现。
+
+[自动组重试](../src/engine/outbound/group/candidate.rs)按连接记录已尝试的节点、最近一次拨号错误、剩余次数和截止时间。嵌套自动组共享这一份状态。子组耗尽可重试节点后交还未读写的客户端流，父组才能继续。手动选择、亲和策略和认证拒绝会终止父组重选。
+
+[协议监听器](../src/engine/inbound/protocol.rs)负责认证和连接生命周期。GOST Relay 的 TCP 成功响应延迟到上游就绪后发送。Shadowsocks 入站与出站共用[协议编解码器](../src/protocol/shadowsocks.rs)和[握手期限](../src/common/stream/handshake.rs)，两端无需相互引用。
+
+[原生 UDP 入口](../src/engine/inbound/datagrams.rs)由一个接收线程按客户端端点分配到 4 个有界队列，每次提交都通过[会话上下文](../src/engine/inbound/session.rs)重新选路。提交前释放关联表锁，停机时撤销连接登记。[Shadowsocks](../src/engine/inbound/protocol/shadowsocks/native.rs)负责报文认证、盐值检查及应答加密。[TPROXY](../src/engine/inbound/transparent/udp.rs)通过 `recvmsg` 获取原始目标，回包时临时绑定该地址，避免长驻的已连接 UDP 套接字截获后续请求。
+
+[UDP 会话表](../src/engine/outbound/udp_sessions.rs)按回包接收方、网络代次和目标地址管理关联。DIRECT 与 SOCKS5 把报文提交和异步回包分开，同一关联可接收多次响应。VMess、Trojan 和 UoT 共用[流式 UDP 会话管理](../src/engine/outbound/stream_udp.rs)。每个关联仅有一个读取者。首个写入者在原有 DNS 上下文中拨号，回包回调在释放编解码器锁后执行。阻塞请求独立建流，避免迟到的回复被其他调用方接收。
+
+共享 UDP 会话表在 `disconnect` 时撤销当前代次，清空登记并在锁外释放旧关联。建立中的旧连接无法登记，旧读取线程退出时也无法移除同一目标的新映射。使用独立读取线程的关联采用 512 KiB 线程栈。VLESS 在 Unix 和 Windows 上使用共享轮询线程。
+
+DIRECT、SOCKS5、Shadowsocks 和 ShadowsocksR 共用[数据报收发](../src/common/datagram.rs)。在 Unix 和 Windows 上，套接字可读后才借用接收缓冲区，空闲时最多缓存 16 块。发送前按实际对端检查封装后的报文长度，IPv4 映射地址按 IPv4 处理。Socks5 的认证控制连接关闭时，读取线程丢弃已到达的迟到回复。
+
+[Snell 记录层](../src/protocol/snell.rs)处理双向密钥派生、认证和记录边界。入站负责鉴权与选路，出站负责拨号和握手。Snell 与 Shadowsocks 复用[盐值窗口](../src/protocol/salts.rs)，由[监听器注册表](../src/engine/inbound/protocol/psk.rs)按内核实例、协议和凭据摘要隔离。同一凭据在重载期间沿用原窗口。接收端先验证完整记录，再登记盐值，最后交付明文。
+
+[Vision 编解码器](../src/protocol/vless/vision.rs)由 VLESS 入站和出站共用。两端从握手开始按记录读取外层 TLS，避免预读同一 TCP 段中紧随 `DIRECT` 的字节。VLESS 响应头由 TLS 适配器写入，首个 XUDP 会话帧由 Vision 解码。XUDP 连接禁止切换为直传。
+
+[XUDP 入站](../src/engine/inbound/protocol/udp.rs)为每个会话号创建独立的回包接收端。提交任务和已排队的回复只持有会话有效期的弱引用。收到 `END` 后，即使某次阻塞发送尚未返回，原来的回复也无法进入复用该会话号的新映射。
+
+TUIC 和两个版本的 Hysteria 共用[QUIC 关联表](../src/engine/outbound/quic_relay/associations.rs)。每条连接最多一个 UDP 读取线程，同时处理单次交换和持续回包。最后一个关联结束后线程退出，已释放的会话号隔离 30 秒。
+
+[Smart 计时](../src/engine/outbound/group/smart/timing.rs)分别记录成功拨号与 TLS 首响应延迟。每次写入前核对代理实例和网络代次，锁繁忙时跳过采样。慢站点和地址族故障记录按需分配，每张表最多 2,048 项。两个不同主机在 60 秒内的慢样本才会影响其他目的地。任一样本被淘汰后，这项跨站惩罚随之失效。
+
+[出站管理器](../src/engine/outbound.rs)在引擎启动后调度策略组探测。重载成功时停止旧组的调度。[订阅刷新](../src/engine/outbound/provider_groups.rs)比较成员顺序和代理实例，沿反向依赖重建受影响的组及其祖先。配置不变的节点保留会话和健康记录。停机会取消后续探测，已发出的请求可能等待网络超时。每次重启都使用新的取消令牌。
+
+[静态代理链](../src/engine/outbound/group/chain.rs)是策略组的私有模块。它在一次注册表读取中取得全链节点的共享引用。释放读锁后仅拨号首跳，后续握手沿同一条流依次建立。HTTP CONNECT 响应后已经到达的字节交给下一跳或最终接收方。
+
+首跳实现 TCP 层的 `RelayEntry`，单跳拨号和多跳协商共用协议握手。[公共流模块](../src/common/stream/handshake.rs)用 `Handshake` 和 `BoundedSocket` 在每次底层读写前计算剩余时间，`cancel_handshake` 负责中断等待。具体协议直接使用这些工具和[借用地址编码](../src/protocol/address.rs)，不需要调用策略组调度器。
 
 [NaiveProxy](../src/engine/outbound/naive.rs) 与 [MASQUE](../src/engine/outbound/masque.rs) 共用 HTTP/2 帧处理、流控和关闭逻辑。NaiveProxy 使用普通 CONNECT 承载 TCP。MASQUE 的扩展 CONNECT 需先确认对端 SETTINGS，数据由 Capsule 边界分隔。MASQUE 也可由 TLS 协商 HTTP/1.1，再执行 Upgrade。
 

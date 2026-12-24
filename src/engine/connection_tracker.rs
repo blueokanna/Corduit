@@ -3,11 +3,11 @@
 
 use crate::common::cancel::CancellationToken;
 use dashmap::DashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-/// Unique connection ID generator
+// IDs stay unique across managers so a stale ID cannot close an unrelated flow.
 static CONNECTION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Generate a unique connection ID
@@ -35,6 +35,8 @@ pub struct TrackedConnection {
     pub rule_payload: String,
     pub process_name: Option<String>,
     cancel: CancellationToken,
+    // The table owns every active row. A strong back-reference would keep both alive.
+    owner: Option<Weak<TrackerState>>,
 }
 
 impl TrackedConnection {
@@ -49,29 +51,17 @@ impl TrackedConnection {
         rule: String,
         rule_payload: String,
     ) -> Self {
-        let start = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        Self {
-            id: generate_connection_id(),
+        Self::new_with_ip(
             inbound_tag,
             outbound_tag,
             host,
-            destination_ip: parking_lot::RwLock::new(None),
+            None,
             destination_port,
             protocol,
             network,
-            upload_bytes: AtomicU64::new(0),
-            download_bytes: AtomicU64::new(0),
-            start_time: Instant::now(),
-            start_timestamp: start,
             rule,
             rule_payload,
-            process_name: None,
-            cancel: CancellationToken::new(),
-        }
+        )
     }
 
     /// Create a new tracked connection with destination IP address
@@ -97,6 +87,7 @@ impl TrackedConnection {
             inbound_tag,
             outbound_tag,
             host,
+            owner: None,
             destination_ip: parking_lot::RwLock::new(destination_ip),
             destination_port,
             protocol,
@@ -109,6 +100,17 @@ impl TrackedConnection {
             rule_payload,
             process_name: None,
             cancel: CancellationToken::new(),
+        }
+    }
+
+    /// The accounting table this connection was registered with. Only legacy
+    /// callers that never registered a connection use the default table.
+    pub fn tracker(&self) -> Arc<ConnectionTracker> {
+        match &self.owner {
+            None => global_tracker(),
+            Some(owner) => Arc::new(ConnectionTracker {
+                state: owner.upgrade().unwrap_or_default(),
+            }),
         }
     }
 
@@ -148,8 +150,12 @@ impl TrackedConnection {
     }
 }
 
-/// Global connection tracker
+/// A manager's active connections, traffic totals and transfer rates.
 pub struct ConnectionTracker {
+    state: Arc<TrackerState>,
+}
+
+struct TrackerState {
     connections: DashMap<String, Arc<TrackedConnection>>,
     total_connections: AtomicU64,
     total_upload: AtomicU64,
@@ -166,8 +172,8 @@ pub struct ConnectionTracker {
     download_speed: AtomicU64,
 }
 
-impl ConnectionTracker {
-    pub fn new() -> Self {
+impl Default for TrackerState {
+    fn default() -> Self {
         Self {
             connections: DashMap::new(),
             total_connections: AtomicU64::new(0),
@@ -184,53 +190,73 @@ impl ConnectionTracker {
             download_speed: AtomicU64::new(0),
         }
     }
+}
 
-    /// Add global upload bytes (called from relay functions)
+impl ConnectionTracker {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::default(),
+        }
+    }
+
+    /// Record bytes uploaded through a proxy on this tracker.
     pub fn add_global_upload(&self, bytes: u64) {
-        self.proxy_upload.fetch_add(bytes, Ordering::Relaxed);
+        self.state.proxy_upload.fetch_add(bytes, Ordering::Relaxed);
         self.add_upload_total(bytes);
     }
 
     pub fn add_direct_upload(&self, bytes: u64) {
-        self.direct_upload.fetch_add(bytes, Ordering::Relaxed);
+        self.state.direct_upload.fetch_add(bytes, Ordering::Relaxed);
         self.add_upload_total(bytes);
     }
 
     fn add_upload_total(&self, bytes: u64) {
-        self.total_upload.fetch_add(bytes, Ordering::Relaxed);
-        self.realtime_upload.fetch_add(bytes, Ordering::Relaxed);
+        self.state.total_upload.fetch_add(bytes, Ordering::Relaxed);
+        self.state
+            .realtime_upload
+            .fetch_add(bytes, Ordering::Relaxed);
         self.maybe_update_speed();
     }
 
-    /// Add global download bytes (called from relay functions)
+    /// Record bytes downloaded through a proxy on this tracker.
     pub fn add_global_download(&self, bytes: u64) {
-        self.proxy_download.fetch_add(bytes, Ordering::Relaxed);
+        self.state
+            .proxy_download
+            .fetch_add(bytes, Ordering::Relaxed);
         self.add_download_total(bytes);
     }
 
     pub fn add_direct_download(&self, bytes: u64) {
-        self.direct_download.fetch_add(bytes, Ordering::Relaxed);
+        self.state
+            .direct_download
+            .fetch_add(bytes, Ordering::Relaxed);
         self.add_download_total(bytes);
     }
 
     fn add_download_total(&self, bytes: u64) {
-        self.total_download.fetch_add(bytes, Ordering::Relaxed);
-        self.realtime_download.fetch_add(bytes, Ordering::Relaxed);
+        self.state
+            .total_download
+            .fetch_add(bytes, Ordering::Relaxed);
+        self.state
+            .realtime_download
+            .fetch_add(bytes, Ordering::Relaxed);
         self.maybe_update_speed();
     }
 
     /// Update speed calculation if enough time has passed
     fn maybe_update_speed(&self) {
-        if let Ok(mut last_update) = self.last_speed_update.try_write() {
+        if let Ok(mut last_update) = self.state.last_speed_update.try_write() {
             let elapsed = last_update.elapsed();
             if elapsed >= std::time::Duration::from_millis(500) {
                 let secs = elapsed.as_secs_f64();
                 if secs > 0.0 {
-                    let upload = self.realtime_upload.swap(0, Ordering::Relaxed);
-                    let download = self.realtime_download.swap(0, Ordering::Relaxed);
-                    self.upload_speed
+                    let upload = self.state.realtime_upload.swap(0, Ordering::Relaxed);
+                    let download = self.state.realtime_download.swap(0, Ordering::Relaxed);
+                    self.state
+                        .upload_speed
                         .store((upload as f64 / secs) as u64, Ordering::Relaxed);
-                    self.download_speed
+                    self.state
+                        .download_speed
                         .store((download as f64 / secs) as u64, Ordering::Relaxed);
                 }
                 *last_update = Instant::now();
@@ -240,15 +266,17 @@ impl ConnectionTracker {
 
     /// Force update speed calculation (called periodically from FFI)
     pub fn update_speed(&self) {
-        if let Ok(mut last_update) = self.last_speed_update.write() {
+        if let Ok(mut last_update) = self.state.last_speed_update.write() {
             let elapsed = last_update.elapsed();
             let secs = elapsed.as_secs_f64();
             if secs > 0.0 {
-                let upload = self.realtime_upload.swap(0, Ordering::Relaxed);
-                let download = self.realtime_download.swap(0, Ordering::Relaxed);
-                self.upload_speed
+                let upload = self.state.realtime_upload.swap(0, Ordering::Relaxed);
+                let download = self.state.realtime_download.swap(0, Ordering::Relaxed);
+                self.state
+                    .upload_speed
                     .store((upload as f64 / secs) as u64, Ordering::Relaxed);
-                self.download_speed
+                self.state
+                    .download_speed
                     .store((download as f64 / secs) as u64, Ordering::Relaxed);
             }
             *last_update = Instant::now();
@@ -257,36 +285,38 @@ impl ConnectionTracker {
 
     /// Get current upload speed in bytes/sec
     pub fn upload_speed(&self) -> u64 {
-        self.upload_speed.load(Ordering::Relaxed)
+        self.state.upload_speed.load(Ordering::Relaxed)
     }
 
     /// Get current download speed in bytes/sec
     pub fn download_speed(&self) -> u64 {
-        self.download_speed.load(Ordering::Relaxed)
+        self.state.download_speed.load(Ordering::Relaxed)
     }
 
     /// Start tracking a new connection
-    pub fn track(&self, conn: TrackedConnection) -> Arc<TrackedConnection> {
+    pub fn track(&self, mut conn: TrackedConnection) -> Arc<TrackedConnection> {
+        conn.owner = Some(Arc::downgrade(&self.state));
         let id = conn.id.clone();
         let conn_arc = Arc::new(conn);
-        self.connections.insert(id, Arc::clone(&conn_arc));
-        self.total_connections.fetch_add(1, Ordering::Relaxed);
+        self.state.connections.insert(id, Arc::clone(&conn_arc));
+        self.state.total_connections.fetch_add(1, Ordering::Relaxed);
         conn_arc
     }
 
     /// Remove a connection from tracking
     pub fn untrack(&self, id: &str) {
-        self.connections.remove(id);
+        self.state.connections.remove(id);
     }
 
     /// Get a connection by ID
     pub fn get(&self, id: &str) -> Option<Arc<TrackedConnection>> {
-        self.connections.get(id).map(|c| Arc::clone(&c))
+        self.state.connections.get(id).map(|c| Arc::clone(&c))
     }
 
     /// Get all active connections
     pub fn get_all(&self) -> Vec<Arc<TrackedConnection>> {
-        self.connections
+        self.state
+            .connections
             .iter()
             .map(|entry| Arc::clone(entry.value()))
             .collect()
@@ -294,33 +324,32 @@ impl ConnectionTracker {
 
     /// Get active connection count
     pub fn active_count(&self) -> usize {
-        self.connections.len()
+        self.state.connections.len()
     }
 
     /// Get total connection count (including closed)
     pub fn total_count(&self) -> u64 {
-        self.total_connections.load(Ordering::Relaxed)
+        self.state.total_connections.load(Ordering::Relaxed)
     }
 
     /// Get total upload bytes
     pub fn total_upload(&self) -> u64 {
-        // Global traffic is already tracked via add_global_upload
-        self.total_upload.load(Ordering::Relaxed)
+        self.state.total_upload.load(Ordering::Relaxed)
     }
 
     /// Get total download bytes
     pub fn total_download(&self) -> u64 {
-        self.total_download.load(Ordering::Relaxed)
+        self.state.total_download.load(Ordering::Relaxed)
     }
 
     /// Payload bytes at the actual leaf outbound, including closed flows.
     /// A direct exit is a transport classification, not a country assertion.
     pub fn route_totals(&self) -> (u64, u64, u64, u64) {
         (
-            self.direct_upload.load(Ordering::Relaxed),
-            self.direct_download.load(Ordering::Relaxed),
-            self.proxy_upload.load(Ordering::Relaxed),
-            self.proxy_download.load(Ordering::Relaxed),
+            self.state.direct_upload.load(Ordering::Relaxed),
+            self.state.direct_download.load(Ordering::Relaxed),
+            self.state.proxy_upload.load(Ordering::Relaxed),
+            self.state.proxy_download.load(Ordering::Relaxed),
         )
     }
 
@@ -330,7 +359,7 @@ impl ConnectionTracker {
     /// from the list, while the token is what actually tears the relay down
     /// and frees its sockets.
     pub fn close_connection(&self, id: &str) -> bool {
-        let Some((_, conn)) = self.connections.remove(id) else {
+        let Some((_, conn)) = self.state.connections.remove(id) else {
             return false;
         };
         conn.cancellation_token().cancel();
@@ -339,7 +368,12 @@ impl ConnectionTracker {
 
     /// Close all connections
     pub fn close_all(&self) {
-        let ids: Vec<String> = self.connections.iter().map(|e| e.key().clone()).collect();
+        let ids: Vec<String> = self
+            .state
+            .connections
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
         for id in ids {
             self.close_connection(&id);
         }
@@ -348,20 +382,20 @@ impl ConnectionTracker {
     /// Reset all statistics (called when service restarts)
     pub fn reset(&self) {
         self.close_all();
-        self.connections.clear();
-        self.total_connections.store(0, Ordering::Relaxed);
-        self.total_upload.store(0, Ordering::Relaxed);
-        self.total_download.store(0, Ordering::Relaxed);
-        self.direct_upload.store(0, Ordering::Relaxed);
-        self.direct_download.store(0, Ordering::Relaxed);
-        self.proxy_upload.store(0, Ordering::Relaxed);
-        self.proxy_download.store(0, Ordering::Relaxed);
-        self.realtime_upload.store(0, Ordering::Relaxed);
-        self.realtime_download.store(0, Ordering::Relaxed);
-        self.upload_speed.store(0, Ordering::Relaxed);
-        self.download_speed.store(0, Ordering::Relaxed);
+        self.state.connections.clear();
+        self.state.total_connections.store(0, Ordering::Relaxed);
+        self.state.total_upload.store(0, Ordering::Relaxed);
+        self.state.total_download.store(0, Ordering::Relaxed);
+        self.state.direct_upload.store(0, Ordering::Relaxed);
+        self.state.direct_download.store(0, Ordering::Relaxed);
+        self.state.proxy_upload.store(0, Ordering::Relaxed);
+        self.state.proxy_download.store(0, Ordering::Relaxed);
+        self.state.realtime_upload.store(0, Ordering::Relaxed);
+        self.state.realtime_download.store(0, Ordering::Relaxed);
+        self.state.upload_speed.store(0, Ordering::Relaxed);
+        self.state.download_speed.store(0, Ordering::Relaxed);
 
-        if let Ok(mut last_update) = self.last_speed_update.write() {
+        if let Ok(mut last_update) = self.state.last_speed_update.write() {
             *last_update = Instant::now();
         }
     }
@@ -444,6 +478,28 @@ pub fn cancellation_for(connection: Option<&Arc<TrackedConnection>>) -> Cancella
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_rows_release_the_table_and_do_not_fall_back_to_the_singleton() {
+        let tracker = ConnectionTracker::new();
+        let state = Arc::downgrade(&tracker.state);
+        let connection = tracker.track(TrackedConnection::new(
+            "mixed".into(),
+            "proxy".into(),
+            "example.org".into(),
+            443,
+            "HTTPS".into(),
+            "tcp".into(),
+            "MATCH".into(),
+            String::new(),
+        ));
+        drop(tracker);
+        assert!(state.upgrade().is_none());
+        assert!(!Arc::ptr_eq(
+            &connection.tracker().state,
+            &global_tracker().state
+        ));
+    }
 
     #[test]
     fn the_display_address_is_writable_after_tracking() {

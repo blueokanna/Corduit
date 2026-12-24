@@ -26,7 +26,7 @@ impl ChaCha20 {
     }
 
     /// HChaCha20 subkey for the XChaCha20-Poly1305 WireGuard cookie reply.
-    #[cfg(feature = "wireguard")]
+    #[cfg(feature = "std")]
     pub(crate) fn hchacha20(key: &[u8; 32], input: &[u8; 16]) -> [u8; 32] {
         let mut words = Self::new(key, input[4..].try_into().unwrap(), load_u32_le(input)).state;
         permute(&mut words, 20);

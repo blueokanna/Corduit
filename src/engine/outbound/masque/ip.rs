@@ -10,7 +10,8 @@ use super::super::{
     ip_stack::{IpLink, MAX_BURST, receive_batch},
 };
 use super::{IDLE, MasqueOutbound, SETUP, capsule, next_capsule, remaining};
-use crate::common::{CancellationToken, socket::resolve_host, stream::BoxStream};
+use crate::common::stream::handshake::{Handshake, cancel_handshake};
+use crate::common::{CancellationToken, stream::BoxStream};
 use crate::engine::config::{OutboundConfig, OutboundType};
 use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
@@ -47,14 +48,7 @@ struct Driver {
     control: Control,
 }
 
-fn unicast(ip: IpAddr) -> bool {
-    !ip.is_loopback()
-        && smoltcp::wire::IpAddress::from(ip).is_unicast()
-        && match ip {
-            IpAddr::V4(v4) => !v4.is_link_local() && v4.octets()[0] != 0,
-            IpAddr::V6(v6) => !v6.is_unicast_link_local() && v6.to_ipv4_mapped().is_none(),
-        }
-}
+use crate::engine::config::chain_options::connect_ip_unicast as unicast;
 
 impl ConnectIpOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
@@ -66,10 +60,6 @@ impl ConnectIpOutbound {
             slots: Default::default(),
             udp_publication: Mutex::new(()),
         })
-    }
-
-    pub(in crate::engine::outbound) fn accepts_hop(host: &str) -> bool {
-        host.parse().is_ok_and(unicast)
     }
 
     pub(in crate::engine::outbound) fn open_hop(
@@ -118,7 +108,7 @@ impl ConnectIpOutbound {
             old.link.stop();
         }
         let tcp = self.endpoint.dial(end)?;
-        let handshake = super::super::chain::cancel_handshake(&tcp, token)?;
+        let handshake = cancel_handshake(&tcp, token)?;
         check()?;
         let (stream, prefix) = self.endpoint.open_stream(tcp, "connect-ip", PATH, end)?;
         let mut driver = Driver {
@@ -183,7 +173,9 @@ impl ConnectIpOutbound {
     ) -> Result<(Arc<Session>, SocketAddr)> {
         let candidates = match target {
             TargetAddr::Ip(remote) => vec![*remote],
-            TargetAddr::Domain(host, port) => resolve_host(host, *port, remaining(end)?)?,
+            TargetAddr::Domain(host, port) => {
+                crate::common::socket::resolve_destination(host, *port, remaining(end)?)?
+            }
         };
         let mut families = Vec::with_capacity(2);
         for remote in &candidates {
@@ -284,7 +276,7 @@ const POLL_SETUP: Duration = Duration::from_millis(100);
 
 impl Driver {
     fn write(&mut self, bytes: &[u8], timeout: Duration) -> Result<()> {
-        let mut io = super::super::chain::Handshake {
+        let mut io = Handshake {
             io: &mut *self.stream,
             end: Instant::now() + timeout,
         };
@@ -422,6 +414,25 @@ impl Drop for ConnectIpOutbound {
     }
 }
 
+impl crate::engine::outbound::RelayEntry for ConnectIpOutbound {
+    fn returns_ip_channel(&self) -> bool {
+        true
+    }
+
+    fn accepts_next_hop(&self, next: &TargetAddr) -> bool {
+        matches!(next, TargetAddr::Ip(addr) if addr.port() != 0 && unicast(addr.ip()))
+    }
+
+    fn dial_entry(
+        &self,
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        self.open_hop(target, end, Some(cancel))
+    }
+}
+
 impl OutboundProxy for ConnectIpOutbound {
     fn tag(&self) -> &str {
         self.endpoint.tag()
@@ -446,6 +457,9 @@ impl OutboundProxy for ConnectIpOutbound {
             }
         }
         Ok(())
+    }
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
     }
     fn supports_udp(&self) -> bool {
         true

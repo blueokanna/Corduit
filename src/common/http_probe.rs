@@ -1,7 +1,7 @@
 //! Bounded HTTP latency measurement over a connected TCP tunnel.
 //! Transport setup, TLS and the response share one wall-clock budget.
+use crate::common::error::{Error, Result};
 use crate::common::stream::{BoxStream, SyncStream};
-use crate::engine::error::{Error, Result};
 use courierust::courierust_error::Error as IoError;
 use courierust::courierust_h1 as h1;
 use courierust::courierust_http::uri::Url;
@@ -78,7 +78,17 @@ impl HttpProbe {
         if self.url.scheme == "https" {
             let mut tls = super::http::shared_tls_connector()
                 .connect(&self.url.host, transport.clone(), transport)
-                .map_err(|e| Error::network(format!("Probe TLS handshake failed: {e}")))?;
+                .map_err(|e| {
+                    use courierust::courierust_tls::TlsError;
+                    let message = format!("Probe TLS handshake failed: {e}");
+                    match e {
+                        TlsError::Certificate(_) | TlsError::Alert { .. } => Error::Tls {
+                            message,
+                            source: None,
+                        },
+                        _ => Error::network(message),
+                    }
+                })?;
             exchange(&mut tls, request.as_bytes())?;
         } else {
             exchange(&mut transport, request.as_bytes())?;

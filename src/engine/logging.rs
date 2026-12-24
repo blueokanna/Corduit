@@ -57,6 +57,7 @@ static LOG_BUFFER: std::sync::LazyLock<Arc<Mutex<LogBuffer>>> =
 /// Buffer for storing recent log messages
 pub struct LogBuffer {
     logs: VecDeque<String>,
+    sequence: u64,
     max_size: usize,
     bytes: usize,
 }
@@ -65,6 +66,7 @@ impl LogBuffer {
     pub fn new(max_size: usize) -> Self {
         Self {
             logs: VecDeque::with_capacity(max_size),
+            sequence: 0,
             max_size,
             bytes: 0,
         }
@@ -93,6 +95,19 @@ impl LogBuffer {
         }
         self.bytes += log.len();
         self.logs.push_back(log);
+        self.sequence = self.sequence.saturating_add(1);
+    }
+
+    fn since(&self, cursor: &mut u64, limit: usize) -> (u64, Vec<String>) {
+        let unseen = self.sequence.saturating_sub(*cursor);
+        let count = unseen.min(self.logs.len() as u64).min(limit as u64) as usize;
+        *cursor = self.sequence;
+        let lines = self
+            .logs
+            .range(self.logs.len() - count..)
+            .cloned()
+            .collect();
+        (unseen - count as u64, lines)
     }
 
     pub fn get_logs(&self, count: usize) -> Vec<String> {
@@ -108,6 +123,17 @@ impl LogBuffer {
         self.logs.clear();
         self.bytes = 0;
     }
+}
+
+pub(crate) fn log_cursor() -> u64 {
+    LOG_BUFFER.lock().map_or(0, |buffer| buffer.sequence)
+}
+
+pub(crate) fn read_since(cursor: &mut u64, limit: usize) -> (u64, Vec<String>) {
+    LOG_BUFFER
+        .lock()
+        .map(|buffer| buffer.since(cursor, limit))
+        .unwrap_or_default()
 }
 
 /// Get recent logs from the buffer
@@ -209,6 +235,23 @@ pub fn set_log_level(level: LogLevel) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursors_report_eviction_and_clear_without_replaying_history() {
+        let mut buffer = super::LogBuffer::new(2);
+        let mut cursor = 0;
+        for line in ["a", "b", "b"] {
+            buffer.push(line.into());
+        }
+        assert_eq!(
+            buffer.since(&mut cursor, 2),
+            (1, vec!["b".into(), "b".into()])
+        );
+        assert_eq!(buffer.since(&mut cursor, 2), (0, vec![]));
+        buffer.push("c".into());
+        buffer.clear();
+        buffer.push("d".into());
+        assert_eq!(buffer.since(&mut cursor, 2), (1, vec!["d".into()]));
+    }
     use super::*;
 
     #[test]

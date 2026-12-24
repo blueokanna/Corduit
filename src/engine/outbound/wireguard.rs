@@ -10,6 +10,7 @@ use crate::common::driver_wake::{queued, transient};
 use crate::common::socket::{resolve_host, udp_bind_for};
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::chain_options::{compatible_peer, wireguard_address};
 use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
 use crate::protocol::wireguard::{
@@ -19,7 +20,7 @@ use crate::protocol::wireguard::{
 use courierust::courierust_net::outbound::generation;
 use parking_lot::Mutex;
 use smoltcp::wire::IpAddress;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,7 @@ fn protocol(e: crate::protocol::wireguard::WireGuardError) -> Error {
 impl WireguardOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
         crate::engine::config::validate_node_options(&config, &config.tag)?;
+        let local_address = wireguard_address(&config)?;
         let server = config
             .server
             .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
@@ -100,7 +102,6 @@ impl WireguardOutbound {
         let preshared_key = option(&["preshared-key", "presharedKey", "pre-shared-key"])
             .map(decode_base64_key)
             .transpose()?;
-        let local_address = Self::inner_address(&config.options)?;
         let mtu = config
             .options
             .get("mtu")
@@ -124,38 +125,6 @@ impl WireguardOutbound {
             local_address,
             mtu,
             link: Mutex::new(None),
-        })
-    }
-
-    fn inner_address(
-        options: &std::collections::HashMap<String, nextjson::Value>,
-    ) -> Result<IpAddr> {
-        match ["local-address", "localAddress", "ip", "ipv6"]
-            .iter()
-            .find_map(|k| options.get(*k))
-            .and_then(nextjson::Value::as_str)
-        {
-            Some(s) => s
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .parse()
-                .map_err(|_| Error::config("Invalid WireGuard local address")),
-            None => Ok(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
-        }
-    }
-
-    fn accepts(local: IpAddr, remote: IpAddr) -> bool {
-        remote.is_ipv4() == local.is_ipv4()
-            && IpAddress::from(remote).is_unicast()
-            && remote != local
-            && !remote.is_loopback()
-    }
-
-    pub(super) fn accepts_hop(config: &OutboundConfig, host: &str) -> bool {
-        Self::inner_address(&config.options).is_ok_and(|local| {
-            host.parse()
-                .is_ok_and(|remote| Self::accepts(local, remote))
         })
     }
 
@@ -184,12 +153,14 @@ impl WireguardOutbound {
 
     pub(super) fn destination(&self, target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {
         let valid =
-            |addr: &SocketAddr| addr.port() != 0 && Self::accepts(self.local_address, addr.ip());
+            |addr: &SocketAddr| addr.port() != 0 && compatible_peer(self.local_address, addr.ip());
         match target {
             TargetAddr::Ip(addr) => Some(*addr).filter(valid),
-            TargetAddr::Domain(host, port) => resolve_host(host, *port, remaining(deadline)?)?
-                .into_iter()
-                .find(valid),
+            TargetAddr::Domain(host, port) => {
+                crate::common::socket::resolve_destination(host, *port, remaining(deadline)?)?
+                    .into_iter()
+                    .find(valid)
+            }
         }
         .ok_or_else(|| Error::network("WireGuard target has no compatible unicast address"))
     }
@@ -493,6 +464,25 @@ impl Drop for WireguardOutbound {
     }
 }
 
+impl crate::engine::outbound::RelayEntry for WireguardOutbound {
+    fn returns_ip_channel(&self) -> bool {
+        true
+    }
+
+    fn accepts_next_hop(&self, next: &TargetAddr) -> bool {
+        crate::engine::config::chain_options::accepts_peer(self.local_address, next)
+    }
+
+    fn dial_entry(
+        &self,
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        self.open_hop(target, end, Some(cancel))
+    }
+}
+
 impl OutboundProxy for WireguardOutbound {
     fn connect(&self) -> Result<()> {
         self.connected(Instant::now() + SETUP, &CancellationToken::new())
@@ -514,6 +504,9 @@ impl OutboundProxy for WireguardOutbound {
     }
     fn server_addr(&self) -> Option<(String, u16)> {
         Some((self.server.clone(), self.port))
+    }
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
     }
     fn supports_udp(&self) -> bool {
         true

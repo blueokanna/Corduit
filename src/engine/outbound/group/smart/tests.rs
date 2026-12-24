@@ -18,6 +18,7 @@ struct Proxy {
     calls: AtomicUsize,
     udp: AtomicBool,
     fail: AtomicBool,
+    reject_tls: AtomicBool,
 }
 
 impl Proxy {
@@ -55,6 +56,12 @@ impl OutboundProxy for Proxy {
     }
     fn test_http_latency(&self, url: &str, _: Duration) -> Result<Duration> {
         self.checks.fetch_add(1, Ordering::Relaxed);
+        if self.reject_tls.load(Ordering::Relaxed) && url == WEB {
+            return Err(Error::Tls {
+                message: "certificate refused".into(),
+                source: None,
+            });
+        }
         self.probes
             .read()
             .get(url)
@@ -130,6 +137,33 @@ fn pick(group: &GroupOutbound, target: &TargetAddr) -> String {
 }
 
 #[test]
+fn a_tls_denial_discards_the_whole_probe_round_for_that_member() {
+    let (group, a, b) = fixture();
+    let smart = group.smart.as_ref().unwrap();
+    let before = smart.state.read().members[0].measured_at;
+    let checks = a.checks.load(Ordering::Relaxed);
+    a.probes.write().clear();
+    a.reject_tls.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        group.probe_all();
+    }
+    assert_eq!(smart.state.read().members[0].measured_at, before);
+    assert_eq!(group.health.read()["A"].consecutive_failures, 0);
+    assert_eq!(a.checks.load(Ordering::Relaxed) - checks, 9);
+    assert_eq!(b.checks.load(Ordering::Relaxed), 16);
+    assert_eq!(pick(&group, &host("web.test")), "A");
+    let mut ordinary = group.config.clone();
+    ordinary.outbound_type = crate::engine::config::OutboundType::Fallback;
+    ordinary.options.remove("urls");
+    ordinary.options.remove("strategy");
+    ordinary.options.insert("url".into(), WEB.into());
+    let ordinary = GroupOutbound::new(ordinary, group.registry.clone()).unwrap();
+    ordinary.probe_all();
+    assert!(!ordinary.health.read().contains_key("A"));
+    assert!(ordinary.health.read().contains_key("B"));
+}
+
+#[test]
 fn chooses_by_service_then_family_and_does_not_let_partial_failure_retire_a_member() {
     let (group, a, b) = fixture();
     assert_eq!(pick(&group, &host("WEB.test.")), "A");
@@ -188,6 +222,59 @@ fn failed_tcp_is_consumed_once_and_only_future_matching_connections_move() {
             .iter()
             .all(|v| v.load(Ordering::Relaxed) == 0)
     );
+}
+
+#[test]
+fn udp_pins_separate_numeric_replies_from_one_shot_adapters() {
+    use crate::engine::outbound::group::udp::Delivery;
+    use crate::engine::outbound::{DirectOutbound, ReplyAddress};
+    let (group, one_shot, _) = fixture();
+    let name = host("web.test");
+    let tracker = Arc::new(crate::engine::connection_tracker::ConnectionTracker::new());
+    let strict =
+        UdpReplySink::with_source_preference(tracker.clone(), ReplyAddress::RequireIp, |_, _| {
+            panic!("name cannot be sent to an IP-only client")
+        });
+    assert!(!group.accepts_udp_domain(true));
+    assert!(group.udp_submit(&name, b"skipped", &strict).is_err());
+    assert!(one_shot.udp_submit(&name, b"skipped", &strict).is_err());
+    assert_eq!(one_shot.calls.load(Ordering::Relaxed), 0);
+    strict.deliver(&name, b"ignored");
+    strict.deliver_direct(&name, b"ignored");
+    assert_eq!(tracker.total_download(), 0);
+    assert_eq!(tracker.route_totals(), (0, 0, 0, 0));
+    let direct = DirectOutbound::new(nextjson::from_str(r#"{"type":"direct","tag":"B"}"#).unwrap());
+    group.registry.write().insert("B".into(), Arc::new(direct));
+    let select = |delivery| {
+        group
+            .with_udp(&name, delivery, |node| Ok(node.tag().to_owned()))
+            .unwrap()
+    };
+    assert_eq!(select(Delivery::Submit), "A");
+    assert_eq!(select(Delivery::IpReply), "B");
+    assert_eq!(select(Delivery::Submit), "A");
+    assert_eq!(select(Delivery::IpReply), "B");
+    let failed: Result<()> = group.with_udp(&name, Delivery::IpReply, |node| {
+        assert_eq!(node.tag(), "B");
+        Err(Error::network("reply address unavailable"))
+    });
+    assert!(failed.is_err());
+    assert!(
+        group
+            .with_udp(&name, Delivery::IpReply, |_| Ok(()))
+            .is_err()
+    );
+    one_shot.udp.store(false, Ordering::Relaxed);
+    assert_eq!(select(Delivery::Submit), "B");
+    assert!(
+        group
+            .with_udp(&name, Delivery::IpReply, |_| Ok(()))
+            .is_err()
+    );
+    one_shot.udp.store(true, Ordering::Relaxed);
+    group.registry.write().insert("B".into(), one_shot.clone());
+    assert!(group.udp_submit(&name, b"retired", &strict).is_err());
+    assert_eq!(one_shot.calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -275,6 +362,29 @@ fn a_queued_datagram_cannot_heal_an_outage_or_keep_a_degraded_family_pinned() {
             .0,
         1
     );
+}
+
+#[test]
+fn large_idle_groups_allocate_no_per_member_failure_history() {
+    let group = build(&[WEB]).unwrap();
+    let smart = Smart::new(&group.config, WEB, Duration::from_secs(3), 10_000).unwrap();
+    let state = smart.state.read();
+    assert_eq!(state.members.len(), 10_000);
+    assert!(size_of::<Member>() <= 40);
+    assert!(state.members.iter().all(|member| member.samples.is_empty()));
+    assert!(state.recent.is_empty());
+    drop(state);
+    let route = Route::new(&host("192.0.2.10"), true);
+    let now = Instant::now();
+    for i in 0..=MAX_FAILURES {
+        smart.report(i, route, false, now);
+    }
+    let state = smart.state.read();
+    assert_eq!(state.recent.len(), MAX_FAILURES);
+    assert!(!state.recent.contains(&(0, Family::V4, true)));
+    drop(state);
+    smart.report(1, route, true, now);
+    assert_eq!(smart.state.read().recent.len(), MAX_FAILURES - 1);
 }
 
 #[test]

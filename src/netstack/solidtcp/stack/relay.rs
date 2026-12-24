@@ -26,6 +26,7 @@ const WORKER_IDLE: Duration = Duration::from_secs(3);
 
 struct Pending {
     deadline: Instant,
+    dscp: u8,
     domain: Option<String>,
     frames: Vec<(Frame, usize)>,
 }
@@ -74,6 +75,7 @@ impl Relays {
         key: NatKey,
         domain: Option<Arc<str>>,
         payload: &[u8],
+        dscp: u8,
     ) -> Result<()> {
         let mut state = self.worker.lock();
         if !stack.is_running() {
@@ -152,6 +154,7 @@ impl Relays {
                 key,
                 Pending {
                     deadline: Instant::now() + super::PROXY_HANDSHAKE_TIMEOUT,
+                    dscp,
                     domain: domain.map(|name| name.to_string()),
                     frames: vec![(frame, payload.len())],
                 },
@@ -259,7 +262,7 @@ impl Shared {
         let _ = self.wake.send(&[1]);
     }
 
-    fn open(&self, deadline: Instant) -> Result<UdpAssociation> {
+    fn open(&self, deadline: Instant, flow: super::Flow) -> Result<UdpAssociation> {
         let remaining = || {
             deadline
                 .checked_duration_since(Instant::now())
@@ -271,12 +274,12 @@ impl Shared {
             remaining()?.min(Duration::from_secs(1)),
         )?;
         self.proxy
-            .open_udp_association(socket, &self.running, remaining()?)
+            .open_udp_association(socket, flow, &self.running, remaining()?)
     }
 
     fn dial(&self) {
         loop {
-            let (key, deadline) = {
+            let (key, deadline, dscp) = {
                 let mut table = self.table.lock();
                 self.jobs.wait_while_for(
                     &mut table,
@@ -288,13 +291,18 @@ impl Shared {
                     return;
                 }
                 let key = table.queue.pop_front().unwrap();
-                (key, table.opening[&key].deadline)
+                let pending = &table.opening[&key];
+                (key, pending.deadline, pending.dscp)
             };
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.open(deadline)))
-                    .unwrap_or_else(|_| {
-                        Err(SolidTcpError::UdpError("UDP handshake panicked".into()))
-                    });
+            let flow = super::Flow {
+                src: key.src,
+                dst: key.dst,
+                dscp,
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.open(deadline, flow)
+            }))
+            .unwrap_or_else(|_| Err(SolidTcpError::UdpError("UDP handshake panicked".into())));
             let mut table = self.table.lock();
             if !self.running.load(Ordering::Acquire) {
                 return;

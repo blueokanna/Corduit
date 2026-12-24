@@ -15,8 +15,11 @@ export RUSTFLAGS="-D warnings"
 cd "$(dirname "$0")/.." || exit 1
 
 log="${CI_LOCAL_LOG:-target/ci-linux.log}"
-tmp=$(mktemp)
-: > "$log"
+status=0
+mkdir -p "$(dirname "$log")" || exit 1
+tmp=$(mktemp) || exit 1
+trap 'rm -f "$tmp"' EXIT
+: > "$log" || exit 1
 echo "linux CI replica: $(rustc --version) / $(cargo --version)" >> "$log"
 
 run() {
@@ -26,6 +29,7 @@ run() {
     if "$@" > "$tmp" 2>&1; then
         echo "OK" >> "$log"
     else
+        status=1
         echo "FAILED" >> "$log"
         grep -E '^(error|warning)' "$tmp" | head -30 >> "$log"
         echo "--- tail ---" >> "$log"
@@ -37,12 +41,16 @@ run() {
 run "clippy --workspace --all-targets --all-features -D warnings" \
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 run "fmt --all -- --check" cargo fmt --all -- --check
+run "test --no-default-features --test module_layers" cargo test --locked --no-default-features --test module_layers
 run "test --workspace --all-features" cargo test --workspace --all-features
 run "test --workspace" cargo test --workspace
 run "check --no-default-features --features std" cargo check --no-default-features --features std
+for feature in sstp-core ip-tunnel sstp quic tuic hysteria hysteria2; do
+    run "check --no-default-features --features $feature --lib" cargo check --locked --no-default-features --features "$feature" --lib
+done
 run "check --no-default-features" cargo check --no-default-features
 run "doc --workspace --no-deps --all-features" cargo doc --workspace --no-deps --all-features
 
-rm -f "$tmp"
 echo "=== DONE ===" >> "$log"
 cat "$log"
+exit "$status"

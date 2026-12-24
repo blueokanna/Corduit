@@ -166,6 +166,12 @@ pub trait Endpoint: Send + Sync + 'static {
     /// Handle one message; `Some` reply is sent back as one message of the
     /// same kind (`None` sends nothing).
     fn on_message(&self, message: Payload) -> Option<Payload>;
+
+    /// Called on the connection thread between reads. Never queue work for a
+    /// slow peer. A failed write or disconnect drops the entire endpoint.
+    fn on_tick(&self, _now: Instant) -> Option<Payload> {
+        None
+    }
 }
 
 /// The handler's answer to a syntactically valid RFC 6455 upgrade.
@@ -420,8 +426,17 @@ fn serve_websocket(
     let mut ping_sent = false;
 
     loop {
-        match ws.read_message() {
-            Ok(Message::Text(text)) => {
+        if let Some(event) = endpoint.on_tick(Instant::now())
+            && send(&mut ws, event).is_err()
+        {
+            return Ok(());
+        }
+        match ws.read_event() {
+            Ok(None) => {
+                last_rx = Instant::now();
+                ping_sent = false;
+            }
+            Ok(Some(Message::Text(text))) => {
                 last_rx = Instant::now();
                 ping_sent = false;
                 if let Some(reply) = endpoint.on_message(Payload::Text(text))
@@ -431,7 +446,7 @@ fn serve_websocket(
                     return Ok(());
                 }
             }
-            Ok(Message::Binary(data)) => {
+            Ok(Some(Message::Binary(data))) => {
                 last_rx = Instant::now();
                 ping_sent = false;
                 if let Some(reply) = endpoint.on_message(Payload::Binary(data))
@@ -443,7 +458,7 @@ fn serve_websocket(
             }
             // The peer started the closing handshake; the session has
             // already answered it.
-            Ok(Message::Close) => return Ok(()),
+            Ok(Some(Message::Close)) => return Ok(()),
             Err(e)
                 if matches!(
                     e.kind(),

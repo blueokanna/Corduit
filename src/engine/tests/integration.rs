@@ -49,32 +49,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Takes the lock that serializes every test touching the process-global routing
-/// state, and pins the state these end-to-end tests assume.
-///
-/// The runtime proxy mode is process-global rather than per-engine: `routing`
-/// and `api` tests set it, and a `GLOBAL` window routes these inbounds to a
-/// group this config does not have — so the `CONNECT` they assert comes back as
-/// a SOCKS failure (0x01) instead of an echo. Taking the writers' lock holds the
-/// pin for the whole test rather than until the next instruction.
-///
-/// `Corduit::new` also merges the runtime provider tables, so a provider staged
-/// by a parallel test would make this engine load a file that does not exist;
-/// those tables are cleared under the same lock.
-///
-/// The guard has to be held by the test itself: returning it from a helper that
-/// is not kept would drop it at the end of the statement.
-fn pin_routing_state() -> parking_lot::MutexGuard<'static, ()> {
-    let guard = crate::engine::routing::tests::MODE_LOCK.lock();
-    crate::engine::set_runtime_proxy_mode(crate::engine::proxy_mode::CONFIG);
-    crate::engine::proxy_provider::set_runtime_proxy_providers(Vec::new());
-    crate::engine::set_runtime_rule_providers(Vec::new());
-    guard
-}
-
-/// Build an engine with one mixed inbound + DIRECT outbound.
-///
-/// Callers pin the routing state first; see [`pin_routing_state`].
+/// Build an isolated engine with one mixed inbound and a DIRECT outbound.
 fn engine_with_mixed_inbound(port: u16) -> Corduit {
     let config = Config {
         general: GeneralConfig {
@@ -138,8 +113,28 @@ fn socks5_connect(proxy: SocketAddr, target: SocketAddr) -> TcpStream {
 }
 
 #[test]
+fn failed_restart_keeps_existing_dial_handles_stopped() {
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let engine = engine_with_mixed_inbound(port);
+    let dial = engine.dial_context();
+    engine.stop().unwrap();
+    assert!(engine.start().is_err());
+    assert!(!engine.is_running().unwrap());
+    let resolve = || dial.resolve_host_all("127.0.0.1", Duration::from_secs(1));
+    assert_eq!(
+        resolve().unwrap_err().kind(),
+        std::io::ErrorKind::NotConnected
+    );
+
+    drop(occupied);
+    engine.start().unwrap();
+    assert_eq!(resolve().unwrap(), [Ipv4Addr::LOCALHOST]);
+    engine.stop().unwrap();
+}
+
+#[test]
 fn socks5_relays_to_echo_server() {
-    let _routing = pin_routing_state();
     let echo = spawn_echo_server();
     let port = free_port();
     let engine = engine_with_mixed_inbound(port);
@@ -177,7 +172,6 @@ fn socks5_relays_to_echo_server() {
 
 #[test]
 fn two_concurrent_socks5_connections() {
-    let _routing = pin_routing_state();
     let echo = spawn_echo_server();
     let port = free_port();
     let engine = engine_with_mixed_inbound(port);
@@ -201,6 +195,122 @@ fn two_concurrent_socks5_connections() {
     }
 
     engine.stop().expect("engine stops");
+}
+
+#[test]
+fn socks5_udp_across_two_instances_pins_the_client_and_releases_both_controls() {
+    use std::net::UdpSocket;
+    use std::time::Instant;
+
+    let wait = Duration::from_secs(5);
+    let upstream_port = free_port();
+    let mut exit = Config::import_yaml(&format!(
+        "mixed-port: {upstream_port}\nrules: ['MATCH,DIRECT']"
+    ))
+    .unwrap();
+    exit.config.dns.nameservers.clear();
+    exit.config
+        .dns
+        .hosts
+        .insert("echo.invalid".into(), "127.0.0.1".into());
+    let exit = Corduit::from_profile(exit).unwrap();
+    exit.start().unwrap();
+    let port = free_port();
+    let profile = Config::import_yaml(&format!(
+        "mixed-port: {port}\nproxies: [{{name: tunnel, type: socks5, server: 127.0.0.1, port: {upstream_port}}}]\nrules: ['MATCH,tunnel']"
+    )).unwrap();
+    let entry = Corduit::from_profile(profile).unwrap();
+    entry.start().unwrap();
+    let socket = || {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_read_timeout(Some(wait)).unwrap();
+        socket
+    };
+    let client = socket();
+    let origin = socket();
+    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    control.set_read_timeout(Some(wait)).unwrap();
+    control.set_write_timeout(Some(wait)).unwrap();
+    control.write_all(&[5, 1, 0]).unwrap();
+    let mut reply = [0; 10];
+    control.read_exact(&mut reply[..2]).unwrap();
+    assert_eq!(&reply[..2], &[5, 0]);
+    let [hi, lo] = client.local_addr().unwrap().port().to_be_bytes();
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, hi, lo])
+        .unwrap();
+    control.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..8], &[5, 0, 0, 1, 127, 0, 0, 1]);
+    let relay = (
+        Ipv4Addr::LOCALHOST,
+        u16::from_be_bytes([reply[8], reply[9]]),
+    );
+    let mut packet = b"\0\0\0\x03\x0cecho.invalid".to_vec();
+    packet.extend_from_slice(&origin.local_addr().unwrap().port().to_be_bytes());
+    packet.push(0);
+    socket().send_to(&packet, relay).unwrap();
+    let mut previous = None;
+    let mut bytes = [0; 128];
+    for value in [1, 2] {
+        *packet.last_mut().unwrap() = value;
+        client.send_to(&packet, relay).unwrap();
+        let (n, source) = origin.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..n], &[value]);
+        if let Some(old) = previous.replace(source) {
+            assert_eq!(source, old);
+        }
+        for response in [value, value + 10] {
+            origin.send_to(&[response], source).unwrap();
+            let (n, sender) = client.recv_from(&mut bytes).unwrap();
+            assert_eq!(sender, relay.into());
+            *packet.last_mut().unwrap() = response;
+            assert_eq!(&bytes[..n], packet.as_slice());
+        }
+    }
+    assert_eq!(entry.connection_tracker().route_totals(), (0, 0, 2, 4));
+    assert_eq!(exit.connection_tracker().route_totals(), (2, 4, 0, 0));
+    drop(control);
+    let deadline = Instant::now() + wait;
+    for engine in [&entry, &exit] {
+        while engine.connection_tracker().active_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "UDP control channel outlived the client"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    entry.stop().unwrap();
+    exit.stop().unwrap();
+}
+
+#[test]
+fn stopped_engine_rejects_submissions_on_an_existing_udp_session() {
+    use crate::engine::outbound::{TargetAddr, UdpReplySink};
+    use std::net::UdpSocket;
+
+    let engine = engine_with_mixed_inbound(free_port());
+    engine.start().unwrap();
+    let proxy = engine
+        .proxy_manager()
+        .outbound_manager()
+        .get_proxy("DIRECT")
+        .unwrap();
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let target = TargetAddr::Ip(peer.local_addr().unwrap());
+    let tracker = engine.connection_tracker();
+    let sink = UdpReplySink::with_tracker(tracker.clone(), |_, _| {});
+    proxy.udp_submit(&target, b"live", &sink).unwrap();
+    let mut buf = [0; 16];
+    let (len, sender) = peer.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..len], b"live");
+    engine.stop().unwrap();
+    let totals = tracker.route_totals();
+    assert!(proxy.udp_submit(&target, b"late", &sink).is_err());
+    assert_eq!(tracker.route_totals(), totals);
+    drop(sink);
+    let _ = peer.send_to(b"wake", sender);
 }
 
 /// A DIRECT outbound's UDP path: one-shot request/reply over a local UDP
@@ -234,7 +344,6 @@ fn direct_udp_exchange_roundtrip() {
 /// nothing, and stop must be idempotent.
 #[test]
 fn stop_is_idempotent() {
-    let _routing = pin_routing_state();
     let port = free_port();
     let engine = engine_with_mixed_inbound(port);
     engine.start().expect("engine starts");
@@ -305,7 +414,6 @@ fn http_exchange(proxy: SocketAddr, request: &str) -> String {
 /// origin's response is re-framed back to the client.
 #[test]
 fn http_proxy_forwards_plain_requests() {
-    let _routing = pin_routing_state();
     let origin = spawn_http_origin("proxied-body");
     let port = free_port();
     let engine = engine_with_mixed_inbound(port);
@@ -337,7 +445,6 @@ fn http_proxy_forwards_plain_requests() {
 /// outbound — bytes in both directions, including the pipelined case.
 #[test]
 fn http_proxy_tunnels_connect() {
-    let _routing = pin_routing_state();
     let echo = spawn_echo_server();
     let port = free_port();
     let engine = engine_with_mixed_inbound(port);

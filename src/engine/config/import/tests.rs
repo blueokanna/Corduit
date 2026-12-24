@@ -1,6 +1,149 @@
 use super::*;
 
 #[test]
+fn icons_round_trip_as_metadata_and_invalid_sources_are_rejected() {
+    let text = "proxies: [{name: edge, type: socks5, server: edge.test, port: 1080, icon: 'https://icons.example/edge.svg'}]\nproxy-groups: [{name: pool, type: select, proxies: [edge, DIRECT], icon: 'material:auto_awesome'}]\nrules: ['MATCH,pool']";
+    let profile = Config::import_yaml(text).unwrap();
+    let profile = Config::import_binary(&profile.to_binary().unwrap()).unwrap();
+    let node = profile
+        .config
+        .outbounds
+        .iter()
+        .find(|n| n.tag == "edge")
+        .unwrap();
+    assert_eq!(
+        crate::types::ProxyInfoDto::from_outbound_config(node)
+            .icon
+            .as_deref(),
+        Some("https://icons.example/edge.svg")
+    );
+    let group = profile
+        .config
+        .outbounds
+        .iter()
+        .find(|n| n.tag == "pool")
+        .unwrap();
+    let metadata = crate::types::ProxyGroupDto::from_outbound_config(group).unwrap();
+    assert_eq!(metadata.proxies, ["edge", "DIRECT"]);
+    assert_eq!(metadata.icon.as_deref(), Some("material:auto_awesome"));
+    for invalid in [
+        "material:",
+        "material:bad/symbol",
+        "file:///secret",
+        "data:image/svg+xml,abc",
+        "http://example.test/a",
+        "https://user:secret@icons.example/a",
+        "https://icons.example/a?token=secret",
+    ] {
+        let err = Config::import_yaml(&text.replace("material:auto_awesome", invalid)).unwrap_err();
+        assert!(err.to_string().contains("icon"));
+        assert!(!err.to_string().contains("secret"));
+    }
+}
+
+#[test]
+fn portable_nodes_cannot_select_local_identity_files_or_tailnet_services() {
+    for (kind, field) in [
+        ("ikev2", "privateKey"),
+        ("ike", "client-certificate"),
+        ("ipsec", "key"),
+        ("sstp", "server-ca"),
+        ("openvpn", "client-cert"),
+        ("openvpn", "client-key"),
+        ("openvpn", "tls-auth"),
+        ("openvpn", "tls-crypt"),
+        ("ts", "state"),
+        ("tailscale", "stateFile"),
+        ("ts", "state-file"),
+        ("ts", "mesh-inbound"),
+        ("tailscale", "control-ca"),
+    ] {
+        let source = format!(
+            "proxies: [{{name: edge, server: edge.example, port: 443, type: {kind}, {field}: sensitive-file}}]"
+        );
+        for err in [
+            provider_nodes(&source).unwrap_err(),
+            Config::import_portable(codec::profile_text(&source).unwrap()).unwrap_err(),
+        ] {
+            let message = err.to_string();
+            assert!(!message.contains("sensitive-file"));
+            assert!(
+                message.contains("inline PEM") || message.contains("local profile"),
+                "{kind}.{field}: {message}"
+            );
+        }
+    }
+    for (kind, field, value) in [
+        ("ikev2", "client-key", "-----BEGIN PRIVATE KEY-----"),
+        ("sstp", "ca-cert", "-----BEGIN CERTIFICATE-----"),
+        ("tailscale", "privateKey", "inline-key"),
+        ("wireguard", "private-key", "inline-key"),
+    ] {
+        let source = format!(
+            "proxies: [{{name: edge, server: edge.example, port: 443, type: {kind}, {field}: '{value}'}}]"
+        );
+        let (profile, _) = parse_profile(codec::profile_text(&source).unwrap()).unwrap();
+        profile.check_portable_endpoints().unwrap();
+    }
+}
+
+#[test]
+fn local_transparent_listeners_use_the_same_validation_on_import_and_reload() {
+    for (kind, udp, allowed) in [
+        ("tproxy", "true", true),
+        ("tproxy", "false", true),
+        ("redir", "false", true),
+        ("redir", "true", false),
+        ("tproxy", "'true'", false),
+        ("tproxy", "true, unsupported: true", false),
+    ] {
+        let source = format!(
+            "inbounds: [{{tag: edge, type: {kind}, listen: 127.0.0.1, port: 12345, udp: {udp}}}]\noutbounds: [{{type: direct, tag: DIRECT}}]"
+        );
+        let doc = codec::profile_text(&source).unwrap();
+        assert!(Config::import_portable(doc.clone()).is_err());
+        let (parsed, _) = parse_profile(doc).unwrap();
+        assert_eq!(
+            parsed.config.inbounds[0].validate_options().is_ok(),
+            allowed
+        );
+        let profile = Config::import_yaml(&source);
+        if allowed && cfg!(any(target_os = "linux", target_os = "android")) {
+            let profile = profile.unwrap();
+            let loaded = Config::import_binary(&profile.to_binary().unwrap()).unwrap();
+            assert_eq!(
+                loaded.config.inbounds[0].transparent_udp().unwrap(),
+                udp == "true"
+            );
+            Config::import_json(&nextjson::to_string(&profile).unwrap()).unwrap();
+        } else {
+            assert!(profile.is_err(), "{source}");
+        }
+    }
+}
+
+#[test]
+fn remote_profiles_cannot_bind_local_tls_identities() {
+    for fields in [
+        "type: mitm, ca-cert-file: ca.pem, ca-key-file: key.pem",
+        "type: mitm, ca-cert: ca.pem, ca-key: key.pem",
+        "type: mitm, upstream-ca-cert: root.pem",
+        "type: trojan, password: pass, cert-file: cert.pem, key-file: key.pem",
+        "type: gost-relay, username: alice, password: pass, cert-file: cert.pem, key-file: key.pem",
+        "type: vless, uuid: 00112233-4455-6677-8899-aabbccddeeff, cert-file: cert.pem, key-file: key.pem",
+    ] {
+        let source = format!(
+            "inbounds: [{{tag: edge, listen: 127.0.0.1, port: 443, {fields}}}]\noutbounds: [{{type: direct, tag: DIRECT}}]"
+        );
+        let error = Config::import_portable(codec::profile_text(&source).unwrap()).unwrap_err();
+        assert!(
+            error.to_string().contains("TLS file references"),
+            "{fields}: {error}"
+        );
+    }
+}
+
+#[test]
 fn explicit_provider_formats_survive_native_round_trips() {
     use crate::engine::ruleset::Format;
     let input = r#"{"rule-providers":{"ports":{"type":"file","format":"binary","path":"rules.blob"}},"rules":[{"match":"RULE-SET,ports","action":"reject"},"MATCH,DIRECT"]}"#;
@@ -466,12 +609,69 @@ fn bad_entries_fail_the_whole_profile_with_their_source_location() {
 }
 
 #[test]
+fn edited_rules_are_checked_before_router_construction() {
+    let mut profile = Config::import_yaml("mixed-port: 17890\nrules: ['MATCH,DIRECT']").unwrap();
+    profile.config.validate().unwrap();
+    for (kind, payload) in [
+        (RuleType::DstPort, "53/70000"),
+        (RuleType::SrcIpCidr, "2001:db8::/129"),
+        (RuleType::Network, "private"),
+        (RuleType::ProxyMode, "private"),
+    ] {
+        profile.config.rules[0].rule_type = kind;
+        profile.config.rules[0].payload = payload.into();
+        assert!(profile.config.validate().is_err(), "{kind:?}");
+        let error = profile.validate().unwrap_err().to_string();
+        assert!(error.contains("rules[0].payload"), "{error}");
+        assert!(!error.contains(payload), "{error}");
+    }
+    profile.config.rules[0] = parse_clash_rule("NETWORK,udp,DIRECT").unwrap();
+    profile.config.rules[0].no_resolve = true;
+    assert!(profile.config.validate().is_err());
+}
+
+#[test]
+fn named_and_nested_predicates_share_the_import_budget() {
+    let module = "0061736d01000000011301600e7f7f7f7f7f7f7f7f7f7f7f7f7f7f017f03020100070b01076d61746368657300000a0a010800200141bb03460b";
+    let mut profile = Config::import_yaml("mixed-port: 17890\nrules: ['MATCH,DIRECT']").unwrap();
+    let rule = parse_clash_rule(&format!("NOT,((WASM,{module})),DIRECT")).unwrap();
+    profile.config.rules = vec![rule.clone(); 63];
+    profile
+        .config
+        .sub_rules
+        .insert("nested".into(), vec![rule.clone()]);
+    profile.validate().unwrap();
+    profile.config.validate().unwrap();
+    profile.config.rules.push(rule);
+    assert!(profile.config.validate().is_err());
+    let error = profile.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("sub-rules[nested][0].rules[0].payload"),
+        "{error}"
+    );
+    assert!(!error.contains(module));
+}
+
+#[test]
 fn malformed_rules_cannot_turn_into_catchalls() {
     for rule in [
         "MATCH,DIRECT,extra",
         "DOMAIN,foo,DIRECT,no-resolve",
         "IP-CIDR,invalid,DIRECT",
         "DST-PORT,20-10,DIRECT",
+        "DST-PORT,80//443,DIRECT",
+        "IN-TYPE,HTTP/,DIRECT",
+        "UID,4294967296,DIRECT",
+        "UID,1001-1000,DIRECT",
+        "DSCP,64,DIRECT",
+        "DSCP,-1,DIRECT",
+        "IP-ASN,0,DIRECT",
+        "IP-SUFFIX,192.0.2.1/33,DIRECT",
+        "SRC-IP-SUFFIX,::1/129,DIRECT",
+        "GEOIP,CN,DIRECT,src,src",
+        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve,no-resolve",
+        "SUB-RULE,NETWORK,tcp,web",
+        "AND,((SUB-RULE,(MATCH),web)),DIRECT",
         "GEOIP,cn,DIRECT,extra",
         "NOT,((DOMAIN,a),(DOMAIN,b)),DIRECT",
         "OR,((UNKNOWN,a)),DIRECT",
@@ -568,6 +768,35 @@ fn clash_reality_options_require_a_supported_unambiguous_identity() {
         let ambiguous = raw.replace(r#""port":443"#, &format!(r#""port":443,{conflict}"#));
         assert!(Config::import_json(&ambiguous).is_err());
     }
+}
+
+#[test]
+fn edited_profiles_recheck_each_endpoint_and_preserve_error_locations() {
+    let mut profile = Config::import_json(
+        r#"{
+        "inbounds":[{"type":"mixed","tag":"local","port":7890},
+            {"type":"snell","tag":"edge","port":7891,"version":3,"psk":"private"}],
+        "outbounds":[{"type":"direct","tag":"DIRECT"},
+            {"type":"fallback","tag":"pool","outbounds":["DIRECT"]}],
+        "rules":[{"type":"match","outbound":"pool"}]
+    }"#,
+    )
+    .unwrap();
+    profile.config.inbounds[1]
+        .options
+        .insert("client-id".into(), "private".into());
+    let error = profile.validate().unwrap_err();
+    assert!(error.to_string().contains("inbounds[1]"), "{error}");
+    assert!(!format!("{error:?}").contains("private"));
+    assert!(profile.config.validate().is_err());
+    profile.config.inbounds[1].options.remove("client-id");
+    profile.config.outbounds[1]
+        .options
+        .insert("tag".into(), "private".into());
+    let error = profile.validate().unwrap_err();
+    assert!(error.to_string().contains("outbounds[1]"), "{error}");
+    assert!(!format!("{error:?}").contains("private"));
+    assert!(profile.config.validate().is_err());
 }
 
 #[test]

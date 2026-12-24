@@ -2,6 +2,17 @@ use crate::engine::error::{Error, Result};
 
 pub use crate::protocol::tls::{ClientConfig, TlsConnector};
 
+/// Preserve transport failures separately from TLS authentication failures.
+pub(crate) fn handshake_error(error: crate::protocol::tls::TlsError) -> Error {
+    match error {
+        crate::protocol::tls::TlsError::Io(error) => Error::Io(error),
+        other => Error::Tls {
+            message: format!("TLS handshake failed: {other}"),
+            source: Some(Box::new(other)),
+        },
+    }
+}
+
 /// The default ALPN offer by transport shape.
 ///
 /// A WebSocket upgrade is HTTP/1.1 by definition: offering `h2` lets the

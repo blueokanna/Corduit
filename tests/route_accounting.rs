@@ -1,3 +1,5 @@
+#![cfg(feature = "std")]
+
 use corduit::engine::config::Config;
 use corduit::engine::connection_tracker::global_tracker;
 use corduit::engine::outbound::{OutboundManager, TargetAddr, UdpReplySink};
@@ -169,8 +171,9 @@ fn domestic_https_through_rule_mode() {
             let _ = self.0.stop();
         }
     }
+    let tracker = engine.connection_tracker();
     let _stop = Stop(engine);
-    global_tracker().reset();
+    tracker.reset();
     for url in [
         "https://www.bilibili.com/",
         "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=rust",
@@ -207,7 +210,7 @@ fn domestic_https_through_rule_mode() {
         );
         assert!(!output.stdout.starts_with(b"000"));
     }
-    let (up, down, proxy_up, proxy_down) = global_tracker().route_totals();
+    let (up, down, proxy_up, proxy_down) = tracker.route_totals();
     assert!(up > 0 && down > 0);
     assert_eq!((proxy_up, proxy_down), (0, 0));
 }

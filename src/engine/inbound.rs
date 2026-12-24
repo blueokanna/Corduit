@@ -10,17 +10,21 @@ use std::sync::Arc;
 use std::os::fd::AsRawFd;
 
 mod auth;
+mod datagrams;
 mod forward;
 mod http;
 #[cfg(feature = "tls-mitm")]
 mod mitm;
+#[cfg(feature = "tls-mitm")]
+pub use mitm::MitmScripts;
 mod mixed;
-pub(crate) mod sniff;
+mod protocol;
+mod session;
 mod socks5;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) mod transparent;
-pub(crate) mod tun_tcp_hint;
 
+pub(crate) use crate::flow::sniff;
 pub use auth::InboundAuth;
 
 use http::HttpInbound;
@@ -67,15 +71,16 @@ pub(crate) fn bind_tcp_listener_with_transparent(
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )
-    .map_err(|error| Error::network(format!("Failed to create {name} socket: {error}")))?;
+    .map_err(|error| Error::network_io(format_args!("Failed to create {name} socket"), error))?;
     socket
         .set_reuse_address(true)
-        .map_err(|error| Error::network(format!("Failed to set SO_REUSEADDR: {error}")))?;
+        .map_err(|error| Error::network_io("Failed to set SO_REUSEADDR", error))?;
     if addr.ip().is_ipv6() && addr.ip().is_unspecified() {
         socket.set_only_v6(false).map_err(|error| {
-            Error::network(format!(
-                "Failed to enable dual-stack {name} listener: {error}"
-            ))
+            Error::network_io(
+                format_args!("Failed to enable dual-stack {name} listener"),
+                error,
+            )
         })?;
     }
     if transparent {
@@ -87,15 +92,18 @@ pub(crate) fn bind_tcp_listener_with_transparent(
         ));
     }
     socket.bind(&addr.into()).map_err(|error| {
-        Error::network(format!("Failed to bind {name} listener to {addr}: {error}"))
+        Error::network_io(
+            format_args!("Failed to bind {name} listener to {addr}"),
+            error,
+        )
     })?;
     socket
         .listen(1024)
-        .map_err(|error| Error::network(format!("Failed to listen on {addr}: {error}")))?;
+        .map_err(|error| Error::network_io(format_args!("Failed to listen on {addr}"), error))?;
     let listener: TcpListener = socket.into();
-    let bound = listener
-        .local_addr()
-        .map_err(|error| Error::network(format!("Failed to read bound {name} address: {error}")))?;
+    let bound = listener.local_addr().map_err(|error| {
+        Error::network_io(format_args!("Failed to read bound {name} address"), error)
+    })?;
     Ok((listener, bound))
 }
 
@@ -104,6 +112,23 @@ fn set_transparent_socket_options(
     socket: &socket2::Socket,
     addr: SocketAddr,
     name: &str,
+) -> Result<()> {
+    set_ip_flags(
+        socket,
+        addr,
+        name,
+        libc::IP_TRANSPARENT,
+        libc::IPV6_TRANSPARENT,
+    )
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn set_ip_flags(
+    socket: &socket2::Socket,
+    addr: SocketAddr,
+    name: &str,
+    ipv4: libc::c_int,
+    ipv6: libc::c_int,
 ) -> Result<()> {
     let value: libc::c_int = 1;
     let set_option = |level: libc::c_int, option: libc::c_int| -> Result<()> {
@@ -127,23 +152,24 @@ fn set_transparent_socket_options(
     };
 
     match addr.ip() {
-        IpAddr::V4(_) => set_option(libc::SOL_IP, libc::IP_TRANSPARENT),
+        IpAddr::V4(_) => set_option(libc::SOL_IP, ipv4),
         IpAddr::V6(ip) if ip.is_unspecified() => {
-            set_option(libc::SOL_IPV6, libc::IPV6_TRANSPARENT)?;
-            // The listener is dual-stack, so mapped IPv4 connections need the
-            // IPv4 option as well.
-            set_option(libc::SOL_IP, libc::IP_TRANSPARENT)
+            set_option(libc::SOL_IPV6, ipv6)?;
+            set_option(libc::SOL_IP, ipv4)
         }
-        IpAddr::V6(_) => set_option(libc::SOL_IPV6, libc::IPV6_TRANSPARENT),
+        IpAddr::V6(_) => set_option(libc::SOL_IPV6, ipv6),
     }
 }
 
 /// Inbound connection manager
 pub struct InboundManager {
+    #[cfg(feature = "tls-mitm")]
+    mitm_scripts: Arc<MitmScripts>,
     config: Arc<RwLock<Config>>,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     listeners: parking_lot::Mutex<ListenerSet>,
+    salt_histories: protocol::SaltHistories,
 }
 
 pub(super) struct ListenerSet {
@@ -152,22 +178,26 @@ pub(super) struct ListenerSet {
 }
 
 impl ListenerSet {
-    fn start(&self, publish: impl FnOnce()) -> Result<()> {
+    fn start(&self, publish: impl FnOnce() -> Result<()>) -> Result<()> {
         // Connections can arrive on the first port while another is still binding.
         // Release the workers only when the whole profile is ready to serve.
         let mut ready = self.ready.write();
         if *ready {
-            return Ok(());
+            return publish();
         }
-        for (index, listener) in self.entries.iter().enumerate() {
-            if let Err(error) = listener.start() {
-                for started in &self.entries[..index] {
-                    let _ = started.stop();
-                }
-                return Err(error);
+        let mut started = 0;
+        let bound = self.entries.iter().try_for_each(|listener| {
+            listener.start()?;
+            started += 1;
+            Ok(())
+        });
+        if let Err(error) = bound.and_then(|()| publish()) {
+            drop(ready);
+            for listener in &self.entries[..started] {
+                let _ = listener.stop();
             }
+            return Err(error);
         }
-        publish();
         *ready = true;
         Ok(())
     }
@@ -195,19 +225,40 @@ impl InboundManager {
         router: Arc<Router>,
         outbound_manager: Arc<OutboundManager>,
     ) -> Result<Self> {
-        let listeners = Self::build_listeners(&config.read(), &router, &outbound_manager);
+        #[cfg(feature = "tls-mitm")]
+        let mitm_scripts = Arc::new(MitmScripts::default());
+        let salt_histories = protocol::SaltHistories::default();
+        let listeners = Self::build_listeners(
+            &salt_histories,
+            &config.read(),
+            &router,
+            &outbound_manager,
+            #[cfg(feature = "tls-mitm")]
+            &mitm_scripts,
+        );
         Ok(Self {
+            #[cfg(feature = "tls-mitm")]
+            mitm_scripts,
             config,
             router,
             outbound_manager,
             listeners: parking_lot::Mutex::new(listeners),
+            salt_histories,
         })
     }
 
+    /// Local, instance-specific HTTPS policies. Bindings survive listener reloads.
+    #[cfg(feature = "tls-mitm")]
+    pub fn mitm_scripts(&self) -> &MitmScripts {
+        &self.mitm_scripts
+    }
+
     fn build_listeners(
+        salt_histories: &protocol::SaltHistories,
         config: &Config,
         router: &Arc<Router>,
         outbound_manager: &Arc<OutboundManager>,
+        #[cfg(feature = "tls-mitm")] mitm_scripts: &Arc<MitmScripts>,
     ) -> ListenerSet {
         let mut listeners = Vec::new();
         let ready = Arc::new(RwLock::new(false));
@@ -234,6 +285,17 @@ impl InboundManager {
                     Arc::clone(outbound_manager),
                     Arc::clone(&auth),
                     Arc::clone(&ready),
+                )),
+                InboundType::Trojan
+                | InboundType::Vless
+                | InboundType::GostRelay
+                | InboundType::Shadowsocks
+                | InboundType::Snell => Box::new(protocol::ProtocolInbound::new(
+                    inbound_config.clone(),
+                    Arc::clone(router),
+                    Arc::clone(outbound_manager),
+                    Arc::clone(&ready),
+                    salt_histories,
                 )),
                 InboundType::Redir => {
                     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -291,6 +353,7 @@ impl InboundManager {
                             Arc::clone(outbound_manager),
                             Arc::clone(&auth),
                             Arc::clone(&ready),
+                            Arc::clone(mitm_scripts),
                         ))
                     }
                     #[cfg(not(feature = "tls-mitm"))]
@@ -309,7 +372,11 @@ impl InboundManager {
     }
 
     pub fn start(&self) -> Result<()> {
-        self.listeners.lock().start(|| {})
+        self.start_with(|| Ok(()))
+    }
+
+    pub(super) fn start_with(&self, publish: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.listeners.lock().start(publish)
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -319,17 +386,24 @@ impl InboundManager {
     /// Rebuild listeners without starting a stopped engine.
     pub fn reload(&self) -> Result<()> {
         let next = self.prepare_reload(&self.config.read());
-        self.install_listeners(next, || {})
+        self.install_listeners(next, || Ok(()))
     }
 
     pub(super) fn prepare_reload(&self, config: &Config) -> ListenerSet {
-        Self::build_listeners(config, &self.router, &self.outbound_manager)
+        Self::build_listeners(
+            &self.salt_histories,
+            config,
+            &self.router,
+            &self.outbound_manager,
+            #[cfg(feature = "tls-mitm")]
+            &self.mitm_scripts,
+        )
     }
 
     pub(super) fn install_listeners(
         &self,
         next: ListenerSet,
-        publish: impl FnOnce(),
+        publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut current = self.listeners.lock();
         let running = *current.ready.read();
@@ -337,13 +411,13 @@ impl InboundManager {
             // The two profiles can share a port. Keep the old instances for rollback.
             current.stop()?;
             if let Err(error) = next.start(publish) {
-                current.start(|| {}).map_err(|restore| Error::network(format!(
+                current.start(|| Ok(())).map_err(|restore| Error::network(format!(
                     "Failed to reload listeners: {error}. Failed to restore previous listeners: {restore}"
                 )))?;
                 return Err(error);
             }
         } else {
-            publish();
+            publish()?;
         }
         *current = next;
         Ok(())
@@ -368,6 +442,41 @@ mod tests {
         let expected = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 7890);
         assert_eq!(parse_listen_addr("::1", 7890).unwrap(), expected);
         assert_eq!(parse_listen_addr("[::1]", 7890).unwrap(), expected);
+    }
+
+    #[test]
+    fn failed_publication_rebinds_previous_listener_and_releases_candidate() {
+        use crate::engine::{Config, Corduit, error::Error};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let bind = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = bind().local_addr().unwrap().port();
+        let profile =
+            |p| Config::import_yaml(&format!("mixed-port: {p}\nrules: ['MATCH,REJECT']")).unwrap();
+        let engine = Corduit::from_profile(profile(port)).unwrap();
+        engine.start().unwrap();
+        let candidate = bind().local_addr().unwrap().port();
+        let manager = engine.proxy_manager();
+        let inbound = manager.inbound_manager();
+        let next = inbound.prepare_reload(&profile(candidate).config);
+        assert!(
+            inbound
+                .install_listeners(next, || Err(Error::network("publication failed")))
+                .is_err()
+        );
+        let _released = TcpListener::bind((Ipv4Addr::LOCALHOST, candidate)).unwrap();
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        socket.write_all(&[5, 1, 0]).unwrap();
+        let mut greeting = [0; 2];
+        socket.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 0]);
+        drop(socket);
+        engine.stop().unwrap();
     }
 
     #[test]

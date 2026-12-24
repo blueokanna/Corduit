@@ -20,11 +20,12 @@
 //! connection it was meant to catch straight to whatever rule comes next.
 
 pub mod mrs;
-pub mod reader;
 pub(super) mod source;
 pub mod srs;
-pub mod succinct;
-pub mod zstd;
+pub use crate::common::zstd;
+pub use crate::rule_index::{
+    MAX_RULE_SET_ENTRIES, MAX_RULE_SET_REGEXES, REGEX_SIZE_LIMIT, reader, succinct,
+};
 
 use crate::engine::error::{Error, Result};
 use regex::{Regex, RegexBuilder};
@@ -39,33 +40,12 @@ use succinct::{DomainMatcher, SuccinctSet};
 /// tens of megabytes, and a single rule set to a few.
 pub const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
-/// Most entries one rule set may index.
-///
-/// The decoded-size budget bounds the bytes; this bounds the *count*, because a
-/// payload can describe a very large number of tiny entries, and every count in a
-/// decoder is a promise about how much the loader will build.
-pub const MAX_RULE_SET_ENTRIES: usize = 1 << 21;
-
-/// Most regular expressions one rule set may carry.
-///
-/// A regular expression is the only entry whose cost is not proportional to its
-/// length when it is *matched*: compilation is where a hostile set can spend
-/// memory and time, so the number of expressions is capped separately from the
-/// number of domains.
-pub const MAX_RULE_SET_REGEXES: usize = 1 << 12;
-
 /// Most domain keywords one rule set may carry.
 ///
 /// Keyword matching is a substring scan per keyword per connection, so an
 /// unbounded keyword list would turn every connection into a linear search over
 /// the whole list — a slow-down an attacker can ship inside a rule set.
 pub const MAX_RULE_SET_KEYWORDS: usize = 1 << 16;
-
-/// Compiled-size ceiling for one regular expression.
-///
-/// `regex` grows a program until a limit is hit; stating the limit here keeps a
-/// crafted pattern from choosing a much larger one.
-pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 pub(super) const MAX_LOGICAL_DEPTH: usize = 100;
 
@@ -260,8 +240,7 @@ pub struct RuleSetInput<'a> {
 impl RuleSetInput<'_> {
     /// Addresses an `ip_cidr` condition may compare against.
     fn dst_candidates(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        let resolved: &[IpAddr] = if self.no_resolve { &[] } else { self.resolved };
-        self.dst_ip.into_iter().chain(resolved.iter().copied())
+        self.dst_ip.into_iter().chain(self.resolved.iter().copied())
     }
 }
 
@@ -448,6 +427,17 @@ impl HeadlessRule {
         }
     }
 
+    pub(super) fn wants_process(&self) -> bool {
+        !self.process_names.is_empty()
+            || !self.process_paths.is_empty()
+            || !self.process_name_regexes.is_empty()
+            || !self.process_path_regexes.is_empty()
+            || self
+                .logical
+                .as_ref()
+                .is_some_and(|(_, children)| children.iter().any(Self::wants_process))
+    }
+
     /// Number of conditions that can actually decide a match.
     pub fn condition_count(&self) -> usize {
         if let Some((_, children)) = &self.logical {
@@ -472,12 +462,16 @@ impl HeadlessRule {
 #[derive(Debug, Default)]
 pub struct RuleSet {
     rules: Vec<HeadlessRule>,
+    pub(super) wants_process: bool,
 }
 
 impl RuleSet {
     /// Wrap already-decoded rules.
     pub fn new(rules: Vec<HeadlessRule>) -> Self {
-        Self { rules }
+        Self {
+            wants_process: rules.iter().any(HeadlessRule::wants_process),
+            rules,
+        }
     }
 
     /// Whether any rule in the set describes `input`.
@@ -630,6 +624,35 @@ pub fn process_name_matches(pattern: &str, process: &str) -> bool {
         .strip_suffix(".exe")
         .unwrap_or(basename)
         .eq_ignore_ascii_case(pattern)
+}
+
+pub(super) const MAX_GLOB_BYTES: usize = 4096;
+
+/// Whole-string matching with Mihomo's byte-wise `?` and `*` semantics.
+/// Escape every other metacharacter, including Windows path separators.
+pub(super) fn compile_glob(pattern: &str) -> Result<regex::bytes::Regex> {
+    if pattern.is_empty() || pattern.len() > MAX_GLOB_BYTES {
+        return Err(Error::config(format!(
+            "Wildcard must contain 1..{MAX_GLOB_BYTES} bytes"
+        )));
+    }
+    let pattern = lowercase_mihomo_hostname(pattern);
+    let mut expression = String::from(r"\A");
+    let mut start = 0;
+    for (index, ch) in pattern
+        .char_indices()
+        .filter(|&(_, ch)| matches!(ch, '*' | '?'))
+    {
+        expression.push_str(&regex::escape(&pattern[start..index]));
+        expression.push_str(if ch == '*' { "(?s-u:.*)" } else { "(?s-u:.)" });
+        start = index + 1;
+    }
+    expression.push_str(&regex::escape(&pattern[start..]));
+    expression.push_str(r"\z");
+    regex::bytes::RegexBuilder::new(&expression)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|error| Error::config(format!("Invalid wildcard: {error}")))
 }
 
 pub(super) fn lowercase_mihomo_hostname(hostname: &str) -> std::borrow::Cow<'_, str> {

@@ -22,6 +22,7 @@ const CONN_POLL: Duration = Duration::from_millis(50);
 /// configured server.
 pub struct QuicClient {
     config: ClientConfig,
+    hello_auth: Option<Arc<dyn super::HelloAuth>>,
     conn: Mutex<Option<Arc<ClientConnection>>>,
 }
 
@@ -30,7 +31,15 @@ impl QuicClient {
     pub fn new(config: ClientConfig) -> Self {
         Self {
             config,
+            hello_auth: None,
             conn: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_hello_auth(config: ClientConfig, auth: Arc<dyn super::HelloAuth>) -> Self {
+        Self {
+            hello_auth: Some(auth),
+            ..Self::new(config)
         }
     }
 
@@ -56,6 +65,8 @@ impl QuicClient {
             }
         }
 
+        // The UDP socket retains the route binding chosen at creation.
+        let network = courierust::courierust_net::outbound::generation();
         let local = self.config.local_addr.unwrap_or_else(|| {
             if self.config.server_addr.is_ipv4() {
                 SocketAddr::from(([0, 0, 0, 0], 0))
@@ -72,7 +83,13 @@ impl QuicClient {
         udp.connect(self.config.server_addr)
             .map_err(|e| QuicError::Io(format!("connect UDP: {e}")))?;
 
-        let conn = QuicConn::start(udp, self.config.server_addr, self.config.clone())?;
+        let conn = QuicConn::start(
+            udp,
+            self.config.server_addr,
+            self.config.clone(),
+            self.hello_auth.clone(),
+            network,
+        )?;
         let client = Arc::new(ClientConnection { conn });
 
         // A peer can send packets without completing the handshake. Limit
@@ -232,11 +249,11 @@ impl ClientConnection {
             }
             {
                 let mut st = self.conn.lock();
-                if self.conn.can_open(&st, true) {
-                    break self.conn.open_uni(&mut st)?;
-                }
                 if let Some(e) = &st.closed {
                     return Err(e.clone());
+                }
+                if self.conn.can_open(&st, true) {
+                    break self.conn.open_uni(&mut st)?;
                 }
             }
             self.conn.streams_notify_handle().wait(poll);
@@ -270,11 +287,11 @@ impl ClientConnection {
             }
             {
                 let mut st = self.conn.lock();
-                if let Some(id) = self.conn.accept_uni_ready(&mut st) {
-                    return Ok(QuicRecvStream::new(self.conn.clone(), id));
-                }
                 if let Some(e) = &st.closed {
                     return Err(e.clone());
+                }
+                if let Some(id) = self.conn.accept_uni_ready(&mut st) {
+                    return Ok(QuicRecvStream::new(self.conn.clone(), id));
                 }
             }
             self.conn
@@ -320,11 +337,11 @@ impl ClientConnection {
             }
             {
                 let mut st = self.conn.lock();
-                if let Some(d) = self.conn.pop_datagram(&mut st) {
-                    return Ok(d);
-                }
                 if let Some(e) = &st.closed {
                     return Err(e.clone());
+                }
+                if let Some(d) = self.conn.pop_datagram(&mut st) {
+                    return Ok(d);
                 }
             }
             self.conn

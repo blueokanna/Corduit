@@ -371,6 +371,7 @@ fn parse_extensions(buf: &[u8], pos: &mut usize) -> Result<Vec<(u16, Vec<u8>)>> 
 pub(crate) struct Tls13Client {
     server_name: String,
     skip_cert_verify: bool,
+    hello_auth: Option<std::sync::Arc<dyn super::HelloAuth>>,
     roots: RootStore,
     now: i64,
     /// The running transcript hash over all handshake messages.
@@ -421,6 +422,7 @@ impl Tls13Client {
         now: i64,
         tp: &TransportParameters,
         scid: &[u8],
+        hello_auth: Option<std::sync::Arc<dyn super::HelloAuth>>,
     ) -> Result<Self> {
         let server_name = config.server_name.clone();
         let alpn = &config.alpn;
@@ -525,12 +527,17 @@ impl Tls13Client {
         }
         body.extend_from_slice(&exts_wire);
 
-        let client_hello = hs_message(HS_CLIENT_HELLO, &body);
+        let mut client_hello = hs_message(HS_CLIENT_HELLO, &body);
+        if let Some(auth) = &hello_auth {
+            let random = auth.client_random(&client_hello)?;
+            client_hello[6..38].copy_from_slice(&random);
+        }
         transcript.update(&client_hello);
 
         Ok(Self {
             server_name,
             skip_cert_verify,
+            hello_auth,
             roots,
             now,
             transcript,
@@ -608,7 +615,12 @@ impl Tls13Client {
             }
             self.transcript.update(msg_bytes);
             match msg_type {
-                HS_SERVER_HELLO => self.on_server_hello(body)?,
+                HS_SERVER_HELLO => {
+                    if let Some(auth) = &self.hello_auth {
+                        auth.verify_server_hello(msg_bytes)?;
+                    }
+                    self.on_server_hello(body)?;
+                }
                 HS_ENCRYPTED_EXTENSIONS => self.on_encrypted_extensions(body)?,
                 HS_CERTIFICATE => self.on_certificate(body)?,
                 HS_CLIENT_HELLO => {
@@ -821,7 +833,12 @@ impl Tls13Client {
         let leaf = x509::parse_certificate(&leaf_der)
             .map_err(|e| QuicError::Certificate(e.to_string()))?;
 
-        if !self.skip_cert_verify {
+        // JLS authenticates the server key share in ServerHello. The suite is
+        // installed only after that check. CertificateVerify and Finished still apply.
+        if self.hello_auth.is_some() && self.suite.is_none() {
+            return Err(QuicError::Tls("missing authenticated ServerHello".into()));
+        }
+        if self.hello_auth.is_none() && !self.skip_cert_verify {
             x509::validate_chain(&self.roots, &chain, self.now)
                 .map_err(|e| QuicError::Certificate(e.to_string()))?;
             if !x509::hostname_matches(&self.server_name, &leaf.dns_names, &leaf.ip_names) {

@@ -128,6 +128,8 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 
 ## 本地 RPC 服务控制
 
+仅鉴权后的 WebSocket 连接提供 `subscribe`、`unsubscribe`。两者属于连接级操作，参数与事件格式见[流量与日志订阅](RPC-API.md#流量与日志订阅)。下表列出进程级服务管理方法。
+
 | method | params | 返回 data | 说明 |
 |---|---|---|---|
 | `start_rpc_server` | `port: u16, token?: string` | `null` | 起服务（token 缺省自动生成） |

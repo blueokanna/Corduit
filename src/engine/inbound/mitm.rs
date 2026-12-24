@@ -3,16 +3,21 @@
 //! Clients issue HTTP CONNECT; the inbound terminates TLS with a leaf
 //! certificate signed by a local CA, decrypts HTTP/1.1 requests, routes each
 //! request through the rule engine and selected outbound, then re-encrypts to
-//! the origin over verified TLS. Decrypted request metadata is logged on the
-//! `corduit::mitm` tracing target.
+//! the origin over verified TLS. Request targets and headers stay out of logs.
 
+mod policy;
+pub use policy::MitmScripts;
+
+use crate::common::cancel::CancellationToken;
 use crate::common::listener::{Accepted, ConnectionListener, Slot};
 use crate::common::stream::{BoxStream, SyncStream};
 use crate::engine::config::InboundConfig;
+use crate::engine::config::inspection::{allowed_hosts, canonical_host};
+use crate::engine::connection_tracker::{ConnectionHandle, TrackedConnection};
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::InboundAuth;
 use crate::engine::inbound::forward;
-use crate::engine::inbound::{InboundListener, bind_tcp_listener, sniff};
+use crate::engine::inbound::{InboundListener, bind_tcp_listener};
 use crate::engine::outbound::{OutboundManager, TargetAddr};
 use crate::engine::routing::{InboundContext, RouteRequest, Router};
 use crate::protocol::cert::{CertificateAuthority, IssuedCertificate};
@@ -31,7 +36,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEAD: usize = 64 * 1024;
 /// Bound for streamed request/response bodies. Bodies are never buffered
@@ -41,6 +46,7 @@ const MAX_CONNECTIONS: usize = 2048;
 const MAX_CERT_CACHE: usize = 512;
 
 pub struct MitmInbound {
+    scripts: Arc<MitmScripts>,
     config: InboundConfig,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
@@ -51,6 +57,10 @@ pub struct MitmInbound {
 }
 
 struct MitmCore {
+    tag: String,
+    listen_port: u16,
+    scripts: Arc<MitmScripts>,
+    allowed_hosts: Option<std::collections::HashSet<String>>,
     ca: Arc<CertificateAuthority>,
     upstream_roots: Vec<Vec<u8>>,
     certs: Mutex<HashMap<String, Identity>>,
@@ -106,7 +116,11 @@ fn load_authority(config: &InboundConfig) -> Result<(Arc<CertificateAuthority>, 
                 (false, false) => {
                     let cert_path = std::path::Path::new(cert);
                     let key_path = std::path::Path::new(key);
-                    match (cert_path.exists(), key_path.exists()) {
+                    let exists = |p: &std::path::Path| {
+                        p.try_exists()
+                            .map_err(|_| Error::config("Cannot inspect MITM authority files"))
+                    };
+                    match (exists(cert_path)?, exists(key_path)?) {
                         (true, true) => CertificateAuthority::from_files(cert_path, key_path)
                             .map_err(|e| Error::config(format!("MITM CA load failed: {e}")))?,
                         (false, false) => {
@@ -125,14 +139,13 @@ fn load_authority(config: &InboundConfig) -> Result<(Arc<CertificateAuthority>, 
                                     })?;
                                 }
                             }
-                            write_private_file(
+                            persist_authority(
+                                cert_path,
                                 key_path,
+                                ca.certificate_pem().as_bytes(),
                                 crate::protocol::cert::pkcs8_pem(&key_der).as_bytes(),
                             )
-                            .map_err(|e| Error::config(format!("MITM CA key write failed: {e}")))?;
-                            std::fs::write(cert_path, ca.certificate_pem()).map_err(|e| {
-                                Error::config(format!("MITM CA cert write failed: {e}"))
-                            })?;
+                            .map_err(|e| Error::config(format!("MITM CA creation failed: {e}")))?;
                             ca
                         }
                         _ => {
@@ -155,7 +168,8 @@ fn load_authority(config: &InboundConfig) -> Result<(Arc<CertificateAuthority>, 
             ));
         }
     };
-    let mut extra = vec![ca.certificate_der().to_vec()];
+    // The authority used to sign client-facing leaves confers no origin trust.
+    let mut extra = Vec::new();
     if let Some(value) = option(config, &["upstream-ca-cert"]) {
         let parsed = if value.contains("-----BEGIN") {
             courierust::courierust_tls::x509::parse_pem_certificates(value)
@@ -177,23 +191,37 @@ fn load_authority(config: &InboundConfig) -> Result<(Arc<CertificateAuthority>, 
     Ok((Arc::new(ca), extra))
 }
 
+fn persist_authority(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+    cert: &[u8],
+    key: &[u8],
+) -> std::io::Result<()> {
+    // Both files must be new. Never truncate an existing key, including when
+    // two listeners concurrently initialize the same authority directory.
+    write_private_file(key_path, key)?;
+    if let Err(error) = write_private_file(cert_path, cert) {
+        std::fs::remove_file(key_path)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn write_private_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(data)
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, data)
+    let mut file = options.open(path)?;
+    if let Err(error) = file.write_all(data).and_then(|_| file.sync_all()) {
+        drop(file);
+        std::fs::remove_file(path)?;
+        return Err(error);
     }
+    Ok(())
 }
 
 impl MitmInbound {
@@ -203,8 +231,10 @@ impl MitmInbound {
         outbound_manager: Arc<OutboundManager>,
         auth: Arc<InboundAuth>,
         ready: Arc<parking_lot::RwLock<bool>>,
+        scripts: Arc<MitmScripts>,
     ) -> Self {
         Self {
+            scripts,
             config,
             router,
             outbound_manager,
@@ -228,8 +258,20 @@ impl MitmInbound {
         if slot.is_some() {
             return Ok(());
         }
+        let hosts = allowed_hosts(&self.config)?;
+        let (listener, addr) = bind_tcp_listener(&self.config.listen, self.config.port, "MITM")?;
+        if !listener.local_addr()?.ip().is_loopback() && (!self.auth.required() || hosts.is_none())
+        {
+            return Err(Error::config(
+                "Non-loopback MITM requires authentication and allowed-hosts",
+            ));
+        }
         let (ca, upstream_roots) = load_authority(&self.config)?;
         let core = Arc::new(MitmCore {
+            tag: self.config.tag.clone(),
+            listen_port: listener.local_addr()?.port(),
+            scripts: Arc::clone(&self.scripts),
+            allowed_hosts: hosts,
             ca,
             upstream_roots,
             certs: Mutex::new(HashMap::new()),
@@ -237,8 +279,7 @@ impl MitmInbound {
             outbound_manager: Arc::clone(&self.outbound_manager),
             auth: Arc::clone(&self.auth),
         });
-        *self.core.lock() = Some(core.clone());
-        let (listener, addr) = bind_tcp_listener(&self.config.listen, self.config.port, "MITM")?;
+        let active = core.clone();
         let ready = Arc::clone(&self.ready);
         let mut server = ConnectionListener::new(listener, addr, MAX_CONNECTIONS);
         server
@@ -252,6 +293,7 @@ impl MitmInbound {
                 }
             })
             .map_err(|e| Error::network(format!("Failed to serve MITM inbound on {addr}: {e}")))?;
+        *self.core.lock() = Some(active);
         *slot = Some(server);
         tracing::info!("TLS MITM inbound listening on {addr}");
         Ok(())
@@ -319,19 +361,36 @@ impl MitmCore {
             );
             return Ok(());
         };
+        if self
+            .allowed_hosts
+            .as_ref()
+            .is_some_and(|list| !list.contains(&host))
+        {
+            let _ = write_simple_response(
+                &mut stream,
+                StatusCode::FORBIDDEN,
+                "Host outside inspection scope",
+            );
+            return Ok(());
+        }
+        if !matches_authority(&headers, &host, port)
+            || headers.contains_key("transfer-encoding")
+            || headers.contains_key("content-length")
+        {
+            let _ = write_simple_response(
+                &mut stream,
+                StatusCode::BAD_REQUEST,
+                "Invalid CONNECT headers",
+            );
+            return Ok(());
+        }
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .and_then(|()| stream.flush())
             .map_err(|e| format!("failed to answer CONNECT: {e}"))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-        let sni_host = sniff::peek_name(&stream)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| host.clone());
-        let identity = self
-            .identity_for(&sni_host)
-            .or_else(|_| self.identity_for(&host))
-            .map_err(|e| e.to_string())?;
+        let identity = self.identity_for(&host).map_err(|e| e.to_string())?;
         let acceptor = TlsAcceptor::new(ServerConfig {
             identity,
             alpn: vec![b"http/1.1".to_vec()],
@@ -344,6 +403,12 @@ impl MitmCore {
         let tls = acceptor
             .accept(raw.clone(), raw.clone())
             .map_err(|e| format!("client TLS handshake failed: {e}"))?;
+        // The completed handshake also covers fragmented ClientHello records.
+        if let Some(sni) = tls.server_name()
+            && canonical_host(sni).as_deref() != Some(host.as_str())
+        {
+            return Err("CONNECT and TLS host differ".into());
+        }
         let mut decrypted = BufReader::new(ClientTlsStream::new(tls, raw));
         let ctx = MitmContext {
             core: self,
@@ -367,6 +432,7 @@ struct MitmContext<'a> {
 type UpstreamTls = courierust::courierust_tls::TlsStream<DuplexIo, DuplexIo>;
 
 struct UpstreamConn {
+    cancel: CancellationToken,
     tls: UpstreamTls,
     app: Arc<std::sync::Mutex<forward::MemDuplex>>,
     relay: Option<std::thread::JoinHandle<()>>,
@@ -374,6 +440,7 @@ struct UpstreamConn {
 
 impl UpstreamConn {
     fn shutdown(&mut self) {
+        self.cancel.cancel();
         if let Ok(guard) = self.app.lock() {
             let _ = SyncStream::shutdown(&*guard, Shutdown::Both);
         }
@@ -403,35 +470,22 @@ impl Write for TlsWriter<'_> {
     }
 }
 
-fn header_connection_tokens(headers: &HeaderMap) -> Vec<String> {
-    let mut tokens = Vec::new();
-    if let Some(value) = headers.get("connection").and_then(|v| v.to_str().ok()) {
-        for token in value.split(',') {
-            let token = token.trim();
-            if !token.is_empty() {
-                tokens.push(token.to_ascii_lowercase());
-            }
-        }
-    }
-    tokens
-}
-
 fn read_line_limited<R: BufRead>(reader: &mut R, line: &mut Vec<u8>, limit: usize) -> Result<()> {
     line.clear();
     let n = reader
+        .take(limit as u64 + 1)
         .read_until(b'\n', line)
         .map_err(|e| Error::network(format!("stream line read failed: {e}")))?;
     if n == 0 {
         return Err(Error::protocol("unexpected EOF in streamed framing"));
     }
-    if line.len() > limit || !line.ends_with(b"\n") {
+    if line.len() > limit || !line.ends_with(b"\r\n") {
         return Err(Error::protocol("streamed framing line exceeds limit"));
     }
     Ok(())
 }
 
-/// Copy a chunked message body verbatim while validating its framing and
-/// bounding the decoded byte count. Returns the decoded payload length.
+/// Stream the decoded payload with regenerated framing and no trailers.
 fn copy_chunked_framed<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -441,28 +495,26 @@ fn copy_chunked_framed<R: BufRead, W: Write>(
     let mut total = 0u64;
     loop {
         read_line_limited(reader, &mut line, 8 * 1024)?;
-        writer
-            .write_all(&line)
-            .map_err(|e| Error::network(format!("chunked write failed: {e}")))?;
-        let text =
-            std::str::from_utf8(&line).map_err(|_| Error::protocol("invalid chunk size line"))?;
-        let size_text = text
-            .trim_end_matches(['\r', '\n'])
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let text = std::str::from_utf8(&line[..line.len() - 2])
+            .map_err(|_| Error::protocol("invalid chunk size line"))?;
+        let size_text = text.split(';').next().unwrap_or_default();
+        if text.contains(char::is_control) || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::protocol("invalid chunk size line"));
+        }
         let size = u64::from_str_radix(size_text, 16)
             .map_err(|_| Error::protocol("invalid chunk size"))?;
         if size == 0 {
-            // Forward trailers through the terminating blank line.
+            // Consume trailers locally. Never forward late framing or routing fields.
+            let mut remaining = MAX_HEAD;
             loop {
-                read_line_limited(reader, &mut line, 8 * 1024)?;
-                writer
-                    .write_all(&line)
-                    .map_err(|e| Error::network(format!("chunk trailer write failed: {e}")))?;
-                if line == b"\r\n" || line == b"\n" {
+                read_line_limited(reader, &mut line, remaining.min(8192))?;
+                remaining -= line.len();
+                if line == b"\r\n" {
+                    writer.write_all(b"0\r\n\r\n")?;
                     return Ok(total);
+                }
+                if !line.contains(&b':') || line[..line.len() - 2].contains(&b'\r') {
+                    return Err(Error::protocol("invalid chunk trailer"));
                 }
             }
         }
@@ -472,6 +524,7 @@ fn copy_chunked_framed<R: BufRead, W: Write>(
         if total > limit {
             return Err(Error::protocol("chunked body exceeds limit"));
         }
+        write!(writer, "{size:x}\r\n")?;
         let mut remaining = size;
         let mut buf = [0u8; 64 * 1024];
         while remaining > 0 {
@@ -557,6 +610,7 @@ fn read_response_head_stream<R: BufRead>(
     loop {
         let mut line = Vec::new();
         let n = reader
+            .take((MAX_HEAD - head.len()) as u64 + 1)
             .read_until(b'\n', &mut line)
             .map_err(|e| Error::network(format!("upstream response head read failed: {e}")))?;
         if n == 0 {
@@ -566,7 +620,10 @@ fn read_response_head_stream<R: BufRead>(
             return Err(Error::protocol("upstream response head exceeds limit"));
         }
         head.extend_from_slice(&line);
-        if line == b"\r\n" || line == b"\n" {
+        if !line.ends_with(b"\r\n") {
+            return Err(Error::protocol("invalid upstream line ending"));
+        }
+        if line == b"\r\n" {
             break;
         }
     }
@@ -580,7 +637,7 @@ impl MitmContext<'_> {
             let Some(head) = read_decrypted_head(stream, MAX_HEAD)? else {
                 return Ok(());
             };
-            let (method, target, version, headers) = match parse_request_head(&head) {
+            let (method, target, version, mut headers) = match parse_request_head(&head) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     let _ = write_response_simple(
@@ -592,6 +649,18 @@ impl MitmContext<'_> {
                     return Ok(());
                 }
             };
+            if !matches_authority(&headers, &self.host, self.port)
+                || method.as_str() == "CONNECT"
+                || !target_in_scope(target, &self.host, self.port)
+            {
+                let _ = write_response_simple(
+                    stream.get_mut(),
+                    StatusCode::BAD_REQUEST,
+                    "Bad Request",
+                    "Host or request target differs from CONNECT",
+                );
+                return Ok(());
+            }
             let framing = match h1::body_length(&headers, Some(&method), None) {
                 Ok(h1::BodyLen::None) => forward::StreamRequestFraming::None {
                     had_content_length: headers.contains_key("content-length"),
@@ -620,8 +689,44 @@ impl MitmContext<'_> {
                     return Ok(());
                 }
             };
+            let expect_continue = headers.contains_key("expect");
+            if expect_continue
+                && (headers.get_all("expect").count() != 1
+                    || version != Version::HTTP_11
+                    || !headers
+                        .get("expect")
+                        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue")))
+            {
+                let _ = write_response_simple(
+                    stream.get_mut(),
+                    StatusCode::EXPECTATION_FAILED,
+                    "Expectation Failed",
+                    "Unsupported expectation",
+                );
+                return Ok(());
+            }
             let keep_alive = h1::keep_alive_requested(version, &headers);
-            let path = origin_form(target);
+            let mut exchange = policy::Exchange::new(&self, &method, origin_form(target));
+            if exchange.handled(stream.get_mut(), &mut headers, None)? {
+                return Ok(());
+            }
+            let request_head = forward::build_streaming_request_head(
+                &method,
+                &exchange.path,
+                &headers,
+                &self.host,
+                self.port,
+                framing,
+            );
+            if request_head.len() > MAX_HEAD {
+                write_response_simple(
+                    stream.get_mut(),
+                    StatusCode::BAD_REQUEST,
+                    "Bad Request",
+                    "Forwarded request head exceeds limit",
+                )?;
+                return Ok(());
+            }
             let mut upstream = match self.open_upstream() {
                 Ok(upstream) => upstream,
                 Err(error) => {
@@ -630,27 +735,29 @@ impl MitmContext<'_> {
                         stream.get_mut(),
                         StatusCode::BAD_GATEWAY,
                         "Bad Gateway",
-                        &format!("MITM upstream error: {error}"),
+                        "Upstream connection failed",
                     );
                     return Ok(());
                 }
             };
-            tracing::info!(
-                target: "corduit::mitm",
-                authority = %format!("{}:{}", self.host, self.port),
-                method = %method.as_str(),
-                path = %path,
-                "decrypted HTTPS request"
-            );
-            let request_head = forward::build_streaming_request_head(
-                &method, &path, &headers, &self.host, self.port, framing,
-            );
             if let Err(error) = CWrite::write_all(&mut upstream.tls, &request_head)
                 .and_then(|()| CWrite::flush(&mut upstream.tls))
             {
                 return Err(Error::network(format!(
                     "upstream TLS write failed: {error}"
                 )));
+            }
+            if expect_continue
+                && !matches!(
+                    framing,
+                    forward::StreamRequestFraming::None { .. }
+                        | forward::StreamRequestFraming::Length(0)
+                )
+            {
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                stream.get_mut().flush()?;
             }
             let _request_bytes = {
                 let mut writer = TlsWriter {
@@ -686,6 +793,7 @@ impl MitmContext<'_> {
                 &mut upstream.tls,
                 method == Method::HEAD,
                 keep_alive,
+                &mut exchange,
             )?;
             drop(upstream);
             if close {
@@ -700,18 +808,28 @@ impl MitmContext<'_> {
         tls: &mut UpstreamTls,
         is_head: bool,
         request_keep_alive: bool,
+        exchange: &mut policy::Exchange<'_>,
     ) -> Result<bool> {
         let mut reader = BufReader::with_capacity(16 * 1024, UpstreamReader { tls });
+        let mut informational = 0;
         loop {
             let (status, headers, chunked, content_length) =
                 read_response_head_stream(&mut reader)?;
             if status.is_informational() {
+                informational += 1;
+                if informational > 16 {
+                    return Err(Error::protocol("Too many informational responses"));
+                }
                 if status == StatusCode::SWITCHING_PROTOCOLS {
                     return Err(Error::protocol(
                         "MITM does not support protocol upgrade responses",
                     ));
                 }
-                let connection_named = header_connection_tokens(&headers);
+                // Do not publish early hints before the final policy decision.
+                if exchange.active() {
+                    continue;
+                }
+                let connection_named = forward::connection_tokens(&headers);
                 let mut out_headers = HeaderMap::new();
                 for (name, value) in headers.iter() {
                     let lower = name.as_str().to_ascii_lowercase();
@@ -745,7 +863,8 @@ impl MitmContext<'_> {
             }
             let no_body =
                 is_head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED;
-            let upstream_close = h1::wants_close(&headers);
+            let connection_named = forward::connection_tokens(&headers);
+            let upstream_close = connection_named.contains("close");
             let close_delimited = !no_body && !chunked && content_length.is_none();
             if !no_body
                 && !chunked
@@ -755,7 +874,6 @@ impl MitmContext<'_> {
                 return Err(Error::protocol("response body exceeds streaming limit"));
             }
             let close = !request_keep_alive || upstream_close || close_delimited;
-            let connection_named = header_connection_tokens(&headers);
             let mut out_headers = HeaderMap::new();
             for (name, value) in headers.iter() {
                 let lower = name.as_str().to_ascii_lowercase();
@@ -767,6 +885,9 @@ impl MitmContext<'_> {
                     continue;
                 }
                 out_headers.append(name.clone(), value.clone());
+            }
+            if exchange.handled(client, &mut out_headers, Some(status))? {
+                return Ok(true);
             }
             if no_body {
                 if status != StatusCode::NO_CONTENT
@@ -797,6 +918,15 @@ impl MitmContext<'_> {
             let mut head_bytes = Vec::new();
             h1::write_response_head(&mut head_bytes, status, Version::HTTP_11, &out_headers)
                 .map_err(|e| Error::protocol(format!("response serialize: {e}")))?;
+            if head_bytes.len() > MAX_HEAD {
+                write_response_simple(
+                    client,
+                    StatusCode::BAD_GATEWAY,
+                    "Bad Gateway",
+                    "Forwarded response head exceeds limit",
+                )?;
+                return Ok(true);
+            }
             client
                 .write_all(&head_bytes)
                 .and_then(|()| client.flush())
@@ -837,10 +967,10 @@ impl MitmContext<'_> {
                 dst_ip: target_ip,
                 dst_port: Some(port),
                 inbound: InboundContext {
-                    name: Some("mitm"),
+                    name: Some(&self.core.tag),
                     inbound_type: Some("TLS-MITM"),
                     user: self.user.as_deref(),
-                    port: None,
+                    port: Some(self.core.listen_port),
                 },
                 ..RouteRequest::default()
             })
@@ -856,15 +986,30 @@ impl MitmContext<'_> {
         };
         let (app, relay_side) = forward::mem_duplex(256 * 1024);
         let app = Arc::new(std::sync::Mutex::new(app));
-        let outbound_for_thread = outbound.clone();
-        let target_for_thread = target.clone();
+        let tracker = self.core.outbound_manager.connection_tracker();
+        let tracked = tracker.track(TrackedConnection::new_with_ip(
+            self.core.tag.clone(),
+            outbound_tag,
+            host.clone(),
+            target_ip.map(|ip| ip.to_string()),
+            port,
+            "HTTPS".into(),
+            "tcp".into(),
+            "TLS-MITM".into(),
+            target.to_string(),
+        ));
+        let cancel = tracked.cancellation_token();
+        let handle = ConnectionHandle::new(tracker, tracked.clone());
         let relay_thread = std::thread::Builder::new()
             .name("corduit-mitm-upstream".into())
             .stack_size(crate::common::stream::RELAY_THREAD_STACK)
             .spawn(move || {
-                if let Err(error) = outbound_for_thread
-                    .relay_tcp(Box::new(relay_side) as BoxStream, target_for_thread)
-                {
+                let _handle = handle;
+                if let Err(error) = outbound.relay_tcp_with_connection(
+                    Box::new(relay_side) as BoxStream,
+                    target,
+                    Some(tracked),
+                ) {
                     tracing::debug!(target: "corduit::mitm", %error, "MITM upstream relay ended");
                 }
             })
@@ -891,11 +1036,13 @@ impl MitmContext<'_> {
         let io = DuplexIo(app.clone());
         match connector.connect(host, io.clone(), io) {
             Ok(tls) => Ok(UpstreamConn {
+                cancel,
                 tls,
                 app,
                 relay: Some(relay_thread),
             }),
             Err(e) => {
+                cancel.cancel();
                 if let Ok(guard) = app.lock() {
                     let _ = SyncStream::shutdown(&*guard, Shutdown::Both);
                 }
@@ -918,6 +1065,7 @@ impl Clone for DuplexIo {
 
 impl CRead for DuplexIo {
     fn read(&mut self, buf: &mut [u8]) -> std::result::Result<usize, CError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let mut guard = self
                 .0
@@ -933,6 +1081,12 @@ impl CRead for DuplexIo {
                     ) =>
                 {
                     drop(guard);
+                    if Instant::now() >= deadline {
+                        return Err(CError::with_message(
+                            CErrorKind::Other,
+                            "upstream TLS read timed out",
+                        ));
+                    }
                     continue;
                 }
                 Err(e) => return Err(CError::with_message(CErrorKind::Other, e.to_string())),
@@ -943,6 +1097,7 @@ impl CRead for DuplexIo {
 
 impl CWrite for DuplexIo {
     fn write(&mut self, buf: &[u8]) -> std::result::Result<usize, CError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let mut guard = self
                 .0
@@ -957,6 +1112,12 @@ impl CWrite for DuplexIo {
                     ) =>
                 {
                     drop(guard);
+                    if Instant::now() >= deadline {
+                        return Err(CError::with_message(
+                            CErrorKind::Other,
+                            "upstream TLS write timed out",
+                        ));
+                    }
                     continue;
                 }
                 Err(e) => return Err(CError::with_message(CErrorKind::Other, e.to_string())),
@@ -1007,11 +1168,11 @@ fn read_head<R: Read>(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.to_string()),
         }
-        if head.ends_with(b"\r\n\r\n") {
-            return Ok(Some(head));
-        }
         if head.len() > limit {
             return Err("request head exceeds limit".into());
+        }
+        if head.ends_with(b"\r\n\r\n") {
+            return Ok(Some(head));
         }
     }
 }
@@ -1022,6 +1183,7 @@ fn read_decrypted_head<R: BufRead>(stream: &mut R, limit: usize) -> Result<Optio
     loop {
         line.clear();
         let n = stream
+            .take((limit - head.len()) as u64 + 1)
             .read_until(b'\n', &mut line)
             .map_err(|e| Error::network(format!("decrypted request read failed: {e}")))?;
         if n == 0 {
@@ -1030,11 +1192,14 @@ fn read_decrypted_head<R: BufRead>(stream: &mut R, limit: usize) -> Result<Optio
             }
             return Err(Error::protocol("truncated decrypted request head"));
         }
+        if !line.ends_with(b"\r\n") {
+            return Err(Error::protocol("invalid request line ending"));
+        }
         head.extend_from_slice(&line);
         if head.len() > limit {
             return Err(Error::protocol("decrypted request head exceeds limit"));
         }
-        if head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") {
+        if head.ends_with(b"\r\n\r\n") {
             return Ok(Some(head));
         }
     }
@@ -1045,7 +1210,10 @@ fn parse_request_head(
 ) -> std::result::Result<(Method, &str, Version, HeaderMap), String> {
     let text =
         std::str::from_utf8(head).map_err(|_| "request head is not valid ASCII".to_string())?;
-    let mut lines = text.split('\n');
+    if !text.ends_with("\r\n\r\n") || text.split("\r\n").any(|s| s.contains(['\r', '\n'])) {
+        return Err("invalid request line ending".into());
+    }
+    let mut lines = text.split("\r\n");
     let request_line = lines
         .next()
         .ok_or_else(|| "empty request".to_string())?
@@ -1054,7 +1222,11 @@ fn parse_request_head(
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
     let version = parts.next().unwrap_or_default();
-    if method.is_empty() || target.is_empty() || parts.next().is_some() {
+    if method.is_empty()
+        || target.is_empty()
+        || !target.bytes().all(|b| b.is_ascii_graphic())
+        || parts.next().is_some()
+    {
         return Err("malformed request line".to_string());
     }
     let version = match version {
@@ -1073,28 +1245,70 @@ fn parse_request_head(
         let Some((name, value)) = line.split_once(':') else {
             return Err("malformed header".to_string());
         };
-        let name = HeaderName::from_bytes(name.trim().as_bytes())
+        let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| "invalid header name".to_string())?;
-        let value = HeaderValue::from_bytes(value.trim().as_bytes())
+        let value = HeaderValue::from_bytes(value.trim_matches([' ', '\t']).as_bytes())
             .map_err(|_| "invalid header value".to_string())?;
+        if matches!(
+            name.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "proxy-authorization" | "connection"
+        ) && headers.contains_key(name.as_str())
+        {
+            return Err("ambiguous request headers".into());
+        }
         headers.append(name, value);
+    }
+    if let Some(te) = headers.get("transfer-encoding")
+        && (headers.contains_key("content-length")
+            || !te.as_bytes().eq_ignore_ascii_case(b"chunked"))
+    {
+        return Err("ambiguous request framing".into());
     }
     Ok((method, target, version, headers))
 }
 
 fn parse_authority(authority: &str) -> Option<(String, u16)> {
-    let authority = authority.trim();
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, suffix) = rest.split_once(']')?;
-        let port = suffix.strip_prefix(':')?.parse().ok()?;
-        return (port != 0 && !host.is_empty()).then(|| (host.to_string(), port));
-    }
     let (host, port) = authority.rsplit_once(':')?;
-    if host.is_empty() || host.contains(char::is_whitespace) || host.contains(char::is_control) {
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let host = if let Some(ip) = host.strip_prefix('[') {
+        ip.strip_suffix(']')?
+            .parse::<std::net::Ipv6Addr>()
+            .ok()?
+            .to_string()
+    } else {
+        if host.contains(':') {
+            return None;
+        }
+        canonical_host(host)?
+    };
     let port: u16 = port.parse().ok()?;
-    (port != 0).then(|| (host.to_string(), port))
+    (port != 0).then_some((host, port))
+}
+
+fn matches_authority(headers: &HeaderMap, host: &str, port: u16) -> bool {
+    let Some(value) = headers.get("host").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let authority = parse_authority(value).or_else(|| parse_authority(&format!("{value}:443")));
+    authority.is_some_and(|(h, p)| h == host && p == port)
+}
+
+fn target_in_scope(target: &str, host: &str, port: u16) -> bool {
+    if target.contains(['#', '\\']) {
+        return false;
+    }
+    if target.starts_with('/') || target == "*" {
+        return true;
+    }
+    let Some(rest) = target.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    parse_authority(authority)
+        .or_else(|| parse_authority(&format!("{authority}:443")))
+        .is_some_and(|(h, p)| h == host && p == port)
 }
 
 fn origin_form(target: &str) -> String {
@@ -1173,7 +1387,7 @@ mod tests {
     use super::*;
     use crate::engine::Corduit;
     use crate::engine::config::{
-        Config, GeneralConfig, InboundType, OutboundConfig, OutboundType, RuleConfig, RuleType,
+        Config, InboundType, OutboundConfig, OutboundType, RuleConfig, RuleType,
     };
     use crate::protocol::cert::{CertificateAuthority, IssuedCertificate};
     use crate::protocol::tls::{ClientConfig as EngineTlsConfig, TlsConnector as EngineConnector};
@@ -1205,7 +1419,63 @@ mod tests {
     }
 
     #[test]
-    fn chunked_body_streams_verbatim_and_enforces_limits() {
+    fn scoped_authorities_and_unambiguous_framing() {
+        for bad in [
+            "user@host:443",
+            "host/path:443",
+            "[example.org]:443",
+            "::1:443",
+            "host:+443",
+        ] {
+            assert!(parse_authority(bad).is_none(), "{bad}");
+        }
+        assert!(target_in_scope(
+            "https://EXAMPLE.org./a?q=1",
+            "example.org",
+            443
+        ));
+        for bad in [
+            "http://example.org/",
+            "https://other.org/",
+            "https://example.org:80/",
+            "/foo#bar",
+        ] {
+            assert!(!target_in_scope(bad, "example.org", 443));
+        }
+        for bad in [
+            "Host: b",
+            "Content-Length: 1\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: gzip",
+            "Host : a",
+            "Connection: a\r\nConnection: b",
+        ] {
+            assert!(
+                parse_request_head(
+                    format!("POST / HTTP/1.1\r\nHost: a\r\n{bad}\r\n\r\n").as_bytes()
+                )
+                .is_err()
+            );
+        }
+        let mut huge = &[b'a'; 8192][..];
+        assert!(read_decrypted_head(&mut huge, 100).is_err());
+        assert_eq!(huge.len(), 8192 - 101);
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("ca.key");
+        write_private_file(&key, b"existing").unwrap();
+        assert!(write_private_file(&key, b"overwrite").is_err());
+        assert_eq!(std::fs::read(&key).unwrap(), b"existing");
+        let other = dir.path().join("new.key");
+        assert!(persist_authority(&key, &other, b"cert", b"new key").is_err());
+        assert!(!other.exists());
+        assert_eq!(std::fs::read(key).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn chunked_body_normalizes_extensions_and_enforces_limits() {
+        let mut reader = &b"01;ok=1\r\nx\r\n0\r\nExtra: y\r\n\r\n"[..];
+        let mut out = Vec::new();
+        assert_eq!(copy_chunked_framed(&mut reader, &mut out, 1).unwrap(), 1);
+        assert_eq!(out, b"1\r\nx\r\n0\r\n\r\n");
         let input = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
         let mut reader = BufReader::new(&input[..]);
         let mut out = Vec::new();
@@ -1221,8 +1491,18 @@ mod tests {
 
     #[test]
     fn terminates_client_tls_decrypts_and_reencrypts_upstream() {
+        roundtrip(false);
+    }
+
+    #[test]
+    fn wasm_rewrites_request_and_response_inside_verified_tls() {
+        roundtrip(true);
+    }
+
+    fn roundtrip(with_policy: bool) {
         let (ca, key_der) = CertificateAuthority::generate_with_key("MITM Test CA").unwrap();
-        let origin_cert: IssuedCertificate = ca
+        let (origin_ca, _) = CertificateAuthority::generate_with_key("Origin Test CA").unwrap();
+        let origin_cert: IssuedCertificate = origin_ca
             .issue_server("localhost", &["localhost".into()], &[])
             .unwrap();
         let origin_identity = origin_cert.identity.clone();
@@ -1250,11 +1530,19 @@ mod tests {
                 request.push(byte[0]);
             }
             let text = String::from_utf8_lossy(&request);
-            assert!(text.starts_with("GET /hello HTTP/1.1\r\n"));
+            if with_policy {
+                assert!(text.starts_with("GET /revised?q=1 HTTP/1.1\r\n"));
+                assert!(
+                    text.to_ascii_lowercase()
+                        .contains("user-agent: local-check\r\n")
+                );
+            } else {
+                assert!(text.starts_with("GET /hello?q=1 HTTP/1.1\r\n"));
+            }
             assert!(text.to_ascii_lowercase().contains("host: localhost"));
             stream
                 .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsecret-response",
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nServer: local-origin\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsecret-response",
                 )
                 .unwrap();
             stream.flush().unwrap();
@@ -1264,6 +1552,14 @@ mod tests {
         drop(probe);
         let mut options = HashMap::new();
         options.insert(
+            "upstream-ca-cert".into(),
+            nextjson::Value::String(origin_ca.certificate_pem()),
+        );
+        options.insert(
+            "allowed-hosts".into(),
+            nextjson::Value::Array(vec![nextjson::Value::String("localhost".into())]),
+        );
+        options.insert(
             "ca-cert".to_string(),
             nextjson::Value::String(ca.certificate_pem()),
         );
@@ -1272,11 +1568,9 @@ mod tests {
             nextjson::Value::String(crate::protocol::cert::pkcs8_pem(&key_der)),
         );
         let config = Config {
-            general: GeneralConfig::default(),
-            dns: Default::default(),
             inbounds: vec![InboundConfig {
                 inbound_type: InboundType::Mitm,
-                tag: "mitm".into(),
+                tag: "inspection".into(),
                 listen: "127.0.0.1".into(),
                 port: proxy_port,
                 options,
@@ -1296,9 +1590,45 @@ mod tests {
                 no_resolve: false,
                 rules: Vec::new(),
             }],
+            ..Config::default()
         };
+        let mut restricted = config.clone();
+        restricted.inbounds[0].options.remove("upstream-ca-cert");
+        assert!(
+            load_authority(&restricted.inbounds[0])
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        restricted.inbounds[0].listen = "0.0.0.0".into();
+        assert!(restricted.validate().is_err());
         let engine = Corduit::new(config).unwrap();
+        if with_policy {
+            let wasm = policy::tests::fixture(
+                r#"{"action":"forward","path":"/revised","headers":{"user-agent":"local-check"}}"#,
+                r#"{"action":"forward","headers":{"server":null,"cache-control":"no-store"}}"#,
+            );
+            engine
+                .proxy_manager()
+                .inbound_manager()
+                .mitm_scripts()
+                .install("inspection", "localhost", origin_addr.port(), &wasm)
+                .unwrap();
+        }
         engine.start().unwrap();
+        let mut denied = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        denied
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        denied
+            .write_all(b"CONNECT other.test:443 HTTP/1.1\r\nHost: other.test:443\r\n\r\n")
+            .unwrap();
+        assert!(
+            read_head(&mut denied, MAX_HEAD)
+                .unwrap()
+                .unwrap()
+                .starts_with(b"HTTP/1.1 403")
+        );
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1330,8 +1660,14 @@ mod tests {
         .unwrap();
         connector.trust_fixture(ca.certificate_der());
         let mut tls = connector.connect(client, "localhost").unwrap();
-        tls.write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .unwrap();
+        tls.write_all(
+            format!(
+                "GET /hello?q=1 HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+                origin_addr.port()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         tls.flush().unwrap();
         let mut response = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -1346,6 +1682,13 @@ mod tests {
         let response = String::from_utf8_lossy(&response);
         assert!(response.starts_with("HTTP/1.1 200"), "got: {response:?}");
         assert!(response.ends_with("secret-response"), "got: {response:?}");
+        assert_eq!(response.contains("local-origin"), !with_policy);
+        assert_eq!(
+            response
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store\r\n"),
+            with_policy
+        );
         origin_thread.join().unwrap();
         engine.stop().unwrap();
     }

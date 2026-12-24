@@ -1,5 +1,8 @@
 use super::provider_updater::ProviderClient;
 use crate::engine::config::codec;
+pub use crate::engine::config::subscriptions::{
+    RuleProviderBehavior, RuleProviderConfig, RuleProviderType,
+};
 use crate::engine::error::{Error, Result};
 use crate::engine::geo::ipset::IpRangeSet;
 use crate::engine::ruleset::MAX_DECODED_BYTES;
@@ -9,7 +12,6 @@ use crate::engine::ruleset::{
     compile_regex,
 };
 use ipnet::IpNet;
-use nextjson::{NsonDeserialize, NsonSerialize};
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use std::borrow::Cow;
@@ -20,48 +22,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod classical;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuleProviderType {
-    Http,
-    File,
-}
-
-crate::impl_config_enum!(RuleProviderType {
-    Http => "http",
-    File => "file",
-});
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuleProviderBehavior {
-    Domain,
-    IpCidr,
-    Classical,
-}
-
-crate::impl_config_enum!(RuleProviderBehavior {
-    Domain => "domain",
-    IpCidr => "ip-cidr" | "ipcidr" | "ip_cidr",
-    Classical => "classical",
-});
-
-#[derive(Debug, Clone, PartialEq, Eq, NsonSerialize, NsonDeserialize)]
-pub struct RuleProviderConfig {
-    pub name: String,
-    #[njson(rename = "type")]
-    pub provider_type: RuleProviderType,
-    pub behavior: RuleProviderBehavior,
-    /// An explicit format pins the decoder. Absent declarations use content detection.
-    pub format: Option<crate::engine::ruleset::Format>,
-    pub url: Option<String>,
-    pub path: Option<String>,
-    #[njson(default = "default_interval")]
-    pub interval: u64,
-}
-
-fn default_interval() -> u64 {
-    86400
-}
 
 #[derive(Debug, Clone)]
 pub enum CompiledRuleEntry {
@@ -132,11 +92,9 @@ pub struct RuleMatchInput<'a> {
 }
 
 impl RuleMatchInput<'_> {
-    /// Addresses resolved for the domain that an `ip-cidr` entry may compare
-    /// against; empty when the rule asked for `no-resolve`.
+    /// A rule may reuse answers obtained earlier in this decision.
     fn dst_candidates(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        let resolved: &[IpAddr] = if self.no_resolve { &[] } else { self.resolved };
-        resolved.iter().copied()
+        self.resolved.iter().copied()
     }
 
     /// The same connection, described for a headless rule set.
@@ -215,6 +173,7 @@ struct RuleIndex {
     process_names: Vec<Box<str>>,
     classical: Vec<HeadlessRule>,
     classical_wants_dst_ip: bool,
+    wants_process: bool,
     /// Entries that parsed but could not be indexed, with the reason.
     /// Kept so a bad rule set is a diagnostic rather than a silent no-match.
     rejected: Vec<String>,
@@ -239,6 +198,8 @@ impl RuleIndex {
         self.dst.finish();
         self.dst_no_resolve.finish();
         self.src.finish();
+        self.wants_process = !self.process_names.is_empty()
+            || self.classical.iter().any(HeadlessRule::wants_process);
     }
 
     fn add(
@@ -362,12 +323,10 @@ impl RuleIndex {
             return true;
         }
 
-        // Addresses the router resolved for the domain count too, unless the
-        // rule opted out with `no-resolve`.
-        if !input.no_resolve
-            && input.resolved.iter().any(|address| {
-                self.dst.contains(*address) || self.dst_no_resolve.contains(*address)
-            })
+        if input
+            .resolved
+            .iter()
+            .any(|address| self.dst.contains(*address) || self.dst_no_resolve.contains(*address))
         {
             return true;
         }
@@ -431,6 +390,7 @@ impl CompiledSet {
 }
 
 pub struct RuleProvider {
+    dial: crate::common::socket::DialContext,
     config: RuleProviderConfig,
     refresh: Mutex<()>,
     set: RwLock<CompiledSet>,
@@ -439,7 +399,12 @@ pub struct RuleProvider {
 
 impl RuleProvider {
     pub fn new(config: RuleProviderConfig) -> Self {
+        Self::with_dial(config, crate::common::socket::DialContext::current())
+    }
+
+    fn with_dial(config: RuleProviderConfig, dial: crate::common::socket::DialContext) -> Self {
         Self {
+            dial,
             config,
             refresh: Mutex::new(()),
             set: RwLock::new(CompiledSet::default()),
@@ -468,7 +433,8 @@ impl RuleProvider {
     /// be indexed are reported instead of dropped — a rule that silently never
     /// matches is the hardest kind of routing bug to find.
     pub fn load(&self) -> Result<()> {
-        self.load_with(&ProviderClient::default())
+        self.dial
+            .scope(|| self.load_with(&ProviderClient::default()))
     }
 
     fn load_with(&self, client: &ProviderClient<'_>) -> Result<()> {
@@ -537,10 +503,7 @@ impl RuleProvider {
                                 && !document.contains_key("payload")) =>
                     {
                         let rules = crate::engine::ruleset::source::decode(document)?;
-                        return Ok(CompiledSet {
-                            index: RuleIndex::default(),
-                            rules: crate::engine::ruleset::RuleSet::new(rules),
-                        });
+                        return self.compile_decoded(rules);
                     }
                     payload => payload,
                 };
@@ -600,51 +563,51 @@ impl RuleProvider {
                         format.as_str()
                     )));
                 }
-                if self.config.format.is_some()
-                    && self.config.behavior != RuleProviderBehavior::Classical
-                {
-                    let mut count = 0usize;
-                    for rule in &rules {
-                        let entries = match self.config.behavior {
-                            RuleProviderBehavior::Domain => {
-                                rule.domains.as_ref().map(|set| set.len())
-                            }
-                            RuleProviderBehavior::IpCidr => {
-                                rule.ip_cidr.as_ref().map(|set| set.range_count())
-                            }
-                            RuleProviderBehavior::Classical => unreachable!(),
-                        };
-                        count = entries
-                            .filter(|n| {
-                                *n > 0
-                                    && !rule.invert
-                                    && rule.logical.is_none()
-                                    && rule.condition_count() == 1
-                            })
-                            .and_then(|n| count.checked_add(n))
-                            .filter(|n| *n <= MAX_RULE_SET_ENTRIES)
-                            .ok_or_else(|| {
-                                Error::config(
-                                    "Binary provider exceeds its declared behavior or entry limit",
-                                )
-                            })?;
-                    }
-                } else if self.config.behavior != RuleProviderBehavior::Classical {
-                    // A binary payload carries its own conditions; `behavior`
-                    // only ever described how to read *text* lines.
-                    tracing::debug!(
-                        "Rule provider '{}' is binary ({}), so its `behavior: {}` is not used",
-                        self.config.name,
-                        format.as_str(),
-                        self.config.behavior.as_str()
-                    );
-                }
-                Ok(CompiledSet {
-                    index: RuleIndex::default(),
-                    rules: crate::engine::ruleset::RuleSet::new(rules),
-                })
+                self.compile_decoded(rules)
             }
         }
+    }
+
+    // RULE-SET with `src` substitutes the source for a destination address.
+    // Validate that contract on every refresh, including auto-detected formats,
+    // before replacing either the in-memory index or the on-disk cache.
+    fn compile_decoded(
+        &self,
+        rules: Vec<crate::engine::ruleset::HeadlessRule>,
+    ) -> Result<CompiledSet> {
+        let behavior = self.config.behavior;
+        if behavior != RuleProviderBehavior::Classical {
+            let mut count = 0usize;
+            for rule in &rules {
+                let entries = match behavior {
+                    RuleProviderBehavior::Domain => rule.domains.as_ref().map(|set| set.len()),
+                    RuleProviderBehavior::IpCidr => {
+                        rule.ip_cidr.as_ref().map(|set| set.range_count())
+                    }
+                    RuleProviderBehavior::Classical => unreachable!(),
+                };
+                count = entries
+                    .filter(|n| {
+                        *n > 0
+                            && !rule.invert
+                            && rule.logical.is_none()
+                            && rule.condition_count() == 1
+                    })
+                    .and_then(|n| count.checked_add(n))
+                    .filter(|n| *n <= MAX_RULE_SET_ENTRIES)
+                    .ok_or_else(|| {
+                        Error::config(format!(
+                            "Rule provider '{}' exceeds its declared behavior ({}) or entry limit",
+                            self.config.name,
+                            behavior.as_str()
+                        ))
+                    })?;
+            }
+        }
+        Ok(CompiledSet {
+            index: RuleIndex::default(),
+            rules: crate::engine::ruleset::RuleSet::new(rules),
+        })
     }
 
     fn load_from_file(&self) -> Result<Vec<u8>> {
@@ -939,13 +902,20 @@ impl RuleProvider {
 
 pub(super) type RuleProviders = HashMap<String, Arc<RuleProvider>>;
 
+#[derive(Clone)]
 pub struct RuleProviderManager {
+    dial: crate::common::socket::DialContext,
     providers: Arc<RwLock<RuleProviders>>,
 }
 
 impl RuleProviderManager {
     pub fn new() -> Self {
+        Self::with_dial(crate::common::socket::DialContext::current())
+    }
+
+    pub(super) fn with_dial(dial: crate::common::socket::DialContext) -> Self {
         Self {
+            dial,
             providers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -955,15 +925,16 @@ impl RuleProviderManager {
         &self,
         configs: Vec<RuleProviderConfig>,
         dns: &super::config::DnsConfig,
+        tcp_concurrent: bool,
     ) -> Result<RuleProviders> {
-        let client = ProviderClient::staged(dns);
+        let client = ProviderClient::staged(dns, tcp_concurrent);
         let mut next = HashMap::with_capacity(configs.len());
         for config in configs {
             let name = config.name.clone();
             let provider = match self.get_provider(&name) {
                 Some(existing) if existing.config() == &config => existing,
                 _ => {
-                    let provider = Arc::new(RuleProvider::new(config));
+                    let provider = Arc::new(RuleProvider::with_dial(config, self.dial.clone()));
                     provider.load_with(&client).map_err(|error| {
                         Error::config(format!("Failed to load rule provider '{name}': {error}"))
                     })?;
@@ -981,7 +952,7 @@ impl RuleProviderManager {
 
     pub fn add_provider(&self, config: RuleProviderConfig) -> Result<()> {
         let name = config.name.clone();
-        let provider = Arc::new(RuleProvider::new(config));
+        let provider = Arc::new(RuleProvider::with_dial(config, self.dial.clone()));
         provider.load()?;
 
         let mut providers = self.providers.write();
@@ -1017,6 +988,13 @@ impl RuleProviderManager {
             .is_some_and(|provider| provider.has_dst_ip_entries())
     }
 
+    pub(super) fn wants_process(&self) -> bool {
+        self.providers.read().values().any(|provider| {
+            let set = provider.set.read();
+            set.index.wants_process || set.rules.wants_process
+        })
+    }
+
     pub fn update_all(&self) -> Vec<Result<bool>> {
         self.get_all_providers()
             .into_iter()
@@ -1050,14 +1028,6 @@ impl RuleProviderManager {
 impl Default for RuleProviderManager {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Clone for RuleProviderManager {
-    fn clone(&self) -> Self {
-        Self {
-            providers: Arc::clone(&self.providers),
-        }
     }
 }
 
@@ -1385,6 +1355,52 @@ mod tests {
     }
 
     #[test]
+    fn ip_providers_reject_mixed_or_negated_updates_without_losing_the_last_set() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut config = test_provider(RuleProviderBehavior::IpCidr).config;
+        config.path = Some(file.path().to_str().unwrap().into());
+        let provider = RuleProvider::new(config);
+        std::fs::write(
+            file.path(),
+            br#"{"version":5,"rules":[{"ip_cidr":["192.0.2.0/24","2001:db8::/32"]}]}"#,
+        )
+        .unwrap();
+        provider.load().unwrap();
+        for entry in [
+            r#"{"domain":"wrong.test"}"#,
+            r#"{"ip_cidr":"0.0.0.0/0","network":"tcp"}"#,
+            r#"{"ip_cidr":"0.0.0.0/0","port":443}"#,
+            r#"{"source_ip_cidr":"192.0.2.0/24"}"#,
+            r#"{"ip_cidr":"10.0.0.0/8","invert":true}"#,
+            r#"{"type":"logical","mode":"or","rules":[{"ip_cidr":"0.0.0.0/0"}]}"#,
+        ] {
+            let payload =
+                format!(r#"{{"version":5,"rules":[{{"ip_cidr":"10.0.0.0/8"}},{entry}]}}"#);
+            std::fs::write(file.path(), payload).unwrap();
+            let error = provider.load().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(RuleProviderBehavior::IpCidr.as_str()),
+                "{entry}: {error}"
+            );
+            for (ip, expected) in [
+                ("192.0.2.1", true),
+                ("2001:db8::1", true),
+                ("10.0.0.1", false),
+            ] {
+                assert_eq!(
+                    provider.matches(&RuleMatchInput {
+                        dst_ip: Some(ip.parse().unwrap()),
+                        ..Default::default()
+                    }),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sing_box_source_matches_headless_rules_through_provider_loading() {
         let provider = test_provider(RuleProviderBehavior::Classical);
         let payload = br#"{
@@ -1558,7 +1574,7 @@ mod tests {
             ..RuleMatchInput::default()
         };
         assert!(set.matches(&resolved));
-        assert!(!set.matches(&RuleMatchInput {
+        assert!(set.matches(&RuleMatchInput {
             no_resolve: true,
             ..resolved
         }));
@@ -1604,7 +1620,7 @@ mod tests {
             ..RuleMatchInput::default()
         };
         assert!(set.matches(&resolved));
-        assert!(!set.matches(&RuleMatchInput {
+        assert!(set.matches(&RuleMatchInput {
             no_resolve: true,
             ..resolved
         }));
@@ -1828,6 +1844,11 @@ mod tests {
         assert!(!set.has_dst_ip_entries());
 
         let mut config = test_provider(RuleProviderBehavior::Domain).config;
+        assert!(
+            test_provider(RuleProviderBehavior::IpCidr)
+                .compile_payload(&payload)
+                .is_err()
+        );
         config.format = Some(crate::engine::ruleset::Format::Srs);
         let file = tempfile::NamedTempFile::new().unwrap();
         config.path = Some(file.path().to_str().unwrap().into());
@@ -1921,6 +1942,11 @@ mod tests {
         // A skippable frame may precede the zstd frame carrying MRS data.
         let mut with_prefix = vec![0x5f, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 0xab];
         with_prefix.extend_from_slice(&payload);
+        assert!(
+            test_provider(RuleProviderBehavior::IpCidr)
+                .compile_payload(&with_prefix)
+                .is_err()
+        );
         let compiled = provider.compile_payload(&with_prefix).unwrap();
         assert!(compiled.matches(&domain_input("example.com")));
     }

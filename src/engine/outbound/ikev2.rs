@@ -346,25 +346,7 @@ impl Ikev2Outbound {
         let (local_id_type, local_id) = parse_local_id(local_id_value);
         let remote_id =
             option(&config, &["server-id", "remote-id", "remote-identity"]).map(parse_local_id);
-        let local_address = option(
-            &config,
-            &[
-                "local-address",
-                "localAddress",
-                "ip",
-                "ipv6",
-                "inner-address",
-            ],
-        )
-        .map(|value| {
-            value
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .parse::<IpAddr>()
-                .map_err(|_| Error::config("Invalid IKEv2 local address"))
-        })
-        .transpose()?;
+        let local_address = crate::engine::config::chain_options::ikev2_address(&config)?;
         let mtu = option_u64(&config, &["mtu"]).unwrap_or(1400) as usize;
         if !(576..=65535).contains(&mtu) {
             return Err(Error::config("Invalid IKEv2 MTU"));
@@ -415,9 +397,11 @@ impl Ikev2Outbound {
         };
         match target {
             TargetAddr::Ip(addr) => Some(*addr).filter(valid),
-            TargetAddr::Domain(host, port) => resolve_host(host, *port, remaining(deadline)?)?
-                .into_iter()
-                .find(valid),
+            TargetAddr::Domain(host, port) => {
+                crate::common::socket::resolve_destination(host, *port, remaining(deadline)?)?
+                    .into_iter()
+                    .find(valid)
+            }
         }
         .ok_or_else(|| Error::network("IKEv2 target has no compatible unicast address"))
     }
@@ -612,33 +596,6 @@ impl Ikev2Outbound {
                 Err(err) => return Err(err.into()),
             }
         }
-    }
-
-    pub(super) fn accepts_hop(config: &OutboundConfig, host: &str) -> bool {
-        let local = option(
-            config,
-            &[
-                "local-address",
-                "localAddress",
-                "ip",
-                "ipv6",
-                "inner-address",
-            ],
-        )
-        .and_then(|value| {
-            value
-                .split('/')
-                .next()
-                .and_then(|v| v.parse::<IpAddr>().ok())
-        });
-        local.is_some_and(|local| {
-            host.parse::<IpAddr>().is_ok_and(|remote| {
-                remote.is_ipv4() == local.is_ipv4()
-                    && IpAddress::from(remote).is_unicast()
-                    && remote != local
-                    && !remote.is_loopback()
-            })
-        })
     }
 
     pub(super) fn open_hop(
@@ -962,6 +919,26 @@ impl Drop for Ikev2Outbound {
     }
 }
 
+impl crate::engine::outbound::RelayEntry for Ikev2Outbound {
+    fn returns_ip_channel(&self) -> bool {
+        true
+    }
+
+    fn accepts_next_hop(&self, next: &TargetAddr) -> bool {
+        self.local_address
+            .is_some_and(|local| crate::engine::config::chain_options::accepts_peer(local, next))
+    }
+
+    fn dial_entry(
+        &self,
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        self.open_hop(target, end, Some(cancel))
+    }
+}
+
 impl OutboundProxy for Ikev2Outbound {
     fn connect(&self) -> Result<()> {
         self.connected(Instant::now() + SETUP, &CancellationToken::new())
@@ -985,6 +962,10 @@ impl OutboundProxy for Ikev2Outbound {
 
     fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
         Some(super::TcpHop::Ikev2(self))
+    }
+
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
     }
 
     fn supports_udp(&self) -> bool {

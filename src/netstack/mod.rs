@@ -50,6 +50,15 @@
 
 #[cfg(all(feature = "std", target_os = "android"))]
 pub mod android_vpn;
+#[cfg(all(
+    feature = "std",
+    any(
+        test,
+        target_os = "android",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
+pub mod ebpf;
 #[cfg(feature = "std")]
 pub mod error;
 #[cfg(feature = "std")]
@@ -62,6 +71,8 @@ pub mod solidtcp;
 pub mod tun;
 #[cfg(feature = "std")]
 pub mod vpn;
+#[cfg(all(feature = "std", windows))]
+pub mod wfp;
 #[cfg(all(feature = "std", windows))]
 pub mod windows_route;
 #[cfg(all(feature = "std", windows))]

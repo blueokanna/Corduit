@@ -60,10 +60,13 @@
 //!   `des-cfb`, `idea-cfb`, `rc2-cfb`, `seed-cfb`) are refused by name:
 //!   supporting them means porting four more block ciphers for a wire format
 //!   nobody has deployed in a decade.
-//! * **UDP** is refused. SSR's UDP path applies a protocol-specific frame over
-//!   the same obfs, and that framing is *stateful* (connection ids, replay
-//!   windows) — the engine's one-shot UDP API has nowhere to keep it, so
-//!   accepting the config would mean dropping DNS rather than tunnelling it.
+//!
+//! # Native UDP
+//!
+//! `origin` and `auth_sha1_v4` use the Shadowsocks datagram format. The two
+//! `auth_aes128_*` variants authenticate requests with a user ID and truncated
+//! HMAC and replies with a truncated HMAC under the server key. Each datagram
+//! starts its own cipher. The stream obfs layer applies only to TCP.
 //!
 //! # The obfs layer, and the two things it is easy to get wrong
 //!
@@ -115,6 +118,12 @@
 //! different policy safe: the prefix value is always the prefix's own length, so
 //! the reader lands on the first payload byte whatever the sender chose.
 
+mod udp;
+
+use super::udp_sessions::UdpSessions;
+use super::{RelayEntry, TcpDialer, TcpHop, UdpReplySink, tcp};
+use crate::common::CancellationToken;
+use crate::common::stream::handshake::{BoundedStream, cancel_handshake, left};
 use crate::common::stream::{BoxStream, SyncStream};
 use crate::crypto::checksum::{Adler32, Crc32};
 use crate::crypto::digest::Digest;
@@ -123,14 +132,13 @@ use crate::crypto::mac::Hmac;
 use crate::crypto::stream::{Cbc, Cfb128, ChaCha20, ChaCha20Legacy, Ctr, Rc4, Salsa20};
 use crate::crypto::util::ct_eq;
 use crate::engine::config::OutboundConfig;
-use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
 use courierust::courierust_tls::crypto::rng::fill_random;
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 /// TCP connect budget.
@@ -151,26 +159,17 @@ const MAX_OBFS_PREAMBLE: usize = 16 * 1024;
 
 /// The Shadowsocks address header: `ATYP || ADDR || PORT`, no length prefix.
 fn address_header(target: &TargetAddr) -> Result<Vec<u8>> {
-    let address = crate::protocol::Address::from(target);
-    let mut buf = Vec::with_capacity(20);
-    address
-        .write_address_to(&mut buf)
-        .map_err(|e| Error::protocol(format!("SSR address header: {e}")))?;
-    buf.extend_from_slice(&target.port().to_be_bytes());
-    Ok(buf)
-}
-
-/// The header's own length, which both the protocol layer and the HTTP obfs
-/// need (the first frame keeps the header together with the handshake, and the
-/// HTTP head sizes its URI around it).
-fn address_header_len(buf: &[u8]) -> usize {
-    match buf.first().map(|b| b & 0x0F) {
-        Some(1) => 7,
-        Some(4) => 19,
-        Some(3) if buf.len() >= 2 => 4 + usize::from(buf[1]),
-        Some(3) => 4,
-        _ => 30,
+    if target.port() == 0
+        || matches!(target, TargetAddr::Domain(host, _) if host.is_empty() || host.len() > 255 || host.contains(char::is_control))
+    {
+        return Err(Error::protocol("Invalid SSR destination"));
     }
+    let address = crate::protocol::address::AddressRef::from(target);
+    let mut buf = Vec::with_capacity(address.serialized_len());
+    address
+        .write_to_vec(&mut buf)
+        .map_err(|e| Error::protocol(format!("SSR address header: {e}")))?;
+    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -304,8 +303,7 @@ pub(crate) fn evp_bytes_to_key(password: &[u8], key_len: usize, iv_len: usize) -
     out
 }
 
-/// One direction's cipher state. A stream cipher: the same operation encrypts
-/// and decrypts.
+/// One direction's cipher state. CFB feeds back the ciphertext in both directions.
 enum SsrCipher {
     None,
     Rc4(Rc4),
@@ -317,6 +315,15 @@ enum SsrCipher {
 }
 
 impl SsrCipher {
+    fn decrypt(&mut self, buf: &mut [u8]) -> std::result::Result<(), String> {
+        if let Self::Cfb(cipher) = self {
+            cipher.decrypt(buf);
+            Ok(())
+        } else {
+            self.apply(buf)
+        }
+    }
+
     fn apply(&mut self, buf: &mut [u8]) -> std::result::Result<(), String> {
         match self {
             Self::None => {}
@@ -343,18 +350,23 @@ impl SsrCipher {
 struct SsrCrypto {
     method: SsrMethod,
     key: Vec<u8>,
-    iv: Vec<u8>,
 }
 
 impl SsrCrypto {
     fn new(method: SsrMethod, password: &[u8]) -> Self {
-        let material = evp_bytes_to_key(password, method.key_len(), method.iv_len());
-        let (key, iv) = material.split_at(method.key_len());
-        Self {
-            method,
-            key: key.to_vec(),
-            iv: iv.to_vec(),
-        }
+        let key = if method.kind == MethodKind::None {
+            // The identity cipher still supplies the password to protocol MACs.
+            password.to_vec()
+        } else {
+            evp_bytes_to_key(password, method.key_len(), 0)
+        };
+        Self { method, key }
+    }
+
+    fn fresh_iv(&self) -> Result<Vec<u8>> {
+        let mut iv = vec![0; self.method.iv_len()];
+        getrandom::fill(&mut iv).map_err(|e| Error::network(format!("SSR IV: {e}")))?;
+        Ok(iv)
     }
 
     /// Build a cipher for `iv`.
@@ -491,6 +503,34 @@ impl SsrProtocol {
         }
     }
 
+    fn credentials(&self, key: &[u8], param: &str) -> Result<([u8; 4], Vec<u8>)> {
+        if let Self::AuthAes128 { sha1 } = self
+            && !param.is_empty()
+        {
+            let (uid, secret) = param
+                .split_once(':')
+                .filter(|(_, secret)| !secret.is_empty())
+                .ok_or_else(|| Error::config("SSR protocol-param must be uid:key"))?;
+            let uid: u32 = uid
+                .trim()
+                .parse()
+                .map_err(|_| Error::config("SSR protocol-param uid is not a number"))?;
+            let digest = if *sha1 {
+                let mut hasher = Sha1::new();
+                hasher.update(secret.as_bytes());
+                hasher.finalize().to_vec()
+            } else {
+                let mut hasher = Md5::new();
+                hasher.update(secret.as_bytes());
+                hasher.finalize().to_vec()
+            };
+            return Ok((uid.to_le_bytes(), digest));
+        }
+        let mut uid = [0u8; 4];
+        fill_random(&mut uid);
+        Ok((uid, key.to_vec()))
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Origin => "origin",
@@ -530,33 +570,7 @@ impl SsrProtocolState {
         mac_key.extend_from_slice(iv);
         mac_key.extend_from_slice(key);
 
-        let (uid, user_key) = match protocol {
-            SsrProtocol::AuthAes128 { sha1 } if protocol_param.contains(':') => {
-                let mut parts = protocol_param.splitn(2, ':');
-                let uid_number: u32 = parts
-                    .next()
-                    .unwrap_or("0")
-                    .trim()
-                    .parse()
-                    .map_err(|_| Error::config("SSR protocol-param uid is not a number"))?;
-                let secret = parts.next().unwrap_or("");
-                let digest = if sha1 {
-                    let mut hasher = Sha1::new();
-                    hasher.update(secret.as_bytes());
-                    hasher.finalize().to_vec()
-                } else {
-                    let mut hasher = Md5::new();
-                    hasher.update(secret.as_bytes());
-                    hasher.finalize().to_vec()
-                };
-                (uid_number.to_le_bytes(), digest)
-            }
-            _ => {
-                let mut uid = [0u8; 4];
-                fill_random(&mut uid);
-                (uid, key.to_vec())
-            }
-        };
+        let (uid, user_key) = protocol.credentials(key, protocol_param)?;
 
         let mut local_client_id = [0u8; 4];
         fill_random(&mut local_client_id);
@@ -1409,7 +1423,7 @@ struct SsrStream {
     /// Built once the peer's IV has arrived (immediately when it sends none).
     read_cipher: Option<SsrCipher>,
     write_cipher: SsrCipher,
-    iv_sent: bool,
+    write_iv: Option<Vec<u8>>,
     proto: SsrProtocolState,
     obfs: SsrObfsState,
     /// Obfs-decoded bytes not yet decrypted, or holding the peer's IV.
@@ -1433,19 +1447,20 @@ impl SsrStream {
         server_port: u16,
     ) -> Result<Self> {
         let crypto = SsrCrypto::new(method, password);
-        let write_cipher = crypto.cipher(&crypto.iv)?;
+        let write_iv = crypto.fresh_iv()?;
+        let write_cipher = crypto.cipher(&write_iv)?;
         let read_cipher = if method.iv_len() == 0 {
             Some(crypto.cipher(&[])?)
         } else {
             None
         };
-        let proto = SsrProtocolState::new(protocol, &crypto.key, &crypto.iv, protocol_param)?;
+        let proto = SsrProtocolState::new(protocol, &crypto.key, &write_iv, protocol_param)?;
         Ok(Self {
             inner,
             crypto,
             read_cipher,
             write_cipher,
-            iv_sent: false,
+            write_iv: Some(write_iv),
             proto,
             obfs: SsrObfsState::new(obfs, server_port),
             incoming: Vec::new(),
@@ -1453,16 +1468,6 @@ impl SsrStream {
             ready_pos: 0,
             head_len: 0,
         })
-    }
-
-    /// Send the address header (and any first payload) as the handshake.
-    fn send_header(&mut self, target: &TargetAddr, first_payload: &[u8]) -> Result<()> {
-        let header = address_header(target)?;
-        self.head_len = address_header_len(&header);
-        let mut first = header;
-        first.extend_from_slice(first_payload);
-        self.write_all(&first)
-            .map_err(|e| Error::network(format!("SSR handshake failed: {e}")))
     }
 
     /// Decrypt and un-frame whatever `incoming` holds; `Ok(false)` when it needs
@@ -1483,7 +1488,7 @@ impl SsrStream {
         self.read_cipher
             .as_mut()
             .expect("built above")
-            .apply(&mut buf)
+            .decrypt(&mut buf)
             .map_err(Error::protocol)?;
         self.proto.unwrap(&buf, &mut self.ready)?;
         Ok(true)
@@ -1547,11 +1552,10 @@ impl Write for SsrStream {
             .apply(&mut payload)
             .map_err(std::io::Error::other)?;
 
-        let iv_len = self.crypto.iv.len();
+        let iv_len = self.crypto.method.iv_len();
         let mut wire = Vec::with_capacity(payload.len() + iv_len + 64);
-        if !self.iv_sent {
-            wire.extend_from_slice(&self.crypto.iv);
-            self.iv_sent = true;
+        if let Some(iv) = self.write_iv.take() {
+            wire.extend_from_slice(&iv);
         }
         wire.extend_from_slice(&payload);
         let wire = self
@@ -1616,6 +1620,7 @@ pub struct SsrOutbound {
     obfs: SsrObfs,
     password: Vec<u8>,
     protocol_param: String,
+    udp: Option<udp::Relay>,
 }
 
 impl SsrOutbound {
@@ -1651,6 +1656,15 @@ impl SsrOutbound {
             return Err(Error::config("ShadowsocksR requires a `password`"));
         }
 
+        for key in ["protocol", "obfs", "protocol-param", "protocol_param"] {
+            if config
+                .options
+                .get(key)
+                .is_some_and(|v| v.as_str().is_none())
+            {
+                return Err(Error::config(format!("SSR {key} must be a string")));
+            }
+        }
         let protocol = config
             .options
             .get("protocol")
@@ -1684,6 +1698,20 @@ impl SsrOutbound {
         let parsed_method = SsrMethod::parse(&method)?;
         let parsed_protocol = SsrProtocol::parse(&protocol)?;
         let parsed_obfs = SsrObfs::parse(&obfs, obfs_host.clone())?;
+        let udp_enabled = super::transport::flag(&config, "udp", true)?;
+        let udp = if udp_enabled {
+            Some(udp::Relay::new(
+                parsed_method,
+                password.as_bytes(),
+                &parsed_protocol,
+                &protocol_param,
+            )?)
+        } else {
+            if !protocol_param.is_empty() {
+                parsed_protocol.credentials(&[], &protocol_param)?;
+            }
+            None
+        };
 
         // A protocol this build cannot speak must fail here, before any traffic
         // is routed to it, so the reason reaches the user with the config.
@@ -1716,6 +1744,7 @@ impl SsrOutbound {
             obfs: parsed_obfs,
             password: password.into_bytes(),
             protocol_param,
+            udp,
         })
     }
 
@@ -1724,28 +1753,21 @@ impl SsrOutbound {
         &self.settings
     }
 
-    fn dial(&self, timeout: Duration) -> Result<BoxStream> {
-        let stream =
-            crate::common::socket::connect_host(&self.settings.server, self.settings.port, timeout)
-                .map_err(|e| {
-                    Error::network(format!(
-                        "Failed to connect to ShadowsocksR server {}:{}: {e}",
-                        self.settings.server, self.settings.port
-                    ))
-                })?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|e| Error::network(format!("set read timeout: {e}")))?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|e| Error::network(format!("set write timeout: {e}")))?;
-        Ok(Box::new(stream))
+    fn dial(&self, timeout: Duration) -> Result<TcpStream> {
+        crate::common::socket::connect_host(&self.settings.server, self.settings.port, timeout)
+            .map_err(|e| Error::network_io("Failed to connect to ShadowsocksR server", e))
     }
+}
 
-    /// Open a session and send the handshake for `target`.
-    fn open(&self, target: &TargetAddr, timeout: Duration) -> Result<SsrStream> {
+impl SsrOutbound {
+    fn negotiate(
+        &self,
+        socket: impl SyncStream + 'static,
+        header: &[u8],
+        end: Instant,
+    ) -> Result<BoxStream> {
         let mut stream = SsrStream::new(
-            self.dial(timeout)?,
+            Box::new(BoundedStream::new(socket, end)),
             self.method,
             &self.password,
             self.protocol.clone(),
@@ -1753,7 +1775,43 @@ impl SsrOutbound {
             &self.protocol_param,
             self.settings.port,
         )?;
-        stream.send_header(target, &[])?;
+        stream.head_len = header.len();
+        stream.write_all(header)?;
+        stream.flush()?;
+        left(end)?;
+        Ok(Box::new(stream))
+    }
+}
+
+impl super::StreamHandshake for SsrOutbound {
+    fn tunnel_over(
+        &self,
+        stream: BoxStream,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        self.negotiate(stream, &address_header(target)?, end)
+    }
+}
+
+impl RelayEntry for SsrOutbound {
+    fn dial_entry(
+        &self,
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        tcp::check_cancelled(cancel)?;
+        let end = end.min(Instant::now() + CONNECT_TIMEOUT);
+        let header = address_header(target)?;
+        let socket = self.dial(left(end)?)?;
+        let _guard = cancel_handshake(&socket, cancel)?;
+        tcp::check_cancelled(cancel)?;
+        let stream = self.negotiate(socket, &header, end)?;
+        tcp::check_cancelled(cancel)?;
+        left(end)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
         Ok(stream)
     }
 }
@@ -1768,6 +1826,9 @@ impl OutboundProxy for SsrOutbound {
     }
 
     fn disconnect(&self) -> Result<()> {
+        if let Some(udp) = &self.udp {
+            udp.disconnect();
+        }
         Ok(())
     }
 
@@ -1779,41 +1840,45 @@ impl OutboundProxy for SsrOutbound {
         Some((self.settings.server.clone(), self.settings.port))
     }
 
-    fn supports_udp(&self) -> bool {
-        false
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
     }
 
-    fn relay_udp_packet(&self, _target: &TargetAddr, _data: &[u8]) -> Result<Vec<u8>> {
-        Err(Error::config(
-            "ShadowsocksR UDP needs the protocol layer's per-association state (connection ids, \
-             a replay window) which the engine's one-shot UDP path cannot hold; UDP is not \
-             routed through this outbound",
-        ))
+    fn supports_udp(&self) -> bool {
+        self.udp.is_some()
+    }
+
+    fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+        self.udp
+            .as_ref()
+            .ok_or_else(|| Error::config("SSR UDP disabled"))?
+            .exchange(&self.settings, target, data)
+    }
+
+    fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        self.udp
+            .as_ref()
+            .ok_or_else(|| Error::config("SSR UDP disabled"))?
+            .submit(&self.settings, target, data, sink)
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
         let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
-        let stream = self.open(&target, probe.remaining()?.min(CONNECT_TIMEOUT))?;
-        probe.finish_stream(probe.bound_stream(Box::new(stream)))
+        let stream = self.dial_entry(
+            &CancellationToken::new(),
+            &target,
+            Instant::now() + probe.remaining()?,
+        )?;
+        probe.finish_stream(probe.bound_stream(stream))
     }
 
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
+    fn tcp_hop(&self) -> Option<TcpHop<'_>> {
+        Some(TcpHop::Stream(self))
     }
 
-    fn relay_tcp_with_connection(
-        &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<Arc<TrackedConnection>>,
-    ) -> Result<()> {
-        let stream = self.open(&target, CONNECT_TIMEOUT)?;
-        debug!(
-            "ShadowsocksR: relaying TCP to {target} via {}:{}",
-            self.settings.server, self.settings.port
-        );
-        relay_streams!(inbound, stream, connection)
+    fn tcp_dialer(&self) -> Option<&dyn TcpDialer> {
+        Some(self)
     }
 }
 
@@ -1827,7 +1892,7 @@ mod tests {
 
     fn state(protocol: SsrProtocol, method: &str, param: &str) -> SsrProtocolState {
         let crypto = crypto(method, "pass");
-        SsrProtocolState::new(protocol, &crypto.key, &crypto.iv, param).unwrap()
+        SsrProtocolState::new(protocol, &crypto.key, &crypto.fresh_iv().unwrap(), param).unwrap()
     }
 
     #[test]
@@ -1943,15 +2008,17 @@ mod tests {
         assert_eq!(domain[1], 11);
         assert_eq!(&domain[2..13], b"example.com");
         assert_eq!(&domain[13..15], &443u16.to_be_bytes());
-        assert_eq!(address_header_len(&domain), 15);
+        assert_eq!(domain.len(), 15);
 
         let v4 = address_header(&TargetAddr::Ip("1.2.3.4:53".parse().unwrap())).unwrap();
-        assert_eq!(&v4[..5], &[0x01, 1, 2, 3, 4]);
-        assert_eq!(address_header_len(&v4), 7);
+        assert_eq!(v4, [0x01, 1, 2, 3, 4, 0, 53]);
 
         let v6 = address_header(&TargetAddr::Ip("[2001:db8::1]:80".parse().unwrap())).unwrap();
         assert_eq!(v6[0], 0x04);
-        assert_eq!(address_header_len(&v6), 19);
+        assert_eq!(&v6[17..], &[0, 80]);
+        assert!(address_header(&TargetAddr::Domain("".into(), 80)).is_err());
+        assert!(address_header(&TargetAddr::Domain("host\0name".into(), 80)).is_err());
+        assert!(address_header(&TargetAddr::Ip("1.2.3.4:0".parse().unwrap())).is_err());
     }
 
     /// `auth_sha1_v4`'s handshake frame: the length, the CRC over
@@ -1960,8 +2027,13 @@ mod tests {
     #[test]
     fn auth_sha1_v4_handshake_frame_has_the_documented_layout() {
         let crypto = crypto("aes-256-cfb", "pass");
-        let proto =
-            SsrProtocolState::new(SsrProtocol::AuthSha1V4, &crypto.key, &crypto.iv, "").unwrap();
+        let proto = SsrProtocolState::new(
+            SsrProtocol::AuthSha1V4,
+            &crypto.key,
+            &crypto.fresh_iv().unwrap(),
+            "",
+        )
+        .unwrap();
         let payload = b"address-header-and-a-bit";
         let frame = proto.wrap_first(payload).unwrap();
 
@@ -2005,7 +2077,7 @@ mod tests {
         let proto = SsrProtocolState::new(
             SsrProtocol::AuthAes128 { sha1: true },
             &crypto.key,
-            &crypto.iv,
+            &crypto.fresh_iv().unwrap(),
             "",
         )
         .unwrap();
@@ -2159,7 +2231,7 @@ mod tests {
             ("salsa20", SsrProtocol::AuthAes128 { sha1: true }),
         ] {
             let crypto = crypto(method, "pass");
-            let iv = crypto.iv.clone();
+            let iv = crypto.fresh_iv().unwrap();
             let make_proto =
                 || SsrProtocolState::new(protocol.clone(), &crypto.key, &iv, "").unwrap();
 
@@ -2181,7 +2253,7 @@ mod tests {
             let peer_iv: Vec<u8> = decoded.drain(..iv.len()).collect();
             assert_eq!(peer_iv, iv, "the IV travels in front of the ciphertext");
             let mut read_cipher = crypto.cipher(&peer_iv).unwrap();
-            read_cipher.apply(&mut decoded).unwrap();
+            read_cipher.decrypt(&mut decoded).unwrap();
             let mut proto_reader = make_proto();
             let mut out = Vec::new();
             proto_reader.unwrap(&decoded, &mut out).unwrap();
@@ -2225,8 +2297,9 @@ mod tests {
     #[test]
     fn rc4_md5_keys_off_the_iv() {
         let material = crypto("rc4-md5", "pass");
-        let mut a = material.cipher(&material.iv).unwrap();
-        let mut b = material.cipher(&material.iv).unwrap();
+        let iv = material.fresh_iv().unwrap();
+        let mut a = material.cipher(&iv).unwrap();
+        let mut b = material.cipher(&iv).unwrap();
         let (mut first, mut second) = (b"identical".to_vec(), b"identical".to_vec());
         a.apply(&mut first).unwrap();
         b.apply(&mut second).unwrap();
@@ -2252,15 +2325,12 @@ mod tests {
             let crypto = crypto(method, "pass");
             let plaintext: Vec<u8> = (0..=255u8).collect();
 
+            let iv = crypto.fresh_iv().unwrap();
             let mut whole = plaintext.clone();
-            crypto
-                .cipher(&crypto.iv)
-                .unwrap()
-                .apply(&mut whole)
-                .unwrap();
+            crypto.cipher(&iv).unwrap().apply(&mut whole).unwrap();
 
             let mut split = plaintext.clone();
-            let mut cipher = crypto.cipher(&crypto.iv).unwrap();
+            let mut cipher = crypto.cipher(&iv).unwrap();
             let mut rest = &mut split[..];
             while !rest.is_empty() {
                 for size in [1usize, 15, 64, 3] {
@@ -2646,8 +2716,134 @@ mod tests {
     }
 
     #[test]
-    fn udp_is_reported_as_unsupported() {
+    fn encrypted_entry_carries_an_unresolved_http_exit() {
+        use crate::engine::outbound::chain::tests::{CONNECT, CONNECTED, check_http_exit};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut entry: OutboundConfig = nextjson::from_str(r#"{"type":"ssr","tag":"entry","server":"127.0.0.1","cipher":"aes-256-cfb","password":"test-psk"}"#).unwrap();
+        entry.port = Some(listener.local_addr().unwrap().port());
+        let peer = std::thread::spawn(move || {
+            let socket = listener.accept().unwrap().0;
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream = SsrStream::new(
+                Box::new(socket),
+                SsrMethod::parse("aes-256-cfb").unwrap(),
+                b"test-psk",
+                SsrProtocol::Origin,
+                SsrObfs::Plain,
+                "",
+                443,
+            )
+            .unwrap();
+            let header = b"\x03\x0cexit.invalid\x01\xbb";
+            let mut request = vec![0; header.len() + CONNECT.len()];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request[..header.len()], header);
+            assert_eq!(&request[header.len()..], CONNECT);
+            stream.write_all(CONNECTED).unwrap();
+        });
+        check_http_exit(entry, "exit.invalid");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn socks_entry_carries_nested_ssr_and_snell_in_both_orders() {
+        use crate::engine::outbound::{ProxyRegistry, build_outbound_proxy, chain};
+        use crate::protocol::snell::SnellStream;
+        for snell_exit in [true, false] {
+            let entry = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let (middle, exit) = if snell_exit {
+                ("ssr", "snell")
+            } else {
+                ("snell", "ssr")
+            };
+            let nodes: Vec<OutboundConfig> = nextjson::from_str(&format!(r#"[
+                {{"type":"socks5","tag":"entry","server":"127.0.0.1","port":{}}},
+                {{"type":"ssr","tag":"ssr","server":"ssr.invalid","port":443,"cipher":"aes-256-cfb","password":"relay-key"}},
+                {{"type":"snell","tag":"snell","server":"snell.invalid","port":443,"version":3,"psk":"edge-key"}},
+                {{"type":"relay","tag":"path","outbounds":["entry","{middle}","{exit}"]}}
+            ]"#, entry.local_addr().unwrap().port())).unwrap();
+            chain::validate_chains(&nodes).unwrap();
+            let registry = ProxyRegistry::default();
+            for node in &nodes[..3] {
+                registry.write().insert(
+                    node.tag.clone(),
+                    build_outbound_proxy(node).unwrap().unwrap(),
+                );
+            }
+            let peer = std::thread::spawn(move || {
+                let socket = entry.accept().unwrap().0;
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut stream: BoxStream = Box::new(socket);
+                let expect = |stream: &mut BoxStream, data: &[u8]| {
+                    let mut got = vec![0; data.len()];
+                    stream.read_exact(&mut got).unwrap();
+                    assert_eq!(got, data);
+                };
+                let address = |name: &str| {
+                    let host = format!("{name}.invalid");
+                    let mut bytes = vec![host.len() as u8];
+                    bytes.extend(host.as_bytes());
+                    bytes.extend(443u16.to_be_bytes());
+                    bytes
+                };
+                expect(&mut stream, &[5, 1, 0]);
+                stream.write_all(&[5, 0]).unwrap();
+                expect(&mut stream, &[5, 1, 0, 3]);
+                expect(&mut stream, &address(middle));
+                stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+                for (protocol, next) in [(middle, exit), (exit, "origin")] {
+                    if protocol == "snell" {
+                        stream = Box::new(SnellStream::new(stream, b"edge-key", 3, Arc::default()));
+                        expect(&mut stream, &[1, 1, 0]);
+                        expect(&mut stream, &address(next));
+                        stream
+                            .write_all(if next == "origin" { b"\0ready" } else { b"\0" })
+                            .unwrap();
+                    } else {
+                        stream = Box::new(
+                            SsrStream::new(
+                                stream,
+                                SsrMethod::parse("aes-256-cfb").unwrap(),
+                                b"relay-key",
+                                SsrProtocol::Origin,
+                                SsrObfs::Plain,
+                                "",
+                                443,
+                            )
+                            .unwrap(),
+                        );
+                        expect(&mut stream, &[3]);
+                        expect(&mut stream, &address(next));
+                        if next == "origin" {
+                            stream.write_all(b"ready").unwrap();
+                        }
+                    }
+                }
+                expect(&mut stream, &[0x42; 17_000]);
+            });
+            let target = TargetAddr::Domain("origin.invalid".into(), 443);
+            let members = nodes[3].group_list("outbounds").unwrap();
+            let mut stream =
+                chain::open(&registry, &members, &target, Duration::from_secs(3)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut greeting = [0; 5];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(&greeting, b"ready");
+            stream.write_all(&[0x42; 17_000]).unwrap();
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn udp_can_be_disabled_explicitly() {
         let mut map = std::collections::HashMap::new();
+        map.insert("udp".to_string(), nextjson::Value::Bool(false));
         map.insert(
             "cipher".to_string(),
             nextjson::Value::String("aes-256-cfb".to_string()),

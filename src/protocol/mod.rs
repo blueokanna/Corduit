@@ -90,6 +90,8 @@ pub mod error;
 pub mod mschap;
 #[cfg(feature = "std")]
 pub mod obfs;
+#[cfg(feature = "std")]
+pub(crate) mod packetaddr;
 #[cfg(any(
     feature = "ikev2-core",
     feature = "ikev2",
@@ -101,6 +103,14 @@ pub mod obfs;
     feature = "tailscale"
 ))]
 pub mod random;
+#[cfg(any(feature = "std", feature = "wireguard-core", feature = "wireguard"))]
+mod replay;
+#[cfg(feature = "std")]
+pub(crate) mod salts;
+#[cfg(feature = "std")]
+pub(crate) mod shadowsocks;
+#[cfg(feature = "std")]
+pub(crate) mod snell;
 
 #[cfg(all(feature = "std", feature = "quic"))]
 pub mod quic;
@@ -119,6 +129,8 @@ pub mod ikev2;
 pub mod sstp;
 #[cfg(any(feature = "tailscale-core", feature = "tailscale"))]
 pub mod tailscale;
+#[cfg(feature = "std")]
+pub(crate) mod vless;
 #[cfg(any(feature = "wireguard-core", feature = "wireguard"))]
 pub mod wireguard;
 #[cfg(feature = "std")]

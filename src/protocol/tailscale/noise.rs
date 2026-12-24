@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 use super::key::{public_from_private, shared_secret};
+use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
 use crate::crypto::aead::{Aead, ChaCha20Poly1305};
 #[cfg(test)]
@@ -19,7 +20,7 @@ use crate::protocol::ProtocolError;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 const PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s";
@@ -148,9 +149,18 @@ pub struct ClientHandshake {
 impl ClientHandshake {
     /// Complete the handshake by reading the server response record.
     pub fn complete(self, stream: BoxStream) -> Result<NoiseConn, ProtocolError> {
+        self.complete_until(stream, Instant::now() + Duration::from_secs(30), None)
+    }
+
+    pub(super) fn complete_until(
+        self,
+        stream: BoxStream,
+        deadline: Instant,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<NoiseConn, ProtocolError> {
         let mut inner = NoiseInner::new(stream, [0; 32], [0; 32]);
         let mut header = [0u8; HEADER_LEN];
-        read_exact_blocking(&mut inner, &mut header)
+        read_exact_blocking(&mut inner, &mut header, deadline, cancel)
             .map_err(|e| ProtocolError::Network(format!("Noise response header: {e}")))?;
         let len = u16::from_be_bytes([header[1], header[2]]) as usize;
         if header[0] == MSG_ERROR {
@@ -160,7 +170,7 @@ impl ClientHandshake {
                 ));
             }
             let mut msg = vec![0u8; len];
-            read_exact_blocking(&mut inner, &mut msg)
+            read_exact_blocking(&mut inner, &mut msg, deadline, cancel)
                 .map_err(|e| ProtocolError::Network(format!("Noise error message: {e}")))?;
             return Err(ProtocolError::AuthFailed);
         }
@@ -172,7 +182,7 @@ impl ClientHandshake {
         let mut response = Vec::with_capacity(RESPONSE_LEN);
         response.extend_from_slice(&header);
         let mut payload = [0u8; RESPONSE_LEN - HEADER_LEN];
-        read_exact_blocking(&mut inner, &mut payload)
+        read_exact_blocking(&mut inner, &mut payload, deadline, cancel)
             .map_err(|e| ProtocolError::Network(format!("Noise response payload: {e}")))?;
         response.extend_from_slice(&payload);
         let keys = self.inner.complete_response(&response)?;
@@ -244,7 +254,6 @@ impl NoiseInner {
                 }
                 return Ok(n);
             }
-            // Try to decode a complete record from buffered ciphertext.
             if self.rx_raw.len() >= HEADER_LEN {
                 if self.rx_raw[0] != MSG_RECORD {
                     self.failed = true;
@@ -289,7 +298,6 @@ impl NoiseInner {
                     continue;
                 }
             }
-            // Need more bytes from the transport.
             let mut chunk = [0u8; MAX_MESSAGE_SIZE];
             self.stream.set_read_timeout(timeout)?;
             match self.stream.read(&mut chunk) {
@@ -361,9 +369,31 @@ fn noise_nonce(counter: u64) -> [u8; 12] {
     nonce
 }
 
-fn read_exact_blocking(inner: &mut NoiseInner, buf: &mut [u8]) -> io::Result<()> {
+// On Windows shutdown on a cloned socket may leave a pending recv blocked.
+// Bound each cancellable read while keeping the full handshake deadline.
+pub(super) const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+fn read_exact_blocking(
+    inner: &mut NoiseInner,
+    buf: &mut [u8],
+    deadline: Instant,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<()> {
     let mut offset = 0;
     while offset < buf.len() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        let timeout = if cancel.is_some() {
+            left.min(CANCEL_POLL)
+        } else {
+            left
+        };
+        inner.stream.set_read_timeout(Some(timeout))?;
         match inner.raw_read(&mut buf[offset..]) {
             Ok(0) => {
                 return Err(io::Error::new(

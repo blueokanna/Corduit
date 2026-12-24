@@ -120,6 +120,32 @@ impl Address {
         }
     }
 
+    pub(super) fn borrowed(&self) -> AddressRef<'_> {
+        match self {
+            Self::Ipv4(ip, port) => AddressRef::Ipv4(*ip, *port),
+            Self::Ipv6(ip, port) => AddressRef::Ipv6(*ip, *port),
+            Self::Domain(name, port) => AddressRef::Domain(name, *port),
+        }
+    }
+
+    fn write_wire(&self, buf: &mut impl AddressBuffer) -> Result<()> {
+        self.borrowed().write_wire(buf)
+    }
+}
+
+impl AddressRef<'_> {
+    pub fn serialized_len(&self) -> usize {
+        match self {
+            Self::Ipv4(..) => 7,
+            Self::Ipv6(..) => 19,
+            Self::Domain(domain, _) => 4 + domain.len(),
+        }
+    }
+
+    pub fn write_to_vec(&self, buf: &mut Vec<u8>) -> Result<()> {
+        self.write_wire(buf)
+    }
+
     fn write_wire(&self, buf: &mut impl AddressBuffer) -> Result<()> {
         match self {
             Self::Ipv4(ip, port) => {
@@ -148,7 +174,9 @@ impl Address {
         }
         Ok(())
     }
+}
 
+impl Address {
     #[cfg(feature = "std")]
     pub fn write_to(&self, buf: &mut impl bytes::BufMut) -> Result<()> {
         self.write_wire(&mut BufMutAdapter(buf))
@@ -205,11 +233,7 @@ impl Address {
 
     #[inline]
     pub fn serialized_len(&self) -> usize {
-        match self {
-            Self::Ipv4(..) => 7,
-            Self::Ipv6(..) => 19,
-            Self::Domain(domain, _) => 4 + domain.len(),
-        }
+        self.borrowed().serialized_len()
     }
 
     pub fn read_from(buf: &[u8]) -> Result<(Self, usize)> {

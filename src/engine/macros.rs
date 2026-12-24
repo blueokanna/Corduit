@@ -535,7 +535,10 @@ macro_rules! relay_streams {
         $crate::engine::outbound::relay_bidirectional_with_connection(
             $inbound,
             Box::new($outbound) as $crate::common::stream::BoxStream,
-            $crate::engine::connection_tracker::global_tracker(),
+            tracked.as_ref().map_or_else(
+                $crate::engine::connection_tracker::global_tracker,
+                |connection| connection.tracker(),
+            ),
             tracked.clone(),
             $crate::engine::connection_tracker::cancellation_for(tracked.as_ref()),
         )

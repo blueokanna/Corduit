@@ -36,41 +36,51 @@
 //!
 //! ## On failing over inside one connection
 //!
-//! The obvious next step — catch a relay failure and transparently retry on the
-//! next member — is **not** expressible through this trait, and the reason is
-//! worth stating rather than working around badly: `relay_tcp_with_connection`
-//! takes the inbound stream **by value**, so by the time it fails the stream has
-//! already been consumed and there is nothing left to retry with. A trait that
-//! owns the stream cannot offer per-connection failover; it would have to lend
-//! the stream and hand it back on failure.
+//! Fallback, URL-test and Smart can try another member after a transient
+//! TCP dial failure. The client stays untouched until one handshake succeeds.
+//! Handing either stream to a relay commits the choice, including for protocols
+//! that own their entire relay. Selectors and affinity policies keep their pick.
 //!
-//! A failed relay informs future selections. Smart backs off for the affected
-//! destination and transport, while periodic probes maintain group-wide health.
-//! A relay opens a single TCP socket and negotiates all configured hops in order.
+//! Smart backs off for the affected destination and transport, while periodic
+//! probes maintain group-wide health. A relay negotiates its hops in order.
 
+mod candidate;
+#[cfg(not(test))]
+mod chain;
+#[cfg(test)]
+pub(super) mod chain;
+mod dispatch;
+#[cfg(test)]
+mod failover_tests;
+#[cfg(test)]
+mod provider_tests;
+mod selection;
 mod smart;
+mod udp;
+pub(in crate::engine) use udp::UdpEligibility;
 
+use self::dispatch::DispatchGuard;
 use self::smart::{Route, Smart};
+#[cfg(test)]
+use super::get_global_selector_selections;
 use crate::common::cancel::CancellationToken;
+use crate::common::socket::DialContext;
 use crate::common::stream::BoxStream;
 use crate::engine::config::{OutboundConfig, OutboundType};
+use crate::engine::connection_tracker::{ConnectionTracker, global_tracker};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{
-    OutboundProxy, ProxyRegistry, TargetAddr, UdpReplySink, get_global_selector_selections,
+    OutboundProxy, ProxyRegistry, SelectorSelections, TargetAddr, TcpDialer, UdpReplySink,
 };
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Health-check URL: a `204`-answering endpoint, so the measurement is one
-/// round trip and nothing else — and the same URL almost every provider's
-/// latency column is computed against, so the numbers stay comparable.
-const DEFAULT_TEST_URL: &str = "http://www.gstatic.com/generate_204";
-
-/// Per-probe timeout.
-const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+use crate::engine::config::group_options::{
+    DEFAULT_TEST_TIMEOUT, DEFAULT_TEST_URL, check_relay_members,
+};
 
 /// Interval between probe rounds.
 const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_secs(300);
@@ -131,12 +141,37 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 fn hash_bytes(bytes: impl Iterator<Item = u8>) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    extend_hash(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+fn extend_hash(mut hash: u64, bytes: impl Iterator<Item = u8>) -> u64 {
     for byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
     hash
+}
+
+// Preserve the original textual host[:port] mapping without allocating a
+// host String and then a second String for every sticky UDP datagram.
+fn destination_hash(target: &TargetAddr, sticky: bool) -> u64 {
+    use std::fmt::Write;
+    struct Hash(u64);
+    impl Write for Hash {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 = extend_hash(self.0, text.bytes());
+            Ok(())
+        }
+    }
+    let mut hash = Hash(fnv1a(&[]));
+    match target {
+        TargetAddr::Domain(host, _) => hash.write_str(host).unwrap(),
+        TargetAddr::Ip(addr) => write!(hash, "{}", addr.ip()).unwrap(),
+    }
+    if sticky {
+        write!(hash, ":{}", target.port()).unwrap();
+    }
+    hash.0
 }
 
 /// How a group chooses among its members.
@@ -203,21 +238,26 @@ pub struct GroupOutbound {
     strategy: GroupStrategy,
     members: Vec<String>,
     registry: ProxyRegistry,
+    selections: SelectorSelections,
+    tracker: Arc<ConnectionTracker>,
+    dial: DialContext,
     health: RwLock<HashMap<String, MemberHealth>>,
     /// Rotation cursor for `load-balance`.
     cursor: AtomicUsize,
+    udp_cursor: AtomicUsize,
+    disable_udp: bool,
     /// Hysteresis for `url-test`, and the choice it is currently sticking to.
     tolerance: Duration,
-    sticky: RwLock<Option<String>>,
+    sticky: AtomicUsize,
+    udp_sticky: AtomicUsize,
     /// How `load-balance` picks a member.
     balance: BalanceKey,
     smart: Option<Box<Smart>>,
     test_url: String,
     test_timeout: Duration,
     probe_interval: Duration,
-    /// Set once, so the prober thread is started at most once.
-    prober_started: AtomicBool,
-    cancelled: CancellationToken,
+    // Each start gets its own token. A late worker cannot join a restarted loop.
+    prober: parking_lot::Mutex<Option<CancellationToken>>,
 }
 
 impl GroupOutbound {
@@ -241,6 +281,22 @@ impl GroupOutbound {
     /// The strategy comes from the outbound type, which is why this cannot be a
     /// plain `Selector`: five different policies arrive through one type.
     pub fn new(config: OutboundConfig, registry: ProxyRegistry) -> Result<Self> {
+        Self::with_context(
+            config,
+            registry,
+            super::global_selections().clone(),
+            global_tracker(),
+            DialContext::current(),
+        )
+    }
+
+    pub(super) fn with_context(
+        config: OutboundConfig,
+        registry: ProxyRegistry,
+        selections: SelectorSelections,
+        tracker: Arc<ConnectionTracker>,
+        dial: DialContext,
+    ) -> Result<Self> {
         let strategy =
             GroupStrategy::from_outbound_type(config.outbound_type).ok_or_else(|| {
                 Error::config(format!(
@@ -251,6 +307,12 @@ impl GroupOutbound {
             })?;
 
         let members = Self::configured_members(&config)?;
+        let disable_udp = match config.options.get("disable-udp") {
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| Error::config("disable-udp must be boolean"))?,
+            None => false,
+        };
 
         if members.is_empty() {
             // A group with no members cannot decide anything. Failing here is
@@ -263,7 +325,7 @@ impl GroupOutbound {
         }
 
         if strategy == GroupStrategy::Relay {
-            super::chain::check_members(&members)?;
+            check_relay_members(&members)?;
             if config.options.contains_key("use") {
                 return Err(Error::config("A relay cannot expand dynamic providers"));
             }
@@ -304,11 +366,10 @@ impl GroupOutbound {
         };
 
         tracing::info!(
-            "Proxy group '{}' ({:?}) with {} members: {:?}",
+            "Proxy group '{}' ({:?}) with {} members",
             config.tag,
             strategy,
-            members.len(),
-            members
+            members.len()
         );
 
         Ok(Self {
@@ -316,17 +377,26 @@ impl GroupOutbound {
             strategy,
             members,
             registry,
+            selections,
+            tracker,
+            dial: if strategy == GroupStrategy::Relay {
+                dial.for_role(crate::common::socket::DnsRole::ProxyServer)
+            } else {
+                dial
+            },
             health: RwLock::new(HashMap::new()),
             cursor: AtomicUsize::new(0),
+            udp_cursor: AtomicUsize::new(0),
+            disable_udp,
             tolerance,
-            sticky: RwLock::new(None),
+            sticky: AtomicUsize::new(usize::MAX),
+            udp_sticky: AtomicUsize::new(usize::MAX),
             balance,
             smart,
             test_url,
             test_timeout,
             probe_interval: probe_interval.max(Duration::from_secs(1)),
-            prober_started: AtomicBool::new(false),
-            cancelled: CancellationToken::new(),
+            prober: parking_lot::Mutex::new(None),
         })
     }
 
@@ -340,13 +410,33 @@ impl GroupOutbound {
         &self.members
     }
 
+    pub(super) fn expanded_config(&self) -> &OutboundConfig {
+        &self.config
+    }
+
+    // Only called on a staged group before publication. Smart timings, pins,
+    // retry backoff and active relay counters belong to their own generation.
+    pub(super) fn inherit_health(&self, previous: &Self, unchanged: impl Fn(&str) -> bool) {
+        let old = previous.health.read();
+        if !old.is_empty() {
+            let mut health = self.health.write();
+            for tag in &self.members {
+                if unchanged(tag)
+                    && let Some(state) = old.get(tag)
+                {
+                    health.insert(tag.clone(), *state);
+                }
+            }
+        }
+    }
+
     /// The member that would serve a new connection.
     ///
     /// For `select` this is the user's choice; for the automatic strategies it
     /// is what the policy currently computes, so a UI reading this gets the
     /// member traffic is actually using rather than the last thing it sent.
     pub fn effective_member(&self) -> Option<String> {
-        self.primary().ok()
+        self.primary_for(None).ok()
     }
 
     /// Measured latency of every member that has one.
@@ -361,7 +451,10 @@ impl GroupOutbound {
     /// Record that a member carried a connection successfully.
     pub fn record_success(&self, tag: &str, latency: Option<Duration>) {
         let mut health = self.health.write();
-        let state = health.entry(tag.to_string()).or_default();
+        let state = match health.get_mut(tag) {
+            Some(state) => state,
+            None => health.entry(tag.to_owned()).or_default(),
+        };
         state.consecutive_failures = 0;
         if let Some(latency) = latency {
             state.latency = Some(latency);
@@ -371,7 +464,10 @@ impl GroupOutbound {
     /// Record that a member failed, retiring it after two consecutive failures.
     pub fn record_failure(&self, tag: &str) {
         let mut health = self.health.write();
-        let state = health.entry(tag.to_string()).or_default();
+        let state = match health.get_mut(tag) {
+            Some(state) => state,
+            None => health.entry(tag.to_owned()).or_default(),
+        };
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         if state.consecutive_failures == FAILURES_BEFORE_DEAD && self.strategy.needs_probing() {
             tracing::warn!(
@@ -398,164 +494,11 @@ impl GroupOutbound {
 
     /// The member a manual selection points at, if it is a member at all.
     fn manual_selection(&self) -> Option<String> {
-        get_global_selector_selections()
+        self.selections
             .read()
             .get(&self.config.tag)
             .filter(|tag| self.members.contains(tag))
             .cloned()
-    }
-
-    /// Members that may currently be chosen, in configured order.
-    ///
-    /// Falls back to the full list when nothing is available: a group where
-    /// every member looks dead is far more likely to be a probe problem than a
-    /// total outage, and refusing to route at all would turn a transient
-    /// monitoring failure into an outage.
-    fn available_members(&self) -> Vec<&String> {
-        let health = self.health.read();
-        let mut available: Vec<_> = self
-            .members
-            .iter()
-            .filter(|tag| {
-                health
-                    .get(tag.as_str())
-                    .map(|state| state.is_available())
-                    .unwrap_or(true)
-            })
-            .collect();
-        if available.is_empty() {
-            available.extend(&self.members);
-        }
-        available
-    }
-
-    fn primary(&self) -> Result<String> {
-        self.primary_for(None)
-    }
-
-    /// The member that would serve `target`.
-    ///
-    /// Only the hashing and Smart load-balancing strategies use the target.
-    fn primary_for(&self, target: Option<&TargetAddr>) -> Result<String> {
-        match self.strategy {
-            GroupStrategy::Select => self
-                .manual_selection()
-                .or_else(|| self.members.first().cloned())
-                .ok_or_else(|| self.empty_group_error()),
-            GroupStrategy::Relay => Err(Error::config("TCP relay has no single outbound")),
-            GroupStrategy::Fallback => {
-                let available = self.available_members();
-                available
-                    .into_iter()
-                    .next()
-                    .cloned()
-                    .ok_or_else(|| self.empty_group_error())
-            }
-            GroupStrategy::UrlTest => self
-                .fastest_member()
-                .ok_or_else(|| self.empty_group_error()),
-            GroupStrategy::LoadBalance => self.balanced_member(target),
-        }
-    }
-
-    /// The member a load-balancing group picks for `target`.
-    ///
-    /// Rotation is the default because it needs nothing from the connection; the
-    /// hashing strategies exist because rotation breaks anything that wants its
-    /// connections on one node — a login that must hit the same egress twice, or a
-    /// streaming session whose chunks would otherwise leave from three countries.
-    fn balanced_member(&self, target: Option<&TargetAddr>) -> Result<String> {
-        if let Some(smart) = &self.smart {
-            let route = target.map(|target| Route::new(target, false));
-            let (index, _) = smart.choose(self, route, std::time::Instant::now())?;
-            return Ok(self.members[index].clone());
-        }
-        let available = self.available_members();
-        if available.is_empty() {
-            return Err(self.empty_group_error());
-        }
-        let Some(target) = target.filter(|_| self.balance != BalanceKey::RoundRobin) else {
-            let turn = self.cursor.fetch_add(1, Ordering::Relaxed);
-            return Ok(available[turn % available.len()].clone());
-        };
-        let key = match self.balance {
-            BalanceKey::StickySessions => format!("{}:{}", target.host(), target.port()),
-            _ => target.host(),
-        };
-        let index = (fnv1a(key.as_bytes()) % available.len() as u64) as usize;
-        Ok(available[index].clone())
-    }
-
-    /// The available member with the lowest measured latency.
-    ///
-    /// Members that have never produced a measurement are kept as a final
-    /// resort, in configured order: a group whose probes have all failed should
-    /// still try something.
-    fn fastest_member(&self) -> Option<String> {
-        let available = self.available_members();
-        let health = self.health.read();
-        let mut best: Option<(Option<Duration>, &String)> = None;
-        for &tag in &available {
-            let latency = health.get(tag.as_str()).and_then(|state| state.latency);
-            match &best {
-                // A measured member always beats an unmeasured one.
-                Some((Some(current), _)) => {
-                    if latency.is_some_and(|latency| latency < *current) {
-                        best = Some((latency, tag));
-                    }
-                }
-                Some((None, _)) => {
-                    if latency.is_some() {
-                        best = Some((latency, tag));
-                    }
-                }
-                None => best = Some((latency, tag)),
-            }
-        }
-        let (best_latency, best_tag) = best?;
-
-        if let Some(incumbent) = self.sticky.read().clone()
-            && available.contains(&&incumbent)
-        {
-            let current = health
-                .get(incumbent.as_str())
-                .and_then(|state| state.latency);
-            let keeps = match (best_latency, current) {
-                (Some(best), Some(current)) => current <= best + self.tolerance,
-                (None, _) => true,
-                (Some(_), None) => false,
-            };
-            if keeps {
-                return Some(incumbent);
-            }
-        }
-
-        let elected = best_tag.clone();
-        *self.sticky.write() = Some(elected.clone());
-        Some(elected)
-    }
-
-    fn with_udp<T>(
-        &self,
-        target: &TargetAddr,
-        waits_for_reply: bool,
-        send: impl FnOnce(&dyn OutboundProxy) -> Result<T>,
-    ) -> Result<T> {
-        let Some(smart) = &self.smart else {
-            return send(self.resolved_for(Some(target))?.as_ref());
-        };
-        let route = Route::new(target, true);
-        let (index, proxy) = smart.choose(self, Some(route), std::time::Instant::now())?;
-        let outcome = send(proxy.as_ref());
-        if let Some(success) = relay_success(&outcome, None) {
-            let now = std::time::Instant::now();
-            if success && !waits_for_reply {
-                smart.submitted(index, route, now);
-            } else {
-                smart.report(index, route, success, now);
-            }
-        }
-        outcome
     }
 
     fn empty_group_error(&self) -> Error {
@@ -569,28 +512,16 @@ impl GroupOutbound {
         self.registry.read().get(tag).cloned()
     }
 
-    // Inspecting a nested group must not consume the next connection's turn.
-    // Without a destination, both hash policies also use the rotation cursor.
-    fn resolved(&self) -> Result<Arc<dyn OutboundProxy>> {
-        if self.strategy != GroupStrategy::LoadBalance || self.smart.is_some() {
-            return self.resolved_for(None);
+    // A completed relay may outlive a subscription update. Apply its result
+    // only while the registry still associates the tag with this exact proxy.
+    fn if_current(&self, tag: &str, owner: &Arc<dyn OutboundProxy>, apply: impl FnOnce()) {
+        let registry = self.registry.read();
+        if registry
+            .get(tag)
+            .is_some_and(|live| Arc::ptr_eq(owner, live))
+        {
+            apply();
         }
-        let available = self.available_members();
-        let turn = self.cursor.load(Ordering::Relaxed);
-        let tag = available[turn % available.len()];
-        self.find(tag)
-            .ok_or_else(|| Error::config(format!("Missing group member '{tag}'")))
-    }
-
-    /// The proxy that would serve `target`, for policies that hash it.
-    fn resolved_for(&self, target: Option<&TargetAddr>) -> Result<Arc<dyn OutboundProxy>> {
-        let tag = self.primary_for(target)?;
-        self.find(&tag).ok_or_else(|| {
-            Error::config(format!(
-                "Proxy group '{}' selected '{tag}', which is not in the registry",
-                self.config.tag
-            ))
-        })
     }
 
     /// Probe every member once and fold the results into the health table.
@@ -598,7 +529,12 @@ impl GroupOutbound {
     /// Exposed so a caller can force a refresh (a "test all" button, or a first
     /// connection through a group whose prober has not run yet).
     pub fn probe_all(&self) {
-        if self.strategy == GroupStrategy::Relay {
+        let token = self.prober.lock().clone().unwrap_or_default();
+        self.probe_round(&token);
+    }
+
+    fn probe_round(&self, cancelled: &CancellationToken) {
+        if self.strategy == GroupStrategy::Relay || cancelled.is_cancelled() {
             return;
         }
         let _round = if let Some(smart) = &self.smart {
@@ -615,45 +551,56 @@ impl GroupOutbound {
             return;
         }
 
-        let results: parking_lot::Mutex<Vec<(String, Result<Duration>)>> =
-            parking_lot::Mutex::new(Vec::with_capacity(members.len()));
+        let results = parking_lot::Mutex::new(Vec::new());
         let next = AtomicUsize::new(0);
 
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
-                    loop {
+                    while !cancelled.is_cancelled() {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(tag) = members.get(index) else {
                             break;
                         };
                         let Some(proxy) = self.find(tag) else {
-                            results
-                                .lock()
-                                .push((tag.clone(), Err(Error::config("not in registry"))));
                             continue;
                         };
                         if !proxy.supports_http_probe() {
                             continue;
                         }
-                        let measured = if let Some(smart) = &self.smart {
-                            let Some(result) = smart.probe(self, index, proxy.as_ref()) else {
-                                break;
-                            };
-                            result
-                        } else {
-                            proxy.test_http_latency(&self.test_url, self.test_timeout)
-                        };
-                        results.lock().push((tag.clone(), measured));
+                        let measured = self.dial.scope(|| match &self.smart {
+                            Some(smart) => smart.probe(self, index, &proxy, cancelled),
+                            None => {
+                                Some(proxy.test_http_latency(&self.test_url, self.test_timeout))
+                            }
+                        });
+                        if let Some(measured) = measured
+                            && !measured.as_ref().is_err_and(Error::denied)
+                        {
+                            results
+                                .lock()
+                                .push((index, Arc::downgrade(&proxy), measured.ok()));
+                        }
                     }
                 });
             }
         });
 
-        for (tag, measured) in results.into_inner() {
-            match measured {
-                Ok(latency) => self.record_success(&tag, Some(latency)),
-                Err(_) => self.record_failure(&tag),
+        if cancelled.is_cancelled() {
+            return;
+        }
+        for (index, owner, latency) in results.into_inner() {
+            let tag = &self.members[index];
+            let registry = self.registry.read();
+            if !registry
+                .get(tag)
+                .is_some_and(|live| std::ptr::addr_eq(owner.as_ptr(), Arc::as_ptr(live)))
+            {
+                continue;
+            }
+            match latency {
+                Some(latency) => self.record_success(tag, Some(latency)),
+                None => self.record_failure(tag),
             }
         }
 
@@ -661,28 +608,25 @@ impl GroupOutbound {
             tracing::debug!(
                 "Proxy group '{}' probe round finished; fastest is {:?}",
                 self.config.tag,
-                self.fastest_member()
+                self.primary_for(None).ok()
             );
         }
     }
 
-    /// Start the periodic probe loop, once, and only for strategies whose
-    /// decision actually depends on a measurement.
-    ///
-    /// Called when the outbound manager registers the group, so a group that is
-    /// never installed never spends a thread on it. A `select` group is skipped
-    /// entirely: the user's choice is the answer, and probing it would be
-    /// measurement nobody reads.
+    /// Start one probe loop per running generation for measurement-based policies.
+    /// The manager calls this on startup and when installing a group while running.
     pub(crate) fn ensure_prober(self: &Arc<Self>) {
         if !self.strategy.needs_probing() {
             return;
         }
-        if self.prober_started.swap(true, Ordering::SeqCst) {
+        let mut prober = self.prober.lock();
+        if prober.is_some() {
             return;
         }
 
         let weak = Arc::downgrade(self);
-        let cancelled = self.cancelled.clone();
+        let token = CancellationToken::new();
+        let cancelled = token.clone();
         let interval = self.probe_interval;
         let spawned = std::thread::Builder::new()
             .name(format!("group-probe-{}", self.config.tag))
@@ -691,7 +635,7 @@ impl GroupOutbound {
                     let Some(group) = weak.upgrade() else {
                         return;
                     };
-                    group.probe_all();
+                    group.probe_round(&cancelled);
                     drop(group);
                     if cancelled.wait(interval) {
                         return;
@@ -700,18 +644,21 @@ impl GroupOutbound {
             });
 
         if let Err(error) = spawned {
-            self.prober_started.store(false, Ordering::SeqCst);
             tracing::warn!(
                 "Proxy group '{}' could not start its health prober ({error}); selection falls \
                  back to configured order",
                 self.config.tag
             );
+        } else {
+            *prober = Some(token);
         }
     }
 
-    /// Stop the probe loop. Called when the group is dropped by the engine.
+    /// Stop scheduling probes, including the remaining members of the current round.
     pub fn shutdown(&self) {
-        self.cancelled.cancel();
+        if let Some(token) = self.prober.lock().take() {
+            token.cancel();
+        }
     }
 
     /// Whether a manual selection is being ignored because the policy is
@@ -738,7 +685,34 @@ impl std::fmt::Debug for GroupOutbound {
     }
 }
 
+impl TcpDialer for GroupOutbound {
+    fn dial_tcp(&self, cancel: &CancellationToken, target: &TargetAddr) -> Result<BoxStream> {
+        if self.strategy != GroupStrategy::Relay {
+            return Err(Error::config(
+                "A policy group must select a member before dialing",
+            ));
+        }
+        self.dial.try_scope(|| {
+            chain::open_cancellable(
+                &self.registry,
+                &self.members,
+                target,
+                Duration::from_secs(30),
+                Some(cancel.clone()),
+            )
+        })
+    }
+}
+
 impl OutboundProxy for GroupOutbound {
+    fn as_group(&self) -> Option<&Self> {
+        Some(self)
+    }
+
+    fn tcp_dialer(&self) -> Option<&dyn TcpDialer> {
+        (self.strategy == GroupStrategy::Relay).then_some(self)
+    }
+
     fn is_selector(&self) -> bool {
         self.strategy == GroupStrategy::Select
     }
@@ -760,19 +734,20 @@ impl OutboundProxy for GroupOutbound {
     }
 
     fn server_addr(&self) -> Option<(String, u16)> {
+        let _guard = DispatchGuard::enter(self).ok()?;
         self.resolved().ok()?.server_addr()
     }
 
     fn supports_udp(&self) -> bool {
-        if self.smart.is_some() {
-            return self
-                .members
-                .iter()
-                .any(|tag| self.find(tag).is_some_and(|proxy| proxy.supports_udp()));
-        }
-        self.resolved()
-            .map(|proxy| proxy.supports_udp())
-            .unwrap_or(false)
+        self.udp_capability(&mut UdpEligibility::new(false))
+    }
+
+    fn accepts_udp_route(&self) -> bool {
+        self.udp_capability(&mut UdpEligibility::new(true))
+    }
+
+    fn accepts_udp_domain(&self, require_ip_reply: bool) -> bool {
+        self.udp_capability(&mut UdpEligibility::for_destination(Some(require_ip_reply)))
     }
 
     fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
@@ -785,51 +760,38 @@ impl OutboundProxy for GroupOutbound {
         target: TargetAddr,
         connection: Option<Arc<crate::engine::connection_tracker::TrackedConnection>>,
     ) -> Result<()> {
-        if self.strategy == GroupStrategy::Relay {
-            let stream = super::chain::open_cancellable(
-                &self.registry,
-                &self.members,
-                &target,
-                Duration::from_secs(30),
-                connection.as_ref().map(|c| c.cancellation_token()),
-            )?;
-            return relay_streams!(inbound, stream, connection);
-        }
-        if let Some(smart) = &self.smart {
-            let route = Route::new(&target, false);
-            let (index, proxy) = smart.choose(self, Some(route), std::time::Instant::now())?;
-            let _active = smart.start_relay(index);
-            let outcome = proxy.relay_tcp_with_connection(inbound, target, connection.clone());
-            if let Some(success) = relay_success(&outcome, connection.as_deref()) {
-                smart.report(index, route, success, std::time::Instant::now());
-            }
-            return outcome;
-        }
-        let tag = self.primary_for(Some(&target))?;
-        let proxy = self.find(&tag).ok_or_else(|| {
-            Error::config(format!(
-                "Proxy group '{}' selected '{tag}', which is not in the registry",
-                self.config.tag
-            ))
-        })?;
-
-        let outcome = proxy.relay_tcp_with_connection(inbound, target, connection.clone());
-        self.record_relay_outcome(&tag, &outcome, connection.as_deref());
-        outcome
+        self.relay_until(
+            inbound,
+            target,
+            connection,
+            std::time::Instant::now() + candidate::RETRY_WINDOW,
+        )
     }
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        self.with_udp(target, true, |proxy| proxy.relay_udp_packet(target, data))
+        self.with_udp(target, udp::Delivery::Exchange, |proxy| {
+            proxy.relay_udp_packet(target, data)
+        })
     }
 
     /// Delegated so a member's session-based UDP path is used when the group
     /// is what the rules selected; the default implementation here would fall
     /// back to the member's blocking one-shot relay instead.
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
-        self.with_udp(target, false, |proxy| proxy.udp_submit(target, data, sink))
+        let delivery = if sink.needs_ip_reply(target) {
+            udp::Delivery::IpReply
+        } else {
+            udp::Delivery::Submit
+        };
+        self.with_udp(target, delivery, |proxy| {
+            proxy.udp_submit(target, data, sink)
+        })
     }
 
     fn supports_http_probe(&self) -> bool {
+        let Ok(_guard) = DispatchGuard::enter(self) else {
+            return false;
+        };
         self.strategy == GroupStrategy::Relay
             || self
                 .resolved()
@@ -837,15 +799,18 @@ impl OutboundProxy for GroupOutbound {
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
+        let _guard = DispatchGuard::enter(self)?;
         if self.strategy == GroupStrategy::Relay {
             let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
             let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
-            let stream =
-                super::chain::open(&self.registry, &self.members, &target, probe.remaining()?)?;
+            let stream = self.dial.try_scope(|| {
+                chain::open(&self.registry, &self.members, &target, probe.remaining()?)
+            })?;
             return probe.finish_stream(probe.bound_stream(stream));
         }
         let proxy = self.resolved()?;
-        proxy.test_http_latency(test_url, timeout)
+        self.dial
+            .try_scope(|| proxy.test_http_latency(test_url, timeout))
     }
 }
 
@@ -860,12 +825,9 @@ fn relay_success<T>(
         return Some(true);
     }
     match outcome {
-        Err(
-            Error::Dns { .. }
-            | Error::Config { .. }
-            | Error::Routing { .. }
-            | Error::ResourceExhausted { .. },
-        ) => None,
+        Err(error) if error.denied() => None,
+        Err(Error::Dns { .. } | Error::Config { .. } | Error::ResourceExhausted { .. }) => None,
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotConnected => None,
         _ => Some(false),
     }
 }
@@ -967,6 +929,36 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
         )
         .expect("group builds")
+    }
+
+    #[test]
+    fn probes_follow_manager_start_stop_reload_and_drop() {
+        use crate::engine::outbound::OutboundManager;
+        let config = nextjson::from_str(
+            r#"{"outbounds":[
+            {"type":"reject","tag":"deny"},
+            {"type":"fallback","tag":"pool","outbounds":["deny"]}
+        ]}"#,
+        )
+        .unwrap();
+        let manager =
+            OutboundManager::new_with_providers(Arc::new(RwLock::new(config)), vec![]).unwrap();
+        let pool = || manager.registry_state.lock().groups["pool"].clone();
+        let original = pool();
+        assert!(original.prober.lock().is_none());
+        manager.start().unwrap();
+        let first = original.prober.lock().clone().unwrap();
+        manager.stop().unwrap();
+        assert!(first.is_cancelled());
+        manager.start().unwrap();
+        let restarted = original.prober.lock().clone().unwrap();
+        assert!(!restarted.is_cancelled());
+        manager.reload().unwrap();
+        assert!(restarted.is_cancelled());
+        let replacement = pool();
+        let current = replacement.prober.lock().clone().unwrap();
+        drop(manager);
+        assert!(current.is_cancelled());
     }
 
     #[test]

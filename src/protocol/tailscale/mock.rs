@@ -259,10 +259,10 @@ fn serve_connection(
     let mut streams: HashMap<u32, (String, Vec<u8>)> = HashMap::new();
     let mut map_stream: Option<u32> = None;
     while !stop.load(Ordering::Acquire) {
-        if let Err(e) = conn.poll_available(64) {
-            if e.kind == courierust::courierust_error::ErrorKind::Timeout {
-                continue;
-            }
+        // A control server can push a delta while the client is idle.
+        if let Err(e) = conn.poll_available(64)
+            && e.kind != courierust::courierust_error::ErrorKind::Timeout
+        {
             break;
         }
         let mut events = Vec::new();

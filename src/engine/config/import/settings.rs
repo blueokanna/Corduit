@@ -175,6 +175,11 @@ pub(super) fn dns(root: &mut Map, clash: bool) -> Result<DnsConfig> {
         "fallback-filter",
         "enhanced-mode",
         "default-nameserver",
+        "proxy-server-nameserver",
+        "proxy-server-nameserver-policy",
+        "proxy-server-hosts",
+        "direct-nameserver",
+        "direct-nameserver-follow-policy",
         "nameserver-policy",
         "fake-ip-range",
         "fake-ip-filter",
@@ -209,10 +214,12 @@ pub(super) fn dns(root: &mut Map, clash: bool) -> Result<DnsConfig> {
         strict::<FallbackFilterConfig>(filter.clone(), "dns.fallback-filter")?;
         *value = Value::Object(filter);
     }
-    if let Some(Value::Object(policy)) = map.get_mut("nameserver-policy") {
-        for (_, value) in policy.iter_mut() {
-            if value.is_string() {
-                *value = Value::Array(vec![value.clone()]);
+    for key in ["nameserver-policy", "proxy-server-nameserver-policy"] {
+        if let Some(Value::Object(policy)) = map.get_mut(key) {
+            for (_, value) in policy.iter_mut() {
+                if value.is_string() {
+                    *value = Value::Array(vec![std::mem::replace(value, Value::Null)]);
+                }
             }
         }
     }
@@ -240,7 +247,7 @@ pub(super) fn validate(config: &Config) -> Result<()> {
         }
     }
     if let Some(addr) = &config.general.external_controller {
-        crate::rpc::controller::ExternalControllerConfig::parse(
+        crate::engine::config::ExternalControllerConfig::parse(
             addr,
             config.general.secret.as_deref(),
         )
@@ -276,35 +283,33 @@ pub(super) fn validate(config: &Config) -> Result<()> {
     let mut binds = HashSet::new();
     for (i, inbound) in config.inbounds.iter().enumerate() {
         let path = format!("inbounds[{i}]");
-        if inbound.inbound_type != InboundType::Mitm
-            && let Some(key) = inbound.options.keys().next()
+        if !matches!(
+            inbound.inbound_type,
+            InboundType::Mitm
+                | InboundType::Tproxy
+                | InboundType::Redir
+                | InboundType::Trojan
+                | InboundType::Vless
+                | InboundType::GostRelay
+                | InboundType::Shadowsocks
+                | InboundType::Snell
+        ) && let Some(key) = inbound.options.keys().next()
         {
             return Err(unknown(&path, key));
-        }
-        if inbound.inbound_type == InboundType::Mitm {
-            for (key, value) in &inbound.options {
-                if !matches!(
-                    key.as_str(),
-                    "ca-cert" | "ca-key" | "ca-cert-file" | "ca-key-file" | "upstream-ca-cert"
-                ) || !value.is_string()
-                {
-                    return Err(unknown(&path, key));
-                }
-            }
         }
         let addr = ip(&inbound.listen)
             .ok_or_else(|| invalid(&format!("{path}.listen"), "expected an IP address"))?;
         if !tags.insert(&inbound.tag)
             || !binds.insert((addr, inbound.port))
             || inbound.tag.trim().is_empty()
-            || inbound.port == 0
-            || !matches!(
-                inbound.inbound_type,
-                InboundType::Http | InboundType::Socks5 | InboundType::Mixed | InboundType::Mitm
-            )
         {
-            return Err(invalid(&path, "unsupported or duplicate listener"));
+            return Err(invalid(&path, "empty name or duplicate listener"));
         }
+        validator::ConfigValidator::validate_inbound(
+            inbound,
+            config.general.authentication.as_deref(),
+        )
+        .map_err(|_| invalid(&path, "invalid or unsupported listener configuration"))?;
     }
     Ok(())
 }

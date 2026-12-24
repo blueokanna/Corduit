@@ -1,6 +1,6 @@
 [package]
 name = "corduit"
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 rust-version = "1.95"
 license-file = "LICENSE"
@@ -66,7 +66,12 @@ std = [
 solidtcp-core = ["dep:smoltcp", "smoltcp/alloc"]
 tls = []
 
-ip-tunnel = ["std", "smoltcp/alloc", "smoltcp/socket-tcp", "smoltcp/socket-tcp-reno"]
+ip-tunnel = [
+    "std",
+    "smoltcp/alloc",
+    "smoltcp/socket-tcp",
+    "smoltcp/socket-tcp-reno",
+]
 wireguard = ["ip-tunnel", "wireguard-core"]
 wireguard-core = []
 ikev2-core = []
@@ -95,7 +100,7 @@ parking_lot = { version = "0.13", optional = true }
 dashmap = { version = "6", optional = true }
 
 # --- error handling ----------------------------------------------------------
-thiserror = { version = "2.0.21", default-features = false }
+thiserror = { version = "2.0.24", default-features = false }
 
 # --- profile and wire codecs -------------------------------------------------
 nextjson = { version = "0.1.6", default-features = false, features = [
@@ -136,7 +141,6 @@ ring = { version = "0.17.14", optional = true }
 # --- networking / system (std only) -----------------------------------------
 bytes = { version = "1", default-features = false, optional = true }
 regex = { version = "1", optional = true }
-# IPv6 wire types require a medium, which in turn requires one socket feature.
 smoltcp = { version = "0.14.0", default-features = false, features = [
     "medium-ip",
     "socket-udp",
@@ -144,6 +148,7 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
     "proto-ipv6",
 ], optional = true }
 socket2 = { version = "0.6.7", features = ["all"], optional = true }
+
 [target.'cfg(not(any(windows, target_os = "ios")))'.dependencies]
 sysinfo = { version = "0.40.5", default-features = false, features = [
     "system",
@@ -177,12 +182,15 @@ windows = { version = "0.101.0", default-features = false, optional = true, feat
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_Rpc",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
@@ -197,6 +205,43 @@ proptest = { version = "1.8.0", default-features = false, features = [
     "std",
     "timeout",
 ] }
+
+# These executables use the host runtime or Courierust's std socket adapter.
+[[example]]
+name = "engine_config_repro"
+required-features = ["std"]
+
+[[example]]
+name = "json_api"
+required-features = ["std"]
+
+[[example]]
+name = "minimal"
+required-features = ["std"]
+
+[[example]]
+name = "providers"
+required-features = ["std"]
+
+[[example]]
+name = "routing_modes"
+required-features = ["std"]
+
+[[example]]
+name = "rpc_server"
+required-features = ["std"]
+
+[[example]]
+name = "tls_probe"
+required-features = ["std"]
+
+[[example]]
+name = "typed_config"
+required-features = ["std"]
+
+[[example]]
+name = "vmess_probe"
+required-features = ["std"]
 
 [[bench]]
 name = "relay"

@@ -30,6 +30,7 @@ pub fn set_servers(servers: Vec<SocketAddr>) {
 }
 
 pub(crate) fn capture(servers: Vec<SocketAddr>) {
+    crate::common::socket::register_physical_dns(|| is_active().then_some(resolve_any));
     let mut unique = Vec::new();
     for server in servers {
         if server.port() != 0
@@ -169,14 +170,13 @@ fn scoped(server: &SocketAddr) -> bool {
 }
 
 fn reachable_scope(server: &SocketAddr) -> bool {
-    if !scoped(server) {
-        return true;
-    }
     #[cfg(windows)]
-    if let SocketAddr::V6(address) = server {
+    if let SocketAddr::V6(address) = server
+        && address.scope_id() != 0
+    {
         return crate::common::socket::outbound_interface_index(true) == Some(address.scope_id());
     }
-    false
+    !scoped(server)
 }
 
 fn with_resolver<T>(lookup: impl FnOnce(&EngineResolver) -> io::Result<T>) -> io::Result<T> {

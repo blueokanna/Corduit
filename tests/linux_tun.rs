@@ -12,6 +12,10 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::Command;
 use std::time::Duration;
 
+#[path = "linux_tun/ebpf.rs"]
+mod ebpf;
+#[path = "linux_tun/tproxy.rs"]
+mod tproxy;
 mod tun_peer;
 use tun_peer::TIMEOUT;
 
@@ -87,8 +91,10 @@ fn direct_syn(target: IpAddr, port: u16) {
             IpAddr::V6(ip) => ip.octets().to_vec(),
         };
         octets
-            .chunks_exact(4)
-            .map(|word| format!("{:08X}", u32::from_ne_bytes(word.try_into().unwrap())))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| format!("{:08X}", u32::from_ne_bytes(*word)))
             .collect()
     }
     let (table, source) = if target.is_ipv6() {
@@ -233,9 +239,7 @@ fn desktop_route_options() {
     device.stop().unwrap();
 }
 
-#[test]
-#[ignore = "requires a fresh network namespace, CAP_NET_ADMIN and /dev/net/tun"]
-fn global_capture_and_teardown() {
+fn require_empty_namespace() {
     assert_ne!(
         std::fs::read_link("/proc/self/ns/net").unwrap(),
         std::fs::read_link("/proc/1/ns/net").unwrap()
@@ -245,6 +249,12 @@ fn global_capture_and_teardown() {
         links.lines().count() == 1 && links.contains(": lo:"),
         "expected an empty namespace"
     );
+}
+
+#[test]
+#[ignore = "requires a fresh network namespace, CAP_NET_ADMIN and /dev/net/tun"]
+fn global_capture_and_teardown() {
+    require_empty_namespace();
     ip("link set lo up");
     ip("link add testwan type dummy");
     ip("link set testwan up");

@@ -558,7 +558,7 @@ fn decode_frame(payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
     {
         #[cfg(feature = "std")]
         {
-            return crate::engine::ruleset::zstd::decompress(payload, 64 << 20)
+            return crate::common::zstd::decompress(payload, 64 << 20)
                 .map_err(|e| ProtocolError::Protocol(format!("map response zstd: {e}")));
         }
         #[cfg(not(feature = "std"))]
@@ -584,7 +584,7 @@ pub(crate) fn precomputed_zstd_fixture() -> (Vec<u8>, Vec<u8>) {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/zstd/short_text.zst");
     let compressed = std::fs::read(&path).expect("zstd fixture");
-    let plain = crate::engine::ruleset::zstd::decompress(&compressed, 1 << 20).expect("decode");
+    let plain = crate::common::zstd::decompress(&compressed, 1 << 20).expect("decode");
     (compressed, plain)
 }
 

@@ -1,12 +1,42 @@
-//! Scratch storage for UDP sockets with a single receiving thread.
+//! Single-send UDP writes and scratch storage for single-reader sockets.
 
+use super::error::{Error, Result};
 use parking_lot::Mutex;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::ops::Deref;
 use std::time::{Duration, Instant};
 
 const MAX_DATAGRAM: usize = u16::MAX as usize;
+// The UDP length includes its header. IPv4 total length includes the IP
+// header as well. A mapped address uses the IPv4 limit, even on a v6 socket.
+pub(crate) const MAX_PAYLOAD: usize = MAX_DATAGRAM - 8;
+const MAX_IPV4: usize = MAX_PAYLOAD - 20;
+
+pub(crate) fn payload_limit(ip: IpAddr) -> usize {
+    if ip.to_canonical().is_ipv4() {
+        MAX_IPV4
+    } else {
+        MAX_PAYLOAD
+    }
+}
+
+/// Check the complete wire packet against the connected peer. Only packets
+/// in the twenty-byte gap between families require a peer address query.
+pub(crate) fn send(socket: &UdpSocket, packet: &[u8]) -> Result<()> {
+    if packet.len() > MAX_PAYLOAD
+        || (packet.len() > MAX_IPV4 && packet.len() > payload_limit(socket.peer_addr()?.ip()))
+    {
+        return Err(Error::protocol(
+            "UDP packet exceeds the peer address family's limit",
+        ));
+    }
+    if socket.send(packet)? != packet.len() {
+        return Err(Error::network("Short UDP write"));
+    }
+    Ok(())
+}
+
 const MAX_CACHED: usize = 16;
 static RECEIVE: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 
@@ -70,6 +100,12 @@ impl Deref for Datagram {
 
     fn deref(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for Datagram {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[..self.len]
     }
 }
 
@@ -147,6 +183,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_limit_applies_after_encapsulation() {
+        for (addr, max) in [("127.0.0.1:0", 65_507), ("[::1]:0", 65_527)] {
+            let peer = UdpSocket::bind(addr).unwrap();
+            let socket = UdpSocket::bind(addr).unwrap();
+            socket.connect(peer.local_addr().unwrap()).unwrap();
+            assert_eq!(payload_limit(socket.peer_addr().unwrap().ip()), max);
+            assert!(matches!(
+                send(&socket, &vec![0; max + 1]),
+                Err(Error::Protocol { .. })
+            ));
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.recv_from(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        assert_eq!(payload_limit("::ffff:192.0.2.1".parse().unwrap()), 65_507);
+    }
+
+    #[test]
     fn full_size_and_empty_datagrams_keep_their_boundaries() {
         let timeout = Duration::from_secs(2);
         let bind = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -154,11 +210,11 @@ mod tests {
         let b = crate::common::socket::udp_bind(bind, timeout).unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         let large: Vec<_> = (0..60_000).map(|n| n as u8).collect();
-        a.send(&large).unwrap();
+        send(&a, &large).unwrap();
         let (first, peer) = recv_from_ready(&b).unwrap();
         assert_eq!(peer, a.local_addr().unwrap());
         b.connect(peer).unwrap();
-        a.send(&[]).unwrap();
+        send(&a, &[]).unwrap();
         assert!(recv(&b, timeout).unwrap().is_empty());
         a.send(b"next").unwrap();
         assert_eq!(&*recv(&b, timeout).unwrap(), b"next");

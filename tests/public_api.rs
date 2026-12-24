@@ -15,6 +15,7 @@
 //! lifecycle and must not interleave with one another.
 //!
 //! Uses loopback peers and an isolated temporary DNS snapshot directory.
+#![cfg(feature = "std")]
 
 use corduit::api::{
     get_connections, get_connections_dto, get_proxies, get_proxy_groups, get_rules,
@@ -234,6 +235,14 @@ fn the_public_facade_drives_a_full_lifecycle() {
     assert_eq!(typed.len(), 1);
     assert_eq!(dto.len(), 1);
     assert_eq!(typed[0].id, dto[0].id);
+    let live = corduit::api::get_active_connections().unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, typed[0].id);
+    assert_eq!(live[0].outbound_tag, dto[0].outbound);
+    assert_eq!(live[0].start_time, typed[0].start_time);
+    assert_eq!(dto[0].start_time as u64, typed[0].start_time);
+    assert_eq!(corduit::api::get_connection_stats().unwrap().3, 1);
+    assert_eq!(get_traffic_stats_dto().unwrap().connection_count, 1);
     drop(stream);
 
     assert!(
@@ -277,7 +286,62 @@ fn the_public_facade_drives_a_full_lifecycle() {
     );
 
     verify_toml_rpc_lifecycle();
+    verify_installed_providers_survive_plain_reload();
     verify_embedded_dns_shutdown();
+}
+
+fn verify_installed_providers_survive_plain_reload() {
+    use corduit::engine::{Config, Corduit};
+    let root =
+        std::env::temp_dir().join(format!("corduit-feeds-{:016x}", getrandom::u64().unwrap()));
+    std::fs::create_dir(&root).unwrap();
+    let nodes = root.join("nodes.yaml");
+    let sites = root.join("sites.yaml");
+    std::fs::write(
+        &nodes,
+        "proxies: [{name: edge, type: socks5, server: 127.0.0.1, port: 1080}]",
+    )
+    .unwrap();
+    std::fs::write(&sites, "payload: ['example.test']").unwrap();
+    let profile = Config::import_toml(&format!(
+        r#"
+mixed-port = 17891
+rules = ['RULE-SET,sites,pool', 'MATCH,REJECT']
+[proxy-providers.feed]
+type = 'file'
+path = '{}'
+[rule-providers.sites]
+type = 'file'
+path = '{}'
+behavior = 'domain'
+[[proxy-groups]]
+name = 'pool'
+type = 'select'
+use = ['feed']
+"#,
+        nodes.display(),
+        sites.display()
+    ))
+    .unwrap();
+    let plain = Config::import_yaml("rules: ['MATCH,DIRECT']")
+        .unwrap()
+        .config;
+    let mut engine = Corduit::new_process_default(plain).unwrap();
+    let config = profile.config.clone();
+    engine.reload_profile(profile).unwrap();
+    assert!(config.validate().is_err());
+    engine.reload(config).unwrap();
+    let manager = engine.proxy_manager();
+    let pool = manager.outbound_manager().get_proxy("pool").unwrap();
+    assert_eq!(pool.group_members().unwrap(), ["edge"]);
+    assert_eq!(
+        manager
+            .router()
+            .match_outbound(Some("example.test"), None, Some(443), None),
+        "pool"
+    );
+    engine.stop().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn verify_embedded_dns_shutdown() {
@@ -294,7 +358,7 @@ fn verify_embedded_dns_shutdown() {
         cache.display()
     );
     let config = Config::import_toml(&profile).unwrap().config;
-    let engine = Corduit::new(config.clone()).unwrap();
+    let engine = Corduit::new_process_default(config.clone()).unwrap();
     engine.start().unwrap();
     let first = resolver().unwrap();
     assert!(std::sync::Arc::ptr_eq(
@@ -312,7 +376,7 @@ fn verify_embedded_dns_shutdown() {
     engine.start().unwrap();
     verify_native_txt(&request);
     assert!(resolver().unwrap().stats().unwrap().0.cache_hits > 0);
-    let replacement = Corduit::new(config).unwrap();
+    let replacement = Corduit::new_process_default(config).unwrap();
     let active = resolver().unwrap();
     engine.stop().unwrap();
     drop(engine);

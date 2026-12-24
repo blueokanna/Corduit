@@ -1,9 +1,9 @@
+use super::subscriptions::ProxyProviderConfig;
 use crate::engine::config::*;
 use crate::engine::error::{Error, Result};
-use crate::engine::proxy_provider::{ProxyProviderConfig, runtime_proxy_providers};
 use std::collections::{HashMap, HashSet};
 
-const MAX_GROUP_DEPTH: usize = 32;
+pub(in crate::engine) const MAX_GROUP_DEPTH: usize = 32;
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -11,7 +11,7 @@ pub struct ConfigValidator;
 impl ConfigValidator {
     /// Validate the entire configuration
     pub fn validate(config: &Config) -> Result<()> {
-        Self::validate_with_providers(config, &runtime_proxy_providers())
+        Self::validate_with_providers(config, &[])
     }
 
     pub(crate) fn validate_with_providers(
@@ -20,11 +20,20 @@ impl ConfigValidator {
     ) -> Result<()> {
         Self::validate_general(&config.general)?;
         Self::validate_dns(&config.dns)?;
-        Self::validate_inbounds(&config.inbounds)?;
+        Self::validate_inbounds(&config.inbounds, config.general.authentication.as_deref())?;
         Self::validate_outbounds(&config.outbounds)?;
-        Self::validate_rules(&config.rules)?;
-        Self::validate_cross_references(config, providers)?;
-        Ok(())
+        let mut predicates = rule_compiler::PredicateValidator::default();
+        for rule in config
+            .rules
+            .iter()
+            .chain(config.sub_rules.values().flatten())
+        {
+            if rule.outbound.is_empty() {
+                return Err(Error::config("Rule outbound cannot be empty"));
+            }
+            predicates.validate(rule)?;
+        }
+        Self::validate_cross_references(config, providers)
     }
 
     /// Validate general configuration
@@ -51,7 +60,7 @@ impl ConfigValidator {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            crate::rpc::controller::ExternalControllerConfig::parse(
+            crate::engine::config::ExternalControllerConfig::parse(
                 external_controller,
                 general.secret.as_deref(),
             )
@@ -116,20 +125,42 @@ impl ConfigValidator {
             ));
         }
 
-        for (suffix, servers) in &dns.nameserver_policy {
-            if suffix.trim().is_empty() {
-                return Err(Error::config(
-                    "dns.nameserver-policy contains an empty key".to_string(),
-                ));
+        check_group(
+            "proxy-server-nameserver",
+            &dns.proxy_server_nameserver,
+            true,
+        )?;
+        check_group("direct-nameserver", &dns.direct_nameserver, true)?;
+        if dns.direct_nameserver_follow_policy && dns.direct_nameserver.is_empty() {
+            return Err(Error::config(
+                "dns.direct-nameserver-follow-policy requires direct-nameserver",
+            ));
+        }
+        for (label, policy) in [
+            ("nameserver-policy", &dns.nameserver_policy),
+            (
+                "proxy-server-nameserver-policy",
+                &dns.proxy_server_nameserver_policy,
+            ),
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            for (suffix, servers) in policy {
+                let key = suffix.trim().trim_end_matches('.').to_ascii_lowercase();
+                if key.is_empty() || !seen.insert(key) {
+                    return Err(Error::config(format!(
+                        "dns.{label} contains an empty or duplicate key"
+                    )));
+                }
+                recurse_x::routing::NameserverPolicy::new(&[(suffix.clone(), 2)]).map_err(
+                    |_| Error::config(format!("dns.{label} contains an invalid pattern")),
+                )?;
+                if servers.is_empty() {
+                    return Err(Error::config(format!(
+                        "dns.{label} contains an empty group"
+                    )));
+                }
+                check_group(&format!("{label}['{suffix}']"), servers, true)?;
             }
-            recurse_x::routing::NameserverPolicy::new(&[(suffix.clone(), 2)])
-                .map_err(|_| Error::config("dns.nameserver-policy contains an invalid pattern"))?;
-            if servers.is_empty() {
-                return Err(Error::config(
-                    "dns.nameserver-policy contains an empty group",
-                ));
-            }
-            check_group(&format!("nameserver-policy['{suffix}']"), servers, true)?;
         }
         if dns.dnssec && needs_bootstrap && !has_bootstrap {
             return Err(Error::config(
@@ -165,7 +196,7 @@ impl ConfigValidator {
             })?;
         }
 
-        crate::netstack::solidtcp::FakeIpConfig::from_cidr(&dns.fake_ip_range)
+        crate::tun_config::FakeIpConfig::from_cidr(&dns.fake_ip_range)
             .map_err(|error| Error::config(format!("dns.{error}")))?;
 
         for entry in &dns.fake_ip_filter {
@@ -181,14 +212,21 @@ impl ConfigValidator {
             }
         }
 
-        for (host, address) in &dns.hosts {
+        for (label, hosts) in [
+            ("hosts", &dns.hosts),
+            ("proxy-server-hosts", &dns.proxy_server_hosts),
+        ] {
             use recurse_x::pattern::DomainPattern;
-            if !matches!(DomainPattern::parse(host), Ok(pattern) if pattern != DomainPattern::Any)
-                || address.trim().parse::<std::net::IpAddr>().is_err()
-            {
-                return Err(Error::config(
-                    "dns.hosts requires a specific domain pattern and an IP literal",
-                ));
+            let mut seen = HashSet::new();
+            for (host, address) in hosts {
+                if !matches!(DomainPattern::parse(host), Ok(pattern) if pattern != DomainPattern::Any)
+                    || !seen.insert(host.trim().trim_end_matches('.').to_ascii_lowercase())
+                    || address.trim().parse::<std::net::IpAddr>().is_err()
+                {
+                    return Err(Error::config(format!(
+                        "dns.{label} requires a unique specific domain pattern and an IP literal"
+                    )));
+                }
             }
         }
 
@@ -211,7 +249,10 @@ impl ConfigValidator {
     }
 
     /// Validate inbound configurations
-    fn validate_inbounds(inbounds: &[InboundConfig]) -> Result<()> {
+    fn validate_inbounds(
+        inbounds: &[InboundConfig],
+        authentication: Option<&[AuthenticationConfig]>,
+    ) -> Result<()> {
         if inbounds.is_empty() {
             return Err(Error::config("At least one inbound must be configured"));
         }
@@ -219,103 +260,156 @@ impl ConfigValidator {
         let mut tags = std::collections::HashSet::new();
 
         for inbound in inbounds {
-            inbound
-                .validate_options()
-                .map_err(|e| Error::config(e.to_string()))?;
             if !tags.insert(&inbound.tag) {
                 return Err(Error::config(format!(
                     "Duplicate inbound tag: {}",
                     inbound.tag
                 )));
             }
+            Self::validate_inbound(inbound, authentication)?;
+        }
+        Ok(())
+    }
 
-            if inbound.tag.is_empty() {
-                return Err(Error::config("Inbound tag cannot be empty"));
+    pub(super) fn validate_inbound(
+        inbound: &InboundConfig,
+        authentication: Option<&[AuthenticationConfig]>,
+    ) -> Result<()> {
+        inbound
+            .validate_options()
+            .map_err(|e| Error::config(e.to_string()))?;
+        if inbound.tag.is_empty() {
+            return Err(Error::config("Inbound tag cannot be empty"));
+        }
+
+        if inbound.listen.is_empty() {
+            return Err(Error::config(format!(
+                "Inbound {} listen address cannot be empty",
+                inbound.tag
+            )));
+        }
+
+        if inbound.port == 0 {
+            return Err(Error::config(format!(
+                "Inbound {} has invalid port",
+                inbound.tag
+            )));
+        }
+
+        match inbound.inbound_type {
+            InboundType::Http | InboundType::Socks5 | InboundType::Mixed => {
+                // These types are supported
             }
-
-            if inbound.listen.is_empty() {
-                return Err(Error::config(format!(
-                    "Inbound {} listen address cannot be empty",
-                    inbound.tag
-                )));
+            InboundType::Trojan
+            | InboundType::Vless
+            | InboundType::GostRelay
+            | InboundType::Shadowsocks
+            | InboundType::Snell => {
+                super::listener_options::ListenerOptions::parse(inbound)?;
             }
-
-            if inbound.port == 0 {
-                return Err(Error::config(format!(
-                    "Inbound {} has invalid port",
-                    inbound.tag
-                )));
-            }
-
-            match inbound.inbound_type {
-                InboundType::Http | InboundType::Socks5 | InboundType::Mixed => {
-                    // These types are supported
+            InboundType::Redir | InboundType::Tproxy => {
+                #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                {
+                    return Err(Error::config(format!(
+                        "Inbound type {:?} requires a Linux or Android kernel",
+                        inbound.inbound_type
+                    )));
                 }
-                InboundType::Redir | InboundType::Tproxy => {
-                    #[cfg(any(target_os = "android", target_os = "linux"))]
-                    {
-                        // TCP REDIRECT and TPROXY listeners are implemented by
-                        // the platform-specific transparent inbound module.
-                    }
-                    #[cfg(not(any(target_os = "android", target_os = "linux")))]
-                    {
-                        return Err(Error::config(format!(
-                            "Inbound type {:?} requires a Linux or Android kernel",
-                            inbound.inbound_type
-                        )));
-                    }
-                }
-                InboundType::Tun => {
-                    return Err(Error::config(
-                        "A `tun` entry in `inbounds` is not supported: TUN mode is started \
+            }
+            InboundType::Tun => {
+                return Err(Error::config(
+                    "A `tun` entry in `inbounds` is not supported: TUN mode is started \
                          through the platform entry points, not the listener list"
-                            .to_string(),
+                        .to_string(),
+                ));
+            }
+            InboundType::Mitm => {
+                if let Some(feature) = inbound.inbound_type.disabled_feature() {
+                    return Err(Error::config(format!(
+                        "Inbound '{}' requires the `{feature}` cargo feature, which this build \
+                             disabled; rebuild with `--features {feature}`",
+                        inbound.tag
+                    )));
+                }
+                let hosts = super::inspection::allowed_hosts(inbound)?;
+                if !inbound
+                    .listen
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+                    && (hosts.is_none()
+                        || authentication.is_none_or(|auth| {
+                            auth.is_empty()
+                                || auth.iter().any(|cred| {
+                                    cred.username.trim().is_empty() || cred.password.is_empty()
+                                })
+                        }))
+                {
+                    return Err(Error::config(
+                        "Non-loopback MITM requires authentication and allowed-hosts",
                     ));
                 }
-                InboundType::Mitm => {
-                    if let Some(feature) = inbound.inbound_type.disabled_feature() {
+                for (key, value) in &inbound.options {
+                    if key == "allowed-hosts" {
+                        continue;
+                    }
+                    if !matches!(
+                        key.as_str(),
+                        "ca-cert" | "ca-key" | "ca-cert-file" | "ca-key-file" | "upstream-ca-cert"
+                    ) {
                         return Err(Error::config(format!(
-                            "Inbound '{}' requires the `{feature}` cargo feature, which this build \
-                             disabled; rebuild with `--features {feature}`",
+                            "Inbound '{}': unknown MITM option '{key}'",
                             inbound.tag
                         )));
                     }
-                    for (key, value) in &inbound.options {
-                        if !matches!(
-                            key.as_str(),
-                            "ca-cert"
-                                | "ca-key"
-                                | "ca-cert-file"
-                                | "ca-key-file"
-                                | "upstream-ca-cert"
-                        ) {
-                            return Err(Error::config(format!(
-                                "Inbound '{}': unknown MITM option '{key}'",
-                                inbound.tag
-                            )));
-                        }
-                        if !value.is_string() {
-                            return Err(Error::config(format!(
-                                "Inbound '{}': MITM option '{key}' must be a string",
-                                inbound.tag
-                            )));
-                        }
-                    }
-                    let has_cert = inbound.options.contains_key("ca-cert")
-                        || inbound.options.contains_key("ca-cert-file");
-                    let has_key = inbound.options.contains_key("ca-key")
-                        || inbound.options.contains_key("ca-key-file");
-                    if has_cert != has_key {
+                    if value.as_str().is_none_or(|s| s.trim().is_empty()) {
                         return Err(Error::config(format!(
-                            "Inbound '{}': MITM ca-cert and ca-key must be configured together",
+                            "Inbound '{}': MITM option '{key}' must be a string",
                             inbound.tag
                         )));
                     }
+                }
+                for (key, alias) in [("ca-cert", "ca-cert-file"), ("ca-key", "ca-key-file")] {
+                    if inbound.options.contains_key(key) && inbound.options.contains_key(alias) {
+                        return Err(Error::config("Conflicting MITM authority options"));
+                    }
+                }
+                let cert = inbound
+                    .options
+                    .get("ca-cert")
+                    .or_else(|| inbound.options.get("ca-cert-file"));
+                let key = inbound
+                    .options
+                    .get("ca-key")
+                    .or_else(|| inbound.options.get("ca-key-file"));
+                if cert.is_some() != key.is_some() || (cert.is_some() && cert == key) {
+                    return Err(Error::config(format!(
+                        "Inbound '{}': MITM ca-cert and ca-key must be configured together",
+                        inbound.tag
+                    )));
                 }
             }
         }
 
         Ok(())
+    }
+
+    pub(super) fn validate_protocol(config: &OutboundConfig) -> Result<()> {
+        use super::proxy_options::{HttpOptions, Socks4Options, Socks5Options};
+        match config.outbound_type {
+            OutboundType::Direct | OutboundType::Reject => Ok(()),
+            OutboundType::Rematch => config.rematch_targets().map(drop),
+            OutboundType::Http => HttpOptions::parse(config).map(drop),
+            OutboundType::Socks4 => Socks4Options::parse(config).map(drop),
+            OutboundType::Socks5 => Socks5Options::parse(config).map(drop),
+            OutboundType::Snell => super::snell_options::SnellOptions::parse(config).map(drop),
+            OutboundType::Shadowsocks => {
+                super::shadowsocks_options::ShadowsocksOptions::parse(config).map(drop)
+            }
+            // Some protocols still validate credentials in their constructors.
+            _ => tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                crate::engine::outbound::validate_leaf(config)
+            }),
+        }
     }
 
     /// Validate outbound configurations
@@ -355,6 +449,9 @@ impl ConfigValidator {
 
             // Type-specific validation
             match outbound.outbound_type {
+                OutboundType::Rematch => {
+                    outbound.rematch_targets()?;
+                }
                 OutboundType::Direct | OutboundType::Reject => {
                     // Direct and Reject don't need server/port
                 }
@@ -378,49 +475,36 @@ impl ConfigValidator {
                 | OutboundType::Sstp
                 | OutboundType::Tailscale
                 | OutboundType::Easytier
+                | OutboundType::AnyTls
+                | OutboundType::Ssh
+                | OutboundType::Mieru
+                | OutboundType::OpenVpn
+                | OutboundType::ShadowQuic
+                | OutboundType::GostRelay
                 | OutboundType::Naive => {
                     if !outbound.outbound_type.validates_own_endpoint() {
                         Self::require_outbound_endpoint(outbound)?;
                     }
                     if matches!(
                         outbound.outbound_type,
-                        OutboundType::Snell | OutboundType::ShadowsocksR
+                        OutboundType::Snell
+                            | OutboundType::ShadowsocksR
+                            | OutboundType::GostRelay
+                            | OutboundType::AnyTls
+                            | OutboundType::Mieru
+                            | OutboundType::Ssh
+                            | OutboundType::OpenVpn
+                            | OutboundType::ShadowQuic
                     ) {
                         super::import::validate_node_options(outbound, &outbound.tag)?;
                     }
-                    if matches!(
-                        outbound.outbound_type,
-                        OutboundType::Vless
-                            | OutboundType::Vmess
-                            | OutboundType::Trojan
-                            | OutboundType::Masque
-                            | OutboundType::ConnectIp
-                            | OutboundType::Naive
-                            | OutboundType::Socks4
-                            | OutboundType::Snell
-                            | OutboundType::ShadowsocksR
-                            | OutboundType::Wireguard
-                            | OutboundType::Ikev2
-                            | OutboundType::Sstp
-                            | OutboundType::Tailscale
-                            | OutboundType::Easytier
-                            | OutboundType::Hysteria
-                            | OutboundType::Tuic
-                            | OutboundType::Hysteria2
-                            | OutboundType::Http
-                            | OutboundType::Socks5
-                    ) {
-                        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
-                            crate::engine::outbound::build_outbound_proxy(outbound)
-                        })
-                        .map_err(|_| {
-                            Error::config(format!(
-                                "Invalid {} configuration for outbound '{}'",
-                                outbound.outbound_type.as_str().to_ascii_uppercase(),
-                                outbound.tag
-                            ))
-                        })?;
-                    }
+                    Self::validate_protocol(outbound).map_err(|_| {
+                        Error::config(format!(
+                            "Invalid {} configuration for outbound '{}'",
+                            outbound.outbound_type.as_str().to_ascii_uppercase(),
+                            outbound.tag
+                        ))
+                    })?;
                 }
                 // Proxy group types don't need server/port
                 OutboundType::Selector
@@ -474,60 +558,31 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Validate routing rules
-    ///
-    /// Payload syntax — CIDR, regex, port ranges, transports — is checked by
-    /// the router while it compiles. This pass only rejects rules that are
-    /// missing the one thing their type cannot work without, so a caller gets
-    /// the diagnostic at config load instead of on the first connection.
-    fn validate_rules(rules: &[RuleConfig]) -> Result<()> {
-        for rule in rules {
-            // `match` is the catch-all and a combinator carries its condition
-            // in its children, so nothing else may have an empty payload.
-            let needs_payload = !matches!(
-                rule.rule_type,
-                RuleType::And | RuleType::Or | RuleType::Not | RuleType::Match
-            );
-            if needs_payload && rule.payload.trim().is_empty() {
-                return Err(Error::config(format!(
-                    "{:?} rule payload cannot be empty",
-                    rule.rule_type
-                )));
-            }
-
-            if matches!(rule.rule_type, RuleType::And | RuleType::Or | RuleType::Not)
-                && rule.rules.is_empty()
-            {
-                return Err(Error::config(format!(
-                    "{:?} rule needs at least one child rule",
-                    rule.rule_type
-                )));
-            }
-
-            if rule.rule_type == RuleType::Not && rule.rules.len() != 1 {
-                return Err(Error::config(
-                    "not rule takes exactly one child rule".to_string(),
-                ));
-            }
-
-            // Validate outbound tag
-            if rule.outbound.is_empty() {
-                return Err(Error::config("Rule outbound cannot be empty"));
-            }
-        }
-
-        crate::engine::routing::Router::validate_predicates(rules)
-    }
-
-    /// Validate cross-references between configuration sections
-    fn validate_cross_references(config: &Config, providers: &[ProxyProviderConfig]) -> Result<()> {
-        crate::engine::outbound::validate_chains(&config.outbounds)?;
+    /// Native and imported profiles reach this point with validated endpoints and predicates.
+    pub(super) fn validate_cross_references(
+        config: &Config,
+        providers: &[ProxyProviderConfig],
+    ) -> Result<()> {
+        rule_compiler::validate_sub_rules(config)?;
+        super::chain_options::validate_chains(&config.outbounds)?;
         // Collect all outbound tags
         let outbound_tags: HashSet<_> = config.outbounds.iter().map(|o| o.tag.as_str()).collect();
+        let rematches: HashSet<_> = config
+            .outbounds
+            .iter()
+            .filter(|o| o.outbound_type == OutboundType::Rematch)
+            .map(|o| o.tag.as_str())
+            .collect();
 
         // Check that all rule outbound references exist
-        for rule in &config.rules {
-            if !outbound_tags.contains(rule.outbound.as_str()) {
+        for rule in config
+            .rules
+            .iter()
+            .chain(config.sub_rules.values().flatten())
+        {
+            if rule.rule_type != RuleType::SubRule
+                && !outbound_tags.contains(rule.outbound.as_str())
+            {
                 return Err(Error::config(format!(
                     "Rule references non-existent outbound: {}",
                     rule.outbound
@@ -564,6 +619,11 @@ impl ConfigValidator {
             let has_dynamic_tags = !provider_names.is_empty();
 
             for member in &members {
+                if rematches.contains(member.as_str()) {
+                    return Err(Error::config(format!(
+                        "Rematch '{member}' must be a rule target, not a group member"
+                    )));
+                }
                 let is_builtin =
                     member.eq_ignore_ascii_case("direct") || member.eq_ignore_ascii_case("reject");
                 let is_static = outbound_tags.contains(member.as_str())
@@ -640,6 +700,23 @@ impl ConfigValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_credentials_and_tls_flags_cannot_fall_back_to_anonymous_plaintext() {
+        for (kind, options) in [
+            ("socks4", r#""user-id":12345"#),
+            ("socks5", r#""username":12345,"password":false"#),
+            ("http", r#""username":12345,"password":false"#),
+            ("http", r#""tls":"true""#),
+        ] {
+            let node: OutboundConfig = nextjson::from_str(&format!(
+                r#"{{"type":"{kind}","tag":"edge","server":"localhost","port":1080,{options}}}"#
+            ))
+            .unwrap();
+            let error = ConfigValidator::validate_protocol(&node).unwrap_err();
+            assert!(!error.to_string().contains("12345"));
+        }
+    }
 
     #[test]
     fn json_proxy_groups_reject_partial_or_malformed_lists() {
@@ -773,8 +850,6 @@ mod tests {
     #[test]
     fn test_valid_config() {
         let config = Config {
-            general: GeneralConfig::default(),
-            dns: DnsConfig::default(),
             inbounds: vec![InboundConfig {
                 inbound_type: InboundType::Http,
                 tag: "http-in".to_string(),
@@ -805,6 +880,7 @@ mod tests {
                 process_name: None,
                 ..RuleConfig::default()
             }],
+            ..Config::default()
         };
 
         assert!(ConfigValidator::validate(&config).is_ok());
@@ -833,7 +909,7 @@ mod tests {
                     port: None,
                     options: Default::default(),
                 }],
-                rules: vec![],
+                ..Config::default()
             };
 
             let result = ConfigValidator::validate(&config);
@@ -859,6 +935,11 @@ mod tests {
                 InboundType::Http
                 | InboundType::Socks5
                 | InboundType::Mixed
+                | InboundType::Trojan
+                | InboundType::Vless
+                | InboundType::GostRelay
+                | InboundType::Shadowsocks
+                | InboundType::Snell
                 | InboundType::Mitm => unreachable!(),
             }
         }
@@ -877,7 +958,7 @@ mod tests {
                 port: None,
                 options: Default::default(),
             }],
-            rules: vec![],
+            ..Config::default()
         };
 
         assert!(ConfigValidator::validate(&config).is_err());
@@ -902,7 +983,7 @@ mod tests {
                 port: Some(1080),
                 options: Default::default(),
             }],
-            rules: vec![],
+            ..Config::default()
         };
 
         assert!(ConfigValidator::validate(&config).is_err());
@@ -945,7 +1026,7 @@ mod tests {
                         options: Default::default(),
                     },
                 ],
-                rules: vec![],
+                ..Config::default()
             };
 
             match outbound_type.disabled_feature() {

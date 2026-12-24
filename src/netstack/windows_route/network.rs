@@ -9,15 +9,23 @@ use windows::Win32::Networking::WinSock::{
 };
 use windows::core::PCWSTR;
 
-pub(crate) fn interface_index(name: &str) -> Result<u32, String> {
+pub(super) fn interface_luid(name: &str) -> Result<Ndis::NET_LUID_LH, String> {
     let alias: Vec<_> = name.encode_utf16().chain([0]).collect();
     let mut luid = Ndis::NET_LUID_LH::default();
-    let mut index = 0;
-    // SAFETY: the terminated alias and both output values live throughout the calls.
+    // SAFETY: the terminated alias and output value live throughout the call.
     unsafe {
         ip::ConvertInterfaceAliasToLuid(PCWSTR(alias.as_ptr()), &mut luid)
             .ok()
             .map_err(|e| format!("Cannot find adapter {name}: {e}"))?;
+    }
+    Ok(luid)
+}
+
+pub(crate) fn interface_index(name: &str) -> Result<u32, String> {
+    let luid = interface_luid(name)?;
+    let mut index = 0;
+    // SAFETY: both input and output values live throughout the call.
+    unsafe {
         ip::ConvertInterfaceLuidToIndex(&luid, &mut index)
             .ok()
             .map_err(|e| format!("Cannot get adapter index for {name}: {e}"))?;
@@ -40,6 +48,10 @@ pub(crate) struct Network {
 }
 
 impl Network {
+    pub(crate) fn has_ipv6(&self) -> bool {
+        self.v6.is_some()
+    }
+
     pub(crate) fn dual_stack(&self) -> bool {
         self.v4.is_some() && self.v6.is_some()
     }

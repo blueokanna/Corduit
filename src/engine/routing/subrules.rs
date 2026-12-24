@@ -1,0 +1,127 @@
+//! Named tables share compiled predicates and one lookup budget per flow.
+use super::{CompiledRule, HashSet, MAX_RULE_DEPTH, MatchContext, Router, RuleTable, RuleType};
+
+pub(super) struct Rematch {
+    pub(super) name: Option<Box<str>>,
+    pub(super) table: Option<Box<str>>,
+}
+
+struct Search<'a, 'b> {
+    fuel: u64,
+    missed: HashSet<(&'a str, bool)>,
+    accepts: &'b mut dyn FnMut(&str) -> bool,
+    skipped: bool,
+}
+
+impl<'b> Search<'_, 'b> {
+    fn new(accepts: &'b mut dyn FnMut(&str) -> bool) -> Self {
+        Self {
+            fuel: super::wasm::ROUTE_FUEL,
+            missed: HashSet::new(),
+            accepts,
+            skipped: false,
+        }
+    }
+}
+
+impl Router {
+    /// Re-enter a table only after changing the matching state. A rematch is
+    /// a tail jump, while SUB-RULE resumes its caller on a miss. Both share
+    /// the original request's DNS answer, WASM fuel and root rule accounting.
+    pub(super) fn follow_rules<'a>(
+        &self,
+        root: &'a RuleTable,
+        context: &mut MatchContext<'a>,
+        accepts: &mut dyn FnMut(&str) -> bool,
+        local: bool,
+    ) -> Option<(String, Option<usize>, Option<RuleType>)> {
+        use std::sync::atomic::Ordering;
+        let mut search = Search::new(accepts);
+        let mut table = root;
+        let mut origin = None;
+        let mut visited = Vec::new();
+        'restart: loop {
+            let mut next = table.cursor(context);
+            while let Some(index) = next(context) {
+                let Some(matched) = self.select_rule(&table[index], root, context, &mut search)
+                else {
+                    return Some((
+                        "REJECT".into(),
+                        origin.or(Some(index)),
+                        Some(RuleType::Wasm),
+                    ));
+                };
+                let Some(rule) = matched else { continue };
+                let first = *origin.get_or_insert(index);
+                if let Some(action) = root.rematches.get(&rule.outbound) {
+                    if let Some(name) = action.name.as_deref() {
+                        context.rematch_name = (!name.is_empty()).then_some(name);
+                    }
+                    if let Some(name) = action.table.as_deref() {
+                        table = root.named.get(name).unwrap_or(root);
+                    }
+                    let state = (
+                        std::ptr::from_ref(table),
+                        context.rematch_name,
+                        context.resolved.is_some(),
+                    );
+                    if visited.len() >= MAX_RULE_DEPTH || visited.contains(&state) {
+                        return Some(("REJECT".into(), origin, Some(rule.rule_type)));
+                    }
+                    visited.push(state);
+                    // A previously missed table can now match REMATCH-NAME.
+                    search.missed.clear();
+                    continue 'restart;
+                }
+                if local {
+                    let defaults = self.defaults.read();
+                    if !defaults.direct_or_reject.contains(&rule.outbound) {
+                        return Some((defaults.direct.clone(), None, None));
+                    }
+                }
+                root[first].hits.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(first, kind = ?rule.rule_type, outbound = %rule.outbound, "Rule matched");
+                return Some((rule.outbound.clone(), origin, Some(rule.rule_type)));
+            }
+            // Neither a skipped UDP-incompatible action nor an unfinished jump may
+            // accidentally turn into implicit direct access.
+            return (search.skipped || origin.is_some()).then(|| ("REJECT".into(), origin, None));
+        }
+    }
+
+    /// A failed predicate aborts the whole route. A table miss resumes its
+    /// caller at the next rule. Repeated misses on a shared table are memoized
+    /// so a branching DAG cannot multiply work exponentially.
+    fn select_rule<'a>(
+        &self,
+        rule: &'a CompiledRule,
+        root: &'a RuleTable,
+        context: &mut MatchContext<'_>,
+        search: &mut Search<'a, '_>,
+    ) -> Option<Option<&'a CompiledRule>> {
+        if !self.matches_rule_with(rule, context, &mut search.fuel)? {
+            return Some(None);
+        }
+        if rule.rule_type != RuleType::SubRule {
+            if root.rematches.contains_key(&rule.outbound) || (search.accepts)(&rule.outbound) {
+                return Some(Some(rule));
+            }
+            search.skipped = true;
+            return Some(None);
+        }
+        let name = rule.outbound.as_str();
+        // A miss before a DNS lookup does not imply a miss afterwards.
+        let key = (name, context.resolved.is_some());
+        if !search.missed.contains(&key) {
+            let table = root.named.get(name)?;
+            let mut next = table.cursor(context);
+            while let Some(index) = next(context) {
+                if let Some(hit) = self.select_rule(&table[index], root, context, search)? {
+                    return Some(Some(hit));
+                }
+            }
+            search.missed.insert(key);
+        }
+        Some(None)
+    }
+}

@@ -20,13 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Whether a name's addresses are dialled at once instead of one after another.
-///
-/// A process-wide switch rather than a parameter, because `connect_host` sits on
-/// every outbound's dial path: threading a flag through fifteen call sites to
-/// reach one decision would leave the setting further from where it is read than
-/// from where it is set. The engine resolver is installed the same way.
-static TCP_CONCURRENT: AtomicBool = AtomicBool::new(false);
+mod dial;
+pub mod transport;
+pub use dial::{DialContext, DnsRole, HostResolver, set_tcp_concurrent, tcp_concurrent};
+pub(crate) use dial::{DialSettings, register_default_resolver, register_physical_dns};
 
 /// Ceiling on how many addresses are dialled concurrently.
 ///
@@ -34,16 +31,6 @@ static TCP_CONCURRENT: AtomicBool = AtomicBool::new(false);
 /// connect; the first few candidates carry almost all of the benefit, and the
 /// rest are the ones most likely to look alike anyway.
 const MAX_CONCURRENT_DIALS: usize = 4;
-
-/// Install the profile's `tcp-concurrent` setting.
-pub fn set_tcp_concurrent(enabled: bool) {
-    TCP_CONCURRENT.store(enabled, Ordering::Relaxed);
-}
-
-/// Whether `tcp-concurrent` is in effect.
-pub fn tcp_concurrent() -> bool {
-    TCP_CONCURRENT.load(Ordering::Relaxed)
-}
 
 /// Exempt an outbound socket from the engine's own tunnel (Android, OHOS).
 ///
@@ -57,51 +44,81 @@ pub fn tcp_concurrent() -> bool {
 /// Returns `PermissionDenied` when protection fails, including a missing callback
 /// while a VPN descriptor is installed. Callers must propagate this error before
 /// connecting or sending data. OHOS may instead protect the entire process.
-#[cfg(any(target_os = "android", target_env = "ohos"))]
-pub fn protect_outbound_fd(fd: i32) -> io::Result<()> {
-    #[cfg(target_os = "android")]
-    let vpn_active = crate::netstack::get_android_vpn_fd() >= 0;
-    #[cfg(target_env = "ohos")]
-    let vpn_active = {
-        if crate::netstack::is_ohos_process_protected() {
-            return Ok(());
-        }
-        crate::netstack::get_ohos_vpn_fd() >= 0
-    };
-
-    if (vpn_active || crate::netstack::has_protect_callback())
-        && !crate::netstack::protect_socket(fd)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "VPN refused outbound socket protection",
-        ));
-    }
-    Ok(())
-}
-
-/// See [`protect_outbound_fd`]; this variant is a no-op.
-#[cfg(not(any(target_os = "android", target_env = "ohos")))]
-pub fn protect_outbound_fd(_fd: i32) -> io::Result<()> {
-    Ok(())
-}
+pub use crate::platform::protect_outbound_fd;
 
 /// Publish IPv4 and IPv6 egress together. Zero leaves that family unpinned.
 #[cfg(windows)]
 static OUTBOUND_INTERFACES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(windows)]
-pub(crate) fn set_outbound_interfaces(v4: Option<u32>, v6: Option<u32>) {
-    let pair = u64::from(v4.unwrap_or(0)) | (u64::from(v6.unwrap_or(0)) << 32);
-    if OUTBOUND_INTERFACES.swap(pair, Ordering::AcqRel) != pair {
-        courierust::courierust_net::outbound::network_changed();
+mod egress {
+    use super::{OUTBOUND_INTERFACES, Ordering};
+    use courierust::courierust_net::outbound::network_changed;
+    use parking_lot::Mutex;
+
+    // Serialize writers only. Socket creation always reads one atomic pair.
+    static OWNER: Mutex<Owner> = Mutex::new(Owner::Free);
+
+    #[derive(Default)]
+    enum Owner {
+        #[default]
+        Free,
+        Managed(u64),
+        Overridden,
+    }
+
+    pub(crate) struct EgressGuard(());
+
+    impl EgressGuard {
+        pub(crate) fn claim(v4: Option<u32>, v6: Option<u32>) -> Result<Self, String> {
+            let pair = u64::from(v4.unwrap_or(0)) | (u64::from(v6.unwrap_or(0)) << 32);
+            let mut owner = OWNER.lock();
+            if !matches!(*owner, Owner::Free) {
+                return Err("Another Windows TUN owns the outbound interfaces".into());
+            }
+            let old = OUTBOUND_INTERFACES.swap(pair, Ordering::AcqRel);
+            *owner = Owner::Managed(old);
+            drop(owner);
+            if old != pair {
+                network_changed();
+            }
+            Ok(Self(()))
+        }
+    }
+
+    impl Drop for EgressGuard {
+        fn drop(&mut self) {
+            let changed = match std::mem::take(&mut *OWNER.lock()) {
+                Owner::Managed(old) => OUTBOUND_INTERFACES.swap(old, Ordering::AcqRel) != old,
+                _ => false,
+            };
+            if changed {
+                network_changed();
+            }
+        }
+    }
+
+    pub(super) fn set(index: u32) {
+        let pair = u64::from(index) | (u64::from(index) << 32);
+        let mut owner = OWNER.lock();
+        if matches!(*owner, Owner::Managed(_)) {
+            *owner = Owner::Overridden;
+        }
+        let old = OUTBOUND_INTERFACES.swap(pair, Ordering::AcqRel);
+        drop(owner);
+        if old != pair {
+            network_changed();
+        }
     }
 }
+
+#[cfg(windows)]
+pub(crate) use egress::EgressGuard;
 
 /// Pin both address families to the same interface, or clear both pins.
 #[cfg(windows)]
 pub fn set_outbound_interface_index(index: Option<u32>) {
-    set_outbound_interfaces(index, index);
+    egress::set(index.unwrap_or(0));
 }
 
 /// See [`set_outbound_interface_index`]; no-op on non-Windows platforms.
@@ -305,26 +322,14 @@ pub(crate) fn enable_tcp_keepalive(stream: &TcpStream) {
 /// private `nameserver-policy` resolver, and the system resolver would
 /// answer NXDOMAIN — or worse, a decoy address — for them.
 pub fn connect_host(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
-    connect_host_with(host, port, timeout, resolve_host)
-}
-
-pub(super) fn connect_with_resolver(
-    host: &str,
-    port: u16,
-    timeout: Duration,
-    resolver: Option<std::sync::Arc<crate::dns::engine_resolver::EngineResolver>>,
-) -> io::Result<TcpStream> {
-    connect_host_with(host, port, timeout, |host, port, timeout| {
-        resolve_host_with(host, port, timeout, move |name, port| {
-            resolver.map(|resolver| resolver.resolve(name, port))
-        })
-    })
+    DialContext::current().connect_host(host, port, timeout)
 }
 
 fn connect_host_with(
     host: &str,
     port: u16,
     timeout: Duration,
+    concurrent: bool,
     resolve: impl FnOnce(&str, u16, Duration) -> io::Result<Vec<SocketAddr>>,
 ) -> io::Result<TcpStream> {
     let started = Instant::now();
@@ -343,7 +348,7 @@ fn connect_host_with(
             "DNS exhausted the connection deadline",
         ));
     }
-    if tcp_concurrent() && addrs.len() > 1 {
+    if concurrent && addrs.len() > 1 {
         return connect_first(&addrs, remaining);
     }
 
@@ -512,10 +517,19 @@ where
 /// Resolve within a bounded wait, honoring configured DNS for TCP, UDP and UI.
 /// System DNS is permitted only when there is no engine DNS configuration.
 pub fn resolve_host(host: &str, port: u16, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
-    resolve_host_with(host, port, timeout, crate::dns::engine_resolver::resolve)
+    DialContext::current().resolve_host(host, port, timeout)
 }
 
-type AddressLookup = fn(&str, u16) -> Option<io::Result<Vec<SocketAddr>>>;
+/// Address of a payload destination inside a tunnel, distinct from its gateway.
+pub(crate) fn resolve_destination(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> io::Result<Vec<SocketAddr>> {
+    DialContext::current()
+        .for_role(DnsRole::General)
+        .resolve_host(host, port, timeout)
+}
 
 fn resolve_host_with(
     host: &str,
@@ -551,11 +565,11 @@ fn resolve_host_with(
 /// instead, queried directly from a pinned socket so the exchange never
 /// touches the tunnel. With no tunnel up this is plain `to_socket_addrs`.
 fn resolve_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    if let Some(loopback) = crate::dns::pattern::localhost_addresses(host) {
+    if let Some(loopback) = crate::common::domain::localhost_addresses(host) {
         return Ok(loopback.map(|ip| SocketAddr::new(ip, port)).to_vec());
     }
-    if crate::dns::trusted::is_active() {
-        let addresses = crate::dns::trusted::resolve_any(host)?;
+    if let Some(resolve) = dial::physical_dns() {
+        let addresses = resolve(host)?;
         if addresses.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -574,14 +588,10 @@ fn resolve_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 
 /// As [`resolve_system`], without a port: the address list a rule matches on.
 pub(crate) fn resolve_system_ips(host: &str) -> io::Result<Vec<IpAddr>> {
-    if let Some(loopback) = crate::dns::pattern::localhost_addresses(host) {
-        return Ok(loopback.to_vec());
-    }
-    if crate::dns::trusted::is_active() {
-        return crate::dns::trusted::resolve_any(host);
-    }
-    let addresses = (host, 0u16).to_socket_addrs()?;
-    Ok(unique_addresses(addresses.map(|address| address.ip())))
+    let addresses = resolve_system(host, 0)?;
+    Ok(unique_addresses(
+        addresses.into_iter().map(|address| address.ip()),
+    ))
 }
 
 /// Resolve a hostname to addresses of **both** families, with a bounded wait.
@@ -597,13 +607,16 @@ pub(crate) fn resolve_system_ips(host: &str) -> io::Result<Vec<IpAddr>> {
 /// Both families are asked for because a rule matches against all of them. The
 /// system resolver is used only when no engine resolver is configured.
 pub fn resolve_host_all(host: &str, timeout: Duration) -> io::Result<Vec<IpAddr>> {
-    resolve_host_all_with(host, timeout, crate::dns::engine_resolver::resolve)
+    DialContext::current().resolve_host_all(host, timeout)
 }
+
+#[cfg(test)]
+type AddressLookup = fn(&str, u16) -> Option<io::Result<Vec<SocketAddr>>>;
 
 fn resolve_host_all_with(
     host: &str,
     timeout: Duration,
-    engine: AddressLookup,
+    engine: impl FnOnce(&str, u16) -> Option<io::Result<Vec<SocketAddr>>> + Send + 'static,
 ) -> io::Result<Vec<IpAddr>> {
     // A single engine lookup pins both families to the same resolver across reloads.
     let sockets = resolve_host_with(host, 0, timeout, engine)?;
@@ -794,6 +807,7 @@ mod tests {
             "test.invalid",
             address.port(),
             std::time::Duration::from_millis(1),
+            false,
             |_, _, _| {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 Ok(vec![address])

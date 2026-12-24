@@ -78,7 +78,8 @@ EOF 只表示对端关闭了流。按连接建立顺序检查，先确认节点�
 - XHTTP 和 gRPC 要求 TLS 实际协商为 `h2`。`network` 选用 `xhttp` 或 `grpc`。单独写 `h2` 无法指定应用层传输。VMess 需要显式开启 TLS。
 - XHTTP 要核对模式、路径、请求头和中间代理的流式上传支持。`packet-up` 逐个等待 POST 确认。独立下载设置、XMUX、HTTP/3 XHTTP 和非空 VLESS `flow` 会使配置校验失败。
 - gRPC 要核对方法路径和 `Tun`、`TunMulti` 模式。服务名、路径与 ALPN 的约束见[传输配置](Configuration.md#vlessvmess-和-trojan-传输)。
-- 检查 VMess 的 `alterId`、加密方式和 UDP 开关。同一目标的同步 UDP 请求按序执行。若日志出现 `VMess UDP session limit reached`，表示全部目标槽位正在使用，需检查目标数和请求积压。
+- 检查 VMess 的 `alterId`、加密方式和 UDP 开关。需要稳定的源端口或多次回包时，使用 `udp_submit` 并为同一客户端复用 `UdpReplySink`。阻塞请求按目标串行，每次独立建流，只返回首份回复。
+- `VMess UDP session limit reached` 表示 1,024 个阻塞请求目标槽位都在使用，需检查并发目标数和积压。`UDP session limit reached (1024)` 表示当前出站的持久关联已满。检查是否为每个报文新建接收端，并在客户端关闭时释放对应接收端。
 
 可使用[本机 Xray 互通套件](Performance.md#vlessvmess-和-trojan-互通验证)分别检查三种协议的 TCP、UDP 和 HTTP 探测。
 

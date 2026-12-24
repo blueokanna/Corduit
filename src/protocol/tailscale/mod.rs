@@ -15,6 +15,8 @@ pub mod derp;
 #[cfg(any(feature = "tailscale-core", feature = "tailscale"))]
 pub mod disco;
 #[cfg(feature = "tailscale")]
+pub(crate) mod filter;
+#[cfg(feature = "tailscale")]
 pub mod h2;
 pub mod key;
 #[cfg(any(feature = "std", feature = "tailscale-core"))]

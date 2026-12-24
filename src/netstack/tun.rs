@@ -5,12 +5,7 @@ use bytes::BytesMut;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-#[cfg(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "macos",
-    target_env = "ohos"
-))]
+#[cfg(target_os = "android")]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -170,38 +165,22 @@ pub(crate) mod packet_flow;
 ))]
 use descriptor::VpnDescriptor;
 
-/// Global Android VPN file descriptor
-/// Set by the Android layer when VPN service starts
 #[cfg(target_os = "android")]
-pub static ANDROID_VPN_FD: AtomicI32 = AtomicI32::new(-1);
+pub use crate::platform::{
+    ANDROID_VPN_FD, clear_android_vpn_fd, get_android_vpn_fd, set_android_vpn_fd,
+};
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub use crate::platform::{IOS_VPN_FD, clear_ios_vpn_fd, get_ios_vpn_fd, set_ios_vpn_fd};
+#[cfg(target_env = "ohos")]
+pub use crate::platform::{
+    OHOS_PROCESS_PROTECTED, OHOS_VPN_FD, clear_ohos_vpn_fd, get_ohos_vpn_fd,
+    is_ohos_process_protected, set_ohos_process_protected, set_ohos_vpn_fd,
+};
 
 /// Global Android VPN proxy mode
 /// 0 = rule, 1 = global, 2 = direct
 #[cfg(target_os = "android")]
 pub static ANDROID_PROXY_MODE: AtomicI32 = AtomicI32::new(0);
-
-/// Set the Android VPN file descriptor from the Java/Kotlin layer
-#[cfg(target_os = "android")]
-pub fn set_android_vpn_fd(fd: i32) {
-    info!("Setting Android VPN fd to {}", fd);
-    ANDROID_VPN_FD.store(fd, Ordering::SeqCst);
-    courierust::courierust_net::outbound::network_changed();
-}
-
-/// Get the current Android VPN file descriptor
-#[cfg(target_os = "android")]
-pub fn get_android_vpn_fd() -> i32 {
-    ANDROID_VPN_FD.load(Ordering::SeqCst)
-}
-
-/// Clear the Android VPN file descriptor (called when VPN stops)
-#[cfg(target_os = "android")]
-pub fn clear_android_vpn_fd() {
-    info!("Clearing Android VPN fd");
-    if ANDROID_VPN_FD.swap(-1, Ordering::SeqCst) >= 0 {
-        courierust::courierust_net::outbound::network_changed();
-    }
-}
 
 /// Set the Android proxy mode
 /// mode: 0 = rule, 1 = global, 2 = direct
@@ -215,91 +194,6 @@ pub fn set_android_proxy_mode(mode: i32) {
 #[cfg(target_os = "android")]
 pub fn get_android_proxy_mode() -> i32 {
     ANDROID_PROXY_MODE.load(Ordering::SeqCst)
-}
-
-/// Explicit Network Extension packet tunnel descriptor on iOS or macOS.
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-pub static IOS_VPN_FD: AtomicI32 = AtomicI32::new(-1);
-
-/// Set the iOS VPN file descriptor from the Swift/Objective-C layer
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-pub fn set_ios_vpn_fd(fd: i32) {
-    info!("Setting iOS VPN fd to {}", fd);
-    IOS_VPN_FD.store(fd, Ordering::SeqCst);
-    courierust::courierust_net::outbound::network_changed();
-}
-
-/// Get the current iOS VPN file descriptor
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-pub fn get_ios_vpn_fd() -> i32 {
-    IOS_VPN_FD.load(Ordering::SeqCst)
-}
-
-/// Clear the iOS VPN file descriptor (called when VPN stops)
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-pub fn clear_ios_vpn_fd() {
-    info!("Clearing iOS VPN fd");
-    if IOS_VPN_FD.swap(-1, Ordering::SeqCst) >= 0 {
-        courierust::courierust_net::outbound::network_changed();
-    }
-}
-
-/// Global OHOS VPN file descriptor.
-///
-/// Set by the HarmonyOS `VpnExtensionAbility`: the extension creates the VPN
-/// connection, receives the tun fd from `vpnConnection.create()`, and hands it
-/// to the engine through this slot before starting the packet path.
-#[cfg(target_env = "ohos")]
-pub static OHOS_VPN_FD: AtomicI32 = AtomicI32::new(-1);
-
-/// Set the OHOS VPN file descriptor from the VpnExtensionAbility layer
-#[cfg(target_env = "ohos")]
-pub fn set_ohos_vpn_fd(fd: i32) {
-    info!("Setting OHOS VPN fd to {}", fd);
-    if fd < 0 {
-        clear_ohos_vpn_fd();
-        return;
-    }
-    if OHOS_VPN_FD.load(Ordering::SeqCst) >= 0 {
-        OHOS_PROCESS_PROTECTED.store(false, Ordering::SeqCst);
-    }
-    OHOS_VPN_FD.store(fd, Ordering::SeqCst);
-    courierust::courierust_net::outbound::network_changed();
-}
-
-/// Get the current OHOS VPN file descriptor
-#[cfg(target_env = "ohos")]
-pub fn get_ohos_vpn_fd() -> i32 {
-    OHOS_VPN_FD.load(Ordering::SeqCst)
-}
-
-/// Clear the OHOS VPN file descriptor (called when the VPN stops)
-#[cfg(target_env = "ohos")]
-pub fn clear_ohos_vpn_fd() {
-    info!("Clearing OHOS VPN fd");
-    let protected = OHOS_PROCESS_PROTECTED.swap(false, Ordering::SeqCst);
-    if OHOS_VPN_FD.swap(-1, Ordering::SeqCst) >= 0 || protected {
-        courierust::courierust_net::outbound::network_changed();
-    }
-}
-
-/// Whether the OHOS engine process was exempted from its own tunnel through
-/// `protectProcessNet` (API 22+) instead of per-fd `protect` callbacks.
-#[cfg(target_env = "ohos")]
-pub static OHOS_PROCESS_PROTECTED: AtomicBool = AtomicBool::new(false);
-
-/// Record that the whole process was exempted from the tunnel.
-#[cfg(target_env = "ohos")]
-pub fn set_ohos_process_protected(protected: bool) {
-    if OHOS_PROCESS_PROTECTED.swap(protected, Ordering::SeqCst) != protected {
-        courierust::courierust_net::outbound::network_changed();
-    }
-}
-
-/// Whether the process-level exemption is in force.
-#[cfg(target_env = "ohos")]
-pub fn is_ohos_process_protected() -> bool {
-    OHOS_PROCESS_PROTECTED.load(Ordering::SeqCst)
 }
 
 /// TUN device configuration
@@ -370,6 +264,8 @@ pub struct TunDevice {
     pub(crate) native: Option<fastun::Tun>,
     #[cfg(windows)]
     windows_session: Option<Arc<wintun_bindings::Session>>,
+    #[cfg(windows)]
+    windows_settings: Option<Box<super::windows_route::AdapterSettings>>,
     #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     host_descriptor: Option<VpnDescriptor>,
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -439,6 +335,8 @@ impl TunDevice {
             native: None,
             #[cfg(windows)]
             windows_session: None,
+            #[cfg(windows)]
+            windows_settings: None,
             #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
             host_descriptor: None,
             #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -499,6 +397,8 @@ impl TunDevice {
         };
 
         Ok(move |device: &mut Self| {
+            #[cfg(windows)]
+            device.restore_windows_settings()?;
             device.release_workers();
             device.running = Arc::new(AtomicBool::new(true));
             #[cfg(windows)]
@@ -530,10 +430,19 @@ impl TunDevice {
             let result = Err(NetStackError::TunError(
                 "No TUN backend on this platform".into(),
             ));
-            if result.is_err() {
+            if let Err(cause) = result {
+                #[cfg(windows)]
+                let cleanup = device.restore_windows_settings();
                 device.release_workers();
+                #[cfg(windows)]
+                if let Err(error) = cleanup {
+                    return Err(NetStackError::InterfaceError(format!(
+                        "{cause}, adapter cleanup failed: {error}"
+                    )));
+                }
+                return Err(cause);
             }
-            result
+            Ok(())
         })
     }
 
@@ -541,7 +450,6 @@ impl TunDevice {
     fn start_windows(&mut self) -> Result<()> {
         use crate::netstack::wintun_embed;
         use wintun_bindings::Adapter;
-        // 4 MiB per ring absorbs bursts without reserving the 64 MiB maximum.
         const RING_CAPACITY: u32 = 4 * 1024 * 1024;
 
         let dll_path = match wintun_embed::ensure_wintun_available() {
@@ -569,12 +477,21 @@ impl TunDevice {
             }
         };
 
-        let prefix_len = self.config.prefix_len();
-        self.configure_windows_adapter(prefix_len)?;
-
         let session = adapter
             .start_session(RING_CAPACITY)
             .map_err(|e| NetStackError::TunError(format!("Failed to start session: {}", e)))?;
+
+        // Acquire the exclusive session before touching a reusable adapter.
+        // Keep the adapter alive through rollback, including worker failures.
+        self.windows_session = Some(session.clone());
+        // SAFETY: WintunGetAdapterLUID initializes the full union.
+        let id = unsafe { adapter.get_luid().Value };
+        let settings = self
+            .windows_settings
+            .insert(Box::new(super::windows_route::AdapterSettings::new(id)));
+        settings
+            .configure(&self.config)
+            .map_err(NetStackError::InterfaceError)?;
 
         info!(
             "Wintun session started with ring capacity: {} bytes",
@@ -588,8 +505,6 @@ impl TunDevice {
         self.tx = Some(tx_to_tun);
         self.rx = Some(SendReceiver::new(rx_from_tun));
         self.shutdown = Some(shutdown.clone());
-        self.windows_session = Some(session.clone());
-
         let running = self.running.clone();
         let session_read = session.clone();
         let session_write = session.clone();
@@ -686,136 +601,17 @@ impl TunDevice {
     }
 
     #[cfg(windows)]
-    fn configure_windows_adapter(&self, prefix_len: u8) -> Result<()> {
-        use std::process::Command;
-
-        let name = crate::netstack::windows_route::sanitize_interface_name(&self.config.name)
-            .map_err(NetStackError::InvalidConfig)?;
-
-        let ip_str = self.config.address.to_string();
-        info!(
-            "Configuring adapter with IP: {}/{} and name {:?}",
-            ip_str, prefix_len, name
-        );
-
-        match Command::new("netsh")
-            .args([
-                "interface",
-                "ip",
-                "set",
-                "address",
-                &format!("name=\"{}\"", name),
-                "source=static",
-                &format!("addr={}", ip_str),
-                &format!("mask={}", self.config.netmask),
-                "gateway=none",
-            ])
-            .output()
-        {
-            Ok(output) if output.status.success() => {}
-            Ok(output) => {
-                return Err(NetStackError::InterfaceError(format!(
-                    "netsh could not set the adapter address: {} {}",
-                    String::from_utf8_lossy(&output.stdout).trim(),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
-            }
-            Err(error) => return Err(NetStackError::Io(error)),
+    fn restore_windows_settings(&mut self) -> Result<()> {
+        if let Some(settings) = &mut self.windows_settings {
+            settings.restore().map_err(NetStackError::InterfaceError)?;
+            self.windows_settings = None;
         }
-
-        let interface = format!("interface={name}");
-        let mtu = format!("mtu={}", self.config.mtu);
-        for family in ["ipv4", "ipv6"] {
-            let output = Command::new("netsh")
-                .args([
-                    "interface",
-                    family,
-                    "set",
-                    "subinterface",
-                    &interface,
-                    &mtu,
-                    "store=active",
-                ])
-                .output()
-                .map_err(NetStackError::Io)?;
-            if !output.status.success() {
-                return Err(NetStackError::InterfaceError(format!(
-                    "netsh could not set the {family} adapter MTU: {} {}",
-                    String::from_utf8_lossy(&output.stdout).trim(),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
-            }
-        }
-
-        let index = crate::netstack::windows_route::interface_index(name)
-            .map_err(NetStackError::InterfaceError)?;
-        if self.config.dns.is_empty() {
-            // On a reopened adapter remove only Corduit's old synthetic resolver.
-            let script = format!(
-                "$ErrorActionPreference='Stop'; $v4 = Get-DnsClientServerAddress -InterfaceIndex {index} -AddressFamily IPv4; if ($v4.ServerAddresses -contains '198.18.0.2') {{ netsh interface ipv4 delete dnsservers name={index} address=198.18.0.2 validate=no; exit $LASTEXITCODE }}"
-            );
-            let output = Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .output()
-                .map_err(NetStackError::Io)?;
-            if !output.status.success() {
-                return Err(NetStackError::InterfaceError(
-                    "Cannot clear stale TUN DNS".into(),
-                ));
-            }
-        }
-        for (i, dns) in self.config.dns.iter().enumerate() {
-            let mut args = vec![
-                "interface".to_string(),
-                "ip".to_string(),
-                if i == 0 { "set" } else { "add" }.to_string(),
-                "dns".to_string(),
-                format!("name=\"{}\"", name),
-            ];
-            if i == 0 {
-                args.push("source=static".to_string());
-            }
-            args.push(format!("addr={}", dns));
-            if i == 0 {
-                args.push("register=primary".to_string());
-                args.push("validate=no".to_string());
-            }
-            match Command::new("netsh").args(&args).output() {
-                Ok(output) if output.status.success() => {}
-                Ok(output) => {
-                    return Err(NetStackError::InterfaceError(format!(
-                        "netsh could not set DNS {dns}: {} {}",
-                        String::from_utf8_lossy(&output.stdout).trim(),
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    )));
-                }
-                Err(error) => return Err(NetStackError::Io(error)),
-            }
-        }
-
-        let _ = Command::new("powershell")
-            .args([
-                "-Command",
-                &format!(
-                    "Set-NetIPInterface -InterfaceIndex {index} -InterfaceMetric 1 -ErrorAction SilentlyContinue"
-                ),
-            ])
-            .output();
-
-        // Also set IPv4 interface metric via netsh for compatibility
-        let _ = Command::new("netsh")
-            .args([
-                "interface",
-                "ipv4",
-                "set",
-                "interface",
-                &format!("\"{}\"", name),
-                "metric=1",
-            ])
-            .output();
-
-        info!("TUN adapter configured");
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn windows_luid(&self) -> Option<u64> {
+        self.windows_settings.as_ref().map(|settings| settings.id)
     }
 
     #[cfg(any(
@@ -957,7 +753,6 @@ impl TunDevice {
                             if e.kind() == ErrorKind::InvalidInput
                                 && tun_reader.try_recv().is_ok() =>
                         {
-                            // A packet that cannot be decoded remains at the head of the batch.
                             debug!("Discarding invalid TUN receive batch: {e}");
                         }
                         Err(e) => {
@@ -980,7 +775,6 @@ impl TunDevice {
             .spawn(move || {
                 let mut batch = Vec::with_capacity(BATCH_SIZE);
                 while !shutdown.is_cancelled() {
-                    // Finish the previous batch before removing packets from the queue.
                     match tun_writer.blocking_writable() {
                         Ok(()) => {}
                         Err(error)
@@ -1180,7 +974,11 @@ impl TunDevice {
 
     pub fn stop(&mut self) -> Result<()> {
         info!("Stopping TUN device: {}", self.config.name);
+        #[cfg(windows)]
+        let restored = self.restore_windows_settings();
         self.release_workers();
+        #[cfg(windows)]
+        restored?;
         info!("TUN device {} stopped", self.config.name);
         Ok(())
     }
@@ -1192,8 +990,11 @@ impl TunDevice {
         }
 
         #[cfg(windows)]
-        if let Some(session) = self.windows_session.take() {
+        if let Some(session) = &self.windows_session {
             let _ = session.shutdown();
+            if self.windows_settings.is_none() {
+                self.windows_session = None;
+            }
         }
 
         #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -1266,6 +1067,10 @@ impl Drop for TunDevice {
             warn!("TUN device dropped while still running");
         }
 
+        #[cfg(windows)]
+        if let Err(error) = self.restore_windows_settings() {
+            error!(%error, "TUN adapter cleanup failed");
+        }
         self.release_workers();
     }
 }

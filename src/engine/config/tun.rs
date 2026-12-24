@@ -97,7 +97,7 @@ impl TunSettings {
             ));
         }
         self.exclusions()?;
-        crate::netstack::solidtcp::dns::validate_interception(&self.dns_mode, &self.dns_hijack)
+        crate::tun_config::validate_interception(&self.dns_mode, &self.dns_hijack)
             .map_err(|_| Error::config("invalid tun.dns-mode or tun.dns-hijack"))
     }
 

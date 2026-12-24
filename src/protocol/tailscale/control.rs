@@ -9,6 +9,7 @@ use super::h2::{H2Client, H2Event};
 use super::key::{self, CAPABILITY_VERSION};
 use super::map::MapFrameDecoder;
 use super::noise::{self, ClientHandshake};
+use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
 use crate::protocol::ProtocolError;
 use crate::protocol::tls::{ClientConfig, TlsConnector};
@@ -152,11 +153,23 @@ fn connect_stream(
     endpoint: &ControlEndpoint,
     extra_roots: &[Vec<u8>],
     timeout: Duration,
+    cancel: Option<&CancellationToken>,
 ) -> Result<BoxStream, ProtocolError> {
     let tcp = crate::common::socket::connect_host(&endpoint.host, endpoint.port, timeout)
         .map_err(|e| ProtocolError::Network(format!("Tailscale control connect: {e}")))?;
-    tcp.set_nodelay(true).ok();
-    if is_https(endpoint) {
+    if let Some(cancel) = cancel {
+        // Mesh sessions use one token per registration, covering at most the
+        // key fetch and this control socket, including TLS and Noise setup.
+        let interrupt = tcp
+            .try_clone()
+            .map_err(|e| ProtocolError::Network(e.to_string()))?;
+        cancel.on_cancel(move || {
+            let _ = interrupt.shutdown(std::net::Shutdown::Both);
+        });
+    }
+    crate::common::socket::configure(&tcp, Some(timeout), Some(timeout))
+        .map_err(|e| ProtocolError::Network(format!("Tailscale control socket: {e}")))?;
+    let stream: BoxStream = if is_https(endpoint) {
         let connector = TlsConnector::new(ClientConfig {
             server_name: Some(endpoint.host.clone()),
             alpn: vec!["http/1.1".into()],
@@ -167,10 +180,16 @@ fn connect_stream(
         connector
             .connect_capture(tcp, &endpoint.host, extra_roots)
             .map(|(stream, _)| stream)
-            .map_err(|e| ProtocolError::Tls(format!("Tailscale control TLS: {e}")))
+            .map_err(|e| ProtocolError::Tls(format!("Tailscale control TLS: {e}")))?
     } else {
-        Ok(Box::new(tcp))
+        Box::new(tcp)
+    };
+    if cancel.is_some() {
+        stream
+            .set_read_timeout(Some(timeout.min(noise::CANCEL_POLL)))
+            .map_err(|e| ProtocolError::Network(format!("Tailscale HTTP timeout: {e}")))?;
     }
+    Ok(stream)
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -180,17 +199,29 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
+fn check_http_read(
+    deadline: Instant,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), ProtocolError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ProtocolError::Network("Tailscale control cancelled".into()));
+    }
+    if Instant::now() >= deadline {
+        return Err(ProtocolError::Timeout);
+    }
+    Ok(())
+}
+
 fn read_http_head(
     stream: &mut dyn Read,
     deadline: Instant,
     limit: usize,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(u16, Vec<(String, String)>), ProtocolError> {
     let mut head = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     loop {
-        if Instant::now() >= deadline {
-            return Err(ProtocolError::Timeout);
-        }
+        check_http_read(deadline, cancel)?;
         match stream.read(&mut byte) {
             Ok(0) => {
                 return Err(ProtocolError::Network(
@@ -254,6 +285,7 @@ fn read_http_body(
     headers: &[(String, String)],
     deadline: Instant,
     limit: usize,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Vec<u8>, ProtocolError> {
     let mut body = Vec::new();
     let content_length =
@@ -267,9 +299,7 @@ fn read_http_body(
         body.resize(len, 0);
         let mut offset = 0;
         while offset < len {
-            if Instant::now() >= deadline {
-                return Err(ProtocolError::Timeout);
-            }
+            check_http_read(deadline, cancel)?;
             match stream.read(&mut body[offset..]) {
                 Ok(0) => {
                     return Err(ProtocolError::Network(
@@ -299,9 +329,7 @@ fn read_http_body(
     // No Content-Length: read until the peer closes (Connection: close).
     let mut chunk = [0u8; 4096];
     loop {
-        if Instant::now() >= deadline {
-            return Err(ProtocolError::Timeout);
-        }
+        check_http_read(deadline, cancel)?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -340,6 +368,7 @@ fn http_get(
     path: &str,
     extra_roots: &[Vec<u8>],
     deadline: Instant,
+    cancel: Option<&CancellationToken>,
 ) -> Result<HttpResponse, ProtocolError> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
@@ -349,6 +378,7 @@ fn http_get(
         endpoint,
         extra_roots,
         remaining.min(Duration::from_secs(10)),
+        cancel,
     )?;
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: corduit/{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
@@ -359,8 +389,8 @@ fn http_get(
         .write_all(request.as_bytes())
         .and_then(|()| stream.flush())
         .map_err(|e| ProtocolError::Network(format!("Tailscale control key request: {e}")))?;
-    let (status, headers) = read_http_head(&mut *stream, deadline, 64 * 1024)?;
-    let body = read_http_body(&mut *stream, &headers, deadline, 64 * 1024)?;
+    let (status, headers) = read_http_head(&mut *stream, deadline, 64 * 1024, cancel)?;
+    let body = read_http_body(&mut *stream, &headers, deadline, 64 * 1024, cancel)?;
     Ok((status, headers, body))
 }
 
@@ -370,8 +400,17 @@ pub fn fetch_server_public_key(
     extra_roots: &[Vec<u8>],
     deadline: Instant,
 ) -> Result<[u8; 32], ProtocolError> {
+    fetch_key_with_cancel(endpoint, extra_roots, deadline, None)
+}
+
+pub(crate) fn fetch_key_with_cancel(
+    endpoint: &ControlEndpoint,
+    extra_roots: &[Vec<u8>],
+    deadline: Instant,
+    cancel: Option<&CancellationToken>,
+) -> Result<[u8; 32], ProtocolError> {
     let path = endpoint.path(&format!("/key?v={CAPABILITY_VERSION}"));
-    let (status, _, body) = http_get(endpoint, &path, extra_roots, deadline)?;
+    let (status, _, body) = http_get(endpoint, &path, extra_roots, deadline, cancel)?;
     if status != 200 {
         return Err(ProtocolError::Network(format!(
             "Tailscale control key endpoint returned HTTP {status}"
@@ -422,6 +461,24 @@ impl ControlConnection {
         extra_roots: &[Vec<u8>],
         deadline: Instant,
     ) -> Result<Self, ProtocolError> {
+        Self::open_with_cancel(
+            endpoint,
+            machine_private,
+            control_public,
+            extra_roots,
+            deadline,
+            None,
+        )
+    }
+
+    pub(crate) fn open_with_cancel(
+        endpoint: &ControlEndpoint,
+        machine_private: &[u8; 32],
+        control_public: &[u8; 32],
+        extra_roots: &[Vec<u8>],
+        deadline: Instant,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Self, ProtocolError> {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
@@ -432,6 +489,7 @@ impl ControlConnection {
             endpoint,
             extra_roots,
             remaining.min(Duration::from_secs(10)),
+            cancel,
         )?;
         let init_b64 = courierust::courierust_crypto::base64::encode(&init);
         let request = format!(
@@ -444,7 +502,7 @@ impl ControlConnection {
             .write_all(request.as_bytes())
             .and_then(|()| stream.flush())
             .map_err(|e| ProtocolError::Network(format!("Tailscale control upgrade: {e}")))?;
-        let (status, headers) = read_http_head(&mut *stream, deadline, 64 * 1024)?;
+        let (status, headers) = read_http_head(&mut *stream, deadline, 64 * 1024, cancel)?;
         if status != 101 {
             return Err(ProtocolError::Network(format!(
                 "Tailscale control upgrade rejected with HTTP {status}"
@@ -456,7 +514,7 @@ impl ControlConnection {
                 "Tailscale control upgraded to unexpected protocol '{upgraded}'"
             )));
         }
-        let noise_conn = handshake.complete(stream)?;
+        let noise_conn = handshake.complete_until(stream, deadline, cancel)?;
         let (reader, writer) = noise_conn.into_halves();
         let h2 = H2Client::new(reader, writer, &endpoint.scheme)?;
         Ok(Self {

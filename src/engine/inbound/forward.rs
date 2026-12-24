@@ -27,7 +27,7 @@ use courierust::courierust_body::Body;
 use courierust::courierust_http::{
     HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Version,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -64,6 +64,7 @@ const HOP_BY_HOP: &[&str] = &[
     "transfer-encoding",
     "upgrade",
     "proxy-authorization",
+    "proxy-authenticate",
 ];
 
 /// Serialize and send one HTTP/1.1 request over a raw relay stream.
@@ -92,6 +93,17 @@ pub(crate) fn send_request<W: Write>(
     Ok(())
 }
 
+pub(super) fn connection_tokens(headers: &HeaderMap) -> HashSet<String> {
+    headers
+        .get_all("connection")
+        .flat_map(|value| value.as_bytes().split(|b| *b == b','))
+        .filter_map(|token| std::str::from_utf8(token).ok())
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 /// Build the raw request head (request line + filtered headers + explicit
 /// `Content-Length` when a body is present). No body bytes are included.
 pub(crate) fn build_request_head(
@@ -104,15 +116,7 @@ pub(crate) fn build_request_head(
 ) -> Vec<u8> {
     // Header names named by the client's `Connection` header are also
     // hop-by-hop and must be stripped.
-    let mut connection_named: Vec<String> = Vec::new();
-    if let Some(value) = headers.get("connection").and_then(|v| v.to_str().ok()) {
-        for token in value.split(',') {
-            let token = token.trim();
-            if !token.is_empty() {
-                connection_named.push(token.to_ascii_lowercase());
-            }
-        }
-    }
+    let connection_named = connection_tokens(headers);
 
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(method.as_str().as_bytes());
@@ -175,15 +179,7 @@ pub(crate) fn build_streaming_request_head(
     port: u16,
     framing: StreamRequestFraming,
 ) -> Vec<u8> {
-    let mut connection_named: Vec<String> = Vec::new();
-    if let Some(value) = headers.get("connection").and_then(|v| v.to_str().ok()) {
-        for token in value.split(',') {
-            let token = token.trim();
-            if !token.is_empty() {
-                connection_named.push(token.to_ascii_lowercase());
-            }
-        }
-    }
+    let connection_named = connection_tokens(headers);
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(method.as_str().as_bytes());
     out.push(b' ');
@@ -194,6 +190,7 @@ pub(crate) fn build_streaming_request_head(
         if HOP_BY_HOP.contains(&lower.as_str())
             || connection_named.contains(&lower)
             || lower == "host"
+            || lower == "expect"
             || lower == "content-length"
             || lower == "transfer-encoding"
         {
@@ -272,9 +269,13 @@ pub(crate) fn read_http_response<R: Read>(read: &mut R, is_head: bool) -> Result
     // Re-frame for the client: drop framing/hop-by-hop headers; the inbound
     // emits its own Content-Length based on the buffered body.
     let mut resp_headers = HeaderMap::new();
+    let connection_named = connection_tokens(&headers);
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) || lower == "content-length" {
+        if HOP_BY_HOP.contains(&lower.as_str())
+            || connection_named.contains(&lower)
+            || lower == "content-length"
+        {
             continue;
         }
         resp_headers.append(name.clone(), value.clone());
@@ -379,11 +380,10 @@ fn parse_head(head: &[u8]) -> Result<(StatusCode, HeaderMap, bool, Option<u64>)>
             .ok_or_else(|| Error::network("Malformed response header line"))?;
         let (name, value) = (&line[..colon], &line[colon + 1..]);
         let name = std::str::from_utf8(name)
-            .map_err(|_| Error::network("Malformed response header name"))?
-            .trim();
+            .map_err(|_| Error::network("Malformed response header name"))?;
         let value = std::str::from_utf8(value)
             .map_err(|_| Error::network("Malformed response header value"))?
-            .trim();
+            .trim_matches([' ', '\t']);
         if name.is_empty() {
             return Err(Error::network("Malformed response header name"));
         }
@@ -394,18 +394,16 @@ fn parse_head(head: &[u8]) -> Result<(StatusCode, HeaderMap, bool, Option<u64>)>
 
         match name.to_ascii_lowercase().as_str() {
             "transfer-encoding" => {
-                // Multiple TE values are not expected from a well-behaved
-                // origin; the only encoding we support is chunked.
-                let has_chunked = value
-                    .split(',')
-                    .any(|t| t.trim().eq_ignore_ascii_case("chunked"));
-                if has_chunked {
-                    chunked = true;
+                if chunked || !value.eq_ignore_ascii_case("chunked") {
+                    return Err(Error::network("Unsupported or repeated transfer coding"));
                 }
+                chunked = true;
             }
             "content-length" => {
+                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::network("Malformed Content-Length"));
+                }
                 let len = value
-                    .trim()
                     .parse::<u64>()
                     .map_err(|_| Error::network("Malformed Content-Length"))?;
                 if let Some(existing) = content_length {
@@ -433,12 +431,20 @@ fn parse_head(head: &[u8]) -> Result<(StatusCode, HeaderMap, bool, Option<u64>)>
 /// Parse an HTTP status line (`HTTP/1.x <code> <reason>`).
 fn parse_status(line: &[u8]) -> Result<StatusCode> {
     let mut parts = line.splitn(3, |b| *b == b' ');
-    let _version = parts
+    let version = parts
         .next()
         .ok_or_else(|| Error::network("Missing version"))?;
     let code = parts
         .next()
         .ok_or_else(|| Error::network("Missing status code"))?;
+    if !matches!(version, b"HTTP/1.0" | b"HTTP/1.1")
+        || code.len() != 3
+        || !matches!(code[0], b'1'..=b'5')
+        || !code.iter().all(u8::is_ascii_digit)
+        || line.contains(&b'\r')
+    {
+        return Err(Error::network("Invalid HTTP status line"));
+    }
     let code = std::str::from_utf8(code)
         .map_err(|_| Error::network("Invalid status code"))?
         .parse::<u16>()
@@ -926,6 +932,30 @@ impl Drop for MemDuplex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_status_and_transfer_codings_before_forwarding() {
+        for head in [
+            "HTTP/2 200 OK",
+            "HTTP/1.1 +20 OK",
+            "HTTP/1.1 200 OK\r\nContent-Length: +1",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: deflate\r\nContent-Length: 0",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+            "HTTP/1.1 200 OK\r\nContent-Length : 0",
+        ] {
+            assert!(parse_head(head.as_bytes()).is_err(), "{head}");
+        }
+        assert!(
+            parse_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked")
+                .unwrap()
+                .2
+        );
+        let mut wire = &b"HTTP/1.1 200 OK\r\nConnection: x\r\nConnection: Y, close\r\nx: a\r\ny: b\r\nContent-Length: 0\r\n\r\n"[..];
+        let reply = read_http_response(&mut wire, false).unwrap();
+        assert!(!reply.headers.contains_key("x"));
+        assert!(!reply.headers.contains_key("y"));
+    }
 
     #[test]
     fn writer_wakes_after_drain_and_drop_delivers_eof() {

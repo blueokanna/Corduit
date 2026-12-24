@@ -820,13 +820,8 @@ impl ShadowTlsOutbound {
     /// Dial the server and run the camouflage handshake, leaving the socket in
     /// the frame phase.
     fn open(&self, timeout: Duration) -> Result<ShadowTlsStream> {
-        let sock =
-            connect_host(&self.settings.server, self.settings.port, timeout).map_err(|e| {
-                Error::network(format!(
-                    "Failed to connect to ShadowTLS server {}:{}: {e}",
-                    self.settings.server, self.settings.port
-                ))
-            })?;
+        let sock = connect_host(&self.settings.server, self.settings.port, timeout)
+            .map_err(|e| Error::network_io("Failed to connect to ShadowTLS server", e))?;
         sock.set_read_timeout(Some(timeout))
             .map_err(|e| Error::network(format!("set read timeout: {e}")))?;
         sock.set_write_timeout(Some(timeout))
@@ -911,11 +906,8 @@ pub(crate) fn open_client_stream(
     sni: &str,
     timeout: Duration,
 ) -> Result<BoxStream> {
-    let sock = connect_host(server, port, timeout).map_err(|e| {
-        Error::network(format!(
-            "Failed to connect to the ShadowTLS server {server}:{port}: {e}"
-        ))
-    })?;
+    let sock = connect_host(server, port, timeout)
+        .map_err(|e| Error::network_io("Failed to connect to ShadowTLS server", e))?;
     sock.set_read_timeout(Some(timeout))
         .map_err(|e| Error::network(format!("set read timeout: {e}")))?;
     sock.set_write_timeout(Some(timeout))

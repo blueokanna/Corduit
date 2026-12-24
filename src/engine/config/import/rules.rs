@@ -1,8 +1,6 @@
 use super::*;
-use crate::engine::ruleset::{Transport, compile_regex, parse_port_ranges};
 use RuleType::*;
-
-const MAX_DEPTH: usize = 8;
+use rule_compiler::{MAX_RULE_DEPTH, PredicateValidator};
 
 /// Lower a terminal routing action once, before compiling the normal rule
 /// indexes. Parsing the predicate separately keeps its target unambiguous.
@@ -52,8 +50,7 @@ pub(super) fn action(value: Value, path: &str, aliases: &Map) -> Result<RuleConf
 /// Parse one Clash routing rule. Profile import additionally checks target and provider names.
 pub fn parse_clash_rule(line: &str) -> Result<RuleConfig> {
     let rule = parse(line, "rule", &Map::new())?;
-    validate(&rule, "rule", 0, None)?;
-    crate::engine::routing::Router::validate_predicates(std::slice::from_ref(&rule))?;
+    validate(&rule, "rule", 0, None, &mut PredicateValidator::default())?;
     Ok(rule)
 }
 
@@ -64,7 +61,7 @@ pub(super) fn native(value: Value, path: &str) -> Result<RuleConfig> {
 }
 
 pub(super) fn geosite_providers(root: &mut Map, providers: &[RuleProviderConfig]) -> Result<Map> {
-    use crate::engine::rule_provider::RuleProviderBehavior;
+    use crate::engine::config::subscriptions::RuleProviderBehavior;
     let key = "geosite-providers";
     let Some(value) = root.remove(key) else {
         return Ok(Map::new());
@@ -93,19 +90,65 @@ pub(super) fn geosite_providers(root: &mut Map, providers: &[RuleProviderConfig]
 }
 
 pub(super) fn parse(line: &str, path: &str, aliases: &Map) -> Result<RuleConfig> {
+    // IP predicates have a single, comma-free payload. Split from the left
+    // so an outbound named `src` or `no-resolve` is still unambiguous.
+    if let Some((kind, rest)) = line.split_once(',')
+        && RuleType::parse(&kind.trim().to_ascii_lowercase()).is_some_and(ip_predicate)
+    {
+        let mut fields = rest.split(',');
+        let payload = fields.next().unwrap();
+        let target = fields
+            .next()
+            .ok_or_else(|| invalid(path, "missing rule target"))?;
+        let mut rule = condition(
+            &line[..kind.len() + 1 + payload.len()],
+            target.trim(),
+            path,
+            0,
+            aliases,
+        )?;
+        apply_modifiers(&mut rule, fields, path)?;
+        return Ok(rule);
+    }
     let (body, last) = line
         .rsplit_once(',')
         .ok_or_else(|| invalid(path, "missing rule target"))?;
-    let no_resolve = last.trim().eq_ignore_ascii_case("no-resolve");
-    let (body, target) = if no_resolve {
-        body.rsplit_once(',')
-            .ok_or_else(|| invalid(path, "missing rule target"))?
+    condition(body.trim(), last.trim(), path, 0, aliases)
+}
+
+fn ip_predicate(kind: RuleType) -> bool {
+    matches!(kind, IpCidr | IpSuffix | IpAsn | Geoip | RuleSet)
+}
+
+fn apply_modifiers<'a>(
+    rule: &mut RuleConfig,
+    fields: impl Iterator<Item = &'a str>,
+    path: &str,
+) -> Result<()> {
+    let (mut src, mut no_resolve) = (false, false);
+    for field in fields.map(str::trim) {
+        if !src && field.eq_ignore_ascii_case("src") {
+            src = true;
+        } else if !no_resolve && field.eq_ignore_ascii_case("no-resolve") {
+            no_resolve = true;
+        } else {
+            return Err(invalid(path, "unsupported or repeated rule modifier"));
+        }
+    }
+    if src {
+        rule.rule_type = match rule.rule_type {
+            IpCidr => SrcIpCidr,
+            IpSuffix => SrcIpSuffix,
+            IpAsn => SrcIpAsn,
+            Geoip => SrcGeoip,
+            RuleSet => SrcRuleSet,
+            _ => return Err(invalid(path, "src requires a destination IP rule")),
+        };
     } else {
-        (body, last)
-    };
-    let mut rule = condition(body.trim(), target.trim(), path, 0, aliases)?;
-    rule.no_resolve = no_resolve;
-    Ok(rule)
+        // Source addresses never trigger DNS, regardless of modifier order.
+        rule.no_resolve = no_resolve;
+    }
+    Ok(())
 }
 
 // Regex escapes and character classes can contain a logical rule delimiter.
@@ -127,7 +170,7 @@ fn delimiters(input: &str) -> impl Iterator<Item = (usize, char)> + '_ {
 }
 
 fn extra_fields(value: &str, kind: RuleType) -> bool {
-    if kind != DomainRegex {
+    if !matches!(kind, DomainRegex | ProcessNameRegex | ProcessPathRegex) {
         return value.contains(',');
     }
     let mut lower = None;
@@ -160,7 +203,7 @@ fn condition(
     depth: usize,
     aliases: &Map,
 ) -> Result<RuleConfig> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_RULE_DEPTH {
         return Err(invalid(path, "rule nesting exceeds 8 levels"));
     }
     let (kind, payload) = body
@@ -181,6 +224,19 @@ fn condition(
     match (rule_type, payload) {
         (Match, None) => {}
         (Match, Some(_)) | (_, None) => return Err(invalid(path, "wrong number of rule fields")),
+        (SubRule, Some(group)) => {
+            if depth != 0 {
+                return Err(invalid(path, "SUB-RULE cannot be a logical operand"));
+            }
+            let guard = group
+                .strip_prefix('(')
+                .and_then(|g| g.strip_suffix(')'))
+                .ok_or_else(|| invalid(path, "SUB-RULE requires a parenthesized guard"))?;
+            let child = condition(guard.trim(), target, path, depth + 1, aliases)?;
+            rule.rules.push(
+                nextjson::to_value(&child).map_err(|_| invalid(path, "invalid SUB-RULE guard"))?,
+            );
+        }
         (And | Or | Not, Some(group)) => {
             let malformed = || invalid(path, "malformed logical rule");
             let mut rest = group
@@ -221,6 +277,15 @@ fn condition(
             }
         }
         (_, Some(value)) => {
+            let value = if depth > 0
+                && ip_predicate(rule_type)
+                && let Some((value, modifiers)) = value.split_once(',')
+            {
+                apply_modifiers(&mut rule, modifiers.split(','), path)?;
+                value.trim()
+            } else {
+                value
+            };
             if extra_fields(value, rule_type) {
                 return Err(invalid(path, "unexpected rule fields or modifier"));
             }
@@ -242,19 +307,24 @@ fn condition(
     Ok(rule)
 }
 
-type References<'a> = (&'a HashSet<&'a str>, &'a HashSet<&'a str>);
+type References<'a> = (
+    &'a HashSet<&'a str>,
+    &'a std::collections::HashMap<&'a str, subscriptions::RuleProviderBehavior>,
+);
 
 pub(super) fn validate(
     rule: &RuleConfig,
     path: &str,
     depth: usize,
     refs: Option<References<'_>>,
+    predicates: &mut PredicateValidator,
 ) -> Result<()> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_RULE_DEPTH {
         return Err(invalid(path, "rule nesting exceeds 8 levels"));
     }
     if rule.outbound.trim().is_empty()
-        || refs.is_some_and(|(tags, _)| !tags.contains(rule.outbound.as_str()))
+        || (rule.rule_type != SubRule
+            && refs.is_some_and(|(tags, _)| !tags.contains(rule.outbound.as_str())))
     {
         return Err(invalid(
             &format!("{path}.outbound"),
@@ -263,17 +333,32 @@ pub(super) fn validate(
     }
     let value = rule.payload.as_str();
     let ty = rule.rule_type;
-    if rule.no_resolve && !matches!(ty, IpCidr | Geoip | RuleSet) {
+    if rule.no_resolve && !matches!(ty, IpCidr | IpSuffix | IpAsn | Geoip | RuleSet) {
         return Err(invalid(path, "no-resolve is unsupported for this rule"));
     }
-    if matches!(ty, And | Or | Not) {
-        if !value.is_empty() || rule.rules.is_empty() || (ty == Not && rule.rules.len() != 1) {
+    if matches!(ty, And | Or | Not | SubRule) {
+        if !value.is_empty()
+            || rule.rules.is_empty()
+            || (matches!(ty, Not | SubRule) && rule.rules.len() != 1)
+            || (ty == SubRule && depth != 0)
+        {
             return Err(invalid(path, "invalid logical rule arity or payload"));
         }
         for (i, child) in rule.rules.iter().enumerate() {
             let nested = format!("{path}.rules[{i}]");
             let child = strict::<RuleConfig>(object(child.clone(), &nested)?, &nested)?;
-            validate(&child, &nested, depth + 1, refs)?;
+            if ty == SubRule {
+                let target = HashSet::from([rule.outbound.as_str()]);
+                validate(
+                    &child,
+                    &nested,
+                    depth + 1,
+                    refs.map(|(_, sets)| (&target, sets)),
+                    predicates,
+                )?;
+            } else {
+                validate(&child, &nested, depth + 1, refs, predicates)?;
+            }
         }
         return Ok(());
     }
@@ -283,23 +368,22 @@ pub(super) fn validate(
     let valid = match ty {
         Match => value.is_empty(),
         _ if value.trim().is_empty() => false,
-        DomainRegex => compile_regex(value).is_ok(),
-        IpCidr | SrcIpCidr => value.parse::<ipnet::IpNet>().is_ok(),
-        SrcPort | DstPort | InPort => {
-            !value.contains([':', '/'])
-                && !value.split(',').any(|s| s.trim().is_empty())
-                && parse_port_ranges([value]).is_ok()
+        IpCidr | SrcIpCidr | IpSuffix | SrcIpSuffix | ProxyMode => value.trim() == value,
+        RuleSet => refs.is_none_or(|(_, sets)| sets.contains_key(value)),
+        SrcRuleSet => refs.is_none_or(|(_, sets)| {
+            sets.get(value) == Some(&subscriptions::RuleProviderBehavior::IpCidr)
+        }),
+        Geosite | Geoip | SrcGeoip => {
+            !value.contains(['@', '!']) && !value.contains(char::is_whitespace)
         }
-        Network => Transport::parse(value).is_some(),
-        ProxyMode => Mode::parse(value).is_some(),
-        RuleSet => refs.is_none_or(|(_, sets)| sets.contains(value)),
-        Geosite | Geoip => !value.contains(['@', '!']) && !value.contains(char::is_whitespace),
         _ => true,
     };
-    if !valid {
+    if !valid || predicates.validate(rule).is_err() {
         return Err(invalid(
             &format!("{path}.payload"),
-            if ty == RuleSet {
+            if ty == SrcRuleSet {
+                "expected an ipcidr rule provider"
+            } else if ty == RuleSet {
                 "unknown rule provider"
             } else {
                 "invalid rule payload"

@@ -35,12 +35,16 @@
 //! streams and datagrams on the same connection. Congestion uses NewReno.
 
 use super::h3;
-use super::quic_relay::{Fragments, Replies, remaining};
+#[cfg(test)]
+use super::quic_relay::Fragments;
+use super::quic_relay::{
+    Associations, ControlReader, Packet, UdpRelay, remaining, skip_field, validate_udp,
+};
+use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
-use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
-use crate::engine::outbound::{OutboundProxy, TargetAddr};
+use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::engine::tls::yaml_value_to_string;
 use crate::protocol::quic::{
     ClientConfig as QuicClientConfig, ClientConnection, PacketObfs, QuicClient, QuicRecvStream,
@@ -48,6 +52,7 @@ use crate::protocol::quic::{
 };
 use bytes::Buf;
 use parking_lot::{Mutex, RwLock};
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,6 +66,20 @@ const H3_FRAME_HEADERS: u64 = 0x01;
 const MAX_DATAGRAM_PAYLOAD: usize = 1100;
 /// Cap for auth / TCP response strings.
 const MAX_RESPONSE_STRING: usize = 4096;
+
+/// Only the final authentication response can negotiate UDP support.
+fn auth_response(block: &[u8]) -> Result<Option<bool>> {
+    let fields = h3::decode_fields(block)?;
+    match h3::response_status(&fields)? {
+        100..=199 => Ok(None),
+        233 => Ok(Some(fields.iter().any(|(name, value)| {
+            name == "hysteria-udp" && value.eq_ignore_ascii_case(b"true")
+        }))),
+        _ => Err(Error::auth(
+            "Hysteria2 authentication rejected (expected status 233)",
+        )),
+    }
+}
 
 /// Obfuscation configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -112,28 +131,30 @@ impl Default for Hysteria2Config {
 /// A live, authenticated Hysteria2 session over one QUIC connection.
 pub struct Hysteria2Connection {
     connection: Arc<ClientConnection>,
+    network: u64,
     password: String,
     control_streams: Mutex<Option<Vec<QuicSendStream>>>,
     down_mbps: Option<u32>,
-    /// Fragmented UDP reassembly state (keyed by session id + packet id).
-    assembler: Mutex<Fragments>,
-    replies: Replies,
+    associations: Associations,
+    next_fragmented_packet: std::sync::atomic::AtomicU16,
     udp_enabled: RwLock<bool>,
 }
 
 impl Hysteria2Connection {
-    pub fn new(
+    fn new(
         connection: Arc<ClientConnection>,
+        network: u64,
         password: String,
         down_mbps: Option<u32>,
     ) -> Self {
         Self {
             connection,
+            network,
             password,
             control_streams: Mutex::new(None),
             down_mbps,
-            assembler: Mutex::new(Fragments::default()),
-            replies: Replies::default(),
+            associations: Associations::default(),
+            next_fragmented_packet: crate::engine::random::u16().into(),
             udp_enabled: RwLock::new(false),
         }
     }
@@ -181,23 +202,14 @@ impl Hysteria2Connection {
             .map_err(|e| Error::network(format!("Failed to send auth request: {e}")))?;
 
         // All control streams and response frames share the same deadline.
+        let mut reader = ControlReader(&mut recv, deadline);
         loop {
-            let (frame_type, payload) = read_h3_frame(&mut recv, 16384, deadline)
-                .map_err(|e| Error::network(format!("Failed to read auth response: {e}")))?;
+            let (frame_type, payload) = read_h3_frame(&mut reader, 16384)?;
             if frame_type == H3_FRAME_HEADERS {
-                let fields = h3::decode_fields(&payload)?;
-                if !fields
-                    .first()
-                    .is_some_and(|(name, value)| name == ":status" && value == b"233")
-                    || fields.iter().skip(1).any(|(name, _)| name.starts_with(':'))
-                {
-                    return Err(Error::protocol(
-                        "Hysteria2 authentication rejected (expected status 233)",
-                    ));
-                }
-                *self.udp_enabled.write() = fields.iter().any(|(name, value)| {
-                    name == "hysteria-udp" && value.eq_ignore_ascii_case(b"true")
-                });
+                let Some(enabled) = auth_response(&payload)? else {
+                    continue;
+                };
+                *self.udp_enabled.write() = enabled;
                 break;
             }
             if matches!(frame_type, 0 | 3 | 4 | 5 | 7 | 13) {
@@ -235,21 +247,68 @@ impl Hysteria2Connection {
         send.send_control(&msg, end)
             .map_err(|e| Error::network(format!("Failed to send TCP request: {e}")))?;
 
-        let status = read_tcp_response(&mut recv, end).inspect_err(|_| {
+        read_tcp_response(&mut ControlReader(&mut recv, end)).inspect_err(|_| {
             let _ = send.finish();
         })?;
-        if status != 0 {
-            let _ = send.finish();
-            return Err(Error::protocol(format!(
-                "Hysteria2 TCP connect failed (status {status})"
-            )));
-        }
 
         debug!("Hysteria2 TCP stream opened for target: {target}");
         Ok((send, recv))
     }
 
-    /// Send one UDP payload as (possibly fragmented) QUIC datagrams.
+    pub fn is_closed(&self) -> bool {
+        self.network != courierust::courierust_net::outbound::generation()
+            || self.connection.is_closed()
+    }
+
+    pub fn close(&self) {
+        self.connection.close();
+    }
+}
+
+impl UdpRelay for Hysteria2Connection {
+    type Reader = ();
+
+    fn associations(&self) -> &Associations {
+        &self.associations
+    }
+
+    fn wait_input(&self, timeout: Duration) {
+        self.connection.input_ready().wait(timeout);
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.is_closed()
+    }
+
+    fn open_udp(
+        &self,
+        _: &TargetAddr,
+        _: Instant,
+    ) -> Result<(u32, Option<(QuicSendStream, QuicRecvStream)>)> {
+        if !*self.udp_enabled.read() || !self.connection.supports_datagrams() {
+            return Err(Error::protocol("Hysteria2 server did not negotiate UDP"));
+        }
+        Ok((self.associations.allocate_id(u32::MAX)?, None))
+    }
+
+    fn poll(&self, _: &mut ()) -> Result<Option<Vec<u8>>> {
+        self.connection
+            .try_datagram()
+            .map_err(|e| Error::network(format!("Hysteria2 UDP receive: {e}")))
+    }
+
+    fn parse(&self, frame: &[u8]) -> Result<Packet> {
+        let (assoc_id, packet_id, frag_id, frag_total, target, payload) = parse_udp_message(frame)?;
+        Ok(Packet {
+            assoc_id,
+            packet_id,
+            frag_id,
+            frag_total,
+            target: Some(target),
+            payload,
+        })
+    }
+
     fn send_udp_until(
         &self,
         session_id: u32,
@@ -257,10 +316,7 @@ impl Hysteria2Connection {
         data: &[u8],
         end: Instant,
     ) -> Result<()> {
-        self.authenticate_until(end)?;
-        if !*self.udp_enabled.read() {
-            return Err(Error::protocol("Hysteria2 server disabled UDP"));
-        }
+        remaining(end)?;
 
         let addr = encode_address(target);
         let header_len = 4 + 2 + 1 + 1 + varint_len(addr.len() as u64) + addr.len();
@@ -268,9 +324,8 @@ impl Hysteria2Connection {
         if max_chunk == 0 || data.len() > 65535 {
             return Err(Error::protocol("Hysteria2 UDP payload or target too large"));
         }
-        let packet_id: u16 = crate::engine::random::u16();
         if data.len() <= max_chunk {
-            let msg = write_udp_message(session_id, packet_id, 0, 1, &addr, data);
+            let msg = write_udp_message(session_id, 0, 0, 1, &addr, data);
             self.connection
                 .send_datagram(msg)
                 .map_err(|e| Error::network(format!("Failed to send UDP datagram: {e}")))?;
@@ -288,7 +343,11 @@ impl Hysteria2Connection {
                 frag_count
             )));
         }
+        let packet_id = self
+            .next_fragmented_packet
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for (i, chunk) in data.chunks(max_chunk).enumerate() {
+            remaining(end)?;
             let msg = write_udp_message(
                 session_id,
                 packet_id,
@@ -307,46 +366,6 @@ impl Hysteria2Connection {
             frag_count
         );
         Ok(())
-    }
-
-    /// Receive the next complete UDP payload (reassembling fragments),
-    /// within `timeout`.
-    pub fn recv_udp_packet(&self, timeout: Duration) -> Result<(u32, TargetAddr, Vec<u8>)> {
-        let end = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| Error::network("Hysteria2 timeout exceeds clock range"))?;
-        loop {
-            let datagram = self
-                .connection
-                .read_datagram_deadline(remaining(end)?)
-                .map_err(|e| Error::network(format!("Failed to receive UDP datagram: {e}")))?;
-
-            let (session_id, packet_id, frag_id, frag_count, target, payload) =
-                parse_udp_message(&datagram)?;
-
-            if frag_count == 1 {
-                return Ok((session_id, target, payload));
-            }
-
-            let mut assembler = self.assembler.lock();
-            if let Some(full) = assembler.add(
-                (session_id, packet_id),
-                frag_id,
-                frag_count,
-                Some(target),
-                payload,
-            ) {
-                return Ok((session_id, full.0, full.1));
-            }
-        }
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.connection.is_closed()
-    }
-
-    pub fn close(&self) {
-        self.connection.close();
     }
 }
 
@@ -386,102 +405,43 @@ fn varint_len(value: u64) -> usize {
     }
 }
 
-fn read_varint(r: &mut QuicRecvStream, deadline: Instant) -> std::io::Result<u64> {
-    let mut b = [0u8; 1];
-    read_exact_deadline(r, &mut b, deadline)?;
-    let first = b[0];
-    let len = 1usize << (first >> 6);
-    let mut value = (first & 0x3f) as u64;
-    for _ in 1..len {
-        read_exact_deadline(r, &mut b, deadline)?;
-        value = (value << 8) | b[0] as u64;
-    }
-    Ok(value)
+fn read_varint(r: &mut impl Read) -> Result<u64> {
+    let mut bytes = [0; 8];
+    r.read_exact(&mut bytes[..1])?;
+    let len = 1usize << (bytes[0] >> 6);
+    r.read_exact(&mut bytes[1..len])?;
+    Ok(read_varint_slice(&bytes[..len])?.0)
 }
 
 /// Read one HTTP/3 frame: `[frame_type varint][length varint][payload]`.
-fn read_h3_frame(
-    r: &mut QuicRecvStream,
-    max_len: usize,
-    deadline: Instant,
-) -> std::io::Result<(u64, Vec<u8>)> {
-    let frame_type = read_varint(r, deadline)?;
-    let len = read_varint(r, deadline)?;
+fn read_h3_frame(r: &mut impl Read, max_len: usize) -> Result<(u64, Vec<u8>)> {
+    let frame_type = read_varint(r)?;
+    let len = read_varint(r)?;
     if len > max_len as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("HTTP/3 frame too large ({len} bytes)"),
-        ));
+        return Err(Error::protocol(format!(
+            "HTTP/3 frame too large ({len} bytes)"
+        )));
     }
     let mut payload = vec![0u8; len as usize];
-    read_exact_deadline(r, &mut payload, deadline)?;
+    r.read_exact(&mut payload)?;
     Ok((frame_type, payload))
 }
 
-/// Read the Hysteria2 TCP response header; returns the status byte.
-///
-/// Both length-prefixed fields must end before the target payload begins.
-fn read_tcp_response(r: &mut QuicRecvStream, deadline: Instant) -> Result<u8> {
+/// A nonzero status rejects the stream even when the reason is truncated.
+/// For success, skip both length-prefixed fields before reading target data.
+fn read_tcp_response(r: &mut impl Read) -> Result<()> {
     let mut b = [0u8; 1];
-    read_exact_deadline(r, &mut b, deadline)
-        .map_err(|e| Error::network(format!("Failed to read TCP response: {e}")))?;
-    let status = b[0];
-
+    r.read_exact(&mut b)?;
+    if b[0] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Hysteria2 server rejected TCP",
+        )
+        .into());
+    }
     for _ in 0..2 {
-        let len = read_varint(r, deadline)?;
-        if len > MAX_RESPONSE_STRING as u64 {
-            return Err(Error::protocol("Hysteria2 response field too large"));
-        }
-        skip_bounded(r, len as usize, deadline)?;
-    }
-    Ok(status)
-}
-
-/// Read and discard up to `total` bytes, but never more than a bounded cap.
-fn skip_bounded(r: &mut QuicRecvStream, total: usize, deadline: Instant) -> std::io::Result<()> {
-    let mut remaining = total.min(MAX_RESPONSE_STRING);
-    let mut buf = [0u8; 512];
-    while remaining > 0 {
-        let take = remaining.min(buf.len());
-        read_exact_deadline(r, &mut buf[..take], deadline)?;
-        remaining -= take;
-    }
-    Ok(())
-}
-
-/// Read exactly `buf.len()` bytes, retrying transient stalls until
-/// `deadline`. QUIC reads block with a bounded park, so a `read` returning
-/// `WouldBlock`/`TimedOut` consumes nothing and can be safely retried.
-fn read_exact_deadline(
-    stream: &mut QuicRecvStream,
-    buf: &mut [u8],
-    deadline: Instant,
-) -> std::io::Result<()> {
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        match stream.read_with_deadline(&mut buf[pos..], deadline) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF",
-                ));
-            }
-            Ok(n) => pos += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "read timed out",
-                    ));
-                }
-            }
-            Err(e) => return Err(e),
-        }
+        let len = read_varint(r)?;
+        skip_field(r, len, MAX_RESPONSE_STRING)?;
     }
     Ok(())
 }
@@ -804,12 +764,15 @@ impl Hysteria2Outbound {
             .try_lock_until(end)
             .ok_or_else(|| Error::network("Hysteria2 connection lock timed out"))?;
 
-        if let Some(ref conn) = *conn_guard
-            && !conn.is_closed()
-        {
-            return Ok(conn.clone());
+        if let Some(conn) = conn_guard.as_ref() {
+            if !conn.is_closed() {
+                return Ok(conn.clone());
+            }
+            conn.close();
+            *conn_guard = None;
         }
 
+        let network = courierust::courierust_net::outbound::generation();
         let socket_addr: SocketAddr = crate::common::socket::resolve_host(
             &self.hy2_config.server,
             self.hy2_config.port,
@@ -833,14 +796,13 @@ impl Hysteria2Outbound {
         let mut quic_config = self.build_quic_config(socket_addr)?;
         quic_config.handshake_timeout = quic_config.handshake_timeout.min(remaining(end)?);
         let client = QuicClient::new(quic_config);
-        let connection = client
-            .connect()
-            .map_err(|e| Error::network(format!("QUIC connection failed: {e}")))?;
+        let connection = client.connect().map_err(super::tcp::quic_setup_error)?;
 
         debug!("Hysteria2 QUIC connection established to {socket_addr}");
 
         let hy2_conn = Arc::new(Hysteria2Connection::new(
             connection,
+            network,
             self.hy2_config.password.clone(),
             self.hy2_config.down_mbps,
         ));
@@ -848,26 +810,43 @@ impl Hysteria2Outbound {
         hy2_conn
             .authenticate_until(end)
             .inspect_err(|_| hy2_conn.close())?;
+        if hy2_conn.is_closed() {
+            hy2_conn.close();
+            return Err(Error::network(
+                "Hysteria2 connection closed during authentication",
+            ));
+        }
 
         *conn_guard = Some(hy2_conn.clone());
 
         Ok(hy2_conn)
     }
 
+    fn udp_connection(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        end: Instant,
+    ) -> Result<Arc<Hysteria2Connection>> {
+        if !self.udp_configured() {
+            return Err(Error::config("Hysteria2 UDP disabled by configuration"));
+        }
+        validate_udp(target, data)?;
+        self.connect_until(end)
+    }
+
+    fn udp_configured(&self) -> bool {
+        self.config
+            .options
+            .get("udp")
+            .and_then(nextjson::Value::as_bool)
+            .unwrap_or(true)
+    }
+
     pub fn relay_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
         let end = Instant::now() + Duration::from_secs(30);
-        let conn = self.connect_until(end)?;
-        let session_id: u32 = crate::engine::random::u32();
-
-        conn.replies.request(
-            session_id,
-            end,
-            || conn.send_udp_until(session_id, target, data, end),
-            |timeout| {
-                conn.recv_udp_packet(timeout)
-                    .map(|(id, _, payload)| (id, payload))
-            },
-        )
+        self.udp_connection(target, data, end)?
+            .exchange(target, data, end)
     }
 }
 
@@ -897,11 +876,22 @@ impl OutboundProxy for Hysteria2Outbound {
         Some((self.hy2_config.server.clone(), self.hy2_config.port))
     }
 
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
+    }
+
     fn supports_udp(&self) -> bool {
-        self.connection
-            .lock()
-            .as_ref()
-            .is_none_or(|conn| conn.is_closed() || *conn.udp_enabled.read())
+        self.udp_configured()
+            && self.connection.lock().as_ref().is_none_or(|conn| {
+                conn.is_closed()
+                    || (*conn.udp_enabled.read() && conn.connection.supports_datagrams())
+            })
+    }
+
+    fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(30);
+        self.udp_connection(target, data, end)?
+            .submit(target, data, sink, end)
     }
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
@@ -917,27 +907,26 @@ impl OutboundProxy for Hysteria2Outbound {
         probe.finish_stream(probe.bound_stream(Box::new(QuicStreamPair::new(send, recv))))
     }
 
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        Some(super::TcpHop::Entry(self))
     }
 
-    fn relay_tcp_with_connection(
+    fn tcp_dialer(&self) -> Option<&dyn super::TcpDialer> {
+        Some(self)
+    }
+}
+
+impl super::RelayEntry for Hysteria2Outbound {
+    fn dial_entry(
         &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<Arc<TrackedConnection>>,
-    ) -> Result<()> {
-        let end = Instant::now() + Duration::from_secs(30);
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
         let conn = self.connect_until(end)?;
-        let (send, recv) = conn.open_tcp_until(&target, end)?;
-
-        debug!(
-            "Hysteria2: relaying TCP to {target} via {}:{}",
-            self.hy2_config.server, self.hy2_config.port
-        );
-
-        let pair = QuicStreamPair::new(send, recv);
-        relay_streams!(inbound, pair, connection)
+        super::tcp::check_cancelled(cancel)?;
+        let (send, recv) = conn.open_tcp_until(target, end)?;
+        Ok(Box::new(QuicStreamPair::new(send, recv)))
     }
 }
 
@@ -946,8 +935,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tcp_status_is_final_before_the_message_and_padding() {
+        for bytes in [&b"\x01"[..], b"\xff\x06secret\0"] {
+            let mut input = bytes;
+            let err = read_tcp_response(&mut input).unwrap_err();
+            assert_eq!(
+                err.io_cause().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(input, &bytes[1..]);
+            assert!(!err.to_string().contains("secret"));
+        }
+        let mut response = vec![0, 2, 8, 9];
+        write_varint(&mut response, MAX_RESPONSE_STRING as u64);
+        response.resize(response.len() + MAX_RESPONSE_STRING, 0);
+        assert!(read_tcp_response(&mut &response[..response.len() - 1]).is_err());
+        response.push(99);
+        let mut input = response.as_slice();
+        read_tcp_response(&mut input).unwrap();
+        assert_eq!(input, [99]);
+        let mut too_large = vec![0, 0];
+        write_varint(&mut too_large, MAX_RESPONSE_STRING as u64 + 1);
+        assert!(matches!(
+            read_tcp_response(&mut too_large.as_slice()),
+            Err(Error::Protocol { .. })
+        ));
+    }
+
+    #[test]
     fn test_obfs_type_default() {
         assert_eq!(ObfsType::default(), ObfsType::None);
+    }
+
+    #[test]
+    fn disabled_udp_rejects_both_interfaces_before_connecting() {
+        let config = nextjson::from_str(r#"{"tag":"hy2","type":"hysteria2","server":"127.0.0.1","port":443,"password":"test","udp":false}"#).unwrap();
+        let proxy = Hysteria2Outbound::new(config).unwrap();
+        assert!(!proxy.supports_udp());
+        let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+        let sink = UdpReplySink::new(|_, _| panic!("unexpected UDP reply"));
+        assert!(matches!(
+            proxy.udp_submit(&target, b"data", &sink),
+            Err(Error::Config { .. })
+        ));
+        assert!(matches!(
+            proxy.relay_udp_packet(&target, b"data"),
+            Err(Error::Config { .. })
+        ));
+        assert!(proxy.connection.lock().is_none());
     }
 
     #[test]
@@ -979,6 +1014,10 @@ mod tests {
             let mut out = Vec::new();
             write_varint(&mut out, value);
             assert_eq!(varint_len(value), out.len());
+            assert_eq!(read_varint(&mut out.as_slice()).unwrap(), value);
+            for split in 0..out.len() {
+                assert!(read_varint(&mut &out[..split]).is_err());
+            }
             let (decoded, rest) = read_varint_slice(&out).unwrap();
             assert_eq!(decoded, value);
             assert!(rest.is_empty());
@@ -1094,6 +1133,34 @@ mod tests {
             b"y".to_vec(),
         );
         assert_eq!(out.unwrap().1, b"y");
+    }
+
+    #[test]
+    fn auth_response_distinguishes_credentials_from_broken_frames() {
+        let check = |status: &str, name: &str, value: &str| {
+            auth_response(&h3::encode_fields(&[
+                (":status", status.as_bytes().to_vec()),
+                (name, value.as_bytes().to_vec()),
+            ]))
+        };
+        assert_eq!(check("103", "hysteria-udp", "true").unwrap(), None);
+        assert_eq!(check("233", "hysteria-udp", "TRUE").unwrap(), Some(true));
+        assert_eq!(check("233", "hysteria-udp", "false").unwrap(), Some(false));
+        for status in ["200", "401", "404"] {
+            let error = check(status, "x-reason", "sensitive").unwrap_err();
+            assert!(matches!(error, Error::Auth { username: None, .. }));
+            assert!(!error.to_string().contains("sensitive"));
+        }
+        for status in ["101", "23", "+23", "999", "2330"] {
+            assert!(matches!(
+                check(status, "hysteria-udp", "true"),
+                Err(Error::Protocol { .. })
+            ));
+        }
+        assert!(matches!(
+            check("233", ":status", "403"),
+            Err(Error::Protocol { .. })
+        ));
     }
 
     #[test]

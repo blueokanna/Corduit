@@ -5,9 +5,36 @@ use crate::engine::error::{Error, Result};
 use courierust::courierust_net::outbound::generation;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const MAX_SESSIONS: usize = 1024;
+
+/// Compare an encapsulated source to a single-destination association. Only
+/// the relay sees the result of remote DNS. Do not repeat its lookup here.
+pub(super) fn matches_source(target: &TargetAddr, source: &TargetAddr) -> bool {
+    target.port() == source.port()
+        && match (target, source) {
+            (TargetAddr::Ip(a), TargetAddr::Ip(b)) => {
+                a.ip().to_canonical() == b.ip().to_canonical()
+            }
+            (TargetAddr::Domain(a, _), TargetAddr::Domain(b, _)) => a.eq_ignore_ascii_case(b),
+            (TargetAddr::Domain(..), TargetAddr::Ip(_)) => true,
+            _ => false,
+        }
+}
+
+pub(super) fn validate(target: &TargetAddr, size: usize) -> Result<()> {
+    if size > target.udp_payload_limit() {
+        return Err(Error::protocol("UDP datagram too large"));
+    }
+    if target.port() == 0
+        || matches!(target, TargetAddr::Domain(name, _) if name.is_empty()
+        || name.len() > 255 || name.bytes().any(|b| b <= b' ' || b == 127))
+    {
+        return Err(Error::protocol("Invalid UDP destination"));
+    }
+    Ok(())
+}
 
 // Sockets opened before a TUN transition carry the previous route binding.
 // A late reader must only unregister its own network's association.
@@ -16,22 +43,33 @@ type Association = (usize, u64);
 pub(super) struct SessionSink {
     owner: std::sync::Weak<UdpReplySink>,
     network: u64,
+    lifetime: Option<Weak<()>>,
 }
 
 impl SessionSink {
+    #[cfg(any(test, feature = "quic", feature = "ip-tunnel"))]
     pub fn new(owner: &Arc<UdpReplySink>) -> Self {
         Self {
             owner: Arc::downgrade(owner),
             network: generation(),
+            lifetime: None,
         }
     }
 
+    fn current(&self) -> bool {
+        self.network == generation()
+            && self
+                .lifetime
+                .as_ref()
+                .is_none_or(|owner| owner.strong_count() != 0)
+    }
+
     pub fn active(&self) -> bool {
-        self.network == generation() && self.owner.strong_count() != 0
+        self.current() && self.owner.strong_count() != 0
     }
 
     pub fn upgrade(&self) -> Option<Arc<UdpReplySink>> {
-        if self.network != generation() {
+        if !self.current() {
             return None;
         }
         self.owner.upgrade()
@@ -41,9 +79,14 @@ impl SessionSink {
 struct Table<T> {
     associations: HashMap<Association, HashMap<TargetAddr, Arc<T>>>,
     live: usize,
+    lifetime: Option<Arc<()>>,
 }
 
 impl<T> Table<T> {
+    fn lifetime(&mut self) -> Weak<()> {
+        Arc::downgrade(self.lifetime.get_or_insert_with(|| Arc::new(())))
+    }
+
     fn lookup(&self, id: Association, target: &TargetAddr) -> Result<Option<Arc<T>>> {
         if let Some(session) = self.associations.get(&id).and_then(|m| m.get(target)) {
             return Ok(Some(Arc::clone(session)));
@@ -57,14 +100,55 @@ impl<T> Table<T> {
     }
 }
 
+/// A single client and destination. The registry admits one reader and
+/// releases its entry when that reader exits. Each submission sends once.
+pub(super) trait UdpSession: Send + Sync + 'static {
+    fn send(&self, data: &[u8]) -> Result<()>;
+    fn read_replies(session: Arc<Self>);
+}
+
 pub(super) struct UdpSessions<T>(Arc<Mutex<Table<T>>>);
+
+impl<T: UdpSession> UdpSessions<T> {
+    pub fn submit(
+        &self,
+        sink: &Arc<UdpReplySink>,
+        target: &TargetAddr,
+        data: &[u8],
+        name: &'static str,
+        open: impl FnOnce(SessionSink) -> Result<T>,
+    ) -> Result<()> {
+        validate(target, data.len())?;
+        let session = self.get_or_open(sink, target, name, |sink| {
+            Ok((open(sink)?, T::read_replies))
+        })?;
+        session.send(data)
+    }
+}
 
 impl<T: Send + Sync + 'static> UdpSessions<T> {
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(Table {
             associations: HashMap::new(),
             live: 0,
+            lifetime: None,
         })))
+    }
+
+    /// Invalidate previous readers and pending opens as one operation. A new
+    /// submission may immediately reserve the same client and destination.
+    pub(super) fn disconnect(&self) {
+        let retired = {
+            let mut table = self.0.lock();
+            table.lifetime = None;
+            table.live = 0;
+            std::mem::take(&mut table.associations)
+        };
+        drop(retired);
+    }
+
+    pub(super) fn lifetime(&self) -> Weak<()> {
+        self.0.lock().lifetime()
     }
 
     #[cfg(test)]
@@ -77,7 +161,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         sink: &Arc<UdpReplySink>,
         target: &TargetAddr,
         name: &'static str,
-        open: impl FnOnce() -> Result<(T, R)>,
+        open: impl FnOnce(SessionSink) -> Result<(T, R)>,
     ) -> Result<Arc<T>>
     where
         R: FnOnce(Arc<T>) + Send + 'static,
@@ -85,6 +169,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         self.get_or_schedule(sink, target, open, |reader, read, register| {
             std::thread::Builder::new()
                 .name(name.into())
+                .stack_size(crate::common::stream::RELAY_THREAD_STACK)
                 .spawn(move || {
                     let _registration = register();
                     read(reader);
@@ -98,18 +183,29 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         &self,
         sink: &Arc<UdpReplySink>,
         target: &TargetAddr,
-        open: impl FnOnce() -> Result<(T, R)>,
+        open: impl FnOnce(SessionSink) -> Result<(T, R)>,
         schedule: impl FnOnce(Arc<T>, R, Register<T>) -> Result<()>,
     ) -> Result<Arc<T>> {
         let generation = courierust::courierust_net::outbound::generation();
         let id = (Arc::as_ptr(sink) as usize, generation);
-        if let Some(session) = self.0.lock().lookup(id, target)? {
-            return Ok(session);
-        }
+        let lifetime = {
+            let mut table = self.0.lock();
+            if let Some(session) = table.lookup(id, target)? {
+                return Ok(session);
+            }
+            table.lifetime()
+        };
         // DNS and socket setup can block. Only publication and admission are
         // serialized, so concurrent first datagrams share a single reader.
-        let (session, read) = open()?;
+        let (session, read) = open(SessionSink {
+            owner: Arc::downgrade(sink),
+            network: generation,
+            lifetime: Some(lifetime.clone()),
+        })?;
         let mut table = self.0.lock();
+        if lifetime.strong_count() == 0 {
+            return Err(Error::network("UDP outbound disconnected during setup"));
+        }
         if generation != courierust::courierust_net::outbound::generation() {
             return Err(Error::network("Network changed during UDP setup"));
         }
@@ -118,7 +214,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         }
         let session = Arc::new(session);
         let reader = Arc::clone(&session);
-        let sessions = Arc::clone(&self.0);
+        let sessions = Arc::downgrade(&self.0);
         let key = target.clone();
         let owner = Arc::downgrade(sink);
         // Construct the guard only once admission succeeds. On failure its
@@ -128,6 +224,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
             read,
             Box::new(move || Registration {
                 sessions,
+                lifetime,
                 owner,
                 generation,
                 target: key,
@@ -146,7 +243,8 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
 pub(super) type Register<T> = Box<dyn FnOnce() -> Registration<T> + Send>;
 
 pub(super) struct Registration<T> {
-    sessions: Arc<Mutex<Table<T>>>,
+    sessions: Weak<Mutex<Table<T>>>,
+    lifetime: Weak<()>,
     owner: std::sync::Weak<UdpReplySink>,
     generation: u64,
     target: TargetAddr,
@@ -155,13 +253,23 @@ pub(super) struct Registration<T> {
 impl<T> Drop for Registration<T> {
     fn drop(&mut self) {
         let id = (self.owner.as_ptr() as usize, self.generation);
-        let mut table = self.sessions.lock();
-        if let Some(entries) = table.associations.get_mut(&id) {
-            entries.remove(&self.target);
+        let Some(sessions) = self.sessions.upgrade() else {
+            return;
+        };
+        let mut table = sessions.lock();
+        // An older reader can outlive a reconnect on the same network.
+        if self.lifetime.strong_count() == 0 {
+            return;
+        }
+        if let Some(entries) = table.associations.get_mut(&id)
+            && let Some(retired) = entries.remove(&self.target)
+        {
             if entries.is_empty() {
                 table.associations.remove(&id);
             }
             table.live -= 1;
+            drop(table);
+            drop(retired);
         }
     }
 }
@@ -172,6 +280,35 @@ mod tests {
     use crate::common::CancellationToken;
     use std::sync::Barrier;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn source_checks_preserve_remote_dns_and_mapped_ipv4_limits() {
+        let ip = |s: &str| TargetAddr::Ip(s.parse().unwrap());
+        let v4 = ip("192.0.2.1:53");
+        let mapped = ip("[::ffff:192.0.2.1]:53");
+        let v6 = ip("[2001:db8::1]:53");
+        let domain = TargetAddr::Domain("DNS.Example".into(), 53);
+        for target in [&v4, &mapped, &v6] {
+            assert!(matches_source(&domain, target));
+            assert!(!matches_source(target, &domain));
+            let max = if target == &v6 { 65_527 } else { 65_507 };
+            assert!(validate(target, max).is_ok());
+            assert!(validate(target, max + 1).is_err());
+        }
+        assert!(matches_source(&v4, &mapped));
+        assert!(!matches_source(&v4, &ip("192.0.2.2:53")));
+        assert!(!matches_source(&domain, &ip("192.0.2.1:54")));
+        assert!(matches_source(
+            &domain,
+            &TargetAddr::Domain("dns.example".into(), 53)
+        ));
+        assert!(!matches_source(
+            &domain,
+            &TargetAddr::Domain("dot.example".into(), 53)
+        ));
+        assert!(validate(&ip("[::1]:0"), 0).is_err());
+        assert!(validate(&TargetAddr::Domain("bad\0host".into(), 53), 1).is_err());
+    }
 
     #[test]
     fn retired_network_cannot_deliver_late_replies_to_a_live_client() {
@@ -189,7 +326,8 @@ mod tests {
         let sink = UdpReplySink::new(|_, _| {});
         let id = Arc::as_ptr(&sink) as usize;
         let old = Registration {
-            sessions: sessions.0.clone(),
+            sessions: Arc::downgrade(&sessions.0),
+            lifetime: sessions.lifetime(),
             owner: Arc::downgrade(&sink),
             generation: 1,
             target: target.clone(),
@@ -210,6 +348,60 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_invalidates_late_replies_without_removing_the_new_mapping() {
+        let sessions = UdpSessions::new();
+        let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+        let sink = UdpReplySink::new(|_, _| {});
+        let register = || {
+            let mut guard = None;
+            let reply = sessions
+                .get_or_schedule(
+                    &sink,
+                    &target,
+                    |reply| Ok((reply, ())),
+                    |_, _, register| {
+                        guard = Some(register());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (reply, guard.unwrap())
+        };
+        let (old, old_guard) = register();
+        assert!(old.active());
+        sessions.disconnect();
+        assert_eq!(sessions.live(), 0);
+        let (new, new_guard) = register();
+        assert!(old.upgrade().is_none());
+        assert!(!old.active());
+        drop(old_guard);
+        assert_eq!(sessions.live(), 1);
+        assert!(new.upgrade().is_some());
+        drop(sessions);
+        assert!(new.upgrade().is_none());
+        drop(new_guard);
+    }
+
+    #[test]
+    fn disconnect_during_open_prevents_registration() {
+        let sessions = UdpSessions::new();
+        let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+        let sink = UdpReplySink::new(|_, _| {});
+        let result = sessions.get_or_schedule(
+            &sink,
+            &target,
+            |reply| {
+                sessions.disconnect();
+                assert!(!reply.active());
+                Ok(((), ()))
+            },
+            |_, _, _| panic!("retired association scheduled"),
+        );
+        assert!(result.is_err());
+        assert_eq!(sessions.live(), 0);
+    }
+
+    #[test]
     fn failed_admission_does_not_publish_or_charge_a_session() {
         let sessions = UdpSessions::new();
         let target = TargetAddr::Ip("[::1]:443".parse().unwrap());
@@ -217,7 +409,7 @@ mod tests {
         let result = sessions.get_or_schedule(
             &sink,
             &target,
-            || Ok(((), ())),
+            |_| Ok(((), ())),
             |_, _, _| Err(Error::network("worker unavailable")),
         );
         assert!(result.is_err());
@@ -232,7 +424,7 @@ mod tests {
         let sink = UdpReplySink::new(|_, _| {});
         let start = Barrier::new(4);
         let done = CancellationToken::new();
-        let open = || {
+        let open = |_: SessionSink| {
             let stop = done.clone();
             Ok(((), move |_: Arc<()>| {
                 stop.wait(Duration::from_secs(5));
@@ -243,9 +435,9 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         sessions
-                            .get_or_open(&sink, &target, "udp-test", || {
+                            .get_or_open(&sink, &target, "udp-test", |reply| {
                                 start.wait();
-                                open()
+                                open(reply)
                             })
                             .unwrap()
                     })

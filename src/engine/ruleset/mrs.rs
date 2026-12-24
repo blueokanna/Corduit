@@ -316,9 +316,14 @@ mod tests {
         let body = address_body(&[("10.0.0.0", "10.255.255.255")]);
         let payload = encode_for_test(BEHAVIOR_IP_CIDR, &body, 1, &[]);
         let set = RuleSet::new(decode(&payload).expect("decodes"));
-        // The router resolved an answer; `no-resolve` keeps it hidden.
+        // No DNS request here. An earlier answer is still available.
         let resolved = ["10.1.2.3".parse().expect("ip")];
         assert!(!set.matches(&RuleSetInput {
+            domain: Some("intranet.example"),
+            no_resolve: true,
+            ..RuleSetInput::default()
+        }));
+        assert!(set.matches(&RuleSetInput {
             domain: Some("intranet.example"),
             resolved: &resolved,
             no_resolve: true,

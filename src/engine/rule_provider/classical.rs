@@ -3,14 +3,13 @@ use crate::engine::error::{Error, Result};
 use crate::engine::geo::ipset::IpRangeSet;
 use crate::engine::ruleset::succinct::DomainMatcher;
 use crate::engine::ruleset::{
-    DomainCondition, HeadlessRule, LogicalMode, MAX_LOGICAL_DEPTH, REGEX_SIZE_LIMIT, RuleBudget,
-    Transport, append_port_ranges, compile_regex, lowercase_mihomo_hostname,
+    DomainCondition, HeadlessRule, LogicalMode, MAX_LOGICAL_DEPTH, RuleBudget, Transport,
+    append_port_ranges, compile_glob, compile_regex,
 };
 use ipnet::IpNet;
 use std::borrow::Cow;
 
 const MAX_TREE_NODES: usize = 4096;
-const MAX_GLOB_BYTES: usize = 4096;
 
 pub(super) fn parse(line: &str, budget: &mut RuleBudget) -> Result<CompiledRuleEntry> {
     let mut parser = Parser {
@@ -203,7 +202,7 @@ fn leaf(
             let mut rule = HeadlessRule::default();
             match kind {
                 "DOMAIN-WILDCARD" => {
-                    rule.domains = Some(DomainCondition::Glob(compile_domain_glob(pattern)?))
+                    rule.domains = Some(DomainCondition::Glob(compile_glob(pattern)?))
                 }
                 "PROCESS-PATH" => rule.process_paths.push(pattern.into()),
                 "PROCESS-NAME-REGEX" => rule.process_name_regexes.push(compile_regex(pattern)?),
@@ -303,31 +302,6 @@ fn condition(rule: HeadlessRule) -> CompiledRuleEntry {
     CompiledRuleEntry::ClassicalCondition(Box::new(rule))
 }
 
-fn compile_domain_glob(pattern: &str) -> Result<regex::bytes::Regex> {
-    if pattern.len() > MAX_GLOB_BYTES {
-        return Err(syntax(format!(
-            "DOMAIN-WILDCARD exceeds {MAX_GLOB_BYTES} bytes"
-        )));
-    }
-    let pattern = lowercase_mihomo_hostname(pattern);
-    let mut expression = String::from(r"\A");
-    let mut start = 0;
-    for (index, ch) in pattern
-        .char_indices()
-        .filter(|&(_, ch)| matches!(ch, '*' | '?'))
-    {
-        expression.push_str(&regex::escape(&pattern[start..index]));
-        expression.push_str(if ch == '*' { "(?s-u:.*)" } else { "(?s-u:.)" });
-        start = index + 1;
-    }
-    expression.push_str(&regex::escape(&pattern[start..]));
-    expression.push_str(r"\z");
-    regex::bytes::RegexBuilder::new(&expression)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .build()
-        .map_err(|error| syntax(format!("invalid DOMAIN-WILDCARD: {error}")))
-}
-
 fn syntax(message: impl std::fmt::Display) -> Error {
     Error::config(format!("Invalid Mihomo classical rule: {message}"))
 }
@@ -335,6 +309,7 @@ fn syntax(message: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::ruleset::MAX_GLOB_BYTES;
 
     #[test]
     fn refuses_ambiguous_or_unsafe_logical_syntax() {

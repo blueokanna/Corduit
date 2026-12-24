@@ -3,8 +3,10 @@
 //! reply. Neither duration measures the path's latency.
 
 use super::{Error, GroupOutbound, OutboundConfig, OutboundProxy, Result, TargetAddr, fnv1a};
-use crate::common::http_probe::HttpProbe;
 use crate::common::lru::LruCache;
+#[cfg(test)]
+use crate::engine::config::group_options::MAX_URLS;
+use crate::engine::config::group_options::probe_targets;
 use parking_lot::{Mutex, RwLock};
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
@@ -14,8 +16,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
+mod timing;
+use timing::Timings;
 
-const MAX_URLS: usize = 8;
 const MAX_FAILURES: usize = 2048;
 const MAX_UDP_PINS: usize = 1024;
 const UDP_IDLE: Duration = Duration::from_secs(60);
@@ -36,9 +39,18 @@ pub(super) struct Route {
     host: u64,
     port: u16,
     udp: bool,
+    domain_requires_ip: Option<bool>,
 }
 
 impl Route {
+    pub(super) fn udp(target: &TargetAddr, require_ip_reply: bool) -> Self {
+        let mut route = Self::new(target, true);
+        if let Some(required) = &mut route.domain_requires_ip {
+            *required = require_ip_reply;
+        }
+        route
+    }
+
     pub(super) fn new(target: &TargetAddr, udp: bool) -> Self {
         let (family, host) = match target {
             TargetAddr::Ip(addr) => Self::ip(addr.ip()),
@@ -58,6 +70,7 @@ impl Route {
             host,
             port: target.port(),
             udp,
+            domain_requires_ip: (udp && matches!(target, TargetAddr::Domain(..))).then_some(false),
         }
     }
 
@@ -108,9 +121,7 @@ struct FamilyFailure {
 #[derive(Default)]
 struct Member {
     measured_at: Option<Instant>,
-    samples: Vec<Sample>,
-    // Only failures across distinct literal addresses implicate a family.
-    recent: [[Option<FamilyFailure>; 2]; 2],
+    samples: Box<[Sample]>,
 }
 
 impl Member {
@@ -119,25 +130,24 @@ impl Member {
             now.duration_since(at) > interval.saturating_mul(3).max(FAMILY_WINDOW)
         })
     }
-
-    fn recent(&mut self, route: Route) -> Option<&mut Option<FamilyFailure>> {
-        if route.family == Family::Name {
-            return None;
-        }
-        Some(&mut self.recent[route.udp as usize][(route.family == Family::V6) as usize])
-    }
-
-    fn degraded(&self, route: Route, now: Instant) -> bool {
-        route.family != Family::Name
-            && self.recent[route.udp as usize][(route.family == Family::V6) as usize]
-                .is_some_and(|last| last.multiple && now.duration_since(last.at) < FAMILY_WINDOW)
-    }
 }
 
 struct State {
     members: Vec<Member>,
     failures: LruCache<(usize, Route), Failure>,
+    // Allocate family history only for members with a failed literal address.
+    recent: LruCache<(usize, Family, bool), FamilyFailure>,
     udp_pins: LruCache<Route, (usize, Instant)>,
+}
+
+impl State {
+    fn degraded(&self, index: usize, route: Route, now: Instant) -> bool {
+        route.family != Family::Name
+            && self
+                .recent
+                .peek(&(index, route.family, route.udp))
+                .is_some_and(|last| last.multiple && now.duration_since(last.at) < FAMILY_WINDOW)
+    }
 }
 
 pub(super) struct Smart {
@@ -145,6 +155,7 @@ pub(super) struct Smart {
     pub(super) probing: Mutex<()>,
     state: RwLock<State>,
     active: Vec<AtomicUsize>,
+    timings: Arc<Timings>,
 }
 
 impl Smart {
@@ -154,47 +165,24 @@ impl Smart {
         timeout: Duration,
         members: usize,
     ) -> Result<Self> {
-        let urls = if config.options.contains_key("urls") {
-            config.group_list("urls")?
-        } else {
-            if config
-                .options
-                .get("url")
-                .is_some_and(|v| v.as_str().is_none())
-            {
-                return Err(Error::config(
-                    "Smart requires a string 'url' or an array 'urls'",
-                ));
-            }
-            vec![url.to_owned()]
-        };
-        if !(1..=MAX_URLS).contains(&urls.len()) {
-            return Err(Error::config(format!(
-                "Smart group '{}' requires 1..={MAX_URLS} probe URLs",
-                config.tag
-            )));
-        }
-        let mut probes: Vec<Probe> = Vec::new();
-        for url in urls {
-            if probes.iter().any(|probe| probe.url == url) {
-                continue;
-            }
-            let parsed = HttpProbe::new(&url, timeout)?.url;
-            if !matches!(parsed.scheme.as_str(), "http" | "https") {
-                return Err(Error::config("Smart probes require HTTP or HTTPS"));
-            }
-            let route = Route::new(&TargetAddr::Domain(parsed.host, parsed.port), false);
-            probes.push(Probe { url, route });
-        }
+        let probes = probe_targets(config, url, timeout)?
+            .into_iter()
+            .map(|target| Probe {
+                url: target.url,
+                route: Route::new(&TargetAddr::Domain(target.host, target.port), false),
+            })
+            .collect();
         Ok(Self {
             probes,
             probing: Mutex::new(()),
             state: RwLock::new(State {
                 members: (0..members).map(|_| Member::default()).collect(),
                 failures: LruCache::new(NonZeroUsize::new(MAX_FAILURES).unwrap()),
+                recent: LruCache::new(NonZeroUsize::new(MAX_FAILURES).unwrap()),
                 udp_pins: LruCache::new(NonZeroUsize::new(MAX_UDP_PINS).unwrap()),
             }),
             active: (0..members).map(|_| AtomicUsize::new(0)).collect(),
+            timings: Arc::new(Timings::new()),
         })
     }
 
@@ -204,27 +192,38 @@ impl Smart {
         &self,
         group: &GroupOutbound,
         index: usize,
-        proxy: &dyn OutboundProxy,
+        proxy: &Arc<dyn OutboundProxy>,
+        cancelled: &crate::common::CancellationToken,
     ) -> Option<Result<Duration>> {
         let mut results = Vec::with_capacity(self.probes.len());
         for probe in &self.probes {
-            if group.cancelled.is_cancelled() {
+            if cancelled.is_cancelled() {
                 return None;
             }
-            results.push(proxy.test_http_latency(&probe.url, group.test_timeout).ok());
+            let measured = proxy.test_http_latency(&probe.url, group.test_timeout);
+            if measured.as_ref().is_err_and(Error::denied) {
+                return None;
+            }
+            results.push(measured.ok());
         }
-        if group.cancelled.is_cancelled() {
+        let registry = group.registry.read();
+        if cancelled.is_cancelled()
+            || !registry
+                .get(&group.members[index])
+                .is_some_and(|current| Arc::ptr_eq(current, proxy))
+        {
             return None;
         }
         let mut state = self.state.write();
         let member = &mut state.members[index];
         let now = Instant::now();
-        if member.stale(now, group.probe_interval) {
-            member.samples.clear();
+        if member.samples.is_empty() {
+            member.samples = vec![Sample::default(); results.len()].into_boxed_slice();
+        } else if member.stale(now, group.probe_interval) {
+            member.samples.fill(Sample::default());
         }
         member.measured_at = Some(now);
         let samples = &mut member.samples;
-        samples.resize(results.len(), Sample::default());
         let mut sum = Duration::ZERO;
         let mut count = 0;
         for (sample, result) in samples.iter_mut().zip(results) {
@@ -269,13 +268,25 @@ impl Smart {
         route: Option<Route>,
         now: Instant,
     ) -> Result<(usize, Arc<dyn OutboundProxy>)> {
+        self.choose_excluding(group, route, now, &[])
+    }
+
+    pub(super) fn choose_excluding(
+        &self,
+        group: &GroupOutbound,
+        route: Option<Route>,
+        now: Instant,
+        attempted: &[String],
+    ) -> Result<(usize, Arc<dyn OutboundProxy>)> {
         let udp = route.is_some_and(|r| r.udp);
+        let mut walk =
+            super::UdpEligibility::for_destination(route.and_then(|r| r.domain_requires_ip));
         // A busy UDP flow should not scan or clone the entire group per packet.
-        if let Some(route) = route.filter(|r| r.udp) {
+        if let Some(route) = route.filter(|r| r.udp && attempted.is_empty()) {
             let pin = {
                 let state = self.state.read();
                 state.udp_pins.peek(&route).copied().filter(|(index, _)| {
-                    !state.members[*index].degraded(route, now)
+                    !state.degraded(*index, route, now)
                         && !state.members[*index].stale(now, group.probe_interval)
                         && !state
                             .failures
@@ -285,31 +296,49 @@ impl Smart {
             };
             if let Some((index, at)) = pin
                 && now.duration_since(at) < UDP_IDLE
-                && group
-                    .health
-                    .read()
-                    .get(&group.members[index])
-                    .is_none_or(|h| h.is_available())
+                && {
+                    let health = group.health.read();
+                    health
+                        .get(&group.members[index])
+                        .is_none_or(|h| h.is_available())
+                }
                 && let Some(proxy) = group.find(&group.members[index])
-                && proxy.supports_udp()
+                && walk.accepts(&proxy)
             {
                 return Ok((index, proxy));
             }
         }
-        // Do not call another group's capability checks while holding the
-        // shared registry lock. A nested group can consult the same registry.
-        let eligible = udp.then(|| {
-            group
-                .members
-                .iter()
-                .map(|tag| group.find(tag).filter(|proxy| proxy.supports_udp()))
-                .collect::<Vec<_>>()
-        });
+        if udp {
+            return group.with_udp_candidates(&mut walk, |proxies| {
+                self.rank(group, route, now, attempted, |i| proxies[i].take())
+            });
+        }
+        let registry = group.registry.read();
+        self.rank(group, route, now, attempted, |i| {
+            registry.get(&group.members[i]).cloned()
+        })
+    }
+
+    fn rank(
+        &self,
+        group: &GroupOutbound,
+        route: Option<Route>,
+        now: Instant,
+        attempted: &[String],
+        mut candidate: impl FnMut(usize) -> Option<Arc<dyn OutboundProxy>>,
+    ) -> Result<(usize, Arc<dyn OutboundProxy>)> {
+        let udp = route.is_some_and(|r| r.udp);
         let mask = self.relevant(route);
+        let timings = route
+            .filter(|r| !r.udp)
+            .map(|r| self.timings.for_route(r, now));
         let state = self.state.read();
         let health = group.health.read();
         let mut best = None;
         for (i, tag) in group.members.iter().enumerate() {
+            if attempted.contains(tag) {
+                continue;
+            }
             let member = &state.members[i];
             if route.is_some_and(|r| {
                 state
@@ -346,14 +375,16 @@ impl Smart {
             } else {
                 self.active[i].load(Ordering::Relaxed) as u128
             };
+            let penalty = timings.as_ref().map_or(Duration::ZERO, |t| t.penalty(i));
             let cost = delay
                 .unwrap_or_default()
+                .saturating_add(penalty)
                 .as_micros()
                 .max(1_000)
                 .saturating_mul(4 + load);
             let rank = (
                 !status.is_available(),
-                route.is_some_and(|r| member.degraded(r, now)),
+                route.is_some_and(|r| state.degraded(i, r, now)),
                 failed > 0 && count == 0,
                 failed + status.consecutive_failures.min(2),
                 delay.is_none(),
@@ -363,11 +394,7 @@ impl Smart {
             if best.as_ref().is_some_and(|(prior, _, _)| *prior <= rank) {
                 continue;
             }
-            let proxy = match &eligible {
-                Some(proxies) => proxies[i].clone(),
-                None => group.find(tag),
-            };
-            if let Some(proxy) = proxy {
+            if let Some(proxy) = candidate(i) {
                 best = Some((rank, i, proxy));
             }
         }
@@ -418,15 +445,25 @@ impl Smart {
                 state.udp_pins.pop(&route);
             }
         }
-        if let Some(slot) = state.members[index].recent(route) {
-            *slot = (!success).then(|| FamilyFailure {
-                host: route.host,
-                at: now,
-                multiple: slot.is_some_and(|prev| {
-                    now.duration_since(prev.at) < FAMILY_WINDOW
-                        && (prev.multiple || prev.host != route.host)
-                }),
+        if route.family == Family::Name {
+            return;
+        }
+        let family = (index, route.family, route.udp);
+        if success {
+            state.recent.pop(&family);
+        } else {
+            let multiple = state.recent.peek(&family).is_some_and(|prev| {
+                now.duration_since(prev.at) < FAMILY_WINDOW
+                    && (prev.multiple || prev.host != route.host)
             });
+            state.recent.put(
+                family,
+                FamilyFailure {
+                    host: route.host,
+                    at: now,
+                    multiple,
+                },
+            );
         }
     }
 

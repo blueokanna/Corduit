@@ -35,7 +35,7 @@
 use crate::common::listener::{Accepted, ConnectionListener, Slot};
 use crate::common::stream::SyncStream;
 use crate::engine::config::InboundConfig;
-use crate::engine::connection_tracker::{ConnectionHandle, TrackedConnection, global_tracker};
+use crate::engine::connection_tracker::{ConnectionHandle, ConnectionTracker, TrackedConnection};
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::InboundAuth;
 use crate::engine::inbound::forward;
@@ -245,7 +245,7 @@ fn serve_connect(
         port,
         kind: handler.kind,
     }
-    .relay(stream, slot);
+    .relay(stream, slot, handler.outbound_manager.connection_tracker());
     Ok(())
 }
 
@@ -349,8 +349,7 @@ struct ConnectRelay {
 }
 
 impl ConnectRelay {
-    fn relay(&self, client: TcpStream, slot: Slot) {
-        let tracker = global_tracker();
+    fn relay(&self, client: TcpStream, slot: Slot, tracker: Arc<ConnectionTracker>) {
         let ip = self.host.parse::<IpAddr>().ok();
         let tracked = tracker.track(TrackedConnection::new_with_ip(
             self.kind.to_string(),
@@ -375,6 +374,7 @@ impl ConnectRelay {
             &target,
             tracker,
             tracked,
+            None,
         );
         if let Err(e) = result {
             tracing::warn!(
@@ -472,7 +472,7 @@ impl HttpProxyHandler {
             Some(address) => TargetAddr::new_ip((address, port).into()),
             None => TargetAddr::new_domain(host.clone(), port),
         };
-        let tracker = global_tracker();
+        let tracker = self.outbound_manager.connection_tracker();
         let tracked = tracker.track(TrackedConnection::new_with_ip(
             self.kind.to_owned(),
             outbound_tag,

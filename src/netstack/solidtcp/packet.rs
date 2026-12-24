@@ -95,6 +95,8 @@ impl TcpFlags {
 #[derive(Debug, Clone)]
 pub struct ParsedPacket {
     pub version: IpVersion,
+    /// Six high bits of the IP traffic class. Excludes ECN.
+    pub dscp: u8,
     pub src_addr: IpAddr,
     pub dst_addr: IpAddr,
     pub protocol: IpProtocol,
@@ -229,6 +231,7 @@ fn parse_ipv4(data: &[u8]) -> Result<ParsedPacket> {
 
     Ok(ParsedPacket {
         version: IpVersion::Ipv4,
+        dscp: data[1] >> 2,
         src_addr: IpAddr::V4(src),
         dst_addr: IpAddr::V4(dst),
         protocol,
@@ -319,6 +322,7 @@ fn parse_ipv6(data: &[u8]) -> Result<ParsedPacket> {
 
     Ok(ParsedPacket {
         version: IpVersion::Ipv6,
+        dscp: ((data[0] & 15) << 2) | (data[1] >> 6),
         src_addr: IpAddr::V6(src),
         dst_addr: IpAddr::V6(dst),
         protocol,
@@ -412,7 +416,10 @@ fn parse_tcp(data: &[u8], src: &IpAddress, dst: &IpAddress) -> Result<TransportI
 fn parse_udp(data: &[u8], src: &IpAddress, dst: &IpAddress) -> Result<TransportInfo> {
     let pkt = UdpPacket::new_checked(data)
         .map_err(|e| SolidTcpError::InvalidPacket(format!("UDP: {}", e)))?;
-    if !pkt.verify_checksum(src, dst) {
+    // smoltcp treats zero as an omitted checksum for both families. RFC 8200
+    // requires a checksum for ordinary IPv6 UDP traffic handled by this stack.
+    if (matches!(src, IpAddress::Ipv6(_)) && pkt.checksum() == 0) || !pkt.verify_checksum(src, dst)
+    {
         return Err(SolidTcpError::InvalidPacket("Invalid UDP checksum".into()));
     }
 
@@ -707,6 +714,12 @@ pub(super) fn build_tcp_parts(
     payload: [&[u8]; 2],
     mss: Option<u16>,
 ) -> Result<Vec<u8>> {
+    let header_len = if flags.syn && mss.is_some() { 24 } else { 20 };
+    check_payload_len(
+        src_ip,
+        header_len,
+        payload[0].len().saturating_add(payload[1].len()),
+    )?;
     match (src_ip, dst_ip) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => Ok(build_ipv4_tcp_parts(
             src, dst, src_port, dst_port, seq, ack, flags, window, payload, mss,
@@ -720,6 +733,17 @@ pub(super) fn build_tcp_parts(
     }
 }
 
+// IPv4 counts its header in Total Length. IPv6 counts only the payload.
+fn check_payload_len(src: IpAddr, transport_header: usize, payload: usize) -> Result<()> {
+    let ip_header = if src.is_ipv4() { 20 } else { 0 };
+    if payload > usize::from(u16::MAX) - ip_header - transport_header {
+        return Err(SolidTcpError::InvalidPacket(
+            "Payload exceeds IP length field".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Build a UDP packet for either address family.
 pub fn build_udp(
     src_ip: IpAddr,
@@ -728,6 +752,7 @@ pub fn build_udp(
     dst_port: u16,
     payload: &[u8],
 ) -> Result<Vec<u8>> {
+    check_payload_len(src_ip, 8, payload.len())?;
     match (src_ip, dst_ip) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
             Ok(build_ipv4_udp(src, dst, src_port, dst_port, payload))
@@ -956,9 +981,61 @@ mod tests {
         )
     }
 
-    /// A v6 SYN-ACK must parse back with the right addresses, ports, flag and
-    /// a checksum smoltcp accepts — the receiver is a real host's stack, not
-    /// our parser.
+    #[test]
+    fn omitted_udp_checksum_is_valid_only_on_ipv4() {
+        for (src, dst) in [v4_src_dst(), v6_src_dst()] {
+            let mut packet = build_udp(src, dst, 1234, 53, b"query").unwrap();
+            let offset = parse_packet(&packet).unwrap().payload_offset;
+            packet[offset + 6..offset + 8].fill(0);
+            assert_eq!(parse_packet(&packet).is_ok(), src.is_ipv4());
+        }
+    }
+
+    #[test]
+    fn checked_builders_enforce_ip_lengths_before_allocating() {
+        let bytes = vec![0xff; 65536];
+        for (src, dst) in [v4_src_dst(), v6_src_dst()] {
+            let max = if src.is_ipv4() { 65515 } else { 65535 };
+            let udp = |n| build_udp(src, dst, 1234, 53, &bytes[..n]);
+            assert!(parse_packet(&udp(max - 8).unwrap()).is_ok());
+            assert!(udp(max - 7).is_err());
+            for (mss, header) in [(None, 20), (Some(1360), 24)] {
+                let tcp = |n| {
+                    build_tcp_parts(
+                        src,
+                        dst,
+                        1234,
+                        443,
+                        5,
+                        0,
+                        TcpFlags::syn_only(),
+                        8192,
+                        [&bytes[..n - 1], &[1]],
+                        mss,
+                    )
+                };
+                assert!(parse_packet(&tcp(max - header).unwrap()).is_ok());
+                assert!(tcp(max - header + 1).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn traffic_class_excludes_ecn_and_ipv6_flow_label() {
+        let mut v4 = build_ipv4_udp(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, 1001, 1002, b"q");
+        let mut v6 = build_ipv6_udp(v6("2001:db8::1"), v6("2001:db8::2"), 1001, 1002, b"q");
+        for ds in 0..=u8::MAX {
+            v4[1] = ds;
+            v4[10..12].fill(0);
+            let sum = checksum(&v4[..20]);
+            v4[10..12].copy_from_slice(&sum.to_be_bytes());
+            v6[0] = 0x60 | ds >> 4;
+            v6[1] = ds << 4 | 15;
+            assert_eq!(parse_packet(&v4).unwrap().dscp, ds >> 2);
+            assert_eq!(parse_packet(&v6).unwrap().dscp, ds >> 2);
+        }
+    }
+
     #[test]
     fn ipv6_extensions_preserve_transport_offsets_and_reject_incomplete_datagrams() {
         let mut packet = build_ipv6_udp(v6("2001:db8::1"), v6("2001:db8::2"), 1234, 53, b"query");

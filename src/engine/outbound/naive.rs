@@ -10,8 +10,11 @@
 //! account for the entire DATA payload. MASQUE shares this HTTP/2 transport
 //! and uses its own Capsule framing.
 
+#[cfg(test)]
+mod interop;
 mod padding;
 
+use crate::common::stream::handshake::left;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
@@ -30,7 +33,7 @@ use crate::common::stream::{BoxStream, SyncStream, is_benign_shutdown_error};
 use crate::engine::config::OutboundConfig;
 use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
-use crate::engine::outbound::{OutboundProxy, TargetAddr};
+use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::engine::tls::{ClientConfig, TlsConnector};
 
 /// TCP connect + handshake + `CONNECT` verdict budget.
@@ -292,9 +295,10 @@ impl H2Tunnel {
                 401 | 407 => " (check proxy credentials)",
                 _ => "",
             };
-            return Err(Error::network(format!(
-                "HTTP/2: CONNECT to {authority} was refused with status {status}{hint}"
-            )));
+            return Err(super::http::connect_failure(
+                status,
+                format!("HTTP/2: CONNECT to {authority} was refused with status {status}{hint}"),
+            ));
         }
         tunnel.arm_handshake()?;
         tunnel.handshake_end = None;
@@ -789,6 +793,7 @@ pub struct NaiveOutbound {
     port: u16,
     authorization: Option<HeaderValue>,
     tls: TlsConnector,
+    uot: Option<super::uot::Client>,
 }
 
 /// Debug without the credentials: they must not reach a log line, a panic
@@ -810,6 +815,10 @@ impl NaiveOutbound {
             return Err(Error::config("Expected a NaiveProxy outbound"));
         }
         crate::engine::config::validate_node_options(&config, &config.tag)?;
+        let uot = super::uot::Client::from_config(&config, false)?;
+        if uot.is_none() && super::transport::flag(&config, "udp", false)? {
+            return Err(Error::config("NaiveProxy UDP requires udp-over-tcp"));
+        }
         let server = config
             .server
             .filter(|s| {
@@ -856,6 +865,7 @@ impl NaiveOutbound {
             port,
             authorization,
             tls,
+            uot,
         })
     }
 
@@ -870,12 +880,8 @@ impl NaiveOutbound {
     }
 
     fn dial_tcp(&self, timeout: Duration) -> Result<TcpStream> {
-        connect_host(&self.server, self.port, timeout).map_err(|e| {
-            Error::network(format!(
-                "Failed to connect to NaiveProxy server {}:{}: {e}",
-                self.server, self.port
-            ))
-        })
+        connect_host(&self.server, self.port, timeout)
+            .map_err(|e| Error::network_io("Failed to connect to NaiveProxy server", e))
     }
 
     /// Wrap a dialled socket in the hop's TLS layer, offering `h2`.
@@ -883,10 +889,7 @@ impl NaiveOutbound {
         let transport = self
             .tls
             .connect(stream, &self.server)
-            .map_err(|e| Error::Tls {
-                message: format!("NaiveProxy TLS handshake with {}: {e}", self.server),
-                source: None,
-            })?;
+            .map_err(crate::engine::tls::handshake_error)?;
         if transport.negotiated_protocol().as_deref() != Some(b"h2") {
             return Err(Error::protocol("NaiveProxy requires negotiated h2 ALPN"));
         }
@@ -898,6 +901,16 @@ impl NaiveOutbound {
         let deadline = Instant::now() + timeout;
         let tcp = self.dial_tcp(timeout)?;
         self.establish(tcp, target, deadline)
+    }
+
+    fn open_uot(&self, magic: &TargetAddr, end: Instant) -> Result<BoxStream> {
+        self.tunnel_over(self.dial_tcp(left(end)?)?, magic, end)
+    }
+
+    fn udp_client(&self) -> Result<&super::uot::Client> {
+        self.uot
+            .as_ref()
+            .ok_or_else(|| Error::config("NaiveProxy UDP requires udp-over-tcp"))
     }
 
     pub(super) fn tunnel_over(
@@ -1083,6 +1096,17 @@ impl SyncStream for H2Tunnel {
     }
 }
 
+impl super::tcp::SocketHandshake for NaiveOutbound {
+    fn handshake_socket(
+        &self,
+        socket: TcpStream,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        self.tunnel_over(socket, target, end)
+    }
+}
+
 impl OutboundProxy for NaiveOutbound {
     fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
         Some(super::TcpHop::Naive(self))
@@ -1102,6 +1126,9 @@ impl OutboundProxy for NaiveOutbound {
     }
 
     fn disconnect(&self) -> Result<()> {
+        if let Some(client) = &self.uot {
+            client.disconnect();
+        }
         Ok(())
     }
 
@@ -1113,15 +1140,22 @@ impl OutboundProxy for NaiveOutbound {
         Some((self.server.clone(), self.port))
     }
 
-    fn supports_udp(&self) -> bool {
-        false
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
     }
 
-    fn relay_udp_packet(&self, _target: &TargetAddr, _data: &[u8]) -> Result<Vec<u8>> {
-        Err(Error::config(
-            "NaiveProxy is an HTTP/2 `CONNECT` tunnel: it carries one TCP stream per request and \
-             has no datagram form, so UDP cannot be routed through this outbound",
-        ))
+    fn supports_udp(&self) -> bool {
+        self.uot.is_some()
+    }
+
+    fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+        self.udp_client()?
+            .exchange(target, data, |magic, end| self.open_uot(magic, end))
+    }
+
+    fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        self.udp_client()?
+            .submit(target, data, sink, |magic, end| self.open_uot(magic, end))
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
@@ -1177,6 +1211,13 @@ mod tests {
     /// client's tunnel, so agreement between the two means something. The
     /// request it saw comes back over a channel.
     fn spawn_server(status: &'static str) -> (std::net::SocketAddr, mpsc::Receiver<SeenRequest>) {
+        spawn_peer(status, None)
+    }
+
+    fn spawn_peer(
+        status: &'static str,
+        exchange: Option<(&'static [u8], &'static [u8])>,
+    ) -> (std::net::SocketAddr, mpsc::Receiver<SeenRequest>) {
         use courierust::courierust_io::{BufReader, Read as CourierRead, Write as CourierWrite};
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -1325,7 +1366,7 @@ mod tests {
                 return;
             }
 
-            // Echo the tunnel until the client ends it.
+            let mut received = Vec::new();
             loop {
                 match read_frame(&mut tls, &mut buf) {
                     Frame::Data {
@@ -1334,6 +1375,23 @@ mod tests {
                         end_stream,
                         ..
                     } if id == stream_id => {
+                        if let Some((expected, response)) = exchange {
+                            received.extend_from_slice(data.as_slice());
+                            assert!(expected.starts_with(&received));
+                            if received.len() < expected.len() {
+                                continue;
+                            }
+                            send(
+                                &mut tls,
+                                &Frame::Data {
+                                    stream_id,
+                                    data: Bytes::from(response.to_vec()),
+                                    end_stream: true,
+                                    padding: 0,
+                                },
+                            );
+                            return;
+                        }
                         send(
                             &mut tls,
                             &Frame::Data {
@@ -1392,19 +1450,9 @@ mod tests {
     #[test]
     #[ignore = "set CORDUIT_SING_BOX to a sing-box binary with the Naive inbound"]
     fn reference_server_naive_h2() {
-        use std::process::{Child, Command};
-        struct Peer(Child);
-        impl Drop for Peer {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
         const WAIT: Duration = Duration::from_secs(10);
         let dir = tempfile::tempdir().unwrap();
         super::super::test_tls::write_fixture(dir.path());
-        let exe = std::fs::canonicalize(std::env::var_os("CORDUIT_SING_BOX").unwrap()).unwrap();
         let echo = TcpListener::bind("127.0.0.1:0").unwrap();
         echo.set_nonblocking(true).unwrap();
         let port = echo.local_addr().unwrap().port();
@@ -1414,7 +1462,7 @@ mod tests {
             .unwrap();
         let settings = format!(
             r#"{{
-          "log":{{"level":"warn"}},
+          "log":{{"level":"info","output":"peer.log"}},
           "inbounds":[{{"type":"naive","listen":"127.0.0.1","listen_port":{},"network":"tcp",
             "users":[{{"username":"u","password":"p"}}],
             "tls":{{"enabled":true,"certificate_path":"cert.pem","key_path":"key.pem"}}}}],
@@ -1424,19 +1472,7 @@ mod tests {
         }}"#,
             addr.port()
         );
-        std::fs::write(dir.path().join("config.json"), settings).unwrap();
-        let mut peer = Peer(
-            Command::new(exe)
-                .args(["run", "-c", "config.json"])
-                .current_dir(dir.path())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + WAIT;
-        while TcpListener::bind(addr).is_ok() {
-            assert!(peer.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(25));
-        }
+        let _peer = super::super::test_peer::launch(dir.path(), settings);
         let target = TargetAddr::Ip(([192, 0, 2, 7], port).into());
         let untrusted = NaiveOutbound::new(config(addr)).unwrap();
         assert!(matches!(
@@ -1575,6 +1611,42 @@ mod tests {
         assert_eq!(tunnel.read(&mut chunk).unwrap(), 0);
     }
 
+    #[test]
+    fn uot_connect_uses_verified_h2_and_the_versioned_authority() {
+        let target = TargetAddr::Ip("192.0.2.1:443".parse().unwrap());
+        for version in [1u64, 2] {
+            let (authority, request, reply): (_, &[u8], &[u8]) = if version == 1 {
+                (
+                    "sp.udp-over-tcp.arpa:0",
+                    b"\0\xc0\0\x02\x01\x01\xbb\0\x04ping",
+                    b"\0\xc0\0\x02\x01\x01\xbb\0\x04pong",
+                )
+            } else {
+                (
+                    "sp.v2.udp-over-tcp.arpa:0",
+                    b"\x01\x01\xc0\0\x02\x01\x01\xbb\0\x04ping",
+                    b"\0\x04pong",
+                )
+            };
+            let (addr, seen) = spawn_peer("200", Some((request, reply)));
+            let mut cfg = config(addr);
+            cfg.options.insert("udp-over-tcp".into(), true.into());
+            cfg.options
+                .insert("udp-over-tcp-version".into(), version.into());
+            let mut outbound = NaiveOutbound::new(cfg).unwrap();
+            outbound.tls.trust_fixture(super::super::test_tls::CERT);
+            assert!(outbound.supports_udp());
+            assert_eq!(
+                outbound.relay_udp_packet(&target, b"ping").unwrap(),
+                b"pong"
+            );
+            let seen = seen.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(seen.method.as_deref(), Some("CONNECT"));
+            assert_eq!(seen.authority.as_deref(), Some(authority));
+            assert_eq!(seen.authorization.as_deref(), Some("Basic dTpw"));
+        }
+    }
+
     /// A refused `CONNECT` is reported with its status, not as a broken tunnel.
     #[test]
     fn a_refused_connect_reports_the_status() {
@@ -1586,8 +1658,16 @@ mod tests {
                     Duration::from_secs(5),
                 )
                 .map(|_| ())
-                .expect_err("a rejected request must not open a tunnel")
-                .to_string();
+                .expect_err("a rejected request must not open a tunnel");
+            if status == "407" {
+                assert!(matches!(error, Error::Auth { username: None, .. }));
+            } else {
+                assert_eq!(
+                    error.io_cause().unwrap().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            }
+            let error = error.to_string();
             assert!(
                 error.contains(&format!("refused with status {status}")),
                 "{error}"

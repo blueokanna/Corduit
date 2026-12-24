@@ -31,7 +31,7 @@ Apple 平台另提供 `corduit_packet_flow_start_proxy`、`corduit_packet_flow_s
 
 ## 调用约定
 
-1. `args_json` 是**命名参数对象**，例如 `{"tag":"ss-jp","test_url":"http://example.com","timeout_ms":3000}`。无参数时可传 `NULL`、`null` 或 `{}`。JSON 和 RustBinary 入口均拒绝数组、非空标量以及同一对象内的重复键，包括嵌套对象。
+1. `args_json` 是命名参数对象，例如 `{"outbound_name":"ss-jp","timeout_ms":3000}`。无参数时可传 `NULL`、`null` 或 `{}`。JSON 和 RustBinary 入口均拒绝数组、非空标量以及同一对象内的重复键，包括嵌套对象。
 2. 返回的 `data` 是**调用方负责释放**的堆内存（`corduit_string_free` / `corduit_binary_free`）。
 3. 线程安全：内部是同步引擎（work-stealing 池 + 专用线程），无 async runtime；`corduit_call*` 可从任意线程调用。
 4. **不会跨边界 panic**：内部 panic 会被捕获并转为 `code!=0` 的错误响应。
@@ -49,6 +49,7 @@ FFI 配置里的 `options` 是编码为字符串的 JSON 对象。入站选项�
 
 typedef struct { int code; char* data; } FfiResponse;
 extern FfiResponse corduit_call(const char*, const char*);
+extern void corduit_init(void);
 extern void corduit_string_free(char*);
 extern char* corduit_methods(void);
 
@@ -63,7 +64,7 @@ int main(void) {
     corduit_string_free(r.data);
 
     // 2) 带参数调用
-    const char* args = "{\"tag\":\"ss-jp\",\"timeout_ms\":3000}";
+    const char* args = "{\"outbound_name\":\"ss-jp\",\"timeout_ms\":3000}";
     FfiResponse r2 = corduit_call("test_outbound_latency", args);
     if (r2.code == 0) {
         printf("latency result: %s\n", r2.data);

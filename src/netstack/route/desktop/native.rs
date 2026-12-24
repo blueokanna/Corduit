@@ -28,7 +28,7 @@ impl Capture {
                 }
                 self.ipv6_address = None;
             }
-            socket::clear_egress();
+            socket::clear_egress(crate::dns::trusted::clear);
             self.pinned = false;
         }
         Ok(())
@@ -301,6 +301,7 @@ impl RouteManager {
             defaults
                 .each_ref()
                 .map(|r| r.as_ref().map(|d| d.interface.as_str())),
+            crate::dns::trusted::capture_desktop,
         )?;
         self.desktop.pinned = true;
         let result = (|| {

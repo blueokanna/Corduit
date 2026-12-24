@@ -22,6 +22,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -32,22 +34,94 @@ jobs:
       - name: Check
         run: cargo check --locked --workspace --all-targets --all-features
 
+      - name: Validate README and wiki links
+        if: runner.os == 'Linux'
+        run: python3 scripts/prepare_wiki.py
+
+      - name: Report Rust file sizes against the first parent
+        if: runner.os == 'Linux'
+        run: python3 scripts/source_sizes.py --base HEAD^ >> "$GITHUB_STEP_SUMMARY"
+
       - name: Test
         run: cargo test --locked --workspace
 
       - name: Test all features
         run: cargo test --locked --workspace --all-features
 
-      - name: Linux dual-stack TUN in an isolated network namespace
+      - name: Build and execute the WebAssembly profile policy
+        if: runner.os == 'Linux'
+        env:
+          RUST_MIN_STACK: '16777216'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo test --locked --manifest-path scripts/profile-policy/Cargo.toml
+          cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release
+          cargo test --locked --all-features --test profile_policy -- --ignored
+
+      - name: Check rule sets and loopback transports with sing-box 1.14.10
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          work=$(mktemp -d)
+          archive=sing-box-1.14.10-linux-amd64
+          curl -fsSL --retry 3 --max-time 120 "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/$archive.tar.gz" -o "$work/release.tar.gz"
+          echo "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef  $work/release.tar.gz" | sha256sum -c -
+          tar -C "$work" -xzf "$work/release.tar.gz" "$archive/sing-box"
+          export CORDUIT_SING_BOX="$work/$archive/sing-box"
+          python3 scripts/check_sing_box.py
+
+      - name: Fuzz profiles, Wasm and dual-stack packets with LLVM coverage
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          python3 scripts/fuzz_profiles.py --runs 512
+          python3 scripts/fuzz_profiles.py --target wasm_transform --runs 4096
+          python3 scripts/fuzz_profiles.py --target wire_packets --runs 32768
+
+      - name: Linux dual-stack TUN, cgroup eBPF and transparent UDP in isolated network namespaces
         if: runner.os == 'Linux'
         shell: bash
         run: |
           test -c /dev/net/tun
           binary=$(cargo test --locked --all-features --test linux_tun --no-run --message-format=json |
             jq -ser 'map(select(.reason == "compiler-artifact" and .target.name == "linux_tun" and .executable != null)) | select(length == 1) | .[0].executable')
-          test_name=global_capture_and_teardown
-          "$binary" --include-ignored --exact "$test_name" --list | grep -Fx "$test_name: test"
-          sudo -n timeout 60s unshare --net -- "$binary" --include-ignored --exact "$test_name" --nocapture
+          if ! command -v nft >/dev/null; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install --no-install-recommends -y nftables
+          fi
+          for test_name in global_capture_and_teardown \
+            ebpf::marked_sockets_reach_tun \
+            ebpf::runtime_uid_policy_forwards_dns_and_cleans_up_on_stop \
+            tproxy::intercepted_udp_preserves_each_original_endpoint; do
+            "$binary" --ignored --exact "$test_name" --list | grep -Fx "$test_name: test"
+            sudo -n timeout 60s unshare --net -- "$binary" --ignored --exact "$test_name" --nocapture
+          done
+          library=$(cargo test --locked --all-features --lib --no-run --message-format=json |
+            jq -ser 'map(select(.reason == "compiler-artifact" and .target.name == "corduit" and .executable != null)) | select(length == 1) | .[0].executable')
+          test_name=engine::inbound::transparent::udp::tests::replies_use_the_original_source_and_release_the_socket
+          "$library" --ignored --exact "$test_name" --list | grep -Fx "$test_name: test"
+          sudo -n timeout 60s unshare --net -- sh -ec 'ip link set lo up && exec "$@"' sh \
+            "$library" --ignored --exact "$test_name" --nocapture
+
+      - name: Verify Windows WFP sessions and dual-stack traffic on a disposable Wintun
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $cases = @(
+            'netstack::wfp::tests::dynamic_session_installs_and_removes_only_its_own_filters',
+            'netstack::windows_route::adapter::integration::wintun_egress_and_restoration'
+          )
+          foreach ($case in $cases) {
+            $result = cargo test --locked --all-features --lib -- --ignored --exact $case --color=never
+            $result
+            if ($LASTEXITCODE -ne 0 -or -not ($result -match '^test result: ok\. 1 passed;')) {
+              throw "Failed Windows networking test $case"
+            }
+          }
 
       - name: Verify native macOS utun creation, MTU and teardown
         if: runner.os == 'macOS'
@@ -99,7 +173,7 @@ jobs:
         run: cargo +1.95.0 test --locked --workspace --all-features
 
       - name: Check no_std (MSRV)
-        run: cargo +1.95.0 check --locked --no-default-features
+        run: cargo +1.95.0 check --locked --no-default-features --all-targets
 
       - name: Check portable protocol cores on Cortex-M0 (MSRV)
         run: cargo +1.95.0 check --locked --no-default-features --features solidtcp-core,wireguard-core,ikev2-core,sstp-core,tailscale-core,easytier-core,tls13-core,reality-core --target thumbv6m-none-eabi
@@ -191,6 +265,13 @@ jobs:
             tests/apple_packet_input.swift -o "$RUNNER_TEMP/packet-input"
           "$RUNNER_TEMP/packet-input"
 
+      - name: Verify full and per-app routing scopes and macOS application rules
+        run: |
+          xcrun swiftc -swift-version 6 -parse-as-library platform/apple/CorduitAppScope.swift \
+            platform/apple/CorduitTunnelConfiguration.swift platform/apple/host/PerAppManager.swift \
+            tests/apple_app_scope.swift -o "$RUNNER_TEMP/app-scope"
+          "$RUNNER_TEMP/app-scope"
+
       - name: Type-check Packet Tunnel Provider against both Apple SDKs
         shell: bash
         run: |
@@ -254,6 +335,9 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Check module layers across feature and target branches
+        run: cargo test --locked --no-default-features --test module_layers
+
       - name: Check (all features, all targets)
         run: cargo check --locked --workspace --all-targets --all-features
 
@@ -261,9 +345,15 @@ jobs:
         run: cargo test --locked --workspace --all-features
 
       - name: Check (std, no optional protocols)
-        run: cargo check --locked --no-default-features --features std
+        run: cargo check --locked --no-default-features --features std --all-targets
       - name: Test (std, no optional protocols)
         run: cargo test --locked --workspace --no-default-features --features std
+
+      - name: Check independent tunnel and QUIC features
+        run: |
+          for feature in sstp-core ip-tunnel sstp quic tuic hysteria hysteria2; do
+            cargo check --locked --no-default-features --features "$feature" --lib
+          done
 
       - name: Check (no_std core, bare-metal target)
         run: |
@@ -284,15 +374,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Prepare wiki pages and validate internal links
+        run: python3 scripts/prepare_wiki.py
+
       - name: Clone wiki repository
         run: |
           git clone "https://x-access-token:${WIKI_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" wiki-out
 
       - name: Sync wiki pages
         run: |
-          # Replace the wiki content with the tracked source of truth.
-          rm -rf wiki-out/*
-          cp -R wiki/* wiki-out/
+          # Preserve attachments and use the same page names and links as the checked archive.
+          rm -f wiki-out/*.md
+          python3 -m zipfile -e target/github-wiki.zip wiki-out
           cd wiki-out
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

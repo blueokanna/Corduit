@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::proxy_provider::HealthCheckConfig;
+use crate::engine::config::subscriptions::HealthCheckConfig;
 
 fn entries(root: &mut Map, key: &str, clash: bool) -> Result<Vec<Value>> {
     if !clash {

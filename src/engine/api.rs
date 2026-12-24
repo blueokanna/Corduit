@@ -73,6 +73,7 @@ struct HealthResponse {
 #[derive(NsonSerialize)]
 struct ProxyInfo {
     tag: String,
+    icon: Option<String>,
     proxy_type: String,
     server: Option<String>,
     port: Option<u16>,
@@ -201,6 +202,7 @@ fn get_proxies(state: &ApiState) -> Response<Body> {
                 .unwrap_or(false);
 
             ProxyInfo {
+                icon: outbound.icon().map(str::to_owned),
                 tag: outbound.tag,
                 proxy_type: outbound.outbound_type.as_str().to_string(),
                 server: outbound.server,
@@ -226,6 +228,7 @@ fn get_proxy(state: &ApiState, tag: &str) -> Response<Body> {
         json_response(
             StatusCode::OK,
             &ApiResponse::success(ProxyInfo {
+                icon: outbound.icon().map(str::to_owned),
                 tag: outbound.tag,
                 proxy_type: outbound.outbound_type.as_str().to_string(),
                 server: outbound.server,
@@ -256,7 +259,7 @@ fn update_config(state: &ApiState, body: String) -> Response<Body> {
             );
         }
     };
-    match crate::api::reload_dashboard(&state.proxy_manager, request.config) {
+    match state.proxy_manager.reload_from_dashboard(request.config) {
         Ok(()) => json_response(
             StatusCode::OK,
             &ApiResponse::success("Configuration updated successfully".to_string()),

@@ -1,16 +1,20 @@
+use super::packet_encoding::{self, Encoding};
+use super::stream_udp::{BUDGET, DatagramStream, Reply, Sessions, remaining};
 use super::transport::{self, Transport};
+use super::{UdpReplySink, udp_sessions};
+use crate::common::CancellationToken;
 use crate::common::lru::LruCache;
-use crate::common::stream::BoxStream;
+use crate::common::stream::handshake::{Handshake, left};
+use crate::common::stream::{BoxStream, RELAY_READ_POLL};
 use crate::crypto::aead::{Aead, Aes128Gcm, ChaCha20Poly1305};
 use crate::crypto::digest::Digest;
 use crate::crypto::hash::{Md5, Sha256};
 use crate::crypto::stream::Aes;
 use crate::crypto::uuid::Uuid;
 use crate::engine::config::OutboundConfig;
-use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
-use courierust::courierust_net::outbound::generation;
+use bytes::Bytes;
 use parking_lot::Mutex;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -30,13 +34,14 @@ const RESPONSE_LENGTH_IV_SALT: &[u8] = b"AEAD Resp Header Len IV";
 const RESPONSE_HEADER_KEY_SALT: &[u8] = b"AEAD Resp Header Key";
 const RESPONSE_HEADER_IV_SALT: &[u8] = b"AEAD Resp Header IV";
 const KDF_BASE_SALT: &[u8] = b"VMess AEAD KDF";
-const VMESS_READ_POLL: Duration = Duration::from_millis(500);
+const UDP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmessCommand {
     Tcp = 0x01,
     Udp = 0x02,
+    Mux = 0x03,
 }
 
 impl VmessCommand {
@@ -44,6 +49,7 @@ impl VmessCommand {
         match value {
             0x01 => Some(VmessCommand::Tcp),
             0x02 => Some(VmessCommand::Udp),
+            0x03 => Some(VmessCommand::Mux),
             _ => None,
         }
     }
@@ -94,25 +100,25 @@ pub enum VmessAddressType {
 
 const CHUNK_STREAM: u8 = 0x01;
 
-type UdpSlot = Arc<Mutex<Option<VmessUdpSession>>>;
+type UdpSlot = Arc<Mutex<()>>;
 
-struct VmessUdpSession {
-    stream: BoxStream,
-    request_key: [u8; 16],
-    request_iv: [u8; 16],
-    response_key: [u8; 16],
-    response_iv: [u8; 16],
-    request_count: u16,
-    response_count: u16,
-    expected_response_header: u8,
-    network: u64,
-    last_used: Instant,
+enum DatagramMode {
+    Plain,
+    PacketAddr(TargetAddr),
+    Xudp(Box<MuxSession>),
 }
 
-impl VmessUdpSession {
-    fn reusable(&self) -> bool {
-        self.network == generation() && self.last_used.elapsed() < Duration::from_secs(60)
-    }
+struct MuxSession {
+    target: TargetAddr,
+    first: bool,
+    reply: packet_encoding::Frame,
+}
+
+struct VmessDatagrams {
+    mode: DatagramMode,
+    stream: VmessStream,
+    active: Instant,
+    frame_end: Option<Instant>,
 }
 
 pub struct VmessOutbound {
@@ -121,6 +127,7 @@ pub struct VmessOutbound {
     port: u16,
     cipher: VmessCipher,
     udp_enabled: bool,
+    udp_encoding: Encoding,
     cmd_key: [u8; 16],
     /// `alterId > 0` asks for the pre-AEAD handshake — what a legacy-configured
     /// server accepts, and therefore what has to be sent to it.
@@ -136,7 +143,8 @@ pub struct VmessOutbound {
     /// `fingerprint` / `security: reality`: handshake options courierust's
     /// connector cannot express (parsed at construction, fail-closed).
     advanced: crate::engine::tls::AdvancedTlsOptions,
-    udp_sessions: Mutex<LruCache<TargetAddr, UdpSlot>>,
+    exchanges: Mutex<LruCache<TargetAddr, UdpSlot>>,
+    associations: Sessions<VmessDatagrams>,
 }
 
 pub struct VmessHeader {
@@ -211,6 +219,7 @@ impl VmessOutbound {
             return Err(Error::config("Unsupported VMess cipher"));
         }
         let udp_enabled = transport::flag(&config, "udp", true)?;
+        let udp_encoding = Encoding::parse(&config, false)?;
         let tls_enabled = transport::flag(&config, "tls", false)?;
         let (sni, skip_cert_verify, reality) = transport::tls_settings(&config, tls_enabled)?;
         let host = sni.as_deref().unwrap_or(&server);
@@ -242,6 +251,7 @@ impl VmessOutbound {
             port,
             cipher,
             udp_enabled,
+            udp_encoding,
             cmd_key,
             legacy,
             alter_uuids,
@@ -251,7 +261,8 @@ impl VmessOutbound {
             sni,
             alpn,
             advanced,
-            udp_sessions: Mutex::new(LruCache::new(std::num::NonZeroUsize::new(1024).unwrap())),
+            exchanges: Mutex::new(LruCache::new(std::num::NonZeroUsize::new(1024).unwrap())),
+            associations: Sessions::new(),
         })
     }
 
@@ -334,10 +345,12 @@ impl VmessOutbound {
         header_buf.push(0x00);
         header_buf.push(header.command as u8);
 
-        header_buf.extend_from_slice(&header.port.to_be_bytes());
-
-        header_buf.push(header.address_type as u8);
-        header_buf.extend_from_slice(&header.address);
+        // A mux request carries its destination in the first NEW frame.
+        if header.command != VmessCommand::Mux {
+            header_buf.extend_from_slice(&header.port.to_be_bytes());
+            header_buf.push(header.address_type as u8);
+            header_buf.extend_from_slice(&header.address);
+        }
 
         if header.padding_length > 0 {
             let mut padding = vec![0u8; header.padding_length as usize];
@@ -428,71 +441,6 @@ impl VmessOutbound {
         Ok(result)
     }
 
-    /// Consume the AEAD response header, the way v2ray's AEAD client does
-    /// (`proxy/vmess/encoding/client.go`): an 18-byte encrypted length
-    /// followed by that many bytes plus the AEAD tag, keyed by
-    /// `KDF(responseBodyKey, "AEAD Resp Header Len Key")` and
-    /// `KDF(responseBodyKey, "AEAD Resp Header Key")` with the matching IV
-    /// salts. The first decrypted byte has to echo what this session put into
-    /// its request header.
-    ///
-    /// This runs before the first body chunk: the header is not part of the
-    /// chunk stream, so a reader that starts with a chunk parses ciphertext
-    /// as a length and fails on the first byte.
-    fn read_response_header<S: Read + ?Sized>(
-        &self,
-        stream: &mut S,
-        response_key: &[u8; 16],
-        response_iv: &[u8; 16],
-        expected_response_header: u8,
-        deadline: Option<Instant>,
-    ) -> Result<()> {
-        if self.legacy {
-            let mut block = [0u8; 4];
-            read_exact_with_deadline(stream, &mut block, deadline)?;
-            aes128_cfb_decrypt(response_key, response_iv, &mut block)?;
-            if block[0] != expected_response_header {
-                return Err(Error::protocol(format!(
-                    "Unexpected response header byte: expected {expected_response_header}, got {}",
-                    block[0]
-                )));
-            }
-            if block[2] != 0 {
-                return Err(Error::protocol(
-                    "legacy VMess response carries a dynamic port, which is not supported",
-                ));
-            }
-            return Ok(());
-        }
-
-        let mut encrypted_length = [0u8; 2 + VMESS_AEAD_AUTH_LEN];
-        read_exact_with_deadline(stream, &mut encrypted_length, deadline)?;
-        let length = open_response_header_length(response_key, response_iv, &encrypted_length)
-            .map_err(|e| Error::protocol(e.to_string()))?;
-        if length > VMESS_RESPONSE_HEADER_MAX {
-            return Err(Error::protocol(format!(
-                "Response header length {length} is out of range"
-            )));
-        }
-
-        let mut encrypted_payload = vec![0u8; length + VMESS_AEAD_AUTH_LEN];
-        read_exact_with_deadline(stream, &mut encrypted_payload, deadline)?;
-        let decrypted = open_response_header_payload(response_key, response_iv, &encrypted_payload)
-            .map_err(|e| Error::protocol(e.to_string()))?;
-
-        if decrypted.len() < 4 {
-            return Err(Error::protocol("Decrypted response header is too short"));
-        }
-        if decrypted[0] != expected_response_header {
-            return Err(Error::protocol(format!(
-                "Unexpected response header byte: expected {expected_response_header}, got {}",
-                decrypted[0]
-            )));
-        }
-
-        Ok(())
-    }
-
     fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
         let tls = self.tls_enabled.then_some(transport::TlsOptions {
             sni: self.sni.as_deref().unwrap_or(&self.server),
@@ -504,9 +452,22 @@ impl VmessOutbound {
             .connect(&self.server, self.port, tls, timeout)
     }
 
-    fn tcp_stream(&self, mut stream: BoxStream, target: &TargetAddr) -> Result<VmessStream> {
+    fn open_stream(
+        &self,
+        mut stream: BoxStream,
+        target: &TargetAddr,
+        command: VmessCommand,
+        end: Instant,
+    ) -> Result<VmessStream> {
+        let mut writer = Handshake {
+            io: &mut *stream,
+            end,
+        };
         let (request_key, request_iv, response_header) =
-            self.handshake(&mut *stream, target, VmessCommand::Tcp)?;
+            self.handshake(&mut writer, target, command)?;
+        left(end)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
         Ok(VmessStream::new(
             stream,
             self.cipher,
@@ -525,6 +486,12 @@ impl VmessOutbound {
         target: &TargetAddr,
         cmd: VmessCommand,
     ) -> Result<([u8; 16], [u8; 16], u8)> {
+        if (target.port() == 0
+            && !(cmd == VmessCommand::Udp && self.udp_encoding.is_placeholder(target)))
+            || matches!(target, TargetAddr::Domain(host, _) if host.is_empty() || host.len() > 255 || host.bytes().any(|b| b <= b' ' || b == 127))
+        {
+            return Err(Error::protocol("Invalid VMess destination"));
+        }
         let request_key = self.generate_request_key();
         let request_iv = self.generate_request_iv();
         let response_header_byte: u8 = crate::engine::random::u8();
@@ -581,28 +548,30 @@ impl VmessOutbound {
         self.udp_enabled
     }
 
-    fn open_udp(&self, target: &TargetAddr) -> Result<VmessUdpSession> {
-        let network = generation();
-        let mut stream = self.connect_transport(Duration::from_secs(30))?;
-        stream.set_read_timeout(Some(VMESS_READ_POLL))?;
-        let (request_key, request_iv, expected_response_header) =
-            self.handshake(&mut *stream, target, VmessCommand::Udp)?;
-        Ok(VmessUdpSession {
-            stream,
-            request_key,
-            request_iv,
-            expected_response_header,
-            response_key: self.generate_response_key(&request_key),
-            response_iv: self.generate_response_iv(&request_iv),
-            request_count: 0,
-            response_count: 0,
-            network,
-            last_used: Instant::now(),
+    fn open_udp(&self, target: &TargetAddr, end: Instant) -> Result<VmessDatagrams> {
+        let io = self.connect_transport(remaining(end)?)?;
+        let (command, mode) = match self.udp_encoding {
+            Encoding::Plain => (VmessCommand::Udp, DatagramMode::Plain),
+            Encoding::PacketAddr => (VmessCommand::Udp, DatagramMode::PacketAddr(target.clone())),
+            Encoding::Xudp => (
+                VmessCommand::Mux,
+                DatagramMode::Xudp(Box::new(MuxSession {
+                    target: target.clone(),
+                    first: true,
+                    reply: packet_encoding::Frame::new(),
+                })),
+            ),
+        };
+        Ok(VmessDatagrams {
+            mode,
+            stream: self.open_stream(io, &self.udp_encoding.destination(target), command, end)?,
+            active: Instant::now(),
+            frame_end: None,
         })
     }
 
     fn udp_slot(&self, target: &TargetAddr) -> Result<UdpSlot> {
-        let mut sessions = self.udp_sessions.lock();
+        let mut sessions = self.exchanges.lock();
         if let Some(slot) = sessions.get(target) {
             return Ok(slot.clone());
         }
@@ -624,15 +593,10 @@ impl VmessOutbound {
     }
 
     pub fn cleanup_udp_sessions(&self) {
-        let mut sessions = self.udp_sessions.lock();
+        let mut sessions = self.exchanges.lock();
         let expired: Vec<_> = sessions
             .iter()
-            .filter(|(_, slot)| {
-                Arc::strong_count(slot) == 1
-                    && slot
-                        .try_lock()
-                        .is_some_and(|s| s.as_ref().is_none_or(|s| !s.reusable()))
-            })
+            .filter(|(_, slot)| Arc::strong_count(slot) == 1)
             .map(|(target, _)| target.clone())
             .collect();
         let retired: Vec<_> = expired
@@ -643,30 +607,23 @@ impl VmessOutbound {
         drop(retired);
     }
 
-    fn write_datagram(&self, session: &mut VmessUdpSession, data: &[u8]) -> Result<()> {
-        let frame = self.encrypt_chunk(
-            data,
-            &session.request_key,
-            &session.request_iv,
-            session.request_count,
-        )?;
-        if session.network != generation() {
-            return Err(Error::network("Network changed during VMess UDP setup"));
-        }
-        session.stream.write_all(&frame)?;
-        session.stream.flush()?;
-        Ok(())
-    }
-
-    fn validate_datagram(&self, data: &[u8]) -> Result<()> {
+    fn validate_datagram(&self, target: &TargetAddr, data: &[u8]) -> Result<()> {
         if !self.udp_enabled {
             return Err(Error::config("VMess UDP is disabled"));
         }
-        let overhead = if matches!(self.cipher, VmessCipher::None | VmessCipher::Zero) {
-            0
-        } else {
-            16
-        };
+        udp_sessions::validate(target, data.len())?;
+        if self.udp_encoding == Encoding::Xudp {
+            return Ok(());
+        }
+        if self.udp_encoding == Encoding::Plain && data.is_empty() {
+            return Err(Error::protocol("An empty VMess chunk closes the stream"));
+        }
+        let overhead = self.udp_encoding.packet_overhead(target)?
+            + if matches!(self.cipher, VmessCipher::None | VmessCipher::Zero) {
+                0
+            } else {
+                16
+            };
         if data.len() > u16::MAX as usize - overhead {
             return Err(Error::protocol("VMess UDP frame too large"));
         }
@@ -674,212 +631,28 @@ impl VmessOutbound {
     }
 
     pub fn relay_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        self.validate_datagram(data)?;
-        // Counter allocation and wire order must agree. Any partial frame or
-        // failed exchange retires the stream before the next waiter runs.
+        self.validate_datagram(target, data)?;
+        let end = Instant::now() + BUDGET;
         let slot = self.udp_slot(target)?;
-        let mut guard = slot.lock();
-        let mut session = match guard.take().filter(VmessUdpSession::reusable) {
-            Some(session) => session,
-            None => self.open_udp(target)?,
-        };
-        self.write_datagram(&mut session, data)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        if session.response_count == 0 {
-            self.read_response_header(
-                &mut *session.stream,
-                &session.response_key,
-                &session.response_iv,
-                session.expected_response_header,
-                Some(deadline),
-            )?;
-        }
-        let response = self.read_response_chunk(
-            &mut *session.stream,
-            &session.response_key,
-            &session.response_iv,
-            session.response_count,
-            deadline,
-        )?;
-        if generation() != session.network {
-            return Err(Error::network("Network changed during VMess UDP exchange"));
-        }
-        if let (Some(request), Some(reply)) = (
-            session.request_count.checked_add(1),
-            session.response_count.checked_add(1),
-        ) {
-            session.request_count = request;
-            session.response_count = reply;
-            session.last_used = Instant::now();
-            *guard = Some(session);
-        }
-        Ok(response)
+        let _guard = slot
+            .try_lock_until(end)
+            .ok_or_else(|| Error::network("VMess UDP exchange timed out"))?;
+        self.associations
+            .exchange(target, data, end, UDP_RESPONSE_TIMEOUT, || {
+                self.open_udp(target, end)
+            })
     }
 
     /// A reply to a one-way datagram must not be consumed by a later exchange.
     pub fn send_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<()> {
-        self.validate_datagram(data)?;
-        self.write_datagram(&mut self.open_udp(target)?, data)
-    }
-
-    fn encrypt_chunk(
-        &self,
-        data: &[u8],
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        count: u16,
-    ) -> Result<Vec<u8>> {
-        match self.cipher {
-            VmessCipher::Aes128Gcm | VmessCipher::Auto => {
-                self.encrypt_aes_gcm(data, key, iv, count)
-            }
-            VmessCipher::Chacha20Poly1305 => self.encrypt_chacha20(data, key, iv, count),
-            VmessCipher::None | VmessCipher::Zero => {
-                let mut result = Vec::with_capacity(2 + data.len());
-                result.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                result.extend_from_slice(data);
-                Ok(result)
-            }
+        self.validate_datagram(target, data)?;
+        let end = Instant::now() + BUDGET;
+        let network = courierust::courierust_net::outbound::generation();
+        let mut tunnel = self.open_udp(target, end)?;
+        if network != courierust::courierust_net::outbound::generation() {
+            return Err(Error::network("Network changed during VMess UDP setup"));
         }
-    }
-
-    fn encrypt_aes_gcm(
-        &self,
-        data: &[u8],
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        count: u16,
-    ) -> Result<Vec<u8>> {
-        let cipher = Aes128Gcm::new_from_slice(key)
-            .map_err(|e| Error::protocol(format!("Failed to create AES-GCM cipher: {}", e)))?;
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..2].copy_from_slice(&count.to_be_bytes());
-        nonce_bytes[2..].copy_from_slice(&iv[2..12]);
-
-        let encrypted = cipher
-            .encrypt(&nonce_bytes, data, &[])
-            .map_err(|e| Error::protocol(format!("Failed to encrypt data: {:?}", e)))?;
-
-        let length = (encrypted.len() as u16).to_be_bytes();
-        let mut result = Vec::with_capacity(2 + encrypted.len());
-        result.extend_from_slice(&length);
-        result.extend_from_slice(&encrypted);
-        Ok(result)
-    }
-
-    fn encrypt_chacha20(
-        &self,
-        data: &[u8],
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        count: u16,
-    ) -> Result<Vec<u8>> {
-        let full_key = chacha20_poly1305_key(key);
-
-        let cipher = ChaCha20Poly1305::new_from_slice(&full_key)
-            .map_err(|e| Error::protocol(format!("Failed to create ChaCha20 cipher: {}", e)))?;
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..2].copy_from_slice(&count.to_be_bytes());
-        nonce_bytes[2..].copy_from_slice(&iv[2..12]);
-
-        let encrypted = cipher
-            .encrypt(&nonce_bytes, data, &[])
-            .map_err(|e| Error::protocol(format!("Failed to encrypt data: {:?}", e)))?;
-
-        let length = (encrypted.len() as u16).to_be_bytes();
-        let mut result = Vec::with_capacity(2 + encrypted.len());
-        result.extend_from_slice(&length);
-        result.extend_from_slice(&encrypted);
-        Ok(result)
-    }
-
-    fn decrypt_chunk(
-        &self,
-        data: &[u8],
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        count: u16,
-    ) -> Result<Vec<u8>> {
-        match self.cipher {
-            VmessCipher::Aes128Gcm | VmessCipher::Auto => {
-                self.decrypt_aes_gcm(data, key, iv, count)
-            }
-            VmessCipher::Chacha20Poly1305 => self.decrypt_chacha20(data, key, iv, count),
-            VmessCipher::None | VmessCipher::Zero => Ok(data.to_vec()),
-        }
-    }
-
-    fn decrypt_aes_gcm(
-        &self,
-        data: &[u8],
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        count: u16,
-    ) -> Result<Vec<u8>> {
-        let cipher = Aes128Gcm::new_from_slice(key)
-            .map_err(|e| Error::protocol(format!("Failed to create AES-GCM cipher: {}", e)))?;
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..2].copy_from_slice(&count.to_be_bytes());
-        nonce_bytes[2..].copy_from_slice(&iv[2..12]);
-
-        let decrypted = cipher
-            .decrypt(&nonce_bytes, data, &[])
-            .map_err(|e| Error::protocol(format!("Failed to decrypt data: {:?}", e)))?;
-
-        Ok(decrypted)
-    }
-
-    fn decrypt_chacha20(
-        &self,
-        data: &[u8],
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        count: u16,
-    ) -> Result<Vec<u8>> {
-        let full_key = chacha20_poly1305_key(key);
-
-        let cipher = ChaCha20Poly1305::new_from_slice(&full_key)
-            .map_err(|e| Error::protocol(format!("Failed to create ChaCha20 cipher: {}", e)))?;
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..2].copy_from_slice(&count.to_be_bytes());
-        nonce_bytes[2..].copy_from_slice(&iv[2..12]);
-
-        let decrypted = cipher
-            .decrypt(&nonce_bytes, data, &[])
-            .map_err(|e| Error::protocol(format!("Failed to decrypt data: {:?}", e)))?;
-
-        Ok(decrypted)
-    }
-
-    /// Read one length-prefixed response chunk and open it with the `count`-th
-    /// nonce of the direction. The caller owns the counter: chunk `n` is only
-    /// decryptable with nonce `n`, so both the value and its increment have to
-    /// track every read (a fresh session starts at zero).
-    fn read_response_chunk<S: Read + ?Sized>(
-        &self,
-        stream: &mut S,
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        count: u16,
-        deadline: Instant,
-    ) -> std::io::Result<Vec<u8>> {
-        let mut length_buf = [0u8; 2];
-        read_exact_deadline(stream, &mut length_buf, deadline)?;
-
-        let length = u16::from_be_bytes(length_buf) as usize;
-        if length == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut data = vec![0u8; length];
-        read_exact_deadline(stream, &mut data, deadline)?;
-
-        self.decrypt_chunk(&data, key, iv, count)
-            .map_err(|e| std::io::Error::other(e.to_string()))
+        tunnel.send(data, end)
     }
 }
 
@@ -926,61 +699,6 @@ fn open_response_header_payload(
         .map_err(|e| std::io::Error::other(format!("vmess: response header: {e}")))
 }
 
-/// Read exactly `buf.len()` bytes, retrying transient read timeouts until
-/// `deadline`. Safe to retry: a `read` that returns `WouldBlock`/`TimedOut`
-/// consumes no bytes, and the courierust TLS record layer resumes from the
-/// exact byte across a mid-record timeout.
-fn read_exact_deadline<R: Read + ?Sized>(
-    stream: &mut R,
-    buf: &mut [u8],
-    deadline: Instant,
-) -> std::io::Result<()> {
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        match stream.read(&mut buf[pos..]) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF",
-                ));
-            }
-            Ok(n) => pos += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "read timed out",
-                    ));
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-/// `read_exact` that honours an optional deadline, which is how the response
-/// header reads fit both the blocking relay path and the bounded latency path.
-fn read_exact_with_deadline<R: Read + ?Sized>(
-    stream: &mut R,
-    buf: &mut [u8],
-    deadline: Option<Instant>,
-) -> Result<()> {
-    match deadline {
-        Some(deadline) => {
-            read_exact_deadline(stream, buf, deadline).map_err(|e| Error::network(e.to_string()))
-        }
-        None => stream
-            .read_exact(buf)
-            .map_err(|e| Error::network(format!("Failed to read the response header: {e}"))),
-    }
-}
-
 impl OutboundProxy for VmessOutbound {
     fn connect(&self) -> Result<()> {
         let _stream = self.connect_transport(Duration::from_secs(30))?;
@@ -994,6 +712,8 @@ impl OutboundProxy for VmessOutbound {
     }
 
     fn disconnect(&self) -> Result<()> {
+        self.associations.disconnect();
+        self.cleanup_udp_sessions();
         Ok(())
     }
 
@@ -1009,13 +729,22 @@ impl OutboundProxy for VmessOutbound {
         self.udp_enabled
     }
 
+    fn accepts_udp_domain(&self, require_ip_reply: bool) -> bool {
+        self.udp_enabled && self.udp_encoding.accepts_domain(require_ip_reply)
+    }
+
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        if !self.udp_enabled {
-            return Err(Error::config(
-                "UDP relay is not enabled for this VMess proxy",
-            ));
-        }
         self.relay_udp(target, data)
+    }
+
+    fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        self.validate_datagram(target, data)?;
+        if self.udp_encoding == Encoding::Plain {
+            sink.check_unaddressed(target)?;
+        }
+        let end = Instant::now() + BUDGET;
+        self.associations
+            .submit(target, data, sink, end, || self.open_udp(target, end))
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
@@ -1025,31 +754,37 @@ impl OutboundProxy for VmessOutbound {
             Err(_) => TargetAddr::Domain(probe.url.host.clone(), probe.url.port),
         };
         let stream = probe.bound_stream(self.connect_transport(probe.remaining()?)?);
-        probe.finish_stream(Box::new(self.tcp_stream(stream, &target)?))
+        let end = Instant::now() + probe.remaining()?;
+        probe.finish_stream(Box::new(self.open_stream(
+            stream,
+            &target,
+            VmessCommand::Tcp,
+            end,
+        )?))
     }
 
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        Some(super::TcpHop::Entry(self))
     }
 
-    fn relay_tcp_with_connection(
+    fn tcp_dialer(&self) -> Option<&dyn super::TcpDialer> {
+        Some(self)
+    }
+}
+
+impl super::RelayEntry for VmessOutbound {
+    fn dial_entry(
         &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<Arc<TrackedConnection>>,
-    ) -> Result<()> {
-        let stream = self.connect_transport(Duration::from_secs(30))?;
-        let vmess_stream = self.tcp_stream(stream, &target)?;
-
-        tracing::debug!(
-            "VMess: relaying TCP to {} via {}:{} (tls={})",
-            target,
-            self.server,
-            self.port,
-            self.tls_enabled
-        );
-
-        relay_streams!(inbound, vmess_stream, connection)
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        super::tcp::check_cancelled(cancel)?;
+        let io = self.connect_transport(left(end)?)?;
+        super::tcp::check_cancelled(cancel)?;
+        let stream = self.open_stream(io, target, VmessCommand::Tcp, end)?;
+        super::tcp::check_cancelled(cancel)?;
+        Ok(Box::new(stream))
     }
 }
 
@@ -1299,6 +1034,144 @@ impl VmessStream {
         self.fill.clear();
         self.fill.resize(2, 0);
         self.filled = 0;
+    }
+}
+
+impl DatagramStream for VmessDatagrams {
+    fn last_activity(&self) -> Instant {
+        self.active
+    }
+
+    fn send(&mut self, data: &[u8], end: Instant) -> Result<()> {
+        let stream = &mut self.stream;
+        if *stream.enc_exhausted.get_mut() {
+            return Err(Error::protocol("VMess UDP request counter exhausted"));
+        }
+        let mut encoded = Vec::new();
+        let data = match &mut self.mode {
+            DatagramMode::Plain => data,
+            DatagramMode::PacketAddr(target) => {
+                encoded.reserve_exact(data.len() + 19);
+                packet_encoding::packet_address(&mut encoded, target)?;
+                encoded.extend_from_slice(data);
+                encoded.as_slice()
+            }
+            DatagramMode::Xudp(session) => {
+                Encoding::Xudp.encode_stream(&mut encoded, &session.target, data, session.first)?;
+                let mut writer = Handshake { io: stream, end };
+                writer.write_all(&encoded)?;
+                writer.flush()?;
+                remaining(end)?;
+                session.first = false;
+                self.active = Instant::now();
+                return Ok(());
+            }
+        };
+        // Plain and PacketAddr datagrams each occupy exactly one VMess chunk.
+        let count = *stream.enc_count.get_mut();
+        let frame =
+            encrypt_chunk_static(stream.cipher, data, &stream.enc_key, &stream.enc_iv, count)?;
+        let mut writer = Handshake {
+            io: &mut **stream.inner.get_mut(),
+            end,
+        };
+        writer.write_all(&frame)?;
+        writer.flush()?;
+        remaining(end)?;
+        *stream.enc_count.get_mut() = count.wrapping_add(1);
+        *stream.enc_exhausted.get_mut() = count == u16::MAX;
+        self.active = Instant::now();
+        Ok(())
+    }
+
+    fn receive(&mut self, target: &TargetAddr, end: Instant) -> Result<Option<Reply>> {
+        let end = end.min(self.frame_end.unwrap_or(end));
+        let stream = &mut self.stream;
+        if let DatagramMode::Xudp(session) = &mut self.mode {
+            if session.reply.started.is_some_and(|t| t.elapsed() >= BUDGET) {
+                return Err(Error::network("VMess XUDP reply timed out"));
+            }
+            // Consume only decrypted bytes. One chunk may contain several mux
+            // frames, and a frame may span any number of VMess chunks.
+            if stream.read_pos < stream.read_buffer.len() {
+                remaining(end)?;
+                let mut bytes = &stream.read_buffer[stream.read_pos..];
+                let complete = session.reply.advance(&mut bytes, Encoding::Xudp, target)?;
+                stream.read_pos = stream.read_buffer.len() - bytes.len();
+                if stream.read_pos == stream.read_buffer.len() {
+                    stream.read_buffer.clear();
+                    stream.read_pos = 0;
+                }
+                if complete {
+                    let source = session.reply.source.take();
+                    let payload = std::mem::take(&mut session.reply.bytes);
+                    session.reply.reset();
+                    self.active = Instant::now();
+                    return Ok(Some(Reply {
+                        source,
+                        payload: payload.into(),
+                    }));
+                }
+                return Ok(None);
+            }
+        }
+        let io = stream.inner.get_mut();
+        io.set_read_timeout(Some(remaining(end)?.min(RELAY_READ_POLL)))?;
+        match io.read(&mut stream.fill[stream.filled..]) {
+            Ok(0) => return Err(Error::network("VMess UDP stream closed by peer")),
+            Ok(n) => stream.filled += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        remaining(end)?;
+        self.frame_end
+            .get_or_insert_with(|| Instant::now() + BUDGET);
+        if stream.filled != stream.fill.len() {
+            return Ok(None);
+        }
+        let stage = stream.stage;
+        stream.advance_stage()?;
+        if stream.eof {
+            return Err(Error::network("VMess UDP stream ended"));
+        }
+        if stream.stage == DownlinkStage::ChunkLength {
+            self.frame_end = None;
+        }
+        if stage != DownlinkStage::ChunkPayload || matches!(self.mode, DatagramMode::Xudp(_)) {
+            return Ok(None);
+        }
+        let mut payload = Bytes::from(std::mem::take(&mut stream.read_buffer));
+        if matches!(self.mode, DatagramMode::PacketAddr(_)) {
+            let Some(offset) = packet_encoding::packet_offset(&payload, target)? else {
+                return Ok(None);
+            };
+            payload = payload.slice(offset..);
+        }
+        udp_sessions::validate(target, payload.len())?;
+        self.active = Instant::now();
+        Ok(Some(Reply {
+            source: None,
+            payload,
+        }))
+    }
+}
+
+impl Drop for VmessDatagrams {
+    fn drop(&mut self) {
+        let _ = self
+            .stream
+            .inner
+            .get_mut()
+            .shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -1974,7 +1847,7 @@ mod tests {
     #[test]
     fn vmess_udp_eviction_preserves_in_flight_exchanges() {
         let outbound = outbound_with(options_with_uuid()).unwrap();
-        *outbound.udp_sessions.lock() = LruCache::new(std::num::NonZeroUsize::new(2).unwrap());
+        *outbound.exchanges.lock() = LruCache::new(std::num::NonZeroUsize::new(2).unwrap());
         let target = |port| TargetAddr::Ip(([127, 0, 0, 1], port).into());
         let first = outbound.udp_slot(&target(1)).unwrap();
         let second = outbound.udp_slot(&target(2)).unwrap();
@@ -1986,15 +1859,113 @@ mod tests {
         drop(first);
         outbound.cleanup_udp_sessions();
         assert!(Arc::ptr_eq(&third, &outbound.udp_slot(&target(3)).unwrap()));
-        assert_eq!(outbound.udp_sessions.lock().len(), 1);
+        assert_eq!(outbound.exchanges.lock().len(), 1);
+    }
+
+    #[test]
+    fn vmess_datagram_limits_include_the_envelope_and_tag() {
+        let mut options = options_with_uuid();
+        options.insert(
+            "packet-encoding".into(),
+            nextjson::Value::String("packetaddr".into()),
+        );
+        let packetaddr = outbound_with(options).unwrap();
+        let v6 = TargetAddr::Ip("[2001:db8::1]:53".parse().unwrap());
+        let domain = TargetAddr::Domain("remote.invalid".into(), 53);
+        let payload = vec![1; 65_527];
+        assert!(
+            packetaddr
+                .validate_datagram(&v6, &payload[..65_500])
+                .is_ok()
+        );
+        assert!(
+            packetaddr
+                .validate_datagram(&v6, &payload[..65_501])
+                .is_err()
+        );
+        assert!(packetaddr.validate_datagram(&v6, &[]).is_ok());
+        assert!(packetaddr.relay_udp(&domain, b"dns").is_err());
+        assert!(packetaddr.exchanges.lock().is_empty());
+        let mut options = options_with_uuid();
+        options.insert(
+            "packet-encoding".into(),
+            nextjson::Value::String("xudp".into()),
+        );
+        let xudp = outbound_with(options).unwrap();
+        assert!(xudp.validate_datagram(&domain, &[]).is_ok());
+        assert!(xudp.validate_datagram(&v6, &payload).is_ok());
     }
 
     #[test]
     fn vmess_rejects_oversized_udp_before_dialing() {
         let outbound = outbound_with(options_with_uuid()).unwrap();
         let target = TargetAddr::Ip("[::1]:53".parse().unwrap());
-        assert!(outbound.relay_udp(&target, &vec![0; 65520]).is_err());
-        assert!(outbound.udp_sessions.lock().is_empty());
+        let sink = UdpReplySink::new(|_, _| unreachable!());
+        for (target, data) in [
+            (target.clone(), vec![0; 65520]),
+            (
+                TargetAddr::Ip("127.0.0.1:53".parse().unwrap()),
+                vec![0; 65508],
+            ),
+            (TargetAddr::Domain("a".repeat(256), 53), vec![1]),
+            (TargetAddr::Domain("test".into(), 0), vec![1]),
+            (target, Vec::new()),
+        ] {
+            assert!(outbound.relay_udp(&target, &data).is_err());
+            assert!(outbound.udp_submit(&target, &data, &sink).is_err());
+        }
+        assert!(outbound.exchanges.lock().is_empty());
+        assert_eq!(outbound.associations.live(), 0);
+    }
+
+    #[test]
+    fn vmess_udp_preserves_large_datagrams_and_expires_partial_replies() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut udp = VmessDatagrams {
+            mode: DatagramMode::Plain,
+            stream: VmessStream::new(
+                Box::new(client),
+                VmessCipher::Aes128Gcm,
+                [1; 16],
+                [2; 16],
+                [3; 16],
+                [4; 16],
+                0x51,
+                false,
+            ),
+            active: Instant::now(),
+            frame_end: None,
+        };
+        let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+        peer.write_all(&[0x55]).unwrap();
+        assert!(udp.receive(&target, end).unwrap().is_none());
+        assert!(udp.frame_end.is_some());
+        udp.frame_end = Some(Instant::now());
+        let payload = vec![0x5a; VMESS_CHUNK_MAX + 1];
+        *udp.stream.enc_count.get_mut() = u16::MAX;
+        udp.send(&payload, end).unwrap();
+        let mut prefix = [0; 2];
+        peer.read_exact(&mut prefix).unwrap();
+        assert_eq!(usize::from(u16::from_be_bytes(prefix)), payload.len() + 16);
+        let mut ciphertext = vec![0; payload.len() + 16];
+        peer.read_exact(&mut ciphertext).unwrap();
+        assert_eq!(
+            decrypt_chunk_static(
+                VmessCipher::Aes128Gcm,
+                &ciphertext,
+                &[1; 16],
+                &[2; 16],
+                u16::MAX
+            )
+            .unwrap(),
+            payload
+        );
+        assert!(udp.send(b"exhausted", end).is_err());
+        assert!(udp.receive(&target, end).is_err());
     }
 
     #[test]
@@ -2152,13 +2123,12 @@ mod tests {
         let iv = [0x02u8; 16];
         let data = b"Hello, VMess!";
 
-        let encrypted = outbound.encrypt_aes_gcm(data, &key, &iv, 0).unwrap();
+        let encrypted = encrypt_chunk_static(outbound.cipher, data, &key, &iv, 0).unwrap();
         assert!(encrypted.len() > data.len());
 
         let length = u16::from_be_bytes([encrypted[0], encrypted[1]]) as usize;
-        let decrypted = outbound
-            .decrypt_aes_gcm(&encrypted[2..2 + length], &key, &iv, 0)
-            .unwrap();
+        let decrypted =
+            decrypt_chunk_static(outbound.cipher, &encrypted[2..2 + length], &key, &iv, 0).unwrap();
         assert_eq!(decrypted, data);
     }
 
@@ -2188,13 +2158,12 @@ mod tests {
         let iv = [0x02u8; 16];
         let data = b"Hello, VMess!";
 
-        let encrypted = outbound.encrypt_chacha20(data, &key, &iv, 0).unwrap();
+        let encrypted = encrypt_chunk_static(outbound.cipher, data, &key, &iv, 0).unwrap();
         assert!(encrypted.len() > data.len());
 
         let length = u16::from_be_bytes([encrypted[0], encrypted[1]]) as usize;
-        let decrypted = outbound
-            .decrypt_chacha20(&encrypted[2..2 + length], &key, &iv, 0)
-            .unwrap();
+        let decrypted =
+            decrypt_chunk_static(outbound.cipher, &encrypted[2..2 + length], &key, &iv, 0).unwrap();
         assert_eq!(decrypted, data);
     }
 
@@ -2224,13 +2193,12 @@ mod tests {
         let iv = [0x02u8; 16];
         let data = b"Hello, VMess!";
 
-        let encrypted = outbound.encrypt_chunk(data, &key, &iv, 0).unwrap();
+        let encrypted = encrypt_chunk_static(outbound.cipher, data, &key, &iv, 0).unwrap();
         let length = u16::from_be_bytes([encrypted[0], encrypted[1]]) as usize;
         assert_eq!(length, data.len());
 
-        let decrypted = outbound
-            .decrypt_chunk(&encrypted[2..], &key, &iv, 0)
-            .unwrap();
+        let decrypted =
+            decrypt_chunk_static(outbound.cipher, &encrypted[2..], &key, &iv, 0).unwrap();
         assert_eq!(decrypted, data);
     }
 }
@@ -2433,9 +2401,41 @@ mod property_tests {
         assert_eq!(&body[body.len() - 4..], &trailer);
     }
 
-    /// The legacy response header is a four-byte CFB block whose first byte
-    /// echoes the request and whose third byte must be zero (no dynamic
-    /// port); the blocking reader has to open and validate it.
+    fn downlink(
+        outbound: &VmessOutbound,
+        wire: &[u8],
+        key: [u8; 16],
+        iv: [u8; 16],
+        echo: u8,
+    ) -> VmessStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.write_all(wire).unwrap();
+        VmessStream::new(
+            Box::new(client),
+            outbound.cipher,
+            [0; 16],
+            [0; 16],
+            key,
+            iv,
+            echo,
+            outbound.legacy,
+        )
+    }
+
+    fn read_header(mut stream: VmessStream) -> std::io::Result<VmessStream> {
+        while stream.stage != DownlinkStage::ChunkLength {
+            assert!(stream.fill_stage()?);
+            stream.advance_stage()?;
+        }
+        Ok(stream)
+    }
+
+    /// The legacy response header echoes the request and must not request a dynamic port.
     #[test]
     fn the_legacy_response_header_round_trips_through_the_blocking_reader() {
         let outbound = create_legacy_test_outbound(1);
@@ -2445,26 +2445,15 @@ mod property_tests {
         let mut block = [0x5au8, CHUNK_STREAM, 0, 0];
         aes128_cfb_encrypt(&response_key, &response_iv, &mut block).unwrap();
 
-        let mut reader = std::io::Cursor::new(block.to_vec());
-        outbound
-            .read_response_header(&mut reader, &response_key, &response_iv, 0x5a, None)
-            .expect("the legacy header opens and validates");
-
-        let mut reader = std::io::Cursor::new(block.to_vec());
-        assert!(
-            outbound
-                .read_response_header(&mut reader, &response_key, &response_iv, 0x99, None)
-                .is_err()
-        );
+        let parse = |wire: &[u8], echo| {
+            read_header(downlink(&outbound, wire, response_key, response_iv, echo))
+        };
+        parse(&block, 0x5a).expect("the legacy header opens and validates");
+        assert!(parse(&block, 0x99).is_err());
 
         let mut dynamic_port = [0x5au8, 0x01, 0x01, 0x00];
         aes128_cfb_encrypt(&response_key, &response_iv, &mut dynamic_port).unwrap();
-        let mut reader = std::io::Cursor::new(dynamic_port.to_vec());
-        assert!(
-            outbound
-                .read_response_header(&mut reader, &response_key, &response_iv, 0x5a, None)
-                .is_err()
-        );
+        assert!(parse(&dynamic_port, 0x5a).is_err());
     }
 
     /// The legacy downlink consumes the CFB header lazily on its first read,
@@ -2637,9 +2626,9 @@ mod property_tests {
         ) {
             let outbound = create_test_outbound("aes-128-gcm");
 
-            let encrypted = outbound.encrypt_aes_gcm(&data, &key, &iv, count).unwrap();
+            let encrypted = encrypt_chunk_static(outbound.cipher, &data, &key, &iv, count).unwrap();
             let length = u16::from_be_bytes([encrypted[0], encrypted[1]]) as usize;
-            let decrypted = outbound.decrypt_aes_gcm(&encrypted[2..2+length], &key, &iv, count).unwrap();
+            let decrypted = decrypt_chunk_static(outbound.cipher, &encrypted[2..2+length], &key, &iv, count).unwrap();
 
             prop_assert_eq!(decrypted, data);
         }
@@ -2653,9 +2642,9 @@ mod property_tests {
         ) {
             let outbound = create_test_outbound("chacha20-poly1305");
 
-            let encrypted = outbound.encrypt_chacha20(&data, &key, &iv, count).unwrap();
+            let encrypted = encrypt_chunk_static(outbound.cipher, &data, &key, &iv, count).unwrap();
             let length = u16::from_be_bytes([encrypted[0], encrypted[1]]) as usize;
-            let decrypted = outbound.decrypt_chacha20(&encrypted[2..2+length], &key, &iv, count).unwrap();
+            let decrypted = decrypt_chunk_static(outbound.cipher, &encrypted[2..2+length], &key, &iv, count).unwrap();
 
             prop_assert_eq!(decrypted, data);
         }
@@ -2669,11 +2658,11 @@ mod property_tests {
         ) {
             let outbound = create_test_outbound("none");
 
-            let encrypted = outbound.encrypt_chunk(&data, &key, &iv, count).unwrap();
+            let encrypted = encrypt_chunk_static(outbound.cipher, &data, &key, &iv, count).unwrap();
             let length = u16::from_be_bytes([encrypted[0], encrypted[1]]) as usize;
             prop_assert_eq!(length, data.len());
 
-            let decrypted = outbound.decrypt_chunk(&encrypted[2..], &key, &iv, count).unwrap();
+            let decrypted = decrypt_chunk_static(outbound.cipher, &encrypted[2..], &key, &iv, count).unwrap();
             prop_assert_eq!(decrypted, data);
         }
 
@@ -2887,24 +2876,15 @@ mod property_tests {
         wire.extend_from_slice(&payload_cipher.encrypt(&payload_iv, &payload, &[]).unwrap());
         wire.extend_from_slice(&[0x00, 0x0b]);
 
-        let mut reader = std::io::Cursor::new(wire.clone());
-        outbound
-            .read_response_header(&mut reader, &response_key, &response_iv, echoed, None)
-            .expect("the header parses");
-        assert_eq!(reader.position() as usize, 18 + payload.len() + 16);
-
-        let mut mismatched = std::io::Cursor::new(wire);
-        assert!(
-            outbound
-                .read_response_header(
-                    &mut mismatched,
-                    &response_key,
-                    &response_iv,
-                    echoed ^ 0xff,
-                    None
-                )
-                .is_err()
+        let parse = |echo| read_header(downlink(&outbound, &wire, response_key, response_iv, echo));
+        let mut stream = parse(echoed).expect("the header parses");
+        assert!(stream.fill_stage().unwrap());
+        assert_eq!(
+            stream.fill,
+            [0, 11],
+            "the header consumed part of the next frame"
         );
+        assert!(parse(echoed ^ 0xff).is_err());
     }
 
     /// The full server-side open of a sealed request: decode the AuthID (AES
@@ -2992,6 +2972,61 @@ mod property_tests {
         assert_eq!(&plain[plain.len() - 4..], &trailer);
     }
 
+    #[test]
+    fn vmess_xudp_spans_chunks_and_drains_coalesced_replies_before_eof() {
+        let outbound = create_test_outbound("aes-128-gcm");
+        let target = TargetAddr::Domain("resolver.invalid".into(), 53);
+        let chunks = [
+            &[0, 4, 0, 0, 4, 0, 0][..],
+            &[
+                12, 0, 0, 2, 1, 2, 0, 54, 1, 127, 0, 0, 1, 0, 1, 99, 0, 12, 0,
+            ],
+            &[0, 2, 1, 2, 0, 53, 1, 127, 0, 0, 1, 0, 3, 7],
+            &[
+                8, 9, 0, 4, 0, 0, 2, 1, 0, 0, 0, 4, 0, 0, 2, 1, 0, 1, 42, 0, 4, 0, 0, 3, 0,
+            ],
+        ];
+        let mut wire = Vec::new();
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            wire.extend(
+                encrypt_chunk_static(outbound.cipher, chunk, &[3; 16], &[4; 16], i as u16).unwrap(),
+            );
+        }
+        let mut stream = downlink(&outbound, &wire, [3; 16], [4; 16], 0);
+        stream.begin_chunk_length();
+        let mut udp = VmessDatagrams {
+            stream,
+            mode: DatagramMode::Xudp(Box::new(MuxSession {
+                target: target.clone(),
+                first: true,
+                reply: packet_encoding::Frame::new(),
+            })),
+            active: Instant::now(),
+            frame_end: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut payloads = Vec::new();
+        loop {
+            match udp.receive(&target, deadline) {
+                Ok(Some(reply)) => payloads.push((reply.source, reply.payload.to_vec())),
+                Ok(None) => (),
+                Err(e) => {
+                    assert!(e.to_string().contains("XUDP session ended"), "{e}");
+                    break;
+                }
+            }
+        }
+        let source = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+        assert_eq!(
+            payloads,
+            [
+                (Some(source), vec![7, 8, 9]),
+                (None, vec![]),
+                (None, vec![42])
+            ]
+        );
+    }
+
     /// Every response chunk consumes one nonce slot, and a fresh session
     /// starts at zero. This is the multi-chunk framing of a UDP or TCP
     /// response; reading a later chunk with an earlier nonce fails the GCM
@@ -3010,16 +3045,25 @@ mod property_tests {
             &encrypt_chunk_static(VmessCipher::Aes128Gcm, b"second", &key, &iv, 1).unwrap(),
         );
 
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut cursor = std::io::Cursor::new(wire);
-        let first = outbound
-            .read_response_chunk(&mut cursor, &key, &iv, 0, deadline)
-            .expect("the first chunk opens with nonce zero");
-        assert_eq!(first, b"first");
-        let second = outbound
-            .read_response_chunk(&mut cursor, &key, &iv, 1, deadline)
-            .expect("the second chunk opens with the next nonce");
-        assert_eq!(second, b"second");
+        let mut stream = downlink(&outbound, &wire, key, iv, 0);
+        stream.begin_chunk_length();
+        let mut udp = VmessDatagrams {
+            mode: DatagramMode::Plain,
+            stream,
+            active: Instant::now(),
+            frame_end: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+        for expected in [b"first".as_slice(), b"second"] {
+            loop {
+                if let Some(reply) = udp.receive(&target, deadline).unwrap() {
+                    assert_eq!(&reply.payload[..], expected);
+                    break;
+                }
+            }
+        }
+        assert!(udp.receive(&target, deadline).is_err());
     }
 
     /// `shutdown(Write)` must emit the AEAD end-of-stream chunk and not a bare

@@ -1,15 +1,15 @@
-//! Linux/Android transparent TCP inbound for REDIRECT and TPROXY rules.
+//! Linux/Android transparent listeners for REDIRECT and TPROXY rules.
 //!
 //! REDIRECT changes the destination and preserves the original address in
 //! `SO_ORIGINAL_DST`. TPROXY preserves the destination and requires an
 //! `IP_TRANSPARENT` listener, for which `getsockname` returns the target.
 //! Accepted sockets use the same router and outbound relay as SOCKS5 CONNECT.
-//! UDP capture requires ancillary destination metadata and a separate session
-//! table, so it remains outside this module.
+//! TPROXY can also receive UDP datagrams with their original destination.
+mod udp;
 
 use crate::common::listener::{Accepted, ConnectionListener};
 use crate::engine::config::InboundConfig;
-use crate::engine::connection_tracker::{TrackedConnection, global_tracker};
+use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::{InboundListener, bind_tcp_listener_with_transparent};
 use crate::engine::outbound::{OutboundManager, TargetAddr};
@@ -43,14 +43,19 @@ impl TransparentMode {
     }
 }
 
-/// A TCP listener for kernel REDIRECT or TPROXY traffic.
+struct Running {
+    tcp: ConnectionListener,
+    _udp: Option<super::datagrams::Datagrams<udp::Transparent>>,
+}
+
+/// A TCP listener with optional same-port TPROXY datagrams.
 pub(crate) struct TransparentInbound {
     config: InboundConfig,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     ready: Arc<parking_lot::RwLock<bool>>,
     mode: TransparentMode,
-    server: Mutex<Option<ConnectionListener>>,
+    server: Mutex<Option<Running>>,
 }
 
 impl TransparentInbound {
@@ -79,8 +84,7 @@ impl TransparentInbound {
         self.server
             .lock()
             .as_ref()
-            .map(ConnectionListener::addr)
-            .map(|addr| addr.port())
+            .map(|running| running.tcp.addr().port())
     }
 
     fn start_listener(&self) -> Result<()> {
@@ -89,12 +93,17 @@ impl TransparentInbound {
             return Ok(());
         }
 
+        let enable_udp = self
+            .config
+            .transparent_udp()
+            .map_err(|e| Error::config(e.to_string()))?;
         let (listener, addr) = bind_tcp_listener_with_transparent(
             &self.config.listen,
             self.config.port,
             self.mode.inbound_type(),
             matches!(self.mode, TransparentMode::Tproxy),
         )?;
+        let udp = enable_udp.then(|| udp::listen(addr, self)).transpose()?;
         let ready = Arc::clone(&self.ready);
         let router = Arc::clone(&self.router);
         let outbound_manager = Arc::clone(&self.outbound_manager);
@@ -119,14 +128,20 @@ impl TransparentInbound {
                 ))
             })?;
 
-        *slot = Some(server);
-        tracing::info!("Transparent TCP inbound listening on {addr}");
+        tracing::info!(
+            udp = udp.is_some(),
+            "Transparent inbound listening on {addr}"
+        );
+        *slot = Some(Running {
+            tcp: server,
+            _udp: udp,
+        });
         Ok(())
     }
 
     fn stop_listener(&self) -> Result<()> {
         if let Some(mut server) = self.server.lock().take() {
-            server.stop();
+            server.tcp.stop();
         }
         Ok(())
     }
@@ -176,7 +191,7 @@ fn serve_connection(
         .ok_or_else(|| Error::config(format!("Outbound '{outbound_tag}' not found")))?;
 
     tracing::info!("Transparent TCP {peer} -> {original} via {outbound_tag}");
-    let tracker = global_tracker();
+    let tracker = outbound_manager.connection_tracker();
     let tracked = tracker.track(TrackedConnection::new_with_ip(
         inbound_tag.to_string(),
         outbound_tag,
@@ -204,6 +219,7 @@ fn serve_connection(
         &target,
         tracker,
         tracked,
+        None,
     )
 }
 
@@ -276,10 +292,13 @@ fn decode_destination(storage: &libc::sockaddr_storage) -> Result<SocketAddr> {
         libc::AF_INET6 => {
             let address = unsafe { *(storage as *const _ as *const libc::sockaddr_in6) };
             let ip = std::net::Ipv6Addr::from(address.sin6_addr.s6_addr);
-            Ok(SocketAddr::new(
-                IpAddr::V6(ip),
+            Ok(std::net::SocketAddrV6::new(
+                ip,
                 u16::from_be(address.sin6_port),
-            ))
+                0,
+                address.sin6_scope_id,
+            )
+            .into())
         }
         _ => Err(Error::network(format!(
             "Transparent socket returned unsupported address family {family}"

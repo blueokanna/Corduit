@@ -6,8 +6,8 @@ mod tcp_open;
 mod tcp_relay;
 
 use crate::common::LogThrottle;
-use crate::engine::inbound::sniff::{self, Probe};
-use crate::engine::inbound::tun_tcp_hint::TunTcpHint;
+use crate::flow::sniff::{self, Probe};
+use crate::flow::tun_bridge::{Flow, Registration};
 use crate::netstack::packet_queue::PacketSender;
 use crate::netstack::solidtcp::device::DeviceConfig;
 use crate::netstack::solidtcp::dns::{
@@ -172,58 +172,9 @@ fn is_transient(error: &io::Error) -> bool {
 }
 
 #[cfg(any(target_os = "android", target_env = "ohos"))]
-type ProtectCallback = Box<dyn Fn(i32) -> bool + Send + Sync>;
-
-#[cfg(any(target_os = "android", target_env = "ohos"))]
-static PROTECT_CALLBACK: parking_lot::RwLock<Option<ProtectCallback>> =
-    parking_lot::RwLock::new(None);
-
-#[cfg(any(target_os = "android", target_env = "ohos"))]
-pub fn set_protect_callback<F>(callback: F)
-where
-    F: Fn(i32) -> bool + Send + Sync + 'static,
-{
-    let mut guard = PROTECT_CALLBACK.write();
-    *guard = Some(Box::new(callback));
-    drop(guard);
-    courierust::courierust_net::outbound::network_changed();
-    info!("SolidStack: Socket protect callback registered");
-}
-
-#[cfg(any(target_os = "android", target_env = "ohos"))]
-pub fn clear_protect_callback() {
-    let mut guard = PROTECT_CALLBACK.write();
-    *guard = None;
-    drop(guard);
-    courierust::courierust_net::outbound::network_changed();
-    info!("SolidStack: Socket protect callback cleared");
-}
-
-#[cfg(any(target_os = "android", target_env = "ohos"))]
-pub fn protect_socket(fd: i32) -> bool {
-    debug!("protect_socket called for fd={}", fd);
-    let guard = PROTECT_CALLBACK.read();
-    if let Some(ref callback) = *guard {
-        let result = callback(fd);
-        if result {
-            debug!("Socket fd={} protected successfully", fd);
-        } else {
-            warn!("Socket fd={} protection FAILED", fd);
-        }
-        result
-    } else {
-        warn!(
-            "No protect callback set for socket fd={} - this will cause routing loop!",
-            fd
-        );
-        false
-    }
-}
-
-#[cfg(any(target_os = "android", target_env = "ohos"))]
-pub fn has_protect_callback() -> bool {
-    PROTECT_CALLBACK.read().is_some()
-}
+pub use crate::platform::{
+    clear_protect_callback, has_protect_callback, protect_socket, set_protect_callback,
+};
 
 #[derive(Debug, Clone)]
 pub struct StackConfig {
@@ -577,7 +528,7 @@ impl SolidStack {
         src_addr: SocketAddr,
         dst_addr: SocketAddr,
         tcp_info: &TcpInfo,
-        _parsed: &ParsedPacket,
+        parsed: &ParsedPacket,
     ) -> Result<()> {
         if let Some(conn) = self.tcp_manager.get_connection(src_addr, dst_addr) {
             let (our_seq, their_seq, mss, window) = {
@@ -724,6 +675,7 @@ impl SolidStack {
                     conn: Arc::clone(&conn),
                     domain,
                     observed: observed_domain,
+                    dscp: parsed.dscp,
                     recover: recover_fake_ip,
                     started,
                     slot,
@@ -876,10 +828,10 @@ impl SolidStack {
                 dst_addr,
                 payload.len()
             );
-            return self.handle_dns_query(src_addr, dst_addr, payload);
+            return self.handle_dns_query(src_addr, dst_addr, payload, parsed.dscp);
         }
 
-        self.handle_udp_data(src_addr, dst_addr, payload)
+        self.handle_udp_data(src_addr, dst_addr, payload, parsed.dscp)
     }
 
     fn handle_dns_query(
@@ -887,6 +839,7 @@ impl SolidStack {
         src_addr: SocketAddr,
         dst_addr: SocketAddr,
         payload: &[u8],
+        dscp: u8,
     ) -> Result<()> {
         self.stats.record_dns_query();
         debug!(
@@ -935,7 +888,7 @@ impl SolidStack {
                     "DNS query {} -> {} is not pool-answerable; forwarding as UDP",
                     src_addr, dst_addr
                 );
-                return self.handle_udp_data(src_addr, dst_addr, payload);
+                return self.handle_udp_data(src_addr, dst_addr, payload, dscp);
             }
             Err(e) => {
                 warn!("DNS query handling failed: {}", e);
@@ -951,6 +904,7 @@ impl SolidStack {
         src_addr: SocketAddr,
         dst_addr: SocketAddr,
         payload: &[u8],
+        dscp: u8,
     ) -> Result<()> {
         let domain = match dst_addr.ip() {
             IpAddr::V4(ip) if self.fake_ip_pool.is_fake_ip(ip) => {
@@ -981,7 +935,7 @@ impl SolidStack {
         );
 
         let key = NatKey::new(src_addr, dst_addr);
-        if let Err(error) = self.udp_relays.submit(self, key, domain, payload) {
+        if let Err(error) = self.udp_relays.submit(self, key, domain, payload, dscp) {
             self.stats.record_dropped();
             debug!(%error, %src_addr, %dst_addr, "UDP forwarding failed");
         }
@@ -1216,12 +1170,26 @@ impl StackProxy {
     fn open_udp_association(
         &self,
         control: TcpStream,
+        flow: Flow,
         active: &AtomicBool,
         timeout: Duration,
     ) -> Result<UdpAssociation> {
         let mut tcp_stream = Handshake::new(&control, active, timeout)?;
         Self::socks5_negotiate_auth(&mut tcp_stream, self.proxy_credentials.as_ref())?;
 
+        // Bind before ASSOCIATE so the in-process listener pins the actual
+        // datagram port before it accepts any flow metadata.
+        let local = control.local_addr()?;
+        let pending = if local.ip().to_canonical().is_loopback() {
+            let socket = crate::common::socket::udp_bind(
+                SocketAddr::new(local.ip(), 0),
+                UDP_ASSOCIATION_IDLE,
+            )?;
+            let guard = Registration::udp(&control, flow, socket.local_addr()?);
+            Some((socket, guard))
+        } else {
+            None
+        };
         let request = [0x05, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         tcp_stream.write_all(&request).map_err(|e| {
             SolidTcpError::ProxyError(format!("UDP associate request failed: {}", e))
@@ -1286,12 +1254,18 @@ impl StackProxy {
         } else {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         };
-        let udp_socket = crate::common::socket::udp_bind_for(
-            bind_addr,
-            UDP_ASSOCIATION_IDLE,
-            Some(relay_addr.ip()),
-        )
-        .map_err(|e| SolidTcpError::ProxyError(format!("UDP socket bind failed: {}", e)))?;
+        let udp_socket = match pending {
+            Some((socket, _))
+                if relay_addr.ip().is_loopback() && local.is_ipv4() == relay_addr.is_ipv4() =>
+            {
+                socket
+            }
+            _ => crate::common::socket::udp_bind_for(
+                bind_addr,
+                UDP_ASSOCIATION_IDLE,
+                Some(relay_addr.ip()),
+            )?,
+        };
         udp_socket
             .connect(relay_addr)
             .map_err(|e| SolidTcpError::ProxyError(format!("UDP relay connect failed: {e}")))?;
@@ -1404,6 +1378,7 @@ impl StackProxy {
         key: NatKey,
         domain: Option<String>,
         observed_domain: Option<String>,
+        dscp: u8,
         conn: &RwLock<TcpConnection>,
         deadline: Instant,
     ) -> Result<TcpStream> {
@@ -1423,7 +1398,12 @@ impl StackProxy {
         if !conn.write().set_proxy_socket(stream.try_clone()?) {
             return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
         }
-        let hint = observed_domain.and_then(|name| TunTcpHint::register(&stream, key.dst, name));
+        let flow = Flow {
+            src: key.src,
+            dst: key.dst,
+            dscp,
+        };
+        let hint = Registration::tcp(&stream, flow, domain.as_deref(), observed_domain);
         self.socks5_handshake(&mut handshake, key.dst, domain.as_deref())?;
         drop(hint);
         debug!(?key, "SOCKS5 handshake complete");

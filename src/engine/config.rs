@@ -1,4 +1,17 @@
+mod capabilities;
+pub(super) mod chain_options;
+pub use capabilities::{EndpointCapabilities, EndpointDirection, UdpDelivery};
+mod controller;
+pub(super) mod group_options;
+pub(super) mod listener_options;
+pub(super) mod proxy_options;
+pub(super) mod rule_compiler;
+pub(super) mod shadowsocks_options;
+pub(super) mod snell_options;
+pub use controller::ExternalControllerConfig;
 mod import;
+pub(crate) mod inspection;
+pub mod subscriptions;
 use crate::dns::engine_resolver::{
     default_max_ttl_cap, default_negative_ttl_cap, default_query_budget_ms,
     default_stale_window_secs,
@@ -8,7 +21,7 @@ pub mod validator;
 mod wire;
 pub use tun::TunSettings;
 
-pub(super) use import::validate_node_options;
+pub(super) use import::{provider_candidates, validate_node_options};
 pub use import::{ImportedConfig, import_config_json, parse_clash_rule};
 pub(crate) use import::{codec, provider_nodes, split_ffi_profile};
 
@@ -37,10 +50,16 @@ pub struct Config {
     /// Routing rules
     #[njson(default)]
     pub rules: Vec<RuleConfig>,
+
+    /// Named, ordered routing tables. SUB-RULE stores the table name in its
+    /// target and a single guard in its child list.
+    #[njson(default, alias = "sub-rules", with = "crate::common::json_map")]
+    pub sub_rules: HashMap<String, Vec<RuleConfig>>,
 }
 
 impl Config {
-    /// Validate the configuration
+    /// Validate a standalone configuration without inheriting process providers.
+    /// Use [`ImportedConfig::validate`] to check a profile with subscriptions.
     pub fn validate(&self) -> crate::engine::error::Result<()> {
         crate::engine::config::validator::ConfigValidator::validate(self)
     }
@@ -59,6 +78,7 @@ impl Config {
             inbounds,
             outbounds,
             rules,
+            sub_rules: HashMap::new(),
         };
         config.validate()?;
         Ok(config)
@@ -251,6 +271,25 @@ pub struct DnsConfig {
     #[njson(default, alias = "default_nameserver")]
     pub default_nameserver: Vec<String>,
 
+    /// Upstreams for node addresses, independent of payload lookups.
+    #[njson(default, alias = "proxy_server_nameserver")]
+    pub proxy_server_nameserver: Vec<String>,
+    #[njson(default, alias = "proxy_server_nameserver_policy")]
+    #[njson(with = "crate::common::json_map")]
+    pub proxy_server_nameserver_policy: HashMap<String, Vec<String>>,
+    /// Static addresses scoped to proxy handshakes. Never served to DNS clients.
+    #[njson(
+        default,
+        alias = "proxy_server_hosts",
+        with = "crate::common::json_map"
+    )]
+    pub proxy_server_hosts: HashMap<String, String>,
+    /// Upstreams used only after a DIRECT decision.
+    #[njson(default, alias = "direct_nameserver")]
+    pub direct_nameserver: Vec<String>,
+    #[njson(default, alias = "direct_nameserver_follow_policy")]
+    pub direct_nameserver_follow_policy: bool,
+
     /// Resolution mode.
     #[njson(default, alias = "enhanced_mode")]
     pub enhanced_mode: DnsMode,
@@ -323,6 +362,16 @@ impl DnsConfig {
             nameservers: self.nameservers.clone(),
             fallback: self.fallback.clone(),
             default_nameserver: self.default_nameserver.clone(),
+            proxy_servers: self.proxy_server_nameserver.clone(),
+            proxy_policy: self.proxy_server_nameserver_policy.clone(),
+            proxy_hosts: self
+                .proxy_server_hosts
+                .iter()
+                .filter(|_| self.use_hosts)
+                .filter_map(|(name, value)| Some((name.clone(), value.trim().parse().ok()?)))
+                .collect(),
+            direct_servers: self.direct_nameserver.clone(),
+            direct_follow_policy: self.direct_nameserver_follow_policy,
             policy: self.nameserver_policy.clone(),
             hosts: self
                 .active_hosts()
@@ -383,6 +432,11 @@ impl Default for DnsConfig {
             nameservers: default_dns_nameservers(),
             fallback: Vec::new(),
             default_nameserver: Vec::new(),
+            proxy_server_nameserver: Vec::new(),
+            proxy_server_nameserver_policy: HashMap::new(),
+            proxy_server_hosts: HashMap::new(),
+            direct_nameserver: Vec::new(),
+            direct_nameserver_follow_policy: false,
             enhanced_mode: DnsMode::default(),
             nameserver_policy: std::collections::HashMap::new(),
             fallback_filter: FallbackFilterConfig::default(),
@@ -427,7 +481,7 @@ pub struct InboundConfig {
 }
 
 /// Outbound configuration
-#[derive(Debug, Clone, NsonDeserialize)]
+#[derive(Debug, Clone, PartialEq, NsonDeserialize)]
 #[njson(try_from = "crate::common::json_map::CheckedValue")]
 pub struct OutboundConfig {
     /// Outbound type
@@ -449,6 +503,42 @@ pub struct OutboundConfig {
 }
 
 impl OutboundConfig {
+    /// A rematch changes routing metadata without opening a socket. An
+    /// omitted field preserves its previous value. An empty field clears it.
+    pub(in crate::engine) fn rematch_targets(
+        &self,
+    ) -> crate::engine::error::Result<(Option<&str>, Option<&str>)> {
+        use crate::engine::error::Error;
+        let option = |key: &str| {
+            self.options
+                .get(key)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|s| s.trim() == *s && !s.contains(char::is_control))
+                        .ok_or_else(|| Error::config(format!("Invalid rematch field '{key}'")))
+                })
+                .transpose()
+        };
+        let name = option("target-rematch-name")?;
+        let table = option("target-sub-rule")?;
+        if (name.is_none() && table.is_none())
+            || self.server.is_some()
+            || self.port.is_some()
+            || self.options.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "target-rematch-name" | "target-sub-rule" | "icon"
+                )
+            })
+        {
+            return Err(Error::config(
+                "Rematch requires target-rematch-name or target-sub-rule and no transport options",
+            ));
+        }
+        Ok((name, table))
+    }
+
     /// Group lists may be JSON arrays or strings containing an encoded array.
     pub(crate) fn group_list(&self, key: &str) -> crate::engine::error::Result<Vec<String>> {
         let invalid = || {
@@ -491,14 +581,8 @@ pub struct RuleConfig {
     #[njson(default)]
     pub process_name: Option<String>,
 
-    /// `no-resolve`: forbid this rule from seeing an address obtained by
-    /// resolving the destination domain.
-    ///
-    /// Without it an `ip-cidr` rule matches both a literal destination address
-    /// and one the router looked up, which is why every IP rule used to force a
-    /// DNS query. With it the rule only ever compares against an address the
-    /// client actually supplied, and the router skips the lookup entirely when
-    /// every IP rule is marked this way.
+    /// `no-resolve` prevents this rule from starting a DNS lookup. A literal
+    /// destination or addresses obtained earlier in this decision remain usable.
     #[njson(default)]
     pub no_resolve: bool,
 
@@ -597,6 +681,11 @@ pub enum InboundType {
     Tproxy,
     Tun,
     Mitm,
+    Trojan,
+    Vless,
+    GostRelay,
+    Shadowsocks,
+    Snell,
 }
 
 impl_config_enum!(InboundType {
@@ -607,6 +696,11 @@ impl_config_enum!(InboundType {
     Tproxy => "tproxy",
     Tun => "tun",
     Mitm => "mitm" | "tls-mitm" | "tls_mitm" | "https-mitm" | "ssl-mitm",
+    Trojan => "trojan",
+    Vless => "vless",
+    GostRelay => "gost-relay" | "gost",
+    Shadowsocks => "shadowsocks" | "ss",
+    Snell => "snell",
 });
 
 impl InboundType {
@@ -636,6 +730,12 @@ pub enum OutboundType {
     Hysteria2,
     ShadowTls,
     Naive,
+    GostRelay,
+    AnyTls,
+    Ssh,
+    Mieru,
+    OpenVpn,
+    ShadowQuic,
     Masque,
     ConnectIp,
     Ikev2,
@@ -651,6 +751,8 @@ pub enum OutboundType {
     Fallback,
     Loadbalance,
     Relay,
+    /// Restart rule evaluation with updated metadata before dialing.
+    Rematch,
 }
 
 impl_config_enum!(OutboundType {
@@ -672,6 +774,12 @@ impl_config_enum!(OutboundType {
     // `naive+https` is the spelling sing-box uses for the same client: the
     // tunnel is HTTPS-only, so the two names mean one thing here.
     Naive => "naive" | "naiveproxy" | "naive-proxy" | "naive+https",
+    GostRelay => "gost-relay" | "gost",
+    AnyTls => "anytls",
+    Ssh => "ssh",
+    Mieru => "mieru",
+    OpenVpn => "openvpn",
+    ShadowQuic => "shadowquic",
     Masque => "masque" | "connect-udp",
     ConnectIp => "connect-ip",
     Ikev2 => "ikev2" | "ike" | "ipsec" | "ipsec-ikev2",
@@ -688,6 +796,7 @@ impl_config_enum!(OutboundType {
     Fallback => "fallback",
     Loadbalance => "load-balance" | "loadbalance",
     Relay => "relay",
+    Rematch => "rematch",
 });
 
 impl OutboundType {
@@ -718,7 +827,10 @@ impl OutboundType {
     pub const fn disabled_feature(self) -> Option<&'static str> {
         match self {
             OutboundType::Wireguard if !cfg!(feature = "wireguard") => Some("wireguard"),
-            OutboundType::ConnectIp if !cfg!(feature = "ip-tunnel") => Some("ip-tunnel"),
+            OutboundType::ConnectIp | OutboundType::OpenVpn if !cfg!(feature = "ip-tunnel") => {
+                Some("ip-tunnel")
+            }
+            OutboundType::ShadowQuic if !cfg!(feature = "quic") => Some("quic"),
             OutboundType::Ikev2 if !cfg!(feature = "ikev2") => Some("ikev2"),
             OutboundType::Sstp if !cfg!(feature = "sstp") => Some("sstp"),
             OutboundType::Tailscale if !cfg!(feature = "tailscale") => Some("tailscale"),
@@ -752,21 +864,36 @@ pub enum RuleType {
     DomainSuffix,
     DomainKeyword,
     DomainRegex,
+    DomainWildcard,
     /// An inline, bounded WebAssembly predicate over connection metadata.
     Wasm,
     Geoip,
+    SrcGeoip,
     IpCidr,
     SrcIpCidr,
+    IpSuffix,
+    SrcIpSuffix,
+    IpAsn,
+    SrcIpAsn,
     SrcPort,
     DstPort,
     InPort,
     InType,
     InUser,
     InName,
+    RematchName,
+    Uid,
+    Dscp,
     ProcessName,
     ProcessPath,
+    ProcessNameWildcard,
+    ProcessPathWildcard,
+    ProcessNameRegex,
+    ProcessPathRegex,
     Network,
     RuleSet,
+    /// Match the source against a provider declared with behavior `ipcidr`.
+    SrcRuleSet,
     Geosite,
     /// A mode guard: matches the routing mode the engine is in.
     ///
@@ -778,6 +905,7 @@ pub enum RuleType {
     And,
     Or,
     Not,
+    SubRule,
     Match,
 }
 
@@ -786,25 +914,40 @@ impl_config_enum!(RuleType {
     DomainSuffix => "domain-suffix" | "domain_suffix",
     DomainKeyword => "domain-keyword" | "domain_keyword",
     DomainRegex => "domain-regex" | "domain_regex",
+    DomainWildcard => "domain-wildcard" | "domain_wildcard",
     Wasm => "wasm",
     Geoip => "geoip",
+    SrcGeoip => "src-geoip" | "src_geoip",
     IpCidr => "ip-cidr" | "ip_cidr" | "ip-cidr6" | "ip_cidr6",
     SrcIpCidr => "src-ip-cidr" | "src_ip_cidr",
+    IpSuffix => "ip-suffix" | "ip_suffix",
+    SrcIpSuffix => "src-ip-suffix" | "src_ip_suffix",
+    IpAsn => "ip-asn" | "ip_asn",
+    SrcIpAsn => "src-ip-asn" | "src_ip_asn",
     SrcPort => "src-port" | "src_port",
     DstPort => "dst-port" | "dst_port",
     InPort => "in-port" | "in_port",
     InType => "in-type" | "in_type",
     InUser => "in-user" | "in_user",
     InName => "in-name" | "in_name",
+    RematchName => "rematch-name" | "rematch_name",
+    Uid => "uid",
+    Dscp => "dscp",
     ProcessName => "process-name" | "process_name",
     ProcessPath => "process-path" | "process_path",
+    ProcessNameWildcard => "process-name-wildcard" | "process_name_wildcard",
+    ProcessPathWildcard => "process-path-wildcard" | "process_path_wildcard",
+    ProcessNameRegex => "process-name-regex" | "process_name_regex",
+    ProcessPathRegex => "process-path-regex" | "process_path_regex",
     Network => "network",
     RuleSet => "rule-set" | "rule_set",
+    SrcRuleSet => "src-rule-set" | "src_rule_set",
     Geosite => "geosite",
     ProxyMode => "proxy-mode" | "proxy_mode",
     And => "and",
     Or => "or",
     Not => "not",
+    SubRule => "sub-rule" | "sub_rule",
     Match => "match",
 });
 
@@ -823,6 +966,40 @@ fn default_dns_listen() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_profile_limits_reach_resolver_settings() {
+        let port = 5353;
+        let profile = Config::import_yaml(&format!(
+            r#"
+mixed-port: 17890
+dns:
+  nameserver: ['127.0.0.1:{port}']
+  query-budget-ms: 1250
+  max_ttl_cap: 15
+  negative-ttl-cap: 12
+  stale-window-secs: 0
+"#
+        ))
+        .unwrap();
+        let settings = profile.config.dns.resolver_settings();
+        assert_eq!(settings.query_budget_ms, 1250);
+        assert_eq!(settings.max_ttl_cap, 15);
+        assert_eq!(settings.negative_ttl_cap, 12);
+        assert_eq!(settings.stale_window_secs, 0);
+        for invalid in [
+            "query-budget-ms: 0",
+            "negative-ttl-cap: 301",
+            "max-ttl-cap: 604801",
+            "stale-window-secs: 259201",
+            "cache-size: 65537",
+            "max_ttl_cap: 20, max-ttl-cap: 25",
+        ] {
+            assert!(
+                Config::import_yaml(&format!("mixed-port: 17890\ndns: {{{invalid}}}")).is_err()
+            );
+        }
+    }
 
     #[test]
     fn json_dns_maps_preserve_distinct_names_and_reject_duplicate_entries() {

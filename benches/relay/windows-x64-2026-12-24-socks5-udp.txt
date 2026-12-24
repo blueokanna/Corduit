@@ -1,0 +1,14 @@
+Corduit 0.4.9 working tree, 2026-12-24, Windows 11 x64 10.0.26300, i7-11850H, rustc 1.100.1
+cargo build --locked --offline --release --bench relay, default features, built before the OpenVPN control protection changes
+Five successive invocations of the resulting executable with --socks5-udp on a shared host.
+SHA-256 executable 5f3b111ecee1efa2072008105d34d547e0d3bc902aeaaf15a2ea755e00e2dfbb
+SHA-256 benches/relay.rs e9a7bc9311e41bf342a144192661171b59884b016924350ac4e667e4e36830f4
+SHA-256 benches/relay/udp.rs 21333532875938dd6cf2359ea157bd3fca3c42d87505fd2e223fe754a078d84c
+All memory fields are bytes for the proxy process. The closed sample follows client teardown by 4 s.
+Each timed batch has 8 requests and 16 replies. Each invocation starts with 32 untimed batches.
+
+warm_private=4124672 loaded_private=4419584 closed_private=2899968 clients=8 destinations=2 payload=256 batches=512 requests=4096 replies=8192 requests_s=23424.9 batch_p50_us=338.3 batch_p95_us=386.7 batch_p99_us=427.6 cpu_ms=391 warm_rss=11915264 loaded_rss=12238848 closed_rss=11620352
+warm_private=4153344 loaded_private=4427776 closed_private=2953216 clients=8 destinations=2 payload=256 batches=512 requests=4096 replies=8192 requests_s=23733.9 batch_p50_us=333.0 batch_p95_us=383.5 batch_p99_us=450.6 cpu_ms=438 warm_rss=11948032 loaded_rss=12259328 closed_rss=11689984
+warm_private=4022272 loaded_private=4452352 closed_private=2977792 clients=8 destinations=2 payload=256 batches=512 requests=4096 replies=8192 requests_s=23037.2 batch_p50_us=337.3 batch_p95_us=413.1 batch_p99_us=505.8 cpu_ms=437 warm_rss=11812864 loaded_rss=12283904 closed_rss=11714560
+warm_private=4218880 loaded_private=4599808 closed_private=3067904 clients=8 destinations=2 payload=256 batches=512 requests=4096 replies=8192 requests_s=25094.0 batch_p50_us=317.0 batch_p95_us=348.8 batch_p99_us=376.2 cpu_ms=390 warm_rss=12013568 loaded_rss=12427264 closed_rss=11800576
+warm_private=4116480 loaded_private=4427776 closed_private=2953216 clients=8 destinations=2 payload=256 batches=512 requests=4096 replies=8192 requests_s=24571.6 batch_p50_us=322.5 batch_p95_us=370.9 batch_p99_us=401.4 cpu_ms=266 warm_rss=11915264 loaded_rss=12255232 closed_rss=11685888

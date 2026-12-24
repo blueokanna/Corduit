@@ -2,6 +2,7 @@
 pub(crate) mod codec;
 mod nodes;
 pub(in crate::engine) use nodes::options as validate_node_options;
+pub(in crate::engine) use nodes::provider_candidates;
 pub(crate) use nodes::provider_nodes;
 mod providers;
 mod rules;
@@ -10,11 +11,10 @@ mod settings;
 mod tests;
 mod yaml;
 
+use super::subscriptions::{ProxyProviderConfig, RuleProviderConfig};
 use super::*;
 use crate::common::json_map::CheckedValue;
 use crate::engine::error::{Error, Result};
-use crate::engine::proxy_provider::ProxyProviderConfig;
-use crate::engine::rule_provider::RuleProviderConfig;
 use nextjson::{Map, NsonSchema, TypeSchema, Value};
 use std::collections::HashSet;
 
@@ -71,6 +71,15 @@ impl Config {
         import_value(codec::profile_text(input)?)
     }
 
+    /// Check endpoint references before protocol constructors can open files.
+    /// A host still has to review listeners, providers and routes before activation.
+    pub(in crate::engine) fn import_portable(doc: Value) -> Result<ImportedConfig> {
+        let (profile, clash_nodes) = parse_profile(doc)?;
+        profile.check_portable_endpoints()?;
+        profile.check(clash_nodes)?;
+        Ok(profile)
+    }
+
     /// Read a .toml, .rbin, .json or YAML profile with a bounded allocation.
     pub fn import_file(path: impl AsRef<std::path::Path>) -> Result<ImportedConfig> {
         let path = path.as_ref();
@@ -95,6 +104,40 @@ impl Config {
 }
 
 impl ImportedConfig {
+    pub(in crate::engine) fn check_portable_endpoints(&self) -> Result<()> {
+        for (i, inbound) in self.config.inbounds.iter().enumerate() {
+            if matches!(
+                inbound.inbound_type,
+                InboundType::Tproxy | InboundType::Redir
+            ) {
+                return Err(invalid(
+                    &format!("inbounds[{i}]"),
+                    "transparent listeners require a local profile",
+                ));
+            }
+            if matches!(
+                inbound.inbound_type,
+                InboundType::Trojan | InboundType::Vless | InboundType::GostRelay
+            ) || (inbound.inbound_type == InboundType::Mitm
+                && inbound.options.iter().any(|(key, value)| {
+                    matches!(key.as_str(), "ca-key-file" | "ca-cert-file")
+                        || (matches!(key.as_str(), "ca-key" | "ca-cert" | "upstream-ca-cert")
+                            && !nodes::inline_pem(value))
+                }))
+            {
+                return Err(invalid(
+                    &format!("inbounds[{i}]"),
+                    "TLS file references require a local profile",
+                ));
+            }
+        }
+        for (i, node) in self.config.outbounds.iter().enumerate() {
+            nodes::check_portable(node)
+                .map_err(|message| invalid(&format!("outbounds[{i}]"), message))?;
+        }
+        Ok(())
+    }
+
     /// Export native YAML with provider declarations. The text contains credentials.
     /// NextJson 0.1.6 may emit numeric-looking strings as plain scalars. Use
     /// quoted YAML flow style for any document that would change on import.
@@ -148,12 +191,30 @@ impl ImportedConfig {
         let sets = self
             .rule_providers
             .iter()
-            .map(|p| p.name.as_str())
+            .map(|p| (p.name.as_str(), p.behavior))
             .collect();
+        let mut predicates = rule_compiler::PredicateValidator::default();
         for (i, rule) in config.rules.iter().enumerate() {
-            rules::validate(rule, &format!("rules[{i}]"), 0, Some((&tags, &sets)))?;
+            rules::validate(
+                rule,
+                &format!("rules[{i}]"),
+                0,
+                Some((&tags, &sets)),
+                &mut predicates,
+            )?;
         }
-        validator::ConfigValidator::validate_with_providers(config, &self.proxy_providers)
+        for (name, table) in &config.sub_rules {
+            for (i, rule) in table.iter().enumerate() {
+                rules::validate(
+                    rule,
+                    &format!("sub-rules[{name}][{i}]"),
+                    0,
+                    Some((&tags, &sets)),
+                    &mut predicates,
+                )?;
+            }
+        }
+        validator::ConfigValidator::validate_cross_references(config, &self.proxy_providers)
             .map_err(|_| invalid("$", "configuration failed engine validation"))
     }
 }
@@ -180,6 +241,12 @@ pub(crate) fn split_ffi_profile(
 }
 
 fn import_value(doc: Value) -> Result<ImportedConfig> {
+    let (profile, clash_nodes) = parse_profile(doc)?;
+    profile.check(clash_nodes)?;
+    Ok(profile)
+}
+
+fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
     let mut root = object(doc, "$")?;
     let native = ["general", "inbounds", "outbounds"]
         .iter()
@@ -215,20 +282,34 @@ fn import_value(doc: Value) -> Result<ImportedConfig> {
     } else {
         Map::new()
     };
-    let rules = array(&mut root, "rules")?
-        .into_iter()
-        .enumerate()
-        .map(|(i, value)| {
-            let path = format!("rules[{i}]");
-            if value.as_object().is_some_and(|m| m.contains_key("match")) {
-                rules::action(value, &path, &aliases)
-            } else if clash {
-                rules::parse(text(&value, &path)?, &path, &aliases)
-            } else {
-                rules::native(value, &path)
-            }
-        })
-        .collect::<Result<_>>()?;
+    let parse_table = |values: Vec<Value>, label: &str| {
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let path = format!("{label}[{i}]");
+                if value.as_object().is_some_and(|m| m.contains_key("match")) {
+                    rules::action(value, &path, &aliases)
+                } else if clash {
+                    rules::parse(text(&value, &path)?, &path, &aliases)
+                } else {
+                    rules::native(value, &path)
+                }
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let rules = parse_table(array(&mut root, "rules")?, "rules")?;
+    rename(&mut root, "sub-rules", "sub_rules", "$")?;
+    let mut sub_rules = HashMap::new();
+    if let Some(value) = root.remove("sub_rules") {
+        for (name, value) in object(value, "sub-rules")? {
+            let Value::Array(values) = value else {
+                return Err(invalid("sub-rules", "expected arrays of rules"));
+            };
+            let table = parse_table(values, &format!("sub-rules[{name}]"))?;
+            sub_rules.insert(name, table);
+        }
+    }
     if let Some(key) = root.keys().next() {
         return Err(unknown("$", key));
     }
@@ -239,12 +320,12 @@ fn import_value(doc: Value) -> Result<ImportedConfig> {
             inbounds,
             outbounds,
             rules,
+            sub_rules,
         },
         proxy_providers,
         rule_providers,
     };
-    profile.check(clash_nodes)?;
-    Ok(profile)
+    Ok((profile, clash_nodes))
 }
 
 fn invalid(path: &str, message: &str) -> Error {

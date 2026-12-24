@@ -56,6 +56,10 @@
 //! * request:  `{ "method": "<name>", "params": { ... } }`;
 //! * success:  `{ "code": 0, "data": <value> }`;
 //! * error:    `{ "code": 1, "error": "<message>" }`.
+//! * authenticated WebSocket only: `subscribe` and `unsubscribe` control
+//!   per-connection v1 telemetry events. No events are sent by default.
+
+mod events;
 
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
@@ -281,7 +285,7 @@ impl http1::Handler for RpcHandler {
             Ok(plan) => match plan.accept_headers() {
                 Ok(headers) => Upgrade::Accept {
                     headers,
-                    endpoint: Arc::new(RpcWsService),
+                    endpoint: Arc::new(events::RpcWsService::default()),
                 },
                 Err(e) => {
                     tracing::warn!("RPC websocket handshake build failed: {e}");
@@ -293,23 +297,6 @@ impl http1::Handler for RpcHandler {
             },
             Err(refusal) => Upgrade::Refuse(refusal.response()),
         }
-    }
-}
-
-/// One WebSocket connection: every message is one JSON-RPC request.
-///
-/// `on_message` runs on the connection's own thread, so a blocking dispatch
-/// call delays only this connection. A failed write is the driver's to
-/// handle (it closes `1011`).
-struct RpcWsService;
-
-impl http1::Endpoint for RpcWsService {
-    fn on_message(&self, message: Payload) -> Option<Payload> {
-        let response = match message {
-            Payload::Text(text) => process_payload(text.as_bytes()),
-            Payload::Binary(data) => process_payload(&data),
-        };
-        Some(Payload::Text(response))
     }
 }
 
@@ -391,6 +378,13 @@ fn unauthorized(reason: &str) -> Response<Body> {
 
 /// Parse one JSON-RPC payload and produce the JSON response string.
 fn process_payload(body: &[u8]) -> String {
+    process_request(body, crate::rpc::dispatch)
+}
+
+fn process_request(
+    body: &[u8],
+    dispatch: impl FnOnce(&str, &nextjson::Value) -> Result<nextjson::Value, String>,
+) -> String {
     let text = match std::str::from_utf8(body) {
         Ok(t) => t,
         Err(_) => return encode_response(Err("request body is not valid UTF-8".to_string())),
@@ -404,7 +398,7 @@ fn process_payload(body: &[u8]) -> String {
         None => return encode_response(Err("missing 'method'".to_string())),
     };
     let params = parsed.get("params").unwrap_or(&nextjson::Value::Null);
-    let result = crate::rpc::dispatch(method, params);
+    let result = dispatch(method, params);
     encode_response(result)
 }
 
@@ -785,6 +779,49 @@ mod tests {
             stream.read_exact(&mut body).unwrap();
             assert_eq!(&body, b"{\"ok\":true}");
         }
+        h.stop();
+    }
+
+    #[test]
+    fn websocket_telemetry_is_opt_in_and_cancellable() {
+        let h = spawn_test_server();
+        let (mut ws, status) = ws_handshake(h.addr(), "test-token-123");
+        assert_eq!(status, 101);
+        let read = |ws: &mut std::net::TcpStream| -> nextjson::Value {
+            let (opcode, payload) = ws_read_frame(ws);
+            assert_eq!(opcode, 1);
+            nextjson::from_slice(&payload).unwrap()
+        };
+        let subscribe = br#"{"method":"subscribe","params":{"topics":["logs","traffic"]}}"#;
+        let (_, body) = post_rpc(
+            h.addr(),
+            Some("test-token-123"),
+            std::str::from_utf8(subscribe).unwrap(),
+        );
+        assert_eq!(
+            nextjson::from_str::<nextjson::Value>(&body).unwrap()["code"].as_i64(),
+            Some(1)
+        );
+        ws_send_text(
+            &mut ws,
+            br#"{"method":"subscribe","params":{"topics":["bad"]}}"#,
+        );
+        assert_eq!(read(&mut ws)["code"].as_i64(), Some(1));
+        ws_send_text(&mut ws, subscribe);
+        assert_eq!(read(&mut ws)["code"].as_i64(), Some(0));
+        let event = read(&mut ws);
+        assert_eq!(event["event"].as_str(), Some("telemetry"));
+        assert!(event["traffic"].is_object());
+        assert!(event["logs"].is_array());
+        ws_send_text(&mut ws, br#"{"method":"unsubscribe"}"#);
+        assert_eq!(read(&mut ws)["code"].as_i64(), Some(0));
+        ws.set_read_timeout(Some(Duration::from_millis(1350)))
+            .unwrap();
+        assert!(
+            matches!(ws.read(&mut [0]), Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock))
+        );
+        ws_send_close(&mut ws);
+        assert_eq!(ws_read_frame(&mut ws).0, 8);
         h.stop();
     }
 

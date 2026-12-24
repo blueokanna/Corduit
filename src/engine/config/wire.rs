@@ -15,12 +15,61 @@ impl InboundConfig {
                 "inbound options contain a reserved field",
             ));
         }
+        if matches!(self.inbound_type, InboundType::Tproxy | InboundType::Redir) {
+            if self.options.keys().any(|field| field != "udp") {
+                return Err(nextjson::Error::custom(
+                    "unsupported transparent inbound option",
+                ));
+            }
+            self.transparent_udp()?;
+        }
         Ok(())
+    }
+
+    pub(crate) fn transparent_udp(&self) -> nextjson::Result<bool> {
+        match self.options.get("udp") {
+            None | Some(Value::Bool(false)) => Ok(false),
+            Some(Value::Bool(true)) if self.inbound_type == InboundType::Tproxy => Ok(true),
+            Some(Value::Bool(true)) => Err(nextjson::Error::custom(
+                "REDIRECT is TCP-only, use TPROXY for transparent UDP",
+            )),
+            _ => Err(nextjson::Error::custom(
+                "transparent inbound udp must be a boolean",
+            )),
+        }
     }
 }
 
 impl OutboundConfig {
     pub(crate) const RESERVED_FIELDS: [&'static str; 4] = ["type", "tag", "server", "port"];
+
+    /// A Material Symbols Rounded name (`material:public`) or an HTTPS reference.
+    /// This is display metadata. The engine never downloads an icon.
+    pub fn icon(&self) -> Option<&str> {
+        self.options.get("icon")?.as_str()
+    }
+
+    pub(super) fn valid_icon(&self) -> bool {
+        if !self.options.contains_key("icon") {
+            return true;
+        }
+        let Some(icon) = self.icon() else {
+            return false;
+        };
+        if let Some(symbol) = icon.strip_prefix("material:") {
+            return (1..=64).contains(&symbol.len())
+                && symbol.split('_').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                });
+        }
+        icon.len() <= 2048
+            && icon.starts_with("https://")
+            && !icon.contains(['?', '#'])
+            && crate::common::http::parse_url(icon).is_ok_and(|url| url.scheme == "https")
+    }
 
     pub(super) fn validate_options(&self) -> nextjson::Result<()> {
         if Self::RESERVED_FIELDS
@@ -29,6 +78,16 @@ impl OutboundConfig {
         {
             return Err(nextjson::Error::custom(
                 "outbound options contain a reserved field",
+            ));
+        }
+        if !self.valid_icon() {
+            return Err(nextjson::Error::custom("invalid outbound icon"));
+        }
+        if let Some(disabled) = self.options.get("disable-udp")
+            && (!self.outbound_type.is_group() || !disabled.is_bool())
+        {
+            return Err(nextjson::Error::custom(
+                "disable-udp requires a boolean on a policy group",
             ));
         }
         Ok(())

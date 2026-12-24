@@ -40,8 +40,9 @@ impl fmt::Display for QuicError {
             QuicError::Tls(m) => write!(f, "QUIC TLS error: {m}"),
             QuicError::Certificate(m) => write!(f, "QUIC certificate error: {m}"),
             QuicError::Timeout => write!(f, "QUIC handshake timeout"),
-            QuicError::ClosedByPeer { error_code, reason } => {
-                write!(f, "QUIC closed by peer (code {error_code}): {reason}")
+            QuicError::ClosedByPeer { error_code, .. } => {
+                // The peer's free-form reason can echo credentials or inject log lines.
+                write!(f, "QUIC closed by peer (code {error_code})")
             }
             QuicError::Closed => write!(f, "QUIC connection closed"),
             QuicError::StreamReset { error_code } => {

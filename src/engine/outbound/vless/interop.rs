@@ -125,6 +125,166 @@ fn launch(protocol: &str, mode: &str) -> (Peer, OutboundConfig) {
     (peer, config)
 }
 
+fn sing_box(
+    tcp: u16,
+    udp: u16,
+    vision: bool,
+    encoding: Encoding,
+) -> (
+    (super::super::test_peer::Peer, tempfile::TempDir),
+    VlessOutbound,
+) {
+    use crate::engine::outbound::test_tls::CERT;
+    use courierust::courierust_crypto::base64::encode;
+    let mut uuid = [0; 16];
+    getrandom::fill(&mut uuid).unwrap();
+    let id = Uuid::from_bytes(uuid).hyphenated().to_string();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cert = encode(CERT);
+    let key = encode(include_bytes!(
+        "../../../protocol/tls13/testdata/ec_key.der"
+    ));
+    let flow = if vision { "xtls-rprx-vision" } else { "" };
+    let inbound = format!(
+        r#""type":"vless","listen":"127.0.0.1","listen_port":{port},
+            "users":[{{"uuid":"{id}","flow":"{flow}"}}],
+            "tls":{{"enabled":true,"min_version":"1.3",
+                "certificate":["-----BEGIN CERTIFICATE-----","{cert}","-----END CERTIFICATE-----"],
+                "key":["-----BEGIN PRIVATE KEY-----","{key}","-----END PRIVATE KEY-----"]}}"#
+    );
+    let config = super::super::test_peer::loopback_settings(
+        &inbound,
+        tcp,
+        udp,
+        encoding == Encoding::PacketAddr,
+    );
+    let peer = super::super::test_peer::temporary(config);
+    let encoding = match encoding {
+        Encoding::Plain => "plain",
+        Encoding::Xudp => "xudp",
+        Encoding::PacketAddr => "packetaddr",
+    };
+    let config = nextjson::from_str(&format!(r#"{{"type":"vless","tag":"local","server":"127.0.0.1","port":{port},"sni":"localhost","skip-cert-verify":true,"uuid":"{id}","flow":"{flow}","packet-encoding":"{encoding}"}}"#)).unwrap();
+    (peer, VlessOutbound::new(config).unwrap())
+}
+
+fn nested_tls(node: &VlessOutbound, listener: TcpListener) {
+    use courierust::courierust_error::Result as TlsResult;
+    use courierust::courierust_io::{Read as CRead, Write as CWrite};
+    use courierust::courierust_tls::{ClientConfig, RootStore, TlsConnector, TlsVersion};
+    use parking_lot::Mutex;
+    #[derive(Clone)]
+    struct Io(Arc<Mutex<VlessStream>>);
+    impl CRead for Io {
+        fn read(&mut self, buf: &mut [u8]) -> TlsResult<usize> {
+            self.0.lock().read(buf).map_err(Into::into)
+        }
+    }
+    impl CWrite for Io {
+        fn write(&mut self, buf: &[u8]) -> TlsResult<usize> {
+            self.0.lock().write(buf).map_err(Into::into)
+        }
+        fn flush(&mut self) -> TlsResult<()> {
+            self.0.lock().flush().map_err(Into::into)
+        }
+    }
+    let target = TargetAddr::Ip(listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let socket = accept(&listener);
+        let mut tls = crate::engine::outbound::test_tls::acceptor(b"h2")
+            .accept(&socket, &socket)
+            .unwrap();
+        for _ in 0..3 {
+            let msg = tls.read_record().unwrap();
+            CWrite::write_all(&mut tls, &msg).unwrap();
+            CWrite::flush(&mut tls).unwrap();
+        }
+    });
+    let socket = node.connect_transport(TIMEOUT).unwrap();
+    let tunnel = node.handshake(socket, &target, VlessCommand::Tcp).unwrap();
+    let io = Io(Arc::new(Mutex::new(tunnel)));
+    let connector = TlsConnector::new(ClientConfig {
+        roots: RootStore::new(),
+        verify: false,
+        alpn: vec![b"h2".to_vec()],
+        now: 0,
+        min_version: TlsVersion::Tls13,
+        max_version: TlsVersion::Tls13,
+        identity: None,
+        profile: None,
+    });
+    let mut client = connector
+        .connect("localhost", io.clone(), io.clone())
+        .unwrap();
+    for id in 1..=3 {
+        let data = vec![id; 12_000];
+        CWrite::write_all(&mut client, &data).unwrap();
+        CWrite::flush(&mut client).unwrap();
+        assert!(client.read_record().unwrap() == data);
+    }
+    assert!(io.0.lock().vision.as_ref().unwrap().direct_write());
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires a verified sing-box executable in CORDUIT_SING_BOX"]
+fn sing_box_vision_and_xudp_loopback() {
+    for (vision, encoding) in [
+        (false, Encoding::Plain),
+        (false, Encoding::Xudp),
+        (true, Encoding::Xudp),
+        (false, Encoding::PacketAddr),
+    ] {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(TIMEOUT)).unwrap();
+        eprintln!("VLESS UDP {encoding:?}, vision={vision}");
+        let (_peer, node) = sing_box(
+            tcp.local_addr().unwrap().port(),
+            udp.local_addr().unwrap().port(),
+            vision,
+            encoding,
+        );
+        let target = TargetAddr::Ip(udp.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = crate::engine::outbound::UdpReplySink::new(move |addr, data| {
+            let _ = tx.send((addr.clone(), data.to_vec()));
+        });
+        let mut sender = None;
+        for sequence in 0..10 {
+            let msg = &[sequence, 42][..];
+            node.udp_submit(&target, msg, &sink).unwrap();
+            let mut buf = [0; 64];
+            let (n, addr) = udp.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], msg);
+            assert_eq!(*sender.get_or_insert(addr), addr);
+            for reply in [msg, b"extra"] {
+                udp.send_to(reply, addr).unwrap();
+                assert_eq!(
+                    rx.recv_timeout(TIMEOUT).unwrap(),
+                    (target.clone(), reply.to_vec())
+                );
+            }
+        }
+        drop(sink);
+        let echo = thread::spawn(move || {
+            let mut buf = [0; 64];
+            let (n, addr) = udp.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"once");
+            udp.send_to(b"reply", addr).unwrap();
+        });
+        assert_eq!(node.relay_udp(&target, b"once").unwrap(), b"reply");
+        echo.join().unwrap();
+        if vision {
+            nested_tls(&node, tcp);
+        }
+    }
+}
+
 // Cross a worker boundary while keeping all client associations alive.
 fn simultaneous_replies(outbound: &VlessOutbound) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -268,7 +428,7 @@ fn xray_loopback() {
 #[test]
 #[ignore = "requires verified Xray and a throwaway localhost certificate in CORDUIT_XRAY_DIR"]
 fn xray_loopback_shared_transports() {
-    for protocol in ["vmess", "trojan"] {
+    for (protocol, xudp) in [("vmess", false), ("vmess", true), ("trojan", false)] {
         for mode in [
             "raw",
             "grpc",
@@ -278,8 +438,14 @@ fn xray_loopback_shared_transports() {
             "packet-up",
             "ws",
         ] {
-            eprintln!("Xray {protocol} over {mode}");
-            let (_peer, config) = launch(protocol, mode);
+            eprintln!("Xray {protocol} over {mode}, XUDP={xudp}");
+            let (_peer, mut config) = launch(protocol, mode);
+            if xudp {
+                config.options.insert(
+                    "packet-encoding".into(),
+                    nextjson::Value::String("xudp".into()),
+                );
+            }
             let outbound = crate::engine::outbound::build_outbound_proxy(&config)
                 .unwrap()
                 .expect("transport outbound");
@@ -323,17 +489,28 @@ fn xray_loopback_shared_transports() {
                 let echo = thread::spawn(move || {
                     let mut data = [0; 32];
                     let mut origin = None;
-                    for id in [1, 2] {
+                    for id in [0, 1, 2] {
                         let (len, remote) = socket.recv_from(&mut data).unwrap();
                         assert_eq!(&data[..len], &[id]);
-                        if protocol == "vmess" {
+                        if id != 0 {
                             assert_eq!(*origin.get_or_insert(remote), remote);
                         }
                         socket.send_to(&[id, 42], remote).unwrap();
+                        socket.send_to(&[id, 43], remote).unwrap();
                     }
                 });
+                assert_eq!(outbound.relay_udp_packet(&target, &[0]).unwrap(), [0, 42]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let sink = crate::engine::outbound::UdpReplySink::new(move |addr, body| {
+                    let _ = tx.send((addr.clone(), body.to_vec()));
+                });
                 for id in [1, 2] {
-                    assert_eq!(outbound.relay_udp_packet(&target, &[id]).unwrap(), [id, 42]);
+                    outbound.udp_submit(&target, &[id], &sink).unwrap();
+                    for part in [42, 43] {
+                        let (addr, body) = rx.recv_timeout(TIMEOUT).unwrap();
+                        assert_eq!(addr, target);
+                        assert_eq!(body, [id, part]);
+                    }
                 }
                 echo.join().unwrap();
             }

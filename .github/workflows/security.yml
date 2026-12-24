@@ -30,5 +30,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install the pinned RustSec scanner
         run: cargo +1.97.0 install cargo-audit --version 0.23.0 --locked
-      - name: Audit every target in the committed lockfile
-        run: cargo +1.97.0 audit --file Cargo.lock --deny warnings
+      - name: Audit the engine, policy and fuzzing lockfiles
+        run: |
+          cargo +1.97.0 audit --file Cargo.lock --deny warnings
+          cargo +1.97.0 audit --file scripts/profile-policy/Cargo.lock --deny warnings
+          cargo +1.97.0 audit --file fuzz/Cargo.lock --deny warnings

@@ -61,7 +61,7 @@ const MAX_DATAGRAM_QUEUE: usize = 64;
 /// Per-packet overhead reserved when sizing a DATAGRAM frame (short header +
 /// connection ID + packet number + AEAD tag + frame header). Conservative so
 /// an accepted datagram always fits its own packet.
-const DATAGRAM_OVERHEAD: u64 = 48;
+pub(super) const DATAGRAM_OVERHEAD: u64 = 48;
 /// Time-threshold loss factor (RFC 9002 §6.1.2).
 const LOSS_REDUCTION: f64 = 9.0 / 8.0;
 /// The maximum ACK delay we advertise (ms).
@@ -487,6 +487,7 @@ pub(crate) struct ConnState {
 
 /// The connection handle shared with streams and the facade.
 pub(crate) struct QuicConn {
+    network: u64,
     pub(crate) udp: Arc<UdpSocket>,
     pub(crate) peer: SocketAddr,
     pub(crate) state: Mutex<ConnState>,
@@ -500,7 +501,20 @@ pub(crate) struct QuicConn {
 
 impl QuicConn {
     pub(crate) fn lock(&self) -> MutexGuard<'_, ConnState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // The driver and every blocked handshake, stream or datagram reader
+        // revisit this lock on wakeup. Retire the socket on the first observer.
+        if state.closed.is_none()
+            && self.network != courierust::courierust_net::outbound::generation()
+        {
+            state.datagram_rx.clear();
+            state.datagram_tx.clear();
+            self.close(
+                &mut state,
+                Some(QuicError::Io("outbound network changed".into())),
+            );
+        }
+        state
     }
 
     /// Build a connection over an already-connected UDP socket and start the
@@ -509,8 +523,10 @@ impl QuicConn {
         udp: UdpSocket,
         peer: SocketAddr,
         config: ClientConfig,
+        hello_auth: Option<Arc<dyn super::HelloAuth>>,
+        network: u64,
     ) -> Result<Arc<QuicConn>> {
-        let conn = Self::prepare(udp, peer, config)?;
+        let conn = Self::prepare(udp, peer, config, hello_auth, network)?;
         let driver = conn.clone();
         std::thread::Builder::new()
             .name("corduit-quic-driver".into())
@@ -519,7 +535,13 @@ impl QuicConn {
         Ok(conn)
     }
 
-    fn prepare(udp: UdpSocket, peer: SocketAddr, config: ClientConfig) -> Result<Arc<Self>> {
+    fn prepare(
+        udp: UdpSocket,
+        peer: SocketAddr,
+        config: ClientConfig,
+        hello_auth: Option<Arc<dyn super::HelloAuth>>,
+        network: u64,
+    ) -> Result<Arc<Self>> {
         if config.congestion_control != CongestionControl::NewReno {
             return Err(QuicError::InvalidConfig(
                 "only NewReno congestion control is available".into(),
@@ -557,7 +579,7 @@ impl QuicConn {
             ..Default::default()
         };
 
-        let roots = if config.skip_cert_verify {
+        let roots = if config.skip_cert_verify || hello_auth.is_some() {
             courierust::courierust_tls::RootStore::new()
         } else {
             crate::common::roots::system_root_store().clone()
@@ -571,7 +593,7 @@ impl QuicConn {
         } else {
             roots
         };
-        let tls = Tls13Client::new(&config, roots, unix_now(), &tp, &scid)
+        let tls = Tls13Client::new(&config, roots, unix_now(), &tp, &scid, hello_auth)
             .map_err(|e| QuicError::Tls(e.to_string()))?;
 
         let config_obfs = config.obfs.clone();
@@ -639,6 +661,7 @@ impl QuicConn {
         state.spaces[0].crypto_written = state.tls.client_hello.len() as u64;
 
         let conn = Arc::new(QuicConn {
+            network,
             udp,
             peer,
             state: Mutex::new(state),
@@ -709,6 +732,12 @@ impl QuicConn {
 
     fn send_all(&self, datagrams: &[Vec<u8>]) -> io::Result<()> {
         for d in datagrams {
+            if self.network != courierust::courierust_net::outbound::generation() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NetworkDown,
+                    "outbound network changed",
+                ));
+            }
             if let Some(obfs) = &self.obfs {
                 self.udp.send(&obfs.obfuscate_packet(d))?;
             } else {
@@ -837,8 +866,7 @@ impl QuicConn {
         }
         let retry_scid = &data[pos..pos + scid_len];
         pos += scid_len;
-        // RFC 9001 §5.8 authenticates the original destination ID followed
-        // by the complete Retry header and token. Retry has no length field.
+
         let (retry, tag) = data.split_at(data.len() - 16);
         let token = &retry[pos..];
         if retry_dcid != st.scid.as_slice()
@@ -1137,8 +1165,6 @@ impl QuicConn {
     ) -> Result<()> {
         let sp = &mut st.spaces[space.index()];
         if space == PnSpace::Application && st.handshake_complete {
-            // Session resumption is disabled. Do not feed NewSessionTicket
-            // messages back into the initial TLS handshake.
             return Ok(());
         }
         sp.receive_crypto(offset, data)?;
@@ -1336,7 +1362,6 @@ impl QuicConn {
             sp.sent = retained;
         }
 
-        // Apply acked stream / crypto progress.
         for f in acked_frames {
             self.on_acked_frame(st, space, f);
         }
@@ -1344,7 +1369,6 @@ impl QuicConn {
             self.on_lost_frame(st, space, f);
         }
 
-        // Congestion: grow the window per acked ack-eliciting packet.
         if acked_count > 0 {
             self.on_acks_cc(st, acked_count);
         }
@@ -2603,7 +2627,38 @@ mod tests {
         let mut config = ClientConfig::new(peer, "quic.test.invalid".into());
         config.disable_sni = disable_sni;
         config.max_concurrent_uni_streams = 2;
-        QuicConn::prepare(udp, peer, config).unwrap()
+        QuicConn::prepare(
+            udp,
+            peer,
+            config,
+            None,
+            courierust::courierust_net::outbound::generation(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_stale_socket_cannot_flush_a_burst_or_read_queued_data() {
+        let mut conn = prepared(false);
+        {
+            let mut st = conn.lock();
+            st.datagram_rx.push_back(vec![1]);
+            st.datagram_tx.push_back(vec![2]);
+        }
+        // Simulate an old binding without changing the network for other tests.
+        Arc::get_mut(&mut conn).unwrap().network ^= 1;
+        assert_eq!(
+            conn.send_all(&[vec![3]]).unwrap_err().kind(),
+            io::ErrorKind::NetworkDown
+        );
+        let mut recv = super::super::stream::QuicRecvStream::new(conn.clone(), 0);
+        assert!(
+            recv.read_with_deadline(&mut [0], Instant::now() + Duration::from_secs(5))
+                .is_err()
+        );
+        let st = conn.lock();
+        assert!(matches!(st.closed, Some(QuicError::Io(_))));
+        assert!(st.datagram_rx.is_empty() && st.datagram_tx.is_empty());
     }
 
     #[test]

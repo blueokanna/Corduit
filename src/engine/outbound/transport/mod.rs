@@ -36,12 +36,7 @@ fn text<'a>(value: Option<&'a Value>, key: &str) -> Result<Option<&'a str>> {
         .transpose()
 }
 
-pub(super) fn flag(config: &OutboundConfig, key: &str, default: bool) -> Result<bool> {
-    config.options.get(key).map_or(Ok(default), |v| {
-        v.as_bool()
-            .ok_or_else(|| Error::config(format!("{key} must be boolean")))
-    })
-}
+pub(super) use crate::engine::config::proxy_options::flag;
 
 pub(super) fn tls_settings(
     config: &OutboundConfig,
@@ -251,7 +246,7 @@ impl Transport {
                 source: None,
             })?
             .connect(tcp, opts.sni)
-            .map_err(|e| Error::network(format!("TLS handshake failed: {e}")))?,
+            .map_err(crate::engine::tls::handshake_error)?,
         };
         let stream = self.open(stream, remaining()?)?;
         remaining()?;

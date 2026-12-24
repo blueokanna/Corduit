@@ -28,6 +28,7 @@ struct Pending {
 #[derive(Default)]
 struct Direction {
     pending: Option<Pending>,
+    prefix: super::PrefixObserver,
     eof: bool,
     bulk: bool,
     transferred: u64,
@@ -74,6 +75,7 @@ impl Direction {
                     Err(e) => return Err(e),
                 };
                 buf.dirty = buf.dirty.max(end);
+                self.prefix.observe(&buf.bytes[..end]);
                 // The common case needs neither a write deadline nor a retained buffer.
                 let offset = match dst.write(&buf.bytes[..end]) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -135,9 +137,10 @@ pub(super) fn relay(
     token: &CancellationToken,
     accounting: &RelayAccounting,
     idle_timeout: Duration,
+    prefixes: [super::PrefixObserver; 2],
 ) -> io::Result<RelayStats> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run(sockets, token, accounting, idle_timeout)
+        run(sockets, token, accounting, idle_timeout, prefixes)
     }))
     .unwrap_or_else(|_| Err(io::Error::other("TCP relay panicked")));
     if result.is_err() {
@@ -159,11 +162,15 @@ fn run(
     token: &CancellationToken,
     accounting: &RelayAccounting,
     idle_timeout: Duration,
+    prefixes: [super::PrefixObserver; 2],
 ) -> io::Result<RelayStats> {
     for socket in sockets {
         socket.set_nonblocking(true)?;
     }
     let mut duplex = Duplex::new(idle_timeout);
+    for (direction, prefix) in duplex.directions.iter_mut().zip(prefixes) {
+        direction.prefix = prefix;
+    }
     while !token.is_cancelled() {
         let timeout = duplex.deadline().saturating_duration_since(Instant::now());
         let ready = match readiness::wait(sockets, duplex.interests(), timeout) {

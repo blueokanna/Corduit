@@ -18,6 +18,7 @@
 //! Cargo runs test binaries one after another, so the coverage check lives here
 //! instead of next to the code it checks: same assertions, nothing else
 //! running in the process whose global state it tears down.
+#![cfg(feature = "std")]
 
 #[test]
 fn every_declared_method_is_dispatched() {

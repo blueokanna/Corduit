@@ -66,14 +66,14 @@ pub mod macros;
 pub mod api;
 pub mod config;
 pub mod connection_tracker;
-pub mod error;
-pub mod geo;
-pub mod geoip;
+pub use crate::common::error;
+pub use crate::geodata::{geo, geoip, mmdb};
 pub mod health_check;
 pub mod inbound;
 pub mod logging;
-pub mod mmdb;
+pub(crate) mod network;
 pub mod outbound;
+mod predicate;
 pub mod process;
 pub mod provider_updater;
 pub mod proxy;
@@ -82,8 +82,12 @@ pub mod random;
 pub mod routing;
 pub mod rule_provider;
 pub mod ruleset;
+pub mod script;
+mod target;
 pub mod tls;
 pub mod traffic_stats;
+mod wasm_vm;
+pub mod webdav;
 
 #[cfg(test)]
 mod tests;
@@ -103,7 +107,7 @@ pub use traffic_stats::TrafficStats;
 pub use traffic_stats::TrafficStatsManager;
 pub use traffic_stats::TrafficSummary;
 
-use crate::dns::engine_resolver::ResolverRegistration;
+use network::{InstanceNetwork, NetworkLease};
 use std::time::Instant;
 
 /// The main Corduit proxy server
@@ -114,13 +118,32 @@ pub struct Corduit {
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     start_time: std::sync::Arc<std::sync::RwLock<Option<Instant>>>,
     dns_listener: parking_lot::Mutex<Option<crate::dns::DnsServer>>,
-    dns_registration: parking_lot::Mutex<Option<ResolverRegistration>>,
+    network: InstanceNetwork,
+    network_lease: parking_lot::Mutex<Option<NetworkLease>>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     root_transparent: parking_lot::Mutex<Option<inbound::TransparentInbound>>,
 }
 
 impl Corduit {
+    /// Create an embedded engine with its own resolver, routing state and connections.
     pub fn new(config: Config) -> Result<Self> {
+        Self::from_profile(ImportedConfig {
+            config,
+            rule_providers: Vec::new(),
+            proxy_providers: Vec::new(),
+        })
+    }
+
+    /// Build an isolated engine from a profile including its provider declarations.
+    pub fn from_profile(profile: ImportedConfig) -> Result<Self> {
+        let engine = Self::prepare(profile, true)?;
+        engine.apply_network_settings();
+        Ok(engine)
+    }
+
+    /// Publish this profile to legacy process-wide socket, routing and tracker APIs.
+    /// Only one engine should own those APIs at a time.
+    pub fn new_process_default(config: Config) -> Result<Self> {
         let engine = Self::prepare_with_providers(
             config,
             routing::runtime_rule_providers(),
@@ -131,13 +154,24 @@ impl Corduit {
     }
 
     pub(crate) fn apply_network_settings(&self) {
-        *self.dns_registration.lock() = Some(self.install_network_settings());
+        *self.network_lease.lock() = Some(self.network.activate(&self.config));
     }
 
-    fn install_network_settings(&self) -> ResolverRegistration {
-        let registration = ResolverRegistration::install(self.config.dns.resolver_settings());
-        crate::common::socket::set_tcp_concurrent(self.config.general.tcp_concurrent);
-        registration
+    /// Capture this engine's current resolver, including a cold resolver.
+    pub fn dns_resolver(
+        &self,
+    ) -> Option<std::sync::Arc<crate::dns::engine_resolver::EngineResolver>> {
+        self.network.resolver()
+    }
+
+    /// Dial through this engine's DNS and TCP policy, following successful reloads.
+    pub fn dial_context(&self) -> crate::common::socket::DialContext {
+        self.network.dial_context()
+    }
+
+    /// Connections and byte counters belonging to this engine.
+    pub fn connection_tracker(&self) -> std::sync::Arc<ConnectionTracker> {
+        self.proxy_manager.connection_tracker()
     }
 
     pub(crate) fn prepare_with_providers(
@@ -145,14 +179,42 @@ impl Corduit {
         rule_providers: Vec<rule_provider::RuleProviderConfig>,
         proxy_providers: Vec<proxy_provider::ProxyProviderConfig>,
     ) -> Result<Self> {
+        Self::prepare(
+            ImportedConfig {
+                config,
+                rule_providers,
+                proxy_providers,
+            },
+            false,
+        )
+    }
+
+    fn prepare(profile: ImportedConfig, isolated: bool) -> Result<Self> {
+        let ImportedConfig {
+            config,
+            rule_providers,
+            proxy_providers,
+        } = profile;
         config::validator::ConfigValidator::validate_with_providers(&config, &proxy_providers)?;
         if let Some(cache) = &config.dns.persist {
             cache
                 .prepare()
                 .map_err(|e| Error::config(format!("dns.persist.path: {e}")))?;
         }
-        let proxy_manager =
-            ProxyManager::new_with_providers(config.clone(), rule_providers, proxy_providers)?;
+        let (network, proxy_manager) = if isolated {
+            let network = InstanceNetwork::isolated(&config);
+            let manager = ProxyManager::new_isolated(
+                config.clone(),
+                rule_providers,
+                proxy_providers,
+                network.clone(),
+            )?;
+            (network, manager)
+        } else {
+            let manager =
+                ProxyManager::new_with_providers(config.clone(), rule_providers, proxy_providers)?;
+            (InstanceNetwork::default(), manager)
+        };
         logging::init_logging(config.general.log_level)?;
 
         let traffic_stats = TrafficStatsManager::new();
@@ -166,7 +228,8 @@ impl Corduit {
             running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             start_time: std::sync::Arc::new(std::sync::RwLock::new(None)),
             dns_listener: parking_lot::Mutex::new(None),
-            dns_registration: parking_lot::Mutex::new(None),
+            network,
+            network_lease: parking_lot::Mutex::new(None),
             #[cfg(any(target_os = "android", target_os = "linux"))]
             root_transparent: parking_lot::Mutex::new(None),
         })
@@ -235,17 +298,13 @@ impl Corduit {
     /// Start the proxy server
     pub fn start(&self) -> Result<()> {
         let _perf = logging::time_operation("Corduit startup");
-        let mut registration = self.dns_registration.lock();
-        registration.get_or_insert_with(|| self.install_network_settings());
-
-        // Start inbound listeners
-        self.proxy_manager.start_inbounds()?;
-
-        // Start outbound connections pool
-        self.proxy_manager.start_outbounds()?;
-
-        // Start background provider refreshes (proxy/rule providers, health checks)
-        self.proxy_manager.start_providers()?;
+        let mut registration = self.network_lease.lock();
+        if self.is_running()? {
+            return Ok(());
+        }
+        self.proxy_manager.start(|| {
+            registration.get_or_insert_with(|| self.network.activate(&self.config));
+        })?;
 
         // Start the client-facing DNS listener, if `dns.enable` asked for one
         self.start_dns_listener();
@@ -264,7 +323,7 @@ impl Corduit {
     /// Stop the proxy server
     pub fn stop(&self) -> Result<()> {
         let _perf = logging::time_operation("Corduit shutdown");
-        let mut registration = self.dns_registration.lock();
+        let mut registration = self.network_lease.lock();
         #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(root) = self.root_transparent.lock().take() {
             let _ = inbound::InboundListener::stop(&root);
@@ -387,12 +446,18 @@ impl Corduit {
         Ok(())
     }
 
-    /// Reload configuration
+    /// Reload settings while retaining this engine's provider declarations.
     pub fn reload(&mut self, config: Config) -> Result<()> {
+        let (rules, proxies) = self.proxy_manager.installed_provider_configs();
+        self.reload_with_providers(config, rules, proxies)
+    }
+
+    /// Replace settings and provider declarations as one profile.
+    pub fn reload_profile(&mut self, profile: ImportedConfig) -> Result<()> {
         self.reload_with_providers(
-            config,
-            routing::runtime_rule_providers(),
-            proxy_provider::runtime_proxy_providers(),
+            profile.config,
+            profile.rule_providers,
+            profile.proxy_providers,
         )
     }
 
@@ -415,7 +480,9 @@ impl Corduit {
             proxy_providers,
         )?;
         self.config = config;
-        self.apply_network_settings();
+        if !self.proxy_manager.router().is_isolated() {
+            self.apply_network_settings();
+        }
         self.stop_dns_listener();
         if self.running.load(std::sync::atomic::Ordering::Relaxed) {
             self.start_dns_listener();

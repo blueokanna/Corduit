@@ -1,6 +1,5 @@
 use super::*;
 use crate::crypto::codec::hex_decode;
-use crate::engine::Config;
 use recurse_x::qtype::{DnssecAlgorithm, RrClass};
 use recurse_x::{Message, RData, Record};
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
@@ -140,8 +139,12 @@ fn local_dnssec_accepts_signed_answers_and_rejects_modified_data_even_with_ad() 
         socket
             .set_read_timeout(Some(Duration::from_secs(4)))
             .unwrap();
-        let profile = Config::import_json(&format!(r#"{{"mixed-port":7890,"dns":{{"nameservers":["{}"],"dnssec":true,"dnssec-trust-anchors":[{{"name":"signed.example","keyTag":27848,"algorithm":15,"digestType":2,"digest":"9fc6895fd5704c6977ed17a66ccfde249087846efcdf37930277618409aad2bf"}}]}}}}"#, socket.local_addr().unwrap())).unwrap();
-        let dns = EngineResolver::from_settings(profile.config.dns.resolver_settings()).unwrap();
+        let dns = EngineResolver::from_settings(EngineDnsSettings {
+            nameservers: vec![socket.local_addr().unwrap().to_string()],
+            dnssec: true,
+            dnssec_trust_anchors: Some(nextjson::from_str(r#"[{"name":"signed.example","keyTag":27848,"algorithm":15,"digestType":2,"digest":"9fc6895fd5704c6977ed17a66ccfde249087846efcdf37930277618409aad2bf"}]"#).unwrap()),
+            ..Default::default()
+        }).unwrap();
         let server = std::thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             for _ in 0..2 {
@@ -173,11 +176,11 @@ fn masque_upgrade_delivers_dns_through_a_verified_tls_connection() {
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let proxy = tcp.local_addr().unwrap();
     let target = udp.local_addr().unwrap();
-    let profile = Config::import_json(&format!(
-        r#"{{"mixed-port":7890,"dns":{{"nameserver":["masque://{proxy}/{target}#localhost"]}}}}"#
-    ))
+    let dns = EngineResolver::from_settings(EngineDnsSettings {
+        nameservers: vec![format!("masque://{proxy}/{target}#localhost")],
+        ..Default::default()
+    })
     .unwrap();
-    let dns = EngineResolver::from_settings(profile.config.dns.resolver_settings()).unwrap();
     let mut cfg = dns
         .plan
         .resolver_config(Role::Engine, dns.plan.upstream_groups(None))
@@ -320,6 +323,48 @@ fn snapshot_store_rejects_shared_files_and_aliases() {
     symlink(&alias, &path).unwrap();
     assert!(store.config("engine").is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dial_caches_survive_restart_in_separate_files_even_for_identical_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, _worker) = testing::spawn_udp_server(|_| Some(Ipv4Addr::new(192, 0, 2, 18)));
+    let servers = vec![format!("127.0.0.1:{port}")];
+    let settings = EngineDnsSettings {
+        nameservers: servers.clone(),
+        direct_servers: servers.clone(),
+        proxy_servers: servers,
+        persist: Some(DnsPersistence {
+            path: dir.path().to_string_lossy().into_owned(),
+            save_interval_ms: 0,
+            frame_limit: 1024 * 1024,
+        }),
+        ..Default::default()
+    };
+    for restart in [false, true] {
+        let dns = EngineResolver::from_settings(settings.clone()).unwrap();
+        for (role, name, plan) in [
+            (DnsRole::General, "general.test", &dns),
+            (
+                DnsRole::Direct,
+                "direct.test",
+                dns.direct.as_deref().unwrap(),
+            ),
+            (
+                DnsRole::ProxyServer,
+                "node.test",
+                dns.proxy.as_deref().unwrap(),
+            ),
+        ] {
+            dns.resolve_socket(role, name, 443).unwrap();
+            assert_eq!(plan.stats().unwrap().0.cache_hits > 0, restart);
+        }
+        assert!(dns.persist_cache().unwrap() >= 3);
+        dns.retire_writers();
+        assert!(dns.proxy.as_ref().unwrap().live().is_none());
+        assert!(dns.direct.as_ref().unwrap().live().is_none());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 3);
+    }
 }
 
 #[test]

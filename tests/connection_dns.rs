@@ -42,10 +42,378 @@ fn connect(proxy: SocketAddr, host: &str, port: u16, http: bool) -> TcpStream {
     client
 }
 
+fn dns_reply(query: &Message, address: Ipv4Addr) -> Vec<u8> {
+    let q = query.question().unwrap();
+    let mut reply = Message::new(query.id);
+    reply.flags.qr = true;
+    reply.flags.ra = true;
+    reply.flags.rd = query.flags.rd;
+    reply.questions.clone_from(&query.questions);
+    if q.qtype == RrType::A {
+        reply.answers.push(Record {
+            name: q.qname.clone(),
+            rr_type: RrType::A,
+            class: RrClass::IN,
+            ttl: 60,
+            rdata: RData::A(address),
+        });
+    }
+    reply.to_bytes().unwrap()
+}
+
+fn nameserver(address: Ipv4Addr) -> (SocketAddr, std::thread::JoinHandle<()>) {
+    let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+    dns.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let endpoint = dns.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        let mut expected = vec![RrType::A, RrType::AAAA];
+        while !expected.is_empty() {
+            let (n, from) = dns.recv_from(&mut buf).unwrap();
+            let query = Message::parse(&buf[..n]).unwrap();
+            let q = query.question().unwrap();
+            assert_eq!(q.qname, Name::from_ascii("shared.test").unwrap());
+            assert!(expected.contains(&q.qtype));
+            expected.retain(|kind| *kind != q.qtype);
+            dns.send_to(&dns_reply(&query, address), from).unwrap();
+        }
+    });
+    (endpoint, server)
+}
+
+fn profile(port: u16, dns: SocketAddr, concurrent: bool) -> corduit::engine::Config {
+    nextjson::from_str(&format!(
+        r#"{{
+        "general":{{"mode":"rule","tcp_concurrent":{concurrent},"log_level":"warn"}},
+        "dns":{{"enable":true,"listen":"127.0.0.1:0","nameservers":["{dns}"]}},
+        "inbounds":[{{"type":"mixed","tag":"mixed","listen":"127.0.0.1","port":{port}}}],
+        "outbounds":[{{"type":"direct","tag":"DIRECT"}}],
+        "rules":[{{"type":"match","outbound":"DIRECT"}}]
+    }}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn per_role_upstreams_isolate_same_name_and_respect_policy_precedence() {
+    use corduit::common::socket::DnsRole;
+    use corduit::engine::Config;
+    let server = |octet| nameserver(Ipv4Addr::new(192, 0, 2, octet));
+    let (general, a) = server(1);
+    let (direct, b) = server(2);
+    let (proxy, c) = server(3);
+    let (policy, d) = server(4);
+    let unused = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let spare = unused.local_addr().unwrap();
+    let source = format!(
+        r#"mixed-port: 7890
+dns:
+  nameserver: ['{spare}']
+  nameserver-policy: {{'+.test': '{general}'}}
+  direct-nameserver: ['{direct}']
+  proxy-server-nameserver: ['{proxy}']
+  hosts: {{fixed.test: '192.0.2.9'}}
+rules: ['MATCH,DIRECT']"#
+    );
+    let check = |source: &str, expected: [u8; 3]| {
+        let profile = Config::import_yaml(source).unwrap();
+        let encoded = profile.to_binary().unwrap();
+        let engine =
+            corduit::Corduit::new(Config::import_binary(&encoded).unwrap().config).unwrap();
+        for (role, last) in [DnsRole::General, DnsRole::Direct, DnsRole::ProxyServer]
+            .into_iter()
+            .zip(expected)
+        {
+            let dial = engine.dial_context().for_role(role);
+            assert_eq!(
+                dial.resolve_host_all("shared.test", TIMEOUT).unwrap(),
+                [Ipv4Addr::new(192, 0, 2, last)]
+            );
+            assert_eq!(
+                dial.resolve_host_all("fixed.test", TIMEOUT).unwrap(),
+                [Ipv4Addr::new(192, 0, 2, 9)]
+            );
+        }
+    };
+    check(&source, [1, 2, 3]);
+    let (second, e) = server(5);
+    let source = source.replace(&general.to_string(), &second.to_string()).replace(&direct.to_string(), &spare.to_string()).replace("  hosts:", &format!("  direct-nameserver-follow-policy: true\n  proxy-server-nameserver-policy: {{'shared.test': '{policy}'}}\n  hosts:"));
+    check(&source, [5, 5, 4]);
+    for task in [a, b, c, d, e] {
+        task.join().unwrap();
+    }
+    unused.set_nonblocking(true).unwrap();
+    assert_eq!(
+        unused.recv(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    for invalid in [
+        "direct-nameserver-follow-policy: true",
+        "proxy-server-nameserver: ['bad..address:0']",
+        "direct-nameserver: ['127.0.0.1:0']",
+        "proxy-server-nameserver-policy: {'+.test': []}",
+        "nameserver-policy: {'Example.test': '1.1.1.1', 'example.test.': '8.8.8.8'}",
+    ] {
+        assert!(
+            Config::import_yaml(&format!(
+                "mixed-port: 7890\ndns:\n  {invalid}\nrules: ['MATCH,DIRECT']"
+            ))
+            .is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn node_host_overrides_do_not_change_application_or_listener_answers() {
+    use corduit::common::socket::DnsRole;
+    use corduit::engine::Config;
+    let (ordinary, worker) = nameserver(Ipv4Addr::new(192, 0, 2, 1));
+    let source = format!(
+        r#"mixed-port: 7890
+dns:
+  nameserver: ['{ordinary}']
+  hosts: {{fixed.test: '192.0.2.8'}}
+  proxy-server-hosts: {{'+.test': '2001:db8::1'}}
+rules: ['MATCH,DIRECT']"#
+    );
+    let bytes = Config::import_yaml(&source).unwrap().to_binary().unwrap();
+    let mut config = Config::import_binary(&bytes).unwrap().config;
+    let engine = corduit::Corduit::new(config.clone()).unwrap();
+    let lookup = |role, name| {
+        engine
+            .dial_context()
+            .for_role(role)
+            .resolve_host_all(name, TIMEOUT)
+            .unwrap()
+    };
+    assert_eq!(
+        lookup(DnsRole::ProxyServer, "SHARED.test."),
+        ["2001:db8::1".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        lookup(DnsRole::ProxyServer, "fixed.test"),
+        [Ipv4Addr::new(192, 0, 2, 8)]
+    );
+    for role in [DnsRole::Direct, DnsRole::General] {
+        assert_eq!(lookup(role, "shared.test"), [Ipv4Addr::new(192, 0, 2, 1)]);
+    }
+    assert_eq!(
+        engine
+            .dns_resolver()
+            .unwrap()
+            .resolve_ips("shared.test", false)
+            .unwrap(),
+        [Ipv4Addr::new(192, 0, 2, 1)]
+    );
+    worker.join().unwrap();
+    config.dns.use_hosts = false;
+    assert!(config.dns.resolver_settings().proxy_hosts.is_empty());
+    assert!(Config::import_yaml(&source.replace("2001:db8::1", "invalid")).is_err());
+}
+
+#[test]
+fn role_failure_never_retries_through_the_general_upstream() {
+    use corduit::common::socket::DnsRole;
+    let untouched = UdpSocket::bind("127.0.0.1:0").unwrap();
+    untouched.set_nonblocking(true).unwrap();
+    for role in [DnsRole::ProxyServer, DnsRole::Direct] {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let mut config = profile(7890, untouched.local_addr().unwrap(), false);
+        config.dns.direct_nameserver.push(address.clone());
+        config
+            .dns
+            .proxy_server_nameserver_policy
+            .insert("shared.test".into(), vec![address]);
+        config.dns.query_budget_ms = 300;
+        let engine = corduit::Corduit::new(config).unwrap();
+        let dial = engine.dial_context().for_role(role);
+        let worker = std::thread::spawn(move || dial.resolve_host_all("shared.test", TIMEOUT));
+        let mut buf = [0; 4096];
+        for _ in 0..2 {
+            let (n, from) = server.recv_from(&mut buf).unwrap();
+            let query = Message::parse(&buf[..n]).unwrap();
+            assert_eq!(
+                query.question().unwrap().qname,
+                Name::from_ascii("shared.test").unwrap()
+            );
+            if role == DnsRole::ProxyServer {
+                let response = query.error_response(recurse_x::Rcode::NXDOMAIN);
+                server.send_to(&response.to_bytes().unwrap(), from).unwrap();
+            } // DIRECT deliberately times out.
+        }
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(
+            untouched.recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn direct_udp_and_proxy_policy_misses_use_their_own_upstreams() {
+    use corduit::common::socket::DnsRole;
+    use corduit::engine::outbound::TargetAddr;
+    let (ordinary, a) = nameserver(Ipv4Addr::new(192, 0, 2, 9));
+    let (direct, b) = nameserver(Ipv4Addr::LOCALHOST);
+    let unused = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut config = profile(7890, ordinary, false);
+    config.dns.direct_nameserver.push(direct.to_string());
+    config.dns.proxy_server_nameserver_policy.insert(
+        "other.test".into(),
+        vec![unused.local_addr().unwrap().to_string()],
+    );
+    let engine = corduit::Corduit::new(config).unwrap();
+    let dial = engine.dial_context().for_role(DnsRole::ProxyServer);
+    assert_eq!(
+        dial.resolve_host_all("shared.test", TIMEOUT).unwrap(),
+        [Ipv4Addr::new(192, 0, 2, 9)]
+    );
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = TargetAddr::Domain("shared.test".into(), peer.local_addr().unwrap().port());
+    peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let echo = std::thread::spawn(move || {
+        let mut packet = [0; 64];
+        let (len, from) = peer.recv_from(&mut packet).unwrap();
+        assert_eq!(&packet[..len], b"ping");
+        peer.send_to(b"pong", from).unwrap();
+    });
+    let outbound = engine
+        .proxy_manager()
+        .outbound_manager()
+        .get_proxy("DIRECT")
+        .unwrap();
+    assert_eq!(
+        outbound.relay_udp_packet(&target, b"ping").unwrap(),
+        b"pong"
+    );
+    for task in [a, b, echo] {
+        task.join().unwrap();
+    }
+    unused.set_nonblocking(true).unwrap();
+    assert_eq!(
+        unused.recv(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn embedded_engines_keep_distinct_dns_and_live_connections_across_reload_and_stop() {
+    use corduit::dns::engine_resolver::resolver;
+    use std::sync::Arc;
+
+    let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let a_port = reserve();
+    let a_addr = a_port.local_addr().unwrap();
+    let b_port = reserve();
+    let b_addr = b_port.local_addr().unwrap();
+    let peer = reserve();
+    let target = peer.local_addr().unwrap();
+    let (a_dns, a_server) = nameserver(Ipv4Addr::new(192, 0, 2, 1));
+    let (b_dns, b_server) = nameserver(Ipv4Addr::LOCALHOST);
+    let mut a = corduit::Corduit::new(profile(a_addr.port(), a_dns, true)).unwrap();
+    let b = corduit::Corduit::new(profile(b_addr.port(), b_dns, false)).unwrap();
+    drop(a_port);
+    a.start().unwrap();
+    drop(b_port);
+    b.start().unwrap();
+    let a_dial = a.dial_context();
+    let b_dial = b.dial_context();
+    assert!(a_dial.tcp_concurrent());
+    assert!(!b_dial.tcp_concurrent());
+    assert!(resolver().is_none());
+    assert_eq!(
+        a_dial.resolve_host_all("shared.test", TIMEOUT).unwrap(),
+        [Ipv4Addr::new(192, 0, 2, 1)]
+    );
+    a_server.join().unwrap();
+
+    let client = std::thread::spawn(move || connect(b_addr, "shared.test", target.port(), false));
+    peer.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let mut upstream = loop {
+        match peer.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("no direct connection from the second engine: {e}"),
+        }
+    };
+    upstream.set_nonblocking(false).unwrap();
+    upstream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut message = [0; 4];
+    upstream.read_exact(&mut message).unwrap();
+    assert_eq!(&message, b"ping");
+    upstream.write_all(b"pong").unwrap();
+    let mut client = client.join().unwrap();
+    b_server.join().unwrap();
+    let active = b.connection_tracker().get_all();
+    assert_eq!(active.len(), 1);
+    assert!(a.connection_tracker().get_all().is_empty());
+    assert!(global_tracker().get_all().is_empty());
+    let b_resolver = b.dns_resolver().unwrap();
+    let previous = a.dns_resolver().unwrap();
+    let occupied = reserve();
+    assert!(
+        a.reload(profile(occupied.local_addr().unwrap().port(), b_dns, false))
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&previous, &a.dns_resolver().unwrap()));
+    assert!(a_dial.tcp_concurrent());
+    let (next_dns, next_server) = nameserver(Ipv4Addr::new(192, 0, 2, 2));
+    a.reload(profile(a_addr.port(), next_dns, false)).unwrap();
+    assert!(!a_dial.tcp_concurrent());
+    assert_eq!(
+        a_dial.resolve_host_all("shared.test", TIMEOUT).unwrap(),
+        [Ipv4Addr::new(192, 0, 2, 2)]
+    );
+    next_server.join().unwrap();
+    a.stop().unwrap();
+    assert_eq!(
+        a_dial
+            .resolve_host_all("shared.test", TIMEOUT)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        a_dial
+            .connect_host("127.0.0.1", target.port(), TIMEOUT)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotConnected
+    );
+    assert!(Arc::ptr_eq(&b_resolver, &b.dns_resolver().unwrap()));
+    assert_eq!(
+        b_dial.resolve_host_all("shared.test", TIMEOUT).unwrap(),
+        [Ipv4Addr::LOCALHOST]
+    );
+    assert!(!b_dial.tcp_concurrent());
+    assert!(b.connection_tracker().get(&active[0].id).is_some());
+    client.write_all(b"more").unwrap();
+    upstream.read_exact(&mut message).unwrap();
+    assert_eq!(&message, b"more");
+    upstream.write_all(b"live").unwrap();
+    client.read_exact(&mut message).unwrap();
+    assert_eq!(&message, b"live");
+    drop((client, upstream));
+    b.stop().unwrap();
+    assert!(resolver().is_none());
+}
+
 #[test]
 fn remote_names_do_not_reach_local_dns_and_direct_records_the_peer() {
     let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
     let endpoint = dns.local_addr().unwrap();
+    let (node_dns, node_server) = nameserver(Ipv4Addr::LOCALHOST);
+    let general = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ordinary = general.local_addr().unwrap();
     let peer = TcpListener::bind("127.0.0.1:0").unwrap();
     let remote = peer.local_addr().unwrap().port();
     let inbound = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -54,10 +422,11 @@ fn remote_names_do_not_reach_local_dns_and_direct_records_the_peer() {
     let config = nextjson::from_str(&format!(
         r#"{{
         "general":{{"mode":"rule","ipv6":false,"log_level":"warn"}},
-        "dns":{{"enable":true,"listen":"127.0.0.1:0","nameservers":["{endpoint}"],"ipv6":false}},
+        "dns":{{"enable":true,"listen":"127.0.0.1:0","nameservers":["{ordinary}"],"ipv6":false,
+                 "direct-nameserver":["{endpoint}"],"proxy-server-nameserver":["{node_dns}"]}},
         "inbounds":[{{"type":"mixed","tag":"mixed","listen":"127.0.0.1","port":{port}}}],
         "outbounds":[{{"type":"direct","tag":"DIRECT"}},
-                     {{"type":"socks5","tag":"REMOTE","server":"127.0.0.1","port":{remote}}}],
+                     {{"type":"socks5","tag":"REMOTE","server":"shared.test","port":{remote}}}],
         "rules":[{{"type":"domain","payload":"direct.test","outbound":"DIRECT"}},
                  {{"type":"match","outbound":"REMOTE"}}]
     }}"#
@@ -106,31 +475,25 @@ fn remote_names_do_not_reach_local_dns_and_direct_records_the_peer() {
         assert_eq!(q.qname, Name::from_ascii("direct.test").unwrap());
         assert!(expected.contains(&q.qtype));
         expected.retain(|kind| *kind != q.qtype);
-        let mut reply = Message::new(query.id);
-        reply.flags.qr = true;
-        reply.flags.ra = true;
-        reply.flags.rd = query.flags.rd;
-        reply.questions.clone_from(&query.questions);
-        if q.qtype == RrType::A {
-            reply.answers.push(Record {
-                name: q.qname.clone(),
-                rr_type: RrType::A,
-                class: RrClass::IN,
-                ttl: 60,
-                rdata: RData::A(Ipv4Addr::LOCALHOST),
-            });
-        }
-        dns.send_to(&reply.to_bytes().unwrap(), from).unwrap();
+        dns.send_to(&dns_reply(&query, Ipv4Addr::LOCALHOST), from)
+            .unwrap();
     }
     let direct = direct.join().unwrap();
     let peers = server.join().unwrap();
+    node_server.join().unwrap();
+    general.set_nonblocking(true).unwrap();
+    assert_eq!(
+        general.recv(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     dns.set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
     assert!(matches!(
         dns.recv_from(&mut buf).unwrap_err().kind(),
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
     ));
-    let rows = global_tracker().get_all();
+    let rows = engine.connection_tracker().get_all();
+    assert!(global_tracker().get_all().is_empty());
     assert_eq!(rows.len(), 3);
     for (host, expected) in [
         ("http.private.test", None),

@@ -1,6 +1,8 @@
 use crate::engine::config::Config;
+use crate::engine::connection_tracker::ConnectionTracker;
 use crate::engine::error::Result;
 use crate::engine::inbound::InboundManager;
+use crate::engine::network::InstanceNetwork;
 use crate::engine::outbound::OutboundManager;
 use crate::engine::provider_updater::{
     ProviderRegistrySync, ProviderUpdater, ProviderUpdaterConfig,
@@ -11,9 +13,13 @@ use crate::engine::rule_provider::RuleProviderConfig;
 use parking_lot::RwLock;
 use std::sync::Arc;
 
+type DashboardReload = fn(&Arc<ProxyManager>, Config) -> Result<()>;
+
 /// Proxy manager that coordinates inbound and outbound connections
 pub struct ProxyManager {
+    dashboard_reload: std::sync::OnceLock<DashboardReload>,
     config: Arc<RwLock<Config>>,
+    network: InstanceNetwork,
     reload_lock: parking_lot::Mutex<()>,
     inbound_manager: InboundManager,
     outbound_manager: Arc<OutboundManager>,
@@ -34,26 +40,47 @@ impl ProxyManager {
         rule_providers: Vec<RuleProviderConfig>,
         proxy_providers: Vec<ProxyProviderConfig>,
     ) -> Result<Self> {
+        Self::build(config, rule_providers, proxy_providers, None)
+    }
+
+    pub(crate) fn new_isolated(
+        config: Config,
+        rule_providers: Vec<RuleProviderConfig>,
+        proxy_providers: Vec<ProxyProviderConfig>,
+        network: InstanceNetwork,
+    ) -> Result<Self> {
+        Self::build(config, rule_providers, proxy_providers, Some(network))
+    }
+
+    fn build(
+        config: Config,
+        rule_providers: Vec<RuleProviderConfig>,
+        proxy_providers: Vec<ProxyProviderConfig>,
+        network: Option<InstanceNetwork>,
+    ) -> Result<Self> {
         let config_arc = Arc::new(RwLock::new(config));
-
-        // Router first: it loads rule providers and validates that every
-        // RULE-SET rule references a configured provider.
-        let router = Arc::new(Router::new_with_providers(
-            config_arc.clone(),
-            rule_providers,
-        )?);
-
-        // Outbound manager next: it loads proxy providers into the shared
-        // registry so proxy groups can reference provider proxies.
-        let outbound_manager = Arc::new(OutboundManager::new_with_providers(
-            config_arc.clone(),
-            proxy_providers,
-        )?);
+        let router = Arc::new(if let Some(network) = &network {
+            Router::new_isolated(config_arc.clone(), rule_providers, network.clone())?
+        } else {
+            Router::new_with_providers(config_arc.clone(), rule_providers)?
+        });
+        let outbound_manager = Arc::new(if let Some(network) = &network {
+            OutboundManager::new_isolated(
+                config_arc.clone(),
+                proxy_providers,
+                Arc::new(ConnectionTracker::new()),
+                network.dial_context(),
+            )?
+        } else {
+            OutboundManager::new_with_providers(config_arc.clone(), proxy_providers)?
+        });
 
         // Provider updater shares the live managers so interval refreshes
         // affect the same proxies/rules traffic is using; the registry sync
         // hook makes refreshed provider nodes reachable without a reload.
+        let network = network.unwrap_or_default();
         let provider_updater = ProviderUpdater::new(ProviderUpdaterConfig::default())
+            .with_network(network.clone())
             .with_proxy_provider_manager(outbound_manager.proxy_provider_manager())
             .with_rule_provider_manager(router.rule_provider_manager_arc())
             .with_proxy_registry_sync(
@@ -68,12 +95,38 @@ impl ProxyManager {
         )?;
 
         Ok(Self {
+            dashboard_reload: std::sync::OnceLock::new(),
             config: config_arc,
+            network,
             reload_lock: parking_lot::Mutex::new(()),
             inbound_manager,
             outbound_manager,
             router,
             provider_updater,
+        })
+    }
+
+    pub(crate) fn set_dashboard_reload(&self, reload: DashboardReload) {
+        self.dashboard_reload.get_or_init(|| reload);
+    }
+
+    pub(super) fn reload_from_dashboard(self: &Arc<Self>, config: Config) -> Result<()> {
+        match self.dashboard_reload.get() {
+            Some(reload) => reload(self, config),
+            None => self.reload(config),
+        }
+    }
+
+    pub(super) fn start(&self, activate_network: impl FnOnce()) -> Result<()> {
+        let _reload = self.reload_lock.lock();
+        self.router.validate_resources()?;
+        self.inbound_manager.start_with(|| {
+            self.start_providers()?;
+            if let Err(error) = self.outbound_manager.start_with(activate_network) {
+                self.stop_providers()?;
+                return Err(error);
+            }
+            Ok(())
         })
     }
 
@@ -102,6 +155,9 @@ impl ProxyManager {
     pub fn stop(&self) -> Result<()> {
         self.stop_providers()?;
         self.inbound_manager.stop()?;
+        if self.router.is_isolated() {
+            self.connection_tracker().close_all();
+        }
         self.outbound_manager.stop()?;
         Ok(())
     }
@@ -111,11 +167,13 @@ impl ProxyManager {
     /// Prepare subscriptions and routes before touching active listeners.
     /// Publish the new profile only after all required listeners start.
     pub fn reload(&self, new_config: Config) -> Result<()> {
-        self.reload_with_providers(
-            new_config,
-            runtime_rule_providers(),
-            runtime_proxy_providers(),
-        )
+        let _reload = self.reload_lock.lock();
+        let (rules, proxies) = if self.router.is_isolated() {
+            self.installed_provider_configs()
+        } else {
+            (runtime_rule_providers(), runtime_proxy_providers())
+        };
+        self.install_config(new_config, rules, proxies)
     }
 
     pub(crate) fn reload_with_providers(
@@ -125,16 +183,42 @@ impl ProxyManager {
         proxy_providers: Vec<ProxyProviderConfig>,
     ) -> Result<()> {
         let _reload = self.reload_lock.lock();
+        self.install_config(new_config, rule_providers, proxy_providers)
+    }
+
+    fn install_config(
+        &self,
+        new_config: Config,
+        rule_providers: Vec<RuleProviderConfig>,
+        proxy_providers: Vec<ProxyProviderConfig>,
+    ) -> Result<()> {
         let built = self
             .outbound_manager
             .build_outbounds(&new_config, proxy_providers)?;
         let routes = self.router.prepare_reload(&new_config, rule_providers)?;
+        let network = self.network.prepare_reload(&new_config);
         let listeners = self.inbound_manager.prepare_reload(&new_config);
         self.inbound_manager.install_listeners(listeners, || {
-            self.outbound_manager.install_outbounds(built);
-            self.router.install_rules(routes);
-            *self.config.write() = new_config;
+            self.outbound_manager.install_outbounds(built, || {
+                network();
+                self.router.install_rules(routes);
+                *self.config.write() = new_config;
+            })
         })
+    }
+
+    pub(super) fn installed_provider_configs(
+        &self,
+    ) -> (Vec<RuleProviderConfig>, Vec<ProxyProviderConfig>) {
+        (
+            self.router.installed_provider_configs(),
+            self.outbound_manager.installed_provider_configs(),
+        )
+    }
+
+    /// Active connections and traffic totals for this manager.
+    pub fn connection_tracker(&self) -> Arc<ConnectionTracker> {
+        self.outbound_manager.connection_tracker()
     }
 
     /// Get current configuration
@@ -169,6 +253,133 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn isolated_modes_survive_reload_and_ignore_singleton_changes() {
+        use crate::engine::routing::{proxy_mode, tests::ModeGuard};
+
+        let _mode = ModeGuard::pin(proxy_mode::DIRECT);
+        let config: Config = nextjson::from_str(
+            r#"{
+            "general":{"mode":"rule"},
+            "outbounds":[{"type":"direct","tag":"local"},{"type":"reject","tag":"denied"}],
+            "rules":[{"type":"match","outbound":"denied"}]
+        }"#,
+        )
+        .unwrap();
+        let isolated = || {
+            ProxyManager::new_isolated(
+                config.clone(),
+                vec![],
+                vec![],
+                InstanceNetwork::isolated(&config),
+            )
+            .unwrap()
+        };
+        let first = isolated();
+        let second = isolated();
+        let legacy = ProxyManager::new_with_providers(config.clone(), vec![], vec![]).unwrap();
+        let route = |manager: &ProxyManager| {
+            manager
+                .router()
+                .match_outbound(Some("example.org"), None, Some(443), None)
+        };
+        assert_eq!(route(&legacy), "local");
+        assert_eq!(route(&first), "denied");
+        first.router().set_runtime_proxy_mode(proxy_mode::DIRECT);
+        legacy.router().set_runtime_proxy_mode(proxy_mode::GLOBAL);
+        first.reload(config.clone()).unwrap();
+        assert_eq!(route(&first), "local");
+        assert_eq!(route(&second), "denied");
+        assert_eq!(route(&legacy), "REJECT");
+        first.router().set_runtime_proxy_mode(-1);
+        assert_eq!(route(&first), "denied");
+        assert_eq!(crate::engine::get_runtime_proxy_mode(), proxy_mode::GLOBAL);
+    }
+
+    #[test]
+    fn ip_rules_use_the_owning_network_and_follow_only_committed_reloads() {
+        let profile = |ip: &str| {
+            let mut config: Config = nextjson::from_str(
+                r#"{
+                "outbounds":[{"type":"direct","tag":"local"},{"type":"reject","tag":"denied"}],
+                "rules":[{"type":"ip-cidr","payload":"192.0.2.0/24","outbound":"denied"},
+                         {"type":"match","outbound":"local"}]
+            }"#,
+            )
+            .unwrap();
+            config.dns.nameservers.clear();
+            config.dns.hosts.insert("same.invalid".into(), ip.into());
+            config
+        };
+        let new = |config: Config| {
+            let network = InstanceNetwork::isolated(&config);
+            ProxyManager::new_isolated(config, vec![], vec![], network).unwrap()
+        };
+        let a = new(profile("192.0.2.1"));
+        let b = new(profile("198.51.100.1"));
+        let route = |manager: &ProxyManager| {
+            manager
+                .router()
+                .match_outbound(Some("same.invalid"), None, Some(443), None)
+        };
+        assert_eq!(route(&a), "denied");
+        assert_eq!(route(&b), "local");
+        let mut invalid = profile("198.51.100.1");
+        invalid.rules[0].payload = "invalid-cidr".into();
+        assert!(a.reload(invalid).is_err());
+        assert_eq!(route(&a), "denied");
+        b.reload(profile("192.0.2.2")).unwrap();
+        assert_eq!(route(&b), "denied");
+        a.reload(profile("198.51.100.2")).unwrap();
+        assert_eq!(route(&a), "local");
+        assert_eq!(route(&b), "denied");
+    }
+
+    #[test]
+    fn stopping_an_isolated_manager_cancels_only_its_own_relays() {
+        use crate::engine::connection_tracker::{TrackedConnection, global_tracker};
+
+        let config = Config::default();
+        let manager = || {
+            ProxyManager::new_isolated(
+                config.clone(),
+                vec![],
+                vec![],
+                InstanceNetwork::isolated(&config),
+            )
+            .unwrap()
+        };
+        let first = manager();
+        let second = manager();
+        let track = |manager: &ProxyManager| {
+            manager.connection_tracker().track(TrackedConnection::new(
+                "mixed".into(),
+                "DIRECT".into(),
+                "example.org".into(),
+                443,
+                "HTTPS".into(),
+                "tcp".into(),
+                "MATCH".into(),
+                String::new(),
+            ))
+        };
+        let a = track(&first);
+        let b = track(&second);
+        a.tracker().add_direct_upload(5);
+        b.tracker().add_global_download(17);
+        assert!(!first.connection_tracker().close_connection(&b.id));
+        assert!(global_tracker().get(&a.id).is_none());
+        first.stop().unwrap();
+        assert!(a.cancellation_token().is_cancelled());
+        assert_eq!(first.connection_tracker().active_count(), 0);
+        assert_eq!(first.connection_tracker().route_totals(), (5, 0, 0, 0));
+        assert!(!b.cancellation_token().is_cancelled());
+        assert_eq!(second.connection_tracker().active_count(), 1);
+        assert_eq!(second.connection_tracker().route_totals(), (0, 0, 0, 17));
+        second.stop().unwrap();
+        assert!(b.cancellation_token().is_cancelled());
+    }
+
+    #[test]
     fn json_reload_rejects_missing_providers_inside_logical_rules() {
         let config: Config = nextjson::from_str(
             r#"{
@@ -192,6 +403,32 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("missing provider 'missing'"));
         assert_eq!(manager.get_config().outbounds[0].tag, "old");
+    }
+
+    #[test]
+    fn failed_provider_start_releases_bound_listeners_before_publication() {
+        use std::net::TcpListener;
+        let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reserved.local_addr().unwrap();
+        let mut config: Config = nextjson::from_str(
+            r#"{
+            "inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","port":1}],
+            "outbounds":[{"type":"direct","tag":"local"}]
+        }"#,
+        )
+        .unwrap();
+        config.inbounds[0].port = address.port();
+        let mut manager = ProxyManager::new_with_providers(config, vec![], vec![]).unwrap();
+        manager.provider_updater = ProviderUpdater::new(ProviderUpdaterConfig {
+            check_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        });
+        drop(reserved);
+        let error = manager
+            .start(|| panic!("published a failed startup"))
+            .unwrap_err();
+        assert!(error.to_string().contains("Provider check interval"));
+        TcpListener::bind(address).expect("startup rollback must release the listener");
     }
 
     #[test]
@@ -259,8 +496,11 @@ mod tests {
             feed
         });
         let config = nextjson::from_str(r#"{"outbounds":[{"type":"direct","tag":"local"},{"type":"selector","tag":"feed-group","use":["a","b"]}]}"#).unwrap();
-        let manager = ProxyManager::new_with_providers(config, vec![], feeds.into()).unwrap();
+        let network = InstanceNetwork::isolated(&config);
+        let manager = ProxyManager::new_isolated(config, vec![], feeds.into(), network).unwrap();
         let out = manager.outbound_manager();
+        manager.reload(manager.get_config()).unwrap();
+        out.reload().unwrap();
         let group = || out.get_proxy("feed-group").unwrap();
         let original = group();
         assert_eq!(original.group_members().unwrap(), ["first", "second"]);
@@ -337,8 +577,13 @@ mod tests {
         nodes.path = rules.path.clone();
         let config: Config =
             nextjson::from_str(r#"{"outbounds":[{"type":"direct","tag":"old"}]}"#).unwrap();
-        let manager =
-            ProxyManager::new_with_providers(config.clone(), vec![rules.clone()], vec![]).unwrap();
+        let manager = ProxyManager::new_isolated(
+            config.clone(),
+            vec![rules.clone()],
+            vec![],
+            InstanceNetwork::isolated(&config),
+        )
+        .unwrap();
         let router = manager.router();
         let active = || {
             router
@@ -363,9 +608,8 @@ mod tests {
         assert_eq!(manager.get_config().outbounds[0].tag, "old");
         assert_eq!(manager.outbound_manager().get_all_tags(), ["old"]);
 
-        manager
-            .reload_with_providers(candidate, vec![original.config().clone()], vec![])
-            .unwrap();
+        manager.reload(candidate).unwrap();
+        router.reload().unwrap();
         assert!(Arc::ptr_eq(&original, &active()));
         assert_eq!(manager.outbound_manager().get_all_tags(), ["new"]);
     }

@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "tailscale")]
+pub(super) mod inbound;
 #[cfg(all(test, feature = "wireguard"))]
 mod wireguard_tests;
 
@@ -32,6 +34,24 @@ pub(super) const MAX_BURST: usize = 32;
 const UDP_QUEUE_PACKETS: usize = 4;
 const UDP_QUEUE_BYTES: usize = 65536;
 const WIREGUARD_HEADROOM: usize = 32;
+
+pub(super) use crate::engine::config::chain_options::{ipv4_hop, valid_ipv4};
+
+/// IPv4-only tunnels must skip AAAA answers even when they come first.
+pub(super) fn ipv4_destination(target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {
+    let valid = |addr: &SocketAddr| {
+        addr.port() != 0 && matches!(addr.ip(), IpAddr::V4(ip) if valid_ipv4(ip))
+    };
+    match target {
+        TargetAddr::Ip(addr) => Some(*addr).filter(valid),
+        TargetAddr::Domain(host, port) => {
+            crate::common::socket::resolve_destination(host, *port, remaining(deadline)?)?
+                .into_iter()
+                .find(valid)
+        }
+    }
+    .ok_or_else(|| Error::protocol("IP tunnel target requires a unicast IPv4 address"))
+}
 
 // Even if every incoming packet targets the same UDP socket, its empty
 // receive queue can hold a complete batch of full-size datagrams.
@@ -286,7 +306,10 @@ impl Stack {
             while let Some(bytes) = Self::receive_udp(socket, self.local, flow.remote) {
                 if let Some(sink) = flow.sink.upgrade() {
                     flow.active = now;
-                    replies.push(Reply(sink, target.clone(), bytes));
+                    let source = sink
+                        .reply_source(target, &TargetAddr::Ip(flow.remote))
+                        .clone();
+                    replies.push(Reply(sink, source, bytes));
                 }
             }
             true
@@ -522,6 +545,7 @@ impl IpLink {
         };
         Ok(Channel {
             flow: Arc::new(flow),
+            remote,
             read_timeout: Cell::new(None),
             write_timeout: Cell::new(None),
         })
@@ -653,6 +677,7 @@ impl StreamHandle for Flow {
 // relay directions share the flow without additional locking or allocation.
 pub(super) struct Channel {
     flow: Arc<Flow>,
+    remote: SocketAddr,
     read_timeout: Cell<Option<Duration>>,
     write_timeout: Cell<Option<Duration>>,
 }
@@ -682,6 +707,10 @@ impl Write for Channel {
     }
 }
 impl SyncStream for Channel {
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        Some(self.remote)
+    }
+
     fn shared_handle(&self) -> Option<SharedStream> {
         (self.read_timeout.get().is_none() && self.write_timeout.get().is_none())
             .then(|| SharedStream::from_arc(self.flow.clone()))

@@ -1,12 +1,13 @@
 use super::transport::{self, Transport};
+use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
+use crate::common::stream::handshake::{Handshake, left};
 use crate::crypto::codec::hex_encode;
 use crate::crypto::digest::Digest;
 use crate::crypto::hash::Sha224;
 use crate::engine::config::OutboundConfig;
-use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
-use crate::engine::outbound::{OutboundProxy, TargetAddr};
+use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ pub struct TrojanOutbound {
     skip_cert_verify: bool,
     alpn: Vec<String>,
     advanced: crate::engine::tls::AdvancedTlsOptions,
-    udp_enabled: bool,
+    udp: Option<super::uot::Client>,
 }
 
 impl TrojanOutbound {
@@ -66,7 +67,12 @@ impl TrojanOutbound {
         let transport = Transport::parse(&config, &sni, reality)?;
         let alpn = transport.alpn(&config)?;
 
-        let udp_enabled = transport::flag(&config, "udp", true)?;
+        if config.options.contains_key("udp-over-tcp")
+            || config.options.contains_key("udp-over-tcp-version")
+        {
+            return Err(Error::config("Trojan uses native UDP ASSOCIATE framing"));
+        }
+        let udp = transport::flag(&config, "udp", true)?.then(super::uot::Client::trojan);
 
         let password_hash = compute_password_hash(&password);
 
@@ -82,7 +88,7 @@ impl TrojanOutbound {
             skip_cert_verify,
             alpn,
             advanced,
-            udp_enabled,
+            udp,
         })
     }
 
@@ -127,45 +133,28 @@ impl TrojanOutbound {
     }
 
     pub fn is_udp_enabled(&self) -> bool {
-        self.udp_enabled
+        self.udp.is_some()
+    }
+
+    fn udp_client(&self) -> Result<&super::uot::Client> {
+        self.udp
+            .as_ref()
+            .ok_or_else(|| Error::config("UDP relay is not enabled for this Trojan proxy"))
+    }
+
+    fn open_udp(&self, target: &TargetAddr, end: Instant) -> Result<BoxStream> {
+        let mut stream = self.connect_transport(left(end)?)?;
+        let mut handshake = Handshake {
+            io: &mut *stream,
+            end,
+        };
+        self.handshake(&mut handshake, target, TrojanCommand::UdpAssociate)?;
+        Ok(stream)
     }
 
     pub fn relay_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        if !self.udp_enabled {
-            return Err(Error::config(
-                "UDP relay is not enabled for this Trojan proxy",
-            ));
-        }
-
-        let mut tls_stream = self.connect_transport(Duration::from_secs(30))?;
-
-        self.handshake(&mut tls_stream, target, TrojanCommand::UdpAssociate)?;
-
-        let udp_packet = build_udp_packet(target, data)?;
-        tls_stream
-            .write_all(&udp_packet)
-            .map_err(|e| Error::network(format!("Failed to send UDP packet: {}", e)))?;
-        tls_stream.flush()?;
-
-        tracing::debug!(
-            "Trojan UDP: sent {} bytes to {} via {}:{}",
-            data.len(),
-            target,
-            self.server,
-            self.port
-        );
-
-        // Bounded response read: the TLS layer reads with a short socket
-        // timeout, so retry until the 30s deadline. The courierust record
-        // layer resumes from the exact byte across a transient read timeout,
-        // so retrying a partially-read packet is safe.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let response = read_udp_packet(&mut tls_stream, deadline)
-            .map_err(|e| Error::network(format!("Failed to receive UDP response: {}", e)))?;
-
-        tracing::debug!("Trojan UDP: received {} bytes response", response.len());
-
-        Ok(response)
+        self.udp_client()?
+            .exchange(target, data, |dst, end| self.open_udp(dst, end))
     }
 }
 
@@ -182,6 +171,9 @@ impl OutboundProxy for TrojanOutbound {
     }
 
     fn disconnect(&self) -> Result<()> {
+        if let Some(client) = &self.udp {
+            client.disconnect();
+        }
         Ok(())
     }
 
@@ -193,17 +185,21 @@ impl OutboundProxy for TrojanOutbound {
         Some((self.server.clone(), self.port))
     }
 
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
+    }
+
     fn supports_udp(&self) -> bool {
-        self.udp_enabled
+        self.is_udp_enabled()
     }
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        if !self.udp_enabled {
-            return Err(Error::config(
-                "UDP relay is not enabled for this Trojan proxy",
-            ));
-        }
         self.relay_udp(target, data)
+    }
+
+    fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        self.udp_client()?
+            .submit(target, data, sink, |dst, end| self.open_udp(dst, end))
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
@@ -218,29 +214,32 @@ impl OutboundProxy for TrojanOutbound {
         probe.finish_stream(stream)
     }
 
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        Some(super::TcpHop::Entry(self))
     }
 
-    fn relay_tcp_with_connection(
+    fn tcp_dialer(&self) -> Option<&dyn super::TcpDialer> {
+        Some(self)
+    }
+}
+
+impl super::RelayEntry for TrojanOutbound {
+    fn dial_entry(
         &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<Arc<TrackedConnection>>,
-    ) -> Result<()> {
-        let tls_stream = self.connect_transport(Duration::from_secs(30))?;
-
-        let mut tls_stream = tls_stream;
-        self.handshake(&mut tls_stream, &target, TrojanCommand::Connect)?;
-
-        tracing::debug!(
-            "Trojan: relaying TCP to {} via {}:{}",
-            target,
-            self.server,
-            self.port
-        );
-
-        relay_streams!(inbound, tls_stream, connection)
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        let mut stream = self.connect_transport(left(end)?)?;
+        super::tcp::check_cancelled(cancel)?;
+        let mut handshake = Handshake {
+            io: &mut *stream,
+            end,
+        };
+        self.handshake(&mut handshake, target, TrojanCommand::Connect)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        Ok(stream)
     }
 }
 
@@ -255,141 +254,13 @@ fn compute_password_hash(password: &str) -> [u8; 56] {
 }
 
 fn write_address_to_buf(buf: &mut Vec<u8>, target: &TargetAddr) -> Result<()> {
-    match target {
-        TargetAddr::Domain(domain, port) => {
-            buf.push(0x03);
-            if domain.len() > 255 {
-                return Err(Error::protocol("Domain name too long"));
-            }
-            buf.push(domain.len() as u8);
-            buf.extend_from_slice(domain.as_bytes());
-            buf.extend_from_slice(&port.to_be_bytes());
-        }
-        TargetAddr::Ip(addr) => match addr {
-            std::net::SocketAddr::V4(v4) => {
-                buf.push(0x01);
-                buf.extend_from_slice(&v4.ip().octets());
-                buf.extend_from_slice(&v4.port().to_be_bytes());
-            }
-            std::net::SocketAddr::V6(v6) => {
-                buf.push(0x04);
-                buf.extend_from_slice(&v6.ip().octets());
-                buf.extend_from_slice(&v6.port().to_be_bytes());
-            }
-        },
-    }
-    Ok(())
+    crate::protocol::address::AddressRef::from(target)
+        .write_to_vec(buf)
+        .map_err(|e| Error::protocol(e.to_string()))
 }
 
-fn build_udp_packet(target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-    let mut packet = Vec::with_capacity(data.len() + 64);
-
-    write_address_to_buf(&mut packet, target)?;
-
-    let length = data.len() as u16;
-    packet.extend_from_slice(&length.to_be_bytes());
-
-    packet.extend_from_slice(CRLF);
-
-    packet.extend_from_slice(data);
-
-    Ok(packet)
-}
-
-fn read_udp_packet<S: Read>(stream: &mut S, deadline: Instant) -> std::io::Result<Vec<u8>> {
-    let read_u8 = |stream: &mut S| -> std::io::Result<u8> {
-        let mut b = [0u8; 1];
-        read_exact_deadline(stream, &mut b, deadline)?;
-        Ok(b[0])
-    };
-    let read_u16 = |stream: &mut S| -> std::io::Result<u16> {
-        let mut b = [0u8; 2];
-        read_exact_deadline(stream, &mut b, deadline)?;
-        Ok(u16::from_be_bytes(b))
-    };
-
-    let atype = read_u8(stream)?;
-
-    match atype {
-        0x01 => {
-            let mut addr = [0u8; 4];
-            read_exact_deadline(stream, &mut addr, deadline)?;
-            let _port = read_u16(stream)?;
-        }
-        0x03 => {
-            let len = read_u8(stream)? as usize;
-            let mut domain = vec![0u8; len];
-            read_exact_deadline(stream, &mut domain, deadline)?;
-            let _port = read_u16(stream)?;
-        }
-        0x04 => {
-            let mut addr = [0u8; 16];
-            read_exact_deadline(stream, &mut addr, deadline)?;
-            let _port = read_u16(stream)?;
-        }
-        _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Unknown address type: {}", atype),
-            ));
-        }
-    }
-
-    let length = read_u16(stream)? as usize;
-
-    let mut crlf = [0u8; 2];
-    read_exact_deadline(stream, &mut crlf, deadline)?;
-
-    if crlf != CRLF {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Invalid CRLF in UDP packet",
-        ));
-    }
-
-    let mut data = vec![0u8; length];
-    read_exact_deadline(stream, &mut data, deadline)?;
-
-    Ok(data)
-}
-
-/// Read exactly `buf.len()` bytes, retrying transient read timeouts until
-/// `deadline`. Safe to retry: a `read` that returns `WouldBlock`/`TimedOut`
-/// consumes no bytes, and the courierust TLS record layer resumes from the
-/// exact byte across a mid-record timeout.
-fn read_exact_deadline(
-    stream: &mut dyn Read,
-    buf: &mut [u8],
-    deadline: Instant,
-) -> std::io::Result<()> {
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        match stream.read(&mut buf[pos..]) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF",
-                ));
-            }
-            Ok(n) => pos += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "read timed out",
-                    ));
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
+#[cfg(test)]
+use super::uot::trojan_packet as build_udp_packet;
 
 #[cfg(test)]
 mod tests {
@@ -482,6 +353,94 @@ mod tests {
         assert_eq!(&packet[14..16], CRLF);
 
         assert_eq!(&packet[16..], b"hello");
+    }
+
+    #[test]
+    fn udp_associate_reuses_tls_and_delivers_late_split_replies() {
+        use courierust::courierust_io::{BufReader, Write as CourierWrite};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = TrojanOutbound::new(OutboundConfig {
+            tag: "trojan-loopback".into(),
+            outbound_type: crate::engine::config::OutboundType::Trojan,
+            server: Some("127.0.0.1".into()),
+            port: Some(listener.local_addr().unwrap().port()),
+            options: [
+                ("password".into(), "test".into()),
+                ("sni".into(), "localhost".into()),
+                ("skip-cert-verify".into(), true.into()),
+            ]
+            .into(),
+        })
+        .unwrap();
+        let peer = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let acceptor = super::super::test_tls::acceptor(b"");
+            let mut tls = acceptor.accept(&socket, &socket).unwrap();
+            let mut expected = compute_password_hash("test").to_vec();
+            expected.extend_from_slice(b"\r\n\x03\x01\xc0\0\x02\x01\x01\xbb\r\n");
+            expected.extend_from_slice(b"\x01\xc0\0\x02\x01\x01\xbb\0\x01\r\na");
+            expected.extend_from_slice(b"\x01\xc0\0\x02\x01\x01\xbb\0\x01\r\nb");
+            let mut request = vec![0; expected.len()];
+            BufReader::new(&mut tls, 4096)
+                .read_exact_into(&mut request)
+                .unwrap();
+            assert_eq!(request, expected);
+            // An unrelated datagram from the same port cannot be attributed
+            // to this destination. Split the next frame inside its length.
+            tls.write_all(b"\x01\xc0\0\x02\x02\x01\xbb\0\x01\r\n!\x01\xc0\0\x02\x01\x01\xbb\0")
+                .unwrap();
+            tls.flush().unwrap();
+            std::thread::sleep(crate::common::stream::RELAY_READ_POLL * 3);
+            tls.write_all(b"\x03\r\none\x01\xc0\0\x02\x01\x01\xbb\0\x03\r\ntwo\x01\xc0\0\x02\x01\x01\xbb\0\0\r\n").unwrap();
+            tls.flush().unwrap();
+        });
+        let target = TargetAddr::Ip("192.0.2.1:443".parse().unwrap());
+        let tracker = Arc::new(crate::engine::connection_tracker::ConnectionTracker::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = UdpReplySink::with_tracker(tracker.clone(), move |from, bytes| {
+            tx.send((from.clone(), bytes.to_vec())).unwrap();
+        });
+        proxy.udp_submit(&target, b"a", &sink).unwrap();
+        proxy.udp_submit(&target, b"b", &sink).unwrap();
+        for reply in [b"one".as_slice(), b"two", b""] {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                (target.clone(), reply.to_vec())
+            );
+        }
+        peer.join().unwrap();
+        assert_eq!(tracker.total_download(), 6);
+    }
+
+    #[test]
+    fn trojan_rejects_invalid_udp_and_uot_options() {
+        let mut cfg = OutboundConfig {
+            tag: "trojan".into(),
+            outbound_type: crate::engine::config::OutboundType::Trojan,
+            server: Some("localhost".into()),
+            port: Some(443),
+            options: [
+                ("password".into(), "test".into()),
+                ("udp".into(), false.into()),
+            ]
+            .into(),
+        };
+        let disabled = TrojanOutbound::new(cfg.clone()).unwrap();
+        let dst = TargetAddr::Ip("[::1]:53".parse().unwrap());
+        assert!(!disabled.supports_udp());
+        assert!(
+            disabled
+                .udp_submit(&dst, b"x", &UdpReplySink::new(|_, _| {}))
+                .is_err()
+        );
+        assert!(disabled.relay_udp(&dst, b"x").is_err());
+        cfg.options.insert("udp".into(), true.into());
+        cfg.options.insert("udp-over-tcp".into(), true.into());
+        assert!(TrojanOutbound::new(cfg).is_err());
+        assert!(build_udp_packet(&dst, &vec![0; 65536]).is_err());
     }
 
     #[test]

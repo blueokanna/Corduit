@@ -10,6 +10,27 @@ use std::time::Instant;
 
 pub(super) const MAX_FIELDS: usize = 65536;
 
+/// Responses have one pseudo-header. A malformed response is a protocol
+/// error even when the first field looks like a denial.
+pub(super) fn response_status(fields: &[(String, Vec<u8>)]) -> Result<u16> {
+    let invalid = || Error::protocol("Invalid HTTP/3 response status");
+    let ((name, value), rest) = fields.split_first().ok_or_else(invalid)?;
+    if name != ":status"
+        || value.len() != 3
+        || !value.iter().all(u8::is_ascii_digit)
+        || rest.iter().any(|(name, _)| name.starts_with(':'))
+    {
+        return Err(invalid());
+    }
+    let status = value
+        .iter()
+        .fold(0u16, |n, &b| n * 10 + u16::from(b - b'0'));
+    if !(100..600).contains(&status) || status == 101 {
+        return Err(invalid());
+    }
+    Ok(status)
+}
+
 /// The caller keeps all three critical streams open for the connection lifetime.
 pub(super) fn setup(
     connection: &ClientConnection,

@@ -403,12 +403,11 @@ impl EasytierOutbound {
         });
         let config = self.session_config();
         let worker_runtime = runtime.clone();
+        let dial = crate::common::socket::DialContext::current();
         let handle = std::thread::Builder::new()
             .name("corduit-easytier".into())
             .stack_size(crate::common::stream::RELAY_THREAD_STACK)
-            .spawn(move || {
-                worker_loop(config, worker_runtime, deadline);
-            })?;
+            .spawn(move || dial.scope(|| worker_loop(config, worker_runtime, deadline)))?;
         *link.worker.lock() = Some(handle);
         let ready = (|| {
             let mut guard = runtime.table.lock();
@@ -610,9 +609,13 @@ impl Link {
                     .or_else(|| self.runtime.table.lock().resolve_hostname(host));
                 match local {
                     Some(ip) => Some(SocketAddr::new(ip, *port)).filter(routed),
-                    None => crate::common::socket::resolve_host(host, *port, remaining(deadline)?)?
-                        .into_iter()
-                        .find(routed),
+                    None => crate::common::socket::resolve_destination(
+                        host,
+                        *port,
+                        remaining(deadline)?,
+                    )?
+                    .into_iter()
+                    .find(routed),
                 }
             }
         }
@@ -1643,6 +1646,10 @@ impl OutboundProxy for EasytierOutbound {
 
     fn server_addr(&self) -> Option<(String, u16)> {
         Some((self.server.clone(), self.port))
+    }
+
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
     }
 
     fn supports_udp(&self) -> bool {

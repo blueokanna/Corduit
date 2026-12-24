@@ -233,7 +233,6 @@ pub fn connect<R: Read, W: Write>(
     let hello = fingerprint::build_client_hello(&spec)?;
     let session_id_offset = hello.session_id_offset;
     let mut client_hello = hello.raw;
-    let sent_session_id = client_hello[session_id_offset..session_id_offset + 32].to_vec();
     if let Some(mut hook) = config.hello_hook {
         let mut draft = ClientHelloDraft {
             raw: &mut client_hello,
@@ -244,6 +243,9 @@ pub fn connect<R: Read, W: Write>(
         };
         hook.on_client_hello(&mut draft)?;
     }
+    let sent_session_id = client_hello
+        .get(session_id_offset..session_id_offset + 32)
+        .ok_or_else(|| Tls13Error::Protocol("Truncated ClientHello session ID".into()))?;
 
     let offered_alpn: Vec<Vec<u8>> = if config.alpn.is_empty() {
         // The browser-shaped profiles offer h2 + http/1.1; `Off` offers none.

@@ -210,6 +210,7 @@ fn transfer(mut from: &TcpStream, mut to: &TcpStream, marker: u8, chunks: usize)
 mod relay {
     pub(super) mod dns;
     pub(super) mod solidtcp;
+    pub(super) mod udp;
 }
 
 fn checkpoint(stream: &mut TcpStream, id: u8) {
@@ -272,6 +273,7 @@ fn main() {
             return relay::dns::child(std::env::args().nth(2).unwrap().parse().unwrap());
         }
         Some("--tun-dns") => return relay::dns::run(),
+        Some("--socks5-udp") => return relay::udp::run(),
         _ => (),
     }
     let (addr, pid, _proxy) = start_proxy();

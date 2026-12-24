@@ -1,5 +1,9 @@
 # Rust build artifacts
 /target
+/scripts/profile-policy/target
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus
 **/*.rs.bk
 
 # Editor / IDE
@@ -15,6 +19,7 @@
 Thumbs.db
 
 # Logs / temp
+__pycache__/
 *.log
 *.tmp
 test*.txt

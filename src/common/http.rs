@@ -3,7 +3,7 @@
 //! Its pooled client resolves hostnames through the OS, so it is used only
 //! when there is no DNS override. CONNECT leaves resolution to the proxy.
 
-use crate::dns::engine_resolver::{self, EngineResolver};
+use super::socket::DialContext;
 use courierust::courierust_body::Body;
 use courierust::courierust_client::h1::H1Connection;
 use courierust::courierust_client::{Client, ClientConfig, TlsSettings};
@@ -169,20 +169,16 @@ impl HttpClient {
         url: &str,
         max_body: usize,
         timeout: Duration,
-        resolver: Option<Arc<EngineResolver>>,
+        dial: &DialContext,
     ) -> Result<HttpResponse, HttpError> {
+        let dial = dial.snapshot();
         socket_get(
             url,
             timeout,
             max_body.min(MAX_BODY_BYTES),
             |origin, deadline| {
-                super::socket::connect_with_resolver(
-                    &origin.host,
-                    origin.port,
-                    remaining(deadline)?,
-                    resolver.clone(),
-                )
-                .map_err(|error| HttpError::Connect(error.to_string()))
+                dial.connect_host(&origin.host, origin.port, remaining(deadline)?)
+                    .map_err(|error| HttpError::Connect(error.to_string()))
             },
         )
     }
@@ -215,9 +211,9 @@ impl HttpClient {
                 Ok(tcp)
             });
         }
-        let resolver = engine_resolver::resolver();
-        if resolver.is_some() || crate::dns::trusted::is_active() {
-            return Self::download(url, MAX_BODY_BYTES, self.timeout, resolver);
+        let dial = DialContext::current().snapshot();
+        if dial.needs_socket_transport() {
+            return Self::download(url, MAX_BODY_BYTES, self.timeout, &dial);
         }
         follow_redirects(url, self.timeout, |current, deadline| {
             let client = self.client.current(|now| build_client(self.timeout, now));
@@ -315,24 +311,39 @@ fn socket_get(
 ) -> Result<HttpResponse, HttpError> {
     follow_redirects(url, timeout, |current, deadline| {
         let stream = dial(current, deadline)?;
-        let tls = (current.scheme == "https").then(shared_tls_connector);
-        let timeout = remaining(deadline)?;
-        let config = ClientConfig {
-            max_body,
-            max_header_list: MAX_HEAD_BYTES,
-            read_timeout: Some(timeout),
-            handshake_timeout: Some(timeout),
-            ..ClientConfig::default()
-        };
-        let mut connection =
-            H1Connection::from_socket(stream, tls.as_deref(), &current.host, &config)?;
-        connection.set_read_deadline(Some(remaining(deadline)?))?;
         let request = Request::new(Method::GET, current.path_and_query.clone());
-        collect_response(
-            connection.send(&request, &config, &current.authority(), false)?,
-            max_body,
-        )
+        send_once(current, stream, deadline, max_body, &request)
     })
+}
+
+/// Send exactly one request. Authenticated writes must never follow redirects.
+pub(crate) fn send_once(
+    current: &Url,
+    stream: TcpStream,
+    deadline: Instant,
+    max_body: usize,
+    request: &Request<Body>,
+) -> Result<HttpResponse, HttpError> {
+    let tls = (current.scheme == "https").then(shared_tls_connector);
+    let timeout = remaining(deadline)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| HttpError::Connect(e.to_string()))?;
+    let config = ClientConfig {
+        max_body,
+        max_header_list: MAX_HEAD_BYTES,
+        read_timeout: Some(timeout),
+        handshake_timeout: Some(timeout),
+        ..ClientConfig::default()
+    };
+    let mut connection = H1Connection::from_socket(stream, tls.as_deref(), &current.host, &config)?;
+    connection.set_read_deadline(Some(remaining(deadline)?))?;
+    let response = collect_response(
+        connection.send(request, &config, &current.authority(), false)?,
+        max_body,
+    )?;
+    remaining(deadline)?;
+    Ok(response)
 }
 
 fn follow_redirects(

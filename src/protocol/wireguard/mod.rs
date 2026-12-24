@@ -85,52 +85,7 @@ fn encrypt_transport_in_place(
     Ok(())
 }
 
-/// Receive-side replay filter (WireGuard "counter mode").
-///
-/// Tracks the highest authenticated nonce seen plus a window of recently
-/// accepted nonces so that a captured transport packet cannot be replayed,
-/// while still tolerating the out-of-order delivery UDP can produce.
-struct ReplayFilter {
-    highest: u64,
-    bits: [u64; REPLAY_WORDS],
-}
-
-impl ReplayFilter {
-    fn new() -> Self {
-        Self {
-            highest: 0,
-            bits: [0; REPLAY_WORDS],
-        }
-    }
-
-    /// Atomically validate and record a packet nonce.
-    ///
-    /// Returns `true` when `nonce` is fresh (never seen, within the replay
-    /// window); returns `false` for duplicates, nonces too old to accept, and
-    /// nonces at or above `REJECT_AFTER_MESSAGES`. The caller must reject the
-    /// packet when this returns `false`.
-    fn check_and_record(&mut self, nonce: u64) -> bool {
-        if nonce >= REJECT_AFTER_MESSAGES
-            || self.highest.saturating_sub(nonce) >= REPLAY_WINDOW_SIZE
-        {
-            return false;
-        }
-        let word = nonce / 64;
-        let slot = |i: u64| (i % REPLAY_WORDS as u64) as usize;
-        if nonce > self.highest {
-            let advanced = word - self.highest / 64;
-            for i in 0..advanced.min(REPLAY_WORDS as u64) {
-                self.bits[slot(word - i)] = 0;
-            }
-            self.highest = nonce;
-        }
-        let entry = &mut self.bits[slot(word)];
-        let bit = 1 << (nonce % 64);
-        let fresh = *entry & bit == 0;
-        *entry |= bit;
-        fresh
-    }
-}
+type ReplayFilter = super::replay::Window<REPLAY_WORDS, { REJECT_AFTER_MESSAGES - 1 }>;
 
 #[cfg(feature = "std")]
 pub struct WireguardSession {

@@ -1,10 +1,7 @@
 //! DNS handling with Fake-IP support
 
-mod interception;
 mod wire;
 
-pub(super) use self::interception::{DEFAULT_DNS_PORT, Transport};
-pub use self::interception::{DnsInterception, validate_interception};
 pub(super) use self::wire::MAX_QUERY;
 use self::wire::Request;
 use crate::common::lru::LruCache;
@@ -15,6 +12,8 @@ use crate::dns::pattern::{
     LOCAL_HOSTNAME_SUFFIXES, any_suffix_matches, normalize_suffix, suffix_matches,
 };
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
+pub(super) use crate::tun_config::{DEFAULT_DNS_PORT, Transport};
+pub use crate::tun_config::{DnsInterception, FakeIpConfig, validate_interception};
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, VecDeque};
 use parking_lot::{Mutex, RwLock};
@@ -44,59 +43,6 @@ enum ClientDnsAnswer {
 /// than the re-resolution it costs.
 pub const FAKE_IP_TTL_SECS: u32 = 10;
 const FIRST_FAKE_IP_OFFSET: u32 = 3;
-
-/// Fake-IP configuration
-#[derive(Debug, Clone)]
-pub struct FakeIpConfig {
-    pub range_start: Ipv4Addr,
-    pub pool_size: u32,
-    pub ttl: Duration,
-}
-
-impl Default for FakeIpConfig {
-    fn default() -> Self {
-        Self {
-            range_start: Ipv4Addr::new(198, 18, 0, 0),
-            pool_size: 65536,
-            ttl: Duration::from_secs(600),
-        }
-    }
-}
-
-impl FakeIpConfig {
-    /// Build a pool from a CIDR such as `198.18.0.0/16`.
-    pub fn from_cidr(cidr: &str) -> std::result::Result<Self, String> {
-        let network = cidr
-            .trim()
-            .parse::<ipnet::IpNet>()
-            .map_err(|error| format!("invalid fake-ip-range '{cidr}': {error}"))?;
-        let ipnet::IpNet::V4(network) = network else {
-            return Err(format!(
-                "fake-ip-range '{cidr}' is IPv6; the client pool hands out IPv4 \
-                 addresses and holds no IPv6 range"
-            ));
-        };
-        let prefix = network.prefix_len();
-        if !(16..=24).contains(&prefix) {
-            return Err(format!(
-                "fake-ip-range '{cidr}' uses a /{prefix}; the supported sizes are \
-                 /16 through /24"
-            ));
-        }
-        let range_start = network.network();
-        let pool_size = 1u32 << (32 - u32::from(prefix));
-        if u64::from(u32::from(range_start)) + u64::from(pool_size) > u64::from(u32::MAX) + 1 {
-            return Err(format!(
-                "fake-ip-range '{cidr}' runs past 255.255.255.255 and cannot be addressed"
-            ));
-        }
-        Ok(Self {
-            range_start,
-            pool_size,
-            ttl: Self::default().ttl,
-        })
-    }
-}
 
 /// Fake-IP entry
 #[derive(Debug, Clone)]
@@ -470,8 +416,6 @@ impl AnswerPolicy {
                 warn!(%error, "Invalid static DNS mapping");
             }
         }
-        // Ordinary suffixes keep their sorted index. Embedded '*' labels need
-        // the original pattern, including whether the prefix is anchored.
         let mut patterns = Vec::new();
         let mut filter = Vec::new();
         for entry in settings.filter {
@@ -779,8 +723,6 @@ impl DnsHandler {
         let query = &request.query;
         let wanted = select_family(addresses, query.qtype, request.answer_limit());
         let bytes = request.answer(Rcode::NOERROR, &wanted, ttl)?;
-        // RecurseX drops the whole answer section on UDP truncation. Never
-        // associate a connection with a name the client did not receive.
         if bytes.u16_at(6).is_ok_and(|count| count > 0) {
             self.observe(&query.domain, &wanted, ttl);
         }

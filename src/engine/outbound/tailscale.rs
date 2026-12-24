@@ -3,8 +3,12 @@
 //! Supports the official control plane and Headscale (ts2021 Noise control
 //! protocol + HTTP/2 register/map streaming, WireGuard data plane over direct
 //! UDP with DERP relay fallback) and a static WireGuard peer mode that
-//! delegates to the native WireGuard outbound.
+//! delegates to the native WireGuard outbound. Opt-in mesh forwarding uses
+//! only the control-mode node's authenticated tailnet addresses.
 
+mod mesh;
+
+use super::ip_stack::inbound::Service;
 use super::ip_stack::{self as stack, IpLink};
 use super::wireguard::WireguardOutbound;
 use super::{OutboundProxy, TargetAddr, UdpReplySink};
@@ -17,6 +21,7 @@ use crate::engine::error::{Error, Result};
 use crate::protocol::tailscale::control::{self, ControlConnection, ControlEndpoint};
 use crate::protocol::tailscale::derp::{DerpClient, DerpEvent};
 use crate::protocol::tailscale::disco;
+use crate::protocol::tailscale::filter::Policy;
 use crate::protocol::tailscale::key;
 use crate::protocol::tailscale::map::{Netmap, Peer};
 use crate::protocol::wireguard::{
@@ -143,12 +148,18 @@ pub struct TailscaleOutbound {
 
 enum Mode {
     Static(WireguardOutbound),
-    Control(Box<ControlOutbound>),
+    Control(Arc<ControlOutbound>),
 }
 
 impl TailscaleOutbound {
+    /// Check the opt-in service list without creating a node or reading key files.
+    pub fn validate_mesh_options(config: &OutboundConfig) -> Result<()> {
+        mesh::services(config).map(drop)
+    }
+
     pub fn new(config: OutboundConfig) -> Result<Self> {
         crate::engine::config::validate_node_options(&config, &config.tag)?;
+        let services = mesh::services(&config)?;
         let peer_text = option(
             &config,
             &[
@@ -196,13 +207,13 @@ impl TailscaleOutbound {
         if peer_text.is_some() && peer_key.is_none() && !has_control {
             return Err(Error::config("Invalid Tailscale peer-public-key"));
         }
-        let control = ControlOutbound::new(config)?;
+        let control = ControlOutbound::new(config, services)?;
         let server = Some((control.endpoint.host.clone(), control.endpoint.port));
         let tag = control.tag.clone();
         Ok(Self {
             tag,
             server,
-            mode: Mode::Control(Box::new(control)),
+            mode: Mode::Control(Arc::new(control)),
         })
     }
 
@@ -281,12 +292,15 @@ struct ControlOutbound {
     state_file: Option<PathBuf>,
     state_dirty: Mutex<bool>,
     link: Mutex<Option<Arc<ControlLink>>>,
+    services: Arc<[Service]>,
+    serving: Arc<AtomicBool>,
+    supervisor: Mutex<Option<mesh::Supervisor>>,
 }
 
 impl ControlOutbound {
-    fn new(config: OutboundConfig) -> Result<Self> {
+    fn endpoint(config: &OutboundConfig) -> Result<ControlEndpoint> {
         let raw_url = option(
-            &config,
+            config,
             &[
                 "control-url",
                 "controlUrl",
@@ -313,8 +327,12 @@ impl ControlOutbound {
                 })
         })
         .unwrap_or_else(|| "https://controlplane.tailscale.com".to_string());
-        let endpoint = ControlEndpoint::parse(&raw_url)
-            .map_err(|e| Error::config(format!("Tailscale control URL: {e}")))?;
+        ControlEndpoint::parse(&raw_url)
+            .map_err(|e| Error::config(format!("Tailscale control URL: {e}")))
+    }
+
+    fn new(config: OutboundConfig, services: Vec<Service>) -> Result<Self> {
+        let endpoint = Self::endpoint(&config)?;
         let auth_key = option_string(
             &config,
             &[
@@ -436,6 +454,9 @@ impl ControlOutbound {
             state_file,
             state_dirty: Mutex::new(dirty),
             link: Mutex::new(None),
+            services: services.into(),
+            serving: Arc::new(AtomicBool::new(false)),
+            supervisor: Mutex::new(None),
         })
     }
 
@@ -522,7 +543,7 @@ impl ControlOutbound {
                 } else if let Some(ip) = netmap.resolve_name(host) {
                     ip
                 } else {
-                    crate::common::socket::resolve_host(host, *port, remaining(deadline)?)?
+                    crate::common::socket::resolve_destination(host, *port, remaining(deadline)?)?
                         .into_iter()
                         .find_map(|addr| netmap.peer_for_ip(addr.ip()).map(|_| addr.ip()))
                         .ok_or_else(|| {
@@ -558,6 +579,11 @@ impl ControlOutbound {
                 break guard;
             }
         };
+        // A retained outbound cannot resurrect a retired mesh node, or dial
+        // during the interval between preparation and profile activation.
+        if !self.services.is_empty() && !self.serving.load(Ordering::Acquire) {
+            return Err(Error::network("Tailscale mesh service is inactive"));
+        }
         if let Some(link) = current.as_ref().filter(|link| link.reusable()) {
             return Ok(link.clone());
         }
@@ -596,7 +622,10 @@ impl ControlOutbound {
             tracing::debug!("Tailscale control endpoint has no local interface address");
         }
         let local_endpoints = endpoints.clone();
-        let runtime = Arc::new(Runtime::new(network));
+        let runtime = Arc::new(Runtime::new(
+            network,
+            (!self.services.is_empty()).then(|| self.serving.clone()),
+        ));
         let control_config = ControlThreadConfig {
             endpoint: self.endpoint.clone(),
             auth_key: self.auth_key.clone(),
@@ -609,9 +638,12 @@ impl ControlOutbound {
             endpoints,
         };
         let control_runtime = runtime.clone();
+        let control_dial = crate::common::socket::DialContext::current();
         let control_handle = std::thread::Builder::new()
             .name("corduit-tailscale-control".into())
-            .spawn(move || control_thread(control_config, control_runtime))?;
+            .spawn(move || {
+                control_dial.scope(|| control_thread(control_config, control_runtime))
+            })?;
         // Wait for the initial network map or a fatal control error.
         let netmap = loop {
             if let Some(message) = runtime.fatal.lock().clone() {
@@ -619,7 +651,7 @@ impl ControlOutbound {
                 let _ = control_handle.join();
                 return Err(Error::network(format!("Tailscale control: {message}")));
             }
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || !runtime.active() {
                 runtime.stop();
                 let _ = control_handle.join();
                 return Err(Error::network("Tailscale connection cancelled"));
@@ -631,6 +663,7 @@ impl ControlOutbound {
             let left = match remaining(deadline) {
                 Ok(left) => left,
                 Err(error) => {
+                    drop(guard);
                     runtime.stop();
                     let _ = control_handle.join();
                     return Err(error);
@@ -690,14 +723,16 @@ impl ControlOutbound {
             local_endpoints,
             extra_roots: self.extra_roots.clone(),
             mtu: self.mtu,
+            services: self.services.clone(),
         };
+        let driver_dial = crate::common::socket::DialContext::current();
+        // Reserve service ports before publishing the link to outbound callers.
+        let driver = DataDriver::new(driver_runtime.clone(), v4, v6, udp, udp_v6, driver_keys);
         let driver_handle = match std::thread::Builder::new()
             .name("corduit-tailscale".into())
             .stack_size(crate::common::stream::RELAY_THREAD_STACK)
             .spawn(move || {
-                let driver =
-                    DataDriver::new(driver_runtime.clone(), v4, v6, udp, udp_v6, driver_keys);
-                if let Err(err) = driver.run() {
+                if let Err(err) = driver_dial.scope(|| driver.run()) {
                     tracing::debug!(%err, "Tailscale driver stopped");
                 }
                 driver_runtime.stop();
@@ -750,6 +785,9 @@ fn local_interface_ips(endpoint: &ControlEndpoint) -> Vec<IpAddr> {
 
 struct Runtime {
     netmap: Mutex<Netmap>,
+    policy: Option<Mutex<Policy>>,
+    serving: Option<Arc<AtomicBool>>,
+    cancel_control: Option<CancellationToken>,
     generation: AtomicU64,
     changed: Condvar,
     stopped: AtomicBool,
@@ -759,9 +797,12 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new(network: u64) -> Self {
+    fn new(network: u64, serving: Option<Arc<AtomicBool>>) -> Self {
         Self {
             netmap: Mutex::new(Netmap::default()),
+            policy: serving.as_ref().map(|_| Mutex::default()),
+            cancel_control: serving.as_ref().map(|_| CancellationToken::new()),
+            serving,
             generation: AtomicU64::new(0),
             changed: Condvar::new(),
             stopped: AtomicBool::new(false),
@@ -773,11 +814,18 @@ impl Runtime {
 
     fn active(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
+            && self
+                .serving
+                .as_ref()
+                .is_none_or(|flag| flag.load(Ordering::Acquire))
             && self.network == courierust::courierust_net::outbound::generation()
     }
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        if let Some(cancel) = &self.cancel_control {
+            cancel.cancel();
+        }
         for link in self.links.lock().iter() {
             link.stop();
         }
@@ -814,15 +862,21 @@ fn run_control_session(
     let deadline = Instant::now() + CONTROL_ATTEMPT;
     let server_key = match config.server_key_override {
         Some(key) => key,
-        None => control::fetch_server_public_key(&config.endpoint, &config.extra_roots, deadline)
-            .map_err(|e| ControlFailure::Retry(format!("fetch control key: {e}")))?,
+        None => control::fetch_key_with_cancel(
+            &config.endpoint,
+            &config.extra_roots,
+            deadline,
+            runtime.cancel_control.as_ref(),
+        )
+        .map_err(|e| ControlFailure::Retry(format!("fetch control key: {e}")))?,
     };
-    let mut conn = ControlConnection::open(
+    let mut conn = ControlConnection::open_with_cancel(
         &config.endpoint,
         &config.machine_private,
         &server_key,
         &config.extra_roots,
         deadline,
+        runtime.cancel_control.as_ref(),
     )
     .map_err(|e| ControlFailure::Retry(format!("control handshake: {e}")))?;
     conn.set_lb_node_key(&config.node_public);
@@ -843,6 +897,22 @@ fn run_control_session(
     if let Err(message) = control::register_response_error(&response) {
         return Err(ControlFailure::Fatal(message));
     }
+    if runtime.policy.is_some() {
+        let authorized = std::str::from_utf8(&response)
+            .ok()
+            .and_then(|text| nextjson::from_str::<Value>(text).ok())
+            .is_some_and(|body| {
+                body.get("MachineAuthorized").and_then(Value::as_bool) == Some(true)
+                    && body
+                        .get("NodeKeyExpired")
+                        .is_none_or(|v| v.as_bool() == Some(false))
+            });
+        if !authorized {
+            return Err(ControlFailure::Fatal(
+                "mesh registration not authorized".into(),
+            ));
+        }
+    }
     let disco_public = key::public_from_private(&config.disco_private);
     let map_request = control::build_map_request(
         &config.node_public,
@@ -854,31 +924,46 @@ fn run_control_session(
         .map_err(|e| ControlFailure::Retry(format!("map encode: {e}")))?;
     conn.start_map(map_body.as_bytes(), deadline)
         .map_err(|e| ControlFailure::Retry(format!("map start: {e}")))?;
-    let result = loop {
-        if runtime.stopped.load(Ordering::Acquire)
-            || runtime.network != courierust::courierust_net::outbound::generation()
-        {
+    let mut last_map = Instant::now();
+    let result = 'stream: loop {
+        if !runtime.active() {
             break Ok(());
+        }
+        if runtime.policy.is_some() && last_map.elapsed() >= Duration::from_secs(120) {
+            break Err(ControlFailure::Retry("mesh map stream timed out".into()));
         }
         match conn.poll_map() {
             Ok(frames) => {
                 for frame in frames {
-                    let Ok(text) = std::str::from_utf8(&frame) else {
-                        continue;
-                    };
-                    let Ok(value) = nextjson::from_str::<Value>(text) else {
-                        continue;
-                    };
+                    let value = std::str::from_utf8(&frame)
+                        .ok()
+                        .and_then(|text| nextjson::from_str::<Value>(text).ok());
                     let mut netmap = runtime.netmap.lock();
-                    if netmap.apply(&value).is_ok() {
-                        runtime.generation.fetch_add(1, Ordering::AcqRel);
-                        runtime.changed.notify_all();
+                    let Some(value) = value.filter(|v| netmap.apply(v).is_ok()) else {
+                        if runtime.policy.is_some() {
+                            break 'stream Err(ControlFailure::Retry("invalid mesh map".into()));
+                        }
+                        continue;
+                    };
+                    let mut policy = runtime.policy.as_ref().map(Mutex::lock);
+                    if let Some(policy) = policy.as_mut()
+                        && policy.apply(&value, &netmap, config.node_public).is_none()
+                    {
+                        break 'stream Err(ControlFailure::Retry(
+                            "invalid mesh authorization map".into(),
+                        ));
                     }
+                    last_map = Instant::now();
+                    runtime.generation.fetch_add(1, Ordering::AcqRel);
+                    runtime.changed.notify_all();
                 }
             }
             Err(e) => break Err(ControlFailure::Retry(format!("map stream: {e}"))),
         }
     };
+    if runtime.policy.is_some() && result.is_err() {
+        runtime.stop();
+    }
     conn.close();
     result
 }
@@ -898,6 +983,11 @@ fn control_thread(config: ControlThreadConfig, runtime: Arc<Runtime>) {
                 return;
             }
             Err(ControlFailure::Retry(message)) => {
+                if runtime.policy.is_some() {
+                    // The mesh supervisor reconnects with an empty ACL and peer set.
+                    runtime.fail(message);
+                    return;
+                }
                 tracing::debug!(%message, "Tailscale control retry");
             }
         }
@@ -973,6 +1063,7 @@ struct DriverKeys {
     local_endpoints: Vec<SocketAddr>,
     extra_roots: Vec<Vec<u8>>,
     mtu: usize,
+    services: Arc<[Service]>,
 }
 
 struct PeerState {
@@ -1017,6 +1108,7 @@ struct DataDriver {
     incoming_v4_bytes: usize,
     incoming_v6_bytes: usize,
     work_keys: Vec<[u8; 32]>,
+    forwarder: Option<mesh::Forwarder>,
 }
 
 fn direct_endpoints(peer: &Peer) -> Vec<SocketAddr> {
@@ -1042,8 +1134,13 @@ impl DataDriver {
         udp_v6: Option<UdpSocket>,
         keys: DriverKeys,
     ) -> Self {
+        let forwarder = runtime
+            .policy
+            .as_ref()
+            .map(|_| mesh::Forwarder::new(&keys, &v4, &v6));
         Self {
             runtime,
+            forwarder,
             v4,
             v6,
             udp,
@@ -1077,6 +1174,7 @@ impl DataDriver {
             {
                 self.ensure_derp();
             }
+            self.poll_mesh();
             self.poll_stacks();
             self.service_timers();
             match self.udp.recv_from(&mut buf) {
@@ -1144,11 +1242,13 @@ impl DataDriver {
                         state.disco_shared = disco_shared;
                         state.next_disco = Instant::now();
                     }
-                    state.info = peer;
-                    state.direct = endpoints.first().copied();
-                    if state.direct.is_none() {
-                        state.use_derp = true;
+                    if state.info.endpoints != peer.endpoints {
+                        state.direct = endpoints.first().copied();
+                        if state.direct.is_none() {
+                            state.use_derp = true;
+                        }
                     }
+                    state.info = peer;
                 }
                 None => {
                     let direct = endpoints.first().copied();
@@ -1690,6 +1790,8 @@ impl DataDriver {
             }
             peer.next_handshake = Instant::now() + HANDSHAKE_RETRY;
         }
+        self.handshake_indices.retain(|_, key| key != &remote);
+        self.session_indices.retain(|_, key| key != &remote);
         if let Some(peer) = self.peers.get(&remote) {
             if let Some(session) = &peer.tunnel.session {
                 self.session_indices
@@ -1752,6 +1854,7 @@ impl DataDriver {
             return;
         }
         self.handshake_indices.remove(&receiver_index);
+        self.session_indices.retain(|_, owner| owner != &key);
         if let Some(index) = current_index {
             self.session_indices.insert(index, key);
         }
@@ -1835,6 +1938,9 @@ impl DataDriver {
         if plain.is_empty() || plain.len() > self.keys.mtu {
             return;
         }
+        let Some(plain) = self.intercept(key, plain) else {
+            return;
+        };
         match plain[0] >> 4 {
             4 if self.v4.is_some()
                 && self.incoming_v4.len() < MAX_INCOMING_PACKETS
@@ -1935,10 +2041,8 @@ fn destination_ip(packet: &[u8]) -> Option<IpAddr> {
 
 impl Drop for TailscaleOutbound {
     fn drop(&mut self) {
-        if let Mode::Control(control) = &self.mode
-            && let Some(link) = control.link.lock().take()
-        {
-            link.stop();
+        if let Mode::Control(control) = &self.mode {
+            control.stop_inbound();
         }
     }
 }
@@ -1947,6 +2051,19 @@ impl Drop for ControlOutbound {
     fn drop(&mut self) {
         if let Some(link) = self.link.get_mut().take() {
             link.stop();
+        }
+    }
+}
+
+impl super::ManagedService for TailscaleOutbound {
+    fn prepare_service(
+        &self,
+        dial: crate::common::socket::DialContext,
+        ready: Arc<AtomicBool>,
+    ) -> Result<()> {
+        match &self.mode {
+            Mode::Control(control) => control.start_inbound(dial, ready),
+            Mode::Static(_) => Ok(()),
         }
     }
 }
@@ -1965,9 +2082,7 @@ impl OutboundProxy for TailscaleOutbound {
         match &self.mode {
             Mode::Static(inner) => inner.disconnect(),
             Mode::Control(control) => {
-                if let Some(link) = control.link.lock().take() {
-                    link.stop();
-                }
+                control.stop_inbound();
                 Ok(())
             }
         }
@@ -1979,6 +2094,10 @@ impl OutboundProxy for TailscaleOutbound {
 
     fn server_addr(&self) -> Option<(String, u16)> {
         self.server.clone()
+    }
+
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
     }
 
     fn supports_udp(&self) -> bool {
@@ -2054,6 +2173,7 @@ impl OutboundProxy for TailscaleOutbound {
 
 #[cfg(test)]
 mod tests {
+    mod mesh_tests;
     use super::*;
     use crate::protocol::tailscale::mock::MockControl;
     use crate::protocol::wireguard::{HandshakeInitiation, HandshakeState, generate_keypair};

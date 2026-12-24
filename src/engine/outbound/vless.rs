@@ -2,16 +2,21 @@
 mod interop;
 mod response;
 mod udp;
+mod vision;
 
 use self::response::VlessStream;
+use super::packet_encoding::Encoding;
 use super::transport::{self, Transport};
+use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
+use crate::common::stream::handshake::left;
 use crate::crypto::uuid::Uuid;
 use crate::engine::config::OutboundConfig;
-use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
-use std::io::{Read, Write};
+#[cfg(test)]
+use std::io::Read;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +27,7 @@ const VLESS_VERSION: u8 = 0x00;
 pub enum VlessCommand {
     Tcp = 0x01,
     Udp = 0x02,
+    Mux = 0x03,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,13 +62,8 @@ impl VlessFlow {
     }
 }
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy)]
-pub enum VlessAddressType {
-    Ipv4 = 0x01,
-    Domain = 0x02,
-    Ipv6 = 0x03,
-}
+#[cfg(test)]
+use crate::protocol::vless::VlessAddressType;
 
 pub struct VlessOutbound {
     tag: String,
@@ -77,7 +78,9 @@ pub struct VlessOutbound {
     /// connector cannot express. Parsed at construction, so an invalid or
     /// feature-disabled option fails when the outbound is built.
     advanced: crate::engine::tls::AdvancedTlsOptions,
+    flow: VlessFlow,
     udp_enabled: bool,
+    udp_encoding: Encoding,
     sessions: super::udp_sessions::UdpSessions<udp::Association>,
 }
 
@@ -137,12 +140,6 @@ impl VlessOutbound {
             "spider-x",
             "spider_x",
             "client-fingerprint",
-            "packet-encoding",
-            "packet_encoding",
-            "xudp",
-            "mux",
-            "smux",
-            "multiplex",
         ] {
             if config.options.contains_key(name) {
                 return Err(Error::config(format!("Unsupported VLESS option {name}")));
@@ -161,11 +158,18 @@ impl VlessOutbound {
         let udp_enabled = flag("udp", true)?;
         let transport = Transport::parse(&config, &sni, security == "reality")?;
         let alpn = transport.alpn(&config)?;
-        if !text("flow")?.unwrap_or("").is_empty() {
+        let flow = match text("flow")?.unwrap_or("") {
+            "" => VlessFlow::None,
+            "xtls-rprx-vision" => VlessFlow::XtlsRprxVision,
+            "xtls-rprx-vision-udp443" => VlessFlow::XtlsRprxVisionUdp443,
+            _ => return Err(Error::config("Unsupported VLESS flow")),
+        };
+        if flow.is_vision() && !matches!(transport, Transport::Tcp) {
             return Err(Error::config(
-                "VLESS flow extensions including XTLS Vision are unsupported",
+                "VLESS Vision requires raw TCP over TLS 1.3 or REALITY",
             ));
         }
+        let udp_encoding = Encoding::parse(&config, flow.is_vision())?;
         if text("fingerprint")?.is_some_and(|s| s.trim().is_empty()) {
             return Err(Error::config("Invalid VLESS fingerprint"));
         }
@@ -194,12 +198,17 @@ impl VlessOutbound {
             skip_cert_verify,
             alpn,
             advanced,
+            flow,
             udp_enabled,
+            udp_encoding,
             sessions: super::udp_sessions::UdpSessions::new(),
         })
     }
 
-    fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
+    fn connect_transport(&self, timeout: Duration) -> Result<VlessStream> {
+        if self.flow.is_vision() {
+            return vision::connect(self, timeout);
+        }
         let tls = Some(transport::TlsOptions {
             sni: &self.sni,
             alpn: &self.alpn,
@@ -208,30 +217,46 @@ impl VlessOutbound {
         });
         self.transport
             .connect(&self.server, self.port, tls, timeout)
+            .map(VlessStream::new)
     }
 
     fn handshake(
         &self,
-        mut stream: BoxStream,
+        mut stream: VlessStream,
         target: &TargetAddr,
         cmd: VlessCommand,
     ) -> Result<VlessStream> {
-        if target.port() == 0 {
+        if target.port() == 0
+            && !(cmd == VlessCommand::Udp && self.udp_encoding.is_placeholder(target))
+        {
             return Err(Error::protocol("Invalid VLESS destination port"));
         }
         let mut buf = Vec::with_capacity(128);
         buf.push(VLESS_VERSION);
         buf.extend_from_slice(&self.uuid_bytes);
 
-        buf.push(0); // No request addons.
-
+        if self.flow.is_vision() {
+            if cmd == VlessCommand::Udp || stream.vision.is_none() {
+                return Err(Error::protocol(
+                    "Missing Vision transport or invalid command",
+                ));
+            }
+            // Addons.flow is protobuf field 1. The UDP/443 exception is local policy.
+            buf.extend_from_slice(crate::protocol::vless::VISION_ADDONS);
+        } else {
+            buf.push(0);
+        }
         buf.push(cmd as u8);
-        buf.extend_from_slice(&target.port().to_be_bytes());
-        write_address_to_buf(&mut buf, target)?;
-
-        stream.write_all(&buf)?;
-        stream.flush()?;
-        Ok(VlessStream::new(stream))
+        if cmd != VlessCommand::Mux {
+            buf.extend_from_slice(&target.port().to_be_bytes());
+            write_address_to_buf(&mut buf, target)?;
+        }
+        if let Some(vision) = &mut stream.vision {
+            vision.allow_direct = cmd == VlessCommand::Tcp;
+        }
+        stream.inner.write_all(&buf)?;
+        stream.inner.flush()?;
+        Ok(stream)
     }
 
     pub fn is_udp_enabled(&self) -> bool {
@@ -239,40 +264,11 @@ impl VlessOutbound {
     }
 
     pub fn flow(&self) -> VlessFlow {
-        VlessFlow::None
+        self.flow
     }
 
     pub fn relay_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        if !self.udp_enabled {
-            return Err(Error::config(
-                "UDP relay is not enabled for this VLess proxy",
-            ));
-        }
-
-        let udp_packet = build_udp_packet(data)?;
-        let transport = self.connect_transport(Duration::from_secs(30))?;
-        let mut tls_stream = self.handshake(transport, target, VlessCommand::Udp)?;
-        tls_stream.write_all(&udp_packet)?;
-        tls_stream.flush()?;
-
-        tracing::debug!(
-            "VLess UDP: sent {} bytes to {} via {}:{}",
-            data.len(),
-            target,
-            self.server,
-            self.port
-        );
-
-        // Bounded response read: the TLS layer reads with a short socket
-        // timeout, so retry until the 30s deadline (safe: the TLS record
-        // layer resumes from the exact byte across a transient timeout).
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let response = read_udp_packet(&mut tls_stream, deadline)
-            .map_err(|e| Error::network(format!("Failed to receive UDP response: {}", e)))?;
-
-        tracing::debug!("VLess UDP: received {} bytes response", response.len());
-
-        Ok(response)
+        self.exchange_datagram(target, data)
     }
 }
 
@@ -283,6 +279,7 @@ impl OutboundProxy for VlessOutbound {
     }
 
     fn disconnect(&self) -> Result<()> {
+        self.sessions.disconnect();
         Ok(())
     }
 
@@ -296,6 +293,10 @@ impl OutboundProxy for VlessOutbound {
 
     fn supports_udp(&self) -> bool {
         self.udp_enabled
+    }
+
+    fn accepts_udp_domain(&self, require_ip_reply: bool) -> bool {
+        self.udp_enabled && self.udp_encoding.accepts_domain(require_ip_reply)
     }
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
@@ -321,86 +322,44 @@ impl OutboundProxy for VlessOutbound {
             Ok(ip) => TargetAddr::Ip(std::net::SocketAddr::new(ip, probe.url.port)),
             Err(_) => TargetAddr::Domain(probe.url.host.clone(), probe.url.port),
         };
-        let transport = self.connect_transport(probe.remaining()?)?;
-        let stream = self.handshake(probe.bound_stream(transport), &target, VlessCommand::Tcp)?;
-        probe.finish_stream(Box::new(stream))
+        let mut transport = self.connect_transport(probe.remaining()?)?;
+        transport.inner = probe.bound_stream(transport.inner);
+        let stream = self.handshake(transport, &target, VlessCommand::Tcp)?;
+        probe.finish_stream(probe.bound_stream(Box::new(stream)))
     }
 
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        Some(super::TcpHop::Entry(self))
     }
 
-    fn relay_tcp_with_connection(
+    fn tcp_dialer(&self) -> Option<&dyn super::TcpDialer> {
+        Some(self)
+    }
+}
+
+impl super::RelayEntry for VlessOutbound {
+    fn dial_entry(
         &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<Arc<TrackedConnection>>,
-    ) -> Result<()> {
-        let transport = self.connect_transport(Duration::from_secs(30))?;
-        let tls_stream = self.handshake(transport, &target, VlessCommand::Tcp)?;
-
-        tracing::debug!(
-            "VLess: relaying TCP to {} via {}:{}",
-            target,
-            self.server,
-            self.port
-        );
-
-        relay_streams!(inbound, tls_stream, connection)
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        let transport = self.connect_transport(left(end)?)?;
+        super::tcp::check_cancelled(cancel)?;
+        transport.inner.set_write_timeout(Some(left(end)?))?;
+        let stream = self.handshake(transport, target, VlessCommand::Tcp)?;
+        stream.inner.set_read_timeout(None)?;
+        stream.inner.set_write_timeout(None)?;
+        Ok(Box::new(stream))
     }
 }
 
 fn write_address_to_buf(buf: &mut Vec<u8>, target: &TargetAddr) -> Result<()> {
-    match target {
-        TargetAddr::Domain(domain, _) => {
-            buf.push(VlessAddressType::Domain as u8);
-            if domain.is_empty()
-                || domain.len() > 255
-                || domain.bytes().any(|b| b <= b' ' || b == 127)
-            {
-                return Err(Error::protocol("Invalid VLESS destination"));
-            }
-            buf.push(domain.len() as u8);
-            buf.extend_from_slice(domain.as_bytes());
-        }
-        TargetAddr::Ip(addr) => match addr {
-            std::net::SocketAddr::V4(v4) => {
-                buf.push(VlessAddressType::Ipv4 as u8);
-                buf.extend_from_slice(&v4.ip().octets());
-            }
-            std::net::SocketAddr::V6(v6) => {
-                buf.push(VlessAddressType::Ipv6 as u8);
-                buf.extend_from_slice(&v6.ip().octets());
-            }
-        },
-    }
-    Ok(())
+    crate::protocol::vless::write_address(buf, target.into())
+        .map_err(|e| Error::protocol(e.to_string()))
 }
 
-fn build_udp_packet(data: &[u8]) -> Result<Vec<u8>> {
-    let length = u16::try_from(data.len())
-        .map_err(|_| Error::protocol("VLESS datagram exceeds 65535 bytes"))?;
-    let mut packet = Vec::with_capacity(data.len() + 2);
-    packet.extend_from_slice(&length.to_be_bytes());
-    packet.extend_from_slice(data);
-    Ok(packet)
-}
-
-fn read_udp_packet<S: Read>(stream: &mut S, deadline: Instant) -> std::io::Result<Vec<u8>> {
-    let mut header = [0; 2];
-    read_exact_deadline(stream, &mut header, deadline)?;
-    let length = usize::from(u16::from_be_bytes(header));
-
-    let mut data = vec![0u8; length];
-    read_exact_deadline(stream, &mut data, deadline)?;
-
-    Ok(data)
-}
-
-/// Read exactly `buf.len()` bytes, retrying transient read timeouts until
-/// `deadline`. Safe to retry: a `read` that returns `WouldBlock`/`TimedOut`
-/// consumes no bytes, and the courierust TLS record layer resumes from the
-/// exact byte across a mid-record timeout.
+#[cfg(test)]
 fn read_exact_deadline(
     stream: &mut dyn Read,
     buf: &mut [u8],
@@ -439,7 +398,7 @@ fn read_exact_deadline(
 mod tests {
     use super::*;
 
-    fn node(extra: &str) -> Result<VlessOutbound> {
+    pub(super) fn node(extra: &str) -> Result<VlessOutbound> {
         let cfg = nextjson::from_str(&format!(r#"{{"type":"vless","tag":"test","server":"[::1]","port":443,"uuid":"550e8400-e29b-41d4-a716-446655440000",{extra}}}"#)).unwrap();
         VlessOutbound::new(cfg)
     }
@@ -500,7 +459,7 @@ mod tests {
         let outbound = node(r#""network":"tcp""#).unwrap();
         let mut vless = outbound
             .handshake(
-                Box::new(socket),
+                VlessStream::new(Box::new(socket)),
                 &TargetAddr::Ip("[::1]:443".parse().unwrap()),
                 VlessCommand::Tcp,
             )
@@ -627,21 +586,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unimplemented_record_formats_before_connecting() {
-        assert!(node(r#""flow":"xtls-rprx-vision""#).is_err());
-        assert!(node(r#""packet-encoding":"xudp""#).is_err());
-        assert!(node(r#""public-key":"missing-security""#).is_err());
-    }
-
-    #[test]
-    fn udp_frames_are_length_prefixed_and_preserve_boundaries() {
-        assert_eq!(build_udp_packet(b"hello").unwrap(), b"\0\x05hello");
-        assert!(build_udp_packet(&vec![0; 65536]).is_err());
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut wire = &b"\0\x02hi\0\x01!\0\x02?"[..];
-        assert_eq!(read_udp_packet(&mut wire, deadline).unwrap(), b"hi");
-        assert_eq!(read_udp_packet(&mut wire, deadline).unwrap(), b"!");
-        assert!(read_udp_packet(&mut wire, deadline).is_err());
+    fn vision_and_xudp_validate_transport_and_policy_before_dial() {
+        for invalid in [
+            r#""flow":"xtls-rprx-vision","network":"ws""#,
+            r#""flow":"xtls-rprx-vision","network":"grpc""#,
+            r#""flow":"xtls-rprx-vision","tls":false"#,
+            r#""flow":"xtls-rprx-vision","packet-encoding":"none""#,
+            r#""flow":"xtls-rprx-vision","security":"reality""#,
+            r#""flow":"xtls-rprx-vision","packet-encoding":"packetaddr""#,
+            r#""packet-encoding":"unknown""#,
+            r#""packet-encoding":true"#,
+            r#""packet_encoding":"xudp""#,
+            r#""xudp":true"#,
+            r#""public-key":"missing-security""#,
+        ] {
+            assert!(node(invalid).is_err(), "accepted {invalid}");
+        }
+        let vision = node(r#""flow":"xtls-rprx-vision""#).unwrap();
+        assert_eq!(vision.flow(), VlessFlow::XtlsRprxVision);
+        assert_eq!(vision.udp_encoding, Encoding::Xudp);
+        let target = TargetAddr::Domain("example.com".into(), 443);
+        assert!(matches!(
+            vision.relay_udp(&target, b"quic"),
+            Err(Error::Protocol { .. })
+        ));
+        assert_eq!(
+            node(r#""packet-encoding":"xudp","network":"ws""#)
+                .unwrap()
+                .udp_encoding,
+            Encoding::Xudp
+        );
+        assert_eq!(
+            node(r#""network":"tcp""#).unwrap().udp_encoding,
+            Encoding::Plain
+        );
     }
 
     #[test]

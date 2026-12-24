@@ -7,7 +7,7 @@
 //! timeout is shortened after the handshake to the relay cadence.
 
 use super::config::ClientConfig;
-use super::error::{Result, TlsError};
+use super::error::Result;
 use super::{BoxStream, TlsStream};
 use crate::common::roots::{TlsCache, system_root_store};
 use courierust::courierust_tls::RootStore;
@@ -129,9 +129,7 @@ impl TlsConnector {
         stream.set_write_timeout(Some(write_timeout))?;
 
         let arc = Arc::new(stream);
-        let tls = connector
-            .connect(&name, arc.clone(), arc.clone())
-            .map_err(|e| TlsError::Handshake(e.to_string()))?;
+        let tls = connector.connect(&name, arc.clone(), arc.clone())?;
 
         // The relay needs a bounded read timeout so the writer thread is
         // never starved by a blocked reader.

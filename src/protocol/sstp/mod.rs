@@ -148,19 +148,29 @@ impl ControlMessage {
         if !frame.control {
             return Err(ProtocolError::Protocol("not an SSTP control packet".into()));
         }
-        if frame.payload.len() < 4 {
+        if !(4..=MAX_PACKET_LEN - 4).contains(&frame.payload.len()) {
             return Err(ProtocolError::Protocol(
-                "truncated SSTP control message".into(),
+                "invalid SSTP control message size".into(),
             ));
         }
         let msg_type = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
         let count = u16::from_be_bytes([frame.payload[2], frame.payload[3]]) as usize;
+        if count > (frame.payload.len() - 4) / 4 {
+            return Err(ProtocolError::Protocol(
+                "invalid SSTP attribute count".into(),
+            ));
+        }
         let mut attributes = Vec::with_capacity(count);
         let mut offset = 4;
         for _ in 0..count {
             if offset + 4 > frame.payload.len() {
                 return Err(ProtocolError::Protocol(
                     "truncated SSTP control attribute".into(),
+                ));
+            }
+            if frame.payload[offset] != 0 {
+                return Err(ProtocolError::Protocol(
+                    "reserved SSTP attribute bits set".into(),
                 ));
             }
             let id = frame.payload[offset + 1];
@@ -397,6 +407,7 @@ pub fn verify_call_connected(
 pub struct SstpStream<S> {
     inner: S,
     pending: Vec<u8>,
+    consumed: usize,
 }
 
 #[cfg(feature = "std")]
@@ -405,6 +416,7 @@ impl<S> SstpStream<S> {
         Self {
             inner,
             pending: Vec::new(),
+            consumed: 0,
         }
     }
 
@@ -464,9 +476,15 @@ fn parse_buffered_frame(buffer: &[u8]) -> std::io::Result<Option<(Frame, usize)>
 impl<S: std::io::Read> SstpStream<S> {
     pub fn read_frame(&mut self) -> std::io::Result<Frame> {
         loop {
-            if let Some((frame, used)) = parse_buffered_frame(&self.pending)? {
-                self.pending.drain(..used);
+            if let Some((frame, used)) = parse_buffered_frame(&self.pending[self.consumed..])? {
+                self.consumed += used;
                 return Ok(frame);
+            }
+            // Compact at most once per socket read, even for a record that
+            // carries hundreds of small PPP frames.
+            if self.consumed != 0 {
+                self.pending.drain(..self.consumed);
+                self.consumed = 0;
             }
             let mut chunk = [0u8; 4096];
             match self.inner.read(&mut chunk) {
@@ -485,6 +503,22 @@ impl<S: std::io::Read> SstpStream<S> {
 
 #[cfg(feature = "std")]
 impl<S: std::io::Write> SstpStream<S> {
+    /// Reuse the IP stack's transmit buffer and submit a single TLS write.
+    #[cfg(feature = "sstp")]
+    pub(crate) fn write_ipv4(&mut self, packet: &mut Vec<u8>) -> std::io::Result<()> {
+        if packet.len() > MAX_PACKET_LEN - 8 || packet.first().is_none_or(|byte| byte >> 4 != 4) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let n = packet.len();
+        let total = n + 8;
+        packet.resize(total, 0);
+        packet.copy_within(..n, 8);
+        let [hi, lo] = (total as u16).to_be_bytes();
+        packet[..8].copy_from_slice(&[VERSION_1_0, 0, hi, lo, 0xff, 3, 0, 0x21]);
+        self.inner.write_all(packet)?;
+        self.inner.flush()
+    }
+
     pub fn write_frame(&mut self, frame: &Frame) -> std::io::Result<()> {
         let bytes = encode_frame(frame)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -529,6 +563,18 @@ mod tests {
         assert_eq!(msg.attributes.len(), 1);
         assert_eq!(msg.attributes[0].id, attribute_id::ENCAPSULATED_PROTOCOL_ID);
         assert_eq!(msg.attributes[0].value, [0, 1]);
+    }
+
+    #[test]
+    fn control_attribute_limits_are_enforced_before_allocation() {
+        let mut frame = decode_frame(&call_connect_request()).unwrap();
+        frame.payload[4] = 1;
+        assert!(ControlMessage::decode(&frame).is_err());
+        frame.payload[4] = 0;
+        frame.payload[2..4].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(ControlMessage::decode(&frame).is_err());
+        frame.payload.resize(MAX_PACKET_LEN - 3, 0);
+        assert!(ControlMessage::decode(&frame).is_err());
     }
 
     #[test]

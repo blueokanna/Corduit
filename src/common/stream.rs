@@ -158,8 +158,16 @@ pub(crate) fn yield_read() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, ReadBudget)
 }
 
+pub(crate) mod handshake;
+
 /// A synchronous duplex byte stream with peer metadata and half-close.
 pub trait SyncStream: Read + Write + Send {
+    /// Complete a deferred inbound handshake after the outbound is established,
+    /// before any application byte or shared socket handle reaches the relay.
+    fn on_relay_ready(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// The socket used for readiness notification, without duplicating its descriptor.
     #[cfg(any(unix, windows))]
     fn poll_source(&self) -> Option<PollSource> {
@@ -500,6 +508,10 @@ impl SyncStream for TcpStream {
 }
 
 impl<T: SyncStream + ?Sized> SyncStream for &mut T {
+    fn on_relay_ready(&mut self) -> io::Result<()> {
+        (**self).on_relay_ready()
+    }
+
     fn finish_write(&mut self) -> io::Result<()> {
         (**self).finish_write()
     }
@@ -538,6 +550,10 @@ impl<T: SyncStream + ?Sized> SyncStream for &mut T {
 pub struct PollSource(pub(crate) Arc<TcpStream>);
 
 impl SyncStream for Box<dyn SyncStream> {
+    fn on_relay_ready(&mut self) -> io::Result<()> {
+        (**self).on_relay_ready()
+    }
+
     fn finish_write(&mut self) -> io::Result<()> {
         (**self).finish_write()
     }
@@ -873,6 +889,35 @@ fn lock_stream(stream: &Arc<Mutex<BoxStream>>) -> std::sync::MutexGuard<'_, BoxS
     stream.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+type PrefixCallback = Box<dyn FnMut(&[u8]) -> bool + Send + Sync>;
+
+/// Observe only a bounded prefix. Remove the callback as soon as it fires.
+#[derive(Default)]
+pub(crate) struct PrefixObserver(Option<PrefixCallback>);
+
+impl PrefixObserver {
+    pub(crate) fn new<const N: usize>(consume: impl Fn(&[u8; N]) + Send + Sync + 'static) -> Self {
+        let mut prefix = [0; N];
+        let mut used = 0;
+        Self(Some(Box::new(move |bytes| {
+            let n = bytes.len().min(N - used);
+            prefix[used..used + n].copy_from_slice(&bytes[..n]);
+            used += n;
+            if used == N {
+                consume(&prefix);
+                return true;
+            }
+            false
+        })))
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.0.as_mut().is_some_and(|f| f(bytes)) {
+            self.0 = None;
+        }
+    }
+}
+
 /// Per-chunk accounting for a relay, for callers that report traffic.
 ///
 /// The callbacks run on the relay's own copy threads, once per chunk, so an
@@ -913,6 +958,7 @@ fn copy_direction(
     stats: Arc<Mutex<RelayStats>>,
     accounting: RelayAccounting,
     upstream: bool,
+    mut prefix: PrefixObserver,
 ) -> io::Result<()> {
     let mut buf = RELAY_BUFFERS.borrow();
     // A custom transport can touch the entire slice even on an error.
@@ -951,6 +997,7 @@ fn copy_direction(
             }
         };
 
+        prefix.observe(&buf.bytes[..n]);
         if let Err(e) = dst.write_all(&buf.bytes[..n], control) {
             control.stop();
             return Err(e);
@@ -1006,7 +1053,17 @@ pub fn relay_with(
     token: CancellationToken,
     accounting: RelayAccounting,
 ) -> io::Result<RelayStats> {
-    relay_with_idle_timeout(a, b, token, accounting, RELAY_IDLE_TIMEOUT)
+    relay_observed(a, b, token, accounting, Default::default())
+}
+
+pub(crate) fn relay_observed(
+    a: BoxStream,
+    b: BoxStream,
+    token: CancellationToken,
+    accounting: RelayAccounting,
+    prefixes: [PrefixObserver; 2],
+) -> io::Result<RelayStats> {
+    relay_with_idle_timeout(a, b, token, accounting, RELAY_IDLE_TIMEOUT, prefixes)
 }
 
 fn relay_with_idle_timeout(
@@ -1015,6 +1072,7 @@ fn relay_with_idle_timeout(
     token: CancellationToken,
     accounting: RelayAccounting,
     idle_timeout: Duration,
+    prefixes: [PrefixObserver; 2],
 ) -> io::Result<RelayStats> {
     a.enable_tcp_keepalive();
     b.enable_tcp_keepalive();
@@ -1032,9 +1090,10 @@ fn relay_with_idle_timeout(
                 let _ = socket.shutdown_shared(Shutdown::Both);
             }
         });
-        return tcp::relay([left, right], &token, &accounting, idle_timeout);
+        return tcp::relay([left, right], &token, &accounting, idle_timeout, prefixes);
     }
 
+    let [upload_prefix, download_prefix] = prefixes;
     if a_shared.is_some() {
         let _ = a.set_read_timeout(None);
     } else {
@@ -1080,7 +1139,7 @@ fn relay_with_idle_timeout(
         let accounting = accounting.clone();
         UPLOAD_WORKERS.dispatch(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                copy_direction(src, dst, &control, stats, accounting, true)
+                copy_direction(src, dst, &control, stats, accounting, true, upload_prefix)
             }));
             match result {
                 Ok(outcome) => {
@@ -1108,6 +1167,7 @@ fn relay_with_idle_timeout(
             Arc::clone(&stats),
             accounting,
             false,
+            download_prefix,
         )
     }));
     if downstream.is_err() {
@@ -1260,6 +1320,7 @@ mod tests {
                 stats.clone(),
                 RelayAccounting::default(),
                 true,
+                PrefixObserver::default(),
             )
             .unwrap();
             assert_eq!(*dst.output.lock().unwrap(), b"datadata");
@@ -1291,6 +1352,7 @@ mod tests {
                     Arc::new(Mutex::new(RelayStats::default())),
                     RelayAccounting::default(),
                     true,
+                    PrefixObserver::default(),
                 )
                 .unwrap_err();
                 assert_eq!(error.kind(), io::ErrorKind::Interrupted);
@@ -1559,6 +1621,7 @@ mod tests {
                     CancellationToken::new(),
                     RelayAccounting::default(),
                     timeout,
+                    Default::default(),
                 )
             });
             assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
@@ -1595,6 +1658,7 @@ mod tests {
                     CancellationToken::new(),
                     RelayAccounting::default(),
                     timeout,
+                    Default::default(),
                 )
             });
             receiver.shutdown(Shutdown::Write).unwrap();

@@ -1,6 +1,8 @@
 # 快速开始（Getting Started）
 
-从零开始，把 Corduit 跑起来，并用三种前端各调通一个方法。
+[English](Home.en.md#first-run) · [配置参考](Configuration.md) · [配置转换与同步](Profile-Workflows.zh-CN.md)
+
+先验证本地监听和配置导入，再按宿主类型选择实例 API、进程 API 或回环 RPC 服务。以下程序分别运行。
 
 ## 1. 依赖
 
@@ -11,9 +13,7 @@
 corduit = { path = "../Corduit" }
 ```
 
-**不需要任何 async runtime**。Corduit 是同步引擎：没有 tokio，不需要
-`#[tokio::main]`，没有 `.await`。并发由 courierust 的 work-stealing 线程池
-（短任务）+ 专用线程（长连接中继）承载。
+Corduit 使用同步接口。图形应用应将启动、测速和网络请求放在工作线程中执行。
 
 ## 2. 最小可运行示例
 
@@ -21,16 +21,11 @@ corduit = { path = "../Corduit" }
 use corduit::engine::{Config, Corduit};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1) 构造并校验配置（errors 都是类型化的，不 panic）
-    let config = Config::default();
-
-    // 2) 创建引擎
-    let engine = Corduit::new(config)?;
-
-    // 3) 启动（打开入站监听、出站管理器、后台 provider 刷新）
+    let profile = Config::import_yaml(
+        "mixed-port: 17890\nbind-address: 127.0.0.1\nrules: ['MATCH,REJECT']",
+    )?;
+    let engine = Corduit::from_profile(profile)?;
     engine.start()?;
-
-    // 4) 停引擎
     engine.stop()?;
     Ok(())
 }
@@ -42,61 +37,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 use corduit::api;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 启动代理（config_json 是 nextjson JSON 字符串，见 Configuration）
-    let config_json = r#"{
-      "general": { "mode": "rule", "mixed_port": 7890, "log_level": "info" },
-      "dns": { "enable": true, "nameservers": ["https://dns.google/dns-query"] },
-      "inbounds": [{ "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "port": 7890 }],
-      "outbounds": [{ "type": "direct", "tag": "DIRECT" }],
-      "rules": []
-    }"#;
-    api::start_proxy_from_yaml(config_json.to_string())?;
-
-    let status = api::get_corduit_status()?;
-    println!("running = {}", status.running);
-
-    let version = api::get_version();
-    println!("{version}");
-
+    let yaml = "mixed-port: 17890\nbind-address: 127.0.0.1\nrules: ['MATCH,REJECT']";
+    api::start_proxy_from_yaml(yaml.to_owned())?;
+    println!("{} running = {}", api::get_version(), api::is_proxy_running()?);
     api::stop_proxy()?;
     Ok(())
 }
 ```
 
-## 4. 开启网页/任意语言用的本地 JSON-RPC 服务
+## 4. 启动本地 RPC 服务
 
 ```rust,no_run
 use corduit::api;
 use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 绑定 127.0.0.1:8765。token 缺省时自动生成一个 256 位随机 token，
-    // 可用 get_rpc_server_status() 查实际地址；token 本身不对外返回。
-    api::start_rpc_server(8765, Some("my-secret-token".to_string()))?;
+    let token = std::env::var("CORDUIT_RPC_TOKEN")?;
+    if token.is_empty() { return Err("CORDUIT_RPC_TOKEN is empty".into()); }
+    api::start_rpc_server(8765, Some(token))?;
 
     let status = api::get_rpc_server_status()?;
     println!("RPC 服务: {}", status.addr.unwrap_or_default());
 
-    // 保持进程存活（同步 sleep；真实应用用事件循环/线程等待）
-    std::thread::sleep(Duration::from_secs(3600));
+    std::thread::sleep(Duration::from_secs(60));
     api::stop_rpc_server()?;
     Ok(())
 }
 ```
 
-然后用 curl 验证：
+在服务端与测试终端中为 `CORDUIT_RPC_TOKEN` 设置相同的一次性随机值。启动后 60 秒内可用 curl 验证版本。
 
 ```bash
 curl -X POST http://127.0.0.1:8765/rpc \
-  -H "Authorization: Bearer my-secret-token" \
+  -H "Authorization: Bearer $CORDUIT_RPC_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"method":"get_version"}'
-# {"code":0,"data":"Corduit v0.4.8"}
 ```
 
-WebSocket 版（浏览器友好，token 放查询串）：
-
-```bash
-# 用任意 WS 客户端连接 ws://127.0.0.1:8765/ws?token=my-secret-token
-# 然后发送 {"method":"get_version"}，收到 {"code":0,"data":"Corduit v0.4.8"}
-```
+成功时 `code` 为 0，`data` 包含实际运行的内核版本。实时监控见[流量与日志订阅](RPC-API.md#流量与日志订阅)。

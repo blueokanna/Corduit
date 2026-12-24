@@ -1,0 +1,573 @@
+//! Mieru v3 TCP transport. Wire layout and limits are specified in
+//! <https://github.com/enfein/mieru/blob/v3.41.0/docs/protocol.md>.
+use crate::crypto::{
+    Digest,
+    aead::{AeadInPlace, ChaCha20Poly1305},
+    hash::Sha256,
+    stream::ChaCha20,
+};
+use ring::pbkdf2;
+use std::io::{self, ErrorKind, Read, Write};
+use std::num::NonZeroU32;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const NONCE: usize = 24;
+const TAG: usize = 16;
+const META: usize = 32;
+const SESSION_MAX: usize = 1024;
+const MAX_FRAGMENT: usize = 32768;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message)
+}
+
+fn now() -> io::Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs())
+}
+
+pub(super) struct Credentials {
+    user: String,
+    hash: [u8; 32],
+}
+
+impl Credentials {
+    pub(super) fn new(user: &str, password: &str) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(password.as_bytes());
+        hash.update(&[0]);
+        hash.update(user.as_bytes());
+        Self {
+            user: user.to_owned(),
+            hash: hash.finalize(),
+        }
+    }
+
+    fn key(&self, seconds: u64) -> [u8; 32] {
+        let epoch = ((seconds + 60) / 120) * 120;
+        let salt = Sha256::digest(&epoch.to_be_bytes());
+        let mut key = [0; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(64).unwrap(),
+            &salt,
+            &self.hash,
+            &mut key,
+        );
+        key
+    }
+
+    fn user_id(&self, nonce: &[u8; NONCE]) -> [u8; 4] {
+        let mut digest = Sha256::new();
+        digest.update(self.user.as_bytes());
+        digest.update(&nonce[..16]);
+        digest.finalize()[..4].try_into().unwrap()
+    }
+}
+
+struct Direction {
+    key: [u8; 32],
+    nonce: [u8; NONCE],
+}
+
+impl Direction {
+    fn next(&mut self) -> io::Result<(ChaCha20Poly1305, [u8; 12])> {
+        let subkey = ChaCha20::hchacha20(&self.key, self.nonce[..16].try_into().unwrap());
+        let mut iv = [0; 12];
+        iv[4..].copy_from_slice(&self.nonce[16..]);
+        // The entire 192-bit nonce is a big-endian counter, shared by metadata and bodies.
+        for byte in self.nonce.iter_mut().rev() {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                return Ok((ChaCha20Poly1305::new(&subkey), iv));
+            }
+        }
+        Err(invalid("Mieru nonce exhausted"))
+    }
+
+    fn seal(&mut self, output: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+        let (cipher, iv) = self.next()?;
+        let start = output.len();
+        output.extend_from_slice(data);
+        let mut tag = [0; TAG];
+        cipher
+            .encrypt_in_place_detached(&iv, &[], &mut output[start..], &mut tag)
+            .map_err(|_| invalid("Mieru encryption failed"))?;
+        output.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    fn open(&mut self, record: &mut [u8]) -> io::Result<()> {
+        let (cipher, iv) = self.next()?;
+        let (data, tag) = record.split_at_mut(record.len() - TAG);
+        cipher
+            .decrypt_in_place_detached(&iv, &[], data, tag)
+            .map_err(|_| invalid("Mieru authentication failed"))
+    }
+}
+
+const OPEN: u8 = 2;
+const OPENED: u8 = 3;
+const CLOSE: u8 = 4;
+const CLOSED: u8 = 5;
+const SEND: u8 = 6;
+const RECEIVE: u8 = 7;
+
+pub(super) struct Sender {
+    cipher: Direction,
+    id: u32,
+    seq: u32,
+    closed: bool,
+}
+
+impl Sender {
+    fn send(&mut self, output: &mut impl Write, kind: u8, data: &[u8]) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "Mieru session closed",
+            ));
+        }
+        // Never resume after a partial ciphertext write, including a socket timeout.
+        self.closed = true;
+        let mut meta = [0; META];
+        meta[0] = kind;
+        meta[2..6].copy_from_slice(&((now()? / 60) as u32).to_be_bytes());
+        meta[6..10].copy_from_slice(&self.id.to_be_bytes());
+        meta[10..14].copy_from_slice(&self.seq.to_be_bytes());
+        let length_offset = if kind == SEND {
+            meta[18..20].copy_from_slice(&4096u16.to_be_bytes());
+            22
+        } else {
+            15
+        };
+        meta[length_offset..length_offset + 2].copy_from_slice(&(data.len() as u16).to_be_bytes());
+        let mut padding = [0; 64];
+        getrandom::fill(&mut padding).map_err(io::Error::other)?;
+        let suffix = padding[0] & 63;
+        meta[length_offset + 2] = suffix;
+        let mut packet = Vec::with_capacity(NONCE + META + TAG * 2 + data.len() + suffix as usize);
+        if kind == OPEN {
+            packet.extend_from_slice(&self.cipher.nonce);
+        }
+        self.cipher.seal(&mut packet, &meta)?;
+        if !data.is_empty() {
+            self.cipher.seal(&mut packet, data)?;
+        }
+        packet.extend_from_slice(&padding[1..1 + suffix as usize]);
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| invalid("Mieru sequence exhausted"))?;
+        output.write_all(&packet)?;
+        self.closed = matches!(kind, CLOSE | CLOSED);
+        Ok(())
+    }
+
+    pub(super) fn write(&mut self, output: &mut impl Write, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(MAX_FRAGMENT);
+        if n != 0 {
+            self.send(output, SEND, &data[..n])?;
+        }
+        Ok(n)
+    }
+
+    pub(super) fn close(&mut self, output: &mut impl Write, reply: bool) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.send(output, if reply { CLOSED } else { CLOSE }, &[])
+    }
+}
+
+struct Header {
+    kind: u8,
+    prefix: usize,
+    size: usize,
+    suffix: usize,
+}
+
+impl Header {
+    fn parse(meta: &[u8], id: u32, seq: u32, minute: u32) -> io::Result<Self> {
+        let timestamp = u32::from_be_bytes(meta[2..6].try_into().unwrap());
+        if timestamp.abs_diff(minute) > 4
+            || meta[6..10] != id.to_be_bytes()
+            || meta[10..14] != seq.to_be_bytes()
+        {
+            return Err(invalid("Unexpected Mieru timestamp, session or sequence"));
+        }
+        let kind = meta[0];
+        let (prefix, offset, limit) = match (kind, seq) {
+            (OPENED, 0) | (CLOSE | CLOSED, 1..) => {
+                if meta[14] != 0 {
+                    return Err(invalid("Mieru peer rejected session"));
+                }
+                (0, 15, SESSION_MAX)
+            }
+            (RECEIVE, 1..) => (meta[21] as usize, 22, MAX_FRAGMENT),
+            _ => return Err(invalid("Unexpected Mieru segment type")),
+        };
+        let size = u16::from_be_bytes([meta[offset], meta[offset + 1]]) as usize;
+        if size > limit || (kind == RECEIVE && size == 0) {
+            return Err(invalid("Invalid Mieru fragment size"));
+        }
+        Ok(Self {
+            kind,
+            prefix,
+            size,
+            suffix: meta[offset + 2] as usize,
+        })
+    }
+}
+
+pub(super) struct Receiver {
+    cipher: Direction,
+    id: u32,
+    seq: u32,
+    header: Option<Header>,
+    buffer: Vec<u8>,
+    filled: usize,
+    plain: std::ops::Range<usize>,
+    close: Option<u8>,
+    closing: bool,
+    failed: bool,
+}
+
+impl Receiver {
+    // The shared relay can time out anywhere in a record. Retain both the
+    // partial input and any already authenticated header across retries.
+    fn fill(&mut self, input: &mut impl Read, size: usize) -> io::Result<()> {
+        self.buffer.resize(size, 0);
+        while self.filled < size {
+            match input.read(&mut self.buffer[self.filled..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "Truncated Mieru stream",
+                    ));
+                }
+                Ok(n) => self.filled += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        self.filled = 0;
+        Ok(())
+    }
+
+    fn receive(&mut self, input: &mut impl Read) -> io::Result<()> {
+        if self.header.is_none() {
+            self.fill(input, META + TAG)?;
+            self.cipher.open(&mut self.buffer)?;
+            self.header = Some(Header::parse(
+                &self.buffer,
+                self.id,
+                self.seq,
+                (now()? / 60) as u32,
+            )?);
+        }
+        let header = self.header.as_ref().unwrap();
+        if header.kind == CLOSED && !self.closing {
+            return Err(invalid("Unsolicited Mieru close response"));
+        }
+        let end = header.prefix + header.size;
+        let tag = if header.size == 0 { 0 } else { TAG };
+        self.fill(input, end + tag + header.suffix)?;
+        let header = self.header.take().unwrap();
+        if header.size != 0 {
+            self.cipher
+                .open(&mut self.buffer[header.prefix..end + TAG])?;
+        }
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| invalid("Mieru sequence exhausted"))?;
+        self.plain = header.prefix..end;
+        if matches!(header.kind, CLOSE | CLOSED) {
+            self.close = Some(header.kind);
+        }
+        Ok(())
+    }
+
+    pub(super) fn expect_close_response(&mut self) {
+        self.closing = true;
+    }
+
+    pub(super) fn close_requested(&self) -> bool {
+        self.close == Some(CLOSE)
+    }
+
+    pub(super) fn read(&mut self, input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.failed {
+            return Err(invalid("Mieru stream failed"));
+        }
+        if self.plain.is_empty() {
+            if self.close.is_some() {
+                return Ok(0);
+            }
+            if let Err(e) = self.receive(input) {
+                self.failed = !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+                return Err(e);
+            }
+        }
+        let n = self.plain.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.buffer[self.plain.start..self.plain.start + n]);
+        self.plain.start += n;
+        Ok(n)
+    }
+}
+
+pub(super) fn start(
+    io: &mut (impl Read + Write),
+    credentials: &Credentials,
+    request: &[u8],
+) -> io::Result<(Sender, Receiver)> {
+    if request.len() > SESSION_MAX {
+        return Err(invalid("Mieru opening payload too large"));
+    }
+    let mut seed = [0; NONCE];
+    getrandom::fill(&mut seed).map_err(io::Error::other)?;
+    let id = u32::from_be_bytes(seed[20..].try_into().unwrap()).max(1);
+    let hint = credentials.user_id(&seed);
+    seed[20..].copy_from_slice(&hint);
+    let key = credentials.key(now()?);
+    let mut sender = Sender {
+        cipher: Direction { key, nonce: seed },
+        id,
+        seq: 0,
+        closed: false,
+    };
+    sender.send(io, OPEN, request)?;
+    let mut nonce = [0; NONCE];
+    io.read_exact(&mut nonce)?;
+    if nonce[..16] == seed[..16] || nonce[20..] != credentials.user_id(&nonce) {
+        return Err(invalid("Invalid Mieru response nonce"));
+    }
+    let mut receiver = Receiver {
+        cipher: Direction { key, nonce },
+        id,
+        seq: 0,
+        header: None,
+        buffer: Vec::new(),
+        filled: 0,
+        plain: 0..0,
+        close: None,
+        closing: false,
+        failed: false,
+    };
+    receiver.receive(io)?;
+    Ok((sender, receiver))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::codec::hex_decode;
+
+    #[test]
+    fn official_v3_41_loopback_records() {
+        // Captured with disposable credentials from the official CLIs. Omit
+        // cleartext padding between authenticated fields.
+        let credentials = Credentials::new("wire", "test-only");
+        let key = credentials.key(1_798_088_872);
+        let nonce = hex_decode(b"30563847624847e40b7ac2df2b0fa6f04590b2886f5e8522")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(credentials.user_id(&nonce), nonce[20..]);
+        let mut tx = Direction { key, nonce };
+        let mut meta = [0; META];
+        meta[..18].copy_from_slice(&[
+            2, 0, 1, 201, 71, 19, 97, 5, 32, 48, 0, 0, 0, 0, 0, 0, 10, 51,
+        ]);
+        let mut encoded = vec![];
+        tx.seal(&mut encoded, &meta).unwrap();
+        tx.seal(&mut encoded, &[5, 1, 0, 1, 127, 0, 0, 1, 236, 25])
+            .unwrap();
+        let expected = concat!(
+            "089600a0cb9b4e0db240d678b2fa27038c670e376cbe15f2a9ed871348378c5b3dfacfec0db26af28334f81c810bab94",
+            "d2d0851fcae5e68093db0da5b40b3dd1c17fbddb45a5b535df59"
+        );
+        assert_eq!(encoded, hex_decode(expected.as_bytes()).unwrap());
+
+        let nonce = hex_decode(b"4462795956454137a443560549ead9823e1f5a7730e0d6b9")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut rx = Direction { key, nonce };
+        let mut opened = hex_decode(b"ac90d5cff5bda3d99281a6d9b3d045069dad75187e1087037cc715e2ae2f77b606210583ee709816a784d2fbe98f827b").unwrap();
+        let mut data = hex_decode(b"a638ceec40ce7513f2381d726081b69cda70bab395f69a1017dd26c4ec70eb90fc23faf6e0e1be87249405f6ce4b3fdf").unwrap();
+        let mut body = hex_decode(b"3e4bfbeb7fed7fed4abe700b53e93178ac77b567e57566338d7b").unwrap();
+        rx.open(&mut opened).unwrap();
+        rx.open(&mut data).unwrap();
+        rx.open(&mut body).unwrap();
+        let minute = 1_798_088_872 / 60;
+        let header = Header::parse(&opened, 0x61052030, 0, minute).unwrap();
+        assert_eq!((header.kind, header.size, header.suffix), (OPENED, 0, 63));
+        let header = Header::parse(&data, 0x61052030, 1, minute).unwrap();
+        assert_eq!((header.kind, header.size, header.prefix), (RECEIVE, 10, 63));
+        assert_eq!(&body[..10], &[5, 0, 0, 1, 127, 0, 0, 1, 236, 31]);
+    }
+
+    fn direction() -> Direction {
+        Direction {
+            key: [9; 32],
+            nonce: [3; NONCE],
+        }
+    }
+
+    fn receiver() -> Receiver {
+        Receiver {
+            cipher: direction(),
+            id: 1,
+            seq: 1,
+            header: None,
+            buffer: Vec::new(),
+            filled: 0,
+            plain: 0..0,
+            close: None,
+            closing: false,
+            failed: false,
+        }
+    }
+
+    fn record() -> Vec<u8> {
+        let mut meta = [0; META];
+        meta[0] = RECEIVE;
+        meta[2..6].copy_from_slice(&((now().unwrap() / 60) as u32).to_be_bytes());
+        meta[9] = 1;
+        meta[13] = 1;
+        meta[21..25].copy_from_slice(&[2, 0, 3, 1]);
+        let mut out = vec![];
+        let mut cipher = direction();
+        cipher.seal(&mut out, &meta).unwrap();
+        out.extend_from_slice(&[6, 7]);
+        cipher.seal(&mut out, b"abc").unwrap();
+        out.push(8);
+        out
+    }
+
+    #[test]
+    fn rejects_modified_tags_and_truncation_without_releasing_plaintext() {
+        let packet = record();
+        for index in [0, 47, 50, 68] {
+            let mut bad = packet.clone();
+            bad[index] ^= 1;
+            let mut rx = receiver();
+            let mut buf = [0; 3];
+            assert_eq!(
+                rx.read(&mut &bad[..], &mut buf).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert!(rx.read(&mut &packet[..], &mut buf).is_err());
+            assert_eq!(buf, [0; 3]);
+        }
+        for cut in [0, 47, 48, 55, 69] {
+            assert_eq!(
+                receiver()
+                    .read(&mut &packet[..cut], &mut [0; 3])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[test]
+    fn resumes_across_timeouts_in_header_payload_and_padding() {
+        struct Partial<'a>(&'a [u8]);
+        impl Read for Partial<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                self.0.read(buf)
+            }
+        }
+        let packet = record();
+        let mut rx = receiver();
+        let mut data = [0; 3];
+        for part in [&packet[..7], &packet[7..53], &packet[53..69]] {
+            assert_eq!(
+                rx.read(&mut Partial(part), &mut data).unwrap_err().kind(),
+                ErrorKind::TimedOut
+            );
+        }
+        assert_eq!(rx.read(&mut &packet[69..], &mut data[..1]).unwrap(), 1);
+        assert_eq!(rx.read(&mut io::empty(), &mut data[1..]).unwrap(), 2);
+        assert_eq!(&data, b"abc");
+    }
+
+    #[test]
+    fn only_accepts_close_responses_after_local_close() {
+        let mut packet = vec![];
+        let mut tx = Sender {
+            cipher: direction(),
+            id: 1,
+            seq: 1,
+            closed: false,
+        };
+        tx.close(&mut packet, true).unwrap();
+        assert!(tx.write(&mut packet, b"late").is_err());
+        let mut buf = [0];
+        assert!(receiver().read(&mut &packet[..], &mut buf).is_err());
+        let mut rx = receiver();
+        rx.expect_close_response();
+        assert_eq!(rx.read(&mut &packet[..], &mut buf).unwrap(), 0);
+        assert_eq!(rx.read(&mut io::empty(), &mut buf).unwrap(), 0);
+        assert!(!rx.close_requested());
+    }
+
+    #[test]
+    fn writes_bounded_segments_and_never_reuses_a_partial_record() {
+        let mut tx = Sender {
+            cipher: direction(),
+            id: 1,
+            seq: 1,
+            closed: false,
+        };
+        let mut packet = vec![];
+        let data = vec![42; MAX_FRAGMENT + 1];
+        assert_eq!(tx.write(&mut packet, &data).unwrap(), MAX_FRAGMENT);
+        let mut rx = direction();
+        rx.open(&mut packet[..META + TAG]).unwrap();
+        assert_eq!(packet[0], SEND);
+        assert_eq!(&packet[22..24], &32768u16.to_be_bytes());
+        let end = packet.len() - packet[24] as usize;
+        rx.open(&mut packet[META + TAG..end]).unwrap();
+        assert_eq!(&packet[META + TAG..end - TAG], &data[..MAX_FRAGMENT]);
+        assert!(tx.write(&mut &mut [0; 12][..], b"x").is_err());
+        assert!(tx.write(&mut packet, b"x").is_err());
+    }
+
+    #[test]
+    fn binds_metadata_to_session_direction_time_sequence_and_limits() {
+        let mut meta = [0; META];
+        meta[0] = OPENED;
+        meta[9] = 42;
+        meta[15..17].copy_from_slice(&1024u16.to_be_bytes());
+        assert!(Header::parse(&meta, 42, 0, 0).is_ok());
+        meta[16] = 1;
+        assert!(Header::parse(&meta, 42, 0, 0).is_err());
+        meta[16] = 0;
+        meta[14] = 1;
+        assert!(Header::parse(&meta, 42, 0, 0).is_err());
+        meta[0] = RECEIVE;
+        meta[13] = 1;
+        meta[22..24].copy_from_slice(&32768u16.to_be_bytes());
+        assert!(Header::parse(&meta, 42, 1, 0).is_ok());
+        for (id, seq, minute) in [(43, 1, 0), (42, 2, 0), (42, 1, 5)] {
+            assert!(Header::parse(&meta, id, seq, minute).is_err());
+        }
+        meta[23] = 1;
+        assert!(Header::parse(&meta, 42, 1, 0).is_err());
+        meta[23] = 0;
+        meta[0] = SEND;
+        assert!(Header::parse(&meta, 42, 1, 0).is_err());
+    }
+}

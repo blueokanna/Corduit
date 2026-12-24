@@ -556,15 +556,6 @@ fn encrypted_tunnel_demultiplexes_concurrent_udp_and_tcp_half_close_in_both_fami
 }
 
 fn with_sing_box(run: impl FnOnce(Arc<WireguardOutbound>, UdpSocket, TcpListener)) {
-    use std::process::{Child, Command};
-    struct Peer(Child);
-    impl Drop for Peer {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let exe = std::fs::canonicalize(std::env::var_os("CORDUIT_SING_BOX").unwrap()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let addr = UdpSocket::bind("127.0.0.1:0")
         .unwrap()
@@ -587,7 +578,7 @@ fn with_sing_box(run: impl FnOnce(Arc<WireguardOutbound>, UdpSocket, TcpListener
     let proxy = Arc::new(WireguardOutbound::new(cfg).unwrap());
     let settings = format!(
         r#"{{
-        "log":{{"level":"warn"}},
+        "log":{{"level":"info","output":"peer.log"}},
         "endpoints":[{{"type":"wireguard","tag":"wg","system":false,"listen_port":{},
           "address":["10.73.0.1/32"],"private_key":"{}","peers":[{{"public_key":"{}",
           "pre_shared_key":"{psk}","allowed_ips":["10.73.0.2/32"]}}]}}],
@@ -599,19 +590,7 @@ fn with_sing_box(run: impl FnOnce(Arc<WireguardOutbound>, UdpSocket, TcpListener
         encode(&secret),
         encode(&identity)
     );
-    std::fs::write(dir.path().join("config.json"), settings).unwrap();
-    let mut peer = Peer(
-        Command::new(exe)
-            .args(["run", "-c", "config.json"])
-            .current_dir(dir.path())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while UdpSocket::bind(SocketAddr::from(([0; 4], addr.port()))).is_ok() {
-        assert!(peer.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(25));
-    }
+    let _peer = super::super::test_peer::launch(dir.path(), settings);
     proxy.connect().unwrap();
     run(proxy.clone(), echo, http);
     proxy.disconnect().unwrap();

@@ -20,6 +20,8 @@ pub struct CorduitConfig {
 
     /// Routing rules
     pub rules: Vec<RuleConfig>,
+    #[njson(default, alias = "sub-rules", with = "crate::common::json_map")]
+    pub sub_rules: std::collections::HashMap<String, Vec<RuleConfig>>,
 }
 
 /// General configuration for FFI
@@ -55,6 +57,24 @@ pub struct DnsConfig {
     /// Resolvers used only to resolve a resolver's own hostname.
     #[njson(default)]
     pub default_nameserver: Vec<String>,
+    #[njson(default, alias = "proxy-server-nameserver")]
+    pub proxy_server_nameserver: Vec<String>,
+    #[njson(
+        default,
+        alias = "proxy-server-nameserver-policy",
+        with = "crate::common::json_map"
+    )]
+    pub proxy_server_nameserver_policy: std::collections::HashMap<String, Vec<String>>,
+    #[njson(
+        default,
+        alias = "proxy-server-hosts",
+        with = "crate::common::json_map"
+    )]
+    pub proxy_server_hosts: std::collections::HashMap<String, String>,
+    #[njson(default, alias = "direct-nameserver")]
+    pub direct_nameserver: Vec<String>,
+    #[njson(default, alias = "direct-nameserver-follow-policy")]
+    pub direct_nameserver_follow_policy: bool,
     /// When an answer is suspect enough to re-resolve through `fallback`.
     #[njson(default)]
     pub fallback_filter: Option<DnsFallbackFilterDto>,
@@ -346,6 +366,8 @@ pub struct ConnectionDto {
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct ProxyInfoDto {
     pub tag: String,
+    #[njson(default)]
+    pub icon: Option<String>,
     pub protocol_type: String,
     pub server: Option<String>,
     pub port: Option<u16>,
@@ -357,6 +379,8 @@ pub struct ProxyInfoDto {
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct ProxyGroupDto {
     pub tag: String,
+    #[njson(default)]
+    pub icon: Option<String>,
     pub group_type: String,
     pub proxies: Vec<String>,
     pub selected: String,
@@ -393,6 +417,14 @@ pub struct DnsConfigDto {
     #[njson(default)]
     pub default_nameserver: Vec<String>,
     #[njson(default)]
+    pub proxy_server_nameserver: Vec<String>,
+    #[njson(default, with = "crate::common::json_map")]
+    pub proxy_server_nameserver_policy: std::collections::HashMap<String, Vec<String>>,
+    #[njson(default)]
+    pub direct_nameserver: Vec<String>,
+    #[njson(default)]
+    pub direct_nameserver_follow_policy: bool,
+    #[njson(default)]
     pub fallback_filter: DnsFallbackFilterDto,
     #[njson(default)]
     pub fake_ip_range: String,
@@ -404,6 +436,8 @@ pub struct DnsConfigDto {
     /// exported: a UI only needs the count, and a hosts file can be large.
     #[njson(default)]
     pub host_count: usize,
+    #[njson(default)]
+    pub proxy_server_host_count: usize,
     #[njson(default)]
     pub use_hosts: bool,
     #[njson(default)]
@@ -503,6 +537,7 @@ impl ProxyInfoDto {
     ) -> Self {
         Self {
             tag,
+            icon: None,
             protocol_type,
             server,
             port,
@@ -529,6 +564,7 @@ impl ProxyGroupDto {
     pub fn new(tag: String, group_type: String, proxies: Vec<String>, selected: String) -> Self {
         Self {
             tag,
+            icon: None,
             group_type,
             proxies,
             selected,
@@ -589,22 +625,7 @@ impl DnsConfigDto {
             enhanced_mode,
             nameservers,
             fallback,
-            nameserver_policy: std::collections::HashMap::new(),
-            default_nameserver: Vec::new(),
-            fallback_filter: DnsFallbackFilterDto::default(),
-            fake_ip_range: "198.18.0.1/16".to_string(),
-            fake_ip_filter: Vec::new(),
-            fake_ip_ttl: 10,
-            host_count: 0,
-            use_hosts: true,
-            cache_size: 4096,
-            query_budget_ms: default_query_budget_ms(),
-            max_ttl_cap: default_max_ttl_cap(),
-            negative_ttl_cap: default_negative_ttl_cap(),
-            stale_window_secs: default_stale_window_secs(),
-            dnssec: false,
-            dnssec_trust_anchors: None,
-            persist: None,
+            ..Self::default()
         }
     }
 }
@@ -619,11 +640,16 @@ impl Default for DnsConfigDto {
             fallback: Vec::new(),
             nameserver_policy: std::collections::HashMap::new(),
             default_nameserver: Vec::new(),
+            proxy_server_nameserver: Vec::new(),
+            proxy_server_nameserver_policy: Default::default(),
+            direct_nameserver: Vec::new(),
+            direct_nameserver_follow_policy: false,
             fallback_filter: DnsFallbackFilterDto::default(),
             fake_ip_range: "198.18.0.1/16".to_string(),
             fake_ip_filter: Vec::new(),
             fake_ip_ttl: 10,
             host_count: 0,
+            proxy_server_host_count: 0,
             use_hosts: true,
             cache_size: 4096,
             query_budget_ms: default_query_budget_ms(),
@@ -666,6 +692,7 @@ impl ProxyInfoDto {
     pub fn from_outbound_config(config: &crate::engine::OutboundConfig) -> Self {
         Self {
             tag: config.tag.clone(),
+            icon: config.icon().map(str::to_owned),
             protocol_type: config.outbound_type.as_str().to_string(),
             server: config.server.clone(),
             port: config.port,
@@ -683,21 +710,21 @@ impl ProxyGroupDto {
             return None;
         }
 
-        let proxies: Vec<String> = config
-            .options
-            .get("proxies")
-            .and_then(|v| v.as_array())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let selected = proxies.first().cloned().unwrap_or_default();
+        let key = if config.options.contains_key("outbounds") {
+            "outbounds"
+        } else {
+            "proxies"
+        };
+        let proxies = config.group_list(key).ok()?;
+        let selected = if config.outbound_type == crate::engine::OutboundType::Relay {
+            String::new()
+        } else {
+            proxies.first().cloned().unwrap_or_default()
+        };
 
         Some(Self {
             tag: config.tag.clone(),
+            icon: config.icon().map(str::to_owned),
             group_type: config.outbound_type.as_str().to_string(),
             proxies,
             selected,
@@ -730,6 +757,10 @@ impl DnsConfigDto {
             fallback: config.fallback.clone(),
             nameserver_policy: config.nameserver_policy.clone(),
             default_nameserver: config.default_nameserver.clone(),
+            proxy_server_nameserver: config.proxy_server_nameserver.clone(),
+            proxy_server_nameserver_policy: config.proxy_server_nameserver_policy.clone(),
+            direct_nameserver: config.direct_nameserver.clone(),
+            direct_nameserver_follow_policy: config.direct_nameserver_follow_policy,
             fallback_filter: DnsFallbackFilterDto {
                 geoip: Some(config.fallback_filter.geoip),
                 geoip_code: Some(config.fallback_filter.geoip_code.clone()),
@@ -740,6 +771,7 @@ impl DnsConfigDto {
             fake_ip_filter: config.fake_ip_filter.clone(),
             fake_ip_ttl: config.fake_ip_ttl,
             host_count: config.hosts.len(),
+            proxy_server_host_count: config.proxy_server_hosts.len(),
             use_hosts: config.use_hosts,
             cache_size: config.cache_size,
             query_budget_ms: config.query_budget_ms,

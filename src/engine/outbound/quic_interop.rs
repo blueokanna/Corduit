@@ -15,19 +15,60 @@ impl Drop for Server {
 
 const UUID: &str = "f8a3a191-6215-459d-9220-670f062f39a0";
 fn start(kind: OutboundType) -> (Server, OutboundConfig) {
-    let dir = tempfile::tempdir().unwrap();
+    start_with(kind, false, false)
+}
+
+fn start_with(kind: OutboundType, tuic_v4: bool, disable_udp: bool) -> (Server, OutboundConfig) {
+    launch(kind, tuic_v4, disable_udp, false)
+}
+
+fn launch(
+    kind: OutboundType,
+    tuic_v4: bool,
+    disable_udp: bool,
+    sing_box: bool,
+) -> (Server, OutboundConfig) {
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
     super::test_tls::write_fixture(dir.path());
     let addr = UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
     let (env, args, settings) = match kind {
+        OutboundType::Hysteria | OutboundType::Hysteria2 | OutboundType::Tuic if sing_box => {
+            let (inbound, alpn) = if kind == OutboundType::Hysteria {
+                (r#""type":"hysteria","up_mbps":100,"down_mbps":100,"users":[{"auth_str":"local-test"}]"#.to_string(), "hysteria")
+            } else if kind == OutboundType::Hysteria2 {
+                (
+                    r#""type":"hysteria2","users":[{"password":"local-test"}]"#.to_owned(),
+                    "h3",
+                )
+            } else {
+                (
+                    format!(
+                        r#""type":"tuic","users":[{{"uuid":"{UUID}","password":"local-test"}}]"#
+                    ),
+                    "h3",
+                )
+            };
+            let port = addr.port();
+            let config = format!(
+                r#"{{
+                "log":{{"level":"info","output":"peer.log"}},
+                "inbounds":[{{{inbound},"listen":"127.0.0.1","listen_port":{port},
+                "tls":{{"enabled":true,"alpn":["{alpn}"],"certificate_path":"cert.pem","key_path":"key.pem"}}}}],
+                "outbounds":[{{"type":"direct","tag":"origin"}}],
+                "route":{{"rules":[{{"ip_cidr":"127.0.0.1/32","action":"route","outbound":"origin"}},{{"action":"reject"}}]}}
+            }}"#
+            );
+            ("CORDUIT_SING_BOX", vec!["run"], config)
+        }
         OutboundType::Masque => ("CORDUIT_MASQUE_GO", vec![], String::new()),
         OutboundType::Hysteria => (
             "CORDUIT_HYSTERIA_V1",
             vec!["server", "--no-check"],
             format!(
-                r#"{{"listen":"{addr}","cert":"cert.pem","key":"key.pem","alpn":"hysteria","auth":{{"mode":"passwords","config":["local-test"]}}}}"#
+                r#"{{"listen":"{addr}","cert":"cert.pem","key":"key.pem","alpn":"hysteria","disable_udp":{disable_udp},"auth":{{"mode":"passwords","config":["local-test"]}}}}"#
             ),
         ),
         OutboundType::Hysteria2 => (
@@ -35,6 +76,14 @@ fn start(kind: OutboundType) -> (Server, OutboundConfig) {
             vec!["server", "--disable-update-check"],
             format!(
                 r#"{{"listen":"{addr}","tls":{{"cert":"cert.pem","key":"key.pem"}},"auth":{{"type":"password","password":"local-test"}}}}"#
+            ),
+        ),
+        OutboundType::Tuic if tuic_v4 => (
+            "CORDUIT_TUIC_V4",
+            vec![],
+            format!(
+                r#"{{"ip":"127.0.0.1","port":{},"token":["local-test"],"certificate":"cert.pem","private_key":"key.pem","alpn":["h3"],"max_udp_relay_packet_size":4096}}"#,
+                addr.port()
             ),
         ),
         OutboundType::Tuic => (
@@ -69,23 +118,30 @@ fn start(kind: OutboundType) -> (Server, OutboundConfig) {
     }
     let mut server = Server(command.current_dir(dir.path()).spawn().unwrap(), dir);
     let start = Instant::now();
-    loop {
-        assert!(
-            server.0.try_wait().unwrap().is_none(),
-            "{env} exited before binding in {:?}",
-            server.1.path()
-        );
-        if UdpSocket::bind(addr).is_err() {
-            break;
+    if sing_box {
+        super::test_peer::wait_ready(&mut server.0, server.1.path());
+    } else {
+        while UdpSocket::bind(addr).is_ok() {
+            assert!(
+                server.0.try_wait().unwrap().is_none(),
+                "{env} exited before binding {addr}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{env} startup timed out"
+            );
+            std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(start.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(25));
     }
     let mut options = std::collections::HashMap::new();
     for (key, value) in [("password", "local-test"), ("sni", "localhost")] {
         options.insert(key.to_string(), nextjson::Value::String(value.into()));
     }
-    if kind == OutboundType::Tuic {
+    if tuic_v4 {
+        options.remove("password");
+        options.insert("token".into(), nextjson::Value::from("local-test"));
+        options.insert("version".into(), nextjson::Value::from(4));
+    } else if kind == OutboundType::Tuic {
         options.insert("uuid".into(), nextjson::Value::String(UUID.into()));
     }
     if kind == OutboundType::Masque {
@@ -224,11 +280,15 @@ mod tcp {
         let dest = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/probe?q=1", dest.local_addr().unwrap());
         let budget = Duration::from_secs(10);
-        let err = proxy
-            .test_http_latency(&url, budget)
-            .unwrap_err()
-            .to_string();
-        assert!(err.to_lowercase().contains("certificate"), "{err}");
+        let err = proxy.test_http_latency(&url, budget).unwrap_err();
+        assert!(
+            matches!(err, crate::engine::error::Error::Tls { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string().to_lowercase().contains("certificate"),
+            "{err}"
+        );
     }
 
     fn rejects_password(proxy: &dyn OutboundProxy) {
@@ -240,6 +300,7 @@ mod tcp {
             .unwrap_err()
             .to_string()
             .to_lowercase();
+        assert!(!error.contains("incorrect-test-password"));
         assert!(
             error.contains("reject") || error.contains("closed") || error.contains("reset"),
             "{error}"
@@ -253,14 +314,81 @@ mod tcp {
 
     fn wrong_password(cfg: &OutboundConfig) -> OutboundConfig {
         let mut bad = cfg.clone();
+        let key = if cfg.options.contains_key("token") {
+            "token"
+        } else {
+            "password"
+        };
         bad.options.insert(
-            "password".into(),
+            key.into(),
             nextjson::Value::String("incorrect-test-password".into()),
         );
         bad
     }
 
-    fn verified(proxy: &dyn OutboundProxy, udp: bool, extra_packets: usize) {
+    const IPV4_ORIGIN: &str = "127.0.0.1:0";
+
+    fn verify_chain_entry(proxy: std::sync::Arc<dyn OutboundProxy>) {
+        use super::super::{ProxyRegistry, build_outbound_proxy, chain};
+        let exit = TcpListener::bind(IPV4_ORIGIN).unwrap();
+        exit.set_nonblocking(true).unwrap();
+        let node = OutboundConfig {
+            tag: "exit".into(),
+            outbound_type: OutboundType::Http,
+            server: Some("127.0.0.1".into()),
+            port: Some(exit.local_addr().unwrap().port()),
+            options: Default::default(),
+        };
+        let registry = ProxyRegistry::default();
+        let members = [proxy.tag().to_owned(), node.tag.clone()];
+        registry.write().insert(members[0].clone(), proxy.clone());
+        registry.write().insert(
+            members[1].clone(),
+            build_outbound_proxy(&node).unwrap().unwrap(),
+        );
+        let budget = Duration::from_secs(10);
+        let worker = std::thread::spawn(move || {
+            let end = Instant::now() + budget;
+            let mut io = loop {
+                match exit.accept() {
+                    Ok((io, _)) => break io,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("missing chained CONNECT: {e}"),
+                }
+            };
+            io.set_nonblocking(false).unwrap();
+            io.set_read_timeout(Some(budget)).unwrap();
+            let expected = b"CONNECT final.invalid:443 HTTP/1.1\r\nHost: final.invalid:443\r\nProxy-Connection: keep-alive\r\n\r\n";
+            let mut request = vec![0; expected.len()];
+            io.read_exact(&mut request).unwrap();
+            assert_eq!(request, expected);
+            io.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello").unwrap();
+            let mut data = [0; 4];
+            io.read_exact(&mut data).unwrap();
+            assert_eq!(&data, b"ping");
+        });
+        let target = TargetAddr::Domain("final.invalid".into(), 443);
+        let mut stream = chain::open(&registry, &members, &target, budget).unwrap();
+        stream.set_read_timeout(Some(budget)).unwrap();
+        let mut greeting = [0; 5];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(&greeting, b"hello");
+        stream.write_all(b"ping").unwrap();
+        stream.flush().unwrap();
+        worker.join().unwrap();
+        proxy.disconnect().unwrap();
+    }
+
+    fn verified(
+        proxy: &dyn OutboundProxy,
+        udp_origin: &str,
+        large_udp: bool,
+        extra_packets: usize,
+    ) {
         let dest = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/probe?q=1", dest.local_addr().unwrap());
         dest.set_nonblocking(true).unwrap();
@@ -308,26 +436,114 @@ mod tcp {
             .to_string();
         assert!(err.contains("503"), "{err}");
         worker.join().unwrap();
-        assert_eq!(proxy.supports_udp(), udp);
-        if udp {
-            let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(proxy.supports_udp());
+        let sizes = [17, if large_udp { 2400 } else { 900 }];
+        {
+            let echo = UdpSocket::bind(udp_origin).unwrap();
             echo.set_read_timeout(Some(budget)).unwrap();
             let target = TargetAddr::Ip(echo.local_addr().unwrap());
             let worker = std::thread::spawn(move || {
                 let mut buf = [0; 4096];
-                for len in [17, 2400].into_iter().chain(1..=extra_packets) {
+                for len in sizes.into_iter().chain(1..=extra_packets) {
                     let (n, addr) = echo.recv_from(&mut buf).unwrap();
                     assert_eq!(n, len);
                     echo.send_to(&buf[..n], addr).unwrap();
                 }
             });
-            for len in [17, 2400].into_iter().chain(1..=extra_packets) {
+            for len in sizes.into_iter().chain(1..=extra_packets) {
                 let payload: Vec<_> = (0..len).map(|i| i as u8).collect();
                 assert_eq!(proxy.relay_udp_packet(&target, &payload).unwrap(), payload);
             }
             worker.join().unwrap();
         }
         proxy.disconnect().unwrap();
+    }
+
+    fn multiple_replies(proxy: &dyn OutboundProxy, udp_origin: &str) {
+        let echo = UdpSocket::bind(udp_origin).unwrap();
+        let target = TargetAddr::Ip(echo.local_addr().unwrap());
+        let budget = Duration::from_secs(5);
+        echo.set_read_timeout(Some(budget)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = super::super::UdpReplySink::new(move |from, data| {
+            tx.send((from.clone(), data.to_vec())).unwrap()
+        });
+        let mut previous = None;
+        for request in [b"first".as_slice(), b"next"] {
+            proxy.udp_submit(&target, request, &sink).unwrap();
+            let mut buf = [0; 16];
+            let (n, addr) = echo.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], request);
+            assert_eq!(previous.get_or_insert(addr), &addr);
+            for response in [b"one".as_slice(), b"two"] {
+                echo.send_to(response, addr).unwrap();
+                assert_eq!(
+                    rx.recv_timeout(budget).unwrap(),
+                    (target.clone(), response.to_vec())
+                );
+            }
+        }
+    }
+
+    // The pinned peer suite runs serially. Exercise the same process-wide
+    // notification the host sends when a TUN binding changes.
+    #[cfg(feature = "hysteria2")]
+    fn change_network(proxy: &dyn OutboundProxy) {
+        use courierust::courierust_net::outbound::network_changed;
+        let echo = UdpSocket::bind(IPV4_ORIGIN).unwrap();
+        let target = TargetAddr::Ip(echo.local_addr().unwrap());
+        let timeout = Duration::from_secs(5);
+        echo.set_read_timeout(Some(timeout)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = super::super::UdpReplySink::new(move |_, data| tx.send(data.to_vec()).unwrap());
+        let mut bytes = [0; 32];
+        proxy.udp_submit(&target, b"old", &sink).unwrap();
+        let (n, old) = echo.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..n], b"old");
+        std::thread::scope(|scope| {
+            let (done, result) = std::sync::mpsc::channel();
+            let target = &target;
+            scope.spawn(move || {
+                done.send(proxy.relay_udp_packet(target, b"waiting"))
+                    .unwrap()
+            });
+            let (n, waiting) = echo.recv_from(&mut bytes).unwrap();
+            assert_eq!(&bytes[..n], b"waiting");
+            network_changed();
+            echo.send_to(b"late", waiting).unwrap();
+            echo.send_to(b"old mapping", old).unwrap();
+            assert!(result.recv_timeout(timeout).unwrap().is_err());
+        });
+        assert!(proxy.supports_udp());
+        proxy.udp_submit(&target, b"new", &sink).unwrap();
+        let (n, fresh) = echo.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..n], b"new");
+        echo.send_to(b"current", fresh).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), b"current");
+    }
+
+    #[cfg(feature = "hysteria")]
+    #[test]
+    #[ignore = "requires CORDUIT_SING_BOX with Hysteria v1"]
+    fn sing_box_hysteria_v1_tcp_and_udp() {
+        let (_server, cfg) = launch(OutboundType::Hysteria, false, false, true);
+        let mut bad = super::super::HysteriaOutbound::new(wrong_password(&cfg)).unwrap();
+        bad.fixture_root = Some(CERT);
+        rejects_password(&bad);
+        let mut proxy = super::super::HysteriaOutbound::new(cfg).unwrap();
+        rejects_untrusted_certificate(&proxy);
+        proxy.fixture_root = Some(CERT);
+        multiple_replies(&proxy, IPV4_ORIGIN);
+        verified(&proxy, IPV4_ORIGIN, true, 0);
+        verify_chain_entry(std::sync::Arc::new(proxy));
+    }
+
+    #[cfg(feature = "tuic")]
+    #[test]
+    #[ignore = "requires CORDUIT_SING_BOX with TUIC v5"]
+    fn sing_box_tuic_v5_tcp_and_udp() {
+        let (_server, cfg) = launch(OutboundType::Tuic, false, false, true);
+        check_tuic(cfg, false);
     }
 
     #[cfg(feature = "hysteria")]
@@ -341,14 +557,53 @@ mod tcp {
         let mut proxy = super::super::HysteriaOutbound::new(cfg).unwrap();
         rejects_untrusted_certificate(&proxy);
         proxy.fixture_root = Some(CERT);
-        verified(&proxy, false, 0);
+        multiple_replies(&proxy, IPV4_ORIGIN);
+        verified(&proxy, IPV4_ORIGIN, true, 0);
+    }
+
+    #[cfg(feature = "hysteria")]
+    #[test]
+    #[ignore = "set CORDUIT_HYSTERIA_V1 to Hysteria v1.3.5"]
+    fn reference_server_v1_rejects_disabled_udp() {
+        let (_server, cfg) = start_with(OutboundType::Hysteria, false, true);
+        let mut proxy = super::super::HysteriaOutbound::new(cfg).unwrap();
+        proxy.fixture_root = Some(CERT);
+        let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = TargetAddr::Ip(echo.local_addr().unwrap());
+        let sink = super::super::UdpReplySink::new(|_, _| panic!("UDP was refused"));
+        let error = proxy
+            .udp_submit(&target, b"denied", &sink)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("rejected UDP") || error.contains("did not negotiate"),
+            "{error}"
+        );
+        echo.set_nonblocking(true).unwrap();
+        assert_eq!(
+            echo.recv(&mut [0; 8]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[cfg(feature = "hysteria2")]
     #[test]
     #[ignore = "set CORDUIT_HYSTERIA_V2 to Hysteria v2"]
     fn reference_server_v2_roundtrip() {
-        let (_server, mut cfg) = start(OutboundType::Hysteria2);
+        let (_server, cfg) = start(OutboundType::Hysteria2);
+        check_hysteria2(cfg);
+    }
+
+    #[cfg(feature = "hysteria2")]
+    #[test]
+    #[ignore = "requires CORDUIT_SING_BOX with Hysteria2"]
+    fn sing_box_hysteria_v2_tcp_and_udp() {
+        let (_server, cfg) = launch(OutboundType::Hysteria2, false, false, true);
+        check_hysteria2(cfg);
+    }
+
+    #[cfg(feature = "hysteria2")]
+    fn check_hysteria2(mut cfg: OutboundConfig) {
         cfg.options.insert("up".into(), nextjson::Value::from(1));
         let mut bad = super::super::Hysteria2Outbound::new(wrong_password(&cfg)).unwrap();
         bad.fixture_root = Some(CERT);
@@ -356,14 +611,34 @@ mod tcp {
         let mut proxy = super::super::Hysteria2Outbound::new(cfg).unwrap();
         rejects_untrusted_certificate(&proxy);
         proxy.fixture_root = Some(CERT);
-        verified(&proxy, true, 0);
+        multiple_replies(&proxy, IPV4_ORIGIN);
+        change_network(&proxy);
+        verified(&proxy, IPV4_ORIGIN, true, 0);
+        verify_chain_entry(std::sync::Arc::new(proxy));
     }
 
     #[cfg(feature = "tuic")]
     #[test]
     #[ignore = "set CORDUIT_TUIC_V5 to tuic-server 1.0.0"]
     fn reference_server_tuic_roundtrip() {
-        let (_server, mut cfg) = start(OutboundType::Tuic);
+        tuic_roundtrip(false);
+    }
+
+    #[cfg(feature = "tuic")]
+    #[test]
+    #[ignore = "set CORDUIT_TUIC_V4 to tuic-server 0.8.5"]
+    fn reference_server_tuic_v4_roundtrip() {
+        tuic_roundtrip(true);
+    }
+
+    #[cfg(feature = "tuic")]
+    fn tuic_roundtrip(v4: bool) {
+        let (_server, cfg) = start_with(OutboundType::Tuic, v4, false);
+        check_tuic(cfg, v4);
+    }
+
+    #[cfg(feature = "tuic")]
+    fn check_tuic(mut cfg: OutboundConfig, v4: bool) {
         let mut bad = super::super::TuicOutbound::new(wrong_password(&cfg)).unwrap();
         bad.fixture_root = Some(CERT);
         rejects_password(&bad);
@@ -375,7 +650,21 @@ mod tcp {
             let mut proxy = super::super::TuicOutbound::new(cfg.clone()).unwrap();
             rejects_untrusted_certificate(&proxy);
             proxy.fixture_root = Some(CERT);
-            verified(&proxy, true, if mode == "quic" { 105 } else { 0 });
+            // tuic-server 0.8.5 opens an IPv6 socket for all UDP destinations.
+            // Winsock rejects IPv4 send_to on that socket with WSAEFAULT.
+            let origin = if v4 && cfg!(windows) {
+                "[::1]:0"
+            } else {
+                IPV4_ORIGIN
+            };
+            multiple_replies(&proxy, origin);
+            verified(
+                &proxy,
+                origin,
+                !v4 || mode == "quic",
+                if mode == "quic" { 105 } else { 0 },
+            );
+            verify_chain_entry(std::sync::Arc::new(proxy));
         }
     }
 }

@@ -1,9 +1,9 @@
 //! Outbound proxies and the shared outbound manager.
 //!
-//! The [`OutboundProxy`] trait is the synchronous contract every outbound
-//! protocol implements: `relay_tcp` accepts a client
-//! [`crate::common::stream::BoxStream`] and a target, establishes
-//! the upstream connection, and returns once the relay finishes.
+//! Stream outbounds expose a [`TcpDialer`] that negotiates the upstream
+//! without access to the client. The [`OutboundProxy`] relay adapters then
+//! forward application bytes once, with cancellation and traffic accounting.
+//! Protocols with specialized flow control can still own their relay.
 //!
 //! The public relay methods block until completion. Inbound handlers can
 //! transfer a DIRECT tunnel and its admission permit to a shared TCP worker.
@@ -13,8 +13,10 @@
 //! not compiled and `build_outbound_proxy` rejects any config naming it, so a
 //! disabled protocol can never fall back to a direct connection.
 
+use crate::common::socket::DialContext;
 use crate::common::stream::BoxStream;
 use crate::engine::config::{Config, OutboundConfig, OutboundType};
+use crate::engine::connection_tracker::{ConnectionTracker, TrackedConnection, global_tracker};
 use crate::engine::error::{Error, Result};
 use crate::engine::proxy_provider::{
     ProviderNamespace, ProviderSnapshot, ProxyProviderConfig, ProxyProviderManager,
@@ -25,10 +27,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-mod chain;
+mod anytls;
 mod direct;
 #[cfg(feature = "easytier")]
 mod easytier;
+mod gost;
 mod group;
 #[cfg(feature = "quic")]
 mod h3;
@@ -43,12 +46,21 @@ mod ikev2;
 mod ip_stack;
 mod masque;
 mod metered;
+mod mieru;
 mod naive;
+#[cfg(feature = "ip-tunnel")]
+mod openvpn;
+mod packet_encoding;
+mod provider_groups;
 #[cfg(all(test, feature = "quic"))]
 mod quic_interop;
-#[cfg(any(feature = "hysteria2", feature = "tuic"))]
+#[cfg(any(feature = "hysteria", feature = "hysteria2", feature = "tuic"))]
 mod quic_relay;
 mod reject;
+#[cfg(test)]
+mod service_tests;
+#[cfg(feature = "quic")]
+mod shadowquic;
 mod shadowsocks;
 #[cfg(feature = "shadowtls")]
 mod shadowtls;
@@ -56,34 +68,50 @@ mod sip003;
 mod snell;
 mod socks4;
 mod socks5;
+mod ssh;
 mod ssr;
 #[cfg(feature = "sstp")]
 mod sstp;
+mod stream_udp;
 #[cfg(feature = "tailscale")]
 mod tailscale;
+mod tcp;
 mod transport;
 mod trojan;
 #[cfg(feature = "tuic")]
 mod tuic;
 mod udp_sessions;
+mod uot;
 mod v2ray_mux;
 mod vless;
 mod vmess;
 #[cfg(feature = "wireguard")]
 mod wireguard;
 
-pub use chain::TcpHop;
-pub(crate) use chain::validate_chains;
+use super::config::chain_options::validate_chains;
+pub use anytls::AnyTlsOutbound;
 pub use direct::DirectOutbound;
-pub use direct::relay_bidirectional_with_connection;
-pub(crate) use direct::relay_inbound;
 #[cfg(feature = "easytier")]
 pub use easytier::EasytierOutbound;
+pub use gost::GostRelayOutbound;
+pub(super) use group::UdpEligibility;
+#[cfg(test)]
+use group::chain;
 pub use group::{GroupOutbound, GroupStrategy};
 pub use http::HttpOutbound;
 #[cfg(feature = "ip-tunnel")]
 pub use masque::ConnectIpOutbound;
 pub use masque::MasqueOutbound;
+pub use mieru::MieruOutbound;
+#[cfg(feature = "ip-tunnel")]
+pub use openvpn::OpenVpnOutbound;
+#[cfg(feature = "quic")]
+pub use shadowquic::ShadowQuicOutbound;
+pub use ssh::SshOutbound;
+pub(crate) use tcp::relay_inbound;
+pub use tcp::{RelayEntry, StreamHandshake, TcpDialer, relay_bidirectional_with_connection};
+#[cfg(test)]
+pub(super) mod test_peer;
 #[cfg(test)]
 mod test_tls {
     use courierust::courierust_tls::{Identity, ServerConfig, TlsAcceptor, TlsVersion};
@@ -133,7 +161,7 @@ pub use shadowsocks::ShadowsocksOutbound;
 pub use shadowtls::ShadowTlsOutbound;
 pub use snell::SnellOutbound;
 pub use socks4::Socks4Outbound;
-pub use socks5::Socks5Outbound;
+pub use socks5::{Socks5Failure, Socks5Outbound};
 pub use ssr::SsrOutbound;
 #[cfg(feature = "sstp")]
 pub use sstp::SstpOutbound;
@@ -147,85 +175,59 @@ pub use vmess::VmessOutbound;
 #[cfg(feature = "wireguard")]
 pub use wireguard::WireguardOutbound;
 
-static GLOBAL_SELECTOR_SELECTIONS: OnceLock<ParkingRwLock<HashMap<String, String>>> =
-    OnceLock::new();
+/// Entry transports and handshakes available on an established TCP stream.
+#[non_exhaustive]
+pub enum TcpHop<'a> {
+    Entry(&'a dyn RelayEntry),
+    Stream(&'a dyn StreamHandshake),
+    Http(&'a HttpOutbound, bool),
+    Socks5(&'a Socks5Outbound),
+    Socks4a(&'a Socks4Outbound),
+    Shadowsocks(&'a ShadowsocksOutbound),
+    Naive(&'a NaiveOutbound),
+    #[cfg(feature = "ip-tunnel")]
+    ConnectIp(&'a ConnectIpOutbound),
+    #[cfg(feature = "wireguard")]
+    Wireguard(&'a WireguardOutbound),
+    #[cfg(feature = "ikev2")]
+    Ikev2(&'a Ikev2Outbound),
+}
+
+// Keep the public protocol variants compatible with existing OutboundProxy implementations.
+impl<'a> TcpHop<'a> {
+    fn handshake(self) -> tcp::RelayHandshake<'a> {
+        use tcp::RelayHandshake::{Entry, Socket, Stream};
+        match self {
+            Self::Entry(hop) => Entry(hop),
+            Self::Stream(hop) => Stream(hop),
+            Self::Http(hop, true) => Socket(hop),
+            Self::Http(hop, false) => Stream(hop),
+            Self::Socks5(hop) => Stream(hop),
+            Self::Socks4a(hop) => Stream(hop),
+            Self::Shadowsocks(hop) => Stream(hop),
+            Self::Naive(hop) => Socket(hop),
+            #[cfg(feature = "ip-tunnel")]
+            Self::ConnectIp(hop) => Entry(hop),
+            #[cfg(feature = "wireguard")]
+            Self::Wireguard(hop) => Entry(hop),
+            #[cfg(feature = "ikev2")]
+            Self::Ikev2(hop) => Entry(hop),
+        }
+    }
+}
+
+type SelectorSelections = Arc<ParkingRwLock<HashMap<String, String>>>;
+
+fn global_selections() -> &'static SelectorSelections {
+    static SELECTIONS: OnceLock<SelectorSelections> = OnceLock::new();
+    SELECTIONS.get_or_init(Default::default)
+}
 
 pub fn get_global_selector_selections() -> &'static ParkingRwLock<HashMap<String, String>> {
-    GLOBAL_SELECTOR_SELECTIONS.get_or_init(|| ParkingRwLock::new(HashMap::new()))
+    global_selections()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TargetAddr {
-    Domain(String, u16),
-    Ip(std::net::SocketAddr),
-}
-
-impl std::fmt::Display for TargetAddr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TargetAddr::Domain(domain, port) => write!(f, "{}:{}", domain, port),
-            TargetAddr::Ip(addr) => write!(f, "{}", addr),
-        }
-    }
-}
-
-impl TargetAddr {
-    pub fn new_domain(domain: String, port: u16) -> Self {
-        TargetAddr::Domain(domain, port)
-    }
-
-    pub fn new_ip(addr: std::net::SocketAddr) -> Self {
-        TargetAddr::Ip(addr)
-    }
-
-    pub fn port(&self) -> u16 {
-        match self {
-            TargetAddr::Domain(_, port) => *port,
-            TargetAddr::Ip(addr) => addr.port(),
-        }
-    }
-
-    pub fn host(&self) -> String {
-        match self {
-            TargetAddr::Domain(domain, _) => domain.clone(),
-            TargetAddr::Ip(addr) => addr.ip().to_string(),
-        }
-    }
-}
-
-impl From<TargetAddr> for crate::protocol::Address {
-    fn from(target: TargetAddr) -> Self {
-        match target {
-            TargetAddr::Domain(domain, port) => crate::protocol::Address::Domain(domain, port),
-            TargetAddr::Ip(addr) => crate::protocol::Address::from_socket_addr(addr),
-        }
-    }
-}
-
-impl From<&TargetAddr> for crate::protocol::Address {
-    fn from(target: &TargetAddr) -> Self {
-        match target {
-            TargetAddr::Domain(domain, port) => {
-                crate::protocol::Address::Domain(domain.clone(), *port)
-            }
-            TargetAddr::Ip(addr) => crate::protocol::Address::from_socket_addr(*addr),
-        }
-    }
-}
-
-impl From<crate::protocol::Address> for TargetAddr {
-    fn from(addr: crate::protocol::Address) -> Self {
-        match addr {
-            crate::protocol::Address::Domain(domain, port) => TargetAddr::Domain(domain, port),
-            crate::protocol::Address::Ipv4(ip, port) => TargetAddr::Ip(std::net::SocketAddr::V4(
-                std::net::SocketAddrV4::new(ip, port),
-            )),
-            crate::protocol::Address::Ipv6(ip, port) => TargetAddr::Ip(std::net::SocketAddr::V6(
-                std::net::SocketAddrV6::new(ip, port, 0, 0),
-            )),
-        }
-    }
-}
+pub use super::target::TargetAddr;
 
 pub type ProxyRegistry = Arc<ParkingRwLock<HashMap<String, Arc<dyn OutboundProxy>>>>;
 
@@ -250,6 +252,15 @@ pub type UdpReplyFn = dyn Fn(&TargetAddr, &[u8]) + Send + Sync + 'static;
 
 pub struct UdpReplySink {
     deliver: Arc<UdpReplyFn>,
+    tracker: Arc<ConnectionTracker>,
+    address: ReplyAddress,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyAddress {
+    Original,
+    PreferIp,
+    RequireIp,
 }
 
 impl UdpReplySink {
@@ -257,20 +268,73 @@ impl UdpReplySink {
     where
         F: Fn(&TargetAddr, &[u8]) + Send + Sync + 'static,
     {
+        Self::with_tracker(global_tracker(), deliver)
+    }
+
+    /// Keep replies on the originating association's tracker across worker threads.
+    pub fn with_tracker<F>(tracker: Arc<ConnectionTracker>, deliver: F) -> Arc<Self>
+    where
+        F: Fn(&TargetAddr, &[u8]) + Send + Sync + 'static,
+    {
+        Self::with_source_preference(tracker, ReplyAddress::Original, deliver)
+    }
+
+    /// Some inbound wire formats can carry only a literal reply address.
+    pub(crate) fn with_source_preference<F>(
+        tracker: Arc<ConnectionTracker>,
+        address: ReplyAddress,
+        deliver: F,
+    ) -> Arc<Self>
+    where
+        F: Fn(&TargetAddr, &[u8]) + Send + Sync + 'static,
+    {
         Arc::new(Self {
             deliver: Arc::new(deliver),
+            tracker,
+            address,
         })
     }
 
+    /// The transport has already checked the encapsulated address against the association.
+    fn reply_source<'a>(&self, target: &'a TargetAddr, source: &'a TargetAddr) -> &'a TargetAddr {
+        if self.prefers_ip_reply(target) && matches!(source, TargetAddr::Ip(_)) {
+            source
+        } else {
+            target
+        }
+    }
+
+    fn prefers_ip_reply(&self, target: &TargetAddr) -> bool {
+        self.address != ReplyAddress::Original && matches!(target, TargetAddr::Domain(..))
+    }
+
+    /// The original name cannot be encoded by the downstream UDP protocol.
+    pub fn needs_ip_reply(&self, target: &TargetAddr) -> bool {
+        self.address == ReplyAddress::RequireIp && matches!(target, TargetAddr::Domain(..))
+    }
+
+    fn check_unaddressed(&self, target: &TargetAddr) -> Result<()> {
+        if self.needs_ip_reply(target) {
+            return Err(Error::protocol(
+                "UDP transport cannot report a resolved source IP",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn deliver(&self, target: &TargetAddr, payload: &[u8]) {
-        crate::engine::connection_tracker::global_tracker()
-            .add_global_download(payload.len() as u64);
+        if self.needs_ip_reply(target) {
+            return;
+        }
+        self.tracker.add_global_download(payload.len() as u64);
         (self.deliver)(target, payload);
     }
 
     pub fn deliver_direct(&self, target: &TargetAddr, payload: &[u8]) {
-        crate::engine::connection_tracker::global_tracker()
-            .add_direct_download(payload.len() as u64);
+        if self.needs_ip_reply(target) {
+            return;
+        }
+        self.tracker.add_direct_download(payload.len() as u64);
         (self.deliver)(target, payload);
     }
 }
@@ -278,28 +342,99 @@ impl UdpReplySink {
 /// Probes must wait until all subscriptions have decoded and the new registry is live.
 pub(super) struct BuiltOutbounds {
     registry: HashMap<String, Arc<dyn OutboundProxy>>,
-    groups: Vec<Arc<GroupOutbound>>,
     proxy_list: Vec<Arc<dyn OutboundProxy>>,
-    bindings: ProviderBindings,
+    bindings: RegistryState,
     providers: ProxyProviderManager,
 }
 
+// Only the registry can start a listener. Retained proxy handles cannot
+// reactivate a retired service or substitute a different dial context.
+trait ManagedService: OutboundProxy {
+    fn prepare_service(
+        &self,
+        dial: DialContext,
+        ready: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()>;
+}
+
 #[derive(Default)]
-struct ProviderBindings {
-    tags: std::collections::HashSet<String>,
+struct RegistryState {
+    configs: Vec<ProxyProviderConfig>,
+    // The lifecycle list is ordered as static nodes, provider nodes, groups.
+    static_count: usize,
+    published: ProviderSnapshot,
     // Keep the unexpanded configuration from the same generation as the registry.
-    groups: Vec<OutboundConfig>,
+    templates: Vec<OutboundConfig>,
+    groups: HashMap<String, Arc<GroupOutbound>>,
+    services: Vec<Arc<dyn ManagedService>>,
+    activation: Option<Arc<std::sync::atomic::AtomicBool>>,
+    running: bool,
+}
+
+impl RegistryState {
+    fn prepare_services(&mut self, dial: &DialContext) -> Result<()> {
+        if self.activation.is_some() || self.services.is_empty() {
+            return Ok(());
+        }
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for (i, service) in self.services.iter().enumerate() {
+            if let Err(error) = service.prepare_service(dial.clone(), ready.clone()) {
+                for prepared in self.services[..=i].iter().rev() {
+                    let _ = prepared.disconnect();
+                }
+                return Err(error);
+            }
+        }
+        self.activation = Some(ready);
+        Ok(())
+    }
+
+    fn activate(&mut self) {
+        self.running = true;
+        if let Some(gate) = &self.activation {
+            gate.store(true, std::sync::atomic::Ordering::Release);
+        }
+        for group in self.groups.values() {
+            group.ensure_prober();
+        }
+    }
+
+    fn deactivate(&mut self) {
+        self.running = false;
+        if let Some(gate) = self.activation.take() {
+            gate.store(false, std::sync::atomic::Ordering::Release);
+        }
+        for group in self.groups.values() {
+            group.shutdown();
+        }
+    }
+
+    fn retire(&mut self) {
+        let prepared = self.activation.is_some();
+        self.deactivate();
+        if prepared {
+            for service in &self.services {
+                if let Err(error) = service.disconnect() {
+                    tracing::warn!(%error, tag = service.tag(), "Failed to retire outbound service");
+                }
+            }
+        }
+    }
 }
 
 pub struct OutboundManager {
     config: Arc<ParkingRwLock<Config>>,
+    tracker: Arc<ConnectionTracker>,
+    dial: DialContext,
+    selections: SelectorSelections,
+    isolated: bool,
     proxies: ProxyRegistry,
     /// Lifecycle list (start/stop/tags); replaced atomically on reload.
     proxy_list: parking_lot::RwLock<Vec<Arc<dyn OutboundProxy>>>,
     /// Loaded `proxy-providers`; their proxies are registered in `proxies`
     /// and can be referenced by proxy groups (`use:` / provider tags).
     proxy_providers: Arc<ProxyProviderManager>,
-    provider_update: parking_lot::Mutex<ProviderBindings>,
+    registry_state: parking_lot::Mutex<RegistryState>,
 }
 
 /// The synchronous outbound contract. Every method blocks the calling
@@ -340,24 +475,71 @@ pub trait OutboundProxy: Send + Sync {
         None
     }
 
+    /// Expose nested policies for a single bounded capability walk.
+    fn as_group(&self) -> Option<&GroupOutbound> {
+        None
+    }
+
     /// Whether this outbound can relay UDP.
     fn supports_udp(&self) -> bool {
         false
     }
 
-    /// Relay `inbound` to `target` over this outbound. Blocks until the
-    /// relay finishes (EOF both ways, error or cancellation).
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()>;
+    /// True for a UDP relay or a terminal policy decision such as REJECT.
+    /// A TCP-only proxy lets the router continue to the next matching rule.
+    fn accepts_udp_route(&self) -> bool {
+        self.supports_udp()
+    }
+
+    /// Can this member handle a domain destination, including any downstream
+    /// requirement for a numeric source? The one-shot adapter has no source
+    /// metadata. A relay that supplies it through `udp_submit` must opt in.
+    fn accepts_udp_domain(&self, require_ip_reply: bool) -> bool {
+        !require_ip_reply && self.accepts_udp_route()
+    }
+
+    /// Opt in to the shared stream relay. A missing capability keeps the
+    /// existing protocol-owned relay contract, including for external proxies.
+    fn tcp_dialer(&self) -> Option<&dyn TcpDialer> {
+        None
+    }
+
+    /// Relay `inbound` to `target` until EOF, error or cancellation.
+    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
+        let dialer = self.tcp_dialer().ok_or_else(|| {
+            Error::protocol(format!(
+                "TCP relay not supported by outbound '{}'",
+                self.tag()
+            ))
+        })?;
+        tcp::relay(
+            dialer,
+            inbound,
+            &target,
+            None,
+            global_tracker,
+            self.as_direct().is_some(),
+        )
+    }
 
     /// Relay with connection tracking (for the traffic dashboard).
     fn relay_tcp_with_connection(
         &self,
         inbound: BoxStream,
         target: TargetAddr,
-        connection: Option<std::sync::Arc<crate::engine::connection_tracker::TrackedConnection>>,
+        connection: Option<Arc<TrackedConnection>>,
     ) -> Result<()> {
-        let _ = connection;
-        self.relay_tcp(inbound, target)
+        let Some(dialer) = self.tcp_dialer() else {
+            return self.relay_tcp(inbound, target);
+        };
+        tcp::relay(
+            dialer,
+            inbound,
+            &target,
+            connection,
+            global_tracker,
+            self.as_direct().is_some(),
+        )
     }
 
     /// Relay a single UDP packet and return the reply.
@@ -375,8 +557,13 @@ pub trait OutboundProxy: Send + Sync {
     /// delivers its single reply, so it must be called from a worker rather
     /// than a packet loop. Outbounds that keep a per-target session override
     /// this and return as soon as the datagram is on its way out; their
-    /// replies arrive later, from the session's reader thread.
+    /// replies arrive later, from the session's reader thread. The legacy
+    /// one-shot adapter uses an empty vector to indicate no reply. Implement
+    /// this method directly to convey zero-length datagrams.
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        if self.supports_udp() {
+            sink.check_unaddressed(target)?;
+        }
         let response = self.relay_udp_packet(target, data)?;
         if !response.is_empty() {
             sink.deliver(target, &response);
@@ -408,9 +595,58 @@ pub trait OutboundProxy: Send + Sync {
 pub(crate) fn build_outbound_proxy(
     config: &OutboundConfig,
 ) -> Result<Option<Arc<dyn OutboundProxy>>> {
+    build_outbound_proxy_with_context(config, global_tracker(), DialContext::current())
+}
+
+pub(crate) fn build_outbound_proxy_with_context(
+    config: &OutboundConfig,
+    tracker: Arc<ConnectionTracker>,
+    dial: DialContext,
+) -> Result<Option<Arc<dyn OutboundProxy>>> {
+    build_registered_proxy(config, tracker, dial, None)
+}
+
+fn build_registered_proxy(
+    config: &OutboundConfig,
+    tracker: Arc<ConnectionTracker>,
+    dial: DialContext,
+    registry: Option<&mut RegistryState>,
+) -> Result<Option<Arc<dyn OutboundProxy>>> {
+    use crate::common::socket::DnsRole;
+    let dial = dial.for_role(if config.outbound_type == OutboundType::Direct {
+        DnsRole::Direct
+    } else {
+        DnsRole::ProxyServer
+    });
+    let proxy = build_leaf(config, &dial, registry)?;
+    Ok(proxy.map(|inner| {
+        Arc::new(metered::MeteredOutbound::new(
+            inner,
+            config.outbound_type == OutboundType::Direct,
+            tracker,
+            dial,
+        )) as Arc<dyn OutboundProxy>
+    }))
+}
+
+pub(super) fn validate_leaf(config: &OutboundConfig) -> Result<()> {
+    build_leaf(config, &DialContext::new(None, false), None).map(drop)
+}
+
+fn build_leaf(
+    config: &OutboundConfig,
+    dial: &DialContext,
+    #[cfg_attr(not(feature = "tailscale"), allow(unused_variables))] registry: Option<
+        &mut RegistryState,
+    >,
+) -> Result<Option<Arc<dyn OutboundProxy>>> {
     let proxy: Option<Arc<dyn OutboundProxy>> = match config.outbound_type {
-        OutboundType::Direct => Some(Arc::new(DirectOutbound::new(config.clone()))),
+        OutboundType::Direct => Some(Arc::new(DirectOutbound::with_dial(
+            config.clone(),
+            dial.clone(),
+        ))),
         OutboundType::Reject => Some(Arc::new(RejectOutbound::new(config.clone()))),
+        OutboundType::Rematch => return Err(Error::config("Rematch has no standalone transport")),
         OutboundType::Socks5 => Some(Arc::new(Socks5Outbound::new(config.clone())?)),
         OutboundType::Socks4 => Some(Arc::new(Socks4Outbound::new(config.clone())?)),
         OutboundType::Http => Some(Arc::new(HttpOutbound::new(config.clone())?)),
@@ -448,7 +684,15 @@ pub(crate) fn build_outbound_proxy(
             ));
         }
         #[cfg(feature = "tailscale")]
-        OutboundType::Tailscale => Some(Arc::new(TailscaleOutbound::new(config.clone())?)),
+        OutboundType::Tailscale => {
+            let node = Arc::new(TailscaleOutbound::new(config.clone())?);
+            if let Some(registry) = registry
+                && config.options.contains_key("mesh-inbound")
+            {
+                registry.services.push(node.clone());
+            }
+            Some(node)
+        }
         #[cfg(not(feature = "tailscale"))]
         OutboundType::Tailscale => {
             return Err(crate::engine::config::disabled_protocol_error(
@@ -502,6 +746,28 @@ pub(crate) fn build_outbound_proxy(
             ));
         }
         OutboundType::Naive => Some(Arc::new(NaiveOutbound::new(config.clone())?)),
+        OutboundType::GostRelay => Some(Arc::new(GostRelayOutbound::new(config.clone())?)),
+        OutboundType::AnyTls => Some(Arc::new(AnyTlsOutbound::new(config.clone())?)),
+        OutboundType::Ssh => Some(Arc::new(SshOutbound::new(config.clone())?)),
+        OutboundType::Mieru => Some(Arc::new(MieruOutbound::new(config.clone())?)),
+        #[cfg(feature = "quic")]
+        OutboundType::ShadowQuic => Some(Arc::new(ShadowQuicOutbound::new(config.clone())?)),
+        #[cfg(not(feature = "quic"))]
+        OutboundType::ShadowQuic => {
+            return Err(crate::engine::config::disabled_protocol_error(
+                &config.tag,
+                "quic",
+            ));
+        }
+        #[cfg(feature = "ip-tunnel")]
+        OutboundType::OpenVpn => Some(Arc::new(OpenVpnOutbound::new(config.clone())?)),
+        #[cfg(not(feature = "ip-tunnel"))]
+        OutboundType::OpenVpn => {
+            return Err(crate::engine::config::disabled_protocol_error(
+                &config.tag,
+                "ip-tunnel",
+            ));
+        }
         OutboundType::Masque => Some(Arc::new(MasqueOutbound::new(config.clone())?)),
         #[cfg(feature = "ip-tunnel")]
         OutboundType::ConnectIp => Some(Arc::new(masque::ConnectIpOutbound::new(config.clone())?)),
@@ -518,33 +784,74 @@ pub(crate) fn build_outbound_proxy(
         | OutboundType::Loadbalance
         | OutboundType::Relay => None,
     };
-    Ok(proxy.map(|inner| {
-        Arc::new(metered::MeteredOutbound::new(
-            inner,
-            config.outbound_type == OutboundType::Direct,
-        )) as Arc<dyn OutboundProxy>
-    }))
+    Ok(proxy)
 }
 
 impl OutboundManager {
     pub fn new(config: Arc<ParkingRwLock<Config>>) -> Result<Self> {
-        Self::new_with_providers(config, runtime_proxy_providers())
+        let manager = Self::new_with_providers(config, runtime_proxy_providers())?;
+        manager.start()?;
+        Ok(manager)
     }
 
     pub(crate) fn new_with_providers(
         config: Arc<ParkingRwLock<Config>>,
         provider_configs: Vec<ProxyProviderConfig>,
     ) -> Result<Self> {
+        Self::build(
+            config,
+            provider_configs,
+            global_tracker(),
+            DialContext::process_default(),
+            false,
+        )
+    }
+
+    pub(crate) fn new_isolated(
+        config: Arc<ParkingRwLock<Config>>,
+        provider_configs: Vec<ProxyProviderConfig>,
+        tracker: Arc<ConnectionTracker>,
+        dial: DialContext,
+    ) -> Result<Self> {
+        Self::build(config, provider_configs, tracker, dial, true)
+    }
+
+    fn build(
+        config: Arc<ParkingRwLock<Config>>,
+        provider_configs: Vec<ProxyProviderConfig>,
+        tracker: Arc<ConnectionTracker>,
+        dial: DialContext,
+        isolated: bool,
+    ) -> Result<Self> {
         let manager = Self {
             config,
+            proxy_providers: Arc::new(ProxyProviderManager::new_isolated(
+                tracker.clone(),
+                dial.clone(),
+            )),
+            tracker,
+            dial,
+            selections: if isolated {
+                Default::default()
+            } else {
+                global_selections().clone()
+            },
+            isolated,
             proxies: Arc::default(),
             proxy_list: Default::default(),
-            proxy_providers: Arc::new(ProxyProviderManager::new()),
-            provider_update: Default::default(),
+            registry_state: Default::default(),
         };
         let built = manager.build_outbounds(&manager.config.read(), provider_configs)?;
-        manager.install_outbounds(built);
+        manager.install_outbounds(built, || {})?;
         Ok(manager)
+    }
+
+    pub fn connection_tracker(&self) -> Arc<ConnectionTracker> {
+        self.tracker.clone()
+    }
+
+    pub(super) fn installed_provider_configs(&self) -> Vec<ProxyProviderConfig> {
+        self.registry_state.lock().configs.clone()
     }
 
     /// Shared handle to the proxy provider manager (used by the background
@@ -562,14 +869,27 @@ impl OutboundManager {
         provider_configs: Vec<ProxyProviderConfig>,
     ) -> Result<BuiltOutbounds> {
         validate_chains(&config.outbounds)?;
-        let provider_manager = ProxyProviderManager::new();
+        let provider_manager =
+            ProxyProviderManager::new_isolated(self.tracker.clone(), self.dial.clone());
         let mut proxy_list: Vec<Arc<dyn OutboundProxy>> = Vec::new();
         let mut proxy_group_configs: Vec<OutboundConfig> = Vec::new();
         let mut outbounds = HashMap::new();
-        let mut bindings = ProviderBindings::default();
+        let mut bindings = RegistryState {
+            configs: provider_configs.clone(),
+            ..Default::default()
+        };
 
         for outbound_config in &config.outbounds {
-            let proxy: Option<Arc<dyn OutboundProxy>> = build_outbound_proxy(outbound_config)?;
+            if outbound_config.outbound_type == OutboundType::Rematch {
+                outbound_config.rematch_targets()?;
+                continue;
+            }
+            let proxy = build_registered_proxy(
+                outbound_config,
+                self.tracker.clone(),
+                self.dial.clone(),
+                Some(&mut bindings),
+            )?;
 
             if let Some(p) = proxy {
                 let tag = p.tag().to_string();
@@ -580,7 +900,10 @@ impl OutboundManager {
             }
         }
 
-        let client = super::provider_updater::ProviderClient::staged(&config.dns);
+        let client = super::provider_updater::ProviderClient::staged(
+            &config.dns,
+            config.general.tcp_concurrent,
+        );
         if !provider_configs.is_empty() {
             let namespace = ProviderNamespace::for_config(config)?;
             for (index, provider) in provider_configs.into_iter().enumerate() {
@@ -595,85 +918,96 @@ impl OutboundManager {
             }
             namespace.validate_members()?;
         }
+        bindings.static_count = proxy_list.len();
         let snapshot = provider_manager.snapshot();
         for proxy in snapshot.values().flat_map(|nodes| nodes.iter()) {
-            let tag = proxy.tag().to_owned();
-            bindings.tags.insert(tag.clone());
             proxy_list.push(proxy.clone());
-            outbounds.insert(tag, proxy.clone());
+            outbounds.insert(proxy.tag().to_owned(), proxy.clone());
         }
 
         // Pass 3: proxy groups with access to the registry. A group's
         // `use: [provider]` option is expanded into explicit member tags
         // before construction, so the group itself never has to know that
         // providers exist: it resolves members by tag and nothing else.
-        let mut groups = Vec::with_capacity(proxy_group_configs.len());
         for mut group_config in proxy_group_configs {
             if group_config.options.contains_key("use") {
-                bindings.groups.push(group_config.clone());
+                bindings.templates.push(group_config.clone());
             }
             Self::expand_provider_use(&mut group_config, &snapshot)?;
-            let group = Arc::new(GroupOutbound::new(group_config, self.proxies.clone())?);
+            let group = self.build_group(group_config)?;
             let proxy: Arc<dyn OutboundProxy> = group.clone();
             let tag = proxy.tag().to_string();
             proxy_list.push(proxy.clone());
+            bindings.groups.insert(tag.clone(), group);
             outbounds.insert(tag, proxy);
-            groups.push(group);
         }
 
+        bindings.published = snapshot;
         Ok(BuiltOutbounds {
             registry: outbounds,
-            groups,
             proxy_list,
             bindings,
             providers: provider_manager,
         })
     }
 
-    pub(super) fn install_outbounds(&self, built: BuiltOutbounds) {
-        let mut bindings = self.provider_update.lock();
+    fn build_group(&self, config: OutboundConfig) -> Result<Arc<GroupOutbound>> {
+        Ok(Arc::new(GroupOutbound::with_context(
+            config,
+            self.proxies.clone(),
+            self.selections.clone(),
+            self.tracker.clone(),
+            self.dial.clone(),
+        )?))
+    }
+
+    pub(super) fn install_outbounds(
+        &self,
+        mut built: BuiltOutbounds,
+        publish: impl FnOnce(),
+    ) -> Result<()> {
+        let mut bindings = self.registry_state.lock();
+        let running = bindings.running;
+        if running {
+            built.bindings.prepare_services(&self.dial)?;
+        }
+        bindings.retire();
         *self.proxies.write() = built.registry;
         self.proxy_providers.replace_from(built.providers);
         *self.proxy_list.write() = built.proxy_list;
         *bindings = built.bindings;
-        for group in built.groups {
-            group.ensure_prober();
+        publish();
+        if running {
+            bindings.activate();
         }
+        Ok(())
     }
 
     /// Stage one consistent registry and group membership list before publishing.
     pub fn sync_provider_proxies(&self) -> Result<()> {
-        let mut bindings = self.provider_update.lock();
+        let mut bindings = self.registry_state.lock();
         let snapshot = self.proxy_providers.snapshot();
+        if bindings.matches_snapshot(&snapshot, &self.proxies.read(), &self.proxy_list.read()) {
+            return Ok(());
+        }
         let mut next = self.proxies.read().clone();
-        next.retain(|tag, _| !bindings.tags.contains(tag));
-        let mut tags = std::collections::HashSet::new();
-        let mut list: Vec<_> = self
-            .proxy_list
-            .read()
-            .iter()
-            .filter(|proxy| !bindings.tags.contains(proxy.tag()) && proxy.group_members().is_none())
-            .cloned()
-            .collect();
+        let groups = self.refresh_groups(&bindings, &snapshot, &next)?;
+        for nodes in bindings.published.values() {
+            for node in nodes.iter() {
+                next.remove(node.tag());
+            }
+        }
+        let count: usize = snapshot.values().map(|nodes| nodes.len()).sum();
+        let mut list = Vec::with_capacity(bindings.static_count + count + bindings.groups.len());
+        list.extend_from_slice(&self.proxy_list.read()[..bindings.static_count]);
         for proxy in snapshot.values().flat_map(|nodes| nodes.iter()) {
-            let tag = proxy.tag().to_owned();
-            if next.insert(tag.clone(), proxy.clone()).is_some() {
+            if next.insert(proxy.tag().to_owned(), proxy.clone()).is_some() {
                 return Err(Error::config("Duplicate proxy provider tag"));
             }
-            tags.insert(tag);
             list.push(proxy.clone());
         }
-        let mut groups = Vec::new();
-        for template in &bindings.groups {
-            let mut config = template.clone();
-            Self::expand_provider_use(&mut config, &snapshot)?;
-            let members = GroupOutbound::configured_members(&config)?;
-            if next.get(&config.tag).and_then(|p| p.group_members()) == Some(&members) {
-                continue;
-            }
-            let group = Arc::new(GroupOutbound::new(config, self.proxies.clone())?);
+        for group in &groups {
             next.insert(group.tag().to_owned(), group.clone());
-            groups.push(group);
         }
         for proxy in self
             .proxy_list
@@ -696,9 +1030,17 @@ impl OutboundManager {
         }
         *self.proxies.write() = next;
         *self.proxy_list.write() = list;
-        bindings.tags = tags;
+        bindings.published = snapshot;
         for group in groups {
-            group.ensure_prober();
+            if let Some(retired) = bindings
+                .groups
+                .insert(group.tag().to_owned(), group.clone())
+            {
+                retired.shutdown();
+            }
+            if bindings.running {
+                group.ensure_prober();
+            }
         }
         Ok(())
     }
@@ -747,6 +1089,14 @@ impl OutboundManager {
     }
 
     pub fn start(&self) -> Result<()> {
+        self.start_with(|| {})
+    }
+
+    pub(super) fn start_with(&self, activate_network: impl FnOnce()) -> Result<()> {
+        let mut bindings = self.registry_state.lock();
+        bindings.prepare_services(&self.dial)?;
+        activate_network();
+        bindings.activate();
         tracing::info!(
             "OutboundManager started with {} proxies (lazy connection mode)",
             self.proxy_list.read().len()
@@ -755,18 +1105,26 @@ impl OutboundManager {
     }
 
     pub fn stop(&self) -> Result<()> {
-        let proxies: Vec<_> = self.proxy_list.read().iter().cloned().collect();
+        let mut state = self.registry_state.lock();
+        state.deactivate();
+        let proxies = self.proxy_list.read().clone();
+        let mut result = Ok(());
         for proxy in proxies {
-            proxy.disconnect()?;
+            result = result.and(proxy.disconnect());
         }
-        Ok(())
+        result
     }
 
     /// Rebuild the proxy pool from the current configuration. Removed
     /// outbounds are dropped; the registry is replaced atomically.
     pub fn reload(&self) -> Result<()> {
-        let built = self.build_outbounds(&self.config.read(), runtime_proxy_providers())?;
-        self.install_outbounds(built);
+        let providers = if self.isolated {
+            self.installed_provider_configs()
+        } else {
+            runtime_proxy_providers()
+        };
+        let built = self.build_outbounds(&self.config.read(), providers)?;
+        self.install_outbounds(built, || {})?;
         tracing::info!(
             "OutboundManager reloaded {} proxies",
             self.proxy_list.read().len()
@@ -808,9 +1166,7 @@ impl OutboundManager {
             .and_then(|p| p.group_members())
             .is_some_and(|members| members.iter().any(|name| name == proxy_tag))
         {
-            // Use the shared global selections map
-            let selections = get_global_selector_selections();
-            selections
+            self.selections
                 .write()
                 .insert(group_tag.to_string(), proxy_tag.to_string());
 
@@ -829,8 +1185,7 @@ impl OutboundManager {
             .get_proxy(group_tag)
             .filter(|proxy| proxy.is_selector())?;
         let members = group.group_members()?;
-        let selections = get_global_selector_selections();
-        selections
+        self.selections
             .read()
             .get(group_tag)
             .filter(|name| members.contains(name))
@@ -840,6 +1195,7 @@ impl OutboundManager {
 
 impl Drop for OutboundManager {
     fn drop(&mut self) {
+        self.registry_state.get_mut().retire();
         // Groups own a registry handle. Removing the registry's group references
         // releases that cycle when the manager is retired.
         self.proxies.write().clear();

@@ -119,18 +119,12 @@ fn headers(proxy: &MasqueOutbound, path: &str, limit: u64) -> Result<Vec<u8>> {
 /// `false` denotes an informational response. The request remains open.
 fn accepted(block: &[u8]) -> Result<bool> {
     let fields = h3::decode_fields(block)?;
-    let status = fields
-        .first()
-        .filter(|(name, _)| name == ":status")
-        .map(|(_, value)| value.as_slice())
-        .filter(|v| v.len() == 3 && v.iter().all(u8::is_ascii_digit))
-        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u16>().ok())
-        .filter(|n| (100..600).contains(n) && *n != 101)
-        .ok_or_else(|| Error::protocol("Invalid MASQUE HTTP/3 status"))?;
+    let status = h3::response_status(&fields)?;
     if status >= 300 {
-        return Err(Error::protocol(format!(
-            "MASQUE HTTP/3 CONNECT refused with status {status}"
-        )));
+        return Err(super::super::http::connect_failure(
+            status,
+            format!("MASQUE HTTP/3 CONNECT refused with status {status}"),
+        ));
     }
     let mut confirmed = false;
     for (name, value) in &fields[1..] {
@@ -225,7 +219,9 @@ impl Session {
             config.fixture_root = proxy.fixture_root;
         }
         let mut session = Self {
-            connection: QuicClient::new(config).connect().map_err(network)?,
+            connection: QuicClient::new(config)
+                .connect()
+                .map_err(super::super::tcp::quic_setup_error)?,
             local: Vec::new(),
             remote: Vec::new(),
             critical: [false; 4],
@@ -541,6 +537,16 @@ mod tests {
         assert!(!check(&[(":status", "103")]).unwrap());
         assert!(check(&[status, capsule]).unwrap());
         assert!(check(&[(":status", "201"), capsule]).unwrap());
+        for status in ["401", "407"] {
+            assert!(matches!(
+                check(&[(":status", status)]),
+                Err(Error::Auth { .. })
+            ));
+        }
+        assert!(matches!(
+            check(&[(":status", "407"), status]),
+            Err(Error::Protocol { .. })
+        ));
         for fields in [
             &[status][..],
             &[capsule, status],

@@ -196,7 +196,9 @@ fn connect_tls_stream(
                 .unwrap_or_else(|| "no endpoint".into())
         ))
     })?;
-    tcp.set_nodelay(true).ok();
+    let left = remaining(deadline)?;
+    crate::common::socket::configure(&tcp, Some(left), Some(left))
+        .map_err(|e| ProtocolError::Network(format!("DERP socket: {e}")))?;
     let connector = TlsConnector::new(ClientConfig {
         server_name: Some(server_name.clone()),
         alpn: vec!["http/1.1".into()],
@@ -318,13 +320,8 @@ impl DerpClient {
         {
             let stream: &mut dyn Write = &mut client.stream;
             write_frame(stream, FRAME_CLIENT_INFO, &frame)?;
-            // Ask the server to treat this connection as our home relay.
             write_frame(stream, FRAME_NOTE_PREFERRED, &[1])?;
         }
-        // Wait for the server's encrypted ServerInfo frame. It is sent only
-        // after the server has decrypted and accepted ClientInfo (including
-        // any client verification the relay performs), so returning after
-        // this frame also avoids racing SendPacket against registration.
         loop {
             if Instant::now() >= deadline {
                 return Err(ProtocolError::Timeout);
@@ -683,7 +680,6 @@ pub(crate) mod mock_derp {
             .map_err(|e| ProtocolError::Tls(e.to_string()))?;
         use crate::common::stream::SyncStream;
         let mut stream = crate::protocol::tls::TlsStream::new(tls, raw);
-        // Read HTTP request head.
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") {
@@ -714,7 +710,6 @@ pub(crate) mod mock_derp {
         let mut ping_sent = false;
         let mut wg_session: Option<crate::protocol::wireguard::WireguardSession> = None;
         while !stop.load(Ordering::Acquire) {
-            // Read frames with short polling.
             let mut chunk = [0u8; 4096];
             match stream.read(&mut chunk) {
                 Ok(0) => break,
@@ -751,7 +746,6 @@ pub(crate) mod mock_derp {
                                 }
                                 client_keys.lock().unwrap().push(key_bytes);
                                 client_key = Some(key_bytes);
-                                // ServerInfo frame: nonce || box(json).
                                 let nonce = random_nonce()?;
                                 let sealed = nacl_box::seal(
                                     &server_private,

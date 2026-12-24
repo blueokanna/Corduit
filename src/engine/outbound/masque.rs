@@ -5,7 +5,7 @@ mod ip;
 pub use ip::ConnectIpOutbound;
 #[cfg(feature = "quic")]
 mod http3;
-use super::udp_sessions::{SessionSink, UdpSessions};
+use super::udp_sessions::{SessionSink, UdpSession, UdpSessions};
 use super::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
@@ -220,7 +220,7 @@ impl MasqueOutbound {
         tcp.set_write_timeout(Some(remaining(end)?))?;
         let stream = connector
             .connect(tcp, &self.identity)
-            .map_err(|e| Error::network(format!("MASQUE TLS handshake: {e}")))?;
+            .map_err(crate::engine::tls::handshake_error)?;
         let negotiated = stream.negotiated_protocol();
         if !matches!(negotiated.as_deref(), None | Some(b"http/1.1" | b"h2"))
             || required
@@ -297,8 +297,15 @@ impl MasqueOutbound {
         stream.write_all(request.as_bytes())?;
         stream.flush()?;
         stream.set_read_timeout(Some(remaining(end)?.min(Duration::from_millis(250))))?;
-        let (head, prefix) = super::http::read_head(&mut stream, end)?;
-        upgraded(&head, protocol)?;
+        let prefix = super::http::read_head(&mut stream, end, |status, head| {
+            if status != 101 {
+                return Err(super::http::connect_failure(
+                    status,
+                    format!("MASQUE upgrade refused with status {status}"),
+                ));
+            }
+            upgraded(head, protocol)
+        })?;
         Ok((stream, prefix))
     }
 }
@@ -471,6 +478,20 @@ struct Session {
     sink: SessionSink,
 }
 
+impl UdpSession for Session {
+    fn send(&self, data: &[u8]) -> Result<()> {
+        let mut tunnel = self.tunnel.lock();
+        if !self.sink.active() {
+            return Err(Error::network("MASQUE association closed"));
+        }
+        tunnel.send(data, Instant::now() + SETUP)
+    }
+
+    fn read_replies(session: Arc<Self>) {
+        read_replies(session);
+    }
+}
+
 fn read_replies(session: Arc<Session>) {
     while session.sink.active() {
         let mut tunnel = session.tunnel.lock();
@@ -517,6 +538,7 @@ impl OutboundProxy for MasqueOutbound {
         self.transport(self.dial(end)?, end).map(drop)
     }
     fn disconnect(&self) -> Result<()> {
+        self.sessions.disconnect();
         Ok(())
     }
     fn supports_udp(&self) -> bool {
@@ -546,27 +568,18 @@ impl OutboundProxy for MasqueOutbound {
         }
     }
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        sink.check_unaddressed(target)?;
         if data.len() > MAX_UDP {
             return Err(Error::protocol("Oversized MASQUE UDP datagram"));
         }
-        let session = self
-            .sessions
-            .get_or_open(sink, target, "corduit-masque", || {
-                let tunnel = Mutex::new(self.open(target, Instant::now() + SETUP)?);
-                Ok((
-                    Session {
-                        tunnel,
-                        target: target.clone(),
-                        sink: SessionSink::new(sink),
-                    },
-                    read_replies,
-                ))
-            })?;
-        let mut tunnel = session.tunnel.lock();
-        if !session.sink.active() {
-            return Err(Error::network("MASQUE association closed"));
-        }
-        tunnel.send(data, Instant::now() + SETUP)
+        self.sessions
+            .submit(sink, target, data, "corduit-masque", |sink| {
+                Ok(Session {
+                    tunnel: Mutex::new(self.open(target, Instant::now() + SETUP)?),
+                    target: target.clone(),
+                    sink,
+                })
+            })
     }
 }
 

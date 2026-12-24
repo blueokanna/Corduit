@@ -129,7 +129,7 @@ pub fn download_wintun_dll() -> Result<PathBuf> {
         WINTUN_DOWNLOAD_URL,
         MAX_ARCHIVE_BYTES,
         std::time::Duration::from_secs(60),
-        crate::dns::engine_resolver::resolver(),
+        &crate::common::socket::DialContext::current(),
     )
     .map_err(|e| NetStackError::TunError(format!("Failed to download wintun: {e}")))?;
 

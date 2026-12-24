@@ -76,74 +76,21 @@ pub struct HttpOutbound {
 
 impl HttpOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .as_ref()
-            .ok_or_else(|| Error::config("Missing server address for HTTP proxy"))?
-            .clone();
-        let port = config
-            .port
-            .ok_or_else(|| Error::config("Missing port for HTTP proxy"))?;
-
-        let username = config
-            .options
-            .get("username")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let password = config
-            .options
-            .get("password")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-
-        // Credentials go into a header value, so a CR or LF in one of them
-        // would let a profile inject arbitrary headers into the request we
-        // send to the proxy.
-        for (field, value) in [("username", &username), ("password", &password)] {
-            if let Some(value) = value
-                && value.contains(['\r', '\n'])
-            {
-                return Err(Error::config(format!(
-                    "HTTP proxy {field} must not contain CR or LF: it is encoded into a \
-                         Proxy-Authorization header value"
-                )));
-            }
-        }
-
-        if username.is_some() != password.is_some()
-            || username.as_deref().is_some_and(|user| user.contains(':'))
+        use crate::engine::config::proxy_options::{HttpOptions, HttpTlsOptions};
+        let HttpOptions {
+            server,
+            port,
+            username,
+            password,
+            tls,
+        } = HttpOptions::parse(&config)?;
+        let tls = if let Some(HttpTlsOptions {
+            sni,
+            skip_cert_verify,
+            alpn,
+            advanced,
+        }) = tls
         {
-            return Err(Error::config(
-                "HTTP Basic requires paired credentials and a username without a colon",
-            ));
-        }
-        let tls = if wants_tls(&config) {
-            let sni = config
-                .options
-                .get("sni")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| server.clone());
-            let skip_cert_verify = config
-                .options
-                .get("skip-cert-verify")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let alpn = config
-                .options
-                .get("alpn")
-                .and_then(|v| v.as_array())
-                .map(|seq| {
-                    seq.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|v: &Vec<String>| !v.is_empty())
-                .unwrap_or_else(|| vec!["http/1.1".to_string()]);
-
-            let advanced = AdvancedTlsOptions::from_options(&config.options, &sni)?;
             let connector = TlsConnector::new(ClientConfig {
                 server_name: Some(sni.clone()),
                 alpn: alpn.clone(),
@@ -176,13 +123,9 @@ impl HttpOutbound {
         })
     }
 
-    fn dial_tcp(&self, timeout: Duration) -> Result<TcpStream> {
-        crate::common::socket::connect_host(&self.server, self.port, timeout).map_err(|e| {
-            Error::network(format!(
-                "Failed to connect to HTTP proxy {}:{}: {e}",
-                self.server, self.port
-            ))
-        })
+    fn connect_proxy(&self, timeout: Duration) -> Result<TcpStream> {
+        crate::common::socket::connect_host(&self.server, self.port, timeout)
+            .map_err(|e| Error::network_io("Failed to connect to HTTP proxy", e))
     }
 
     /// Wrap a dialled socket in the proxy hop's TLS layer.
@@ -193,10 +136,7 @@ impl HttpOutbound {
         let transport = if tls.advanced.is_empty() {
             tls.connector
                 .connect(stream, &tls.sni)
-                .map_err(|e| Error::Tls {
-                    message: format!("HTTP proxy TLS handshake with {}: {e}", tls.sni),
-                    source: None,
-                })
+                .map_err(crate::engine::tls::handshake_error)
         } else {
             crate::engine::tls::connect_advanced_tls(
                 stream,
@@ -239,24 +179,37 @@ impl HttpOutbound {
 
         stream
             .write_all(request.as_bytes())
-            .map_err(|e| Error::network(format!("Failed to send CONNECT request: {e}")))?;
+            .map_err(|e| Error::network_io("Failed to send CONNECT request", e))?;
 
-        let (head, leftover) = read_head(stream, deadline)?;
-        let status = parse_status_line(&head)?;
-        if status != 200 {
-            return Err(Error::network(format!(
-                "HTTP CONNECT to {target_str} failed with status {status}"
-            )));
-        }
-        Ok(leftover)
+        read_head(stream, deadline, |status, _| {
+            if (200..300).contains(&status) {
+                return Ok(());
+            }
+            Err(connect_failure(
+                status,
+                format!("HTTP CONNECT to {target_str} failed with status {status}"),
+            ))
+        })
     }
 
     /// Establish a tunnel and return a stream positioned at the first
     /// tunnelled byte.
     fn open_tunnel(&self, target: &TargetAddr, timeout: Duration) -> Result<BoxStream> {
-        use super::chain::{Handshake, left};
+        self.open_with_cancel(target, timeout, None)
+    }
+
+    fn open_with_cancel(
+        &self,
+        target: &TargetAddr,
+        timeout: Duration,
+        cancel: Option<&crate::common::CancellationToken>,
+    ) -> Result<BoxStream> {
+        use crate::common::stream::handshake::{cancel_handshake, left};
         let deadline = Instant::now() + timeout;
-        let tcp = self.dial_tcp(left(deadline)?)?;
+        let tcp = self.connect_proxy(left(deadline)?)?;
+        let _guard = cancel
+            .map(|token| cancel_handshake(&tcp, token))
+            .transpose()?;
         tcp.set_read_timeout(Some(left(deadline)?))?;
         tcp.set_write_timeout(Some(left(deadline)?))?;
 
@@ -267,21 +220,75 @@ impl HttpOutbound {
             target
         );
 
-        let mut stream = self.wrap_tls(tcp)?;
-        let mut handshake = Handshake {
-            io: &mut *stream,
-            end: deadline,
-        };
-        let leftover = self.connect_over(&mut handshake, target, deadline)?;
+        let stream = super::tcp::SocketHandshake::handshake_socket(self, tcp, target, deadline)?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
-
         tracing::debug!("HTTP proxy: tunnel established to {target}");
+        Ok(stream)
+    }
+
+    fn establish(
+        &self,
+        mut stream: BoxStream,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        use crate::common::stream::handshake::Handshake;
+        let leftover = self.connect_over(
+            &mut Handshake {
+                io: &mut *stream,
+                end,
+            },
+            target,
+            end,
+        )?;
         Ok(if leftover.is_empty() {
             stream
         } else {
             Box::new(PrefixedStream::new(leftover, stream))
         })
+    }
+}
+
+impl super::tcp::SocketHandshake for HttpOutbound {
+    fn handshake_socket(
+        &self,
+        socket: TcpStream,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        self.establish(self.wrap_tls(socket)?, target, end)
+    }
+}
+
+impl super::StreamHandshake for HttpOutbound {
+    fn accepts_target(&self, _: &TargetAddr) -> bool {
+        self.tls.is_none()
+    }
+
+    fn tunnel_over(
+        &self,
+        stream: BoxStream,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        if self.tls.is_some() {
+            return Err(Error::config(
+                "HTTPS CONNECT requires the first relay position",
+            ));
+        }
+        self.establish(stream, target, end)
+    }
+}
+
+/// Keep the proxy's verdict intact through nested groups and static chains.
+/// Retrying a refused request through another proxy can bypass its policy.
+pub(super) fn connect_failure(status: u16, message: String) -> Error {
+    match status {
+        401 | 407 => Error::auth(message),
+        400..=499 => std::io::Error::new(std::io::ErrorKind::PermissionDenied, message).into(),
+        500..=599 => Error::network(message),
+        _ => Error::protocol(message),
     }
 }
 
@@ -312,17 +319,6 @@ pub(super) fn http_authority(target: &TargetAddr) -> Result<String> {
     })
 }
 
-pub(super) fn wants_tls(config: &OutboundConfig) -> bool {
-    if let Some(explicit) = config.options.get("tls").and_then(|v| v.as_bool()) {
-        return explicit;
-    }
-    config
-        .options
-        .get("security")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("tls"))
-}
-
 impl OutboundProxy for HttpOutbound {
     fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
         Some(super::TcpHop::Http(self, self.tls.is_some()))
@@ -332,7 +328,7 @@ impl OutboundProxy for HttpOutbound {
         // Dial the hop, and when TLS is configured complete the handshake.
         // That is the part of the path this outbound owns; whether the proxy
         // can reach a *destination* is what `test_http_latency` measures.
-        let tcp = self.dial_tcp(HANDSHAKE_TIMEOUT)?;
+        let tcp = self.connect_proxy(HANDSHAKE_TIMEOUT)?;
         let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
         let _ = tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
         let _stream = self.wrap_tls(tcp)?;
@@ -359,18 +355,19 @@ impl OutboundProxy for HttpOutbound {
         probe.finish_stream(probe.bound_stream(tunnel))
     }
 
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
+    fn tcp_dialer(&self) -> Option<&dyn super::TcpDialer> {
+        Some(self)
     }
+}
 
-    fn relay_tcp_with_connection(
+impl super::TcpDialer for HttpOutbound {
+    fn dial_tcp(
         &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<std::sync::Arc<crate::engine::connection_tracker::TrackedConnection>>,
-    ) -> Result<()> {
-        let outbound = self.open_tunnel(&target, HANDSHAKE_TIMEOUT)?;
-        relay_streams!(inbound, outbound, connection)
+        cancel: &crate::common::CancellationToken,
+        target: &TargetAddr,
+    ) -> Result<BoxStream> {
+        super::tcp::check_cancelled(cancel)?;
+        self.open_with_cancel(target, HANDSHAKE_TIMEOUT, Some(cancel))
     }
 }
 
@@ -378,34 +375,49 @@ impl OutboundProxy for HttpOutbound {
 // Response head
 // ---------------------------------------------------------------------------
 
-/// Read a response head (status line + headers) and return it together with
-/// every byte read past it.
+/// Validate the final response and preserve every byte read past its head.
+/// Informational responses share the same byte limit and deadline. A 101
+/// switches protocols and must be checked by the caller (MASQUE Upgrade).
 ///
 /// An idle poll is retried until `deadline` rather than reported as a failure:
 /// the transport under a TLS stream carries a short read timeout so the relay
 /// can poll, and that timeout is not a statement about this handshake.
-pub(super) fn read_head(stream: &mut dyn Read, deadline: Instant) -> Result<(String, Vec<u8>)> {
+pub(super) fn read_head(
+    stream: &mut dyn Read,
+    deadline: Instant,
+    validate: impl FnOnce(u16, &str) -> Result<()>,
+) -> Result<Vec<u8>> {
     let mut buf: Vec<u8> = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
+    let (mut start, mut scan) = (0, 0);
     loop {
         if Instant::now() >= deadline {
             return Err(Error::network(
                 "timed out waiting for the HTTP proxy response head",
             ));
         }
-        if let Some(end) = find_head_end(&buf) {
+        if let Some(offset) = find_head_end(&buf[scan..]) {
+            let end = scan + offset;
             if end > MAX_HEAD {
                 return Err(Error::protocol("HTTP proxy response head too large"));
             }
-            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-            let leftover = buf.split_off(end);
-            return Ok((head, leftover));
+            let head = String::from_utf8_lossy(&buf[start..end]);
+            let status = parse_status_line(&head)?;
+            if status < 200 && status != 101 {
+                start = end;
+                scan = end;
+                continue;
+            }
+            validate(status, &head)?;
+            return Ok(buf.split_off(end));
         }
         if buf.len() >= MAX_HEAD {
-            return Err(Error::network(format!(
+            return Err(Error::protocol(format!(
                 "HTTP proxy response head exceeded {MAX_HEAD} bytes without a blank line"
             )));
         }
+        // Only a delimiter straddling the next read can start in old data.
+        scan = start.max(buf.len().saturating_sub(3));
         match stream.read(&mut chunk) {
             Ok(0) => {
                 return Err(Error::network(
@@ -422,9 +434,7 @@ pub(super) fn read_head(stream: &mut dyn Read, deadline: Instant) -> Result<(Str
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                return Err(Error::network(format!(
-                    "Failed to read HTTP proxy response: {e}"
-                )));
+                return Err(Error::network_io("Failed to read HTTP proxy response", e));
             }
         }
     }
@@ -441,20 +451,22 @@ fn parse_status_line(head: &str) -> Result<u16> {
         .split("\r\n")
         .next()
         .ok_or_else(|| Error::protocol("HTTP proxy sent an empty response"))?;
-    let mut parts = line.split_whitespace();
+    let mut parts = line.split_ascii_whitespace();
     let version = parts
         .next()
         .ok_or_else(|| Error::protocol("HTTP proxy response has no status line"))?;
     if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return Err(Error::protocol(format!(
-            "the proxy's response does not start with an HTTP version: `{}`",
-            truncate_for_log(line)
-        )));
+        return Err(Error::protocol(
+            "the proxy's response does not start with an HTTP version",
+        ));
     }
     let code = parts
         .next()
         .ok_or_else(|| Error::protocol("HTTP proxy response has no status code"))?;
-    if code.len() != 3 || !code.bytes().all(|c| c.is_ascii_digit()) {
+    if code.len() != 3
+        || !code.bytes().all(|c| c.is_ascii_digit())
+        || !matches!(code.as_bytes()[0], b'1'..=b'5')
+    {
         return Err(Error::protocol("Invalid HTTP proxy status code"));
     }
     code.parse::<u16>()
@@ -468,15 +480,6 @@ fn is_idle_poll(error: &std::io::Error) -> bool {
         error.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
     )
-}
-
-/// Keep a peer-controlled string short enough to log on one line.
-fn truncate_for_log(s: &str) -> String {
-    const MAX: usize = 120;
-    if s.len() <= MAX {
-        return s.to_string();
-    }
-    format!("{}…", crate::common::text::truncate_utf8(s, MAX))
 }
 
 #[cfg(test)]
@@ -584,10 +587,16 @@ mod tests {
     fn a_head_is_split_at_the_blank_line_and_the_rest_kept() {
         let raw = b"HTTP/1.1 200 Connection established\r\nServer: p\r\n\r\n\x16\x03\x01payload";
         let mut cursor = Cursor::new(raw.to_vec());
-        let (head, leftover) =
-            read_head(&mut cursor, Instant::now() + Duration::from_secs(1)).unwrap();
-        assert!(head.starts_with("HTTP/1.1 200"));
-        assert_eq!(parse_status_line(&head).unwrap(), 200);
+        let leftover = read_head(
+            &mut cursor,
+            Instant::now() + Duration::from_secs(1),
+            |status, head| {
+                assert!(head.starts_with("HTTP/1.1 200"));
+                assert_eq!(status, 200);
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(leftover, b"\x16\x03\x01payload");
     }
 
@@ -600,10 +609,14 @@ mod tests {
                 Ok(buf.len())
             }
         }
-        let err = read_head(&mut Endless, Instant::now() + Duration::from_secs(1))
-            .map(|_| ())
-            .unwrap_err()
-            .to_string();
+        let err = read_head(
+            &mut Endless,
+            Instant::now() + Duration::from_secs(1),
+            |_, _| Ok(()),
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("exceeded"), "{err}");
     }
 
@@ -616,7 +629,7 @@ mod tests {
             }
         }
         let start = Instant::now();
-        let err = read_head(&mut Idle, start + Duration::from_millis(30))
+        let err = read_head(&mut Idle, start + Duration::from_millis(30), |_, _| Ok(()))
             .map(|_| ())
             .unwrap_err()
             .to_string();
@@ -627,19 +640,26 @@ mod tests {
     #[test]
     fn a_connection_closed_before_the_head_is_an_error() {
         let mut empty = Cursor::new(Vec::new());
-        let err = read_head(&mut empty, Instant::now() + Duration::from_secs(1))
-            .map(|_| ())
-            .unwrap_err()
-            .to_string();
+        let err = read_head(
+            &mut empty,
+            Instant::now() + Duration::from_secs(1),
+            |_, _| Ok(()),
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("closed the connection"), "{err}");
     }
 
     #[test]
-    fn a_non_http_response_names_what_the_peer_actually_sent() {
+    fn malformed_status_lines_do_not_expose_peer_text() {
         let err = parse_status_line("SSH-2.0-OpenSSH_9.6\r\n\r\n")
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not start with an HTTP version"), "{err}");
+        assert!(!err.contains("OpenSSH"));
+        assert!(parse_status_line("HTTP/1.1 099").is_err());
+        assert!(parse_status_line("HTTP/1.1 600").is_err());
         assert!(parse_status_line("HTTP/1.1 abc").is_err());
         assert!(parse_status_line("HTTP/fake 200 OK").is_err());
         assert!(parse_status_line("HTTP/1.1 0200 OK").is_err());
@@ -648,12 +668,32 @@ mod tests {
     }
 
     #[test]
-    fn a_long_status_line_is_truncated_before_it_reaches_a_log() {
-        let line = format!("SSH-2.0-{}", "x".repeat(400));
-        let msg = truncate_for_log(&line);
-        assert!(msg.len() <= 124, "{}", msg.len());
-        assert!(msg.ends_with('…'));
-        assert!(line.len() > msg.len());
+    fn informational_heads_share_limits_and_preserve_the_final_prefix_at_every_split() {
+        let input = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: test\r\n\r\nHTTP/1.1 201 Created\r\n\r\n\x00\xffdata";
+        for split in 0..=input.len() {
+            let mut stream = input[..split].chain(&input[split..]);
+            let mut prefix = read_head(
+                &mut stream,
+                Instant::now() + Duration::from_secs(1),
+                |status, head| {
+                    assert_eq!(status, 201);
+                    assert_eq!(head, "HTTP/1.1 201 Created\r\n\r\n");
+                    Ok(())
+                },
+            )
+            .unwrap();
+            stream.read_to_end(&mut prefix).unwrap();
+            assert_eq!(prefix, b"\x00\xffdata");
+        }
+        let mut repeated = Cursor::new(b"HTTP/1.1 103 Early Hints\r\n\r\n".repeat(800));
+        assert!(matches!(
+            read_head(
+                &mut repeated,
+                Instant::now() + Duration::from_secs(1),
+                |_, _| panic!()
+            ),
+            Err(Error::Protocol { .. })
+        ));
     }
 
     /// The full path over a real socket, including the over-read: the fake
@@ -692,7 +732,11 @@ mod tests {
         ))
         .unwrap();
 
-        let mut tunnel = out.open_tunnel(&target, Duration::from_secs(5)).unwrap();
+        let mut tunnel = out
+            .tcp_dialer()
+            .unwrap()
+            .dial_tcp(&crate::common::CancellationToken::new(), &target)
+            .unwrap();
         let mut greeting = [0u8; 12];
         tunnel.read_exact(&mut greeting).unwrap();
         assert_eq!(&greeting, b"\x4a\x00\x00\x00GREETING");
@@ -829,8 +873,8 @@ mod tests {
                 Duration::from_secs(5),
             )
             .map(|_| ())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("407"), "{err}");
+            .unwrap_err();
+        assert!(matches!(err, Error::Auth { username: None, .. }));
+        assert!(err.to_string().contains("407"), "{err}");
     }
 }

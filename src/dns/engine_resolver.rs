@@ -51,6 +51,7 @@ use recurse_x::routing::{FallbackFilter, NameserverPolicy, Route};
 use recurse_x::{ErrorKind, Name, Rcode, Resolver, RrType};
 use tracing::{debug, info, warn};
 
+use crate::common::socket::DnsRole;
 use crate::dns::bogon;
 use crate::dns::pattern::{LOOPBACK, is_localhost};
 use crate::dns::persistence::SnapshotStore;
@@ -154,6 +155,11 @@ pub struct EngineDnsSettings {
     /// The profile's `default-nameserver`: resolvers used for the hostname of an
     /// upstream that is itself named by one.
     pub default_nameserver: Vec<String>,
+    pub proxy_servers: Vec<String>,
+    pub proxy_policy: HashMap<String, Vec<String>>,
+    pub proxy_hosts: HashMap<String, IpAddr>,
+    pub direct_servers: Vec<String>,
+    pub direct_follow_policy: bool,
     /// `nameserver-policy`.
     pub policy: HashMap<String, Vec<String>>,
     /// `hosts`, already parsed.
@@ -183,6 +189,11 @@ impl Default for EngineDnsSettings {
             nameservers: Vec::new(),
             fallback: Vec::new(),
             default_nameserver: Vec::new(),
+            proxy_servers: Vec::new(),
+            proxy_policy: HashMap::new(),
+            proxy_hosts: HashMap::new(),
+            direct_servers: Vec::new(),
+            direct_follow_policy: false,
             policy: HashMap::new(),
             hosts: HashMap::new(),
             cache_size: 4096,
@@ -243,6 +254,7 @@ impl Validation {
 /// Split from [`EngineResolver`] so that "the profile makes sense" and "the
 /// network is reachable" are different facts, reported at different times.
 struct Plan {
+    role: DnsRole,
     /// `nameservers`, in order.
     default: Vec<Upstream>,
     /// `fallback`, in order.
@@ -329,19 +341,35 @@ impl Default for Live {
 pub struct EngineResolver {
     plan: Arc<Plan>,
     live: RwLock<Live>,
+    direct: Option<Box<Self>>,
+    proxy: Option<Box<Self>>,
+    proxy_hosts: Option<Box<HostsTable>>,
+    direct_follow_policy: bool,
+}
+
+impl crate::common::socket::HostResolver for EngineResolver {
+    fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        EngineResolver::resolve(self, host, port)
+    }
+
+    fn resolve_for(&self, role: DnsRole, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_socket(role, host, port)
+    }
 }
 
 impl EngineResolver {
     /// Build a resolver from just `nameservers` and `nameserver-policy`.
     ///
-    /// The degenerate form: no fallback, no hosts, default cache. Used by
-    /// tests and by callers that have no full DNS section to hand.
+    /// The convenience constructor reports a malformed plan as `None`.
+    /// Runtime profiles use `from_settings`, which keeps an explicit invalid
+    /// upstream closed so callers cannot silently fall back to system DNS.
     pub fn new(nameservers: &[String], policy: &HashMap<String, Vec<String>>) -> Option<Self> {
         Self::from_settings(EngineDnsSettings {
             nameservers: nameservers.to_vec(),
             policy: policy.clone(),
             ..EngineDnsSettings::default()
         })
+        .filter(|resolver| resolver.plan.routes.is_some())
     }
 
     /// Validate a DNS section into a resolver plan.
@@ -349,11 +377,82 @@ impl EngineResolver {
     /// Without servers, policies or static hosts the caller keeps its existing
     /// resolver. Hosts-only plans retain that same path for unmatched names.
     pub fn from_settings(settings: EngineDnsSettings) -> Option<Self> {
+        Self::with_country_lookup(settings, |codes| {
+            country_lookup(
+                codes,
+                crate::geodata::geoip::GeoIpManager::with_lazy_discovery(),
+            )
+        })
+    }
+
+    /// Construct the classifier only for profiles with an active country filter.
+    /// Returning `None` keeps CIDR, domain and bogon checks enabled.
+    pub fn with_country_lookup(
+        settings: EngineDnsSettings,
+        classifier: impl FnOnce(&[String]) -> Option<CountryLookup>,
+    ) -> Option<Self> {
         super::transport::install();
-        let snapshots = SnapshotStore::for_profile(&settings);
-        let anchors = trust_anchors(settings.dnssec, settings.dnssec_trust_anchors.as_deref());
+        Self::build_plan(settings, classifier, DnsRole::General, &[])
+    }
+
+    fn build_plan(
+        mut settings: EngineDnsSettings,
+        classifier: impl FnOnce(&[String]) -> Option<CountryLookup>,
+        role: DnsRole,
+        inherited_bootstrap: &[Upstream],
+    ) -> Option<Self> {
         let default = parse_upstreams(&settings.nameservers, "nameservers");
         let fallback = parse_upstreams(&settings.fallback, "fallback");
+        let mut bootstrap = bootstrap_candidates(&settings.default_nameserver, &default, &fallback);
+        if bootstrap.is_empty() {
+            bootstrap.extend_from_slice(inherited_bootstrap);
+            if settings.persist.is_some() {
+                // Include the actual bootstrap policy in the snapshot namespace.
+                settings
+                    .default_nameserver
+                    .extend(inherited_bootstrap.iter().map(ToString::to_string));
+            }
+        }
+        let direct_servers = std::mem::take(&mut settings.direct_servers);
+        let proxy_servers = std::mem::take(&mut settings.proxy_servers);
+        let proxy_policy = std::mem::take(&mut settings.proxy_policy);
+        // Only configured roles have a second plan. Forwarders and caches are
+        // lazy. The shared hosts table is checked before a role is consulted.
+        let child_plan = |role, nameservers: Vec<String>, policy: HashMap<String, Vec<String>>| {
+            if nameservers.is_empty() && policy.is_empty() {
+                return None;
+            }
+            let child = EngineDnsSettings {
+                nameservers,
+                policy,
+                default_nameserver: settings.default_nameserver.clone(),
+                cache_size: settings.cache_size,
+                query_budget_ms: settings.query_budget_ms,
+                max_ttl_cap: settings.max_ttl_cap,
+                negative_ttl_cap: settings.negative_ttl_cap,
+                stale_window_secs: settings.stale_window_secs,
+                dnssec: settings.dnssec,
+                dnssec_trust_anchors: settings.dnssec_trust_anchors.clone(),
+                persist: settings.persist.clone(),
+                ..Default::default()
+            };
+            // Dedicated upstreams have no fallback classifier. A function item
+            // keeps this instantiation independent of the caller's closure.
+            fn no_country_filter(_: &[String]) -> Option<CountryLookup> {
+                None
+            }
+            Self::build_plan(
+                child,
+                no_country_filter as fn(&[String]) -> _,
+                role,
+                &bootstrap,
+            )
+            .map(Box::new)
+        };
+        let direct = child_plan(DnsRole::Direct, direct_servers, HashMap::new());
+        let proxy = child_plan(DnsRole::ProxyServer, proxy_servers, proxy_policy);
+        let snapshots = SnapshotStore::for_profile(&settings);
+        let anchors = trust_anchors(settings.dnssec, settings.dnssec_trust_anchors.as_deref());
         let mut valid = anchors.is_ok()
             && default.len() == settings.nameservers.len()
             && fallback.len() == settings.fallback.len()
@@ -382,7 +481,6 @@ impl EngineResolver {
             policy.push(group);
         }
         // A malformed low-level plan must not fall back to system DNS.
-        let bootstrap = bootstrap_candidates(&settings.default_nameserver, &default, &fallback);
         valid &= valid_transport_group(&bootstrap)
             && settings
                 .default_nameserver
@@ -407,6 +505,8 @@ impl EngineResolver {
         }
 
         let (hosts, pins_localhost_subtree) = hosts_table(&settings.hosts);
+        let proxy_hosts = (!settings.proxy_hosts.is_empty())
+            .then(|| Box::new(hosts_table(&settings.proxy_hosts).0));
         let requested_tunnel = settings
             .nameservers
             .iter()
@@ -422,8 +522,12 @@ impl EngineResolver {
             && !requested_tunnel
             && snapshots.is_none()
             && default.is_empty()
+            && settings.nameservers.is_empty()
             && policy.is_empty()
             && hosts.is_empty()
+            && proxy_hosts.is_none()
+            && direct.is_none()
+            && proxy.is_none()
         {
             return None;
         }
@@ -441,8 +545,7 @@ impl EngineResolver {
 
         let (countries, country) = if explicit_fallback && settings.geoip {
             let countries = vec![settings.geoip_code.trim().to_ascii_uppercase()];
-            let manager = crate::engine::geoip::GeoIpManager::with_lazy_discovery();
-            let country = country_lookup(&countries, manager);
+            let country = classifier(&countries);
             (countries, country)
         } else {
             (Vec::new(), None)
@@ -469,7 +572,12 @@ impl EngineResolver {
 
         let capacity = settings.cache_size.clamp(1, 65_536);
         Some(Self {
+            direct,
+            proxy,
+            proxy_hosts,
+            direct_follow_policy: settings.direct_follow_policy,
             plan: Arc::new(Plan {
+                role,
                 default,
                 fallback,
                 routes,
@@ -518,11 +626,18 @@ impl EngineResolver {
                 .persist_cache()
                 .map_err(|_| io::Error::other("DNS snapshot save failed"))?;
         }
+        drop(live);
+        for child in self.direct.iter().chain(&self.proxy) {
+            saved += child.persist_cache()?;
+        }
         Ok(saved)
     }
 
-    fn retire_writers(&self) {
+    pub(crate) fn retire_writers(&self) {
         if self.plan.snapshots.is_some() {
+            for child in self.direct.iter().chain(&self.proxy) {
+                child.retire_writers();
+            }
             let mut live = self.live.write();
             let old = std::mem::take(&mut *live);
             live.retired = true;
@@ -602,12 +717,14 @@ impl EngineResolver {
     /// for such a name: the system answer is exactly what the policy exists
     /// to bypass (a decoy for a subscription node, typically).
     pub fn uses_policy(&self, host: &str) -> bool {
-        parse_name(host).is_ok_and(|name| {
-            self.plan
-                .routes
-                .as_ref()
-                .is_none_or(|routes| routes.route(&name) != Route::Default)
-        })
+        parse_name(host).is_ok_and(|name| self.has_route(&name))
+    }
+
+    fn has_route(&self, name: &Name) -> bool {
+        self.plan
+            .routes
+            .as_ref()
+            .is_none_or(|routes| routes.route(name) != Route::Default)
     }
 
     /// Resolve `host` into addresses of a single family.
@@ -711,18 +828,41 @@ impl EngineResolver {
     /// the race with nothing to race. v4 answers stay first, so a caller
     /// without racing still dials v4 first and falls back to v6.
     pub fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_socket(DnsRole::General, host, port)
+    }
+
+    fn resolve_socket(&self, role: DnsRole, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
 
         let name = parse_name(host)?;
-        if let Some(addresses) = self.local_addresses(&name) {
+        let scoped = || {
+            if role != DnsRole::ProxyServer {
+                return None;
+            }
+            self.proxy_hosts.as_ref()?.lookup(&name)
+        };
+        if let Some(addresses) = self.local_addresses(&name).or_else(scoped) {
             return Ok(addresses
                 .iter()
                 .map(|&ip| SocketAddr::new(ip, port))
                 .collect());
         }
-        if self.hosts_only() {
+        // A policy-only proxy plan inherits the ordinary resolver for a miss.
+        // Select once, before any query, so a timeout or NXDOMAIN never retries
+        // through a different upstream or leaks a private name to the system.
+        let selected = match role {
+            DnsRole::Direct if self.direct_follow_policy && self.has_route(&name) => self,
+            DnsRole::Direct => self.direct.as_deref().unwrap_or(self),
+            DnsRole::ProxyServer => self
+                .proxy
+                .as_deref()
+                .filter(|child| !child.plan.default.is_empty() || child.has_route(&name))
+                .unwrap_or(self),
+            DnsRole::General => self,
+        };
+        if selected.hosts_only() {
             let mut addresses = crate::common::socket::resolve_system_ips(host)?;
             addresses.sort_by_key(IpAddr::is_ipv6);
             return Ok(addresses
@@ -730,7 +870,7 @@ impl EngineResolver {
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect());
         }
-        let (v4, v6) = self.routed_query(name)?.both()?;
+        let (v4, v6) = selected.routed_query(name)?.both()?;
         Ok(crate::common::socket::unique_addresses(
             v4.into_iter().chain(v6).map(|ip| SocketAddr::new(ip, port)),
         ))
@@ -852,7 +992,11 @@ impl Plan {
         Some(ResolverConfig {
             cache: self.cache,
             persist: self.persistence(match role {
-                Role::Engine => "engine",
+                Role::Engine => match self.role {
+                    DnsRole::General => "engine",
+                    DnsRole::Direct => "direct",
+                    DnsRole::ProxyServer => "proxy-server",
+                },
                 Role::Client => "listener",
             }),
             dns: DnsPolicy {
@@ -1151,9 +1295,8 @@ fn hosts_table(hosts: &HashMap<String, IpAddr>) -> (HostsTable, bool) {
 /// Keep other fallback signals active when a requested country is unavailable.
 fn country_lookup(
     codes: &[String],
-    manager: crate::engine::geoip::GeoIpManager,
+    manager: impl crate::geodata::geoip::CountryMatcher + 'static,
 ) -> Option<CountryLookup> {
-    use crate::engine::geoip::CountryMatcher;
     // A site-only installation reports is_loaded(), but cannot classify any
     // IP. Arming that matcher would retry every public address via fallback.
     for code in codes {
@@ -1353,6 +1496,9 @@ pub fn clear() {
 }
 
 fn replace_resolver(next: Option<Arc<EngineResolver>>, owner: Option<&Weak<EngineResolver>>) {
+    crate::common::socket::register_default_resolver(|| {
+        resolver().map(|resolver| resolver as Arc<dyn crate::common::socket::HostResolver>)
+    });
     // Serialize final snapshots without holding the lookup lock across disk I/O.
     static REPLACE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _guard = REPLACE.lock();
@@ -1710,7 +1856,7 @@ mod tests {
 
     #[test]
     fn country_filter_requires_an_address_source_for_the_configured_code() {
-        use crate::engine::geoip::{
+        use crate::geodata::geoip::{
             GeoIpManager,
             tests::{geoip_fixture, geosite_fixture},
         };
@@ -1731,16 +1877,20 @@ mod tests {
             })
         });
         let (fallback, _fallback) = spawn_udp_server(|_| Some(Ipv4Addr::new(1, 1, 1, 1)));
-        let mut resolver = EngineResolver::from_settings(EngineDnsSettings {
-            nameservers: vec![format!("127.0.0.1:{primary}")],
-            fallback: vec![format!("127.0.0.1:{fallback}")],
-            geoip: false,
-            ..Default::default()
-        })
+        let resolver = EngineResolver::with_country_lookup(
+            EngineDnsSettings {
+                nameservers: vec![format!("127.0.0.1:{primary}")],
+                fallback: vec![format!("127.0.0.1:{fallback}")],
+                geoip: true,
+                geoip_code: "cn".into(),
+                ..Default::default()
+            },
+            |requested| {
+                assert_eq!(requested, codes);
+                country_lookup(requested, manager)
+            },
+        )
         .unwrap();
-        let plan = Arc::get_mut(&mut resolver.plan).unwrap();
-        plan.country = country_lookup(&codes, manager);
-        plan.suspect.countries = codes;
         for _ in 0..2 {
             assert_eq!(
                 resolver.resolve_ips("inside.test", false).unwrap(),
@@ -2016,13 +2166,41 @@ mod tests {
         assert!(resolver.stats().is_none());
     }
 
-    /// A profile that names nothing usable leaves the system resolver in place,
-    /// which is a different outcome from a resolver that cannot be reached yet.
+    /// The convenience constructor rejects unusable input before any query.
     #[test]
     fn a_profile_without_usable_servers_is_not_a_resolver() {
         assert!(EngineResolver::new(&[], &HashMap::new()).is_none());
         assert!(EngineResolver::new(&["not a dns server".to_string()], &HashMap::new()).is_none());
         assert!(EngineResolver::new(&["8.8.8.8".to_string()], &HashMap::new()).is_some());
+    }
+
+    #[test]
+    fn malformed_runtime_upstreams_never_enable_another_resolver() {
+        let capture = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        capture.set_nonblocking(true).unwrap();
+        let invalid = vec!["not a dns server".to_owned()];
+        let dns = EngineResolver::from_settings(EngineDnsSettings {
+            nameservers: invalid.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!dns.hosts_only());
+        assert!(dns.client_resolver().is_none());
+        assert!(dns.resolve("private.test", 443).is_err());
+        let dns = EngineResolver::from_settings(EngineDnsSettings {
+            nameservers: vec![capture.local_addr().unwrap().to_string()],
+            direct_servers: invalid.clone(),
+            proxy_servers: invalid,
+            ..Default::default()
+        })
+        .unwrap();
+        for role in [DnsRole::Direct, DnsRole::ProxyServer] {
+            assert!(dns.resolve_socket(role, "private.test", 443).is_err());
+        }
+        assert_eq!(
+            capture.recv(&mut [0; 512]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     /// Building the resolver is deferred, and a literal upstream needs no
@@ -2390,19 +2568,15 @@ mod tests {
     #[test]
     fn profile_limits_reach_both_roles_and_stats_do_not_start_a_resolver() {
         let (port, _) = spawn_udp_server(|_| Some(Ipv4Addr::new(192, 0, 2, 2)));
-        let profile = crate::engine::Config::import_yaml(&format!(
-            r#"
-mixed-port: 17890
-dns:
-  nameserver: ['127.0.0.1:{port}']
-  query-budget-ms: 1250
-  max_ttl_cap: 15
-  negative-ttl-cap: 12
-  stale-window-secs: 0
-"#
-        ))
+        let engine = EngineResolver::from_settings(EngineDnsSettings {
+            nameservers: vec![format!("127.0.0.1:{port}")],
+            query_budget_ms: 1250,
+            max_ttl_cap: 15,
+            negative_ttl_cap: 12,
+            stale_window_secs: 0,
+            ..Default::default()
+        })
         .unwrap();
-        let engine = EngineResolver::from_settings(profile.config.dns.resolver_settings()).unwrap();
         assert!(engine.stats().is_none());
         for _ in 0..2 {
             let answer = engine.address_answer("counter.test", false).unwrap();
@@ -2419,21 +2593,6 @@ dns:
             assert_eq!(cfg.cache.max_ttl_cap, 15);
             assert_eq!(cfg.cache.negative_ttl_cap, 12);
             assert_eq!(cfg.cache.stale_window_secs, 0);
-        }
-        for invalid in [
-            "query-budget-ms: 0",
-            "negative-ttl-cap: 301",
-            "max-ttl-cap: 604801",
-            "stale-window-secs: 259201",
-            "cache-size: 65537",
-            "max_ttl_cap: 20, max-ttl-cap: 25",
-        ] {
-            assert!(
-                crate::engine::Config::import_yaml(&format!(
-                    "mixed-port: 17890\ndns: {{{invalid}}}"
-                ))
-                .is_err()
-            );
         }
     }
 
