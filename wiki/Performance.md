@@ -45,6 +45,35 @@
 
 另起 6 轮固定驱动复测。基线驱动通过 `CORDUIT_BENCH_PROXY` 和 `CORDUIT_BENCH_PID` 先后连接两个版本的独立代理进程，轮流调整先后顺序。代理 CPU 时间的中位数从 600.00 降至 562.40 ms/GiB，单路下载吞吐的中位数从 1,300.90 降至 815.30 MiB/s。这组 CPU 时间与前 12 轮的变化方向相反，两组的单路下载中位数均下降。配对差波动较大，当前样本不足以确定下载吞吐变化的原因。[驱动的外部代理入口](../benches/relay.rs)
 
+### 当前传输构建与 Concord 配对复测
+
+2026-12-25 在同一台 Windows 11 x64 主机上，用 Rust 1.100.1、Cargo 默认特性和 `f13b8e2` 编译 Release 驱动。两款代理都使用同一驱动，在 IPv4 回环上运行 SOCKS5 DIRECT。Concord `v0.1.0+3` 和 `v0.1.1+3` 分开测试，每个版本对 TCP 和 UDP 各配对八轮，代理轮流先启动。每次 TCP 测量校验 1.25 GiB 数据，每次 UDP 测量校验 4,096 次请求和 8,192 次应答。[逐轮数据及程序摘要](../benches/relay/windows-x64-2026-12-25-concord-paired.txt)
+
+64 次测量全部完成。以下为对照 `v0.1.1+3` 的中位数和逐轮配对差范围，差值为 Corduit 减 Concord。
+
+| 指标 | Corduit | Concord | 配对差范围 |
+| --- | ---: | ---: | ---: |
+| TCP 上传（MiB/s） | 1,235.30 | 1,259.00 | −603.40 至 +428.80 |
+| TCP 下载（MiB/s） | 1,099.65 | 880.65 | +29.40 至 +650.30 |
+| TCP 全双工（MiB/s） | 1,430.10 | 1,230.85 | −228.50 至 +402.80 |
+| TCP 八路下载（MiB/s） | 6,109.05 | 6,060.70 | −2,918.50 至 +1,052.00 |
+| TCP RTT P99（µs） | 113.75 | 125.25 | −24.40 至 +3.10 |
+| TCP 代理 CPU（ms/GiB） | 687.60 | 912.40 | −299.20 至 −75.20 |
+| TCP 128 条空闲连接私有提交量（MiB） | 2.72 | 6.04 | −3.43 至 −2.98 |
+| UDP 请求（次/秒） | 27,071.75 | 29,028.80 | −4,030.60 至 −1,016.70 |
+| UDP 批次 P99（µs） | 344.35 | 369.05 | −42.70 至 +22.50 |
+| UDP 代理 CPU（ms/轮） | 187.50 | 312.00 | −172.00 至 0.00 |
+| UDP 计时结束工作集（MiB） | 11.23 | 19.15 | −8.94 至 −7.67 |
+
+对照 `v0.1.0+3` 时，Corduit 的 TCP 代理 CPU 中位数为 662.40 ms/GiB，Concord 为 894.00 ms/GiB。两组均观察到 Corduit 的 TCP 代理 CPU 和内存更低、UDP 吞吐较低。UDP 吞吐对旧版的配对差为 −2,196 至 −796 次请求每秒，TCP 下载对旧版的配对差跨零。共享主机上的测量范围无法代表公网、加密链路或长期负载。
+
+复测 `v0.1.1+3` 时，按下方的[构建和校验](#构建和校验)获取 `$relayExe`，并将 `$releaseDirectory` 指向存放 `concord-v0.1.1.3-x86_64-pc-windows-msvc.exe` 的目录。省略 `-ConcordVersion` 可复测 `v0.1.0+3`。上述记录由继承宿主环境的独立进程采集。对照脚本使用精简的子进程环境，两个模式各完成了一轮复验。[对照脚本](../scripts/compare-relay.ps1) · [Concord v0.1.1+3 发行版](https://github.com/concord-net/concord/releases/tag/v0.1.1%2B3)
+
+```powershell
+.\scripts\compare-relay.ps1 -Driver $relayExe -Assets $releaseDirectory -ConcordVersion 0.1.1+3 -Rounds 8 -ConcordOnly
+.\scripts\compare-relay.ps1 -Driver $relayExe -Assets $releaseDirectory -ConcordVersion 0.1.1+3 -Rounds 8 -Socks5Udp
+```
+
 ## 文本规则集加载
 
 ### 按层构建域名索引

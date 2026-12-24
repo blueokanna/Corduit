@@ -87,6 +87,8 @@ cargo test --locked --all-features --test transport_interop -- --ignored --exact
 
 核对 [ShadowQUIC 0.4.16](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16) 对应平台的发布文件摘要，将 `CORDUIT_SHADOWQUIC` 指向可执行文件。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication`，确认实际运行一项测试。[该用例](../src/engine/outbound/shadowquic/tests.rs)检查 TCP 双向收发、访问同一目标的两条独立 UDP 映射、每次请求的两份应答及错误口令拒绝。认证失败后缓存应为空。
 
+在 `f13b8e2` 上，Hysteria2 `v2.9.0` 和 ShadowQUIC `v0.4.16` 的 Windows x64 独立服务端均通过各自的精确测试用例。复测 Hysteria2 时，将 `CORDUIT_HYSTERIA_V2` 指向服务端，并选择 `engine::outbound::quic_interop::tcp::reference_server_v2_roundtrip`。Concord `v0.1.1+3` 也通过了 `concord_shadowsocks`。[Hysteria2 发行版](https://github.com/HyNetworks/hysteria/releases/tag/app%2Fv2.9.0) · [ShadowQUIC 发行版](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16)
+
 [本地入站测试](../src/engine/inbound/protocol/tests.rs)在一条 TLS 连接上打开两个访问同一目标的 XUDP 会话，检查独立源端口、交错回包、单个会话关闭和会话号复用。Shadowsocks 测试使用单字符域名收发空报文，核对跨监听器、跨重载的重放拒绝及不同实例间的隔离。其他用例检查 UDP 绑定冲突回滚和仅启用 TCP 的配置。
 
 DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映射的迟到报文不会进入新关联。Xray 独立互通覆盖 [28 组传输](Performance.md#vlessvmess-和-trojan-互通验证)。
@@ -127,6 +129,8 @@ Linux 验收脚本在同一隔离网络命名空间启动 OpenVPN 2.6。OpenVPN 
 
 [TCP 记录](../benches/relay/windows-x64-2026-12-24-socks5-tcp-paired.txt)覆盖 Corduit 0.4.9、Concord v0.1.0+3、mihomo v1.19.35 和 sing-box 1.14.10 各 12 轮，每个内核在各顺位出现三次。每次建立 128 条隧道，校验 1.25 GiB 数据，再在另一条已建隧道上计时 512 次单字节回显。Corduit 与 Concord 的代理 CPU 时间分别为 618.80 和 824.80 ms/GiB。Corduit 四项吞吐中位数均较低，吞吐和 RTT 配对差区间均跨零。复测 TCP 时去掉 `-Socks5Udp`，备齐三个发布文件。[完整对照表](Performance.md#049-的十二轮-tcp-对照)
 
+`f13b8e2` 与 Concord `v0.1.0+3`、`v0.1.1+3` 交替运行的 64 次 TCP 和 UDP 测量全部完成。对照 `v0.1.1+3`，两者的 TCP 下载中位数为 1,099.65 和 880.65 MiB/s，代理 CPU 为 687.60 和 912.40 ms/GiB。UDP 吞吐为每秒 27,071.75 和 29,028.80 次请求，工作集为 11.23 和 19.15 MiB。这四项差异在与新版配对的八轮中方向一致。结果覆盖 IPv4 回环直连。复测时传入 `-ConcordVersion 0.1.1+3 -Rounds 8`，加 `-ConcordOnly` 测 TCP，加 `-Socks5Udp` 测 UDP。[原始数据](../benches/relay/windows-x64-2026-12-25-concord-paired.txt) · [脚本](../scripts/compare-relay.ps1)
+
 ### 资源回归
 
 定时器测试保留一项更早到期的任务，同时取消 10,000 项待执行任务。取消后队列中应只剩一项任务和一条截止时间索引。另有一项测试在周期定时器重新排程后取消它，检查回调捕获的状态是否释放。[定时器测试](../src/common/timer.rs)
@@ -152,6 +156,14 @@ Linux CI 使用 Clang 和 compiler-rt 分别执行三个目标。每周任务更
 [执行脚本](../scripts/fuzz_profiles.py)检查 LLVM 边覆盖率计数器、非零覆盖率和实际完成次数。语料和失败输入分别存放在 `target/profile-fuzz`、`target/wasm-fuzz` 与 `target/wire-fuzz`。用 `--work` 设置独立目录，用 `--runs` 增加次数。`CLANG` 指定编译器，`CORDUIT_LIBFUZZER` 指定运行库归档路径。Windows x64 的 MSVC 构建会自动查找 `clang_rt.asan_dynamic_runtime_thunk-x86_64.lib` 来链接计数器边界，可用 `--runtime` 覆盖路径。AddressSanitizer 需要另行插桩。语料库不得包含生产凭据。
 
 Windows x64 使用种子 `20261224` 完成了三项扩展测试的全部迭代。该构建的 LLVM 覆盖计数分别为配置 10,203、WebAssembly 3,670、数据包 1,234。加入 UoT 中继组后，配置目标使用同一种子运行了 16,384 次，检查 YAML 和 RustBinary 往返后组能力是否一致。
+
+## 兼容范围与设备验收
+
+Corduit 支持 Snell v3–v5、标准 WireGuard 和 ShadowTLS v3。Concord 公布的支持范围还包括 Snell v6、AmneziaWG 选项和 ShadowTLS v1、v2。使用 `URL-REGEX`、`USER-AGENT` 或命名 `SCRIPT` 规则的 Concord 配置需要迁移。SOCKS5 和 Shadowsocks 回环用例验证流量转发，配置兼容性需单独核对。[Concord v0.1.1+3 功能列表](https://github.com/concord-net/concord/tree/v0.1.1%2B3) · [Corduit 规则](Rules.md)
+
+Mieru 使用 TCP 作为外层传输，SSH 转发 TCP，SSTP 通过 IPCP 协商 IPv4。通用 IP 分片重组和按 `rule-set:`、`geosite:` 实时选择 DNS 上游仍待实现。这两个 DNS 选择器已可用于 Fake-IP 排除。[传输协议](Transports.zh-CN.md) · [DNS 配置](Configuration.md)
+
+五项隔离 tailnet 用例均在 Windows 上通过，覆盖 TCP 半关闭、UDP 来源身份、多回包和撤销现有流量的权限。真实入网及 ACL 验证需要获授权的 tailnet。Windows 验收环境中，Tailscale 返回 `NoState`，`adb devices -l` 未列出设备。Apple Packet Tunnel 的实际运行及按应用分流仍需在符合条件的设备上使用签名构建验证。[Tailnet 用例](../src/engine/outbound/tailscale/tests/mesh_tests.rs) · [Packet Tunnel](Apple-Packet-Tunnel.zh-CN.md)
 
 ## 系统流量策略
 

@@ -87,6 +87,8 @@ The pinned sing-box tests run Hysteria v1, Hysteria2 and TUIC v5 with IPv4 and I
 
 For [ShadowQUIC 0.4.16](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16), verify the release digest for your platform and set `CORDUIT_SHADOWQUIC` to the executable. Run `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication`. Confirm that one test ran. The [test](../src/engine/outbound/shadowquic/tests.rs) checks TCP in both directions, two independent UDP mappings to the same destination, two replies per request and rejection of an incorrect password. A rejected session must leave the cache empty.
 
+The standalone Hysteria2 `v2.9.0` and ShadowQUIC `v0.4.16` Windows x64 executables both passed their exact peer cases on `f13b8e2`. Set `CORDUIT_HYSTERIA_V2` and run the exact case `engine::outbound::quic_interop::tcp::reference_server_v2_roundtrip` for the standalone Hysteria2 server. Concord `v0.1.1+3` also passed `concord_shadowsocks`. [Hysteria2 release](https://github.com/HyNetworks/hysteria/releases/tag/app%2Fv2.9.0) · [ShadowQUIC release](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16)
+
 The [local listener tests](../src/engine/inbound/protocol/tests.rs) open two XUDP sessions to the same destination over one TLS connection. They check distinct source ports, interleaved replies, closing one session and reusing its ID. Shadowsocks tests send empty datagrams to a single-character host, check replay rejection across listeners and reloads, and verify isolation between engines. Additional cases cover recovery from a UDP bind conflict and TCP-only operation.
 
 DIRECT and ShadowsocksR tests keep the reply sink alive across a disconnect. A delayed packet for the retired mapping must never appear on the next association. For the independent Xray tests, see the [28 transport combinations and archive hashes](Performance.md#vlessvmess-和-trojan-互通验证).
@@ -127,6 +129,8 @@ On Windows, pass `-Rounds 12 -Socks5Udp` to the [comparison script](../scripts/c
 
 The [TCP data](../benches/relay/windows-x64-2026-12-24-socks5-tcp-paired.txt) cover 12 rounds each for Corduit 0.4.9, Concord v0.1.0+3, mihomo v1.19.35 and sing-box 1.14.10. Each engine ran three times in each position. Each trial opened 128 tunnels, verified 1.25 GiB of bulk traffic and measured 512 one-byte echoes on a separate tunnel. Corduit and Concord used 618.80 and 824.80 ms of proxy CPU per GiB respectively. Corduit's median throughput was lower in all four workloads. The paired intervals for throughput and RTT included zero. Omit `-Socks5Udp` and supply all three release assets for the TCP comparison.
 
+On `f13b8e2`, all 64 alternating TCP and UDP trials against Concord `v0.1.0+3` and `v0.1.1+3` completed. Against `v0.1.1+3`, Corduit downloaded 1,099.65 versus 880.65 MiB/s and used 687.60 versus 912.40 ms of proxy CPU per GiB. UDP completed 27,071.75 versus 29,028.80 requests/s with working sets of 11.23 versus 19.15 MiB. The download, TCP CPU, UDP throughput and UDP working-set differences kept their signs across the eight newer-release pairs. Results apply to this IPv4 loopback workload. Pass `-ConcordVersion 0.1.1+3 -Rounds 8` with `-ConcordOnly` for TCP or `-Socks5Udp` for UDP. [Raw data](../benches/relay/windows-x64-2026-12-25-concord-paired.txt) · [Runner](../scripts/compare-relay.ps1)
+
 ### Resource regressions
 
 The timer regression cancels 10,000 pending jobs while one earlier deadline stays armed. The queue must retain exactly one job and one deadline index entry. A separate check cancels a repeating timer after its callback has rearmed and verifies that it releases captured state. [Timer tests](../src/common/timer.rs)
@@ -152,6 +156,14 @@ The extended run on Windows x64 completed all three iteration counts with seed `
 - [Packets](../fuzz/fuzz_targets/wire_packets.rs) compares streaming and borrowed SOCKS and UoT address decoders, checks STUN normalization and exercises IPv4 and IPv6 TCP/UDP. It compares SIP022 plaintext headers with a separate streaming parser and the replay bitmap with a list of packet numbers. It also compares streaming and complete SSTP frames and checks control attributes and PPP round trips. Generated packets cover atomic IPv6 fragments, truncation and payload corruption. Ordinary IPv6 UDP requires a nonzero checksum.
 
 The [runner](../scripts/fuzz_profiles.py) checks LLVM edge counters, nonzero coverage and the completed run count. Corpora and failing inputs live under `target/profile-fuzz`, `target/wasm-fuzz` and `target/wire-fuzz`. Use `--work` for a separate directory and `--runs` for longer runs. `CLANG` selects the compiler and `CORDUIT_LIBFUZZER` overrides the runtime archive path. On MSVC the runner locates `clang_rt.asan_dynamic_runtime_thunk-x86_64.lib` for x64 coverage boundaries. Use `--runtime` to override its path. AddressSanitizer requires separate instrumentation. Keep production credentials out of the corpus.
+
+## Compatibility and device acceptance
+
+Corduit supports Snell v3–v5, standard WireGuard and ShadowTLS v3. Concord advertises Snell v6, AmneziaWG options and ShadowTLS v1–v3. Concord profiles that use `URL-REGEX`, `USER-AGENT` or named `SCRIPT` rules also need migration. The SOCKS5 and Shadowsocks fixtures exercise traffic forwarding and do not establish profile compatibility. [Concord v0.1.1+3 feature list](https://github.com/concord-net/concord/tree/v0.1.1%2B3) · [Corduit rules](Rules.md)
+
+Mieru uses TCP for the outer transport, SSH forwards TCP, and SSTP negotiates IPv4 through IPCP. General IP fragment reassembly and live `rule-set:` and `geosite:` DNS upstream selection remain open. The DNS selectors already work for Fake-IP exclusion. [Transports](Transports.md) · [DNS configuration](Configuration.md)
+
+All five isolated tailnet cases passed on Windows. They check TCP half-close, UDP source identity, multiple replies and revocation of existing flows. Real enrollment and ACL checks need an authorized tailnet. In the Windows acceptance environment, Tailscale reported `NoState` and `adb devices -l` listed no attached device. Apple Packet Tunnel execution and per-app routing still need a signed build on eligible hardware. [Tailnet fixtures](../src/engine/outbound/tailscale/tests/mesh_tests.rs) · [Packet Tunnel](Apple-Packet-Tunnel.md)
 
 ## Native traffic policy
 

@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Driver,
     [Parameter(Mandatory)][string]$Assets,
     [ValidateRange(1, 100)][int]$Rounds = 4,
+    [ValidateSet('0.1.0+3', '0.1.1+3')][string]$ConcordVersion = '0.1.0+3',
+    [switch]$ConcordOnly,
     [switch]$Socks5Udp
 )
 
@@ -139,9 +141,14 @@ try {
         $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
     Set-Acl -LiteralPath $root -AclObject $acl
     Copy-Item -LiteralPath $Driver -Destination (Join-Path $root 'corduit.exe')
-    Copy-Item -LiteralPath (Join-Path $Assets 'concord-v0.1.0.3-x86_64-pc-windows-msvc.exe') -Destination (Join-Path $root 'concord.exe')
-    Assert-ReleaseHash (Join-Path $root 'concord.exe') '6ddccdbb94b4fb5de537ea2f649142a4fca306826711729fd099ef42cbb94d42'
-    if ($Socks5Udp) {
+    $concordDigest = @{
+        '0.1.0+3' = '6ddccdbb94b4fb5de537ea2f649142a4fca306826711729fd099ef42cbb94d42'
+        '0.1.1+3' = 'f1f4bdc92fa0b06cf4cd639998fe8493a400c2288c431529c981d642d58d674b'
+    }[$ConcordVersion]
+    $concordAsset = "concord-v$($ConcordVersion.Replace('+', '.'))-x86_64-pc-windows-msvc.exe"
+    Copy-Item -LiteralPath (Join-Path $Assets $concordAsset) -Destination (Join-Path $root 'concord.exe')
+    Assert-ReleaseHash (Join-Path $root 'concord.exe') $concordDigest
+    if ($ConcordOnly -or $Socks5Udp) {
         $pair = 'corduit','concord'
         for ($round = 1; $round -le $Rounds; $round++) {
             Invoke-RelayTrial $pair[($round - 1) % 2] $round
