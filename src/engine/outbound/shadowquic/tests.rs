@@ -147,6 +147,8 @@ fn tcp_roundtrip(proxy: &ShadowQuicOutbound, timeout: Duration) {
     client.write_all(b"pong").unwrap();
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"pong");
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    super::super::quic_interop::verify_stream_bytes(stream, client);
 }
 
 #[test]

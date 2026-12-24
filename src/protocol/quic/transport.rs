@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use courierust::courierust_quic::frame::Frame;
-use courierust::courierust_quic::packet::{self, LongType, Packet as ParsedPacket};
+use courierust::courierust_quic::packet::{self, LongType};
 use courierust::courierust_quic::protection::{PacketKey, verify_retry_integrity};
 use courierust::courierust_tls::crypto::rng::{self, ChaChaRng};
 
@@ -37,8 +37,11 @@ use crate::common::driver_wake::{DriverWake, transient};
 use crate::common::sync::Notify;
 use crate::protocol::quic::{INITIAL_CWND, MAX_PACKET, MAX_UDP_PAYLOAD, MIN_CWND};
 
+mod ack;
 mod key_phase;
+mod transmit;
 use key_phase::KeyPhase;
+use transmit::{TxFrame, TxPacket};
 
 /// Fallback read timeout and token bucket refill interval.
 const DRIVER_POLL: Duration = Duration::from_millis(10);
@@ -52,6 +55,10 @@ const MAX_RECV_BUFFER: u64 = 16 * 1024 * 1024;
 /// permits implementations to limit ACK ranges; without a cap a long-lived
 /// connection would accumulate every received packet number forever.
 const MAX_ACK_QUEUE: usize = 256;
+// Bound recovery state independently of the congestion window. Leave room
+// for PTO probes even when normal transmission is waiting for ACKs.
+const MAX_IN_FLIGHT_PACKETS: usize = 8192;
+const PROBE_RESERVE: usize = 16;
 
 /// Finished streams are removed at their last close or ACK.
 const MAX_TRACKED_STREAMS: usize = 1024;
@@ -97,7 +104,7 @@ struct SentPacket {
     ack_eliciting: bool,
     in_flight: bool,
     /// Frames carried (for retransmission).
-    frames: Vec<Frame>,
+    frames: Vec<TxFrame>,
 }
 
 /// One packet-number space.
@@ -234,6 +241,19 @@ impl Offsets {
                 .range(..=start)
                 .next_back()
                 .is_some_and(|(_, &right)| right >= end)
+    }
+
+    /// Adjacent ACKs are merged, so one predecessor and one successor
+    /// suffice to find the first hole in a half-open range.
+    fn first_missing(&self, mut start: u64, end: u64) -> Option<(u64, u64)> {
+        if let Some((_, &through)) = self.0.range(..=start).next_back() {
+            start = start.max(through);
+        }
+        if start >= end {
+            return None;
+        }
+        let stop = self.0.range(start..end).next().map_or(end, |(&n, _)| n);
+        Some((start, stop))
     }
 }
 
@@ -689,13 +709,10 @@ impl QuicConn {
                     return;
                 }
                 if let Some(n) = incoming.take() {
-                    let decoded;
+                    let data = &mut buf[..n];
                     let packet = match &self.obfs {
-                        Some(obfs) => {
-                            decoded = obfs.deobfuscate_packet(&buf[..n]);
-                            decoded.as_deref()
-                        }
-                        None => Some(&buf[..n]),
+                        Some(obfs) => obfs.decode_in_place(data),
+                        None => Some(data),
                     };
                     if let Some(packet) = packet
                         && let Err(e) = self.process_inbound(&mut st, packet)
@@ -712,7 +729,7 @@ impl QuicConn {
                 let delay = self.writer.arm(st.next_wait(now, out.len()), DRIVER_POLL);
                 (out, now, delay)
             };
-            if let Err(e) = self.send_all(&out) {
+            if let Err(e) = self.send_all(out) {
                 self.process_fatal(&mut self.lock(), QuicError::Io(e.to_string()));
                 return;
             }
@@ -730,19 +747,15 @@ impl QuicConn {
         }
     }
 
-    fn send_all(&self, datagrams: &[Vec<u8>]) -> io::Result<()> {
-        for d in datagrams {
+    fn send_all(&self, datagrams: Vec<TxPacket>) -> io::Result<()> {
+        for packet in datagrams {
             if self.network != courierust::courierust_net::outbound::generation() {
                 return Err(io::Error::new(
                     io::ErrorKind::NetworkDown,
                     "outbound network changed",
                 ));
             }
-            if let Some(obfs) = &self.obfs {
-                self.udp.send(&obfs.obfuscate_packet(d))?;
-            } else {
-                self.udp.send(d)?;
-            }
+            packet.send(&self.udp, self.obfs.as_deref())?;
         }
         Ok(())
     }
@@ -774,7 +787,7 @@ impl QuicConn {
     // Inbound
     // -------------------------------------------------------------------
 
-    fn process_inbound(&self, st: &mut ConnState, mut data: &[u8]) -> Result<()> {
+    fn process_inbound(&self, st: &mut ConnState, mut data: &mut [u8]) -> Result<()> {
         // Initial and Handshake packets frequently share one UDP datagram.
         // Parse each length before handing that packet to its own level.
         while data.len() >= 7 && data[0] & 0x80 != 0 {
@@ -783,11 +796,12 @@ impl QuicConn {
             {
                 return self.process_single(st, data, None);
             }
-            let Some((pn_offset, end)) = long_packet_bounds(data) else {
+            let Some(bounds) = long_packet_bounds(data) else {
                 return Ok(());
             };
-            self.process_single(st, &data[..end], Some(pn_offset))?;
-            data = &data[end..];
+            let (packet, tail) = data.split_at_mut(bounds.end);
+            self.process_single(st, packet, Some(bounds))?;
+            data = tail;
         }
         self.process_single(st, data, None)
     }
@@ -795,10 +809,10 @@ impl QuicConn {
     fn process_single(
         &self,
         st: &mut ConnState,
-        data: &[u8],
-        pn_offset: Option<usize>,
+        data: &mut [u8],
+        bounds: Option<LongBounds>,
     ) -> Result<()> {
-        if st.closed.is_some() || data.is_empty() {
+        if st.closed.is_some() || data.is_empty() || data[0] & 0x40 == 0 {
             return Ok(());
         }
         let first = data[0];
@@ -831,17 +845,17 @@ impl QuicConn {
                 0x01 => return Ok(()), // 0-RTT: not offered
                 _ => PnSpace::Handshake,
             };
-            let Some(pn_offset) = pn_offset else {
+            let Some(bounds) = bounds else {
                 return Ok(());
             };
-            return self.process_packet(st, data, space, pn_offset, true);
+            return self.process_packet(st, data, space, bounds.pn_offset, Some(bounds.scid));
         }
 
         let pn_offset = 1 + st.scid.len();
         if data.len() <= pn_offset || &data[1..pn_offset] != st.scid.as_slice() {
             return Ok(());
         }
-        self.process_packet(st, data, PnSpace::Application, pn_offset, false)
+        self.process_packet(st, data, PnSpace::Application, pn_offset, None)
     }
 
     fn process_retry(&self, st: &mut ConnState, data: &[u8]) -> Result<()> {
@@ -902,12 +916,12 @@ impl QuicConn {
     fn process_packet(
         &self,
         st: &mut ConnState,
-        data: &[u8],
+        packet: &mut [u8],
         space: PnSpace,
         pn_offset: usize,
-        long: bool,
+        scid: Option<std::ops::Range<usize>>,
     ) -> Result<()> {
-        if data.len() < pn_offset + 4 + 16 {
+        if packet.len() < pn_offset + 4 + 16 {
             return Ok(());
         }
         let key = match &st.spaces[space.index()].key {
@@ -915,33 +929,23 @@ impl QuicConn {
             None => return Ok(()),
         };
 
-        let mut packet = data.to_vec();
-        if key.unprotect_header(&mut packet, pn_offset, long).is_err() {
+        let long = scid.is_some();
+        // The provider checks the sample, fixed bit, reserved bits and packet
+        // number width. Never act on a header rejection as a peer close.
+        let Ok(pn_len) = key.unprotect_header(packet, pn_offset, long) else {
             return Ok(());
-        }
+        };
 
-        let parsed = match packet::parse(
-            &packet,
-            st.spaces[space.index()].largest_recv_pn,
-            st.scid.len(),
-        ) {
-            Ok(parsed) => parsed,
-            Err(_) => return Ok(()),
-        };
-        let (pn, pn_len) = match &parsed {
-            ParsedPacket::Long(h) => (h.packet_number, h.pn_len),
-            ParsedPacket::Short(h) => (h.packet_number, h.pn_len),
-        };
+        // The sample check above covers all four packet-number widths. Reuse
+        // the validated CID ranges instead of parsing and allocating them again.
         let header_end = pn_offset + pn_len;
-        if header_end > packet.len() {
-            return Ok(());
-        }
-
         let largest = st.spaces[space.index()].largest_recv_pn;
-        if pn <= largest && st.spaces[space.index()].ack_queue.contains(&pn) {
+        let history = &st.spaces[space.index()].ack_queue;
+        let expected = if history.is_empty() { 0 } else { largest + 1 };
+        let pn = packet::decode_pn(&packet[pn_offset..header_end], expected, pn_len);
+        if pn >= 1 << 62 || (pn <= largest && history.contains(&pn)) {
             return Ok(());
         }
-        let history = &st.spaces[space.index()].ack_queue;
         if history.len() >= MAX_ACK_QUEUE && history.first().is_some_and(|&first| pn < first) {
             return Ok(()); // very old
         }
@@ -955,10 +959,12 @@ impl QuicConn {
                 .open(&mut st.spaces[space.index()], pn, header, body, pto)?
         };
         let Some(plain) = plain else { return Ok(()) };
-        if let ParsedPacket::Long(h) = &parsed {
+        if let Some(range) = scid {
+            let source = &header[range];
             if space == PnSpace::Initial && st.spaces[0].ack_queue.is_empty() {
-                st.dcid.clone_from(&h.scid);
-            } else if h.scid != st.dcid {
+                st.dcid.clear();
+                st.dcid.extend_from_slice(source);
+            } else if source != st.dcid {
                 return Ok(());
             }
         }
@@ -1325,41 +1331,47 @@ impl QuicConn {
         if largest_acked >= st.spaces[space.index()].next_pn {
             return Err(QuicError::Protocol("acknowledged unsent packet".into()));
         }
-        let intervals = ack_intervals(largest_acked, &ranges)?;
+        let mut intervals = ack::intervals(largest_acked, ranges)
+            .ok_or_else(|| QuicError::Protocol("invalid ACK range".into()))?;
         let mut acked_count: u64 = 0;
-        let mut acked_frames: Vec<Frame> = Vec::new();
-        let mut lost_frames: Vec<Frame> = Vec::new();
-        let mut newest_acked_time: Option<(Instant, bool)> = None;
+        let mut acked_frames = Vec::new();
+        let mut lost_frames = Vec::new();
+        let mut newest_acked_time = None;
         let now = Instant::now();
-        let mut retained: VecDeque<SentPacket> = VecDeque::new();
+        let mut lost = false;
         let rtt_base = st.smoothed_rtt.max(st.latest_rtt);
+        let loss_delay = Duration::from_secs_f64(rtt_base.as_secs_f64() * LOSS_REDUCTION)
+            .max(Duration::from_millis(1));
 
         {
             let sp = &mut st.spaces[space.index()];
-            for p in sp.sent.drain(..) {
-                if ack_covers(&intervals, p.pn) {
+            // Sent packets are ordered by increasing number, ACK intervals
+            // by decreasing number. Walk both once without rebuilding the queue.
+            sp.sent.retain_mut(|p| {
+                while intervals.last().is_some_and(|&(_, hi)| hi < p.pn) {
+                    intervals.pop();
+                }
+                if intervals.last().is_some_and(|&(lo, _)| lo <= p.pn) {
                     acked_count += 1;
                     if p.in_flight {
                         st.bytes_in_flight = st.bytes_in_flight.saturating_sub(p.size as u64);
                     }
-                    if p.ack_eliciting {
-                        newest_acked_time = Some((p.time, true));
+                    if p.ack_eliciting && p.pn == largest_acked {
+                        newest_acked_time = Some(p.time);
                     }
-                    acked_frames.extend(p.frames);
+                    acked_frames.append(&mut p.frames);
                 } else if p.in_flight
                     && p.pn < largest_acked
-                    && (largest_acked - p.pn >= 3
-                        || now.duration_since(p.time)
-                            > Duration::from_secs_f64(rtt_base.as_secs_f64() * LOSS_REDUCTION)
-                                .max(Duration::from_millis(1)))
+                    && (largest_acked - p.pn >= 3 || now.duration_since(p.time) > loss_delay)
                 {
                     st.bytes_in_flight = st.bytes_in_flight.saturating_sub(p.size as u64);
-                    lost_frames.extend(p.frames);
+                    lost = true;
+                    lost_frames.append(&mut p.frames);
                 } else {
-                    retained.push_back(p);
+                    return true;
                 }
-            }
-            sp.sent = retained;
+                false
+            });
         }
 
         for f in acked_frames {
@@ -1368,12 +1380,15 @@ impl QuicConn {
         for f in lost_frames {
             self.on_lost_frame(st, space, f);
         }
+        if lost {
+            self.on_loss(st);
+        }
 
         if acked_count > 0 {
             self.on_acks_cc(st, acked_count);
         }
 
-        if let Some((sent_at, _)) = newest_acked_time {
+        if let Some(sent_at) = newest_acked_time {
             let latest = sent_at.elapsed();
             let delay = match (&st.tls.peer_tp, space) {
                 (Some(tp), PnSpace::Application) => {
@@ -1402,22 +1417,18 @@ impl QuicConn {
         Ok(())
     }
 
-    fn on_acked_frame(&self, st: &mut ConnState, space: PnSpace, f: Frame) {
+    fn on_acked_frame(&self, st: &mut ConnState, space: PnSpace, f: TxFrame) {
         match f {
-            Frame::Stream {
+            TxFrame::Stream {
                 stream_id,
-                offset,
-                data,
+                start,
+                end,
                 fin,
-                ..
             } => {
                 if let Some(s) = st.streams.get_mut(&stream_id)
                     && s.reset_sent.is_none()
                 {
-                    let end = offset.unwrap_or(0) + data.len() as u64;
-                    st.total_acked = st
-                        .total_acked
-                        .saturating_add(s.acknowledge(offset.unwrap_or(0), end));
+                    st.total_acked = st.total_acked.saturating_add(s.acknowledge(start, end));
                     if fin && end == s.write_pos {
                         s.fin_acked = true;
                         s.fin_sent = true;
@@ -1426,14 +1437,14 @@ impl QuicConn {
                     self.retire_stream(st, stream_id);
                 }
             }
-            Frame::ResetStream { stream_id, .. } => {
+            TxFrame::Other(Frame::ResetStream { stream_id, .. }) => {
                 if let Some(s) = st.streams.get_mut(&stream_id) {
                     s.reset_acked = true;
                     s.reset_pending = false;
                     self.retire_stream(st, stream_id);
                 }
             }
-            Frame::Crypto { offset, data } => {
+            TxFrame::Other(Frame::Crypto { offset, data }) => {
                 let sp = &mut st.spaces[space.index()];
                 let end = offset + data.len() as u64;
                 if offset <= sp.crypto_acked && end > sp.crypto_acked && end <= sp.crypto_written {
@@ -1447,20 +1458,18 @@ impl QuicConn {
         }
     }
 
-    fn on_lost_frame(&self, st: &mut ConnState, space: PnSpace, f: Frame) {
+    fn on_lost_frame(&self, st: &mut ConnState, space: PnSpace, f: TxFrame) {
         match f {
-            Frame::Stream {
+            TxFrame::Stream {
                 stream_id,
-                offset,
+                start,
+                end,
                 fin,
-                data,
-                ..
             } => {
                 if let Some(s) = st.streams.get_mut(&stream_id)
                     && s.reset_sent.is_none()
                 {
-                    let start = offset.unwrap_or(0);
-                    let missing = s.mark_lost(start, start + data.len() as u64);
+                    let missing = s.mark_lost(start, end);
                     if let Some(code) = s.stop_after_fin
                         && (missing || fin && !s.fin_acked)
                     {
@@ -1472,28 +1481,28 @@ impl QuicConn {
                     s.send_notify.notify_waiters();
                 }
             }
-            Frame::Crypto { offset, .. } => {
+            TxFrame::Other(Frame::Crypto { offset, .. }) => {
                 let sp = &mut st.spaces[space.index()];
                 if offset < sp.crypto_sent {
                     sp.crypto_sent = offset.max(sp.crypto_acked);
                 }
             }
-            Frame::StopSending { stream_id, .. } => {
+            TxFrame::Other(Frame::StopSending { stream_id, .. }) => {
                 if let Some(s) = st.streams.get_mut(&stream_id) {
                     s.stop_pending = !s.fin_recv;
                 }
             }
-            Frame::ResetStream { stream_id, .. } => {
+            TxFrame::Other(Frame::ResetStream { stream_id, .. }) => {
                 if let Some(s) = st.streams.get_mut(&stream_id) {
                     s.reset_pending = !s.reset_acked;
                 }
             }
-            Frame::MaxData(_) => st.pending_max_data = true,
-            Frame::MaxStreams {
+            TxFrame::Other(Frame::MaxData(_)) => st.pending_max_data = true,
+            TxFrame::Other(Frame::MaxStreams {
                 unidirectional: true,
                 ..
-            } => st.pending_uni_credit = true,
-            Frame::MaxStreamData { stream_id, .. } => {
+            }) => st.pending_uni_credit = true,
+            TxFrame::Other(Frame::MaxStreamData { stream_id, .. }) => {
                 if let Some(s) = st.streams.get(&stream_id)
                     && !s.fin_recv
                     && !s.recv_dropped
@@ -1503,6 +1512,9 @@ impl QuicConn {
             }
             _ => {}
         }
+    }
+
+    fn on_loss(&self, st: &mut ConnState) {
         let in_recovery = st
             .recovery_start
             .map(|t| {
@@ -1537,7 +1549,7 @@ impl QuicConn {
     /// Build all pending outbound datagrams. Must be called with the state
     /// lock held; the returned datagrams are sent by the caller after the
     /// lock is released.
-    fn build_outbound(&self, st: &mut ConnState) -> Vec<Vec<u8>> {
+    fn build_outbound(&self, st: &mut ConnState) -> Vec<TxPacket> {
         self.on_timer(st);
         if st.closed.is_some() {
             return Vec::new();
@@ -1566,7 +1578,7 @@ impl QuicConn {
                 && let Some(ack) = build_ack(&st.spaces[idx])
             {
                 st.spaces[idx].ack_pending = false;
-                let mut frames = vec![ack];
+                let mut frames = vec![TxFrame::Other(ack)];
                 if !self.send_one(st, space, &mut frames, false, max_datagram, &mut out) {
                     return Vec::new();
                 }
@@ -1577,7 +1589,7 @@ impl QuicConn {
 
             loop {
                 let cwnd_avail = st.cwnd.saturating_sub(st.bytes_in_flight);
-                if cwnd_avail < 40 {
+                if cwnd_avail < 40 || st.spaces[idx].sent.len() >= MAX_IN_FLIGHT_PACKETS {
                     break;
                 }
 
@@ -1595,10 +1607,10 @@ impl QuicConn {
                         if let Some(rate) = &mut st.upload {
                             rate.available -= d.len() as u64;
                         }
-                        let mut frames = vec![Frame::Datagram {
+                        let mut frames = vec![TxFrame::Other(Frame::Datagram {
                             length: Some(d.len() as u64),
                             data: d,
-                        }];
+                        })];
                         if !self.send_one(st, space, &mut frames, true, max_datagram, &mut out) {
                             return Vec::new();
                         }
@@ -1609,7 +1621,7 @@ impl QuicConn {
                     }
                 }
 
-                let mut frames: Vec<Frame> = Vec::new();
+                let mut frames = Vec::new();
                 let mut ack_eliciting = false;
 
                 // CRYPTO (Initial / Handshake). Chunked so a single frame
@@ -1626,10 +1638,10 @@ impl QuicConn {
                         .copied()
                         .collect();
                     if !data.is_empty() {
-                        frames.push(Frame::Crypto {
+                        frames.push(TxFrame::Other(Frame::Crypto {
                             offset: sp.crypto_sent,
                             data,
-                        });
+                        }));
                         ack_eliciting = true;
                     }
                 }
@@ -1641,7 +1653,7 @@ impl QuicConn {
 
                 // Keep-alive PING (ack-eliciting, so the peer replies).
                 if space == PnSpace::Application && st.ping_pending {
-                    frames.push(Frame::Ping);
+                    frames.push(TxFrame::Other(Frame::Ping));
                     ack_eliciting = true;
                     st.ping_pending = false;
                 }
@@ -1676,10 +1688,10 @@ impl QuicConn {
         &self,
         st: &mut ConnState,
         space: PnSpace,
-        frames: &mut Vec<Frame>,
+        frames: &mut Vec<TxFrame>,
         ack_eliciting: bool,
         max_datagram: u64,
-        out: &mut Vec<Vec<u8>>,
+        out: &mut Vec<TxPacket>,
     ) -> bool {
         let idx = space.index();
         if st.spaces[idx].next_pn >= 1 << 62 {
@@ -1697,9 +1709,12 @@ impl QuicConn {
             self.process_fatal(st, error);
             return false;
         }
-        let mut payload = Vec::new();
+        let mut payload = Vec::with_capacity(max_datagram as usize);
         for f in frames.iter() {
-            f.encode(&mut payload);
+            if let Err(e) = f.encode(st, &mut payload) {
+                self.process_fatal(st, e);
+                return false;
+            }
         }
 
         // Long header Length includes the packet number and authentication
@@ -1741,22 +1756,23 @@ impl QuicConn {
             }
         };
 
-        let mut datagram = header;
-        datagram.extend_from_slice(&sealed);
-        if datagram.len() as u64 > max_datagram {
+        if (header.len() + sealed.len()) as u64 > max_datagram {
             self.process_fatal(st, QuicError::DatagramTooLarge);
             return false;
         }
-        if let Err(e) = key.protect_header(&mut datagram, pn_offset, long) {
-            self.process_fatal(st, QuicError::Protocol(e.to_string()));
-            return false;
-        }
+        let datagram = match TxPacket::protect(key, header, pn_offset, long, sealed) {
+            Ok(packet) => packet,
+            Err(error) => {
+                self.process_fatal(st, error);
+                return false;
+            }
+        };
         st.spaces[idx].next_pn += 1;
 
         // Advance CRYPTO sent offset.
         if space != PnSpace::Application {
             for f in frames.iter() {
-                if let Frame::Crypto { offset, data } = f {
+                if let TxFrame::Other(Frame::Crypto { offset, data }) = f {
                     st.spaces[idx].crypto_sent =
                         st.spaces[idx].crypto_sent.max(*offset + data.len() as u64);
                 }
@@ -1766,13 +1782,19 @@ impl QuicConn {
         if ack_eliciting {
             st.bytes_in_flight = st.bytes_in_flight.saturating_add(datagram.len() as u64);
             st.spaces[idx].last_ack_eliciting = Some(Instant::now());
+            // DATAGRAM frames still participate in congestion control, but
+            // their payload is never retransmitted (RFC 9221 section 5.2).
+            let recovery = match frames.as_slice() {
+                [TxFrame::Other(Frame::Datagram { .. })] => Vec::new(),
+                _ => std::mem::take(frames),
+            };
             st.spaces[idx].sent.push_back(SentPacket {
                 pn,
                 time: Instant::now(),
                 size: datagram.len(),
                 ack_eliciting: true,
                 in_flight: true,
-                frames: std::mem::take(frames),
+                frames: recovery,
             });
             if st.pto_due.is_none() {
                 st.pto_due = Some(Instant::now() + self.pto_period(st));
@@ -1785,7 +1807,7 @@ impl QuicConn {
     fn collect_stream_frames(
         &self,
         st: &mut ConnState,
-        frames: &mut Vec<Frame>,
+        frames: &mut Vec<TxFrame>,
         max_datagram: u64,
         ack_eliciting: &mut bool,
     ) {
@@ -1793,14 +1815,14 @@ impl QuicConn {
 
         // Flow-control credit updates first.
         if std::mem::take(&mut st.pending_uni_credit) {
-            frames.push(Frame::MaxStreams {
+            frames.push(TxFrame::Other(Frame::MaxStreams {
                 unidirectional: true,
                 max: st.uni_limit(),
-            });
+            }));
             budget -= 9;
         }
         if std::mem::take(&mut st.pending_max_data) {
-            frames.push(Frame::MaxData(st.max_data_advertised));
+            frames.push(TxFrame::Other(Frame::MaxData(st.max_data_advertised)));
             budget -= 9;
         }
         while budget >= 17
@@ -1810,30 +1832,30 @@ impl QuicConn {
                 continue;
             };
             budget -= 17;
-            frames.push(Frame::MaxStreamData {
+            frames.push(TxFrame::Other(Frame::MaxStreamData {
                 stream_id: sid,
                 max: s.peer_send_limit,
-            });
+            }));
         }
 
         // Cancel first, even when a different stream is continuously writable.
         for (&id, s) in &mut st.streams {
             if budget >= 25 && std::mem::take(&mut s.reset_pending) {
-                frames.push(Frame::ResetStream {
+                frames.push(TxFrame::Other(Frame::ResetStream {
                     stream_id: id,
                     app_error_code: s.reset_sent.unwrap(),
                     final_size: s.sent_high,
-                });
+                }));
                 budget -= 25;
             }
             if budget >= 17
                 && (id & 1 == 1 || s.sent_high != 0 || s.fin_sent || s.reset_sent.is_some())
                 && std::mem::take(&mut s.stop_pending)
             {
-                frames.push(Frame::StopSending {
+                frames.push(TxFrame::Other(Frame::StopSending {
                     stream_id: id,
                     app_error_code: 0,
-                });
+                }));
                 budget -= 17;
             }
         }
@@ -1864,11 +1886,9 @@ impl QuicConn {
                         .min(new_credit),
                 )
             };
-            let start = (offset - s.ack_pos) as usize;
-            let take = avail.min(budget - 19) as usize;
+            let take = avail.min(budget - 19);
             if take > 0 {
-                let data: Vec<u8> = s.send_buf.iter().skip(start).take(take).copied().collect();
-                let new_through = offset + take as u64;
+                let new_through = offset + take;
                 let fresh = new_through.saturating_sub(s.sent_high);
                 st.total_sent += fresh;
                 if let Some(rate) = &mut st.upload {
@@ -1878,27 +1898,25 @@ impl QuicConn {
                     s.lost.remove(offset, new_through);
                 }
                 s.sent_high = s.sent_high.max(new_through);
-                budget -= take as u64 + 19;
+                budget -= take + 19;
                 let fin = s.fin_queued && !s.fin_sent && !s.fin_acked && new_through == s.write_pos;
                 if fin {
                     s.fin_sent = true;
                 }
-                frames.push(Frame::Stream {
+                frames.push(TxFrame::Stream {
                     stream_id: id,
-                    offset: Some(offset),
-                    data,
-                    length: Some(take as u64),
+                    start: offset,
+                    end: new_through,
                     fin,
                 });
                 *ack_eliciting = true;
             } else if s.fin_queued && !s.fin_sent && !s.fin_acked && s.sent_high == s.write_pos {
                 s.fin_sent = true;
                 budget -= 19;
-                frames.push(Frame::Stream {
+                frames.push(TxFrame::Stream {
                     stream_id: id,
-                    offset: Some(s.sent_high),
-                    data: Vec::new(),
-                    length: Some(0),
+                    start: s.sent_high,
+                    end: s.sent_high,
                     fin: true,
                 });
                 *ack_eliciting = true;
@@ -1913,7 +1931,7 @@ impl QuicConn {
         base * (1u32 << st.pto_count.min(10))
     }
 
-    fn send_probe(&self, st: &mut ConnState, max_datagram: u64, out: &mut Vec<Vec<u8>>) {
+    fn send_probe(&self, st: &mut ConnState, max_datagram: u64, out: &mut Vec<TxPacket>) {
         st.pto_due = None;
         let candidate = [PnSpace::Initial, PnSpace::Handshake, PnSpace::Application]
             .into_iter()
@@ -1926,37 +1944,13 @@ impl QuicConn {
         let Some((space, packet)) = candidate else {
             return;
         };
-        let mut frames: Vec<_> = packet
-            .frames
-            .iter()
-            .filter(|f| match f {
-                Frame::Datagram { .. } => false,
-                Frame::Stream {
-                    stream_id,
-                    offset,
-                    data,
-                    fin,
-                    ..
-                } => st.streams.get(stream_id).is_some_and(|s| {
-                    let start = offset.unwrap_or(0);
-                    s.reset_sent.is_none()
-                        && (*fin && !s.fin_acked
-                            || !s
-                                .acked_ranges
-                                .covers(start.max(s.ack_pos), start + data.len() as u64))
-                }),
-                Frame::StopSending { stream_id, .. } => {
-                    st.streams.get(stream_id).is_some_and(|s| !s.fin_recv)
-                }
-                Frame::ResetStream { stream_id, .. } => {
-                    st.streams.get(stream_id).is_some_and(|s| !s.reset_acked)
-                }
-                _ => true,
-            })
-            .cloned()
-            .collect();
+        if st.spaces[space.index()].sent.len() >= MAX_IN_FLIGHT_PACKETS + PROBE_RESERVE {
+            self.process_fatal(st, QuicError::Timeout);
+            return;
+        }
+        let mut frames: Vec<_> = packet.frames.iter().filter_map(|f| f.probe(st)).collect();
         if frames.is_empty() {
-            frames.push(Frame::Ping);
+            frames.push(TxFrame::Other(Frame::Ping));
         }
         st.pto_count = st.pto_count.saturating_add(1);
         self.send_one(st, space, &mut frames, true, max_datagram, out);
@@ -2322,35 +2316,6 @@ fn recv_window_for(st: &ConnState, stream_id: u64) -> u64 {
     }
 }
 
-/// Decoded ACK ranges → inclusive `[smallest, largest]` packet-number
-/// intervals. The range count is capped so a malicious frame cannot grow the
-/// interval list arbitrarily; ignoring extra ranges can only delay loss
-/// detection, never break correctness.
-fn ack_intervals(largest_acked: u64, ranges: &[(u64, u64)]) -> Result<Vec<(u64, u64)>> {
-    const MAX_ACK_RANGES: usize = 256;
-    let mut out = Vec::with_capacity(ranges.len().min(MAX_ACK_RANGES));
-    let mut largest = largest_acked;
-    for (i, (gap, len)) in ranges.iter().enumerate() {
-        if i >= MAX_ACK_RANGES {
-            break;
-        }
-        let invalid = || QuicError::Protocol("invalid ACK range".into());
-        if i != 0 {
-            largest = largest
-                .checked_sub(gap.saturating_add(2))
-                .ok_or_else(invalid)?;
-        }
-        let smallest = largest.checked_sub(*len).ok_or_else(invalid)?;
-        out.push((smallest, largest));
-        largest = smallest;
-    }
-    Ok(out)
-}
-
-fn ack_covers(intervals: &[(u64, u64)], pn: u64) -> bool {
-    intervals.iter().any(|&(lo, hi)| pn >= lo && pn <= hi)
-}
-
 fn wake_all(st: &mut ConnState) {
     for s in st.streams.values() {
         s.send_notify.notify_waiters();
@@ -2461,11 +2426,8 @@ fn bump_recv_credit(st: &mut ConnState, stream_id: u64) {
 
 /// Build an ACK frame from a space's ack queue.
 fn build_ack(sp: &Space) -> Option<Frame> {
-    if sp.ack_queue.is_empty() {
-        return None;
-    }
-    let largest = *sp.ack_queue.iter().next_back()?;
-    let ranges = build_ack_ranges(&sp.ack_queue);
+    let largest = *sp.ack_queue.last()?;
+    let ranges = ack::encode(&sp.ack_queue);
     Some(Frame::Ack {
         largest_acked: largest,
         ack_delay: 0,
@@ -2474,75 +2436,30 @@ fn build_ack(sp: &Space) -> Option<Frame> {
     })
 }
 
-/// Build the `(gap, range_len)` list per RFC 9000 §19.3.1. The first element
-/// is `(0, first_range_len)`; subsequent elements are `(gap, range_len)`.
-fn build_ack_ranges(acked: &BTreeSet<u64>) -> Vec<(u64, u64)> {
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    let mut iter = acked.iter().rev();
-    let largest = match iter.next() {
-        Some(&p) => p,
-        None => return ranges,
-    };
-    // First range: consecutive acked packets ending at `largest`.
-    let mut first_len = 0u64;
-    let mut prev = largest;
-    for &pn in iter.by_ref() {
-        if pn + 1 == prev {
-            first_len += 1;
-            prev = pn;
-        } else {
-            break;
-        }
-    }
-    ranges.push((0, first_len));
-    if ranges.len() >= 4 {
-        return ranges;
-    }
-    // Subsequent ranges.
-    let mut gap_base = prev; // smallest acked in the first range
-    loop {
-        let next_acked = acked
-            .range(..gap_base.saturating_sub(1))
-            .next_back()
-            .copied();
-        let Some(p) = next_acked else { break };
-        let gap = gap_base - p - 2;
-        let mut len = 0u64;
-        let mut q = p;
-        for &pn in acked.range(..p).rev() {
-            if pn + 1 == q {
-                len += 1;
-                q = pn;
-            } else {
-                break;
-            }
-        }
-        ranges.push((gap, len));
-        if ranges.len() >= 4 {
-            break;
-        }
-        gap_base = q;
-    }
-    ranges
+struct LongBounds {
+    scid: std::ops::Range<usize>,
+    pn_offset: usize,
+    end: usize,
 }
 
-/// Packet number offset and exclusive end of the first long-header packet.
-fn long_packet_bounds(data: &[u8]) -> Option<(usize, usize)> {
+/// All offsets are relative to the first packet of the remaining datagram.
+fn long_packet_bounds(data: &[u8]) -> Option<LongBounds> {
     if data.len() < 7 {
         return None;
     }
     let mut pos = 5usize;
     let dcid_len = data[pos] as usize;
     pos += 1;
-    if data.len() < pos + dcid_len + 1 {
+    if dcid_len > 20 || data.len() < pos + dcid_len + 1 {
         return None;
     }
     pos += dcid_len;
     let scid_len = data[pos] as usize;
     pos += 1;
-    if data.len() < pos + scid_len {
+    if scid_len > 20 || data.len() < pos + scid_len {
         return None;
     }
+    let scid = pos..pos + scid_len;
     pos += scid_len;
     let ptype = (data[0] >> 4) & 0x03;
     if ptype == 0x00 {
@@ -2556,7 +2473,11 @@ fn long_packet_bounds(data: &[u8]) -> Option<(usize, usize)> {
     let (plen, used) = courierust::courierust_quic::varint::decode(&data[pos..]).ok()?;
     pos += used;
     let end = pos.checked_add(usize::try_from(plen).ok()?)?;
-    (plen >= 20 && end <= data.len()).then_some((pos, end))
+    (plen >= 20 && end <= data.len()).then_some(LongBounds {
+        scid,
+        pn_offset: pos,
+        end,
+    })
 }
 
 /// Build a packet header; returns `(header_with_pn, pn_offset, is_long)`.
@@ -2640,6 +2561,8 @@ mod tests {
     #[test]
     fn a_stale_socket_cannot_flush_a_burst_or_read_queued_data() {
         let mut conn = prepared(false);
+        let burst = conn.build_outbound(&mut conn.lock());
+        assert!(!burst.is_empty());
         {
             let mut st = conn.lock();
             st.datagram_rx.push_back(vec![1]);
@@ -2648,7 +2571,7 @@ mod tests {
         // Simulate an old binding without changing the network for other tests.
         Arc::get_mut(&mut conn).unwrap().network ^= 1;
         assert_eq!(
-            conn.send_all(&[vec![3]]).unwrap_err().kind(),
+            conn.send_all(burst).unwrap_err().kind(),
             io::ErrorKind::NetworkDown
         );
         let mut recv = super::super::stream::QuicRecvStream::new(conn.clone(), 0);
@@ -2659,6 +2582,78 @@ mod tests {
         let st = conn.lock();
         assert!(matches!(st.closed, Some(QuicError::Io(_))));
         assert!(st.datagram_rx.is_empty() && st.datagram_tx.is_empty());
+    }
+
+    #[test]
+    fn coalesced_packets_have_independent_headers_and_authentication() {
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        let cid = st.scid.clone();
+        let peer = b"peer";
+        let key = st.spaces[0].key.clone().unwrap();
+        let packet = |pn, width| {
+            let mut bytes = packet::encode_long(
+                LongType::Initial,
+                &cid,
+                peer,
+                pn,
+                width,
+                &[],
+                (width + 20) as u64,
+            )
+            .unwrap();
+            let offset = bytes.len() - width;
+            let sealed = key.seal(pn, &bytes, &[1, 0, 0, 0]).unwrap();
+            bytes.extend_from_slice(&sealed);
+            key.protect_header(&mut bytes, offset, true).unwrap();
+            bytes
+        };
+        let mut bad = packet(1, 2);
+        *bad.last_mut().unwrap() ^= 1;
+        let mut bytes = [packet(0, 1), bad, packet(2, 3), packet(3, 4)].concat();
+        conn.process_inbound(&mut st, &mut bytes).unwrap();
+        assert_eq!(st.spaces[0].ack_queue, [0, 2, 3].into());
+        assert_eq!(st.dcid, peer);
+        for pos in [5, 6 + cid.len()] {
+            let mut invalid = packet(4, 2);
+            invalid[pos] = 21;
+            assert!(long_packet_bounds(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn truncated_numbers_use_the_next_expected_number_and_invalid_headers_never_advance_it() {
+        use courierust::courierust_quic::protection::TLS_AES_128_GCM_SHA256;
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        let app = PnSpace::Application.index();
+        let key = PacketKey::from_secret(TLS_AES_128_GCM_SHA256, &[1; 32]).unwrap();
+        st.spaces[app].key = Some(key.clone());
+        let cid = st.scid.clone();
+        let packet = |pn, flags| {
+            let mut bytes = packet::encode_short(&cid, pn, 1, false).unwrap();
+            bytes[0] ^= flags;
+            let sealed = key.seal(pn, &bytes, &[1, 0, 0, 0]).unwrap();
+            bytes.extend_from_slice(&sealed);
+            key.protect_header(&mut bytes, 1 + cid.len(), false)
+                .unwrap();
+            bytes
+        };
+        for pn in [0, 129, 257] {
+            conn.process_inbound(&mut st, &mut packet(pn, 0)).unwrap();
+        }
+        assert_eq!(st.spaces[app].ack_queue, [0, 129, 257].into());
+        conn.process_inbound(&mut st, &mut packet(258, 0x40))
+            .unwrap();
+        let mut forged = packet(258, 0x08);
+        *forged.last_mut().unwrap() ^= 1;
+        conn.process_inbound(&mut st, &mut forged).unwrap();
+        assert_eq!(st.spaces[app].largest_recv_pn, 257);
+        conn.process_inbound(&mut st, &mut packet(258, 0x08))
+            .unwrap();
+        assert_eq!(st.spaces[app].largest_recv_pn, 257);
+        conn.process_inbound(&mut st, &mut packet(258, 0)).unwrap();
+        assert_eq!(st.spaces[app].largest_recv_pn, 258);
     }
 
     #[test]
@@ -2695,19 +2690,19 @@ mod tests {
         let fresh = packet(&rx.next_key_phase().unwrap(), 3, true);
         let mut damaged = fresh.clone();
         *damaged.last_mut().unwrap() ^= 1;
-        conn.process_inbound(&mut st, &early).unwrap();
-        conn.process_inbound(&mut st, &damaged).unwrap();
+        conn.process_inbound(&mut st, &mut early.clone()).unwrap();
+        conn.process_inbound(&mut st, &mut damaged).unwrap();
         assert!(!st.phase.write_bit());
         assert_eq!(st.spaces[app].largest_recv_pn, 1);
         for bytes in [&fresh, &fresh, &late, &early, &late] {
-            conn.process_inbound(&mut st, bytes).unwrap();
+            conn.process_inbound(&mut st, &mut bytes.clone()).unwrap();
         }
         assert_eq!(st.datagram_rx, [vec![1], vec![3], vec![2]]);
         assert!(st.phase.ack_required());
         let mut replies = conn.build_outbound(&mut st);
         assert_eq!(replies.len(), 1);
         assert!(!st.phase.ack_required());
-        let mut reply = replies.pop().unwrap();
+        let mut reply = replies.pop().unwrap().wire();
         let offset = st.dcid.len() + 1;
         tx.unprotect_header(&mut reply, offset, false).unwrap();
         assert_ne!(reply[0] & 4, 0);
@@ -2817,18 +2812,18 @@ mod tests {
         ];
         assert_eq!(conn.build_outbound(&mut st)[0].len(), 1200);
         packet[15] ^= 1;
-        conn.process_inbound(&mut st, &packet).unwrap();
+        conn.process_inbound(&mut st, &mut packet).unwrap();
         assert!(st.retry_scid.is_none());
         packet[15] ^= 1;
-        conn.process_inbound(&mut st, &packet).unwrap();
+        conn.process_inbound(&mut st, &mut packet).unwrap();
         assert_eq!(st.retry_token, b"token");
         assert_eq!(st.dcid, &packet[7..15]);
         assert_eq!(st.spaces[0].next_pn, 1);
         assert_eq!(st.bytes_in_flight, 0);
         let next = conn.build_outbound(&mut st);
         assert_eq!(next[0].len(), 1200);
-        assert_eq!(long_packet_bounds(&next[0]).unwrap().1, 1200);
-        conn.process_inbound(&mut st, &packet).unwrap();
+        assert_eq!(long_packet_bounds(&next[0].wire()).unwrap().end, 1200);
+        conn.process_inbound(&mut st, &mut packet).unwrap();
         assert_eq!(st.bytes_in_flight, 1200);
         assert!(conn.build_outbound(&mut st).is_empty());
     }
@@ -2854,6 +2849,110 @@ mod tests {
         assert_eq!(st.bytes_in_flight, 0);
         assert!(st.pto_due.is_none());
         assert!(st.spaces[0].sent.is_empty());
+    }
+
+    #[test]
+    fn datagram_loss_reduces_the_window_without_retaining_or_replaying_payloads() {
+        use courierust::courierust_quic::protection::TLS_AES_128_GCM_SHA256;
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        let space = PnSpace::Application;
+        let app = space.index();
+        st.spaces[app].write_key =
+            Some(PacketKey::from_secret(TLS_AES_128_GCM_SHA256, &[2; 32]).unwrap());
+        st.smoothed_rtt = Duration::from_secs(10);
+        let mut wire = Vec::new();
+        for i in 0..6 {
+            let mut frames = vec![TxFrame::Other(Frame::Datagram {
+                length: Some(256),
+                data: vec![i; 256],
+            })];
+            assert!(conn.send_one(
+                &mut st,
+                space,
+                &mut frames,
+                true,
+                MAX_UDP_PAYLOAD,
+                &mut wire
+            ));
+        }
+        let size = wire[0].len() as u64;
+        assert_eq!(st.bytes_in_flight, size * 6);
+        assert!(st.spaces[app].sent.iter().all(|p| p.frames.capacity() == 0));
+        let window = st.cwnd;
+        let capacity = st.spaces[app].sent.capacity();
+        // ACK 4 and 2. The packet threshold declares 0 and 1 lost.
+        conn.on_ack(&mut st, space, 4, 0, vec![(0, 0), (0, 0)])
+            .unwrap();
+        assert_eq!(st.spaces[app].sent.capacity(), capacity);
+        assert_eq!(
+            st.spaces[app].sent.iter().map(|p| p.pn).collect::<Vec<_>>(),
+            [3, 5]
+        );
+        assert_eq!(st.bytes_in_flight, size * 2);
+        assert!(st.cwnd < window && st.datagram_tx.is_empty());
+        conn.on_ack(&mut st, space, 5, 0, vec![(0, 5)]).unwrap();
+        assert_eq!(st.bytes_in_flight, 0);
+        assert!(st.spaces[app].sent.is_empty() && st.pto_due.is_none());
+    }
+
+    #[test]
+    fn ack_ranges_reuse_storage_and_validate_the_tail_before_retiring_packets() {
+        let ranges = vec![(0, 0); 300];
+        let ptr = ranges.as_ptr();
+        let intervals = ack::intervals(598, ranges).unwrap();
+        assert_eq!(ptr, intervals.as_ptr());
+        assert_eq!(intervals.last(), Some(&(0, 0)));
+        assert!(ack::intervals(597, vec![(0, 0); 300]).is_none());
+        assert!(ack::intervals(1, Vec::new()).is_none());
+        assert!(ack::intervals(1, vec![(1, 0)]).is_none());
+        assert!(ack::intervals(u64::MAX, vec![(0, 0), (u64::MAX, 0)]).is_none());
+
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        assert_eq!(conn.build_outbound(&mut st).len(), 1);
+        let before = (st.bytes_in_flight, st.pto_due, st.spaces[0].crypto_sent);
+        assert!(matches!(
+            conn.on_ack(&mut st, PnSpace::Initial, 0, 0, vec![(0, 0), (0, 0)]),
+            Err(QuicError::Protocol(_))
+        ));
+        assert_eq!(st.spaces[0].sent.len(), 1);
+        assert_eq!(st.spaces[0].crypto_acked, 0);
+        assert_eq!(
+            before,
+            (st.bytes_in_flight, st.pto_due, st.spaces[0].crypto_sent)
+        );
+    }
+
+    #[test]
+    fn outstanding_packet_limit_allows_bounded_probes_and_resumes_after_ack() {
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        st.cwnd = u64::MAX;
+        let limit = MAX_IN_FLIGHT_PACKETS as u64;
+        st.spaces[0].next_pn = limit;
+        st.spaces[0].sent.extend((0..limit).map(|pn| SentPacket {
+            pn,
+            time: Instant::now(),
+            size: 1200,
+            ack_eliciting: true,
+            in_flight: true,
+            frames: Vec::new(),
+        }));
+        st.bytes_in_flight = limit * 1200;
+        assert!(conn.build_outbound(&mut st).is_empty());
+        assert_eq!(st.spaces[0].crypto_sent, 0);
+        for count in 1..=PROBE_RESERVE {
+            st.pto_due = Some(Instant::now());
+            assert_eq!(conn.build_outbound(&mut st).len(), 1);
+            assert_eq!(st.spaces[0].sent.len(), MAX_IN_FLIGHT_PACKETS + count);
+        }
+        let largest = limit + PROBE_RESERVE as u64 - 1;
+        conn.on_ack(&mut st, PnSpace::Initial, largest, 0, vec![(0, largest)])
+            .unwrap();
+        assert_eq!(st.bytes_in_flight, 0);
+        assert_eq!(conn.build_outbound(&mut st).len(), 1);
+        assert!(st.spaces[0].crypto_sent > 0);
     }
 
     #[test]
@@ -2909,10 +3008,10 @@ mod tests {
         conn.collect_stream_frames(&mut st, &mut frames, 1200, &mut eliciting);
         assert!(matches!(
             &frames[..],
-            [Frame::MaxStreams {
+            [TxFrame::Other(Frame::MaxStreams {
                 unidirectional: true,
                 max: 4
-            }]
+            })]
         ));
         assert!(eliciting);
         assert!(st.streams.is_empty());
@@ -2976,7 +3075,7 @@ mod tests {
         assert_eq!((st.total_recv, st.total_read, st.uni_limit()), (15, 15, 3));
     }
 
-    fn collect(conn: &QuicConn, st: &mut ConnState) -> Vec<Frame> {
+    fn collect(conn: &QuicConn, st: &mut ConnState) -> Vec<TxFrame> {
         let mut frames = vec![];
         let mut eliciting = false;
         conn.collect_stream_frames(st, &mut frames, 1200, &mut eliciting);
@@ -3029,11 +3128,11 @@ mod tests {
         let reset = collect(&conn, &mut st).pop().unwrap();
         assert!(matches!(
             reset,
-            Frame::ResetStream {
+            TxFrame::Other(Frame::ResetStream {
                 final_size: 3,
                 app_error_code: 9,
                 ..
-            }
+            })
         ));
         conn.on_acked_frame(&mut st, space, reset);
         assert_eq!(st.total_sent, 3);
@@ -3041,6 +3140,78 @@ mod tests {
         conn.drop_recv(id);
         conn.drop_send(id);
         assert!(conn.lock().streams.is_empty());
+    }
+
+    #[test]
+    fn stream_probes_read_the_unacked_suffix_across_ring_wrap_and_preserve_fin() {
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        let mut stream = StreamState::new(64, 64);
+        stream.send_buf = VecDeque::with_capacity(8);
+        stream.send_buf.extend(b"abcdef");
+        stream.write_pos = 6;
+        stream.sent_high = 6;
+        assert_eq!(stream.acknowledge(0, 4), 4);
+        stream.send_buf.extend(b"ghijkl");
+        stream.write_pos = 12;
+        stream.sent_high = 12;
+        assert!(!stream.send_buf.as_slices().1.is_empty());
+        st.streams.insert(0, stream);
+        let sent = TxFrame::Stream {
+            stream_id: 0,
+            start: 4,
+            end: 12,
+            fin: true,
+        };
+        for (acked, expected) in [(4, &b"efghijkl"[..]), (7, b"hijkl"), (9, b"jkl"), (12, b"")] {
+            st.streams.get_mut(&0).unwrap().acknowledge(0, acked);
+            let probe = sent.probe(&st).unwrap();
+            let mut wire = Vec::new();
+            probe.encode(&st, &mut wire).unwrap();
+            let (decoded, used) = Frame::decode(&wire).unwrap();
+            assert_eq!(used, wire.len());
+            assert_eq!(
+                decoded,
+                Frame::Stream {
+                    stream_id: 0,
+                    offset: Some(acked),
+                    length: Some(12 - acked),
+                    data: expected.to_vec(),
+                    fin: true,
+                }
+            );
+        }
+        assert!(sent.encode(&st, &mut Vec::new()).is_err());
+        st.streams.get_mut(&0).unwrap().fin_acked = true;
+        assert!(sent.probe(&st).is_none());
+        st.streams.clear();
+        assert!(sent.probe(&st).is_none());
+    }
+
+    #[test]
+    fn timeout_probes_skip_disjoint_acks_and_keep_the_original_final_size() {
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        let mut stream = StreamState::new(64, 64);
+        stream.send_buf.extend(b"0123456789abcdef");
+        stream.write_pos = 16;
+        stream.sent_high = 16;
+        stream.acknowledge(2, 6);
+        stream.acknowledge(10, 13);
+        st.streams.insert(0, stream);
+        let frame = |start, end, fin| TxFrame::Stream {
+            stream_id: 0,
+            start,
+            end,
+            fin,
+        };
+        let sent = frame(3, 16, true);
+        assert_eq!(sent.probe(&st), Some(frame(6, 10, false)));
+        st.streams.get_mut(&0).unwrap().acknowledge(6, 10);
+        assert_eq!(sent.probe(&st), Some(frame(13, 16, true)));
+        st.streams.get_mut(&0).unwrap().acknowledge(13, 16);
+        assert_eq!(sent.probe(&st), Some(frame(16, 16, true)));
+        assert_eq!(frame(0, 16, false).probe(&st), Some(frame(0, 2, false)));
     }
 
     #[test]
@@ -3160,7 +3331,10 @@ mod tests {
         let mut st = conn.lock();
         assert_eq!(st.total_read, 16);
         let stop = collect(&conn, &mut st).pop().unwrap();
-        assert!(matches!(stop, Frame::StopSending { stream_id: 3, .. }));
+        assert!(matches!(
+            stop,
+            TxFrame::Other(Frame::StopSending { stream_id: 3, .. })
+        ));
         conn.on_lost_frame(&mut st, PnSpace::Application, stop);
         assert_eq!(collect(&conn, &mut st).len(), 1);
         for offset in [64, 64, 32] {
@@ -3198,7 +3372,7 @@ mod tests {
             let frames = collect(&conn, &mut st);
             assert!(matches!(
                 frames.as_slice(),
-                [Frame::Stream { fin: true, .. }]
+                [TxFrame::Stream { fin: true, .. }]
             ));
             for frame in frames {
                 conn.on_acked_frame(&mut st, PnSpace::Application, frame);
@@ -3225,9 +3399,9 @@ mod tests {
         assert_eq!(stream.acknowledge(1, 6), 0);
         assert!(stream.send_buf.is_empty());
         let acked = BTreeSet::from([0, 1, 4, 7, 8, 9]);
-        let ranges = build_ack_ranges(&acked);
+        let ranges = ack::encode(&acked);
         assert_eq!(ranges, [(0, 2), (1, 0), (1, 1)]);
-        assert_eq!(ack_intervals(9, &ranges).unwrap(), [(7, 9), (4, 4), (0, 1)]);
-        assert!(ack_intervals(0, &[(0, 0), (0, 0)]).is_err());
+        assert_eq!(ack::intervals(9, ranges).unwrap(), [(7, 9), (4, 4), (0, 1)]);
+        assert!(ack::intervals(0, vec![(0, 0), (0, 0)]).is_none());
     }
 }

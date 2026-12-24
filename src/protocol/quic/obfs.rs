@@ -26,9 +26,15 @@ pub const XPLUS_SALT_LEN: usize = 16;
 /// Stateless XOR obfuscator matching the Hysteria 2 "Salamander" spec.
 ///
 /// `key` is the user-provided pre-shared key (the `obfs-password`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Salamander {
     key: Vec<u8>,
+}
+
+impl std::fmt::Debug for Salamander {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Salamander").finish_non_exhaustive()
+    }
 }
 
 impl Salamander {
@@ -92,9 +98,15 @@ impl Salamander {
 /// unrecoverable by the other. Keeping them as two types rather than one
 /// parameterised type is what stops a config typo from connecting to the wrong
 /// generation and getting a handshake timeout instead of an error.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct XPlus {
     key: Vec<u8>,
+}
+
+impl std::fmt::Debug for XPlus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XPlus").finish_non_exhaustive()
+    }
 }
 
 impl XPlus {
@@ -157,6 +169,46 @@ pub enum PacketObfs {
 }
 
 impl PacketObfs {
+    fn salt_len(&self) -> usize {
+        match self {
+            Self::Salamander(_) => SALT_LEN,
+            Self::XPlus(_) => XPLUS_SALT_LEN,
+        }
+    }
+
+    fn apply(&self, salt: &[u8], header: &mut [u8], body: &mut [u8]) {
+        let mask = match self {
+            Self::Salamander(o) => Salamander::derive(&o.key, salt),
+            Self::XPlus(o) => XPlus::derive(&o.key, salt),
+        };
+        for (i, byte) in header.iter_mut().enumerate() {
+            *byte ^= mask[i % HASH_LEN];
+        }
+        for (i, byte) in body.iter_mut().enumerate() {
+            *byte ^= mask[(i + header.len()) % HASH_LEN];
+        }
+    }
+
+    /// Reuse the header's sample capacity for the salt. The ciphertext stays
+    /// in its own allocation and continues at the header's mask offset.
+    pub(super) fn encode_in_place(&self, header: &mut Vec<u8>, body: &mut [u8]) {
+        let len = header.len();
+        let n = self.salt_len();
+        header.resize(len + n, 0);
+        header.copy_within(..len, n);
+        let (salt, header) = header.split_at_mut(n);
+        fill_random(salt);
+        self.apply(salt, header, body);
+    }
+
+    /// The driver owns this receive buffer until every coalesced packet has
+    /// been processed. Leave the salt outside the returned slice.
+    pub(super) fn decode_in_place<'a>(&self, packet: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        let (salt, body) = packet.split_at_mut_checked(self.salt_len())?;
+        self.apply(salt, &mut [], body);
+        Some(body)
+    }
+
     /// Wrap one QUIC datagram.
     pub fn obfuscate_packet(&self, payload: &[u8]) -> Vec<u8> {
         match self {
@@ -177,6 +229,45 @@ impl PacketObfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_reuses_the_receive_buffer_and_debug_omits_keys() {
+        for (obfs, n) in [
+            (PacketObfs::Salamander(Salamander::new(b"secret")), SALT_LEN),
+            (PacketObfs::XPlus(XPlus::new(b"secret")), XPLUS_SALT_LEN),
+        ] {
+            let other = match &obfs {
+                PacketObfs::Salamander(_) => PacketObfs::Salamander(Salamander::new(b"other")),
+                PacketObfs::XPlus(_) => PacketObfs::XPlus(XPlus::new(b"other")),
+            };
+            assert_eq!(format!("{obfs:?}"), format!("{other:?}"));
+            assert!(obfs.decode_in_place(&mut vec![0; n - 1]).is_none());
+            for size in [0, 31, 32, 33, 1452] {
+                let payload = vec![7; size];
+                for split in [0, 1, 11, 31, 32, 33, 64]
+                    .into_iter()
+                    .filter(|s| *s <= size)
+                {
+                    let mut header = Vec::with_capacity(split + 16);
+                    header.extend_from_slice(&payload[..split]);
+                    let ptr = header.as_ptr();
+                    let mut tx = payload[split..].to_vec();
+                    obfs.encode_in_place(&mut header, &mut tx);
+                    assert_eq!(header.as_ptr(), ptr);
+                    assert_eq!(header.len(), n + split);
+                    assert_eq!(
+                        obfs.deobfuscate_packet(&[header, tx].concat()).unwrap(),
+                        payload
+                    );
+                }
+                let mut packet = obfs.obfuscate_packet(&payload);
+                let start = packet[n..].as_ptr();
+                let body = obfs.decode_in_place(&mut packet).unwrap();
+                assert_eq!(body.as_ptr(), start);
+                assert_eq!(body, payload);
+            }
+        }
+    }
 
     #[test]
     fn roundtrip_is_identity() {

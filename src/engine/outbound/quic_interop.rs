@@ -273,6 +273,42 @@ fn measure_masque_http3_datagrams() {
     println!("masque_udp_256_ns={samples:?}");
 }
 
+/// Span many QUIC packets and reuse the same stream after each acknowledged
+/// block. Change the response so a local echo cannot satisfy the check.
+pub(super) fn verify_stream_bytes(
+    mut stream: impl std::io::Read + std::io::Write,
+    mut origin: std::net::TcpStream,
+) {
+    use std::io::{Read, Write};
+    const BLOCK: usize = 65_537;
+    let timeout = Some(Duration::from_secs(10));
+    origin.set_read_timeout(timeout).unwrap();
+    origin.set_write_timeout(timeout).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut block = vec![0; BLOCK];
+            for _ in 0..4 {
+                origin.read_exact(&mut block).unwrap();
+                for byte in &mut block {
+                    *byte ^= 0xa5;
+                }
+                origin.write_all(&block).unwrap();
+            }
+        });
+        let mut reply = vec![0; BLOCK];
+        for round in 0..4 {
+            let data: Vec<_> = (0..BLOCK).map(|i| ((i + round * 37) % 251) as u8).collect();
+            stream.write_all(&data).unwrap();
+            stream.flush().unwrap();
+            stream.read_exact(&mut reply).unwrap();
+            assert!(
+                reply.iter().zip(&data).all(|(rx, tx)| *rx == *tx ^ 0xa5),
+                "corrupt QUIC stream block {round}"
+            );
+        }
+    });
+}
+
 #[cfg(any(feature = "hysteria", feature = "hysteria2", feature = "tuic"))]
 mod tcp {
     use super::*;
@@ -375,16 +411,18 @@ mod tcp {
             let mut data = [0; 4];
             io.read_exact(&mut data).unwrap();
             assert_eq!(&data, b"ping");
+            io
         });
         let target = TargetAddr::Domain("final.invalid".into(), 443);
         let mut stream = chain::open(&registry, &members, &target, budget).unwrap();
         stream.set_read_timeout(Some(budget)).unwrap();
+        stream.set_write_timeout(Some(budget)).unwrap();
         let mut greeting = [0; 5];
         stream.read_exact(&mut greeting).unwrap();
         assert_eq!(&greeting, b"hello");
         stream.write_all(b"ping").unwrap();
         stream.flush().unwrap();
-        worker.join().unwrap();
+        verify_stream_bytes(stream, worker.join().unwrap());
         proxy.disconnect().unwrap();
     }
 
