@@ -141,6 +141,8 @@ Linux [明文 TCP](../src/common/stream/tcp.rs) 单向累计转发达到 256 KiB
 
 [QUIC](../src/protocol/quic/transport.rs) 在接收缓冲区原地解除头保护，复用解码后的 ACK 区间。使用两字节包号时，发送端只为头保护复制密文开头的 18 字节。支持分散写入的平台一次提交受保护的包头和原密文。Salamander 和 XPlus 原地处理这两段数据。载荷认证、加密和流重组仍需要存储空间。
 
+[接收队列](../src/protocol/quic/transport/receive.rs)直接接管解码后按序到达的 STREAM 载荷，合并相邻小块以限制队列元数据。每条流及每个握手加密级别最多保留 1,024 个不连续的乱序区间。达到上限后，重复帧和填补缺口的帧仍可处理。解码、去除重叠、压缩存储和读入应用缓冲区时仍可能复制数据。
+
 每个包号空间最多跟踪 8,192 个未确认包，另预留 16 个超时探测名额。[STREAM 重传记录](../src/protocol/quic/transport/transmit.rs)只保存发送队列中的字节范围。超时探测只补发每个 STREAM 帧的第一个缺口，仅在原始流末尾设置 FIN。已发送的 DATAGRAM 仍计入拥塞控制，丢包恢复队列不保留其载荷。
 
 [QUIC 链式代理和 ShadowQUIC 测试](../src/engine/outbound/quic_interop.rs)在同一条流上连续交换四个 65,537 字节的数据块。目标端逐字节变换后回传，客户端跨报文核对完整响应。
@@ -202,6 +204,8 @@ python3 scripts/fuzz_profiles.py --target wire_packets --runs 32768
 Linux CI 使用 Clang 和 compiler-rt 分别执行三个目标。每周任务更换并记录随机种子，执行 50,000 次配置测试、100,000 次 WebAssembly 测试和 1,000,000 次报文测试。发生崩溃、超时或内存耗尽时，CI 保留生成的失败输入。使用 `--seed` 可复现变异序列。
 
 配置生成器覆盖带引号的 HTTP 条件、命名脚本和动态 DNS 策略。Wasm 测试将命名 JSON 条件的执行结果与原始 URL 或 User-Agent 字节对照，覆盖无效 UTF-8 和需要 JSON 转义的字符。报文测试用接收位图核对 [QUIC ACK 区间](../src/protocol/quic/transport/ack.rs)，并通过有符号运算排查无效间隔和长度。
+
+报文测试还用逐字节位图核对 QUIC 流重组，在零偏移和接近 62 位上限处变换帧顺序、重叠范围和读取长度。Windows x64 使用种子 `20261227` 和 `20261228` 各执行 1,000,000 次，每次新建语料库。最终 `cov` 分别为 1,857 和 1,808，计数器和 PC 表各有 4,727 项。
 
 - [配置](../fuzz/fuzz_targets/profile_roundtrip.rs)检查 YAML 与 RustBinary 往返后的 `rematch`、`src` 与 `no-resolve` 的两种顺序、嵌套规则、分角色 DNS、Fake-IP 规则引用、组策略、`disable-udp`、Material Symbols 字形参数及传输选项。
 - [WebAssembly](../fuzz/fuzz_targets/wasm_transform.rs)将原始模块和变异函数体交给内核解码器。用独立的 Rust 模型核对整数表达式、内存填充、重叠复制与非对齐读取。另用 16 个槽位的函数表模型核对初始化、增长、空引用和修改后的间接调用。执行期间限制内存和指令预算，禁止宿主导入。

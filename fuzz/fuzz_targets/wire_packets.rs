@@ -1,7 +1,7 @@
 #![no_main]
 
-//! Offline invariants for the address codecs, QUIC ACKs, SIP022, STUN, SSTP and SolidTCP's dual-stack
-//! packet path. Generated packets exercise checksums even for non-IP inputs.
+//! Offline invariants for address codecs, QUIC ACKs and reassembly, SIP022,
+//! STUN, SSTP and SolidTCP. Generated packets also exercise checksums.
 use corduit::nat::stun::Message;
 use corduit::netstack::solidtcp::packet::{
     TcpFlags, TransportInfo, build_tcp, build_udp, parse_packet,
@@ -14,6 +14,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 #[path = "../../src/protocol/quic/transport/ack.rs"]
 mod ack;
+#[path = "../../src/protocol/quic/transport/receive.rs"]
+mod receive;
 mod solidtcp_sender;
 
 // Exercise the private parser *after* authentication. Random ciphertext
@@ -124,6 +126,46 @@ fn quic_acks(data: &[u8]) {
             assert_eq!(i128::from(decoded.last().unwrap().0), low);
         }
     }
+}
+
+fn quic_reassembly(data: &[u8]) {
+    // A byte bitmap models the readable prefix independently of gap merging.
+    // Keep old offsets in play after each partial read and near the QUIC limit.
+    const N: usize = 512;
+    let base = if data[0] & 1 == 0 {
+        0
+    } else {
+        (1u64 << 62) - N as u64 - 1
+    };
+    let bytes = std::array::from_fn::<_, N, _>(|n| (n % 251) as u8);
+    let mut present = [false; N];
+    let mut queue = receive::ReceiveQueue::default();
+    let mut read = 0;
+    let mut dst = [0; N];
+    for op in data.chunks_exact(3).take(64) {
+        let start = usize::from(op[0]);
+        let end = start + usize::from(op[1]);
+        assert!(queue.insert(
+            base + read as u64,
+            base + start as u64,
+            bytes[start..end].to_vec(),
+        ));
+        present[start..end].fill(true);
+        assert_eq!(queue.is_empty(), !present[read]);
+        let limit = usize::from(op[2]);
+        let want = present[read..]
+            .iter()
+            .take(limit)
+            .take_while(|&&seen| seen)
+            .count();
+        assert_eq!(queue.read(&mut dst[..limit]), want);
+        assert_eq!(&dst[..want], &bytes[read..read + want]);
+        read += want;
+    }
+    assert!(queue.insert(base + read as u64, base, bytes.to_vec()));
+    assert_eq!(queue.read(&mut dst), N - read);
+    assert_eq!(&dst[..N - read], &bytes[read..]);
+    assert!(queue.is_empty());
 }
 
 fn address(data: &[u8]) {
@@ -319,6 +361,7 @@ pub unsafe extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) ->
         session_headers(data);
         packet_numbers(data);
         quic_acks(data);
+        quic_reassembly(data);
         solidtcp_sender::exercise(data);
         stun(data);
         sstp_frames(data);

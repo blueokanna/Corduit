@@ -141,6 +141,8 @@ In [eight Windows pairs](Performance.md#直接读入重传队列), the median pa
 
 [QUIC](../src/protocol/quic/transport.rs) removes header protection in the receive buffer and reuses decoded ACK ranges. With two-byte packet numbers, the sender copies only the first 18 ciphertext bytes for header protection. A vectored UDP write sends the protected header and the original ciphertext together. Salamander and XPlus transform both slices in place. Authentication, encryption and reassembly still require storage.
 
+The [receive queue](../src/protocol/quic/transport/receive.rs) takes ownership of decoded, in-order STREAM payloads. It combines small adjacent chunks to bound queue metadata. Each stream and handshake level allows up to 1,024 disjoint out-of-order runs. At that limit, duplicates and frames that close gaps still work. Overlap removal, compaction, decoding and reads into application buffers can still copy bytes.
+
 Each packet number space tracks up to 8,192 outstanding packets, with 16 additional slots for timeout probes. [STREAM recovery](../src/protocol/quic/transport/transmit.rs) references byte ranges in the send queue. A probe resends only the first missing range of each STREAM frame and sets FIN only at the original final offset. A sent DATAGRAM still counts toward congestion control, but recovery drops its payload.
 
 The [QUIC chain and ShadowQUIC checks](../src/engine/outbound/quic_interop.rs) exchange four 65,537-byte blocks on the same stream. The origin changes each byte before replying. The client checks the complete response across packet boundaries.
@@ -202,6 +204,8 @@ python3 scripts/fuzz_profiles.py --target wire_packets --runs 32768
 Linux CI runs the targets independently with Clang and compiler-rt. The weekly workflow varies the recorded seed and runs 50,000 profile, 100,000 WebAssembly and 1,000,000 packet iterations. A failed run retains any crash, timeout or out-of-memory input as an artifact. Pass `--seed` to reproduce the mutation sequence.
 
 Profile generation includes quoted HTTP conditions, reusable scripts and live DNS policies. The Wasm target compares the result of a named JSON predicate against the original URL or User-Agent bytes, including invalid UTF-8 and characters that need JSON escaping. The packet target checks [QUIC ACK ranges](../src/protocol/quic/transport/ack.rs) against a receive bitmap and uses signed arithmetic to detect invalid gaps and lengths.
+
+The packet target also checks QUIC stream reassembly against a byte bitmap. It varies frame order, overlap and read size at offsets near zero and the 62-bit limit. With fresh corpora on Windows x64, seeds `20261227` and `20261228` each completed 1,000,000 iterations. Final `cov` was 1,857 and 1,808 respectively, with 4,727 counters and 4,727 PCs.
 
 Windows x64 runs used the targets in `b9678d5`, fresh corpora and seed `20261226`. Both packet runs included QUIC ACKs and the SolidTCP sender. The table reports libFuzzer's final `cov` and the number of entries in each of the two LLVM tables. Coverage varies between runs, even with the same seed. These runs used coverage instrumentation only.
 

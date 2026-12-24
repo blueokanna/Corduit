@@ -39,8 +39,10 @@ use crate::protocol::quic::{INITIAL_CWND, MAX_PACKET, MAX_UDP_PAYLOAD, MIN_CWND}
 
 mod ack;
 mod key_phase;
+mod receive;
 mod transmit;
 use key_phase::KeyPhase;
+use receive::{Gaps, ReceiveQueue};
 use transmit::{TxFrame, TxPacket};
 
 /// Fallback read timeout and token bucket refill interval.
@@ -117,7 +119,7 @@ struct Space {
     /// CRYPTO bytes received (fed to the TLS layer).
     crypto_recv: Vec<u8>,
     crypto_consumed: u64,
-    crypto_gaps: BTreeMap<u64, Vec<u8>>,
+    crypto_gaps: Gaps,
     /// CRYPTO bytes queued to send: `[crypto_acked, crypto_written)`.
     crypto_send: Vec<u8>,
     /// Absolute offset of `crypto_send[0]` (acked prefix).
@@ -143,7 +145,7 @@ impl Space {
             sent: VecDeque::new(),
             crypto_recv: Vec::new(),
             crypto_consumed: 0,
-            crypto_gaps: BTreeMap::new(),
+            crypto_gaps: Gaps::default(),
             crypto_send: Vec::new(),
             crypto_acked: 0,
             crypto_sent: 0,
@@ -169,24 +171,21 @@ impl Space {
         }
         let end = self.crypto_consumed + self.crypto_recv.len() as u64;
         if offset > end {
-            if self.crypto_gaps.len() >= 1024 {
+            if !self.crypto_gaps.insert(offset, data) {
                 return Err(QuicError::Protocol("too many CRYPTO fragments".into()));
             }
-            insert_gap(&mut self.crypto_gaps, offset, data);
             return Ok(());
         }
-        if let Some(tail) = data.get((end - offset) as usize..) {
+        if self.crypto_recv.is_empty() && offset == end {
+            self.crypto_recv = data;
+        } else if let Some(tail) = data.get((end - offset) as usize..) {
             self.crypto_recv.extend_from_slice(tail);
         }
-        while let Some((&start, _)) = self.crypto_gaps.first_key_value() {
-            let end = self.crypto_consumed + self.crypto_recv.len() as u64;
-            if start > end {
-                break;
-            }
-            let (_, bytes) = self.crypto_gaps.pop_first().unwrap();
-            if let Some(tail) = bytes.get((end - start) as usize..) {
-                self.crypto_recv.extend_from_slice(tail);
-            }
+        while let Some(bytes) = self
+            .crypto_gaps
+            .take_ready(self.crypto_consumed + self.crypto_recv.len() as u64)
+        {
+            self.crypto_recv.extend_from_slice(&bytes);
         }
         Ok(())
     }
@@ -279,13 +278,12 @@ pub(crate) struct StreamState {
     reset_recv: Option<u64>,
     send_notify: Arc<Notify>,
     // recv side
-    recv_prefix: VecDeque<u8>,
+    receive: ReceiveQueue,
     recv_contig: u64,
     recv_high: u64,
     recv_dropped: bool,
     stop_pending: bool,
     accepted: bool,
-    recv_gaps: BTreeMap<u64, Vec<u8>>,
     peer_send_limit: u64,
     fin_recv: bool,
     fin_recv_offset: u64,
@@ -312,13 +310,12 @@ impl StreamState {
             send_dropped: false,
             reset_recv: None,
             send_notify: Arc::new(Notify::new()),
-            recv_prefix: VecDeque::new(),
+            receive: ReceiveQueue::default(),
             recv_contig: 0,
             recv_high: 0,
             recv_dropped: false,
             stop_pending: false,
             accepted: false,
-            recv_gaps: BTreeMap::new(),
             peer_send_limit,
             fin_recv: false,
             fin_recv_offset: 0,
@@ -366,8 +363,7 @@ impl StreamState {
     // The highest offset, including gaps, consumes connection credit. Once
     // abandoned, each byte can be returned immediately and only once.
     fn discard_recv(&mut self) -> u64 {
-        self.recv_prefix = VecDeque::new();
-        self.recv_gaps.clear();
+        self.receive = ReceiveQueue::default();
         let unread = self.recv_high - self.recv_contig;
         self.recv_contig = self.recv_high;
         self.recv_notify.notify_waiters();
@@ -1299,20 +1295,10 @@ impl QuicConn {
             self.retire_stream(st, stream_id);
             return Ok(());
         }
-        let prefix_end = s.recv_contig + s.recv_prefix.len() as u64;
         if end.saturating_sub(s.recv_contig) > MAX_RECV_BUFFER
-            || s.recv_gaps.len() >= 1024 && offset > prefix_end
+            || !s.receive.insert(s.recv_contig, offset, data)
         {
             return Err(QuicError::Protocol("receive buffer overflow".into()));
-        }
-        if offset <= prefix_end {
-            if end > prefix_end {
-                s.recv_prefix
-                    .extend(data[(prefix_end - offset) as usize..].iter().copied());
-            }
-            promote_gaps(s);
-        } else if !data.is_empty() {
-            insert_gap(&mut s.recv_gaps, offset, data);
         }
 
         s.recv_notify.notify_waiters();
@@ -2013,9 +1999,7 @@ impl QuicConn {
     pub(crate) fn accept_uni_ready(&self, st: &mut ConnState) -> Option<u64> {
         st.streams
             .iter_mut()
-            .find(|(id, s)| {
-                *id & 3 == 3 && !s.accepted && (!s.recv_prefix.is_empty() || s.fin_recv)
-            })
+            .find(|(id, s)| *id & 3 == 3 && !s.accepted && (!s.receive.is_empty() || s.fin_recv))
             .map(|(id, s)| {
                 s.accepted = true;
                 *id
@@ -2171,11 +2155,8 @@ impl QuicConn {
         if let Some(code) = s.reset_recv {
             return RecvOutcome::Reset(code);
         }
-        if !s.recv_prefix.is_empty() {
-            let n = buf.len().min(s.recv_prefix.len());
-            for (dst, src) in buf[..n].iter_mut().zip(s.recv_prefix.drain(..n)) {
-                *dst = src;
-            }
+        if !s.receive.is_empty() {
+            let n = s.receive.read(buf);
             s.recv_contig += n as u64;
             st.total_read += n as u64;
             bump_recv_credit(st, stream_id);
@@ -2350,53 +2331,6 @@ fn wake_senders(st: &mut ConnState) {
     for s in st.streams.values() {
         s.send_notify.notify_waiters();
     }
-}
-
-/// Promote out-of-order gaps that are now contiguous with the prefix.
-fn promote_gaps(s: &mut StreamState) {
-    loop {
-        let pend = s.recv_contig + s.recv_prefix.len() as u64;
-        match s.recv_gaps.first_entry() {
-            Some(e) if *e.key() <= pend => {
-                let (start, seg) = e.remove_entry();
-                s.recv_prefix
-                    .extend(seg.into_iter().skip((pend - start) as usize));
-            }
-            _ => break,
-        }
-    }
-}
-
-/// Insert an out-of-order segment into the gap map, merging overlaps.
-fn insert_gap(gaps: &mut BTreeMap<u64, Vec<u8>>, offset: u64, data: Vec<u8>) {
-    if data.is_empty() {
-        return;
-    }
-    let mut start = offset;
-    let mut merged = data;
-    if let Some((&prev, bytes)) = gaps.range(..=offset).next_back()
-        && prev + bytes.len() as u64 >= offset
-    {
-        let skip = (prev + bytes.len() as u64 - offset) as usize;
-        if skip >= merged.len() {
-            return;
-        }
-        let mut existing = gaps.remove(&prev).unwrap();
-        existing.extend_from_slice(&merged[skip..]);
-        merged = existing;
-        start = prev;
-    }
-    while let Some((&next, _)) = gaps.range(start..).next() {
-        let end = start + merged.len() as u64;
-        if next > end {
-            break;
-        }
-        let suffix = gaps.remove(&next).unwrap();
-        if let Some(tail) = suffix.get((end - next) as usize..) {
-            merged.extend_from_slice(tail);
-        }
-    }
-    gaps.insert(start, merged);
 }
 
 /// Bump the peer's send credit for `stream_id` and the global data credit
@@ -3342,7 +3276,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!((st.total_read, st.total_recv), (72, 72));
-        assert!(st.streams[&3].recv_gaps.is_empty());
+        assert!(st.streams[&3].receive.is_released());
         conn.on_stream(&mut st, 3, 80, vec![], true).unwrap();
         assert_eq!((st.total_read, st.total_recv, st.uni_limit()), (80, 80, 3));
         assert!(st.streams.is_empty());

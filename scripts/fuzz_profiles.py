@@ -89,6 +89,8 @@ def exercise(binary, work, runs, target, seed):
             ('packet-numbers', '000000018040a0005fff60000000c000ffff'),
             ('ack-gaps', '090201000101'), ('ack-underflow', '080201000101'),
             ('ack-contiguous', 'ff' * 16), ('ack-sparse', '55' * 16),
+            ('stream-reverse', '0f03000a0500060400000603'),
+            ('stream-overlap', '0004020803000d0600030d060211ff'),
             ('tcp-wrap', '0701000702070405000402040307040807000200'),
             ('tcp-reopen', '080105000007020103010508020704080700020003000401'),
             ('tcp-dup-ack', '1000000f020f040004000400020306000601'),
