@@ -585,6 +585,27 @@ cargo test --locked --all-features --lib xray_loopback -- --ignored --test-threa
 
 Corduit 的私有提交内存低 55.6%，CPU 时间低 26.4%。单路上传比 Concord 慢 28.1%，下载、全双工和八路下载在本工作负载中分别高 7.1%、5.9% 和 28.1%。吞吐量在轮次之间波动明显，因此这些数字不代表所有网络条件下的结果。测量只覆盖 Windows 环回 SOCKS5 DIRECT 路径，未覆盖 TUN、UDP、DNS、加密出站、广域网或移动设备。
 
+## QUIC 流接收队列
+
+2026-12-25，Windows 11 x64，Intel Core i7-11850H，Rust 1.100.1 `-O`。[驱动](../benches/relay/quic_receive.rs)在同一进程中比较 `4a4aeb9` 和 `0a7faa9` 的[接收队列](../src/protocol/quic/transport/receive.rs)。每项预热一对，再交替顺序测 12 对。每批先插入全部帧，再按最多 16 KiB 读取，逐字节核对。计时含帧分配和校验，未经过套接字、解密、帧解析或线程唤醒。[原始记录](../benches/relay/windows-x64-2026-12-25-quic-receive.txt)
+
+| 帧大小 × 每批帧数 | 批数 | 基线中位数 ms | 分块中位数 ms | 时间变化 | 分块更快 | 读空后容量 B（基线 → 分块） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,152 B × 1 | 65,536 | 54.51895 | 7.28490 | −86.64% | 12/12 | 1,152 → 96 |
+| 1,152 B × 32 | 2,048 | 51.21435 | 7.39680 | −85.56% | 12/12 | 36,864 → 768 |
+| 1,152 B × 512，逆序 | 8 | 32.16785 | 1.41660 | −95.60% | 12/12 | 589,824 → 96 |
+| 64 B × 64 | 4,096 | 20.50590 | 17.71005 | −13.63% | 12/12 | 4,096 → 192 |
+| 1 B × 512 | 512 | 9.52835 | 10.38990 | +9.04% | 2/12 | 512 → 96 |
+
+逆序合并时，队列将短块追加到环形缓冲区，再旋转到前端。按序接收的常规帧复用原分配，单字节帧需要合并，耗时上升。容量另取一批测量，统计载荷与描述符的预留字节，不含分配器开销。读前五种负载的容量分别比基线多 96、768、1,248、192 和 96 字节。读空后释放了载荷。表中数据不能推算端到端 QUIC 吞吐量或进程工作集。
+
+[复测脚本](../scripts/compare_quic_receive.py)从本地 Git 历史读取基线，校验源文件摘要后编译。原始记录首行依次为基线源文件、驱动、接收队列和可执行文件的 SHA-256。第 0 对为预热。
+
+```powershell
+python scripts/compare_quic_receive.py benches/relay/windows-x64-2026-12-25-quic-receive.txt
+python scripts/compare_quic_receive.py target/quic-receive-new.txt --record
+```
+
 ## SolidTCP 合成调度测量
 
 命令 `cargo bench --locked --bench relay -- --solidtcp` 在独立子进程中运行用户态 TCP 协议栈。测试验证 128 条 TCP 连接，每条连接完成一字节双向标记交换，再通过其中一条连接双向各传输 16 MiB。报文由合成客户端生成和校验，SOCKS5 对端位于本机，未启用系统 TUN 驱动或远程网络。
@@ -608,10 +629,13 @@ Windows 11 x64、Intel Core i7-11850H、Rust 1.100.1 默认特性。每组使用
 
 自适应版本在八轮的空闲和传输结束采样中都占用更少内存。传输耗时中位数持平，CPU 时间中位数上升 8.80%，第六轮耗时为 243 ms。保留这项改动的依据是减少队列间复制和内存占用。这里没有测出吞吐提升。
 
+用相同的两份程序另做 [16 轮复测](../benches/relay/windows-x64-2026-12-25-solidtcp-repeat.jsonl)，共核对 1 GiB 双向载荷。空闲工作集和私有提交量 16 轮均下降，配对差中位数为 −40 和 −44 KiB。传输结束时相应差值为 −32 和 −52 KiB，工作集有一轮上升，私有提交量有一轮持平。耗时中位数为 176.5 和 175 ms，CPU 时间中位数为 211.5 和 218.5 ms。逐轮比较 CPU 时间，8 轮下降、3 轮持平、5 轮上升，配对差中位数为 −0.5 ms，范围为 −46 至 +93 ms。两批测量的 CPU 配对差方向不一致。
+
 用[对照脚本](../scripts/compare_solidtcp.py)复核原始记录，或提供两个可执行文件创建新记录。脚本检查程序摘要、轮次顺序、连接数、字节数、内存增量和计时。`--solidtcp-loss` 单独注入八次丢包，每隔 128 个数据块丢弃首段。从丢弃到收到重传的耗时依次为 67、21、22、40、23、26、20、23 µs。该次合成测试不计入上表。
 
 ```powershell
 python scripts/compare_solidtcp.py benches/relay/windows-x64-2026-12-25-solidtcp.jsonl
+python scripts/compare_solidtcp.py benches/relay/windows-x64-2026-12-25-solidtcp-repeat.jsonl --rounds 16
 python scripts/compare_solidtcp.py target/solidtcp-new.jsonl --record $baseExe $relayExe
 & $relayExe --solidtcp-loss
 ```

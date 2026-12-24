@@ -5,6 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import compare_quic_receive
 import compare_solidtcp
 from summarize_relay import check_samples, parse
 
@@ -41,6 +42,9 @@ class RelayLogs(unittest.TestCase):
             self.assertEqual([len(rows) for rows in samples.values()], [8, 8])
         self.assertEqual(json.loads(early[0])['base'], json.loads(final[0])['base'])
         self.assertEqual(json.loads(final[0])['candidate'], driver('owned'))
+        repeat = log('solidtcp-repeat', 'jsonl')
+        self.assertEqual(json.loads(repeat[0]), json.loads(final[0]))
+        self.assertEqual(len(compare_solidtcp.parse(repeat, 16)['candidate']), 16)
         for invalid in [final[:-1], final + final[-1:], [final[0], final[2], final[1], *final[3:]]]:
             with self.assertRaises(ValueError):
                 compare_solidtcp.parse(invalid, 8)
@@ -49,6 +53,24 @@ class RelayLogs(unittest.TestCase):
             row[field] = '-1'
             with self.subTest(field=field), self.assertRaises(ValueError):
                 compare_solidtcp.parse([final[0], json.dumps(row), *final[2:]], 8)
+
+    def test_quic_receive_pairs(self):
+        lines = log('quic-receive')
+        results = compare_quic_receive.parse(lines)
+        self.assertEqual(len(results), 5)
+        for capacity, pairs in results.values():
+            self.assertEqual(len(pairs), 12)
+            self.assertLessEqual(capacity[3], capacity[2])
+        for invalid in [lines[:-1], lines + lines[-1:], [*lines[:3], lines[4], lines[3], *lines[5:]]]:
+            with self.assertRaises(ValueError):
+                compare_quic_receive.parse(invalid)
+        for index, column in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]:
+            invalid = lines.copy()
+            fields = invalid[index].split()
+            fields[column] = '0'
+            invalid[index] = ' '.join(fields)
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                compare_quic_receive.parse(invalid)
 
     def test_solidtcp_recorder(self):
         lines = log('solidtcp', 'jsonl')[:5]

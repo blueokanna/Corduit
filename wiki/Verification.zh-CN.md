@@ -58,7 +58,7 @@ Fake-IP 回归测试涵盖提供器引用校验、GeoSite 匹配与规则集热�
 python3 scripts/check_sing_box.py
 ```
 
-验收脚本按名称核对三个测试程序中的 21 项测试。Linux 和 Windows CI 均先校验发行包再启动对端。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。Vision 还会在隧道内建立 TLS 1.3 连接，逐字节核验三轮 12,000 字节的往返传输。其他测试交换 VLESS 客户端与服务端的角色，并覆盖 TUIC v5 和两个版本的 Hysteria。[验收脚本](../scripts/check_sing_box.py)
+验收脚本按名称核对三个测试程序中的 22 项测试。Linux 和 Windows CI 均先校验发行包再启动对端。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。Vision 还会在隧道内建立 TLS 1.3 连接，逐字节核验三轮 12,000 字节的往返传输。其他测试交换 VLESS 客户端与服务端的角色，并覆盖 TUIC v5 和两个版本的 Hysteria。[验收脚本](../scripts/check_sing_box.py)
 
 SOCKS5 测试双向验证 UoT v1/v2。`authenticated_socks5_uot_versions` 连接带认证的 sing-box 服务端，核对 IPv4、IPv6、远端 DNS、多次回复及客户端隔离。`socks5_ingress_uot_with_sing_box` 由 sing-box 接入 Corduit 的 SOCKS5 和混合监听。只有同时匹配入站标签、认证用户和回环目标的 UDP 请求才能到达目标端。测试核对 IPv4、IPv6 应答、映射稳定性和双客户端隔离。省略 `udp-over-tcp` 时使用标准 UDP ASSOCIATE。[测试源码](../tests/transport_interop.rs)
 
@@ -133,19 +133,27 @@ Linux 验收脚本在同一隔离网络命名空间启动 OpenVPN 2.6。OpenVPN 
 
 Linux [明文 TCP](../src/common/stream/tcp.rs) 单向累计转发达到 256 KiB、最近一次完整写入至少 16 KiB，且前缀检查完成后，才尝试使用 [splice](../src/common/stream/tcp/splice.rs)。每个轮询循环最多缓存一条空管道，全进程上限为 32 条。短写时只有未发送的尾部进入有界缓冲区。内核不支持或调用方的信号掩码不允许时，继续使用普通套接字读写。符合条件的数据无需经过用户态，内核内部仍可能复制页面。
 
+Linux 6.12.123 虚拟机运行调试版转发程序，覆盖 DIRECT、原生规则和 Wasm 规则。独立套接字客户端每轮核验 24 条流的 100,686,120 字节及双向半关闭。预先屏蔽 `SIGPIPE` 时，`tracefs` 记录的 `splice` 调用为零。正常掩码下，`splice` 将 23,817,124 字节读入管道，其中 23,141,056 字节直接写入套接字。54 次短写或阻塞后，缓冲路径补齐了剩余的 676,068 字节。该测试只验证回压下的回退行为和数据完整性，未测吞吐量。
+
 [SOCKS5 UDP](../src/engine/socks5_udp.rs) 在支持分散写入的平台上将包头与借用的载荷一次发出。排队载荷达到 32 KiB 时移交原接收缓冲区，按实际容量计费。小包采用紧凑存储。
 
 [SolidTCP](../src/netstack/solidtcp/send.rs) 将代理响应直接读入重传队列。空闲区跨越环形缓冲区末端时，一次分散读取填入两段。初始读取上限为 256 字节，读满才扩容，最高 16 KiB。正常传输时只移除已确认的字节。
 
 [Windows 八轮对照](Performance.md#直接读入重传队列)中，128 条空闲连接和传输结束时的工作集配对差中位数分别为 −46 和 −36 KiB。两版耗时中位数均为 174 ms，进程 CPU 时间中位数从 187.5 增至 204 ms。用 `python scripts/compare_solidtcp.py benches/relay/windows-x64-2026-12-25-solidtcp.jsonl` 复核记录。复测时改用新日志路径，加上 `--record BASE CANDIDATE` 指定两份 relay 可执行文件。
 
+使用相同程序[另测 16 轮](../benches/relay/windows-x64-2026-12-25-solidtcp-repeat.jsonl)，空闲工作集和私有提交量每轮都下降，配对差中位数分别为 −40 和 −44 KiB。CPU 时间中位数为 211.5 和 218.5 ms，逐轮比较有 8 轮下降、3 轮持平、5 轮上升，配对差中位数为 −0.5 ms。两批 CPU 结果方向不一致。
+
 [QUIC](../src/protocol/quic/transport.rs) 在接收缓冲区原地解除头保护，复用解码后的 ACK 区间。使用两字节包号时，发送端只为头保护复制密文开头的 18 字节。支持分散写入的平台一次提交受保护的包头和原密文。Salamander 和 XPlus 原地处理这两段数据。载荷认证、加密和流重组仍需要存储空间。
 
 [接收队列](../src/protocol/quic/transport/receive.rs)直接接管解码后按序到达的 STREAM 载荷，合并相邻小块以限制队列元数据。每条流及每个握手加密级别最多保留 1,024 个不连续的乱序区间。达到上限后，重复帧和填补缺口的帧仍可处理。解码、去除重叠、压缩存储和读入应用缓冲区时仍可能复制数据。
 
+[Windows 队列微基准](Performance.md#quic-流接收队列)以 `4a4aeb9` 为基线，每项交替顺序测 12 对。每帧 1,152 字节时，每批 32 帧顺序插入的耗时中位数下降 85.56%，每批 512 帧逆序插入下降 95.60%。单字节帧耗时增加 9.04%。读前载荷与描述符的预留容量多 96 至 1,248 字节，读空后释放载荷。计时不含解密、套接字和线程唤醒。用 `python scripts/compare_quic_receive.py benches/relay/windows-x64-2026-12-25-quic-receive.txt` 复核记录。
+
 每个包号空间最多跟踪 8,192 个未确认包，另预留 16 个超时探测名额。[STREAM 重传记录](../src/protocol/quic/transport/transmit.rs)只保存发送队列中的字节范围。超时探测只补发每个 STREAM 帧的第一个缺口，仅在原始流末尾设置 FIN。已发送的 DATAGRAM 仍计入拥塞控制，丢包恢复队列不保留其载荷。
 
 [QUIC 链式代理和 ShadowQUIC 测试](../src/engine/outbound/quic_interop.rs)在同一条流上连续交换四个 65,537 字节的数据块。目标端逐字节变换后回传，客户端跨报文核对完整响应。
+
+独立的[回环中继](../src/engine/outbound/quic_interop/tcp/loss.rs)在 IPv4 和 IPv6 下分别测试 TUIC v5、Hysteria 和 Hysteria2。每个方向对至少 1,000 字节的短头数据报单独计数，丢弃第 12 和第 48 至 50 个，将第 24 个延迟到下一份数据报之后发送，重复发送第 36 个。六条连接均须核对故障次数和完整的变换结果。
 
 各平台运行 `cargo test --locked --all-features --lib -- common::stream::tcp:: engine::socks5_udp:: common::datagram:: protocol::quic::transport:: protocol::quic::obfs:: netstack::solidtcp::send::`。Linux 专项覆盖切换阈值、字节计费、管道复用、回压、取消和前缀检查。独立子进程会恢复 `SIGPIPE` 默认行为，再测试写端断开。
 
@@ -205,7 +213,7 @@ Linux CI 使用 Clang 和 compiler-rt 分别执行三个目标。每周任务更
 
 配置生成器覆盖带引号的 HTTP 条件、命名脚本和动态 DNS 策略。Wasm 测试将命名 JSON 条件的执行结果与原始 URL 或 User-Agent 字节对照，覆盖无效 UTF-8 和需要 JSON 转义的字符。报文测试用接收位图核对 [QUIC ACK 区间](../src/protocol/quic/transport/ack.rs)，并通过有符号运算排查无效间隔和长度。
 
-报文测试还用逐字节位图核对 QUIC 流重组，在零偏移和接近 62 位上限处变换帧顺序、重叠范围和读取长度。Windows x64 使用种子 `20261227` 和 `20261228` 各执行 1,000,000 次，每次新建语料库。最终 `cov` 分别为 1,857 和 1,808，计数器和 PC 表各有 4,727 项。
+报文测试还用逐字节位图核对 QUIC 流重组，在零偏移和接近 62 位上限处变换帧顺序、重叠范围和读取长度。Windows x64 使用种子 `20261227` 和 `20261228` 各执行 1,000,000 次，每次新建语料库。最终 `cov` 分别为 1,902 和 1,893，计数器和 PC 表各有 4,725 项。
 
 - [配置](../fuzz/fuzz_targets/profile_roundtrip.rs)检查 YAML 与 RustBinary 往返后的 `rematch`、`src` 与 `no-resolve` 的两种顺序、嵌套规则、分角色 DNS、Fake-IP 规则引用、组策略、`disable-udp`、Material Symbols 字形参数及传输选项。
 - [WebAssembly](../fuzz/fuzz_targets/wasm_transform.rs)将原始模块和变异函数体交给内核解码器。用独立的 Rust 模型核对整数表达式、内存填充、重叠复制与非对齐读取。另用 16 个槽位的函数表模型核对初始化、增长、空引用和修改后的间接调用。执行期间限制内存和指令预算，禁止宿主导入。
