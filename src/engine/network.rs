@@ -2,7 +2,7 @@
 
 use super::Config;
 use crate::common::socket::{DialContext, DialSettings, HostResolver};
-use crate::dns::engine_resolver::{self, EngineResolver, ResolverRegistration};
+use crate::dns::engine_resolver::{self, EngineResolver, PolicyLookup, ResolverRegistration};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -65,11 +65,18 @@ impl InstanceNetwork {
 
     /// Build the candidate before the listener transaction. A failed bind drops
     /// the unused candidate without touching the active resolver or its cache.
-    pub(super) fn prepare_reload(&self, config: &Config) -> impl FnOnce() + use<> {
-        let candidate = self
-            .local
-            .clone()
-            .map(|slot| (slot, Profile::build(config)));
+    pub(super) fn prepare_reload(
+        &self,
+        config: &Config,
+        lookup: Option<PolicyLookup>,
+    ) -> impl FnOnce() + use<> {
+        let candidate = self.local.clone().map(|slot| {
+            let profile = Profile::build(config);
+            if let (Some(resolver), Some(lookup)) = (&profile.resolver, lookup) {
+                resolver.bind_policy(lookup);
+            }
+            (slot, profile)
+        });
         move || {
             if let Some((slot, profile)) = candidate {
                 let mut current = slot.write();
@@ -81,12 +88,17 @@ impl InstanceNetwork {
         }
     }
 
-    pub(super) fn activate(&self, config: &Config) -> NetworkLease {
+    pub(super) fn activate(&self, config: &Config, lookup: Option<PolicyLookup>) -> NetworkLease {
         if let Some(slot) = &self.local {
-            slot.write().get_or_insert_with(|| Profile::build(config));
+            let mut current = slot.write();
+            let profile = current.get_or_insert_with(|| Profile::build(config));
+            if let (Some(resolver), Some(lookup)) = (&profile.resolver, lookup) {
+                resolver.bind_policy(lookup);
+            }
             NetworkLease::Local(slot.clone())
         } else {
-            let registration = ResolverRegistration::install(config.dns.resolver_settings());
+            let registration =
+                ResolverRegistration::install(config.dns.resolver_settings(), lookup);
             crate::common::socket::set_tcp_concurrent(config.general.tcp_concurrent);
             NetworkLease::Process {
                 _registration: registration,

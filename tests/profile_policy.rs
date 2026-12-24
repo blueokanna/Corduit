@@ -1,7 +1,61 @@
 #![cfg(feature = "std")]
 
 use corduit::engine::rule_provider::RuleProviderBehavior;
-use corduit::engine::script::{ProfileScript, ScriptError};
+use corduit::engine::script::{ProfileScript, ScriptError, TrustedProfileScript};
+
+#[test]
+#[ignore = "requires the compiled wasm32 route example"]
+fn rust_route_example_matches_visible_http_metadata() {
+    use corduit::engine::Config;
+    use corduit::engine::routing::{HttpContext, RouteRequest, Router};
+    use std::fmt::Write;
+    let module = std::fs::read(
+        "scripts/profile-policy/target/wasm32-unknown-unknown/release/examples/route.wasm",
+    )
+    .unwrap();
+    let mut hex = String::with_capacity(module.len() * 2);
+    for byte in module {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    let mut profile = Config::import_yaml("mixed-port: 7123\nrules: ['MATCH,REJECT']").unwrap();
+    profile.config.wasm_scripts.insert("asset".into(), hex);
+    profile.config.rules.insert(
+        0,
+        corduit::engine::config::RuleConfig {
+            rule_type: corduit::engine::RuleType::Script,
+            payload: "asset".into(),
+            outbound: "DIRECT".into(),
+            ..Default::default()
+        },
+    );
+    profile.validate().unwrap();
+    let router = Router::new(std::sync::Arc::new(profile.config.into())).unwrap();
+    let url = Some("https://example.org/assets/a?x=1");
+    let agent = Some("Demo/1.0");
+    for (method, url, user_agent, matched) in [
+        ("GET", url, agent, true),
+        ("HEAD", url, agent, true),
+        ("POST", url, agent, false),
+        ("GET", None, agent, false),
+        ("GET", url, None, false),
+        ("GET", url, Some("demo/1.0"), false),
+        (
+            "GET",
+            Some("https://example.org.evil.test/assets/"),
+            agent,
+            false,
+        ),
+    ] {
+        let http = HttpContext {
+            method,
+            url,
+            user_agent,
+        };
+        let result = router.route_http(&RouteRequest::default(), None, http);
+        assert_eq!(result.rule_index, Some(usize::from(!matched)));
+        assert_eq!(result.outbound, if matched { "DIRECT" } else { "REJECT" });
+    }
+}
 
 // Optional local snapshot of the upstream files. Exercise the same decoder
 // as the runtime without introducing live network access into tests.
@@ -39,12 +93,14 @@ fn minimal_policy_with_quic_and_endpoint_dns_passes_the_engine_importer() {
     let workspace = tempfile::tempdir().unwrap();
     let dir = workspace.path();
     fs::create_dir(dir.join("src")).unwrap();
+    fs::create_dir(dir.join("examples")).unwrap();
     for file in [
         "Cargo.toml",
         "Cargo.lock",
         "src/lib.rs",
         "src/nodes.rs",
         "src/dns.rs",
+        "examples/route.rs",
     ] {
         fs::copy(root.join(file), dir.join(file)).unwrap();
     }
@@ -181,16 +237,19 @@ fn compiled_policy_handles_a_subscription_with_512_endpoints() {
 #[test]
 #[ignore = "requires a freshly built, trusted scripts/profile-policy module"]
 fn trusted_policy_preserves_all_endpoints_at_its_limit() {
-    let module = compiled_policy();
-    let apply =
-        |count| ProfileScript::apply_trusted(&module, &subscription(count), (), |_, _| Ok(()));
-    let (profile, usage) =
-        ProfileScript::apply_trusted_metered(&module, &subscription(10_000), (), |_, _| Ok(()))
-            .unwrap();
+    let policy = TrustedProfileScript::compile(&compiled_policy()).unwrap();
+    let (profile, usage) = policy
+        .apply_metered(&subscription(10_000), (), |_, _| Ok(()))
+        .unwrap();
     eprintln!("10000 endpoints {usage:?}");
     verify_leaves(&profile, 10_000);
     drop(profile);
-    assert_eq!(apply(10_001).unwrap_err(), ScriptError::Output);
+    assert_eq!(
+        policy
+            .apply(&subscription(10_001), (), |_, _| Ok(()))
+            .unwrap_err(),
+        ScriptError::Output
+    );
 }
 
 #[test]

@@ -106,7 +106,17 @@ Use `rematch` only as a rule target. Groups, proxy providers and relay chains ca
 
 The in-process SolidTCP bridge preserves the original source endpoint and DSCP. UDP uses the first packet's DSCP for the association. Process rules can request socket ownership through Windows IP Helper or Linux and Android `/proc`. Only Linux and Android supply UID from those tables. Ambiguous or inaccessible metadata stays absent. Process names are unsuitable for authentication.
 
+HTTP, mixed HTTP and decrypted HTTPS evaluate each request separately. `URL-REGEX` matches the effective URL including its query, with default ports omitted. `USER-AGENT` matches the entire field with case-sensitive `*` and single-byte `?`. Double-quote payloads containing commas. `HTTP-METHOD,GET/HEAD` accepts either exact token. Plain CONNECT exposes only the outer method and User-Agent. [Named WebAssembly predicates](Profile-Workflows.md#webassembly-interfaces) can read these fields.
+
+Use CONNECT for HTTPS. The plaintext HTTP relay returns 400 for absolute `https://` targets to avoid sending requests in the clear. Duplicate `Host`, `User-Agent` and `Proxy-Authorization` fields are rejected before routing.
+
 `proxy-server-hosts`, `proxy-server-nameserver-policy` and `proxy-server-nameserver` apply to proxy endpoints. Shared static hosts win. A policy-only endpoint resolver uses ordinary DNS for unmatched names. `direct-nameserver` handles direct connections. Enable `direct-nameserver-follow-policy` to honor ordinary policy matches first. Each role has a separate cache. A timeout or negative answer from a selected upstream group does not trigger a system lookup or a retry through another group.
+
+Both policy maps accept up to 64 live selectors each. Static domain patterns take precedence, followed by `rule-set:<domain-provider>` and then `geosite:<category>`, sorted by name within each class. Both address families use one decision. Refreshes apply to subsequent lookups, including the UDP/TCP listener and TUN. Each dynamic group uses its own memory-only cache. Pin subscription download hosts with `hosts` or a static domain policy when a live source is still loading.
+
+`get_dns_stats` reports initialized dynamic caches under `live_groups`, separately from `primary` and `fallback`. Within each role (`general` or `proxy-server`), sorted policy keys receive IDs starting at 2. Selectors under one key share a counter set. Read `stats.queries` and `stats.cache_hits` for each group. The standalone listener keeps its own counters and applies one per-client quota across transports and groups.
+
+With `dns.listen: 127.0.0.1:0`, read `Corduit::dns_listener_addr()` after startup and each reload to get the shared UDP/TCP endpoint. It returns `None` if the listener is disabled, stopped or failed to bind.
 
 Nodes and groups can carry `icon` metadata, such as `material:auto_awesome` or an HTTPS URL without credentials, query or fragment. The host controls rendering and downloads.
 

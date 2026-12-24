@@ -61,19 +61,33 @@ use crate::dns::{DnsPersistence, DnssecTrustAnchor};
 #[path = "address.rs"]
 mod address;
 use address::RoutedQuery;
+#[path = "policy.rs"]
+mod policy;
+pub(crate) use policy::{ClientPolicy, PolicyLookup};
+use policy::{Dispatch, Selection};
 
 /// One upstream group can serve multiple selectors. Check equivalent spellings
 /// before assigning precedence so the same domain cannot silently choose a
 /// different resolver according to its spelling or map iteration order.
 pub(crate) fn compile_nameserver_policy<'a>(
     entries: impl Iterator<Item = (&'a str, usize)>,
-) -> Result<NameserverPolicy, &'static str> {
+) -> Result<(NameserverPolicy, Dispatch), &'static str> {
     let mut rules = Vec::new();
     let mut seen = HashSet::new();
+    let mut live = std::collections::BTreeMap::new();
     for (key, group) in entries {
         for selector in key.split(',').map(str::trim) {
+            if let Some(source) = crate::common::domain::DomainSelector::parse(selector)? {
+                if live.insert(source, group).is_some() {
+                    return Err("duplicate live selector");
+                }
+                if live.len() > 64 {
+                    return Err("more than 64 live DNS selectors");
+                }
+                continue;
+            }
             if selector.contains(':') {
-                return Err("expected a domain pattern, not a DNS rule-set directive");
+                return Err("unknown DNS selector");
             }
             let pattern = DomainPattern::parse(selector).map_err(|_| "invalid domain selector")?;
             if matches!(pattern, DomainPattern::Any) {
@@ -86,7 +100,8 @@ pub(crate) fn compile_nameserver_policy<'a>(
         }
     }
     rules.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    NameserverPolicy::new(&rules).map_err(|_| "invalid nameserver policy")
+    let routes = NameserverPolicy::new(&rules).map_err(|_| "invalid nameserver policy")?;
+    Ok((routes, Dispatch::new(live)))
 }
 
 /// Per-resolution default. Bootstrap and a country-filter retry are separate calls.
@@ -368,6 +383,7 @@ impl Default for Live {
 pub struct EngineResolver {
     plan: Arc<Plan>,
     live: RwLock<Live>,
+    dispatch: Dispatch,
     direct: Option<Box<Self>>,
     proxy: Option<Box<Self>>,
     proxy_hosts: Option<Box<HostsTable>>,
@@ -527,7 +543,10 @@ impl EngineResolver {
                     .chain(policy.iter().flatten())
                     .any(Upstream::needs_bootstrap);
         }
-        let routes = routes.ok().filter(|_| valid);
+        let (routes, dispatch) = match routes {
+            Ok((routes, dispatch)) if valid => (Some(routes), dispatch),
+            _ => (None, Dispatch::default()),
+        };
         if routes.is_none() {
             warn!(
                 "Invalid DNS policy, validation or transport settings, disabling upstream queries"
@@ -604,6 +623,7 @@ impl EngineResolver {
         Some(Self {
             direct,
             proxy,
+            dispatch,
             proxy_hosts,
             direct_follow_policy: settings.direct_follow_policy,
             plan: Arc::new(Plan {
@@ -747,14 +767,23 @@ impl EngineResolver {
     /// for such a name: the system answer is exactly what the policy exists
     /// to bypass (a decoy for a subscription node, typically).
     pub fn uses_policy(&self, host: &str) -> bool {
-        parse_name(host).is_ok_and(|name| self.has_route(&name))
+        parse_name(host).is_ok_and(|name| !matches!(self.select(&name), Ok(Selection::Default)))
     }
 
-    fn has_route(&self, name: &Name) -> bool {
-        self.plan
+    fn select(&self, name: &Name) -> io::Result<Selection> {
+        let routes = self
+            .plan
             .routes
             .as_ref()
-            .is_none_or(|routes| routes.route(name) != Route::Default)
+            .ok_or_else(|| self.no_resolver(name))?;
+        self.dispatch.select(name, routes)
+    }
+
+    pub(crate) fn bind_policy(&self, lookup: PolicyLookup) {
+        if let Some(proxy) = &self.proxy {
+            proxy.dispatch.bind(lookup.clone());
+        }
+        self.dispatch.bind(lookup);
     }
 
     /// Resolve `host` into addresses of a single family.
@@ -882,15 +911,28 @@ impl EngineResolver {
         // A policy-only proxy plan inherits the ordinary resolver for a miss.
         // Select once, before any query, so a timeout or NXDOMAIN never retries
         // through a different upstream or leaks a private name to the system.
-        let selected = match role {
-            DnsRole::Direct if self.direct_follow_policy && self.has_route(&name) => self,
-            DnsRole::Direct => self.direct.as_deref().unwrap_or(self),
-            DnsRole::ProxyServer => self
-                .proxy
-                .as_deref()
-                .filter(|child| !child.plan.default.is_empty() || child.has_route(&name))
-                .unwrap_or(self),
-            DnsRole::General => self,
+        let (selected, selection) = match role {
+            DnsRole::Direct if let Some(direct) = self.direct.as_deref() => {
+                let choice = if self.direct_follow_policy {
+                    self.select(&name)?
+                } else {
+                    Selection::Default
+                };
+                if choice == Selection::Default {
+                    (direct, direct.select(&name)?)
+                } else {
+                    (self, choice)
+                }
+            }
+            DnsRole::ProxyServer if let Some(proxy) = self.proxy.as_deref() => {
+                let choice = proxy.select(&name)?;
+                if choice == Selection::Default && proxy.plan.default.is_empty() {
+                    (self, self.select(&name)?)
+                } else {
+                    (proxy, choice)
+                }
+            }
+            _ => (self, self.select(&name)?),
         };
         if selected.hosts_only() {
             let mut addresses = crate::common::socket::resolve_system_ips(host)?;
@@ -900,7 +942,7 @@ impl EngineResolver {
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect());
         }
-        let (v4, v6) = selected.routed_query(name)?.both()?;
+        let (v4, v6) = selected.selected_query(name, selection)?.both()?;
         Ok(crate::common::socket::unique_addresses(
             v4.into_iter().chain(v6).map(|ip| SocketAddr::new(ip, port)),
         ))
@@ -908,10 +950,16 @@ impl EngineResolver {
 
     /// The resolver a client-facing listener should serve from.
     ///
-    /// `None` under the same conditions that leave the engine on the system
-    /// resolver: the profile names no usable server, or none of them could be
-    /// turned into an address.
+    /// Returns `None` when the profile has no usable upstream or requires
+    /// per-query selection by the managed listener.
     pub fn client_resolver(&self) -> Option<Arc<Resolver>> {
+        if !self.dispatch.is_empty() {
+            return None;
+        }
+        self.client_primary()
+    }
+
+    fn client_primary(&self) -> Option<Arc<Resolver>> {
         self.plan.routes.as_ref()?;
         let bootstrap = Bootstrap::build(&self.plan.bootstrap, &self.plan.validation);
         self.plan.build_client(Some(&bootstrap))
@@ -1484,8 +1532,11 @@ pub fn configure(settings: EngineDnsSettings) {
 pub(crate) struct ResolverRegistration(Weak<EngineResolver>);
 
 impl ResolverRegistration {
-    pub(crate) fn install(settings: EngineDnsSettings) -> Self {
+    pub(crate) fn install(settings: EngineDnsSettings, lookup: Option<PolicyLookup>) -> Self {
         let next = build_resolver(settings);
+        if let (Some(resolver), Some(lookup)) = (&next, lookup) {
+            resolver.bind_policy(lookup);
+        }
         let owner = next.as_ref().map(Arc::downgrade).unwrap_or_default();
         replace_resolver(next, None);
         Self(owner)

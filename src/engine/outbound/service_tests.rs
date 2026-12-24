@@ -55,7 +55,9 @@ fn failed_service_replacement_keeps_the_live_generation_and_cleans_partial_worke
     )
     .unwrap();
     let stage = |service: &Arc<Service>| {
-        let mut next = manager.build_outbounds(&Config::default(), vec![]).unwrap();
+        let mut next = manager
+            .build_outbounds(&Config::default(), vec![], None)
+            .unwrap();
         next.bindings.services.push(service.clone());
         next.proxy_list.push(service.clone());
         next

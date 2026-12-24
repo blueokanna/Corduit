@@ -155,12 +155,18 @@ fn apply_modifiers<'a>(
 fn delimiters(input: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     let mut escaped = false;
     let mut brackets = 0usize;
+    let mut quoted = false;
+    let mut field_start = false;
     input.char_indices().filter(move |&(_, ch)| {
         if std::mem::take(&mut escaped) {
             return false;
         }
+        let opening = field_start && ch == '"' && brackets == 0;
+        field_start = ch == ',' || (field_start && ch.is_whitespace());
         match ch {
             '\\' => escaped = true,
+            '"' if quoted || opening => quoted = !quoted,
+            _ if quoted => return false,
             '[' => brackets += 1,
             ']' => brackets = brackets.saturating_sub(1),
             _ => return brackets == 0,
@@ -169,8 +175,28 @@ fn delimiters(input: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     })
 }
 
+fn quoted_payload(value: &str, path: &str) -> Result<String> {
+    let mut escaped = false;
+    for (i, ch) in value[1..].char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        if ch == '"' {
+            if i + 2 != value.len() {
+                return Err(invalid(path, "unexpected quoted rule fields"));
+            }
+            return Ok(value[1..i + 1].replace("\\\"", "\""));
+        }
+        escaped = ch == '\\';
+    }
+    Err(invalid(path, "unterminated HTTP rule payload"))
+}
+
 fn extra_fields(value: &str, kind: RuleType) -> bool {
-    if !matches!(kind, DomainRegex | ProcessNameRegex | ProcessPathRegex) {
+    if !matches!(
+        kind,
+        DomainRegex | ProcessNameRegex | ProcessPathRegex | UrlRegex
+    ) {
         return value.contains(',');
     }
     let mut lower = None;
@@ -286,6 +312,10 @@ fn condition(
             } else {
                 value
             };
+            if matches!(rule_type, UrlRegex | UserAgent) && value.starts_with('"') {
+                rule.payload = quoted_payload(value, path)?;
+                return Ok(rule);
+            }
             if extra_fields(value, rule_type) {
                 return Err(invalid(path, "unexpected rule fields or modifier"));
             }

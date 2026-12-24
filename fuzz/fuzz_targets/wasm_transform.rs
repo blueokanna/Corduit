@@ -2,7 +2,10 @@
 
 //! Exercise the production decoder and executor without host callbacks. The
 //! generated expression uses Rust wrapping operations as an independent oracle.
+use corduit::engine::Config;
+use corduit::engine::routing::{HttpContext, RouteRequest, Router};
 use corduit::engine::script::ProfileScript;
+use std::sync::{Arc, OnceLock};
 
 const PROFILE: &str = "mixed-port: 7123\nrules: ['MATCH,DIRECT']";
 
@@ -160,7 +163,36 @@ fn memory(code: &mut Vec<u8>, data: &[u8]) {
     }
 }
 
+// The predicate scans the JSON region at offset 16 for '@'. JSON escaping
+// preserves this byte, so the expected answer follows from the raw input.
+fn route(data: &[u8]) {
+    static ROUTER: OnceLock<Router> = OnceLock::new();
+    let router = ROUTER.get_or_init(|| {
+        let module = concat!(
+            "0061736d01000000010c0260017f017f60027f7f017f03030200010503010001",
+            "072103066d656d6f7279020005616c6c6f6300000c6d6174636865735f6a736f6e0001",
+            "0a3102040041100b2a00024003402001450d01200141016b2101200020016a2d0000",
+            "41c00046044041010f0b0c000b0b41000b"
+        );
+        let yaml = format!(
+            "mixed-port: 7123\nwasm-scripts: {{scan: '{module}'}}\nrules: ['NOT,((SCRIPT,scan)),DIRECT','MATCH,REJECT']"
+        );
+        let config = Config::import_yaml(&yaml).unwrap().config;
+        Router::new(Arc::new(config.into())).unwrap()
+    });
+    let raw = &data[..data.len().min(512)];
+    let text = String::from_utf8_lossy(raw);
+    let http = HttpContext {
+        method: "GET",
+        url: (data[0] & 1 == 0).then_some(text.as_ref()),
+        user_agent: (data[0] & 1 != 0).then_some(text.as_ref()),
+    };
+    let decision = router.route_http(&RouteRequest::default(), None, http);
+    assert_eq!(decision.outbound == "REJECT", raw.contains(&b'@'));
+}
+
 fn exercise(data: &[u8]) {
+    route(data);
     for bytes in [data, &transform(data, false)] {
         if let Ok(script) = ProfileScript::compile(bytes) {
             let _ = script.apply_with_limits(PROFILE, 2 << 16, 4096);

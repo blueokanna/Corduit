@@ -38,7 +38,7 @@ use crate::engine::config::InboundConfig;
 use crate::engine::connection_tracker::{ConnectionHandle, ConnectionTracker, TrackedConnection};
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::InboundAuth;
-use crate::engine::inbound::forward;
+use crate::engine::inbound::forward::{self, origin_form, split_authority_path};
 use crate::engine::inbound::{InboundListener, bind_tcp_listener, sniff};
 use crate::engine::outbound::{OutboundManager, OutboundProxy, TargetAddr};
 use crate::engine::routing::{InboundContext, RouteRequest, Router};
@@ -194,7 +194,6 @@ fn serve_connect(
         );
     };
 
-    drop(headers);
     drop(head);
     let destination = host.parse::<IpAddr>().ok();
     let inspect = destination.is_some_and(|ip| handler.router.should_sniff(ip));
@@ -206,11 +205,13 @@ fn serve_connect(
     };
     let outbound_tag = handler
         .router
-        .route_with_hint(
+        .route_http(
             &handler.route_request(&host, destination, port, Some(peer), user.as_deref()),
             hint.as_deref(),
+            forward::http_context("CONNECT", None, &headers),
         )
         .outbound;
+    drop(headers);
     let Some(outbound) = handler.outbound_manager.get_proxy(&outbound_tag) else {
         tracing::error!("Outbound '{outbound_tag}' not found");
         if inspect {
@@ -223,6 +224,12 @@ fn serve_connect(
         );
     };
 
+    if outbound.is_reject() {
+        if inspect {
+            return Ok(());
+        }
+        return write_text(&mut stream, StatusCode::FORBIDDEN, "Rejected by policy");
+    }
     tracing::info!("CONNECT {host}:{port} -> {outbound_tag}");
     if !inspect {
         write_head(&mut stream, StatusCode::OK, &[])?;
@@ -273,6 +280,9 @@ fn parse_connect_head(head: &[u8]) -> std::result::Result<(&str, HeaderMap), Str
 
     let mut reader = BufReader::new(SliceReader::new(&head[line_end + 1..]), head.len());
     let headers = h1::read_headers(&mut reader).map_err(|e| format!("malformed headers: {e}"))?;
+    if forward::ambiguous_headers(&headers) {
+        return Err("ambiguous CONNECT headers".into());
+    }
     Ok((authority, headers))
 }
 
@@ -460,13 +470,23 @@ impl HttpProxyHandler {
         peer: Option<SocketAddr>,
         user: Option<&str>,
     ) -> Result<Response<Body>> {
-        let (host, port) = parse_http_target(&req)
-            .ok_or_else(|| Error::protocol("Invalid HTTP proxy request: missing host"))?;
+        let Some((host, port)) = parse_http_target(&req) else {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid request target",
+            ));
+        };
 
         let destination = host.parse::<IpAddr>().ok();
+        let path = origin_form(req.uri.as_str());
+        let url = forward::routing_url(false, &host, port, &path);
         let outbound_tag = self
             .router
-            .route(&self.route_request(&host, destination, port, peer, user))
+            .route_http(
+                &self.route_request(&host, destination, port, peer, user),
+                None,
+                forward::http_context(req.method.as_str(), url.as_deref(), &req.headers),
+            )
             .outbound;
         tracing::debug!(%host, port, %outbound_tag, "HTTP route");
 
@@ -475,8 +495,13 @@ impl HttpProxyHandler {
             .get_proxy(&outbound_tag)
             .ok_or_else(|| Error::config(format!("Outbound '{outbound_tag}' not found")))?;
 
+        if outbound.is_reject() {
+            return Ok(error_response(
+                StatusCode::BAD_GATEWAY,
+                "Rejected by policy",
+            ));
+        }
         let method = req.method.clone();
-        let path = origin_form(req.uri.as_str());
         let is_head = method == Method::HEAD;
 
         let target = match destination {
@@ -678,95 +703,30 @@ pub(crate) fn error_response(status: StatusCode, message: &str) -> Response<Body
 
 /// Parse a CONNECT authority (`host:port` or `[v6]:port`).
 pub(crate) fn parse_authority(authority: &str) -> Option<(String, u16)> {
-    let authority = authority.trim_start_matches('/');
-    if let Some(rest) = authority.strip_prefix('[')
-        && let Some((host, suffix)) = rest.split_once(']')
-    {
-        let port = if let Some(p) = suffix.strip_prefix(':') {
-            p.parse::<u16>().ok()?
-        } else {
-            443
-        };
-        return Some((host.to_string(), port));
-    }
-    if let Some((host, port_str)) = authority.rsplit_once(':') {
-        if !host.is_empty()
-            && !host.contains(':')
-            && let Ok(port) = port_str.parse::<u16>()
-        {
-            return Some((host.to_string(), port));
-        }
-        // A bare IPv6 address without brackets is invalid.
-        return None;
-    }
-    if !authority.is_empty() {
-        return Some((authority.to_string(), 443));
-    }
-    None
+    split_host_port(authority, 443)
 }
 
-/// Parse an absolute-form proxy request target (`scheme://host[:port]/path`)
-/// or fall back to the `Host` header of an origin-form request.
+/// This relay writes plaintext HTTP. Require CONNECT for HTTPS to avoid
+/// sending a secure request in the clear, even on a nonstandard port.
 fn parse_http_target(req: &Request<Body>) -> Option<(String, u16)> {
     let target = req.uri.as_str();
+    if target.contains(['#', '\\']) || forward::ambiguous_headers(&req.headers) {
+        return None;
+    }
     if let Some(rest) = target.strip_prefix("http://") {
         let (authority, _path) = split_authority_path(rest);
         return split_host_port(authority, 80);
     }
-    if let Some(rest) = target.strip_prefix("https://") {
-        let (authority, _path) = split_authority_path(rest);
-        return split_host_port(authority, 443);
-    }
-    if let Some(host_header) = req.headers.get("host").and_then(|v| v.to_str().ok()) {
+    if (target.starts_with('/') || target == "*")
+        && let Some(host_header) = req.headers.get("host").and_then(|v| v.to_str().ok())
+    {
         return split_host_port(host_header.trim(), 80);
     }
     None
 }
 
-fn split_authority_path(rest: &str) -> (&str, &str) {
-    match rest.find(['/', '?']) {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    }
-}
-
-fn origin_form(target: &str) -> std::borrow::Cow<'_, str> {
-    let Some(rest) = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-    else {
-        return target.into();
-    };
-    match split_authority_path(rest).1 {
-        "" => "/".into(),
-        query if query.starts_with('?') => format!("/{query}").into(),
-        path => path.into(),
-    }
-}
-
 fn split_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
-    let authority = authority.trim();
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, suffix) = rest.split_once(']')?;
-        let port = if let Some(p) = suffix.strip_prefix(':') {
-            p.parse::<u16>().ok()?
-        } else {
-            default_port
-        };
-        return Some((host.to_string(), port));
-    }
-    if let Some((host, port_str)) = authority.rsplit_once(':') {
-        if !host.contains(':')
-            && let Ok(port) = port_str.parse::<u16>()
-        {
-            return Some((host.to_string(), port));
-        }
-        return None;
-    }
-    if authority.is_empty() {
-        return None;
-    }
-    Some((authority.to_string(), default_port))
+    forward::authority(authority, Some(default_port)).map(|(host, port)| (host.to_owned(), port))
 }
 
 /// Find the first occurrence of `needle` in `haystack`.
@@ -823,6 +783,29 @@ mod tests {
         );
         assert_eq!(parse_authority("2001:db8::1"), None);
         assert_eq!(parse_authority(""), None);
+        for bad in [
+            "[::1]tail",
+            "[example.org]",
+            "host:+443",
+            "host:0",
+            ":80",
+            "host@other",
+            "host#x",
+            "host/path",
+            "/host:443",
+            "//host:443",
+        ] {
+            assert_eq!(parse_authority(bad), None, "{bad}");
+            assert_eq!(split_host_port(bad, 80), None, "{bad}");
+        }
+        assert_eq!(
+            forward::routing_url(false, "::1", 80, "/?q=1").as_deref(),
+            Some("http://[::1]/?q=1")
+        );
+        assert_eq!(
+            forward::routing_url(true, "::1", 8443, "/").as_deref(),
+            Some("https://[::1]:8443/")
+        );
     }
 
     #[test]
@@ -849,6 +832,19 @@ mod tests {
 
         let bare = Request::new(Method::GET, "/a");
         assert_eq!(parse_http_target(&bare), None);
+        origin.headers.append(
+            HeaderName::from_static("host"),
+            HeaderValue::from_static("other.test"),
+        );
+        assert_eq!(parse_http_target(&origin), None);
+        for bad in [
+            "https://example.org:8443/a",
+            "http://example.org/a#fragment",
+            "http://example.org/a\\b",
+            "http://[::1]bad/a",
+        ] {
+            assert_eq!(parse_http_target(&Request::new(Method::GET, bad)), None);
+        }
     }
 
     #[test]
@@ -870,6 +866,10 @@ mod tests {
         assert!(parse_connect_head(b"CONNECT a:1 HTTP/1.1\r\n\r\n").is_ok());
         assert!(parse_connect_head(b"CONNECT a:1 HTTP/1.1\r\n").is_err());
         assert!(parse_connect_head(b"CONNECT \x00a HTTP/1.1\r\n\r\n").is_err());
+        for name in ["Host", "User-Agent", "Proxy-Authorization"] {
+            let head = format!("CONNECT a:1 HTTP/1.1\r\n{name}: a\r\n{name}: b\r\n\r\n");
+            assert!(parse_connect_head(head.as_bytes()).is_err(), "{name}");
+        }
     }
 
     #[test]

@@ -64,16 +64,21 @@ impl ProxyManager {
         } else {
             Router::new_with_providers(config_arc.clone(), rule_providers)?
         });
-        let outbound_manager = Arc::new(if let Some(network) = &network {
-            OutboundManager::new_isolated(
-                config_arc.clone(),
-                proxy_providers,
-                Arc::new(ConnectionTracker::new()),
-                network.dial_context(),
-            )?
-        } else {
-            OutboundManager::new_with_providers(config_arc.clone(), proxy_providers)?
-        });
+        let lookup = router.dns_lookup(&config_arc.read(), None);
+        if let Some(resolver) = network.as_ref().and_then(InstanceNetwork::resolver)
+            && let Some(lookup) = &lookup
+        {
+            resolver.bind_policy(lookup.clone());
+        }
+        let local = network
+            .as_ref()
+            .map(|n| (Arc::new(ConnectionTracker::new()), n.dial_context()));
+        let outbound_manager = Arc::new(OutboundManager::for_profile(
+            config_arc.clone(),
+            proxy_providers,
+            local,
+            lookup,
+        )?);
 
         // Provider updater shares the live managers so interval refreshes
         // affect the same proxies/rules traffic is using; the registry sync
@@ -192,11 +197,13 @@ impl ProxyManager {
         rule_providers: Vec<RuleProviderConfig>,
         proxy_providers: Vec<ProxyProviderConfig>,
     ) -> Result<()> {
-        let built = self
-            .outbound_manager
-            .build_outbounds(&new_config, proxy_providers)?;
+        // Subscriptions may themselves require the candidate's domain rules.
         let routes = self.router.prepare_reload(&new_config, rule_providers)?;
-        let network = self.network.prepare_reload(&new_config);
+        let lookup = self.router.dns_lookup(&new_config, Some(&routes));
+        let built =
+            self.outbound_manager
+                .build_outbounds(&new_config, proxy_providers, lookup.clone())?;
+        let network = self.network.prepare_reload(&new_config, lookup);
         let listeners = self.inbound_manager.prepare_reload(&new_config);
         self.inbound_manager.install_listeners(listeners, || {
             self.outbound_manager.install_outbounds(built, || {

@@ -8,13 +8,9 @@
 //!
 //! # What it answers
 //!
-//! It is a thin binding of [`recurse_x::Server`] around the resolver built by
-//! [`crate::dns::engine_resolver::client_resolver`]: the profile's
-//! `nameservers`, `nameserver-policy`, `hosts` and hostname bootstrap, with
-//! RecurseX's answer-quality filter armed from `fallback` and
-//! `fallback-filter`. RecurseX brings the UDP and TCP loops, the bounded
-//! handler pool, per-client token-bucket rate limiting and query validation —
-//! so this module owns only *where* to bind and *when* to stop.
+//! Static profiles use [`recurse_x::Server`]. For live policies the managed
+//! listener validates each datagram or TCP frame and applies one client quota
+//! across transports before selecting a resolver with its own upstream cache.
 //!
 //! # What it deliberately does not do
 //!
@@ -36,6 +32,9 @@ use std::sync::Arc;
 use recurse_x::{Resolver, Server, ServerConfig};
 use tracing::info;
 
+mod managed;
+pub(crate) use managed::ManagedServer;
+
 /// Cap on concurrent TCP queries a listener will serve.
 ///
 /// A TCP query costs a thread for as long as its client keeps the connection
@@ -54,6 +53,31 @@ const MAX_TCP_CONNECTIONS: usize = 64;
 /// bounded retry is the answer — otherwise a listener that should have been
 /// ephemeral fails for a reason only a Windows user ever sees.
 const EPHEMERAL_BIND_ATTEMPTS: usize = 8;
+
+/// An ephemeral port chosen for UDP may already be occupied for TCP. Drop
+/// both sockets before retrying. Never change a port chosen by the operator.
+fn bind_pair<T>(
+    listen: SocketAddr,
+    mut bind: impl FnMut(SocketAddr) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use std::io::ErrorKind;
+    let mut remaining = if listen.port() == 0 {
+        EPHEMERAL_BIND_ATTEMPTS
+    } else {
+        1
+    };
+    loop {
+        match bind(listen) {
+            Err(e)
+                if remaining > 1
+                    && matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) =>
+            {
+                remaining -= 1;
+            }
+            result => return result,
+        }
+    }
+}
 
 /// The listener's configuration for one attempt.
 fn server_config(allow_lan: bool) -> ServerConfig {
@@ -114,13 +138,7 @@ impl DnsServer {
         listen: SocketAddr,
         allow_lan: bool,
     ) -> std::io::Result<Self> {
-        let attempts = if listen.port() == 0 {
-            EPHEMERAL_BIND_ATTEMPTS
-        } else {
-            1
-        };
-        let mut attempt = 1;
-        loop {
+        bind_pair(listen, |listen| {
             let server = Arc::new(Server::with_config(
                 (*resolver).clone(),
                 server_config(allow_lan),
@@ -139,26 +157,19 @@ impl DnsServer {
                             .collect::<Vec<_>>()
                             .join(" / ")
                     );
-                    return Ok(Self {
+                    Ok(Self {
                         server,
                         bound,
                         maintenance: None,
-                    });
+                    })
                 }
                 Err(error) => {
                     server.shutdown();
                     server.join();
-                    let retryable = matches!(
-                        error.kind(),
-                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
-                    );
-                    if !retryable || attempt == attempts {
-                        return Err(error);
-                    }
-                    attempt += 1;
+                    Err(error)
                 }
             }
-        }
+        })
     }
 
     /// The addresses the listener is bound to.
@@ -223,6 +234,28 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpStream, UdpSocket};
     use std::time::Duration;
+
+    #[test]
+    fn only_ephemeral_port_conflicts_retry_and_attempts_are_bounded() {
+        use std::io::ErrorKind::{AddrInUse, InvalidInput, PermissionDenied};
+        for (port, error, expected) in [
+            (0, AddrInUse, EPHEMERAL_BIND_ATTEMPTS),
+            (0, PermissionDenied, EPHEMERAL_BIND_ATTEMPTS),
+            (0, InvalidInput, 1),
+            (5353, AddrInUse, 1),
+        ] {
+            let mut calls = 0;
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let err = bind_pair::<()>(addr, |target| {
+                assert_eq!(target, addr);
+                calls += 1;
+                Err(error.into())
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), error);
+            assert_eq!(calls, expected);
+        }
+    }
 
     /// A query for `name`, ready to put on the wire.
     fn query_for(name: &str) -> Vec<u8> {

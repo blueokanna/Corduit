@@ -150,6 +150,14 @@ pub struct InboundContext<'a> {
     pub port: Option<u16>,
 }
 
+/// Visible request metadata. A CONNECT tunnel has no visible inner URL.
+#[derive(Clone, Copy)]
+pub struct HttpContext<'a> {
+    pub method: &'a str,
+    pub url: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+}
+
 /// Everything a rule may inspect about one connection attempt.
 ///
 /// A struct rather than a parameter list on purpose. While the inputs were
@@ -394,19 +402,26 @@ impl CompiledRule {
     }
 
     fn uses_process(&self) -> bool {
-        matches!(
-            self.rule_type,
-            RuleType::ProcessName
-                | RuleType::ProcessNameRegex
-                | RuleType::ProcessNameWildcard
-                | RuleType::ProcessPath
-                | RuleType::ProcessPathRegex
-                | RuleType::ProcessPathWildcard
-        ) || self.children().iter().any(Self::uses_process)
+        self.uses_json()
+            || matches!(
+                self.rule_type,
+                RuleType::ProcessName
+                    | RuleType::ProcessNameRegex
+                    | RuleType::ProcessNameWildcard
+                    | RuleType::ProcessPath
+                    | RuleType::ProcessPathRegex
+                    | RuleType::ProcessPathWildcard
+            )
+            || self.children().iter().any(Self::uses_process)
+    }
+
+    fn uses_json(&self) -> bool {
+        matches!(&self.matcher, Matcher::Wasm(p) if matches!(p.as_ref(), wasm::Program::Json(_)))
     }
 
     fn uses_domain(&self) -> bool {
         match self.rule_type {
+            RuleType::Wasm | RuleType::Script => self.uses_json(),
             RuleType::Domain
             | RuleType::DomainSuffix
             | RuleType::DomainKeyword
@@ -486,6 +501,7 @@ struct MatchContext<'a> {
     dscp: Option<u8>,
     rematch_name: Option<&'a str>,
     inbound: InboundContext<'a>,
+    http: Option<HttpContext<'a>>,
 }
 
 impl MatchContext<'_> {
@@ -593,7 +609,7 @@ impl Router {
         providers: &[RuleProviderConfig],
     ) -> Result<(RuleTable, DefaultOutbounds)> {
         rule_compiler::validate_sub_rules(config)?;
-        let mut budget = wasm::Budget::default();
+        let mut budget = wasm::Budget::with_scripts(&config.wasm_scripts)?;
         let mut rules = RuleTable::from(rule_compiler::compile_table(&config.rules, &mut budget)?);
         for node in &config.outbounds {
             if node.outbound_type == crate::engine::config::OutboundType::Rematch {
@@ -620,7 +636,7 @@ impl Router {
             }
         }
         Self::validate_provider_references(&rules, &configured_names)?;
-        super::config::validator::ConfigValidator::validate_fake_ip_providers(
+        super::config::validator::ConfigValidator::validate_dns_providers(
             &config.dns,
             &configured_names,
         )?;
@@ -637,7 +653,64 @@ impl Router {
     }
 
     pub(crate) fn validate_resources(&self) -> Result<()> {
+        self.check_dns_categories(&self.config.read())?;
         self.check_tables(&self.rules.read())
+    }
+
+    fn check_dns_categories(&self, config: &Config) -> Result<()> {
+        use crate::common::domain::DomainSelector;
+        for entry in config.dns.policy_selectors() {
+            if let Some(DomainSelector::GeoSite(name)) =
+                DomainSelector::parse(entry).map_err(Error::config)?
+            {
+                self.geoip_manager.validate_geosite(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind to this profile's indexes. In-place provider refreshes remain visible,
+    /// while a replaced profile cannot reinterpret the same provider name. Weak
+    /// handles avoid a resolver -> provider -> dial context -> resolver cycle.
+    pub(super) fn dns_lookup(
+        &self,
+        config: &Config,
+        staged: Option<&PreparedRoutes>,
+    ) -> Option<crate::dns::engine_resolver::PolicyLookup> {
+        use crate::common::domain::DomainSelector;
+        let mut providers = HashMap::new();
+        let mut active = false;
+        for entry in config.dns.policy_selectors() {
+            if let Ok(Some(selector)) = DomainSelector::parse(entry) {
+                active = true;
+                if let DomainSelector::RuleSet(name) = selector {
+                    let provider = match staged {
+                        Some(routes) => routes.providers.get(name).cloned(),
+                        None => self.rule_provider_manager.get_provider(name),
+                    };
+                    if let Some(provider) = provider {
+                        providers.insert(name.to_owned(), Arc::downgrade(&provider));
+                    }
+                }
+            }
+        }
+        if !active {
+            return None;
+        }
+        let geo = Arc::clone(&self.geoip_manager);
+        Some(Arc::new(move |selector, domain| match selector {
+            DomainSelector::RuleSet(name) => Some(providers.get(name)?.upgrade()?.matches(
+                &crate::engine::rule_provider::RuleMatchInput {
+                    domain: Some(domain),
+                    no_resolve: true,
+                    ..Default::default()
+                },
+            )),
+            DomainSelector::GeoSite(name) => {
+                geo.validate_geosite(name).ok()?;
+                Some(geo.matches_geosite(name, domain))
+            }
+        }))
     }
 
     fn check_tables(&self, root: &RuleTable) -> Result<()> {
@@ -732,14 +805,14 @@ impl Router {
         &self,
         filters: &[String],
     ) -> Result<Option<crate::tun_config::FakeIpMatcher>> {
-        use crate::tun_config::FakeIpRule;
+        use crate::common::domain::DomainSelector;
 
         let mut providers = Vec::new();
         let mut categories = Vec::new();
         for entry in filters {
-            match FakeIpRule::parse(entry).map_err(Error::config)? {
-                Some(FakeIpRule::RuleSet(name)) => providers.push(name.to_owned()),
-                Some(FakeIpRule::GeoSite(name)) => categories.push(name.to_owned()),
+            match DomainSelector::parse(entry).map_err(Error::config)? {
+                Some(DomainSelector::RuleSet(name)) => providers.push(name.to_owned()),
+                Some(DomainSelector::GeoSite(name)) => categories.push(name.to_owned()),
                 None => (),
             }
         }
@@ -804,7 +877,17 @@ impl Router {
         request: &RouteRequest<'_>,
         hint: Option<&str>,
     ) -> RouteDecision {
-        self.route_filtered(request, hint, &mut |_| true)
+        self.route_filtered(request, hint, None, &mut |_| true)
+    }
+
+    /// Evaluate one request, even when the client connection is reused.
+    pub fn route_http(
+        &self,
+        request: &RouteRequest<'_>,
+        hint: Option<&str>,
+        http: HttpContext<'_>,
+    ) -> RouteDecision {
+        self.route_filtered(request, hint, Some(http), &mut |_| true)
     }
 
     /// Route against the active outbound registry. UDP skips targets that
@@ -828,7 +911,7 @@ impl Router {
         let mut walk = crate::engine::outbound::UdpEligibility::for_destination(
             domain.then_some(require_ip_reply),
         );
-        self.route_filtered(request, None, &mut |tag| {
+        self.route_filtered(request, None, None, &mut |tag| {
             request.network != Network::Udp
                 || outbounds
                     .get_proxy(tag)
@@ -840,10 +923,11 @@ impl Router {
         &self,
         request: &RouteRequest<'_>,
         hint: Option<&str>,
+        http: Option<HttpContext<'_>>,
         accepts: &mut dyn FnMut(&str) -> bool,
     ) -> RouteDecision {
         let started = Instant::now();
-        let (outbound, rule_index, rule_type) = self.decide(request, hint, accepts);
+        let (outbound, rule_index, rule_type) = self.decide(request, hint, http, accepts);
         RouteDecision {
             outbound,
             rule_index,
@@ -916,14 +1000,21 @@ impl Router {
     }
 
     /// Only direct mode has an unconditional target without evaluating a request.
-    pub(super) fn direct_mode_target(&self) -> Option<String> {
-        matches!(self.effective_mode(), Mode::Direct).then(|| self.defaults.read().direct.clone())
+    pub(super) fn direct_mode_target<T>(
+        &self,
+        lookup: impl FnOnce(&str) -> Option<T>,
+    ) -> Option<T> {
+        if !matches!(self.effective_mode(), Mode::Direct) {
+            return None;
+        }
+        lookup(&self.defaults.read().direct)
     }
 
     fn decide(
         &self,
         request: &RouteRequest<'_>,
         hint: Option<&str>,
+        http: Option<HttpContext<'_>>,
         accepts: &mut dyn FnMut(&str) -> bool,
     ) -> (String, Option<usize>, Option<RuleType>) {
         let effective_mode = self.effective_mode();
@@ -1018,6 +1109,7 @@ impl Router {
             dscp: request.dscp,
             rematch_name: request.rematch_name,
             inbound: request.inbound,
+            http,
         };
         if let Some(decision) = self.follow_rules(&rules, &mut context, accepts, local) {
             return decision;
@@ -1111,6 +1203,7 @@ impl Router {
         providers: Vec<RuleProviderConfig>,
     ) -> Result<PreparedRoutes> {
         let (rules, defaults) = Self::compile_config(config, &providers)?;
+        self.check_dns_categories(config)?;
         self.check_tables(&rules)?;
         let providers = self.rule_provider_manager.prepare(
             providers,
@@ -1216,11 +1309,16 @@ impl Router {
             context.resolved = Some(self.resolve_destination_ips(context.domain));
         }
         Some(match rule.rule_type {
-            RuleType::Wasm => {
+            RuleType::UrlRegex => context.http.and_then(|h| h.url).is_some_and(|url| rule.matches_text(url)),
+            RuleType::UserAgent => context.http.and_then(|h| h.user_agent).is_some_and(|agent| {
+                matches!(&rule.matcher, Matcher::Glob(regex) if regex.is_match(agent.as_bytes()))
+            }),
+            RuleType::HttpMethod => context.http.is_some_and(|h| rule.pattern.split('/').any(|m| m == h.method)),
+            RuleType::Wasm | RuleType::Script => {
                 let Matcher::Wasm(program) = &rule.matcher else {
                     return None;
                 };
-                return program.matches(wasm_input::parameters(context), fuel);
+                return program.matches(wasm_input::parameters(context), || wasm_input::json(context), fuel);
             }
             RuleType::Domain => context
                 .domain
@@ -1359,6 +1457,7 @@ impl Router {
                 process_name,
                 process_path: None,
                 inbound: InboundContext::default(),
+                http: None,
             },
             &mut { wasm::ROUTE_FUEL },
         )
@@ -1559,6 +1658,24 @@ pub(crate) mod tests {
         assert!(matches("one.old.test"));
         assert!(!matches("notold.test"));
         assert!(matches("video.Netflix.com."));
+
+        let mut config = router.config.read().clone();
+        config
+            .dns
+            .nameserver_policy
+            .insert("geosite:netflix".into(), vec!["127.0.0.1:53".into()]);
+        let resolver = crate::dns::engine_resolver::EngineResolver::from_settings(
+            config.dns.resolver_settings(),
+        )
+        .unwrap();
+        resolver.bind_policy(router.dns_lookup(&config, None).unwrap());
+        assert!(resolver.uses_policy("video.Netflix.com."));
+        assert!(!resolver.uses_policy("notnetflix.com"));
+        config
+            .dns
+            .nameserver_policy
+            .insert("geosite:absent".into(), vec!["127.0.0.1:53".into()]);
+        assert!(router.check_dns_categories(&config).is_err());
 
         std::fs::write(&path, "+.new.test\n").unwrap();
         router
@@ -1948,7 +2065,7 @@ rules:
         assert_eq!(router.route(&request).rule_index, Some(1));
         assert_eq!(
             router
-                .route_filtered(&request, None, &mut |tag| tag != "REJECT")
+                .route_filtered(&request, None, None, &mut |tag| tag != "REJECT")
                 .rule_index,
             Some(2)
         );
@@ -2242,6 +2359,99 @@ rules: ['SUB-RULE,(MATCH),first','MATCH,relay','MATCH,DIRECT']"#;
         ] {
             assert!(parse_clash_rule(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn http_predicates_require_visible_metadata_and_preserve_case() {
+        use crate::engine::config::parse_clash_rule;
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let rule = parse_clash_rule(r#"AND,((URL-REGEX,"^https://example\.test/(A|B),x\?k=1$"),(USER-AGENT,"Demo?, (*"),(HTTP-METHOD,GET/HEAD)),REJECT"#).unwrap();
+        let router = rule_table_router(vec![rule, parse_clash_rule("MATCH,DIRECT").unwrap()]);
+        let req = RouteRequest::default();
+        let http = HttpContext {
+            method: "HEAD",
+            user_agent: Some("Demo2, (X"),
+            url: Some("https://example.test/A,x?k=1"),
+        };
+        assert_eq!(router.route_http(&req, None, http).outbound, "REJECT");
+        assert_eq!(router.route(&req).outbound, "DIRECT");
+        for other in [
+            HttpContext {
+                method: "head",
+                ..http
+            },
+            HttpContext {
+                url: Some("https://example.test/a,x?k=1"),
+                ..http
+            },
+            HttpContext {
+                user_agent: Some("demo2, (X"),
+                ..http
+            },
+            HttpContext {
+                user_agent: None,
+                ..http
+            },
+            HttpContext { url: None, ..http },
+        ] {
+            assert_eq!(router.route_http(&req, None, other).outbound, "DIRECT");
+        }
+        for bad in [
+            "HTTP-METHOD,GET//HEAD,DIRECT",
+            "HTTP-METHOD,H EAD,DIRECT",
+            "URL-REGEX,[,DIRECT",
+            "USER-AGENT,\"x,DIRECT",
+            "USER-AGENT,\"x\",extra,DIRECT",
+            "USER-AGENT,x,y,DIRECT",
+        ] {
+            assert!(parse_clash_rule(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn named_scripts_share_code_and_receive_fresh_bounded_json() {
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let router = mainland_routing_test_router();
+        // alloc returns 16. matches_json scans the supplied bytes for '@'.
+        let prefix = "0061736d01000000010c0260017f017f60027f7f017f03030200010503010001072103066d656d6f7279020005616c6c6f6300000c6d6174636865735f6a736f6e0001";
+        let body =
+            "00024003402001450d01200141016b2101200020016a2d000041c00046044041010f0b0c000b0b41000b";
+        let size = body.len() / 2;
+        let module = format!("{prefix}0a{:02x}02040041100b{size:02x}{body}", size + 7);
+        let yaml = format!(
+            "mixed-port: 17890\nwasm-scripts: {{check: '{module}'}}\nrules: ['SUB-RULE,(MATCH),web','MATCH,REJECT']\nsub-rules: {{web: ['NOT,((SCRIPT,check)),DIRECT']}}\n"
+        );
+        let imported = Config::import_yaml(&yaml).unwrap();
+        let mut config = Config::import_binary(&imported.to_binary().unwrap())
+            .unwrap()
+            .config;
+        router.install_rules(router.prepare_reload(&config, vec![]).unwrap());
+        let req = RouteRequest::default();
+        assert_eq!(router.route(&req).outbound, "DIRECT");
+        let http = HttpContext {
+            method: "GET",
+            url: None,
+            user_agent: Some("demo@edge"),
+        };
+        assert_eq!(router.route_http(&req, None, http).outbound, "REJECT");
+        assert_eq!(router.route(&req).outbound, "DIRECT");
+        let oversized = "x".repeat(65537);
+        let failed = router.route(&RouteRequest {
+            process_path: Some(&oversized),
+            ..req
+        });
+        assert_eq!(failed.outbound, "REJECT");
+        assert_eq!(failed.rule_type, Some(RuleType::Wasm));
+        config.rules = vec![config.sub_rules["web"][0].clone(); 100];
+        config.validate().unwrap();
+        config.wasm_scripts.clear();
+        assert!(router.prepare_reload(&config, vec![]).is_err());
+        assert!(Config::import_yaml(&yaml.replace("check:", "unknown:")).is_err());
+        assert!(Config::import_yaml(&yaml.replace("check:", "bad: '00', check:")).is_err());
+        let bad_alloc = yaml.replace("02040041100b", "020400417f0b");
+        let config = Config::import_yaml(&bad_alloc).unwrap().config;
+        router.install_rules(router.prepare_reload(&config, vec![]).unwrap());
+        assert_eq!(router.route(&req).outbound, "REJECT");
     }
 
     #[test]

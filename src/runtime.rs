@@ -453,12 +453,27 @@ pub fn persist_dns_cache() -> std::result::Result<usize, String> {
 
 /// Snapshot the live engine resolver without initiating a lookup.
 pub fn get_dns_stats() -> DnsStatsDto {
+    use crate::common::socket::DnsRole;
     let engine = crate::dns::engine_resolver::resolver();
     let stats = engine.as_ref().and_then(|r| r.stats());
     DnsStatsDto {
         configured: engine.is_some(),
         primary: stats.map(|(p, _)| p.into()),
         fallback: stats.and_then(|(_, f)| f.map(Into::into)),
+        live_groups: engine
+            .iter()
+            .flat_map(|r| r.live_policy_stats())
+            .map(|(role, group, stats)| DnsPolicyStatsDto {
+                role: match role {
+                    DnsRole::General => "general",
+                    DnsRole::Direct => "direct",
+                    DnsRole::ProxyServer => "proxy-server",
+                }
+                .into(),
+                group,
+                stats: stats.into(),
+            })
+            .collect(),
     }
 }
 
@@ -488,7 +503,7 @@ fn client_dns_settings(config: &Config) -> Result<crate::netstack::solidtcp::Cli
 
     let mut literals = Vec::with_capacity(dns.fake_ip_filter.len());
     for entry in &dns.fake_ip_filter {
-        if crate::tun_config::FakeIpRule::parse(entry)
+        if crate::common::domain::DomainSelector::parse(entry)
             .map_err(|error| CorduitError::Config(format!("dns.fake-ip-filter: {error}")))?
             .is_none()
         {
@@ -1355,6 +1370,7 @@ fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
         outbounds,
         rules,
         sub_rules,
+        wasm_scripts: ffi_config.wasm_scripts,
     })
 }
 

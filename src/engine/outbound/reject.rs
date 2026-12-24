@@ -9,6 +9,10 @@ pub struct RejectOutbound {
 }
 
 impl OutboundProxy for RejectOutbound {
+    fn is_reject(&self) -> bool {
+        true
+    }
+
     fn accepts_udp_route(&self) -> bool {
         true
     }

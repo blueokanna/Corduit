@@ -73,6 +73,8 @@ const SOCKS5_AUTH_NONE: u8 = 0x00;
 const SOCKS5_REPLY_SUCCESS: u8 = 0x00;
 /// SOCKS5 reply: general failure.
 const SOCKS5_REPLY_FAILURE: u8 = 0x01;
+/// RFC 1928, connection disallowed by ruleset.
+const SOCKS5_REPLY_DENIED: u8 = 0x02;
 /// SOCKS5 reply: command not supported.
 const SOCKS5_REPLY_UNSUPPORTED: u8 = 0x07;
 /// SOCKS5 reply: address type not supported.
@@ -383,6 +385,15 @@ fn handle_connect(
             "Outbound '{outbound_tag}' not found"
         )));
     };
+
+    if outbound.is_reject() {
+        // Sniffing has already acknowledged the tunnel. In that case close
+        // it without injecting a second SOCKS reply into the payload.
+        if !replied {
+            send_reply(&mut stream, SOCKS5_REPLY_DENIED)?;
+        }
+        return Ok(());
+    }
 
     // The final dialer owns name resolution, which can happen remotely.
     let destination_ip = match &target {
@@ -715,10 +726,8 @@ fn run_udp_relay(
                 if delivery.cancellation_token().is_cancelled() {
                     return;
                 }
-                let packet = build_udp_reply(target, payload);
-                match reply_socket.send_to(&packet, src_addr) {
-                    Ok(n) if n == packet.len() => delivery.add_download(payload.len() as u64),
-                    Ok(_) => tracing::debug!("Short SOCKS5 UDP reply to {src_addr}"),
+                match send_udp_reply(&reply_socket, src_addr, target, payload) {
+                    Ok(()) => delivery.add_download(payload.len() as u64),
                     Err(e) => tracing::debug!("Failed to send UDP reply to {src_addr}: {e}"),
                 }
             });
@@ -825,13 +834,15 @@ impl UdpRelayPool {
         }
         // The association has one producer. Never overtake work already queued or in flight.
         if matches!(target, TargetAddr::Ip(_))
-            && let Some(tag) = self.0.router.direct_mode_target()
+            && let Some(proxy) = self
+                .0
+                .router
+                .direct_mode_target(|tag| self.0.outbound_manager.get_proxy(tag))
             && self
                 .0
                 .queue
                 .try_lock()
                 .is_some_and(|q| q.busy == 0 && q.pending.is_empty())
-            && let Some(proxy) = self.0.outbound_manager.get_proxy(&tag)
         {
             if self.0.tracked.cancellation_token().is_cancelled() {
                 return;
@@ -842,7 +853,7 @@ impl UdpRelayPool {
                     return;
                 }
                 Err(e) => {
-                    tracing::debug!("UDP relay error via '{tag}': {e}");
+                    tracing::debug!("UDP relay error via '{}': {e}", proxy.tag());
                     return;
                 }
                 Ok(false) => (),
@@ -953,38 +964,62 @@ fn relay_udp_datagram(association: &UdpAssociation, job: UdpRelayJob) {
 }
 
 /// Wrap an outbound reply in the SOCKS5 UDP response envelope.
-fn build_udp_reply(target: &TargetAddr, payload: &[u8]) -> crate::common::datagram::Frame {
-    let header_len = match target {
-        TargetAddr::Ip(addr) if addr.is_ipv4() => 10,
-        TargetAddr::Ip(_) => 22,
-        TargetAddr::Domain(name, _) => 7 + name.len().min(u8::MAX as usize),
-    };
-    let mut packet = crate::common::datagram::Frame::with_capacity(payload.len() + header_len);
-    packet.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV, FRAG
-    match target {
-        TargetAddr::Ip(addr) => {
-            match addr.ip() {
-                IpAddr::V4(ip) => {
-                    packet.push(0x01);
-                    packet.extend_from_slice(&ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    packet.push(0x04);
-                    packet.extend_from_slice(&ip.octets());
-                }
-            }
-            packet.extend_from_slice(&addr.port().to_be_bytes());
+const MAX_REPLY_HEADER: usize = 7 + u8::MAX as usize;
+
+fn reply_header(target: &TargetAddr, header: &mut [u8; MAX_REPLY_HEADER]) -> usize {
+    header[..3].fill(0); // RSV, FRAG
+    let end = match target {
+        TargetAddr::Ip(SocketAddr::V4(addr)) => {
+            header[3] = 1;
+            header[4..8].copy_from_slice(&addr.ip().octets());
+            8
         }
-        TargetAddr::Domain(domain, port) => {
+        TargetAddr::Ip(SocketAddr::V6(addr)) => {
+            header[3] = 4;
+            header[4..20].copy_from_slice(&addr.ip().octets());
+            20
+        }
+        TargetAddr::Domain(domain, _) => {
             let len = domain.len().min(u8::MAX as usize);
-            packet.push(0x03);
-            packet.push(len as u8);
-            packet.extend_from_slice(&domain.as_bytes()[..len]);
-            packet.extend_from_slice(&port.to_be_bytes());
+            header[3] = 3;
+            header[4] = len as u8;
+            header[5..5 + len].copy_from_slice(&domain.as_bytes()[..len]);
+            5 + len
         }
+    };
+    header[end..end + 2].copy_from_slice(&target.port().to_be_bytes());
+    end + 2
+}
+
+fn send_udp_reply(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    target: &TargetAddr,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut buf = [0; MAX_REPLY_HEADER];
+    let size = reply_header(target, &mut buf);
+    let header = &buf[..size];
+    // Both slices form one datagram. Never retry a short datagram as a second packet.
+    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+    let sent = {
+        use std::io::IoSlice;
+        let slices = [IoSlice::new(header), IoSlice::new(payload)];
+        socket2::SockRef::from(socket).send_to_vectored(&slices, &peer.into())?
+    };
+    #[cfg(any(target_os = "redox", target_os = "wasi", target_os = "horizon"))]
+    let sent = socket.send_to(&[header, payload].concat(), peer)?;
+    if sent != size + payload.len() {
+        return Err(std::io::ErrorKind::WriteZero.into());
     }
-    packet.extend_from_slice(payload);
-    packet
+    Ok(())
+}
+
+#[cfg(test)]
+fn build_udp_reply(target: &TargetAddr, payload: &[u8]) -> Vec<u8> {
+    let mut buf = [0; MAX_REPLY_HEADER];
+    let size = reply_header(target, &mut buf);
+    [&buf[..size], payload].concat()
 }
 
 fn connect_reply(
@@ -1011,7 +1046,7 @@ fn connect_failure(error: &Error) -> u8 {
         Error::Dns { .. } => 4,
         Error::Timeout { .. } => 6,
         Error::Network { .. } | Error::Io(_) => match error.io_cause().map(std::io::Error::kind) {
-            Some(ErrorKind::PermissionDenied) => 2,
+            Some(ErrorKind::PermissionDenied) => SOCKS5_REPLY_DENIED,
             Some(ErrorKind::NetworkUnreachable) => 3,
             Some(
                 ErrorKind::HostUnreachable | ErrorKind::NotFound | ErrorKind::AddrNotAvailable,

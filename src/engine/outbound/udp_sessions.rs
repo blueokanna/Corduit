@@ -3,7 +3,7 @@
 use super::{TargetAddr, UdpReplySink};
 use crate::engine::error::{Error, Result};
 use courierust::courierust_net::outbound::generation;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -107,7 +107,7 @@ pub(super) trait UdpSession: Send + Sync + 'static {
     fn read_replies(session: Arc<Self>);
 }
 
-pub(super) struct UdpSessions<T>(Arc<Mutex<Table<T>>>);
+pub(super) struct UdpSessions<T>(Arc<RwLock<Table<T>>>);
 
 impl<T: UdpSession> UdpSessions<T> {
     pub fn submit(
@@ -128,7 +128,7 @@ impl<T: UdpSession> UdpSessions<T> {
 
 impl<T: Send + Sync + 'static> UdpSessions<T> {
     pub fn new() -> Self {
-        Self(Arc::new(Mutex::new(Table {
+        Self(Arc::new(RwLock::new(Table {
             associations: HashMap::new(),
             live: 0,
             lifetime: None,
@@ -139,7 +139,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
     /// submission may immediately reserve the same client and destination.
     pub(super) fn disconnect(&self) {
         let retired = {
-            let mut table = self.0.lock();
+            let mut table = self.0.write();
             table.lifetime = None;
             table.live = 0;
             std::mem::take(&mut table.associations)
@@ -154,8 +154,10 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         target: &TargetAddr,
     ) -> Option<Arc<T>> {
         let id = (Arc::as_ptr(sink) as usize, generation());
+        // Concurrent readers must not divert each other's established flows
+        // to the blocking setup queue. Publication still takes an exclusive lock.
         self.0
-            .try_lock()?
+            .try_read()?
             .associations
             .get(&id)?
             .get(target)
@@ -163,12 +165,12 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
     }
 
     pub(super) fn lifetime(&self) -> Weak<()> {
-        self.0.lock().lifetime()
+        self.0.write().lifetime()
     }
 
     #[cfg(test)]
     pub(super) fn live(&self) -> usize {
-        self.0.lock().live
+        self.0.read().live
     }
 
     pub fn get_or_open<R>(
@@ -204,12 +206,13 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         let generation = courierust::courierust_net::outbound::generation();
         let id = (Arc::as_ptr(sink) as usize, generation);
         let lifetime = {
-            let mut table = self.0.lock();
+            let table = self.0.read();
             if let Some(session) = table.lookup(id, target)? {
                 return Ok(session);
             }
-            table.lifetime()
-        };
+            table.lifetime.as_ref().map(Arc::downgrade)
+        }
+        .unwrap_or_else(|| self.lifetime());
         // DNS and socket setup can block. Only publication and admission are
         // serialized, so concurrent first datagrams share a single reader.
         let (session, read) = open(SessionSink {
@@ -217,7 +220,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
             network: generation,
             lifetime: Some(lifetime.clone()),
         })?;
-        let mut table = self.0.lock();
+        let mut table = self.0.write();
         if lifetime.strong_count() == 0 {
             return Err(Error::network("UDP outbound disconnected during setup"));
         }
@@ -258,7 +261,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
 pub(super) type Register<T> = Box<dyn FnOnce() -> Registration<T> + Send>;
 
 pub(super) struct Registration<T> {
-    sessions: Weak<Mutex<Table<T>>>,
+    sessions: Weak<RwLock<Table<T>>>,
     lifetime: Weak<()>,
     owner: std::sync::Weak<UdpReplySink>,
     generation: u64,
@@ -271,7 +274,7 @@ impl<T> Drop for Registration<T> {
         let Some(sessions) = self.sessions.upgrade() else {
             return;
         };
-        let mut table = sessions.lock();
+        let mut table = sessions.write();
         // An older reader can outlive a reconnect on the same network.
         if self.lifetime.strong_count() == 0 {
             return;
@@ -348,7 +351,7 @@ mod tests {
             target: target.clone(),
         };
         for generation in [1, 2] {
-            let mut table = sessions.0.lock();
+            let mut table = sessions.0.write();
             table.associations.insert(
                 (id, generation),
                 [(target.clone(), Arc::new(generation))].into(),
@@ -356,7 +359,7 @@ mod tests {
             table.live += 1;
         }
         drop(old);
-        let table = sessions.0.lock();
+        let table = sessions.0.read();
         assert!(table.lookup((id, 1), &target).unwrap().is_none());
         assert_eq!(*table.lookup((id, 2), &target).unwrap().unwrap(), 2);
         assert_eq!(table.live, 1);
@@ -429,7 +432,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(sessions.live(), 0);
-        assert!(sessions.0.lock().associations.is_empty());
+        assert!(sessions.0.read().associations.is_empty());
     }
 
     #[test]
@@ -467,12 +470,23 @@ mod tests {
             .get_or_open(&other, &target, "udp-test", open)
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(sessions.0.lock().live, 2);
+        #[cfg(any(unix, windows))]
+        {
+            let reader = sessions.0.read();
+            assert!(Arc::ptr_eq(
+                &first,
+                &sessions.try_existing(&sink, &target).unwrap()
+            ));
+            drop(reader);
+            let _writer = sessions.0.write();
+            assert!(sessions.try_existing(&sink, &target).is_none());
+        }
+        assert_eq!(sessions.0.read().live, 2);
         done.cancel();
         let started = Instant::now();
-        while sessions.0.lock().live > 0 && started.elapsed() < Duration::from_secs(2) {
+        while sessions.0.read().live > 0 && started.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(sessions.0.lock().associations.is_empty());
+        assert!(sessions.0.read().associations.is_empty());
     }
 }

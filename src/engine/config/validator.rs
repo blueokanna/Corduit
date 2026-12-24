@@ -10,6 +10,7 @@ pub struct ConfigValidator;
 impl ConfigValidator {
     /// Validate the entire configuration
     pub fn validate(config: &Config) -> Result<()> {
+        Self::validate_dns_providers(&config.dns, &HashMap::new())?;
         Self::validate_with_providers(config, &[])
     }
 
@@ -21,7 +22,7 @@ impl ConfigValidator {
         Self::validate_dns(&config.dns)?;
         Self::validate_inbounds(&config.inbounds, config.general.authentication.as_deref())?;
         Self::validate_outbounds(&config.outbounds)?;
-        let mut predicates = rule_compiler::PredicateValidator::default();
+        let mut predicates = rule_compiler::PredicateValidator::new(config)?;
         for rule in config
             .rules
             .iter()
@@ -193,7 +194,7 @@ impl ConfigValidator {
             .map_err(|error| Error::config(format!("dns.{error}")))?;
 
         for entry in &dns.fake_ip_filter {
-            if crate::tun_config::FakeIpRule::parse(entry)
+            if crate::common::domain::DomainSelector::parse(entry)
                 .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?
                 .is_none()
             {
@@ -246,21 +247,26 @@ impl ConfigValidator {
         Ok(())
     }
 
-    pub(crate) fn validate_fake_ip_providers(
+    pub(crate) fn validate_dns_providers(
         dns: &DnsConfig,
         providers: &std::collections::HashMap<&str, super::subscriptions::RuleProviderBehavior>,
     ) -> Result<()> {
         use super::subscriptions::RuleProviderBehavior;
-        use crate::tun_config::FakeIpRule;
+        use crate::common::domain::DomainSelector;
 
-        for entry in &dns.fake_ip_filter {
-            let rule = FakeIpRule::parse(entry)
-                .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?;
-            if let Some(FakeIpRule::RuleSet(name)) = rule
+        for (label, entry) in dns
+            .fake_ip_filter
+            .iter()
+            .map(|e| ("fake-ip-filter", e.as_str()))
+            .chain(dns.policy_selectors().map(|e| ("nameserver-policy", e)))
+        {
+            let rule = DomainSelector::parse(entry)
+                .map_err(|error| Error::config(format!("dns.{label}: {error}")))?;
+            if let Some(DomainSelector::RuleSet(name)) = rule
                 && providers.get(name) != Some(&RuleProviderBehavior::Domain)
             {
                 return Err(Error::config(format!(
-                    "dns.fake-ip-filter requires a declared domain provider for '{name}'"
+                    "dns.{label} requires a declared domain provider for '{name}'"
                 )));
             }
         }
@@ -878,8 +884,10 @@ mod tests {
             "a.test,",
             "a.test, A.TEST.",
             "+.a.test, *.a.test",
-            "rule-set:private",
-            "geosite:cn",
+            "rule-set: ",
+            "geosite:",
+            "rule-set:x,rule-set: x",
+            "unknown:cn",
         ] {
             let mut dns = DnsConfig::default();
             dns.nameserver_policy

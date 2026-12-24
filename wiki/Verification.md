@@ -16,6 +16,8 @@ cargo test --locked --no-default-features --features std --lib engine::config::v
 cargo test --locked --all-features --lib engine::config::
 cargo test --locked --no-default-features --features quic --lib outbound::quic_session::
 cargo test --locked --all-features --test connection_dns
+cargo test --locked --all-features --test http_forwarding
+cargo test --locked --all-features --lib -- live_listener_ live_refresh_ shared_trusted_code_ named_scripts_ wasm_rewrites_request_
 cargo test --locked --all-features --lib native_dial_and_selection_keep_their_instance_across_reload
 cargo test --locked --all-features --lib ordinary_connect_returns_one_reply_after_dial_or_rejection
 cargo test --locked --all-features --lib authenticated_udp_association_reuses_control_and_delivers_multiple_replies
@@ -29,6 +31,8 @@ cargo test --locked --all-features --lib inbound::mitm::policy::tests
 The [module test](../tests/module_layers.rs) scans platform and feature branches for imports, re-exports and qualified paths from `engine::config` into `inbound`, `outbound`, `routing` or `script`. It does not expand procedural macros. In a `std` build without `ip-tunnel`, the single-node validator must accept a valid CONNECT-UDP endpoint and reject CONNECT-IP with the missing feature name. The full build also checks ShadowTLS version, certificate verification aliases and every configured handshake name.
 
 `connection_dns` uses two resolvers with different answers for `shared.test`. Reloading or stopping one engine must leave the other engine's live connection and resolver intact. The selector test uses identical group names and checks the actual UDP capability after changing one selection.
+
+Live DNS tests switch upstreams on an open TCP connection and over UDP, retain the previous index after refresh failure and isolate in-flight queries across membership changes. A staged subscription uses the candidate profile's domain provider. TLS routing tests check the method, source address, rewritten URL and User-Agent against the actual rule hit.
 
 The Fake-IP regressions check provider-reference validation, GeoSite matching and live provider updates. SolidTCP tests cover the exclusion decision on intercepted UDP and TCP. The Material Symbols tests check valid axis settings through YAML and RustBinary round trips and reject invalid values. [Configuration tests](../src/engine/config/import/tests.rs) · [Router tests](../src/engine/routing.rs) · [SolidTCP tests](../src/netstack/solidtcp/dns.rs)
 
@@ -77,7 +81,7 @@ The isolated Alpine Linux VM used accel-ppp 1.13.0-r1 on `127.0.0.1:443` with SN
 
 The [association test](../src/engine/outbound/uot/interop.rs) uses both `127.0.0.1` and `::1` as UDP destinations. It exercises UoT v1 and v2 over AnyTLS, Naive and Shadowsocks 2017, plus native Trojan framing. Two clients send two requests each. The origin checks distinct, stable source ports and sends two replies per request in reverse client order. Each reply must reach the correct client with the original target address.
 
-Windows CI verifies the releases before starting Concord `v0.1.0+3`, mihomo `v1.19.35` and GOST `v3.3.3`. Concord and mihomo connect from loopback SOCKS5 to Corduit's authenticated Shadowsocks listener using TCP and native UDP. Mihomo also runs with UoT v1 and v2. Corduit connects to the GOST server over IPv4 and IPv6, with both immediate and deferred status, and verifies authentication rejection. The GOST cases carry TCP and UDP to both address families and check stable mappings and two-client isolation. Set `CORDUIT_CONCORD`, `CORDUIT_MIHOMO` and `CORDUIT_GOST` to the verified binaries for local runs. [Test source](../tests/transport_interop.rs)
+Windows CI verifies Concord `v0.1.0+3` and `v0.1.1+3`, mihomo `v1.19.35` and GOST `v3.3.3` before running each peer. Both Concord releases and mihomo connect from loopback SOCKS5 to Corduit's authenticated Shadowsocks listener using TCP and native UDP. Mihomo also runs with UoT v1 and v2. Corduit connects to the GOST server over IPv4 and IPv6, with both immediate and deferred status, and verifies authentication rejection. The GOST cases carry TCP and UDP to both address families and check stable mappings and two-client isolation. Set `CORDUIT_CONCORD`, `CORDUIT_MIHOMO` and `CORDUIT_GOST` to the verified binaries for local runs. [Test source](../tests/transport_interop.rs)
 
 ```sh
 cargo test --locked --all-features --test transport_interop -- --ignored --exact --test-threads=1 concord_shadowsocks mihomo_shadowsocks_and_uot gost_v1_external_peer
@@ -149,7 +153,9 @@ python3 scripts/fuzz_profiles.py --target wire_packets --runs 32768
 
 Linux CI runs the targets independently with Clang and compiler-rt. The weekly workflow varies the recorded seed and runs 50,000 profile, 100,000 WebAssembly and 1,000,000 packet iterations. A failed run retains any crash, timeout or out-of-memory input as an artifact. Pass `--seed` to reproduce the mutation sequence.
 
-The extended run on Windows x64 completed all three iteration counts with seed `20261224`. LLVM reported coverage counts of 10,203 for profiles, 3,670 for WebAssembly and 1,234 for packets in that build. The profile target later completed 16,384 iterations with the same seed after adding UoT relay groups and checking their advertised capabilities through YAML and RustBinary round trips.
+Profile generation includes quoted HTTP conditions, reusable scripts and live DNS policies. The Wasm target compares the result of a named JSON predicate against the original URL or User-Agent bytes, including invalid UTF-8 and characters that need JSON escaping.
+
+On Windows x64, seed `20261225` completed 50,000 profile, 100,000 WebAssembly and 1,000,000 packet iterations. LLVM reported coverage counts of 11,685, 4,851 and 1,224 respectively. The counter and PC table sizes matched in each binary. These counts depend on the build and corpus.
 
 - [Profiles](../fuzz/fuzz_targets/profile_roundtrip.rs) compares YAML and RustBinary round trips across `rematch`, both orders of `src` and `no-resolve`, nested rules, role-specific DNS, Fake-IP rule references, group strategies, `disable-udp`, Material Symbols axes and transport options.
 - [WebAssembly](../fuzz/fuzz_targets/wasm_transform.rs) feeds raw modules and mutated function bodies to the production decoder. Independent Rust models check integer expressions, fills, overlapping copies and unaligned loads. A 16-slot table model verifies initialization, growth, null entries and indirect calls after mutations. The guest has bounded memory and fuel and no host imports.
@@ -159,9 +165,9 @@ The [runner](../scripts/fuzz_profiles.py) checks LLVM edge counters, nonzero cov
 
 ## Compatibility and device acceptance
 
-Corduit supports Snell v3–v5, standard WireGuard and ShadowTLS v3. Concord advertises Snell v6, AmneziaWG options and ShadowTLS v1–v3. Concord profiles that use `URL-REGEX`, `USER-AGENT` or named `SCRIPT` rules also need migration. The SOCKS5 and Shadowsocks fixtures exercise traffic forwarding and do not establish profile compatibility. [Concord v0.1.1+3 feature list](https://github.com/concord-net/concord/tree/v0.1.1%2B3) · [Corduit rules](Rules.md)
+Corduit supports Snell v3–v5, standard WireGuard and ShadowTLS v3. Concord advertises Snell v6, AmneziaWG options and ShadowTLS v1–v3. Corduit accepts `URL-REGEX` and `USER-AGENT` on visible HTTP requests. Named `SCRIPT` rules use `wasm-scripts` and require porting JavaScript predicates to Wasm. The SOCKS5 and Shadowsocks fixtures cover traffic forwarding. Check profile compatibility separately. [Concord v0.1.1+3 feature list](https://github.com/concord-net/concord/tree/v0.1.1%2B3) · [Corduit rules](Rules.md)
 
-Mieru uses TCP for the outer transport, SSH forwards TCP, and SSTP negotiates IPv4 through IPCP. General IP fragment reassembly and live `rule-set:` and `geosite:` DNS upstream selection remain open. The DNS selectors already work for Fake-IP exclusion. [Transports](Transports.md) · [DNS configuration](Configuration.md)
+Mieru uses TCP for the outer transport, SSH forwards TCP, and SSTP negotiates IPv4 through IPCP. General IP fragment reassembly remains open. Live `rule-set:` and `geosite:` selectors support both DNS upstream selection and Fake-IP exclusion. [Transports](Transports.md) · [DNS configuration](Configuration.md)
 
 All five isolated tailnet cases passed on Windows. They check TCP half-close, UDP source identity, multiple replies and revocation of existing flows. Real enrollment and ACL checks need an authorized tailnet. In the Windows acceptance environment, Tailscale reported `NoState` and `adb devices -l` listed no attached device. Apple Packet Tunnel execution and per-app routing still need a signed build on eligible hardware. [Tailnet fixtures](../src/engine/outbound/tailscale/tests/mesh_tests.rs) · [Packet Tunnel](Apple-Packet-Tunnel.md)
 

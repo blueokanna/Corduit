@@ -6,10 +6,15 @@ param(
     [ValidateRange(1, 100)][int]$Rounds = 4,
     [ValidateSet('0.1.0+3', '0.1.1+3')][string]$ConcordVersion = '0.1.0+3',
     [switch]$ConcordOnly,
-    [switch]$Socks5Udp
+    [switch]$Socks5Udp,
+    [switch]$RouteRules,
+    [switch]$Record
 )
 
 $ErrorActionPreference = 'Stop'
+if (($RouteRules -or $Record) -and ($Socks5Udp -or $ConcordOnly)) {
+    throw 'Use -Record or -RouteRules separately from -Socks5Udp and -ConcordOnly.'
+}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function Assert-ReleaseHash([string]$Path, [string]$Expected) {
@@ -42,8 +47,8 @@ function New-RelayCommand($File, $Arguments, $Directory) {
     return $info
 }
 
-function Invoke-RelayTrial($Name, $Round) {
-    $dir = (New-Item -ItemType Directory -Path (Join-Path $root "$Round-$Name")).FullName
+function Invoke-RelayTrial($Name, $Round, $Policy = '') {
+    $dir = (New-Item -ItemType Directory -Path (Join-Path $root "$Round-$Name-$Policy")).FullName
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $listener.Start()
     try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
@@ -53,18 +58,35 @@ function Invoke-RelayTrial($Name, $Round) {
         'mihomo' { '-d . -f bench.yaml' }
         'sing-box' { 'run -c bench.json' }
     }
-    if ($Name -in 'concord','mihomo') {
+    if ($RouteRules -and $Name -eq 'corduit') {
+        $arguments += " $Policy"
+    } elseif ($Name -in 'concord','mihomo') {
+        $mode = 'direct'
+        $routing = 'rules: ["MATCH,DIRECT"]'
+        if ($RouteRules) {
+            $mode = 'rule'
+            $rule = if ($Policy -eq 'script') { 'SCRIPT,select,DIRECT' } else { 'IP-CIDR,127.0.0.1/32,DIRECT,no-resolve' }
+            $resources = (New-Item -ItemType Directory -Path (Join-Path $dir 'mitm\resources') -Force).FullName
+            '$done({matched: $request.hostname === "127.0.0.1"})' | Set-Content -LiteralPath (Join-Path $resources 'select.js') -Encoding ascii
+            $routing = @"
+mitm:
+  enable: true
+  script:
+    - select = type=rule,script-path=select.js
+rules: ["$rule", "MATCH,REJECT"]
+"@
+        }
         @"
 socks-port: $port
 allow-lan: false
 bind-address: 127.0.0.1
-mode: direct
+mode: $mode
 log-level: warning
 ipv6: false
 dns: {enable: false}
 tun: {enable: false, auto-route: false}
 geo-auto-update: false
-rules: ["MATCH,DIRECT"]
+$routing
 "@ | Set-Content -LiteralPath (Join-Path $dir 'bench.yaml') -Encoding ascii
     } elseif ($Name -eq 'sing-box') {
         @"
@@ -102,7 +124,7 @@ rules: ["MATCH,DIRECT"]
             }
         }
         $clientDir = (New-Item -ItemType Directory -Path (Join-Path $dir 'driver')).FullName
-        $driverArgs = if ($Socks5Udp) { '--socks5-udp' } else { '' }
+        $driverArgs = if ($RouteRules) { '--route-rules' } elseif ($Socks5Udp) { '--socks5-udp' } else { '' }
         $load = New-RelayCommand (Join-Path $root 'corduit.exe') $driverArgs $clientDir
         $load.EnvironmentVariables['CORDUIT_BENCH_PROXY'] = "127.0.0.1:$port"
         $load.EnvironmentVariables['CORDUIT_BENCH_PID'] = [string]$proxy.Id
@@ -111,7 +133,9 @@ rules: ["MATCH,DIRECT"]
         try {
             if (!$client.WaitForExit(60000)) { throw "$Name driver timeout" }
             $line = $client.StandardOutput.ReadToEnd().Trim()
-            $complete = if ($Socks5Udp) {
+            $complete = if ($RouteRules) {
+                $line -match '^warmup=32 echoes=256 rejected=1 .*connect_p99_us='
+            } elseif ($Socks5Udp) {
                 $line -match 'requests=4096 replies=8192 .*batch_p99_us='
             } else {
                 $line -match 'rtt_p99_us=' -and $line -match 'parallel_MiB_s='
@@ -119,6 +143,7 @@ rules: ["MATCH,DIRECT"]
             if ($client.ExitCode -ne 0 -or $proxy.HasExited -or !$complete) {
                 throw "Round $Round $Name trial failed $line"
             }
+            if ($RouteRules) { $line = "policy=$Policy $line" }
             "round=$Round name=$Name $line"
         } finally {
             if (!$client.HasExited) { $client.Kill(); $client.WaitForExit() }
@@ -132,7 +157,7 @@ rules: ["MATCH,DIRECT"]
     }
 }
 
-$root = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "..\benches\.relay-$([guid]::NewGuid())")).FullName
+$root = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "..\target\relay-$([guid]::NewGuid())")).FullName
 try {
     $acl = Get-Acl -LiteralPath $root
     $acl.SetAccessRuleProtection($true, $false)
@@ -148,6 +173,34 @@ try {
     $concordAsset = "concord-v$($ConcordVersion.Replace('+', '.'))-x86_64-pc-windows-msvc.exe"
     Copy-Item -LiteralPath (Join-Path $Assets $concordAsset) -Destination (Join-Path $root 'concord.exe')
     Assert-ReleaseHash (Join-Path $root 'concord.exe') $concordDigest
+    if ($Record) {
+        # Emit a self-contained log only after every workload has succeeded.
+        $trial = @{Driver=(Join-Path $root 'corduit.exe'); Assets=$Assets; ConcordVersion=$ConcordVersion; Rounds=$Rounds}
+        $samples = @(
+            & $PSCommandPath @trial -Socks5Udp | ForEach-Object { "protocol=udp $_" }
+            & $PSCommandPath @trial -ConcordOnly | ForEach-Object { "protocol=tcp $_" }
+            if ($RouteRules) {
+                & $PSCommandPath @trial -RouteRules | ForEach-Object { "protocol=route $_" }
+            }
+        )
+        $perRound = if ($RouteRules) { 8 } else { 4 }
+        if ($samples.Count -ne $perRound * $Rounds) { throw 'Incomplete relay measurements' }
+        "Corduit server and shared client driver SHA-256: $((Get-FileHash $trial.Driver).Hash.ToLowerInvariant())"
+        "Concord v$ConcordVersion SHA-256: $concordDigest"
+        $samples
+        return
+    }
+    if ($RouteRules) {
+        # Balance positions and immediate predecessors every four rounds.
+        $cases = 'corduit native','corduit script','concord native','concord script'
+        for ($round = 1; $round -le $Rounds; $round++) {
+            foreach ($offset in 0,1,3,2) {
+                $name, $policy = $cases[($round - 1 + $offset) % 4].Split(' ')
+                Invoke-RelayTrial $name $round $policy
+            }
+        }
+        return
+    }
     if ($ConcordOnly -or $Socks5Udp) {
         $pair = 'corduit','concord'
         for ($round = 1; $round -le $Rounds; $round++) {

@@ -11,6 +11,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(super) struct ProviderClient<'a> {
     candidate: Option<(&'a super::config::DnsConfig, bool)>,
+    policy: Option<crate::dns::engine_resolver::PolicyLookup>,
     dial: std::cell::OnceCell<crate::common::socket::DialContext>,
 }
 
@@ -20,6 +21,14 @@ impl<'a> ProviderClient<'a> {
             candidate: Some((dns, tcp_concurrent)),
             ..Self::default()
         }
+    }
+
+    pub(super) fn with_policy(
+        mut self,
+        lookup: Option<crate::dns::engine_resolver::PolicyLookup>,
+    ) -> Self {
+        self.policy = lookup;
+        self
     }
 
     pub(super) fn download(
@@ -34,8 +43,12 @@ impl<'a> ProviderClient<'a> {
                 // A candidate profile must never replace a live resolver's snapshot.
                 let mut settings = dns.resolver_settings();
                 settings.persist = None;
-                let resolver = EngineResolver::from_settings(settings)
-                    .map(|resolver| Arc::new(resolver) as Arc<dyn HostResolver>);
+                let resolver = EngineResolver::from_settings(settings).map(|resolver| {
+                    if let Some(lookup) = &self.policy {
+                        resolver.bind_policy(lookup.clone());
+                    }
+                    Arc::new(resolver) as Arc<dyn HostResolver>
+                });
                 DialContext::new(resolver, tcp_concurrent)
             }
             None => DialContext::current(),

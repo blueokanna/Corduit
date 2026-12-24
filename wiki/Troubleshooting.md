@@ -91,7 +91,9 @@ EOF 只表示对端关闭了流。按连接建立顺序检查，先确认节点�
 4. 若 UDP 应答被截断，确认同一 DNS 地址和端口也接受 TCP。切换网络后，重新建立物理出口和 DNS 快照。旧快照的缓存和迟到结果不会传入新网络。
 5. 用 `get_dns_stats` 比较查询前后的计数。`configured` 表示引擎已有解析计划。尚未初始化、仅命中静态映射或正在初始化时，`primary` 可能为空。`fallback` 仅在引擎单独创建地区过滤用的回退解析器时有值。统计不包含独立 DNS 监听器、物理 DNS、加载新配置时的临时解析器和 TUN Fake-IP 分配。
 
-两组统计均包含 `queries`、`cache_hits`、`cache_misses`、`served_stale`、`prefetches`、`coalesced`、`policy_routed`、`fallback_triggered`、`failure_cache_hits` 和 `avg_resolve_us`。缓存未命中数不能换算为上游发包数。RecurseX 0.2.7 的转发路径没有完整记录上游查询和超时次数，因此接口省略这些计数。排查旧地址时同时核对 `max-ttl-cap` 和 `stale-window-secs`。TUN 返回的过期地址 TTL 为 0。
+`live_groups` 单独列出已初始化的动态缓存。`general` 和 `proxy-server` 各自按策略键排序，从 2 开始编号，同一键内的多个选择器共用一组统计。直连跟随普通策略时，命中计入 `general`。动态分组在调用 RecurseX 前就已选定，请看各组 `stats.queries` 和 `stats.cache_hits`，`policy_routed` 仅记录 RecurseX 内部的静态分流。
+
+各组统计均包含 `queries`、`cache_hits`、`cache_misses`、`served_stale`、`prefetches`、`coalesced`、`policy_routed`、`fallback_triggered`、`failure_cache_hits` 和 `avg_resolve_us`。缓存未命中数不能换算为上游发包数。RecurseX 0.2.7 的转发路径没有完整记录上游查询和超时次数，因此接口省略这些计数。排查旧地址时同时核对 `max-ttl-cap` 和 `stale-window-secs`。TUN 返回的过期地址 TTL 为 0。
 
 ### MASQUE 代理出站
 

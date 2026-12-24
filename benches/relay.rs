@@ -11,7 +11,7 @@ const CHUNK: usize = 64 * 1024;
 const CHUNKS: usize = 4096;
 const PARALLEL: usize = 8;
 
-fn serve(port: u16) {
+fn serve(port: u16, policy: Option<&str>) {
     let profile = format!(
         r#"{{
             "general": {{"mode":"direct", "log_level":"warn"}},
@@ -20,7 +20,11 @@ fn serve(port: u16) {
             "rules": [{{"type":"match", "outbound":"DIRECT"}}]
         }}"#
     );
-    let engine = corduit::Corduit::new(nextjson::from_str(&profile).unwrap()).unwrap();
+    let config = match policy {
+        Some(policy) => relay::rules::config(port, policy),
+        None => nextjson::from_str(&profile).unwrap(),
+    };
+    let engine = corduit::Corduit::new(config).unwrap();
     engine.start().unwrap();
     let _ = io::stdin().read(&mut [0]);
     engine.stop().unwrap();
@@ -114,7 +118,8 @@ fn sample(_: u32) -> Sample {
     panic!("this benchmark requires a desktop host")
 }
 
-fn tunnel(proxy: SocketAddr, target: &TcpListener) -> (TcpStream, TcpStream) {
+fn connect(proxy: SocketAddr, ip: Ipv4Addr, port: u16) -> Option<TcpStream> {
+    assert!(ip.is_loopback());
     let mut client = TcpStream::connect_timeout(&proxy, IO_TIMEOUT).unwrap();
     client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
     client.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -122,13 +127,12 @@ fn tunnel(proxy: SocketAddr, target: &TcpListener) -> (TcpStream, TcpStream) {
     let mut hello = [0; 2];
     client.read_exact(&mut hello).unwrap();
     assert_eq!(hello, [5, 0]);
-    let [hi, lo] = target.local_addr().unwrap().port().to_be_bytes();
-    client
-        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, hi, lo])
-        .unwrap();
+    let [hi, lo] = port.to_be_bytes();
+    let [a, b, c, d] = ip.octets();
+    client.write_all(&[5, 1, 0, 1, a, b, c, d, hi, lo]).unwrap();
     let mut reply = [0; 4];
     client.read_exact(&mut reply).unwrap();
-    assert_eq!(reply[..3], [5, 0, 0]);
+    assert_eq!([reply[0], reply[2]], [5, 0]);
     let count = match reply[3] {
         1 => 6,
         4 => 18,
@@ -140,6 +144,16 @@ fn tunnel(proxy: SocketAddr, target: &TcpListener) -> (TcpStream, TcpStream) {
         _ => panic!("invalid SOCKS5 address type"),
     };
     client.read_exact(&mut [0; 257][..count]).unwrap();
+    (reply[1] == 0).then_some(client)
+}
+
+fn tunnel(proxy: SocketAddr, target: &TcpListener) -> (TcpStream, TcpStream) {
+    let mut client = connect(
+        proxy,
+        Ipv4Addr::LOCALHOST,
+        target.local_addr().unwrap().port(),
+    )
+    .unwrap();
     client.write_all(&[0xa5]).unwrap();
     let start = Instant::now();
     let mut server = loop {
@@ -209,6 +223,7 @@ fn transfer(mut from: &TcpStream, mut to: &TcpStream, marker: u8, chunks: usize)
 
 mod relay {
     pub(super) mod dns;
+    pub(super) mod rules;
     pub(super) mod solidtcp;
     pub(super) mod udp;
 }
@@ -260,7 +275,13 @@ fn start_child(mode: &str) -> (Proxy, TcpListener, TcpStream) {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("--serve") => return serve(std::env::args().nth(2).unwrap().parse().unwrap()),
+        Some("--serve") => {
+            return serve(
+                std::env::args().nth(2).unwrap().parse().unwrap(),
+                std::env::args().nth(3).as_deref(),
+            );
+        }
+        Some("--route-rules") => return relay::rules::run(),
         Some(mode @ ("--solidtcp-child" | "--solidtcp-loss-child")) => {
             return relay::solidtcp::child(
                 std::env::args().nth(2).unwrap().parse().unwrap(),

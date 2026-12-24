@@ -16,7 +16,7 @@ use crate::engine::config::inspection::{allowed_hosts, canonical_host};
 use crate::engine::connection_tracker::{ConnectionHandle, TrackedConnection};
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::auth::InboundAuth;
-use crate::engine::inbound::forward;
+use crate::engine::inbound::forward::{self, origin_form};
 use crate::engine::inbound::{InboundListener, bind_tcp_listener};
 use crate::engine::outbound::{OutboundManager, TargetAddr};
 use crate::engine::routing::{InboundContext, RouteRequest, Router};
@@ -326,7 +326,7 @@ impl MitmCore {
         let Accepted {
             mut stream,
             slot,
-            peer: _,
+            peer,
         } = accepted;
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -412,6 +412,7 @@ impl MitmCore {
         let mut decrypted = BufReader::new(ClientTlsStream::new(tls, raw));
         let ctx = MitmContext {
             core: self,
+            peer,
             host,
             port,
             user,
@@ -423,6 +424,7 @@ impl MitmCore {
 
 struct MitmContext<'a> {
     core: &'a MitmCore,
+    peer: std::net::SocketAddr,
     host: String,
     port: u16,
     user: Option<String>,
@@ -654,7 +656,8 @@ impl MitmContext<'_> {
                 return Ok(());
             }
             let keep_alive = h1::keep_alive_requested(version, &headers);
-            let mut exchange = policy::Exchange::new(&self, &method, origin_form(target));
+            let mut exchange =
+                policy::Exchange::new(&self, &method, origin_form(target).into_owned());
             if exchange.handled(stream.get_mut(), &mut headers, None)? {
                 return Ok(());
             }
@@ -675,8 +678,19 @@ impl MitmContext<'_> {
                 )?;
                 return Ok(());
             }
-            let mut upstream = match self.open_upstream() {
+            let url = forward::routing_url(true, &self.host, self.port, &exchange.path);
+            let http = forward::http_context(method.as_str(), url.as_deref(), &headers);
+            let mut upstream = match self.open_upstream(http) {
                 Ok(upstream) => upstream,
+                Err(Error::Routing { .. }) => {
+                    write_response_simple(
+                        stream.get_mut(),
+                        StatusCode::FORBIDDEN,
+                        "Forbidden",
+                        "Rejected by policy",
+                    )?;
+                    return Ok(());
+                }
                 Err(error) => {
                     tracing::debug!(target: "corduit::mitm", %error, "upstream request failed");
                     let _ = write_response_simple(
@@ -903,31 +917,40 @@ impl MitmContext<'_> {
         }
     }
 
-    fn open_upstream(&self) -> Result<UpstreamConn> {
+    fn open_upstream(&self, http: crate::engine::routing::HttpContext<'_>) -> Result<UpstreamConn> {
         let host = &self.host;
         let port = self.port;
         let target_ip = host.parse::<IpAddr>().ok();
         let outbound_tag = self
             .core
             .router
-            .route(&RouteRequest {
-                domain: target_ip.is_none().then_some(host.as_str()),
-                dst_ip: target_ip,
-                dst_port: Some(port),
-                inbound: InboundContext {
-                    name: Some(&self.core.tag),
-                    inbound_type: Some("TLS-MITM"),
-                    user: self.user.as_deref(),
-                    port: Some(self.core.listen_port),
+            .route_http(
+                &RouteRequest {
+                    domain: target_ip.is_none().then_some(host.as_str()),
+                    dst_ip: target_ip,
+                    dst_port: Some(port),
+                    src_ip: Some(self.peer.ip().to_canonical()),
+                    src_port: Some(self.peer.port()),
+                    inbound: InboundContext {
+                        name: Some(&self.core.tag),
+                        inbound_type: Some("TLS-MITM"),
+                        user: self.user.as_deref(),
+                        port: Some(self.core.listen_port),
+                    },
+                    ..RouteRequest::default()
                 },
-                ..RouteRequest::default()
-            })
+                None,
+                http,
+            )
             .outbound;
         let outbound = self
             .core
             .outbound_manager
             .get_proxy(&outbound_tag)
             .ok_or_else(|| Error::config(format!("Outbound '{outbound_tag}' not found")))?;
+        if outbound.is_reject() {
+            return Err(Error::routing("Rejected by policy"));
+        }
         let target = match target_ip {
             Some(ip) => TargetAddr::Ip((ip, port).into()),
             None => TargetAddr::Domain(host.clone(), port),
@@ -1199,12 +1222,15 @@ fn parse_request_head(
             .map_err(|_| "invalid header value".to_string())?;
         if matches!(
             name.as_str(),
-            "host" | "content-length" | "transfer-encoding" | "proxy-authorization" | "connection"
+            "content-length" | "transfer-encoding" | "connection"
         ) && headers.contains_key(name.as_str())
         {
             return Err("ambiguous request headers".into());
         }
         headers.append(name, value);
+    }
+    if forward::ambiguous_headers(&headers) {
+        return Err("ambiguous request headers".into());
     }
     if let Some(te) = headers.get("transfer-encoding")
         && (headers.contains_key("content-length")
@@ -1216,31 +1242,20 @@ fn parse_request_head(
 }
 
 fn parse_authority(authority: &str) -> Option<(String, u16)> {
-    let (host, port) = authority.rsplit_once(':')?;
-    if !port.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let host = if let Some(ip) = host.strip_prefix('[') {
-        ip.strip_suffix(']')?
-            .parse::<std::net::Ipv6Addr>()
-            .ok()?
-            .to_string()
-    } else {
-        if host.contains(':') {
-            return None;
-        }
-        canonical_host(host)?
-    };
-    let port: u16 = port.parse().ok()?;
-    (port != 0).then_some((host, port))
+    let (host, port) = forward::authority(authority, None)?;
+    Some((canonical_host(host)?, port))
+}
+
+fn same_origin(authority: &str, host: &str, port: u16) -> bool {
+    forward::authority(authority, Some(443))
+        .is_some_and(|(h, p)| p == port && canonical_host(h).as_deref() == Some(host))
 }
 
 fn matches_authority(headers: &HeaderMap, host: &str, port: u16) -> bool {
     let Some(value) = headers.get("host").and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let authority = parse_authority(value).or_else(|| parse_authority(&format!("{value}:443")));
-    authority.is_some_and(|(h, p)| h == host && p == port)
+    same_origin(value, host, port)
 }
 
 fn target_in_scope(target: &str, host: &str, port: u16) -> bool {
@@ -1253,30 +1268,8 @@ fn target_in_scope(target: &str, host: &str, port: u16) -> bool {
     let Some(rest) = target.strip_prefix("https://") else {
         return false;
     };
-    let authority = rest.split(['/', '?']).next().unwrap_or("");
-    parse_authority(authority)
-        .or_else(|| parse_authority(&format!("{authority}:443")))
-        .is_some_and(|(h, p)| h == host && p == port)
-}
-
-fn origin_form(target: &str) -> String {
-    let Some(rest) = target
-        .strip_prefix("https://")
-        .or_else(|| target.strip_prefix("http://"))
-    else {
-        return target.to_string();
-    };
-    let path = match rest.find(['/', '?']) {
-        Some(index) => &rest[index..],
-        None => "",
-    };
-    if path.is_empty() {
-        "/".to_string()
-    } else if path.starts_with('?') {
-        format!("/{path}")
-    } else {
-        path.to_string()
-    }
+    let (authority, _) = forward::split_authority_path(rest);
+    same_origin(authority, host, port)
 }
 
 fn write_simple_response(
@@ -1335,7 +1328,7 @@ mod tests {
     use super::*;
     use crate::engine::Corduit;
     use crate::engine::config::{
-        Config, InboundType, OutboundConfig, OutboundType, RuleConfig, RuleType,
+        Config, InboundType, OutboundConfig, OutboundType, parse_clash_rule,
     };
     use crate::protocol::cert::{CertificateAuthority, IssuedCertificate};
     use crate::protocol::tls::{ClientConfig as EngineTlsConfig, TlsConnector as EngineConnector};
@@ -1392,6 +1385,8 @@ mod tests {
         }
         for bad in [
             "Host: b",
+            "User-Agent: one\r\nuser-agent: two",
+            "Proxy-Authorization: one\r\nProxy-Authorization: two",
             "Content-Length: 1\r\nTransfer-Encoding: chunked",
             "Transfer-Encoding: gzip",
             "Host : a",
@@ -1515,6 +1510,15 @@ mod tests {
             "ca-key".to_string(),
             nextjson::Value::String(crate::protocol::cert::pkcs8_pem(&key_der)),
         );
+        let (path, agent) = if with_policy {
+            ("revised", "(USER-AGENT,local-*)")
+        } else {
+            ("hello", "(NOT,((USER-AGENT,*)))")
+        };
+        let rule = parse_clash_rule(&format!(
+            r"AND,((SRC-IP-CIDR,127.0.0.1/32),(HTTP-METHOD,GET),(URL-REGEX,^https://localhost:{}/{path}\?q=1$),{agent}),DIRECT",
+            origin_addr.port()
+        )).unwrap();
         let config = Config {
             inbounds: vec![InboundConfig {
                 inbound_type: InboundType::Mitm,
@@ -1530,14 +1534,7 @@ mod tests {
                 port: None,
                 options: Default::default(),
             }],
-            rules: vec![RuleConfig {
-                rule_type: RuleType::Match,
-                payload: String::new(),
-                outbound: "DIRECT".into(),
-                process_name: None,
-                no_resolve: false,
-                rules: Vec::new(),
-            }],
+            rules: vec![rule],
             ..Config::default()
         };
         let mut restricted = config.clone();
@@ -1631,6 +1628,7 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"), "got: {response:?}");
         assert!(response.ends_with("secret-response"), "got: {response:?}");
         assert_eq!(response.contains("local-origin"), !with_policy);
+        assert_eq!(engine.proxy_manager().router().rule_hits(), [1]);
         assert_eq!(
             response
                 .to_ascii_lowercase()

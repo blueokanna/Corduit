@@ -532,8 +532,12 @@ impl RuleSet {
 ///
 /// A pattern that needs case sensitivity can still ask for it with `(?-i)`.
 pub fn compile_regex(pattern: &str) -> Result<Regex> {
+    compile_regex_with_case(pattern, true)
+}
+
+pub(super) fn compile_regex_with_case(pattern: &str, ignore_case: bool) -> Result<Regex> {
     RegexBuilder::new(pattern)
-        .case_insensitive(true)
+        .case_insensitive(ignore_case)
         // The ceiling is stated here rather than left to the crate's default, so a
         // crafted pattern cannot buy a larger compiled program than this.
         .size_limit(REGEX_SIZE_LIMIT)
@@ -653,12 +657,15 @@ pub(super) const MAX_GLOB_BYTES: usize = 4096;
 /// Whole-string matching with Mihomo's byte-wise `?` and `*` semantics.
 /// Escape every other metacharacter, including Windows path separators.
 pub(super) fn compile_glob(pattern: &str) -> Result<regex::bytes::Regex> {
+    compile_literal_glob(&lowercase_mihomo_hostname(pattern))
+}
+
+pub(super) fn compile_literal_glob(pattern: &str) -> Result<regex::bytes::Regex> {
     if pattern.is_empty() || pattern.len() > MAX_GLOB_BYTES {
         return Err(Error::config(format!(
             "Wildcard must contain 1..{MAX_GLOB_BYTES} bytes"
         )));
     }
-    let pattern = lowercase_mihomo_hostname(pattern);
     let mut expression = String::from(r"\A");
     let mut start = 0;
     for (index, ch) in pattern

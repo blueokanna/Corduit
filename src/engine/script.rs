@@ -74,6 +74,13 @@ pub struct ProfileScript {
     transform: JsonTransform,
 }
 
+/// A reusable, operator-reviewed profile transform with explicit host imports.
+/// Only decoded code is shared. Each invocation gets a fresh linker and store.
+/// There are no default execution limits. Use [`ProfileScript`] for untrusted code.
+pub struct TrustedProfileScript {
+    module: Module,
+}
+
 /// Per-invocation guest resource use. Excludes host callbacks, decoding the
 /// module, profile validation and allocations outside guest linear memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,13 +228,53 @@ impl ProfileScript {
         configure: impl FnOnce(&mut Linker<H>, &mut Store<H>) -> Result<(), ScriptError>,
     ) -> Result<(ImportedConfig, ScriptUsage), ScriptError> {
         let input = Self::input(source)?;
+        TrustedProfileScript::compile(bytes)?.run(input, state, configure)
+    }
+}
+
+impl TrustedProfileScript {
+    /// Decode once without the sandbox's byte ceiling. Imports are resolved at
+    /// invocation time so an import granted to one call cannot persist.
+    pub fn compile(bytes: &[u8]) -> Result<Self, ScriptError> {
         let module = Module::decode(bytes).ok_or(ScriptError::Module)?;
         JsonTransform::check_interface(&module)?;
+        Ok(Self { module })
+    }
+
+    /// Execute with the privileges and isolation requirements of
+    /// [`ProfileScript::apply_trusted`]. Use [`Store::set_limits`] in `configure`
+    /// when a call requires explicit resource limits.
+    pub fn apply<H: 'static>(
+        &self,
+        source: &str,
+        state: H,
+        configure: impl FnOnce(&mut Linker<H>, &mut Store<H>) -> Result<(), ScriptError>,
+    ) -> Result<ImportedConfig, ScriptError> {
+        self.apply_metered(source, state, configure)
+            .map(|(profile, _)| profile)
+    }
+
+    /// Like [`Self::apply`], returning the usage of just this invocation.
+    pub fn apply_metered<H: 'static>(
+        &self,
+        source: &str,
+        state: H,
+        configure: impl FnOnce(&mut Linker<H>, &mut Store<H>) -> Result<(), ScriptError>,
+    ) -> Result<(ImportedConfig, ScriptUsage), ScriptError> {
+        self.run(ProfileScript::input(source)?, state, configure)
+    }
+
+    fn run<H: 'static>(
+        &self,
+        input: String,
+        state: H,
+        configure: impl FnOnce(&mut Linker<H>, &mut Store<H>) -> Result<(), ScriptError>,
+    ) -> Result<(ImportedConfig, ScriptUsage), ScriptError> {
         let mut linker = Linker::new();
         let mut store = Store::new(state);
         configure(&mut linker, &mut store)?;
         JsonTransform::invoke(
-            &module,
+            &self.module,
             linker,
             store,
             input,
@@ -321,10 +368,12 @@ mod tests {
         ProfileScript::compile(&bytes).unwrap()
     }
 
+    // The guest uses host.alloc and returns the input length at offset 0.
+    const IMPORTED_ALLOC: &[u8] = b"\0asm\x01\0\0\0\x01\x0c\x02\x60\x01\x7f\x01\x7f\x60\x02\x7f\x7f\x01\x7e\x02\x0e\x01\x04host\x05alloc\0\0\x03\x02\x01\x01\x05\x03\x01\0\x01\x07\x1e\x03\x06memory\x02\0\x05alloc\0\0\x09transform\0\x01\x0a\x07\x01\x05\0\x20\x01\xad\x0b";
+
     #[test]
     fn only_trusted_calls_can_import_an_explicit_host_function() {
-        // The guest uses host.alloc and returns the input length at offset 0.
-        let bytes = b"\0asm\x01\0\0\0\x01\x0c\x02\x60\x01\x7f\x01\x7f\x60\x02\x7f\x7f\x01\x7e\x02\x0e\x01\x04host\x05alloc\0\0\x03\x02\x01\x01\x05\x03\x01\0\x01\x07\x1e\x03\x06memory\x02\0\x05alloc\0\0\x09transform\0\x01\x0a\x07\x01\x05\0\x20\x01\xad\x0b";
+        let bytes = IMPORTED_ALLOC;
         assert!(matches!(
             ProfileScript::compile(bytes),
             Err(ScriptError::Interface)
@@ -342,6 +391,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(profile.config.inbounds[0].port, 8123);
+    }
+
+    #[test]
+    fn shared_trusted_code_keeps_memory_imports_and_limits_per_call() {
+        let script = TrustedProfileScript::compile(IMPORTED_ALLOC).unwrap();
+        let run = |port: u16, fuel| {
+            let source = format!("mixed-port: {port}\nrules: ['MATCH,DIRECT']");
+            script.apply_metered(&source, port, |linker, store| {
+                store.set_limits(65536, 0, fuel);
+                linker.define(
+                    "host",
+                    "alloc",
+                    &[ValueType::I32],
+                    &[ValueType::I32],
+                    move |state, memory, _, output| {
+                        assert_eq!(*state, port);
+                        assert_eq!(memory[65535], 0);
+                        memory[65535] = 1;
+                        output[0] = 0;
+                        true
+                    },
+                )
+            })
+        };
+        let usage = run(8100, u64::MAX).unwrap().1;
+        assert_eq!(
+            run(8100, usage.fuel - 1).unwrap_err(),
+            ScriptError::Execution
+        );
+        std::thread::scope(|scope| {
+            for port in 8101..8105 {
+                let run = &run;
+                scope.spawn(move || {
+                    let (profile, measured) = run(port, usage.fuel).unwrap();
+                    assert_eq!(profile.config.inbounds[0].port, port);
+                    assert_eq!(measured, usage);
+                });
+            }
+        });
+        assert_eq!(
+            script
+                .apply("rules: ['MATCH,DIRECT']", (), |_, _| Ok(()))
+                .unwrap_err(),
+            ScriptError::Execution
+        );
     }
 
     #[test]

@@ -14,6 +14,31 @@
 //! `hosts` and `nameserver-policy`. TUN uses the parsed wire name for those
 //! matches and for embedded wildcard labels.
 
+/// Shared by fake-IP exclusions and DNS upstream selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum DomainSelector<'a> {
+    RuleSet(&'a str),
+    GeoSite(&'a str),
+}
+
+impl<'a> DomainSelector<'a> {
+    pub(crate) fn parse(entry: &'a str) -> Result<Option<Self>, &'static str> {
+        let Some((kind, name)) = entry.trim().split_once(':') else {
+            return Ok(None);
+        };
+        let name = name.trim();
+        let rule = match kind {
+            "rule-set" => Self::RuleSet(name),
+            "geosite" => Self::GeoSite(name),
+            _ => return Ok(None),
+        };
+        if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
+            return Err("invalid rule-set or geosite name");
+        }
+        Ok(Some(rule))
+    }
+}
+
 /// Keep the same order for equally specific RecurseX pins in both resolvers.
 pub(crate) fn host_key(pattern: &str) -> String {
     pattern.trim().trim_end_matches('.').to_ascii_lowercase()

@@ -106,13 +106,13 @@ rules: ["MATCH,DIRECT"]
 
 `native` returns real addresses. `hijack` follows `dns.enhanced-mode`. `auto` handles UDP port 53 A and AAAA queries by default. `disabled` routes DNS like other traffic. Explicit interception selectors replace the defaults. See [platform requirements](wiki/Home.en.md#packet-capture).
 
-Use `nameserver-policy` for client queries and `proxy-server-nameserver-policy` for node hostnames. A comma-separated key such as `'router.home.arpa, +.internal.example'` shares one upstream group across both selectors. Use `direct-nameserver` for direct dials. [Split DNS configuration](wiki/Configuration.md#节点和直连分流)
+Use `nameserver-policy` for client queries and `proxy-server-nameserver-policy` for node hostnames. Both accept domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. A comma-separated key shares one upstream group across selectors. Use `direct-nameserver` for direct dials. [Split DNS configuration](wiki/Configuration.md#节点和直连分流)
 
 When TUN uses Fake-IP, `fake-ip-filter` accepts domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. Matches use the current rule data and receive real DNS answers. [Fake-IP filter configuration](wiki/Configuration.md#fake-ip-过滤)
 
 ### Profile tools
 
-- [WebAssembly](wiki/Profile-Workflows.md#webassembly-interfaces) supports profile transforms, routing predicates and [HTTP policies for authorized TLS inspection](wiki/Profile-Workflows.md#http-policies). Each invocation starts with fresh state, a finite budget and no host imports by default. Rust hosts can link functions for reviewed profile transforms through `apply_trusted`.
+- [WebAssembly](wiki/Profile-Workflows.md#webassembly-interfaces) supports profile transforms, routing predicates and [HTTP policies for authorized TLS inspection](wiki/Profile-Workflows.md#http-policies). Each invocation starts with fresh state, a finite budget and no host imports by default. Rust hosts can link functions for reviewed profile transforms through `apply_trusted` or compile once with `TrustedProfileScript` for repeated calls.
 - [The policy module](scripts/profile-policy/) generates regional and service groups, DNS settings and MRS provider declarations from a proxy list. Its configuration is compiled into the module. Review remote sources before activation.
 - [WebDAV](wiki/Profile-Workflows.md#webdav-concurrency) reads and writes one HTTPS resource. Creation uses `If-None-Match: *`. Updates require a strong ETag for the same resource. The host decides when to activate a download.
 

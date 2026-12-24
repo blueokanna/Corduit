@@ -582,6 +582,46 @@ fn fake_ip_filter_references_require_declared_domain_providers() {
 }
 
 #[test]
+fn dns_policy_validates_both_maps_and_resolves_aliases_before_counting() {
+    let raw = r#"{"rule-providers":{"hosts":{"type":"file","path":"hosts.txt","format":"text","behavior":"domain"}},
+        "geosite-providers":{"work":"hosts"},
+        "dns":{"nameserver-policy":{"geosite:work, +.example":"127.0.0.1:53"}},"rules":["MATCH,DIRECT"]}"#;
+    for key in ["nameserver-policy", "proxy-server-nameserver-policy"] {
+        let raw = raw.replace("nameserver-policy", key);
+        let parsed = Config::import_json(&raw).unwrap();
+        parsed.validate().unwrap();
+        // Standalone settings do not carry the profile's declared providers.
+        assert!(
+            parsed
+                .config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("hosts")
+        );
+        let dns = &parsed.config.dns;
+        assert_eq!(
+            dns.policy_selectors().collect::<Vec<_>>(),
+            ["rule-set:hosts", "+.example"]
+        );
+        for bad in [
+            raw.replace("+.example", "rule-set:hosts"),
+            raw.replace("+.example", "rule-set:absent"),
+            raw.replace("\"domain\"", "\"ipcidr\""),
+            raw.replace("+.example", "geosite:"),
+        ] {
+            assert!(Config::import_json(&bad).is_err(), "{bad}");
+        }
+        let selectors = (0..64)
+            .map(|i| format!("geosite:c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(Config::import_json(&raw.replace("geosite:work", &selectors)).is_ok());
+        assert!(Config::import_json(&raw.replace("+.example", &selectors)).is_err());
+    }
+}
+
+#[test]
 fn provider_only_groups_and_nested_rules_stay_offline() {
     let raw = r#"{"proxy-providers":{"feed":{"type":"http","url":"https://unreachable.invalid/feed?key=private","health-check":{"enable":false}}},
         "rule-providers":{"sites":{"type":"file","path":"does-not-exist.mrs","behavior":"domain"}},

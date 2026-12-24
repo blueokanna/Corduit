@@ -23,12 +23,13 @@ ArcadiaPlus 在保存导入结果前，使用当前内核编译进程正则和 W
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release
+cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release --example route
 RUST_MIN_STACK=16777216 cargo test --locked --all-features --test profile_policy -- --ignored --test-threads=1
 ```
 
 在 PowerShell 中，先执行 `$env:RUST_MIN_STACK = '16777216'`，再运行测试命令。
 
-产物为 `scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm`。请先用已审查的源码编译模块，再运行上述集成测试。测试通过正式接口验证节点组、多跳链路、DNS、规则提供器和最终路由。默认执行路径逐一核对 512 个节点及其顺序。单独的 `apply_trusted` 测试验证策略模块能保留 10,000 个节点并拒绝第 10,001 个。默认路径可能更早耗尽执行预算。需要验证本地规则快照时，将 `CORDUIT_POLICY_MRS_DIR` 指向包含 `geosite/` 和 `geoip/` 的目录。测试期间不会下载外部规则。
+产物为 `scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm`。请先用已审查的源码编译模块，再运行上述集成测试。测试通过正式接口验证节点组、多跳链路、DNS、规则提供器和最终路由。默认执行路径逐一核对 512 个节点及其顺序。单独的 `TrustedProfileScript` 测试验证策略模块能保留 10,000 个节点并拒绝第 10,001 个。默认路径可能更早耗尽执行预算。需要验证本地规则快照时，将 `CORDUIT_POLICY_MRS_DIR` 指向包含 `geosite/` 和 `geoip/` 的目录。测试期间不会下载外部规则。
 
 [策略文件](../scripts/profile-policy/policy.json)在编译时嵌入，修改后需要重新构建。模块读取输入的 `proxies`，重新生成仅监听回环地址的配置。它会清理不可见字符、合并连续空白、剔除流量提示，按地区、倍率和家宽标签生成非空分组。归一化后名称相同且内容一致的节点合并。内容冲突则转换失败。`custom-proxies` 用于增加本地节点，`exclude-groups` 可按分类排除节点。嵌入私人节点凭据后，模块文件本身也应按密钥管理。
 
@@ -42,17 +43,23 @@ RUST_MIN_STACK=16777216 cargo test --locked --all-features --test profile_policy
 | `block-foreign-quic` | 启用远程规则时，根据 CN 域名及 IP 规则集增加 UDP 443 拒绝规则。使用相同端口的其他 UDP 协议也受影响。 |
 | `import-node-dns` | 默认关闭。仅对保留的订阅服务器名称展开 hosts 和分组 DNS 选择器。本地节点的 hosts 和 DNS 策略优先。IP 字面量上游可保留完整限定的 TLS 身份。 |
 
-策略依据参考脚本用 Rust 编写，为生成配置中已声明的域名提供器添加 Fake-IP 排除项。导入节点 DNS 时使用域名模式。按规则集或 GeoSite 类别选择 DNS 上游仍未支持。模块使用本地策略设置生成回环监听配置。[参考脚本](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js)
+策略依据参考脚本用 Rust 编写，为生成配置中已声明的域名提供器添加 Fake-IP 排除项。导入节点 DNS 时使用域名模式。内核的两张上游策略表也支持 `rule-set:` 和 `geosite:`。[参考脚本](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js)
 
 导入使用参考脚本的域名标签语义。`+.example` 匹配域名本身及其子域，`.example` 匹配子域。`node.*.example` 和 `*.edge.test` 中的每个星号只匹配一级。导入结果只写入保留节点的精确名称，已匹配本地 Corduit 节点策略的名称继续使用本地设置。
 
 ## WebAssembly 接口
 
+[Rust 路由示例](../scripts/profile-policy/examples/route.rs) 用 NextJson 读取请求元数据，匹配用户代理以 `Demo/` 开头、目标位于 `https://example.org/assets/` 下的 GET 和 HEAD 请求。构建后运行以下命令，将输出用引号包围，写入 `wasm-scripts` 下的 `asset`，再用 `SCRIPT,asset,DIRECT` 引用。
+
+```sh
+python -c "from pathlib import Path; print(Path('scripts/profile-policy/target/wasm32-unknown-unknown/release/examples/route.wasm').read_bytes().hex())"
+```
+
 | 项目 | 配置转换 | 路由条件 |
 | --- | --- | --- |
-| 执行时间 | 启用前由宿主调用 | 有序规则命中 `WASM,<十六进制模块>,<出站>` 时 |
-| 输入 | UTF-8 JSON 对象 | 14 个 `i32` 数值，见[参数表](Rules.md#webassembly-路由条件) |
-| 返回值 | 经导入器校验的配置 | `matches` 返回 `i32`，零表示未命中 |
+| 执行时间 | 启用前由宿主调用 | 执行 `WASM,<十六进制模块>,<出站>` 或 `SCRIPT,<名称>,<出站>` 时 |
+| 输入 | UTF-8 JSON 对象 | 14 个 `i32` 或最多 64 KiB 的 UTF-8 JSON，见[参数表](Rules.md#webassembly-路由条件) |
+| 返回值 | 经导入器校验的配置 | `matches` 或 `matches_json` 返回 `i32`，零表示未命中 |
 | 默认预算 | 模块 4 MiB，线性内存 64 MiB，基础执行预算 1 亿，每个输入 JSON 字节增加 4,096，总计最多 6 亿 | 主表和所有子表合计最多 64 个模块、4 MiB，每实例内存 4 MiB，每次决策共享 250,000 执行预算 |
 | 失败行为 | 返回 `ScriptError`，不启用 | 编译失败阻止安装新表，运行异常直接拒绝连接，`NOT` 也不例外 |
 
@@ -76,6 +83,8 @@ Corduit 的 [wasm32 解释器](../src/engine/wasm_vm.rs)先校验再执行，使
 一万个节点的测试输入超过默认 600,000,000 fuel 上限。实际消耗还取决于订阅内容和策略逻辑。对未经审核的模块应保留默认限制。
 
 `ProfileScript::apply_trusted` 仅适用于经过审核且由运营方控制的代码。回调接收 `engine::script::Linker` 与 `Store`。通过 `Linker::define` 注册带类型的函数，回调可访问宿主状态、临时借用的内存与标量位模式。`Store::set_limits` 可限制内存、表项数和执行预算。未设置时关闭默认执行上限和模块字节数上限，保留解码器结构限制和配置校验。若需强制终止，请在设有操作系统资源限制的独立进程内运行。订阅无法开启该入口。
+
+重复执行同一份受信脚本时，可调用一次 `engine::script::TrustedProfileScript::compile(&bytes)`，在线程间共享编译结果。每次调用 `apply` 或 `apply_metered` 时传入配置文本、宿主状态与配置回调，单独授权导入函数、设置可选限制。线性内存、全局变量和表均重新初始化。
 
 ## WebDAV 版本控制
 

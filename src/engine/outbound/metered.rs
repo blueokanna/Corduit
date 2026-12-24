@@ -75,6 +75,9 @@ impl OutboundProxy for MeteredOutbound {
     fn as_direct(&self) -> Option<&super::DirectOutbound> {
         self.inner.as_direct()
     }
+    fn is_reject(&self) -> bool {
+        self.inner.is_reject()
+    }
     fn as_group(&self) -> Option<&super::GroupOutbound> {
         self.inner.as_group()
     }
@@ -120,9 +123,14 @@ impl OutboundProxy for MeteredOutbound {
         data: &[u8],
         sink: &Arc<UdpReplySink>,
     ) -> Result<bool> {
-        let sent = self
-            .dial
-            .try_scope(|| self.inner.try_udp_submit(target, data, sink))?;
+        // DIRECT checks its own live dial context before sending on a cached
+        // socket. It never calls a thread-local socket factory on this path.
+        let sent = if self.direct {
+            self.inner.try_udp_submit(target, data, sink)?
+        } else {
+            self.dial
+                .try_scope(|| self.inner.try_udp_submit(target, data, sink))?
+        };
         if sent {
             self.uploaded(&sink.tracker, data.len());
         }

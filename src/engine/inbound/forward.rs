@@ -32,6 +32,99 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+pub(super) fn split_authority_path(rest: &str) -> (&str, &str) {
+    rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()))
+}
+
+/// Parse the wire authority once. Only the caller can decide whether a port
+/// may be omitted and whether a host needs additional scope checks.
+pub(super) fn authority(value: &str, default_port: Option<u16>) -> Option<(&str, u16)> {
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, suffix) = rest.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':')?)
+        };
+        (host, port)
+    } else {
+        let (host, port) = value
+            .split_once(':')
+            .map_or((value, None), |(h, p)| (h, Some(p)));
+        if host.is_empty()
+            || host.contains(['[', ']', '@', '/', '?', '#', '\\'])
+            || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return None;
+        }
+        (host, port)
+    };
+    let port = match port {
+        None => default_port?,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok()?,
+        _ => return None,
+    };
+    (port != 0).then_some((host, port))
+}
+
+/// Route and send the same path, including a query without an explicit slash.
+pub(super) fn origin_form(target: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    else {
+        return target.into();
+    };
+    match split_authority_path(rest).1 {
+        "" => "/".into(),
+        query if query.starts_with('?') => format!("/{query}").into(),
+        path => path.into(),
+    }
+}
+
+/// Match the authority actually dialed, even if a client supplied a different Host.
+pub(super) fn routing_url(tls: bool, host: &str, port: u16, path: &str) -> Option<String> {
+    use std::fmt::Write;
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut url = String::with_capacity(host.len() + path.len() + 16);
+    url.push_str(if tls { "https://" } else { "http://" });
+    let ipv6 = host.contains(':');
+    if ipv6 {
+        url.push('[');
+    }
+    url.push_str(host);
+    if ipv6 {
+        url.push(']');
+    }
+    if port != if tls { 443 } else { 80 } {
+        write!(url, ":{port}").ok()?;
+    }
+    url.push_str(path);
+    Some(url)
+}
+
+/// A routing decision and the next hop must agree on these singleton fields.
+pub(super) fn ambiguous_headers(headers: &HeaderMap) -> bool {
+    ["host", "user-agent", "proxy-authorization"]
+        .iter()
+        .any(|name| headers.get_all(name).nth(1).is_some())
+}
+
+pub(super) fn http_context<'a>(
+    method: &'a str,
+    url: Option<&'a str>,
+    headers: &'a HeaderMap,
+) -> crate::engine::routing::HttpContext<'a> {
+    crate::engine::routing::HttpContext {
+        method,
+        url,
+        user_agent: headers.get("user-agent").and_then(|v| v.to_str().ok()),
+    }
+}
+
 #[cfg(feature = "tls-mitm")]
 pub(crate) fn is_hop_by_hop(name: &str) -> bool {
     HOP_BY_HOP.contains(&name)

@@ -95,6 +95,20 @@ pub(crate) struct Datagram {
     len: usize,
 }
 
+impl Datagram {
+    /// Drain a connected nonblocking socket without returning this buffer to
+    /// the shared pool between packets. A shorter packet must clear the old tail.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn refill(&mut self, socket: &UdpSocket) -> io::Result<()> {
+        let len = socket.recv(&mut self.bytes)?;
+        if len < self.len {
+            self.bytes[len..self.len].fill(0);
+        }
+        self.len = len;
+        Ok(())
+    }
+}
+
 impl Deref for Datagram {
     type Target = [u8];
 
@@ -200,6 +214,31 @@ mod tests {
             );
         }
         assert_eq!(payload_limit("::ffff:192.0.2.1".parse().unwrap()), 65_507);
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn one_buffer_drains_a_burst_including_empty_datagrams() {
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let a = UdpSocket::bind(bind).unwrap();
+        let b = UdpSocket::bind(bind).unwrap();
+        a.connect(b.local_addr().unwrap()).unwrap();
+        b.connect(a.local_addr().unwrap()).unwrap();
+        b.set_nonblocking(true).unwrap();
+        for data in [b"first".as_slice(), b"x", b"", b"last"] {
+            send(&a, data).unwrap();
+        }
+        let mut packet = recv(&b, Duration::from_secs(2)).unwrap();
+        assert_eq!(&*packet, b"first");
+        for data in [b"x".as_slice(), b"", b"last"] {
+            packet.refill(&b).unwrap();
+            assert_eq!(&*packet, data);
+            assert!(packet.bytes[data.len()..5].iter().all(|&b| b == 0));
+        }
+        assert_eq!(
+            packet.refill(&b).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

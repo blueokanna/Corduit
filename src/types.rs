@@ -22,6 +22,8 @@ pub struct CorduitConfig {
     pub rules: Vec<RuleConfig>,
     #[njson(default, alias = "sub-rules", with = "crate::common::json_map")]
     pub sub_rules: std::collections::HashMap<String, Vec<RuleConfig>>,
+    #[njson(default, alias = "wasm-scripts", with = "crate::common::json_map")]
+    pub wasm_scripts: std::collections::HashMap<String, String>,
 }
 
 /// General configuration for FFI
@@ -791,6 +793,15 @@ pub struct DnsStatsDto {
     pub configured: bool,
     pub primary: Option<ResolverStatsDto>,
     pub fallback: Option<ResolverStatsDto>,
+    pub live_groups: Vec<DnsPolicyStatsDto>,
+}
+
+/// Numeric IDs avoid exposing the profile's domains, provider names or upstream URLs.
+#[derive(Debug, Clone, NsonSerialize)]
+pub struct DnsPolicyStatsDto {
+    pub role: String,
+    pub group: usize,
+    pub stats: ResolverStatsDto,
 }
 
 #[derive(Debug, Clone, NsonSerialize)]

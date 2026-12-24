@@ -8,6 +8,10 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[[example]]
+name = "route"
+crate-type = ["cdylib"]
+
 [dependencies]
 nextjson = { version = "0.1.6", default-features = false }
 

@@ -3,11 +3,13 @@ use super::{Config, Mode, RuleConfig, RuleType};
 use crate::engine::error::{Error, Result};
 use crate::engine::predicate as wasm;
 use crate::engine::ruleset::{
-    Transport as Network, compile_glob, compile_regex, parse_port_ranges,
+    Transport as Network, compile_glob, compile_literal_glob, compile_regex,
+    compile_regex_with_case, parse_port_ranges,
 };
 use ipnet::IpNet;
 use regex::Regex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 /// Nesting limit for `and` / `or` / `not` rules. A cycle is impossible in a
@@ -36,7 +38,7 @@ pub(in crate::engine) enum Matcher {
     Text,
     Regex(Box<Regex>),
     Glob(Box<regex::bytes::Regex>),
-    Wasm(Box<wasm::Program>),
+    Wasm(Arc<wasm::Program>),
     Ip(IpNet),
     Ports(Box<[(u16, u16)]>),
     Numbers(Box<[(u32, u32)]>),
@@ -114,6 +116,12 @@ pub(super) struct PredicateValidator {
 }
 
 impl PredicateValidator {
+    pub(super) fn new(config: &Config) -> Result<Self> {
+        Ok(Self {
+            budget: wasm::Budget::with_scripts(&config.wasm_scripts)?,
+        })
+    }
+
     pub(super) fn validate(&mut self, rule: &RuleConfig) -> Result<()> {
         compile_matcher(rule, 0, &mut self.budget).map(drop)
     }
@@ -215,13 +223,32 @@ fn compile_matcher(rule: &RuleConfig, depth: usize, budget: &mut wasm::Budget) -
         ));
     }
     let matcher = match rule_type {
+        RuleType::UrlRegex => {
+            Matcher::Regex(Box::new(compile_regex_with_case(&rule.payload, false)?))
+        }
+        RuleType::UserAgent => Matcher::Glob(Box::new(compile_literal_glob(&rule.payload)?)),
+        RuleType::HttpMethod => {
+            for method in rule.payload.split('/') {
+                if method.is_empty()
+                    || !method.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+                    })
+                {
+                    return Err(Error::config(
+                        "HTTP-METHOD expects slash-separated HTTP tokens",
+                    ));
+                }
+            }
+            Matcher::Text
+        }
         RuleType::DomainRegex | RuleType::ProcessNameRegex | RuleType::ProcessPathRegex => {
             Matcher::Regex(Box::new(compile_regex(&rule.payload)?))
         }
         RuleType::DomainWildcard
         | RuleType::ProcessNameWildcard
         | RuleType::ProcessPathWildcard => Matcher::Glob(Box::new(compile_glob(&rule.payload)?)),
-        RuleType::Wasm => Matcher::Wasm(Box::new(wasm::Program::compile(&rule.payload, budget)?)),
+        RuleType::Wasm => Matcher::Wasm(Arc::new(wasm::Program::compile(&rule.payload, budget)?)),
+        RuleType::Script => Matcher::Wasm(budget.script(&rule.payload)?),
         RuleType::IpCidr | RuleType::SrcIpCidr | RuleType::IpSuffix | RuleType::SrcIpSuffix => {
             Matcher::Ip(
                 rule.payload.trim().parse::<IpNet>().map_err(|e| {

@@ -108,7 +108,7 @@ fn http_and_mixed_route_get_and_connect_by_listener_and_socket_peer() {
         let profile = Config::import_yaml(&format!(
             "inbounds: [{{type: {kind}, tag: edge, listen: 127.0.0.1, port: {port}}}]\n\
              outbounds: [{{type: direct, tag: DIRECT}}, {{type: reject, tag: REJECT}}]\n\
-             rules:\n  - {{match: 'AND,((IN-NAME,edge),(IN-TYPE,HTTP),(IN-PORT,{port}),(SRC-IP-CIDR,127.0.0.1/32),(SRC-PORT,{get_port}/{connect_port}))', action: direct}}\n  - {{type: match, outbound: REJECT}}"
+             rules:\n  - {{match: 'AND,((IN-NAME,edge),(IN-TYPE,HTTP),(IN-PORT,{port}),(SRC-IP-CIDR,127.0.0.1/32),(SRC-PORT,{get_port}/{connect_port}),(USER-AGENT,\"Test?, Proxy*\"),(OR,((AND,((HTTP-METHOD,GET/HEAD),(URL-REGEX,^http://{target}/path$))),(AND,((HTTP-METHOD,CONNECT),(NOT,((URL-REGEX,.*))))))))', action: direct}}\n  - {{type: match, outbound: REJECT}}"
         )).unwrap();
         let proxy = Corduit::from_profile(profile).unwrap();
         drop(listen);
@@ -158,11 +158,15 @@ fn http_and_mixed_route_get_and_connect_by_listener_and_socket_peer() {
         for (mut stream, request) in [
             (
                 client(get),
-                format!("GET http://{target}/path HTTP/1.1\r\nHost: {target}\r\n\r\n"),
+                format!(
+                    "GET http://{target}/path HTTP/1.1\r\nHost: ignored.test\r\nUser-Agent: Test1, Proxy/2\r\n\r\n"
+                ),
             ),
             (
                 client(connect),
-                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\nhi"),
+                format!(
+                    "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: Test2, Proxy\r\n\r\nhi"
+                ),
             ),
         ] {
             stream.get_mut().write_all(request.as_bytes()).unwrap();
@@ -174,8 +178,31 @@ fn http_and_mixed_route_get_and_connect_by_listener_and_socket_peer() {
         server.join().unwrap();
 
         let mut stream = client(blocked);
-        write!(stream.get_mut(), "GET http://{target}/path HTTP/1.1\r\nHost: {target}\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n").unwrap();
+        write!(
+            stream.get_mut(),
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
+        )
+        .unwrap();
+        assert!(headers(&mut stream).starts_with("HTTP/1.1 403"));
+        let mut stream = client(bind_client().0);
+        write!(stream.get_mut(), "GET http://{target}/path HTTP/1.1\r\nHost: {target}\r\nUser-Agent: Test1, Proxy\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n").unwrap();
         assert!(headers(&mut stream).starts_with("HTTP/1.1 502"));
+        let hits = proxy.proxy_manager().router().rule_hits();
+        for request in [
+            "CONNECT /example.org:443 HTTP/1.1",
+            "GET http://example.org:0/a HTTP/1.1",
+            "GET https://example.org:8443/a HTTP/1.1",
+            "CONNECT example.org:443 HTTP/1.1\r\nhost: bad.test",
+            "GET / HTTP/1.1\r\nUser-Agent: one\r\nuser-agent: two",
+        ] {
+            let mut stream = client(bind_client().0);
+            write!(stream.get_mut(), "{request}\r\nHost: example.org\r\n\r\n").unwrap();
+            assert!(
+                headers(&mut stream).starts_with("HTTP/1.1 400"),
+                "{request}"
+            );
+        }
+        assert_eq!(proxy.proxy_manager().router().rule_hits(), hits);
         proxy.stop().unwrap();
     }
 }

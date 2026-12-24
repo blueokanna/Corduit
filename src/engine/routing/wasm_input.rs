@@ -1,6 +1,56 @@
-//! Encode connection metadata for the fixed WASM predicate ABI.
+//! Encode connection metadata only for the ABI requested by the predicate.
 use super::{MatchContext, Network};
 use std::net::IpAddr;
+
+/// No packet bodies, authentication headers or implicit DNS lookups.
+pub(super) fn json(ctx: &MatchContext<'_>) -> Option<String> {
+    const LIMIT: usize = 64 * 1024;
+    let method = ctx.http.map(|h| h.method);
+    let url = ctx.http.and_then(|h| h.url);
+    let user_agent = ctx.http.and_then(|h| h.user_agent);
+    // Embedders can supply strings larger than a parsed HTTP head. Bound the
+    // input before cloning and again after JSON escaping. Never truncate a field.
+    [
+        ctx.domain,
+        ctx.process_name,
+        ctx.process_path,
+        ctx.rematch_name,
+        ctx.inbound.name,
+        ctx.inbound.user,
+        ctx.inbound.inbound_type,
+        method,
+        url,
+        user_agent,
+    ]
+    .into_iter()
+    .flatten()
+    .try_fold(LIMIT, |left, value| left.checked_sub(value.len()))?;
+    let doc = nextjson::json!({
+        "version": 1,
+        "network": if ctx.network == Network::Tcp { "tcp" } else { "udp" },
+        "mode": ctx.mode.as_str(),
+        "domain": ctx.domain,
+        "dst_ip": ctx.dst_ip.map(|ip| ip.to_string()),
+        "src_ip": ctx.src_ip.map(|ip| ip.to_string()),
+        "dst_port": ctx.dst_port,
+        "src_port": ctx.src_port,
+        "inbound_name": ctx.inbound.name,
+        "inbound_type": ctx.inbound.inbound_type,
+        "inbound_user": ctx.inbound.user,
+        "inbound_port": ctx.inbound.port,
+        "process_name": ctx.process_name,
+        "process_path": ctx.process_path,
+        "rematch_name": ctx.rematch_name,
+        "uid": ctx.uid,
+        "dscp": ctx.dscp,
+        "method": method,
+        "url": url,
+        "user_agent": user_agent,
+    });
+    nextjson::to_string(&doc)
+        .ok()
+        .filter(|text| text.len() <= LIMIT)
+}
 
 pub(super) fn parameters(context: &MatchContext<'_>) -> [u32; 14] {
     let mut args = [0; 14];
@@ -48,6 +98,7 @@ fn ipv4_ipv6_and_absent_metadata_have_distinct_inputs() {
         process_name: None,
         process_path: None,
         inbound: Default::default(),
+        http: None,
     };
     assert_eq!(
         parameters(&ctx),
@@ -55,4 +106,18 @@ fn ipv4_ipv6_and_absent_metadata_have_distinct_inputs() {
             17, 53, 50984, 0, 6, 4, 0x20010db8, 0, 0, 1, 0xc0000201, 0, 0, 0
         ]
     );
+    let doc: nextjson::Value = nextjson::from_str(&json(&ctx).unwrap()).unwrap();
+    assert_eq!(doc["dst_ip"].as_str(), Some("2001:db8::1"));
+    assert_eq!(doc["network"].as_str(), Some("udp"));
+    assert!(doc["uid"].is_null());
+    let present = MatchContext {
+        uid: Some(0),
+        dscp: Some(0),
+        process_name: Some("test\"\nπ"),
+        ..ctx
+    };
+    let doc: nextjson::Value = nextjson::from_str(&json(&present).unwrap()).unwrap();
+    assert_eq!(doc["uid"].as_u64(), Some(0));
+    assert_eq!(doc["dscp"].as_u64(), Some(0));
+    assert_eq!(doc["process_name"].as_str(), present.process_name);
 }

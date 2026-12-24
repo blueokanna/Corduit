@@ -43,6 +43,10 @@ def build(host, runtime, target):
                 [env.get('CLANG', 'clang'), f'--print-file-name={name}'], text=True).strip())
         if not runtime.is_file():
             raise ValueError('Pass --runtime with the LLVM compiler-rt archive providing COFF coverage boundaries')
+        # COFF linkers can discard PC records separately from counters when
+        # selecting among duplicate COMDATs in these two large dependencies.
+        for package in ('courierust', 'recurse-x'):
+            command.extend(['--config', f'profile.dev.package.{package}.codegen-units=1'])
         command.extend(['--', f'-Clink-arg={runtime.resolve()}'])
     result = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, check=True)
     for line in result.stdout.splitlines():
@@ -59,6 +63,8 @@ def exercise(binary, work, runs, target, seed):
     corpus.mkdir(parents=True, exist_ok=True)
     if target == 'wasm_transform':
         limit = 4096
+        (corpus / 'http-json').write_bytes(b'Demo/1.0 "test"\n\x00@edge')
+        (corpus / 'http-url').write_bytes(b'https://[::1]/path?query=\xff')
         (corpus / 'module').write_bytes(bytes.fromhex(
             '0061736d01000000010c0260017f017f60027f7f017e03030200010503010001'
             '071e03066d656d6f7279020005616c6c6f630000097472616e73666f726d0001'
@@ -93,7 +99,8 @@ def exercise(binary, work, runs, target, seed):
             (corpus / name).write_bytes(bytes.fromhex(body))
     else:
         limit = 96
-        # Start with all eight predicate types and both values of the UDP flag.
+        # Exercise HTTP quoting, shared scripts and both live DNS selector types.
+        (corpus / 'http').write_bytes(bytes([48, 1, 187, 32, 0, 80, 36, 0, 42, 40, 0, 9, 44, 0, 1]))
         (corpus / 'routes').write_bytes(bytes([0, 0, 53, 5, 1, 187, 10, 0, 1, 79, 255, 255,
                                               81, 0, 128, 22, 0, 63, 27, 0, 0, 28, 1, 0]))
         for strategy in range(8):

@@ -240,6 +240,32 @@ impl UdpSession for DirectUdpSession {
 }
 
 impl DirectUdpSession {
+    fn receive_burst(&self) -> std::io::Result<()> {
+        let packet = datagram::recv(&self.socket, DIRECT_UDP_POLL)?;
+        let deliver = |packet: &[u8]| {
+            let sink = self.sink.upgrade()?;
+            *self.last_active.lock() = Instant::now();
+            sink.deliver_direct(&self.target, packet);
+            Some(())
+        };
+        if deliver(&packet).is_none() {
+            return Ok(());
+        }
+        #[cfg(any(unix, windows))]
+        {
+            // Yield the pooled buffer after at most 16 replies. Report errors
+            // from the nonblocking reads through the same path as the first.
+            let mut packet = packet;
+            for _ in 1..16 {
+                packet.refill(&self.socket)?;
+                if deliver(&packet).is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn try_send(&self, data: &[u8]) -> Result<bool> {
         if !self.sink.active() {
             return Err(Error::network("DIRECT UDP association closed"));
@@ -257,14 +283,9 @@ impl DirectUdpSession {
 
 fn pump_direct_udp_replies(session: Arc<DirectUdpSession>) {
     while session.sink.active() {
-        match datagram::recv(&session.socket, DIRECT_UDP_POLL) {
-            Ok(packet) => {
-                let Some(sink) = session.sink.upgrade() else {
-                    break;
-                };
-                *session.last_active.lock() = Instant::now();
-                sink.deliver_direct(&session.target, &packet);
-            }
+        match session.receive_burst() {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if matches!(
                     e.kind(),

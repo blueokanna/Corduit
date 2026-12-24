@@ -24,6 +24,159 @@ fn answer(request: &Message) -> Message {
 }
 
 #[test]
+fn live_policy_is_deterministic_pinned_for_both_families_and_fails_closed() {
+    use crate::common::domain::DomainSelector;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let capture = UdpSocket::bind("127.0.0.1:0").unwrap();
+    capture.set_nonblocking(true).unwrap();
+    let route = capture.local_addr().unwrap().to_string();
+    let engine = EngineResolver::from_settings(EngineDnsSettings {
+        nameservers: vec![route.clone()],
+        policy: [
+            ("geosite:one".to_owned(), vec![route.clone()]),
+            ("rule-set:z".to_owned(), vec![route.clone()]),
+            (
+                "rule-set:a".to_owned(),
+                vec!["invalid..server:0".to_owned()],
+            ),
+            ("fixed.test".to_owned(), vec![route]),
+        ]
+        .into(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(engine.resolve("live.test", 443).is_err());
+    assert!(engine.client_resolver().is_none());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    engine.bind_policy(Arc::new(move |selector, domain| {
+        assert_eq!(selector, DomainSelector::RuleSet("a"));
+        assert_eq!(domain, "live.test");
+        observed.fetch_add(1, Ordering::Relaxed);
+        Some(true)
+    }));
+    assert!(engine.uses_policy("fixed.test"));
+    assert!(engine.resolve("live.test", 443).is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let request = Message::query(
+        123,
+        Name::from_ascii("live.test").unwrap(),
+        RrType::TXT,
+        true,
+    );
+    assert_eq!(engine.answer_record(&request).flags.rcode, Rcode::SERVFAIL);
+    assert_eq!(
+        engine
+            .client_policy()
+            .unwrap()
+            .answer(&request, Ipv4Addr::LOCALHOST.into())
+            .flags
+            .rcode,
+        Rcode::SERVFAIL
+    );
+    assert_eq!(
+        capture.recv(&mut [0; 512]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn live_listener_checks_client_quota_before_dynamic_selection() {
+    use recurse_x::policy::RateLimiter;
+    let engine = EngineResolver::from_settings(EngineDnsSettings {
+        policy: [("rule-set:local".into(), vec!["127.0.0.1:53".into()])].into(),
+        ..Default::default()
+    })
+    .unwrap();
+    engine.bind_policy(Arc::new(|_, _| {
+        panic!("invalid or rate-limited query reached the index")
+    }));
+    let client = engine.client_policy().unwrap();
+    *client.primary.shared().client_limiter.lock() = RateLimiter::new(1.0, 0.0, 4);
+    let ip = Ipv4Addr::LOCALHOST.into();
+    let mut query = Message::query(1, Name::from_ascii("localhost").unwrap(), RrType::A, true);
+    assert_eq!(client.answer(&query, ip).flags.rcode, Rcode::NOERROR);
+    query.questions[0].qname = Name::from_ascii("live.test").unwrap();
+    assert_eq!(client.answer(&query, ip).flags.rcode, Rcode::REFUSED);
+    query.flags.qr = true;
+    assert_eq!(client.answer(&query, ip).flags.rcode, Rcode::FORMERR);
+}
+
+#[test]
+fn live_refresh_does_not_join_a_previous_groups_inflight_lookup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let bind = || {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        socket
+    };
+    let old = bind();
+    let new = bind();
+    let fallback = bind();
+    let engine = EngineResolver::from_settings(EngineDnsSettings {
+        nameservers: vec![new.local_addr().unwrap().to_string()],
+        policy: [(
+            "rule-set:local".into(),
+            vec![old.local_addr().unwrap().to_string()],
+        )]
+        .into(),
+        fallback: vec![fallback.local_addr().unwrap().to_string()],
+        fallback_domain: vec!["pinned.test".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let member = Arc::new(AtomicBool::new(true));
+    let current = member.clone();
+    engine.bind_policy(Arc::new(move |_, name| {
+        Some(name == "pinned.test" || current.load(Ordering::Acquire))
+    }));
+    let receive = |socket: &UdpSocket, last| {
+        let mut buf = [0; 4096];
+        let (n, peer) = socket.recv_from(&mut buf).unwrap();
+        let request = Message::parse(&buf[..n]).unwrap();
+        let mut reply = answer(&request);
+        let mut record = address(request.question().unwrap().qname.clone());
+        // Explicit fallback rejects documentation ranges on the default route.
+        // Only the answer needs to be public. Both servers stay on loopback.
+        record.rdata = RData::A(Ipv4Addr::new(1, 1, 1, last));
+        reply.answers.push(record);
+        (reply.to_bytes().unwrap(), peer)
+    };
+    let lookup = || engine.resolve_ips("switch.test", false).unwrap();
+    assert_eq!(engine.live_policy_stats().count(), 0);
+    assert!(engine.stats().is_none());
+    let expected = |last| [IpAddr::from([1, 1, 1, last])];
+    std::thread::scope(|scope| {
+        let first = scope.spawn(lookup);
+        let (reply, peer) = receive(&old, 1);
+        member.store(false, Ordering::Release);
+        let second = scope.spawn(lookup);
+        let (next, to) = receive(&new, 2);
+        new.send_to(&next, to).unwrap();
+        assert_eq!(second.join().unwrap(), expected(2));
+        old.send_to(&reply, peer).unwrap();
+        assert_eq!(first.join().unwrap(), expected(1));
+        assert_eq!(lookup(), expected(2));
+        member.store(true, Ordering::Release);
+        assert_eq!(lookup(), expected(1));
+        let pinned = scope.spawn(|| engine.resolve_ips("pinned.test", false).unwrap());
+        let (reply, peer) = receive(&old, 3);
+        old.send_to(&reply, peer).unwrap();
+        assert_eq!(pinned.join().unwrap(), expected(3));
+    });
+    let (_, id, stats) = engine.live_policy_stats().next().unwrap();
+    assert_eq!((id, stats.queries, stats.cache_hits), (2, 3, 1));
+    assert_eq!(engine.stats().unwrap().0.queries, 2);
+    fallback.set_nonblocking(true).unwrap();
+    assert_eq!(
+        fallback.recv(&mut [0; 512]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn dual_stack_policy_sends_both_questions_before_waiting_and_reuses_the_answers() {
     let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
     upstream

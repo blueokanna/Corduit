@@ -23,12 +23,13 @@ Run from the Corduit repository root with the standard Cargo target directory.
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release
+cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release --example route
 RUST_MIN_STACK=16777216 cargo test --locked --all-features --test profile_policy -- --ignored --test-threads=1
 ```
 
 In PowerShell, set `$env:RUST_MIN_STACK = '16777216'` before running the test command.
 
-The artifact is `scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm`. Build it from reviewed source before running the ignored tests. They load it through the production ABI and check groups, chains, DNS policy, providers and the final route. The default runtime test verifies all 512 endpoints and their order. A separate `apply_trusted` test checks the module's own limit of 10,000 endpoints and rejection of 10,001. The default execution budget can stop a large transform earlier. To verify local rule files, set `CORDUIT_POLICY_MRS_DIR` to the directory containing `geoip/` and `geosite/`. Tests never fetch rules from the network.
+The artifact is `scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm`. Build it from reviewed source before running the ignored tests. They load it through the production ABI and check groups, chains, DNS policy, providers and the final route. The default runtime test verifies all 512 endpoints and their order. A separate `TrustedProfileScript` test checks the module's own limit of 10,000 endpoints and rejection of 10,001. The default execution budget can stop a large transform earlier. To verify local rule files, set `CORDUIT_POLICY_MRS_DIR` to the directory containing `geoip/` and `geosite/`. Tests never fetch rules from the network.
 
 The [policy file](../scripts/profile-policy/policy.json) is part of the compiled module. Rebuild after changes. The module reads the `proxies` list and builds a new profile with a loopback listener. It normalizes labels, drops informational entries, rejects conflicting normalized names, and only creates populated regional, cost and residential groups. Identical duplicates collapse into one entry. `custom-proxies` adds local nodes. `exclude-groups` takes category names. Treat a module containing private node credentials as a secret.
 
@@ -42,7 +43,7 @@ The [policy file](../scripts/profile-policy/policy.json) is part of the compiled
 | `block-foreign-quic` | With remote rules enabled, add a UDP port 443 rejection rule using the CN domain and IP sets. Other protocols using UDP 443 are affected too. |
 | `import-node-dns` | Off by default. Expands subscription hosts and grouped DNS selectors only for retained server names. Local endpoint hosts and DNS selectors take precedence. Literal upstreams can retain a qualified TLS identity. |
 
-This Rust policy adapts the reference script to Corduit. It adds Fake-IP exclusions for domain providers present in the generated profile. Imported endpoint DNS uses domain patterns. Selecting DNS upstreams by a rule-set or GeoSite key remains unsupported. The module generates a loopback profile from local policy settings. [Reference script](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js)
+This Rust policy adapts the reference script to Corduit. It adds Fake-IP exclusions for domain providers present in the generated profile. Imported endpoint DNS uses domain patterns. The engine also accepts `rule-set:` and `geosite:` in both nameserver policy maps. [Reference script](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js)
 
 Imported DNS uses the reference script's label semantics. `+.example` includes the apex and descendants. `.example` includes descendants. Each `*` in `node.*.example` or `*.edge.test` replaces one label. The module emits only exact names for retained nodes and preserves the operator's existing Corduit endpoint matches.
 
@@ -50,9 +51,9 @@ Imported DNS uses the reference script's label semantics. `+.example` includes t
 
 | Property | Profile transformation | Routing condition |
 | --- | --- | --- |
-| Invocation | Explicit host call before activation | An ordered `WASM,<hex>,<outbound>` rule is evaluated |
-| Input | JSON object encoded as UTF-8 | 14 `i32` values in the order below |
-| Result | Validated profile JSON | `matches` returns `i32`, zero for a miss |
+| Invocation | Explicit host call before activation | `WASM,<hex>,<outbound>` or `SCRIPT,<name>,<outbound>` |
+| Input | UTF-8 JSON | 14 `i32` values or UTF-8 JSON up to 64 KiB |
+| Result | Validated profile JSON | `matches` or `matches_json` returns `i32`, zero for a miss |
 | Default budget | 4 MiB module, 64 MiB linear memory, 100,000,000 fuel plus 4,096 per input JSON byte, capped at 600,000,000 | 64 modules totaling 4 MiB across the main table and all subrules, 4 MiB per instance, 250,000 shared fuel per decision |
 | Failure | `ScriptError`, no activation | Invalid modules prevent installation. A runtime trap rejects the connection, including inside `NOT` |
 
@@ -66,6 +67,8 @@ One `funcref` table supports active, passive and declarative element segments, `
 
 Use `ProfileScript::apply_trusted` only for reviewed code controlled by the operator. The callback receives `engine::script::Linker` and `Store`. `Linker::define` binds a typed function with caller-owned state, a temporary memory borrow and scalar bit patterns. `Store::set_limits` can bound memory, table elements and fuel. Without it, the default execution and module byte limits are disabled. Decoder limits and profile validation still apply. Use a worker process with OS resource limits if you need to terminate runaway code. A subscription cannot opt into this path.
 
+For repeated trusted transforms, call `engine::script::TrustedProfileScript::compile(&bytes)` once. Share the result across workers and call `apply` or `apply_metered` with the source, host state and a configuration callback each time. The host grants imports and sets any limits separately for each call. Guest memory, globals and tables start fresh.
+
 `apply_metered` and `apply_trusted_metered` return the validated profile and a `ScriptUsage` record. Fuel includes instance setup, the start function, `alloc` and `transform`. Linear memory reports the guest's final byte length. These counters exclude host memory, host calls and profile validation.
 
 Add `--nocapture` to the policy test command to display the fuel and memory measurements. The 0.4.9 interpreter produced the following results on Windows x64 using synthetic SOCKS5 nodes and policy SHA-256 `c0ed6370ffad212e5479b4f1693e27bb417c286910044def1bedee69256529f0`. [Test source](../tests/profile_policy.rs)
@@ -78,6 +81,16 @@ Add `--nocapture` to the policy test command to display the fuel and memory meas
 The larger fixture exceeds the default 600,000,000 fuel ceiling. Node counts alone cannot predict whether a different subscription fits. Keep downloaded modules on the bounded path.
 
 `matches` receives protocol number (TCP 6, UDP 17), destination port, source port, listener port, destination family, source family, four destination words and four source words. Families are 4 and 6. Each address uses network byte order. IPv4 occupies the first word. Missing values are zero. Predicate evaluation never requests DNS. Short integer-only modules can use a statically bounded evaluator. Other predicates run in a fresh interpreter instance with no imports.
+
+Define reusable predicates in `wasm-scripts` as a map of case-sensitive names to hexadecimal binaries. Each definition counts once, even when referenced by multiple rules. Unused definitions are validated. Each inline `WASM` counts separately. A valid `matches` export takes precedence.
+
+The [Rust example](../scripts/profile-policy/examples/route.rs) reads JSON with NextJson. It matches GET or HEAD under `https://example.org/assets/` from a `Demo/` user agent. After building the example, the following command prints the hexadecimal value for `wasm-scripts.asset`. Quote it in YAML and reference it with `SCRIPT,asset,DIRECT`.
+
+```sh
+python -c "from pathlib import Path; print(Path('scripts/profile-policy/target/wasm32-unknown-unknown/release/examples/route.wasm').read_bytes().hex())"
+```
+
+For text input, export `memory`, `alloc(i32) -> i32` and `matches_json(i32, i32) -> i32`. The engine allocates and writes one JSON object, then passes the offset and byte count. Each input byte costs one fuel unit. Oversized documents reject the route. Version 1 includes `version`, `network`, `mode`, `domain`, `dst_ip`, `src_ip`, `dst_port`, `src_port`, `inbound_name`, `inbound_type`, `inbound_user`, `inbound_port`, `process_name`, `process_path`, `rematch_name`, `uid`, `dscp`, `method`, `url` and `user_agent`. Missing fields are `null`. Review predicates before use because URLs can include sensitive query parameters.
 
 ## WebDAV concurrency
 

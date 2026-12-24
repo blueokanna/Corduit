@@ -142,6 +142,242 @@ fn profile(port: u16, dns: SocketAddr, concurrent: bool) -> corduit::engine::Con
 }
 
 #[test]
+fn live_providers_switch_dial_and_listener_caches_without_restarting() {
+    use corduit::common::socket::DnsRole;
+    use corduit::engine::Config;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("domains.txt");
+    std::fs::write(&path, "+.shared.test\n").unwrap();
+    let path_json = nextjson::to_string(&path.to_string_lossy().as_ref()).unwrap();
+    let (general, a) = nameserver(Ipv4Addr::new(192, 0, 2, 1));
+    let (private, b) = nameserver(Ipv4Addr::new(192, 0, 2, 2));
+    let (node, c) = nameserver(Ipv4Addr::new(192, 0, 2, 3));
+    let inbound = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = inbound.local_addr().unwrap().port();
+    let source = format!(
+        r#"{{"mixed-port":{port},"rule-providers":{{"work":{{"type":"file","behavior":"domain","format":"text","path":{path_json}}}}},
+        "geosite-providers":{{"local":"work"}},
+        "dns":{{"enable":true,"listen":"127.0.0.1:0","nameserver":["{general}"],
+            "nameserver-policy":{{"geosite:local,other.test":"{private}"}},
+            "direct-nameserver":["{general}"],"direct-nameserver-follow-policy":true,
+            "proxy-server-nameserver-policy":{{"rule-set:work":"{node}"}}}},"rules":["MATCH,DIRECT"]}}"#
+    );
+    let profile = Config::import_json(&source).unwrap();
+    assert!(
+        profile
+            .config
+            .dns
+            .nameserver_policy
+            .contains_key("rule-set:work,other.test")
+    );
+    let mut engine = corduit::Corduit::from_profile(profile).unwrap();
+    assert!(engine.dns_listener_addr().is_none());
+    drop(inbound);
+    engine.start().unwrap();
+    let listen = engine.dns_listener_addr().unwrap();
+    assert_ne!(listen.port(), 0);
+    let dial = engine.dial_context();
+    let check = |expected: [u8; 3]| {
+        for (role, last) in [DnsRole::General, DnsRole::Direct, DnsRole::ProxyServer]
+            .into_iter()
+            .zip(expected)
+        {
+            let ips = dial
+                .clone()
+                .for_role(role)
+                .resolve_host_all("SHARED.test.", TIMEOUT)
+                .unwrap();
+            assert_eq!(ips, [Ipv4Addr::new(192, 0, 2, last)]);
+        }
+    };
+    let packet = Message::query(
+        42,
+        Name::from_ascii("shared.test").unwrap(),
+        RrType::A,
+        true,
+    )
+    .to_bytes()
+    .unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut stream = TcpStream::connect_timeout(&listen, TIMEOUT).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut query = |last| {
+        let mut buf = [0; 4096];
+        client.send_to(&packet, listen).unwrap();
+        let n = client.recv(&mut buf).unwrap();
+        let udp = Message::parse(&buf[..n]).unwrap();
+        stream
+            .write_all(&(packet.len() as u16).to_be_bytes())
+            .unwrap();
+        stream.write_all(&packet).unwrap();
+        let mut len = [0; 2];
+        stream.read_exact(&mut len).unwrap();
+        let bytes = &mut buf[..usize::from(u16::from_be_bytes(len))];
+        stream.read_exact(bytes).unwrap();
+        for answer in [udp, Message::parse(bytes).unwrap()] {
+            assert_eq!(answer.id, 42);
+            assert_eq!(
+                answer.answers[0].rdata,
+                RData::A(Ipv4Addr::new(192, 0, 2, last))
+            );
+        }
+    };
+    let groups = |engine: &corduit::Corduit| {
+        engine
+            .dns_resolver()
+            .unwrap()
+            .live_policy_stats()
+            .map(|(role, id, stats)| (role, id, stats.queries))
+            .collect::<Vec<_>>()
+    };
+    assert!(groups(&engine).is_empty());
+    check([2, 2, 3]);
+    query(2);
+    // DIRECT follows the ordinary policy, both families count, and neither
+    // the UDP nor the TCP listener shares the engine's counters.
+    assert_eq!(
+        groups(&engine),
+        [(DnsRole::General, 2, 4), (DnsRole::ProxyServer, 2, 2)]
+    );
+    let router = engine.proxy_manager().router();
+    std::fs::write(&path, "other.test\n").unwrap();
+    router
+        .rule_provider_manager()
+        .reload_provider("work")
+        .unwrap();
+    check([1, 1, 1]);
+    query(1);
+    std::fs::write(&path, "+.shared.test\n").unwrap();
+    router
+        .rule_provider_manager()
+        .reload_provider("work")
+        .unwrap();
+    check([2, 2, 3]);
+    query(2);
+    // A failed refresh must preserve the last good index.
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        router
+            .rule_provider_manager()
+            .reload_provider("work")
+            .is_err()
+    );
+    query(2);
+    std::fs::write(&path, "+.shared.test\n").unwrap();
+    // Leave an incomplete length prefix open when the listener is replaced.
+    stream.write_all(&[0]).unwrap();
+    let mut invalid = Config::import_json(&source).unwrap();
+    invalid.rule_providers.clear();
+    assert!(engine.reload_profile(invalid).is_err());
+    assert_eq!(engine.dns_listener_addr(), Some(listen));
+    check([2, 2, 3]);
+    let override_rule = source.replace(
+        "\"geosite:local,other.test\"",
+        &format!("\"shared.test\":\"{general}\",\"geosite:local,other.test\""),
+    );
+    engine
+        .reload_profile(Config::import_json(&override_rule).unwrap())
+        .unwrap();
+    check([1, 1, 3]);
+    assert_eq!(groups(&engine), [(DnsRole::ProxyServer, 2, 2)]);
+    match stream.read(&mut [0]) {
+        Ok(0) => (),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("retired DNS listener kept a partial frame open: {other:?}"),
+    }
+    let replacement = engine.dns_listener_addr().unwrap();
+    client.send_to(&packet, replacement).unwrap();
+    let mut bytes = [0; 512];
+    let n = client.recv(&mut bytes).unwrap();
+    assert_eq!(
+        Message::parse(&bytes[..n]).unwrap().answers[0].rdata,
+        RData::A(Ipv4Addr::new(192, 0, 2, 1))
+    );
+    engine.stop().unwrap();
+    assert!(engine.dns_listener_addr().is_none());
+    for server in [a, b, c] {
+        server.finish();
+    }
+}
+
+#[test]
+fn staged_subscriptions_use_the_candidate_domain_provider() {
+    use corduit::engine::Config;
+    let temp = tempfile::tempdir().unwrap();
+    let domains = temp.path().join("feed.txt");
+    std::fs::write(&domains, "shared.test\n").unwrap();
+    let feed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = feed.local_addr().unwrap().port();
+    feed.set_nonblocking(true).unwrap();
+    let (upstream, server) = nameserver(Ipv4Addr::LOCALHOST);
+    let untouched = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let source = format!(
+        r#"mixed-port: 7890
+rule-providers:
+  sites: {{type: file, path: '{}', behavior: domain, format: text}}
+dns:
+  nameserver: ['{}']
+  nameserver-policy: {{'rule-set:sites': '{upstream}'}}
+proxy-providers:
+  feed: {{type: http, url: 'https://shared.test:{port}/nodes', health-check: {{enable: false}}}}
+proxy-groups: [{{name: pool, type: select, use: [feed]}}]
+rules: ['MATCH,pool']"#,
+        domains.display(),
+        untouched.local_addr().unwrap()
+    );
+    let mut profile = Config::import_yaml(&source).unwrap();
+    // The loopback fixture uses plain HTTP only after validating the HTTPS profile.
+    profile.proxy_providers[0].url = Some(format!("http://shared.test:{port}/nodes"));
+    let worker = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        for name in ["first", "second"] {
+            let mut stream = loop {
+                match feed.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("subscription connection failed: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut headers = BufReader::new(&stream).lines().map(Result::unwrap);
+            assert_eq!(headers.next().unwrap(), "GET /nodes HTTP/1.1");
+            assert!(headers.any(|line| line.is_empty()));
+            let body =
+                format!("proxies: [{{name: {name}, type: socks5, server: '::1', port: 1080}}]");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let mut engine = corduit::Corduit::from_profile(profile.clone()).unwrap();
+    let manager = engine.proxy_manager();
+    assert!(manager.outbound_manager().get_proxy("first").is_some());
+    engine.reload_profile(profile).unwrap();
+    assert!(manager.outbound_manager().get_proxy("second").is_some());
+    worker.join().unwrap();
+    server.finish();
+    untouched.set_nonblocking(true).unwrap();
+    assert_eq!(
+        untouched.recv(&mut [0; 512]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn per_role_upstreams_isolate_same_name_and_respect_policy_precedence() {
     use corduit::common::socket::DnsRole;
     use corduit::engine::Config;
@@ -365,6 +601,11 @@ fn embedded_engines_keep_distinct_dns_and_live_connections_across_reload_and_sto
     a.start().unwrap();
     drop(b_port);
     b.start().unwrap();
+    let first = a.dns_listener_addr().unwrap();
+    let second = b.dns_listener_addr().unwrap();
+    assert_ne!(first.port(), 0);
+    assert_ne!(second.port(), 0);
+    assert_ne!(first, second);
     let a_dial = a.dial_context();
     let b_dial = b.dial_context();
     assert!(a_dial.tcp_concurrent());

@@ -1,8 +1,7 @@
 //! Select one route for an address lookup and keep it across both families.
 
-use super::{AddressAnswer, EngineResolver, Plan, query, retryable_dns_error};
+use super::{AddressAnswer, EngineResolver, Plan, Selection, query, retryable_dns_error};
 use crate::common::socket::dispatch_lookup;
-use recurse_x::routing::Route;
 use recurse_x::{Name, Resolver, RrType};
 use std::io;
 use std::net::IpAddr;
@@ -27,10 +26,20 @@ enum AddressFilter {
 
 impl EngineResolver {
     pub(super) fn routed_query(&self, name: Name) -> io::Result<RoutedQuery> {
+        let selection = self.select(&name)?;
+        self.selected_query(name, selection)
+    }
+
+    pub(super) fn selected_query(
+        &self,
+        name: Name,
+        selection: Selection,
+    ) -> io::Result<RoutedQuery> {
         let (primary, separate) = self.live().ok_or_else(|| self.no_resolver(&name))?;
         let dns = &primary.config().dns;
-        if dns.policy.route(&name) != Route::Default {
-            return Ok(RoutedQuery::direct(name, primary));
+        if selection != Selection::Default {
+            let resolver = self.dispatch.resolver(selection, &primary)?;
+            return Ok(RoutedQuery::direct(name, resolver));
         }
         let (resolver, filter) =
             if !self.plan.fallback.is_empty() && dns.fallback.forces_fallback(&name) {

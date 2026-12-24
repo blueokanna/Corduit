@@ -6,6 +6,7 @@ use corduit::engine::{Config, ImportedConfig};
 use std::fmt::Write;
 
 fn compare(expected: &ImportedConfig, actual: &ImportedConfig) {
+    assert_eq!(expected.config.wasm_scripts, actual.config.wasm_scripts);
     assert_eq!(
         expected.config.outbounds.len(),
         actual.config.outbounds.len()
@@ -102,7 +103,7 @@ fn exercise(input: &[u8]) {
         } else {
             "pool"
         };
-        let predicate = match (flags >> 2) & 7 {
+        let predicate = match (flags >> 2) & 15 {
             0 => format!("DOMAIN-SUFFIX,d{port}.example"),
             1 => format!("AND,((NETWORK,tcp),(DST-PORT,{port}))"),
             2 => format!("PROCESS-NAME-REGEX,^app{port}[0-9]{{1,2}}$"),
@@ -110,7 +111,13 @@ fn exercise(input: &[u8]) {
             4 => format!("IP-SUFFIX,2001:db8::{id:x}/{}", port % 129),
             5 => format!("OR,((UID,{port}),(DSCP,{}))", port % 64),
             6 => format!("DOMAIN-WILDCARD,*.d{port}.?xample"),
-            _ => format!("SRC-IP-ASN,{port}"),
+            7 => format!("SRC-IP-ASN,{port}"),
+            8 => format!(r#"URL-REGEX,"^https://d{port}\.example/(a|b),x""#),
+            9 => format!(r#"USER-AGENT,"App{port}, (*?""#),
+            10 => "HTTP-METHOD,GET/POST".into(),
+            11 => "NOT,((SCRIPT,secure))".into(),
+            12 => "AND,((SCRIPT,secure),(USER-AGENT,Client*))".into(),
+            _ => format!("IP-CIDR,192.0.2.{id}/32"),
         };
         let suffix = if predicate.starts_with("IP-") {
             match flags >> 6 {
@@ -174,10 +181,16 @@ fn exercise(input: &[u8]) {
             ),
         )
     };
+    let selector = if providers.is_empty() {
+        "geosite:private"
+    } else {
+        "rule-set:private"
+    };
     let source = format!(
         "{nodes}{chain_nodes}  - {{name: reroute, type: rematch, {destination}}}\n\
          proxy-groups:\n  - {{name: pool, type: {strategy}, proxies: [{}], disable-udp: {disabled}, icon: {icon}}}\n\
-         {chain_group}dns:\n  direct-nameserver: ['127.0.0.1:5301']\n  direct-nameserver-follow-policy: {follow}\n  proxy-server-hosts: {{'s0.example': '2001:db8::7'}}\n  proxy-server-nameserver-policy: {{'+.example': '127.0.0.1:5302'}}\n  fake-ip-filter: [{filter}]\n\
+         {chain_group}wasm-scripts: {{secure: '0061736d01000000011301600e7f7f7f7f7f7f7f7f7f7f7f7f7f7f017f03020100070b01076d61746368657300000a0a010800200141bb03460b'}}\n\
+         dns:\n  nameserver-policy: {{'{selector},+.local.test': '127.0.0.1:5303'}}\n  direct-nameserver: ['127.0.0.1:5301']\n  direct-nameserver-follow-policy: {follow}\n  proxy-server-hosts: {{'s0.example': '2001:db8::7'}}\n  proxy-server-nameserver-policy: {{'+.example': '127.0.0.1:5302'}}\n  fake-ip-filter: [{filter}]\n\
          {providers}sub-rules:\n  children:\n{rules}    - 'MATCH,pool'\nrules:\n  - 'REMATCH-NAME,checked,pool'\n  - 'SUB-RULE,(NETWORK,tcp),children'\n  - 'MATCH,reroute'\n",
         names.join(", ")
     );

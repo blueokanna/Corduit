@@ -193,8 +193,8 @@ impl ImportedConfig {
             .iter()
             .map(|p| (p.name.as_str(), p.behavior))
             .collect();
-        validator::ConfigValidator::validate_fake_ip_providers(&config.dns, &sets)?;
-        let mut predicates = rule_compiler::PredicateValidator::default();
+        validator::ConfigValidator::validate_dns_providers(&config.dns, &sets)?;
+        let mut predicates = rule_compiler::PredicateValidator::new(config)?;
         for (i, rule) in config.rules.iter().enumerate() {
             rules::validate(
                 rule,
@@ -283,12 +283,33 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
     } else {
         Map::new()
     };
-    for selector in &mut dns.fake_ip_filter {
-        if let Ok(Some(crate::tun_config::FakeIpRule::GeoSite(category))) =
-            crate::tun_config::FakeIpRule::parse(selector)
+    let resolve_alias = |selector: &str| {
+        use crate::common::domain::DomainSelector;
+        if let Ok(Some(DomainSelector::GeoSite(category))) = DomainSelector::parse(selector)
             && let Some(provider) = aliases.get(category).and_then(Value::as_str)
         {
-            *selector = format!("rule-set:{provider}");
+            return format!("rule-set:{provider}");
+        }
+        selector.to_owned()
+    };
+    if !aliases.is_empty() {
+        for selector in &mut dns.fake_ip_filter {
+            *selector = resolve_alias(selector);
+        }
+        for policy in [
+            &mut dns.nameserver_policy,
+            &mut dns.proxy_server_nameserver_policy,
+        ] {
+            for (key, servers) in std::mem::take(policy) {
+                let key = key
+                    .split(',')
+                    .map(resolve_alias)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if policy.insert(key, servers).is_some() {
+                    return Err(invalid("dns", "duplicate nameserver policy alias"));
+                }
+            }
         }
     }
     let parse_table = |values: Vec<Value>, label: &str| {
@@ -308,6 +329,13 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
             .collect::<Result<Vec<_>>>()
     };
     let rules = parse_table(array(&mut root, "rules")?, "rules")?;
+    rename(&mut root, "wasm-scripts", "wasm_scripts", "$")?;
+    let mut wasm_scripts = HashMap::new();
+    if let Some(value) = root.remove("wasm_scripts") {
+        for (name, value) in object(value, "wasm-scripts")? {
+            wasm_scripts.insert(name, decode(value, "wasm-scripts")?);
+        }
+    }
     rename(&mut root, "sub-rules", "sub_rules", "$")?;
     let mut sub_rules = HashMap::new();
     if let Some(value) = root.remove("sub_rules") {
@@ -330,6 +358,7 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
             outbounds,
             rules,
             sub_rules,
+            wasm_scripts,
         },
         proxy_providers,
         rule_providers,

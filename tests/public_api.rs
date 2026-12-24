@@ -429,6 +429,7 @@ fn verify_toml_rpc_lifecycle() {
     }
     let snapshot = stats();
     assert_eq!(snapshot["configured"].as_bool(), Some(true));
+    assert!(snapshot["live_groups"].as_array().unwrap().is_empty());
     assert!(snapshot["primary"].is_null() && snapshot["fallback"].is_null());
     let engine = corduit::dns::engine_resolver::resolver().unwrap();
     assert_eq!(

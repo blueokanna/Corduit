@@ -106,13 +106,13 @@ rules: ["MATCH,DIRECT"]
 
 `native` 返回真实地址，`hijack` 遵循 `dns.enhanced-mode`，`auto` 默认处理 UDP 53 的 A 和 AAAA 查询，`disabled` 将 DNS 交给普通路由。显式设置的拦截选择器会替换默认值。详见 [TUN 配置](wiki/Configuration.md#tun)。
 
-普通查询使用 `nameserver-policy`，代理节点使用 `proxy-server-nameserver-policy`。键 `'router.home.arpa, +.internal.example'` 将两个匹配条件分配给同一组上游。直连拨号可配置 `direct-nameserver`。[DNS 分流配置](wiki/Configuration.md#节点和直连分流)
+普通查询使用 `nameserver-policy`，代理节点使用 `proxy-server-nameserver-policy`。两者都支持域名模式、`rule-set:<域名规则提供器>` 和 `geosite:<类别>`，用逗号分隔的选择器共用同一组上游。直连拨号可配置 `direct-nameserver`。[DNS 分流配置](wiki/Configuration.md#节点和直连分流)
 
 TUN 使用 Fake-IP 时，`fake-ip-filter` 支持域名模式、`rule-set:<域名规则提供器>` 和 `geosite:<类别>`。每次查询使用当前规则数据，命中时返回真实 DNS 应答。[Fake-IP 过滤配置](wiki/Configuration.md#fake-ip-过滤)
 
 ### 配置工具
 
-- [WebAssembly](wiki/Profile-Workflows.zh-CN.md#webassembly-接口) 支持配置转换、路由条件及[授权 TLS 检查中的 HTTP 策略](wiki/Profile-Workflows.zh-CN.md#http-策略)。默认执行使用独立状态和有限预算，不开放宿主导入。Rust 应用可通过 `apply_trusted` 为已审查的配置转换模块注册宿主函数。
+- [WebAssembly](wiki/Profile-Workflows.zh-CN.md#webassembly-接口) 支持配置转换、路由条件及[授权 TLS 检查中的 HTTP 策略](wiki/Profile-Workflows.zh-CN.md#http-策略)。默认执行使用独立状态和有限预算，不开放宿主导入。Rust 应用可通过 `apply_trusted` 为已审查的配置转换模块注册宿主函数，也可通过 `TrustedProfileScript` 编译一次后重复调用。
 - [策略模块](scripts/profile-policy/) 根据节点列表生成地区分组、服务分流、DNS 和 MRS 提供器声明。策略在编译时嵌入，启用前应核查远端来源。
 - [WebDAV](wiki/Profile-Workflows.zh-CN.md#webdav-版本控制) 读写单个 HTTPS 资源。创建使用 `If-None-Match: *`，更新要求同一资源的强 ETag。下载完成后由宿主决定是否启用。
 

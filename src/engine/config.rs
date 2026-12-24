@@ -74,6 +74,9 @@ pub struct Config {
     /// target and a single guard in its child list.
     #[njson(default, alias = "sub-rules", with = "crate::common::json_map")]
     pub sub_rules: HashMap<String, Vec<RuleConfig>>,
+    /// Named hexadecimal WebAssembly predicates shared by all routing tables.
+    #[njson(default, alias = "wasm-scripts", with = "crate::common::json_map")]
+    pub wasm_scripts: HashMap<String, String>,
 }
 
 impl Config {
@@ -98,6 +101,7 @@ impl Config {
             outbounds,
             rules,
             sub_rules: HashMap::new(),
+            wasm_scripts: HashMap::new(),
         };
         config.validate()?;
         Ok(config)
@@ -372,6 +376,14 @@ pub struct DnsConfig {
 }
 
 impl DnsConfig {
+    pub(in crate::engine) fn policy_selectors(&self) -> impl Iterator<Item = &str> {
+        self.nameserver_policy
+            .keys()
+            .chain(self.proxy_server_nameserver_policy.keys())
+            .flat_map(|key| key.split(','))
+            .map(str::trim)
+    }
+
     /// The resolver's view of this section.
     ///
     /// Built here rather than in the resolver so the dependency runs one way:
@@ -884,8 +896,12 @@ pub enum RuleType {
     DomainKeyword,
     DomainRegex,
     DomainWildcard,
+    UrlRegex,
+    UserAgent,
+    HttpMethod,
     /// An inline, bounded WebAssembly predicate over connection metadata.
     Wasm,
+    Script,
     Geoip,
     SrcGeoip,
     IpCidr,
@@ -934,7 +950,11 @@ impl_config_enum!(RuleType {
     DomainKeyword => "domain-keyword" | "domain_keyword",
     DomainRegex => "domain-regex" | "domain_regex",
     DomainWildcard => "domain-wildcard" | "domain_wildcard",
+    UrlRegex => "url-regex" | "url_regex",
+    UserAgent => "user-agent" | "user_agent",
+    HttpMethod => "http-method" | "http_method",
     Wasm => "wasm",
+    Script => "script",
     Geoip => "geoip",
     SrcGeoip => "src-geoip" | "src_geoip",
     IpCidr => "ip-cidr" | "ip_cidr" | "ip-cidr6" | "ip_cidr6",

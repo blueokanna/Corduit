@@ -118,7 +118,7 @@ pub struct Corduit {
     traffic_stats: std::sync::Arc<TrafficStatsManager>,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     start_time: std::sync::Arc<std::sync::RwLock<Option<Instant>>>,
-    dns_listener: parking_lot::Mutex<Option<crate::dns::DnsServer>>,
+    dns_listener: parking_lot::Mutex<Option<crate::dns::server::ManagedServer>>,
     network: InstanceNetwork,
     network_lease: parking_lot::Mutex<Option<NetworkLease>>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -155,7 +155,14 @@ impl Corduit {
     }
 
     pub(crate) fn apply_network_settings(&self) {
-        *self.network_lease.lock() = Some(self.network.activate(&self.config));
+        *self.network_lease.lock() = Some(self.activate_network());
+    }
+
+    fn activate_network(&self) -> NetworkLease {
+        self.network.activate(
+            &self.config,
+            self.proxy_manager.router().dns_lookup(&self.config, None),
+        )
     }
 
     /// Capture this engine's current resolver, including a cold resolver.
@@ -274,19 +281,27 @@ impl Corduit {
             );
         }
 
-        let started = crate::dns::engine_resolver::client_resolver(dns.resolver_settings())
+        let started = self
+            .dns_resolver()
+            .ok_or_else(|| std::io::Error::other("no DNS resolver configured"))
             .and_then(|resolver| {
-                crate::dns::DnsServer::start_managed(
-                    resolver,
+                crate::dns::server::ManagedServer::start(
+                    &resolver,
                     listen,
                     self.config.general.allow_lan,
                 )
-                .map_err(|error| error.to_string())
             });
         match started {
             Ok(server) => *self.dns_listener.lock() = Some(server),
             Err(error) => tracing::warn!("DNS listener could not start on {listen}: {error}"),
         }
+    }
+
+    /// Actual UDP and TCP address of the running DNS listener. A profile using
+    /// port zero can receive a different port after each successful reload.
+    /// Returns `None` when disabled, stopped or unable to bind.
+    pub fn dns_listener_addr(&self) -> Option<std::net::SocketAddr> {
+        self.dns_listener.lock().as_ref()?.addr()
     }
 
     /// Stop the listener, if one is running.
@@ -304,7 +319,7 @@ impl Corduit {
             return Ok(());
         }
         self.proxy_manager.start(|| {
-            registration.get_or_insert_with(|| self.network.activate(&self.config));
+            registration.get_or_insert_with(|| self.activate_network());
         })?;
 
         // Start the client-facing DNS listener, if `dns.enable` asked for one

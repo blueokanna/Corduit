@@ -362,6 +362,7 @@ trait ManagedService: OutboundProxy {
 #[derive(Default)]
 struct RegistryState {
     configs: Vec<ProxyProviderConfig>,
+    policy: Option<crate::dns::engine_resolver::PolicyLookup>,
     // The lifecycle list is ordered as static nodes, provider nodes, groups.
     static_count: usize,
     published: ProviderSnapshot,
@@ -475,6 +476,11 @@ pub trait OutboundProxy: Send + Sync {
     /// Only an unwrapped DIRECT leaf may bypass the blocking protocol relay.
     fn as_direct(&self) -> Option<&DirectOutbound> {
         None
+    }
+
+    /// A terminal refusal needs no relay, dial or upstream handshake.
+    fn is_reject(&self) -> bool {
+        false
     }
 
     /// Expose nested policies for a single bounded capability walk.
@@ -808,31 +814,28 @@ impl OutboundManager {
         config: Arc<ParkingRwLock<Config>>,
         provider_configs: Vec<ProxyProviderConfig>,
     ) -> Result<Self> {
-        Self::build(
-            config,
-            provider_configs,
-            global_tracker(),
-            DialContext::process_default(),
-            false,
-        )
+        Self::for_profile(config, provider_configs, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_isolated(
         config: Arc<ParkingRwLock<Config>>,
         provider_configs: Vec<ProxyProviderConfig>,
         tracker: Arc<ConnectionTracker>,
         dial: DialContext,
     ) -> Result<Self> {
-        Self::build(config, provider_configs, tracker, dial, true)
+        Self::for_profile(config, provider_configs, Some((tracker, dial)), None)
     }
 
-    fn build(
+    pub(super) fn for_profile(
         config: Arc<ParkingRwLock<Config>>,
         provider_configs: Vec<ProxyProviderConfig>,
-        tracker: Arc<ConnectionTracker>,
-        dial: DialContext,
-        isolated: bool,
+        local: Option<(Arc<ConnectionTracker>, DialContext)>,
+        policy: Option<crate::dns::engine_resolver::PolicyLookup>,
     ) -> Result<Self> {
+        let isolated = local.is_some();
+        let (tracker, dial) =
+            local.unwrap_or_else(|| (global_tracker(), DialContext::process_default()));
         let manager = Self {
             config,
             proxy_providers: Arc::new(ProxyProviderManager::new_isolated(
@@ -851,7 +854,7 @@ impl OutboundManager {
             proxy_list: Default::default(),
             registry_state: Default::default(),
         };
-        let built = manager.build_outbounds(&manager.config.read(), provider_configs)?;
+        let built = manager.build_outbounds(&manager.config.read(), provider_configs, policy)?;
         manager.install_outbounds(built, || {})?;
         Ok(manager)
     }
@@ -877,6 +880,7 @@ impl OutboundManager {
         &self,
         config: &Config,
         provider_configs: Vec<ProxyProviderConfig>,
+        policy: Option<crate::dns::engine_resolver::PolicyLookup>,
     ) -> Result<BuiltOutbounds> {
         validate_chains(&config.outbounds)?;
         let provider_manager =
@@ -886,6 +890,7 @@ impl OutboundManager {
         let mut outbounds = HashMap::new();
         let mut bindings = RegistryState {
             configs: provider_configs.clone(),
+            policy,
             ..Default::default()
         };
 
@@ -913,7 +918,8 @@ impl OutboundManager {
         let client = super::provider_updater::ProviderClient::staged(
             &config.dns,
             config.general.tcp_concurrent,
-        );
+        )
+        .with_policy(bindings.policy.clone());
         if !provider_configs.is_empty() {
             let namespace = ProviderNamespace::for_config(config)?;
             for (index, provider) in provider_configs.into_iter().enumerate() {
@@ -1128,12 +1134,16 @@ impl OutboundManager {
     /// Rebuild the proxy pool from the current configuration. Removed
     /// outbounds are dropped; the registry is replaced atomically.
     pub fn reload(&self) -> Result<()> {
-        let providers = if self.isolated {
-            self.installed_provider_configs()
-        } else {
-            runtime_proxy_providers()
+        let (providers, policy) = {
+            let state = self.registry_state.lock();
+            let providers = if self.isolated {
+                state.configs.clone()
+            } else {
+                runtime_proxy_providers()
+            };
+            (providers, state.policy.clone())
         };
-        let built = self.build_outbounds(&self.config.read(), providers)?;
+        let built = self.build_outbounds(&self.config.read(), providers, policy)?;
         self.install_outbounds(built, || {})?;
         tracing::info!(
             "OutboundManager reloaded {} proxies",

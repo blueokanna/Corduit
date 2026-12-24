@@ -19,7 +19,7 @@ rules:
 
 自 0.4.8 起，`WASM,<模块十六进制>,<出站>` 可直接用于规则表，也可作为 `AND`、`OR`、`NOT` 或结构化动作的条件。原生 JSON 的规则类型为 `wasm`，`payload` 是完整 WebAssembly v1 二进制模块的十六进制编码。模块只判断当前连接是否匹配。出站、优先级和后续处理由规则表决定。
 
-模块必须导出 `matches`。参数为 14 个 `i32`，返回一个 `i32`，零表示未命中，非零表示命中。参数索引从 0 开始。
+模块可导出 `matches` 或 `matches_json`，两者同时存在时优先使用符合签名的 `matches`。返回值为 `i32`，零表示未命中，非零表示命中。`matches` 接受 14 个 `i32`，参数索引从 0 开始。
 
 | 索引 | 值 |
 | --- | --- |
@@ -39,7 +39,19 @@ rules:
 
 短整数条件可走固定栈解释器。其他模块由[内核 wasm32 解释器](Profile-Workflows.zh-CN.md#webassembly-接口)校验和执行。每次调用都创建独立实例，路由条件没有宿主导入。
 
-主表与全部子表合计最多包含 64 个条件模块，二进制总量不超过 4 MiB。相同模块写入多条规则时分别计数。一次路由判定共用 250,000 单位执行预算。单个通用实例限一块 4 MiB 线性内存、一张最多 4,096 项的表。短整数条件有独立的静态指令上限，每次执行也会按指令表长度扣减共享预算。模块校验失败会阻止加载新表。运行时陷阱和预算耗尽直接拒绝连接，即使条件位于 `NOT` 内部也一样。
+`wasm-scripts` 用名称关联十六进制模块。`SCRIPT,名称,出站` 可以在主表、子表和逻辑条件中复用同一份编译结果。脚本名区分大小写。未引用的定义也会校验。JavaScript 源码需要移植到 Wasm。
+
+```yaml
+wasm-scripts:
+  secure: '0061736d01000000011301600e7f7f7f7f7f7f7f7f7f7f7f7f7f7f017f03020100070b01076d61746368657300000a0a010800200141bb03460b'
+rules:
+  - 'AND,((SCRIPT,secure),(NETWORK,tcp)),DIRECT'
+  - MATCH,REJECT
+```
+
+文本接口须导出 `memory`、`alloc(i32) -> i32` 和 `matches_json(i32, i32) -> i32`。宿主申请内存并写入 UTF-8 JSON，再传入偏移量和字节数。对象包含 `version`（当前为 1）、`network`、`mode`、`domain`、`dst_ip`、`src_ip`、`dst_port`、`src_port`、`inbound_name`、`inbound_type`、`inbound_user`、`inbound_port`、`process_name`、`process_path`、`rematch_name`、`uid`、`dscp`、`method`、`url` 和 `user_agent`。缺失值为 `null`。URL 可含敏感查询参数，请审核脚本来源。文档上限为 64 KiB，每个输入字节扣除一单位预算，超限拒绝连接。
+
+主表和全部子表合计最多 64 个模块、4 MiB 二进制。每条内联 `WASM` 单独计数，每个命名定义只计一次。一次路由判定共用 250,000 单位执行预算。单个通用实例限一块 4 MiB 线性内存、一张最多 4,096 项的表。模块校验失败会阻止加载新表。运行时陷阱和预算耗尽直接拒绝连接，即使条件位于 `NOT` 内部也一样。
 
 导入时需要调整节点、策略组或 DNS 的应用，可使用[配置转换接口](Profile-Workflows.zh-CN.md)。它与逐连接路由条件使用不同的导出函数。
 
@@ -103,6 +115,10 @@ rules:
 | `geosite` | 分类名，如 `netflix`、`category-ads-all` | 域名属于该 geosite 分类即命中（Geo 数据库，见 2.3 节）。与 `rule-set` **不是同一个命名空间** |
 | `process-path` | 进程全路径 | 全路径（大小写不敏感）精确相等；`process-name` 只认文件名，这个是钉死可执行文件本身 |
 | `network` | `tcp` / `udp` | 连接使用的传输层 |
+| `http-method` | HTTP 方法，用 `/` 分隔 | 逐个精确比较，如 `GET/HEAD` |
+| `url-regex` | 正则表达式 | 匹配可见的完整 URL，默认区分大小写 |
+| `user-agent` | 通配符模式 | 匹配整个可见字段，区分大小写 |
+| `script` | `wasm-scripts` 中的名称 | 调用已编译的命名 WebAssembly 条件 |
 | `wasm` | 模块十六进制 | [WebAssembly 路由条件](#webassembly-路由条件)返回非零值时命中 |
 | `in-port` | 入站监听端口 | 端口语法同 `src-port` |
 | `in-type` | 如 `HTTP/SOCKS`、`TUN` | 按 `/` 分隔可选类型，`SOCKS` 可匹配 `SOCKS5` |
@@ -121,7 +137,17 @@ Clash 端口条件可写 `53`、`80-90` 或 `53/80-90/443`。`IN-USER` 也可用
 
 HTTP 转发和 CONNECT 都使用配置中的入站标签与套接字对端地址。混合监听的 HTTP 分支沿用混合监听的标签，协议为 `HTTP`。`SRC-IP-CIDR` 与 `SRC-PORT` 根据内核获得的对端信息判定。
 
-导入 Concord 配置时，`URL-REGEX`、`USER-AGENT` 和命名 `SCRIPT` 仍会触发未知规则错误。Corduit 的自定义路由条件使用 `WASM`，输入为下文列出的连接元数据。[Concord v0.1.0+3 规则定义](https://github.com/concord-net/concord/blob/v0.1.0%2B3/crates/config/src/rule.rs)
+`URL-REGEX` 匹配实际目标的完整 URL，保留路径和查询串，省略默认端口，IPv6 地址加方括号。默认区分大小写，可用 `(?i)` 忽略大小写。`USER-AGENT` 对整个字段做区分大小写的通配匹配，`*` 匹配任意数量的字节，`?` 匹配一个字节。表达式含逗号时使用双引号。`HTTP-METHOD` 支持以 `/` 分隔的精确方法名。
+
+普通 HTTP、混合监听的 HTTP 分支和已解密的 HTTPS 逐请求匹配。HTTPS 使用请求策略改写后的路径和请求头。普通 CONNECT 仅能匹配外层方法和 User-Agent。缺失的字段不会命中对应条件。
+
+访问 HTTPS 请使用 CONNECT。明文代理收到绝对形式的 `https://` 请求目标时返回 400，避免明文转发。重复的 `Host`、`User-Agent` 和 `Proxy-Authorization` 也会在路由前被拒绝。
+
+```yaml
+rules:
+  - 'AND,((HTTP-METHOD,GET/HEAD),(URL-REGEX,"^https?://example\.org/(a|b),x"),(USER-AGENT,Demo*)),REJECT'
+  - MATCH,DIRECT
+```
 
 ```yaml
 sub-rules:

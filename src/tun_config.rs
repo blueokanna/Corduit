@@ -58,31 +58,6 @@ impl FakeIpConfig {
 
 pub(crate) const DEFAULT_DNS_PORT: u16 = 53;
 
-/// An external domain matcher referenced by a fake-IP filter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum FakeIpRule<'a> {
-    RuleSet(&'a str),
-    GeoSite(&'a str),
-}
-
-impl<'a> FakeIpRule<'a> {
-    pub(crate) fn parse(entry: &'a str) -> Result<Option<Self>, &'static str> {
-        let Some((kind, name)) = entry.trim().split_once(':') else {
-            return Ok(None);
-        };
-        let name = name.trim();
-        let rule = match kind {
-            "rule-set" => Self::RuleSet(name),
-            "geosite" => Self::GeoSite(name),
-            _ => return Ok(None),
-        };
-        if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
-            return Err("invalid rule-set or geosite name");
-        }
-        Ok(Some(rule))
-    }
-}
-
 pub(crate) type FakeIpMatcher = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
