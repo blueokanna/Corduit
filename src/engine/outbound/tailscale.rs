@@ -15,7 +15,12 @@ use super::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::common::cancel::CancellationToken;
 use crate::common::driver_wake::transient;
 use crate::common::stream::BoxStream;
-use crate::engine::config::{OutboundConfig, OutboundType};
+use crate::engine::config::OutboundConfig;
+#[cfg(test)]
+use crate::engine::config::OutboundType;
+use crate::engine::config::mesh_options::tailscale::{
+    ControlOptions, TailscaleOptions, port_mappings,
+};
 use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
 use crate::protocol::tailscale::control::{self, ControlConnection, ControlEndpoint};
@@ -49,88 +54,6 @@ const MAX_PENDING_PACKETS: usize = 64;
 const MAX_PENDING_BYTES: usize = 256 * 1024;
 const MAX_INCOMING_PACKETS: usize = 64;
 const MAX_INCOMING_BYTES: usize = 256 * 1024;
-const MAX_CA_BYTES: u64 = 4 << 20;
-
-fn option<'a>(config: &'a OutboundConfig, names: &[&str]) -> Option<&'a str> {
-    names
-        .iter()
-        .find_map(|name| config.options.get(*name))
-        .and_then(Value::as_str)
-}
-
-fn option_string(config: &OutboundConfig, names: &[&str]) -> Option<String> {
-    option(config, names).map(str::to_string)
-}
-
-fn option_bool(config: &OutboundConfig, names: &[&str]) -> bool {
-    names
-        .iter()
-        .find_map(|name| config.options.get(*name))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-fn option_u64(config: &OutboundConfig, names: &[&str]) -> Option<u64> {
-    names
-        .iter()
-        .find_map(|name| config.options.get(*name))
-        .and_then(Value::as_u64)
-        .or_else(|| option(config, names).and_then(|value| value.trim().parse::<u64>().ok()))
-}
-
-fn read_roots(config: &OutboundConfig) -> Result<Vec<Vec<u8>>> {
-    let Some(value) = option(
-        config,
-        &[
-            "ca-cert",
-            "ca",
-            "server-ca",
-            "server-cert",
-            "root-ca",
-            "control-ca",
-            "ca-certificate",
-        ],
-    ) else {
-        return Ok(Vec::new());
-    };
-    if value.len() > MAX_CA_BYTES as usize {
-        return Err(Error::config("Tailscale ca-cert value is too large"));
-    }
-    if value.contains("-----BEGIN") {
-        return courierust::courierust_tls::x509::parse_pem_certificates(value)
-            .map_err(|e| Error::config(format!("Tailscale ca-cert: {e}")));
-    }
-    let metadata = std::fs::metadata(value)
-        .map_err(|e| Error::config(format!("Tailscale ca-cert '{value}': {e}")))?;
-    if metadata.len() > MAX_CA_BYTES {
-        return Err(Error::config("Tailscale ca-cert file is too large"));
-    }
-    let bytes = std::fs::read(value)
-        .map_err(|e| Error::config(format!("Tailscale ca-cert '{value}': {e}")))?;
-    if bytes.starts_with(b"-----BEGIN") {
-        let text = String::from_utf8(bytes)
-            .map_err(|_| Error::config("Tailscale ca-cert is not UTF-8 PEM"))?;
-        courierust::courierust_tls::x509::parse_pem_certificates(&text)
-            .map_err(|e| Error::config(format!("Tailscale ca-cert: {e}")))
-    } else {
-        Ok(vec![bytes])
-    }
-}
-
-fn parse_host_port(value: &str) -> Option<(String, u16)> {
-    let value = value.trim();
-    if let Some(rest) = value.strip_prefix('[') {
-        let (host, suffix) = rest.split_once(']')?;
-        let port = suffix.strip_prefix(':')?.parse::<u16>().ok()?;
-        return (port != 0 && !host.is_empty()).then(|| (host.to_string(), port));
-    }
-    let (host, port) = value.rsplit_once(':')?;
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return None;
-    }
-    let port = port.parse::<u16>().ok()?;
-    (port != 0).then(|| (host.to_string(), port))
-}
 
 fn remaining(deadline: Instant) -> Result<Duration> {
     deadline
@@ -154,123 +77,26 @@ enum Mode {
 impl TailscaleOutbound {
     /// Check the opt-in service list without creating a node or reading key files.
     pub fn validate_mesh_options(config: &OutboundConfig) -> Result<()> {
-        mesh::services(config).map(drop)
+        port_mappings(config).map(drop)
     }
 
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        crate::engine::config::validate_node_options(&config, &config.tag)?;
-        let services = mesh::services(&config)?;
-        let peer_text = option(
-            &config,
-            &[
-                "peer-public-key",
-                "peerPublicKey",
-                "public-key",
-                "static-peer",
-            ],
-        );
-        let has_control = option(
-            &config,
-            &[
-                "control-url",
-                "controlUrl",
-                "control-server",
-                "server-url",
-                "serverUrl",
-                "login-server",
-            ],
-        )
-        .is_some()
-            || option(
-                &config,
-                &[
-                    "auth-key",
-                    "authKey",
-                    "authkey",
-                    "preauth-key",
-                    "preAuthKey",
-                ],
-            )
-            .is_some();
-        let peer_key = peer_text.and_then(|text| key::parse_public_key(text).ok());
-        if !has_control && let Some(peer_key) = peer_key {
-            return Self::static_mode(config, peer_key);
-        }
-        if !has_control
-            && config.server.as_deref().is_none_or(|s| s.trim().is_empty())
-            && option(&config, &["control-url", "controlUrl", "login-server"]).is_none()
-        {
-            return Err(Error::config(
-                "Tailscale requires auth-key/control-url (official control plane or Headscale) or a static WireGuard peer (peer-public-key/private-key/server/port)",
-            ));
-        }
-        if peer_text.is_some() && peer_key.is_none() && !has_control {
-            return Err(Error::config("Invalid Tailscale peer-public-key"));
-        }
-        let control = ControlOutbound::new(config, services)?;
-        let server = Some((control.endpoint.host.clone(), control.endpoint.port));
-        let tag = control.tag.clone();
-        Ok(Self {
-            tag,
-            server,
-            mode: Mode::Control(Arc::new(control)),
-        })
-    }
-
-    fn static_mode(config: OutboundConfig, peer_key: [u8; 32]) -> Result<Self> {
-        let private_text = option(
-            &config,
-            &["private-key", "privateKey", "node-key", "nodeKey"],
-        )
-        .ok_or_else(|| Error::config("Tailscale static mode requires private-key"))?;
-        let private_key = key::parse_private_key(private_text)
-            .map_err(|_| Error::config("Invalid Tailscale static private key"))?;
-        let mut server = config
-            .server
-            .clone()
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control));
-        let mut port = config.port.filter(|p| *p != 0);
-        if server.is_none() || port.is_none() {
-            let endpoint = option(&config, &["endpoint", "static-peer"]).unwrap_or("");
-            let (host, endpoint_port) = parse_host_port(endpoint).ok_or_else(|| {
-                Error::config("Tailscale static mode requires server/port or endpoint")
-            })?;
-            server = Some(host);
-            port = Some(endpoint_port);
-        }
-        let mut options = HashMap::new();
-        let b64 = |bytes: &[u8; 32]| courierust::courierust_crypto::base64::encode(bytes);
-        options.insert("private-key".to_string(), Value::from(b64(&private_key)));
-        options.insert("public-key".to_string(), Value::from(b64(&peer_key)));
-        if let Some(psk) = option(
-            &config,
-            &["preshared-key", "presharedKey", "pre-shared-key"],
-        ) {
-            let psk = key::parse_private_key(psk)
-                .map_err(|_| Error::config("Invalid Tailscale preshared-key"))?;
-            options.insert("preshared-key".to_string(), Value::from(b64(&psk)));
-        }
-        options.insert(
-            "local-address".to_string(),
-            Value::from(
-                option(&config, &["local-address", "localAddress", "ip", "ipv6"])
-                    .unwrap_or("100.64.0.2"),
-            ),
-        );
-        if let Some(mtu) = option_u64(&config, &["mtu"]) {
-            options.insert("mtu".to_string(), Value::from(mtu));
-        }
-        let mut adapted = config.clone();
-        adapted.outbound_type = OutboundType::Wireguard;
-        adapted.server = server;
-        adapted.port = port;
-        adapted.options = options;
-        let inner = WireguardOutbound::new(adapted)?;
-        let server = inner.server_addr();
+        let (mode, server) = match TailscaleOptions::parse(&config)? {
+            TailscaleOptions::Static(adapted) => {
+                let inner = WireguardOutbound::new(adapted)?;
+                let server = inner.server_addr();
+                (Mode::Static(inner), server)
+            }
+            TailscaleOptions::Control(options) => {
+                let control = ControlOutbound::new(config.tag.clone(), *options)?;
+                let server = Some((control.endpoint.host.clone(), control.endpoint.port));
+                (Mode::Control(Arc::new(control)), server)
+            }
+        };
         Ok(Self {
             tag: config.tag,
             server,
-            mode: Mode::Static(inner),
+            mode,
         })
     }
 }
@@ -298,107 +124,25 @@ struct ControlOutbound {
 }
 
 impl ControlOutbound {
-    fn endpoint(config: &OutboundConfig) -> Result<ControlEndpoint> {
-        let raw_url = option(
-            config,
-            &[
-                "control-url",
-                "controlUrl",
-                "control-server",
-                "server-url",
-                "serverUrl",
-                "login-server",
-            ],
-        )
-        .map(str::to_string)
-        .or_else(|| {
-            config
-                .server
-                .as_ref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|server| {
-                    if server.contains("://") {
-                        server.clone()
-                    } else if let Some(port) = config.port.filter(|p| *p != 0) {
-                        format!("https://{server}:{port}")
-                    } else {
-                        format!("https://{server}")
-                    }
-                })
-        })
-        .unwrap_or_else(|| "https://controlplane.tailscale.com".to_string());
-        ControlEndpoint::parse(&raw_url)
-            .map_err(|e| Error::config(format!("Tailscale control URL: {e}")))
-    }
-
-    fn new(config: OutboundConfig, services: Vec<Service>) -> Result<Self> {
-        let endpoint = Self::endpoint(&config)?;
-        let auth_key = option_string(
-            &config,
-            &[
-                "auth-key",
-                "authKey",
-                "authkey",
-                "preauth-key",
-                "preAuthKey",
-            ],
-        )
-        .filter(|s| !s.is_empty() && !s.contains(char::is_control));
-        let hostname = option_string(&config, &["hostname"])
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-            .or_else(|| std::env::var("COMPUTERNAME").ok())
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .unwrap_or_else(|| "corduit".to_string());
-        if option(&config, &["local-address", "localAddress", "ip", "ipv6"]).is_some() {
-            return Err(Error::config(
-                "Tailscale control mode obtains its address from the control plane; \
-                 local-address is only valid in static WireGuard mode",
-            ));
-        }
+    fn new(tag: String, options: ControlOptions) -> Result<Self> {
+        let ControlOptions {
+            endpoint,
+            auth_key,
+            hostname,
+            state_file,
+            machine_key,
+            node_key,
+            disco_key,
+            server_key_override,
+            extra_roots,
+            advertise_exit_node,
+            mtu,
+            mappings,
+        } = options;
         let mut backend_log = [0u8; 16];
         getrandom::fill(&mut backend_log)
             .map_err(|_| Error::config("Tailscale randomness unavailable"))?;
         let backend_log_id = crate::crypto::codec::hex_encode(&backend_log);
-        let state_file = option_string(&config, &["state", "state-file", "stateFile"])
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-        let mut machine_key: Option<[u8; 32]> = None;
-        let mut node_key: Option<[u8; 32]> = None;
-        let mut disco_key: Option<[u8; 32]> = None;
-        if let Some(path) = &state_file
-            && path.exists()
-        {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| Error::config(format!("Tailscale state '{}': {e}", path.display())))?;
-            let value: Value = nextjson::from_str(&text)
-                .map_err(|e| Error::config(format!("Tailscale state JSON: {e}")))?;
-            let parse_field = |name: &str| -> Result<Option<[u8; 32]>> {
-                match value.get(name).and_then(Value::as_str) {
-                    Some(text) => key::parse_private_key(text).map(Some).map_err(|_| {
-                        Error::config(format!("Tailscale state field '{name}' invalid"))
-                    }),
-                    None => Ok(None),
-                }
-            };
-            machine_key = parse_field("machine_key")?;
-            node_key = parse_field("node_key")?;
-            disco_key = parse_field("disco_key")?;
-        }
-        if let Some(text) = option(&config, &["machine-key", "machineKey"]) {
-            machine_key = Some(
-                key::parse_private_key(text)
-                    .map_err(|_| Error::config("Invalid Tailscale machine-key"))?,
-            );
-        }
-        if let Some(text) = option(
-            &config,
-            &["node-key", "nodeKey", "private-key", "privateKey"],
-        ) {
-            node_key = Some(
-                key::parse_private_key(text)
-                    .map_err(|_| Error::config("Invalid Tailscale node-key"))?,
-            );
-        }
         let dirty = machine_key.is_none() || node_key.is_none() || disco_key.is_none();
         let generate = || -> Result<[u8; 32]> {
             key::generate_private_key()
@@ -417,28 +161,16 @@ impl ControlOutbound {
             None => generate()?,
         };
         let node_public = key::public_from_private(&node_private);
-        let server_key_override = option(
-            &config,
-            &[
-                "control-key",
-                "controlKey",
-                "server-public-key",
-                "serverPublicKey",
-            ],
-        )
-        .map(|text| {
-            key::parse_public_key(text).map_err(|_| Error::config("Invalid Tailscale control-key"))
-        })
-        .transpose()?;
-        let extra_roots = read_roots(&config)?;
-        let advertise_exit_node =
-            option_bool(&config, &["advertise-exit-node", "advertiseExitNode"]);
-        let mtu = option_u64(&config, &["mtu"]).unwrap_or(1280) as usize;
-        if !(576..=65472).contains(&mtu) {
-            return Err(Error::config("Invalid Tailscale MTU"));
-        }
+        let services = mappings
+            .into_iter()
+            .map(|mapping| Service {
+                protocol: mapping.protocol,
+                port: mapping.port,
+                target: mapping.target,
+            })
+            .collect();
         Ok(Self {
-            tag: config.tag,
+            tag,
             endpoint,
             auth_key,
             hostname,
@@ -454,7 +186,7 @@ impl ControlOutbound {
             state_file,
             state_dirty: Mutex::new(dirty),
             link: Mutex::new(None),
-            services: services.into(),
+            services,
             serving: Arc::new(AtomicBool::new(false)),
             supervisor: Mutex::new(None),
         })

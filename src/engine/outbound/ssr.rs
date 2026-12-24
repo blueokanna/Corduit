@@ -132,6 +132,8 @@ use crate::crypto::mac::Hmac;
 use crate::crypto::stream::{Cbc, Cfb128, ChaCha20, ChaCha20Legacy, Ctr, Rc4, Salsa20};
 use crate::crypto::util::ct_eq;
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::ssr_options::{MethodKind, SsrOptions};
+pub use crate::engine::config::ssr_options::{SsrConfig, SsrMethod, SsrObfs, SsrProtocol};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
 use courierust::courierust_tls::crypto::rng::fill_random;
@@ -175,112 +177,6 @@ fn address_header(target: &TargetAddr) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------------------
 // Cipher layer
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MethodKind {
-    None,
-    Rc4,
-    /// RC4 whose effective key is `MD5(key || iv)`; the IV is still sent.
-    Rc4Md5,
-    Cfb,
-    Ctr,
-    /// The original 64-bit-nonce ChaCha.
-    Chacha20,
-    /// RFC 8439 ChaCha.
-    Chacha20Ietf,
-    Salsa20,
-}
-
-/// An SSR method's shape: how long a key and an IV it needs, and what to build
-/// from them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SsrMethod {
-    key_len: usize,
-    iv_len: usize,
-    kind: MethodKind,
-}
-
-impl SsrMethod {
-    /// Parse a ShadowsocksR method name.
-    ///
-    /// The refusal branches come before the catch-all so a user whose profile
-    /// names something we cannot carry gets the *reason*, not "unknown method".
-    pub fn parse(name: &str) -> Result<Self> {
-        let lower = name.trim().to_ascii_lowercase();
-        let (key_len, iv_len, kind) = match lower.as_str() {
-            "none" | "plain" => (0, 0, MethodKind::None),
-            "rc4" => (16, 0, MethodKind::Rc4),
-            "rc4-md5" => (16, 16, MethodKind::Rc4Md5),
-            "aes-128-cfb" => (16, 16, MethodKind::Cfb),
-            "aes-192-cfb" => (24, 16, MethodKind::Cfb),
-            "aes-256-cfb" => (32, 16, MethodKind::Cfb),
-            "aes-128-ctr" => (16, 16, MethodKind::Ctr),
-            "aes-192-ctr" => (24, 16, MethodKind::Ctr),
-            "aes-256-ctr" => (32, 16, MethodKind::Ctr),
-            "chacha20" => (32, 8, MethodKind::Chacha20),
-            "chacha20-ietf" => (32, 12, MethodKind::Chacha20Ietf),
-            "salsa20" => (32, 8, MethodKind::Salsa20),
-            "table" => {
-                return Err(Error::config(
-                    "SSR method `table` is an 8-bit substitution table with no key and no IV; \
-                     it is not encryption and is not implemented",
-                ));
-            }
-            other if other.ends_with("-gcm") || other.ends_with("-poly1305") => {
-                return Err(Error::config(format!(
-                    "SSR method `{other}` is an AEAD method; use the `shadowsocks` outbound, \
-                     which implements the AEAD framing, rather than the SSR plugin path"
-                )));
-            }
-            other
-                if [
-                    "bf-",
-                    "camellia-",
-                    "cast5-",
-                    "des-",
-                    "idea-",
-                    "rc2-",
-                    "seed-",
-                    "aes-128-cfb8",
-                    "aes-192-cfb8",
-                    "aes-256-cfb8",
-                    "aes-128-ofb",
-                    "aes-192-ofb",
-                    "aes-256-ofb",
-                ]
-                .iter()
-                .any(|family| other.starts_with(family)) =>
-            {
-                return Err(Error::config(format!(
-                    "SSR method `{other}` needs a block cipher this build does not carry \
-                     (Blowfish / Camellia / CAST5 / DES / IDEA / RC2 / SEED); the aes-*, \
-                     chacha20* and salsa20 families are available"
-                )));
-            }
-            other => {
-                return Err(Error::config(format!(
-                    "Unknown SSR method `{other}`; supported: none, rc4, rc4-md5, \
-                     aes-{{128,192,256}}-{{cfb,ctr}}, chacha20, chacha20-ietf, salsa20"
-                )));
-            }
-        };
-        Ok(Self {
-            key_len,
-            iv_len,
-            kind,
-        })
-    }
-
-    /// Key length in bytes.
-    pub fn key_len(self) -> usize {
-        self.key_len
-    }
-
-    /// IV length in bytes (0 for `rc4` and `none`, which send none).
-    pub fn iv_len(self) -> usize {
-        self.iv_len
-    }
-}
 
 /// `EVP_BytesToKey`: OpenSSL's MD5 chain, shared by Shadowsocks and SSR.
 ///
@@ -350,6 +246,12 @@ impl SsrCipher {
 struct SsrCrypto {
     method: SsrMethod,
     key: Vec<u8>,
+}
+
+impl Drop for SsrCrypto {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.key);
+    }
 }
 
 impl SsrCrypto {
@@ -470,51 +372,12 @@ fn hmac_truncated<H: Digest>(key: &[u8], data: &[u8], out_len: usize) -> Vec<u8>
     out[..out_len].to_vec()
 }
 
-/// Which protocol plugin is in use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SsrProtocol {
-    /// Plain Shadowsocks framing: address header, then raw bytes.
-    Origin,
-    /// `auth_sha1_v4`.
-    AuthSha1V4,
-    /// `auth_aes128_md5` / `auth_aes128_sha1` (`sha1 = true`).
-    AuthAes128 { sha1: bool },
-}
-
 impl SsrProtocol {
-    /// Parse the plugin name.
-    pub fn parse(name: &str) -> Result<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "" | "origin" => Ok(Self::Origin),
-            "auth_sha1_v4" | "auth_sha1_v4_compatible" => Ok(Self::AuthSha1V4),
-            "auth_aes128_md5" => Ok(Self::AuthAes128 { sha1: false }),
-            "auth_aes128_sha1" => Ok(Self::AuthAes128 { sha1: true }),
-            other @ ("auth_chain_a" | "auth_chain_b" | "auth_chain_c" | "auth_chain_d"
-            | "auth_chain_e" | "auth_chain_f") => Err(Error::config(format!(
-                "SSR protocol `{other}` is not implemented: its per-frame padding length is \
-                 derived from a state the receiver recomputes (a seeded xorshift table), so a \
-                 wrong table shifts every byte after the handshake instead of failing loudly; \
-                 `auth_aes128_sha1` and `auth_aes128_md5` are the supported equivalents"
-            ))),
-            other => Err(Error::config(format!(
-                "Unknown SSR protocol `{other}`; supported: origin, auth_sha1_v4, \
-                 auth_aes128_md5, auth_aes128_sha1"
-            ))),
-        }
-    }
-
     fn credentials(&self, key: &[u8], param: &str) -> Result<([u8; 4], Vec<u8>)> {
         if let Self::AuthAes128 { sha1 } = self
             && !param.is_empty()
         {
-            let (uid, secret) = param
-                .split_once(':')
-                .filter(|(_, secret)| !secret.is_empty())
-                .ok_or_else(|| Error::config("SSR protocol-param must be uid:key"))?;
-            let uid: u32 = uid
-                .trim()
-                .parse()
-                .map_err(|_| Error::config("SSR protocol-param uid is not a number"))?;
+            let (uid, secret) = Self::user_key(param)?;
             let digest = if *sha1 {
                 let mut hasher = Sha1::new();
                 hasher.update(secret.as_bytes());
@@ -529,15 +392,6 @@ impl SsrProtocol {
         let mut uid = [0u8; 4];
         fill_random(&mut uid);
         Ok((uid, key.to_vec()))
-    }
-
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Origin => "origin",
-            Self::AuthSha1V4 => "auth_sha1_v4",
-            Self::AuthAes128 { sha1: true } => "auth_aes128_sha1",
-            Self::AuthAes128 { sha1: false } => "auth_aes128_md5",
-        }
     }
 }
 
@@ -562,6 +416,14 @@ struct SsrProtocolState {
     pack_id: u32,
     recv_id: u32,
     recv_buf: Vec<u8>,
+}
+
+impl Drop for SsrProtocolState {
+    fn drop(&mut self) {
+        for secret in [&mut self.key, &mut self.mac_key, &mut self.user_key] {
+            crate::crypto::util::zeroize(secret);
+        }
+    }
 }
 
 impl SsrProtocolState {
@@ -933,72 +795,6 @@ fn rnd_prefix_aes(rnd_len: usize) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // Obfs layer
 // ---------------------------------------------------------------------------
-
-/// Which obfs plugin is in use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SsrObfs {
-    /// `plain`: nothing on top of the cipher.
-    Plain,
-    /// `http_simple`: a `GET` whose URI carries the first bytes hex-escaped.
-    HttpSimple { host: String, uri: String },
-    /// `http_post`: the same head, with the bytes in the body instead.
-    HttpPost { host: String, uri: String },
-    /// `tls1.2_ticket_auth`: a fabricated handshake, then TLS-record framing.
-    Tls12TicketAuth { host: String },
-}
-
-impl SsrObfs {
-    /// Parse the plugin name; `host` comes from the profile's `obfs-host`.
-    pub fn parse(name: &str, host: Option<String>) -> Result<Self> {
-        let host = host.unwrap_or_else(|| "bing.com".to_string());
-        let normalized = name.trim().to_ascii_lowercase();
-        if normalized.is_empty() || normalized == "plain" {
-            return Ok(Self::Plain);
-        }
-        // From here on the host is spliced into the fabricated request head
-        // (and the TLS hello): `pick_obfs_host` later selects one of the
-        // comma-separated candidates, so each is checked now. A byte that
-        // could end a line must not arrive from configuration (CWE-93), and
-        // the length bound keeps the hello's 16-bit fields in range.
-        for candidate in host.split(',').map(str::trim) {
-            if candidate.len() > 255 || crate::common::text::has_line_breaking_byte(candidate) {
-                return Err(Error::config(format!(
-                    "SSR obfs-host cannot be used in a fabricated request: {candidate:?}"
-                )));
-            }
-        }
-        match normalized.as_str() {
-            "http_simple" => Ok(Self::HttpSimple {
-                host,
-                uri: "/".to_string(),
-            }),
-            "http_post" => Ok(Self::HttpPost {
-                host,
-                uri: "/".to_string(),
-            }),
-            "tls1.2_ticket_auth" | "tls1.2_ticket_fastauth" => Ok(Self::Tls12TicketAuth { host }),
-            "random_head" => Err(Error::config(
-                "SSR obfs `random_head` is not implemented: its first packet is a random string \
-                 plus the complement of its CRC-32, but the plugin then holds the client's whole \
-                 stream back until the server's own random packet arrives, and the relay's write \
-                 path has no second buffer to hold it in",
-            )),
-            other => Err(Error::config(format!(
-                "Unknown SSR obfs `{other}`; supported: plain, http_simple, http_post, \
-                 tls1.2_ticket_auth"
-            ))),
-        }
-    }
-
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Plain => "plain",
-            Self::HttpSimple { .. } => "http_simple",
-            Self::HttpPost { .. } => "http_post",
-            Self::Tls12TicketAuth { .. } => "tls1.2_ticket_auth",
-        }
-    }
-}
 
 /// User agents the HTTP obfs draws from, mirroring the reference's list: a
 /// constant user agent across a deployment is a fingerprint of its own.
@@ -1600,151 +1396,62 @@ impl SyncStream for SsrStream {
 // Outbound
 // ---------------------------------------------------------------------------
 
-/// ShadowsocksR outbound settings (kept for introspection and tests).
-#[derive(Debug, Clone)]
-pub struct SsrConfig {
-    pub server: String,
-    pub port: u16,
-    pub method: String,
-    pub protocol: String,
-    pub obfs: String,
-    pub obfs_host: Option<String>,
-    pub protocol_param: Option<String>,
-}
-
 pub struct SsrOutbound {
-    config: OutboundConfig,
+    tag: String,
     settings: SsrConfig,
     method: SsrMethod,
     protocol: SsrProtocol,
     obfs: SsrObfs,
     password: Vec<u8>,
-    protocol_param: String,
     udp: Option<udp::Relay>,
+}
+
+impl Drop for SsrOutbound {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.password);
+        if let Some(param) = self.settings.protocol_param.take() {
+            crate::crypto::util::zeroize(&mut param.into_bytes());
+        }
+    }
 }
 
 impl SsrOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .clone()
-            .ok_or_else(|| Error::config("Missing server address for ShadowsocksR"))?;
-        let port = config
-            .port
-            .ok_or_else(|| Error::config("Missing port for ShadowsocksR"))?;
-
-        let password = config
-            .options
-            .get("password")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let method = config
-            .options
-            .get("cipher")
-            .or_else(|| config.options.get("method"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if method.is_empty() {
-            return Err(Error::config(
-                "ShadowsocksR requires a `cipher` (the method, e.g. `aes-256-cfb`)",
-            ));
-        }
-        if password.is_empty() {
-            return Err(Error::config("ShadowsocksR requires a `password`"));
-        }
-
-        for key in ["protocol", "obfs", "protocol-param", "protocol_param"] {
-            if config
-                .options
-                .get(key)
-                .is_some_and(|v| v.as_str().is_none())
-            {
-                return Err(Error::config(format!("SSR {key} must be a string")));
-            }
-        }
-        let protocol = config
-            .options
-            .get("protocol")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let obfs = config
-            .options
-            .get("obfs")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let obfs_host = config
-            .options
-            .get("obfs-host")
-            .or_else(|| config.options.get("obfs_host"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let protocol_param = config
-            .options
-            .get("protocol-param")
-            .or_else(|| config.options.get("protocol_param"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-
-        let parsed_method = SsrMethod::parse(&method)?;
-        let parsed_protocol = SsrProtocol::parse(&protocol)?;
-        let parsed_obfs = SsrObfs::parse(&obfs, obfs_host.clone())?;
-        let udp_enabled = super::transport::flag(&config, "udp", true)?;
-        let udp = if udp_enabled {
-            Some(udp::Relay::new(
-                parsed_method,
-                password.as_bytes(),
-                &parsed_protocol,
-                &protocol_param,
-            )?)
-        } else {
-            if !protocol_param.is_empty() {
-                parsed_protocol.credentials(&[], &protocol_param)?;
-            }
-            None
-        };
-
-        // A protocol this build cannot speak must fail here, before any traffic
-        // is routed to it, so the reason reaches the user with the config.
+        let SsrOptions {
+            settings,
+            method,
+            protocol,
+            obfs,
+            password,
+            udp,
+        } = SsrOptions::parse(&config)?;
+        let password = password.as_bytes().to_vec();
+        let udp = udp
+            .then(|| {
+                udp::Relay::new(
+                    method,
+                    &password,
+                    &protocol,
+                    settings.protocol_param.as_deref().unwrap_or_default(),
+                )
+            })
+            .transpose()?;
         debug!(
             "Creating ShadowsocksR outbound: server={}:{}, method={}, protocol={}, obfs={}",
-            server,
-            port,
-            method,
-            parsed_protocol.name(),
-            parsed_obfs.name()
+            settings.server,
+            settings.port,
+            settings.method,
+            protocol.name(),
+            obfs.name()
         );
-
         Ok(Self {
-            config,
-            settings: SsrConfig {
-                server,
-                port,
-                method,
-                protocol,
-                obfs,
-                obfs_host,
-                protocol_param: if protocol_param.is_empty() {
-                    None
-                } else {
-                    Some(protocol_param.clone())
-                },
-            },
-            method: parsed_method,
-            protocol: parsed_protocol,
-            obfs: parsed_obfs,
-            password: password.into_bytes(),
-            protocol_param,
+            settings,
+            method,
+            protocol,
+            obfs,
+            password,
             udp,
+            tag: config.tag,
         })
     }
 
@@ -1772,7 +1479,7 @@ impl SsrOutbound {
             &self.password,
             self.protocol.clone(),
             self.obfs.clone(),
-            &self.protocol_param,
+            self.settings.protocol_param.as_deref().unwrap_or_default(),
             self.settings.port,
         )?;
         stream.head_len = header.len();
@@ -1833,7 +1540,7 @@ impl OutboundProxy for SsrOutbound {
     }
 
     fn tag(&self) -> &str {
-        &self.config.tag
+        &self.tag
     }
 
     fn server_addr(&self) -> Option<(String, u16)> {
@@ -2675,6 +2382,15 @@ mod tests {
         let mut out = uri_head_bytes(wire);
         out.extend_from_slice(&wire[head_end..]);
         out
+    }
+
+    #[test]
+    fn diagnostics_omit_the_authenticated_user_key() {
+        let config = nextjson::from_str(r#"{"type":"ssr","tag":"edge","server":"localhost","port":443,"cipher":"aes-256-cfb","password":"test-psk","protocol":"auth_aes128_sha1","protocol-param":"42:private-key-material"}"#).unwrap();
+        let proxy = SsrOutbound::new(config).unwrap();
+        let debug = format!("{:?}", proxy.ssr_config());
+        assert!(debug.contains("auth_aes128_sha1"));
+        assert!(!debug.contains("private-key-material") && !debug.contains("test-psk"));
     }
 
     #[test]

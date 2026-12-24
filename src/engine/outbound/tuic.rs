@@ -8,28 +8,27 @@
 mod udp;
 
 use super::UdpReplySink;
-use super::quic_relay::{Associations, ControlReader, Packet, UdpRelay, remaining, validate_udp};
+use super::quic_relay::{Associations, ControlReader, Packet, UdpRelay, validate_udp};
+use super::quic_session::{QuicSession, SessionCache};
 use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
 use crate::crypto::hash::Blake3;
 use crate::crypto::uuid::Uuid;
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::quic_options::tuic::{TuicAuth, V4, V5};
+pub use crate::engine::config::quic_options::tuic::{TuicConfig, UdpRelayMode};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
-use crate::engine::tls::yaml_value_to_string;
 use crate::protocol::quic::QuicStreamPair;
 use crate::protocol::quic::{
-    ClientConfig as QuicClientConfig, ClientConnection, QuicClient, QuicRecvStream, QuicSendStream,
+    ClientConfig as QuicClientConfig, ClientConnection, QuicRecvStream, QuicSendStream,
 };
 use bytes::{Buf, BufMut, BytesMut};
-use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
-const V4: u8 = 4;
-const V5: u8 = 5;
 const TUIC_CMD_AUTHENTICATE: u8 = 0x00;
 const TUIC_CMD_CONNECT: u8 = 0x01;
 const TUIC_CMD_PACKET: u8 = 0x02;
@@ -43,126 +42,9 @@ const TUIC_ADDR_TYPE_IPV6: u8 = 0x02;
 /// peer's frame limit too. Only v5 has fragmentation.
 const MAX_TUIC_DATAGRAM: usize = 1080;
 
-/// How UDP payloads are carried: native QUIC datagrams (RFC 9221, with
-/// TUIC v5 fragmentation for oversized payloads) or one-shot uni-streams
-/// (the `udp-relay-mode: quic` variant).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UdpRelayMode {
-    #[default]
-    Native,
-    Quic,
-}
-
-impl std::str::FromStr for UdpRelayMode {
-    type Err = Error;
-    fn from_str(s: &str) -> Result<Self> {
-        match s.to_lowercase().as_str() {
-            "native" => Ok(Self::Native),
-            "quic" => Ok(Self::Quic),
-            _ => Err(Error::config(format!("Unknown UDP relay mode: {}", s))),
-        }
-    }
-}
-
-/// TUIC outbound settings (kept for `tuic_config()` introspection and tests).
-#[derive(Debug, Clone)]
-pub struct TuicConfig {
-    pub version: u8,
-    pub server: String,
-    pub port: u16,
-    pub uuid: String,
-    pub password: String,
-    pub alpn: Vec<String>,
-    pub sni: Option<String>,
-    pub skip_cert_verify: bool,
-    pub disable_sni: bool,
-    pub congestion_control: crate::protocol::quic::CongestionControl,
-    pub udp_relay_mode: UdpRelayMode,
-    pub zero_rtt_handshake: bool,
-    pub heartbeat: u64,
-    pub reduce_rtt: bool,
-}
-
-impl Default for TuicConfig {
-    fn default() -> Self {
-        Self {
-            version: V5,
-            server: String::new(),
-            port: 443,
-            uuid: String::new(),
-            password: String::new(),
-            alpn: vec!["h3".to_string()],
-            sni: None,
-            skip_cert_verify: false,
-            disable_sni: false,
-            congestion_control: crate::protocol::quic::CongestionControl::default(),
-            udp_relay_mode: UdpRelayMode::Native,
-            zero_rtt_handshake: false,
-            heartbeat: 10000,
-            reduce_rtt: false,
-        }
-    }
-}
-
-enum Credentials {
+enum AuthKey {
     V4([u8; 32]),
-    V5(Uuid, String),
-}
-
-impl Credentials {
-    fn parse(config: &OutboundConfig) -> Result<Self> {
-        let options = &config.options;
-        let has_token = options.contains_key("token");
-        let version = match options.get("version") {
-            Some(value) => value.as_u64(),
-            None => Some(if has_token { 4 } else { 5 }),
-        };
-        let text = |key: &str| {
-            options
-                .get(key)
-                .and_then(nextjson::Value::as_str)
-                .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-                .ok_or_else(|| Error::config(format!("Missing or invalid TUIC {key}")))
-        };
-        match version {
-            Some(4) if !options.contains_key("uuid") && !options.contains_key("password") => {
-                Ok(Self::V4(Blake3::digest(text("token")?.as_bytes())))
-            }
-            Some(5) if !has_token => {
-                let uuid = Uuid::parse_str(text("uuid")?)
-                    .map_err(|e| Error::config(format!("Invalid UUID: {e}")))?;
-                Ok(Self::V5(uuid, text("password")?.to_owned()))
-            }
-            Some(4 | 5) => Err(Error::config("Conflicting TUIC version and credentials")),
-            _ => Err(Error::config("TUIC version must be 4 or 5")),
-        }
-    }
-
-    fn version(&self) -> u8 {
-        match self {
-            Self::V4(_) => V4,
-            Self::V5(..) => V5,
-        }
-    }
-
-    fn authentication(
-        &self,
-        exporter: impl FnOnce(&[u8; 16], &[u8]) -> Result<Vec<u8>>,
-    ) -> Result<Vec<u8>> {
-        let mut buf = vec![self.version(), TUIC_CMD_AUTHENTICATE];
-        match self {
-            Self::V4(hash) => buf.extend_from_slice(hash),
-            Self::V5(uuid, password) => {
-                let token = exporter(uuid.as_bytes(), password.as_bytes())?;
-                if token.len() != 32 {
-                    return Err(Error::protocol("Invalid TUIC exporter length"));
-                }
-                buf.extend_from_slice(uuid.as_bytes());
-                buf.extend_from_slice(&token);
-            }
-        }
-        Ok(buf)
-    }
+    V5(Uuid),
 }
 
 struct TuicConnection {
@@ -175,17 +57,18 @@ struct TuicConnection {
 }
 
 impl TuicConnection {
-    fn authenticate_until(&self, credentials: &Credentials, end: Instant) -> Result<()> {
-        let buf = credentials.authentication(|uuid, password| {
-            self.connection
-                .tuic_token(uuid, password)
-                .map_err(|e| Error::network(format!("TUIC session exporter: {e}")))
-        })?;
-        self.connection
+    fn authenticate_until(&self, mut buf: Vec<u8>, end: Instant) -> Result<()> {
+        let sent = self
+            .connection
             .open_uni_until(Some(end))
-            .map_err(|e| Error::network(format!("Failed to open auth stream: {e}")))?
-            .send_final(&buf, end)
-            .map_err(|e| Error::network(format!("Failed to send auth: {e}")))?;
+            .map_err(|e| Error::network(format!("Failed to open auth stream: {e}")))
+            .and_then(|stream| {
+                stream
+                    .send_final(&buf, end)
+                    .map_err(|e| Error::network(format!("Failed to send auth: {e}")))
+            });
+        crate::crypto::util::zeroize(&mut buf);
+        sent?;
         if self.is_closed() {
             return Err(Error::network(
                 "TUIC connection closed during authentication",
@@ -218,6 +101,12 @@ impl TuicConnection {
     fn is_closed(&self) -> bool {
         self.network != courierust::courierust_net::outbound::generation()
             || self.connection.is_closed()
+    }
+}
+
+impl QuicSession for TuicConnection {
+    fn live(&self) -> bool {
+        !self.is_closed()
     }
 
     fn close(&self) {
@@ -412,129 +301,31 @@ fn parse_address(data: &[u8]) -> Result<(TargetAddr, &[u8])> {
 }
 
 pub struct TuicOutbound {
-    config: OutboundConfig,
+    tag: String,
+    udp_enabled: bool,
     tuic_config: TuicConfig,
-    credentials: Credentials,
-    connection: Mutex<Option<Arc<TuicConnection>>>,
+    auth_key: AuthKey,
+    connection: SessionCache<TuicConnection>,
     #[cfg(test)]
     pub(super) fixture_root: Option<&'static [u8]>,
 }
 
+impl Drop for TuicOutbound {
+    fn drop(&mut self) {
+        super::quic_relay::wipe_credential(&mut self.tuic_config.password);
+        super::quic_relay::wipe_credential(&mut self.tuic_config.uuid);
+        if let AuthKey::V4(hash) = &mut self.auth_key {
+            crate::crypto::util::zeroize(hash);
+        }
+    }
+}
+
 impl TuicOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        crate::engine::config::validate_node_options(&config, &config.tag)?;
-        let server = config
-            .server
-            .as_ref()
-            .ok_or_else(|| Error::config("Missing server address for TUIC"))?
-            .clone();
-
-        let port = config
-            .port
-            .ok_or_else(|| Error::config("Missing port for TUIC"))?;
-
-        let credentials = Credentials::parse(&config)?;
-        let (uuid_str, password) = match &credentials {
-            Credentials::V4(_) => (String::new(), String::new()),
-            Credentials::V5(uuid, password) => (uuid.to_string(), password.clone()),
-        };
-
-        let alpn = config
-            .options
-            .get("alpn")
-            .and_then(|v| v.as_array())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["h3".to_string()]);
-
-        let sni = config
-            .options
-            .get("sni")
-            .map(yaml_value_to_string)
-            .filter(|s| !s.is_empty());
-
-        let skip_cert_verify = config
-            .options
-            .get("skip-cert-verify")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let disable_sni = config
-            .options
-            .get("disable-sni")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let congestion_control = config
-            .options
-            .get("congestion-controller")
-            .or_else(|| config.options.get("congestion_control"))
-            .map(yaml_value_to_string)
-            .map(|s| {
-                crate::protocol::quic::CongestionControl::parse_str(&s)
-                    .filter(|v| *v == crate::protocol::quic::CongestionControl::NewReno)
-                    .ok_or_else(|| Error::config("TUIC requires NewReno congestion control"))
-            })
-            .transpose()?
-            .unwrap_or(crate::protocol::quic::CongestionControl::NewReno);
-
-        let udp_relay_mode = config
-            .options
-            .get("udp-relay-mode")
-            .map(yaml_value_to_string)
-            .map(|s| s.parse::<UdpRelayMode>())
-            .transpose()?
-            .unwrap_or_default();
-
-        let zero_rtt_handshake = config
-            .options
-            .get("reduce-rtt")
-            .or_else(|| config.options.get("zero-rtt-handshake"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let heartbeat = config
-            .options
-            .get("heartbeat-interval")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(10000);
-
-        let reduce_rtt = config
-            .options
-            .get("reduce-rtt")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        if zero_rtt_handshake
-            || config.options.contains_key("reduce-rtt")
-                && config.options.contains_key("zero-rtt-handshake")
-        {
-            return Err(Error::config("TUIC requires a 1-RTT handshake"));
-        }
-        if !(100..=86_400_000).contains(&heartbeat) {
-            return Err(Error::config(
-                "TUIC heartbeat interval must be 100..=86400000 ms",
-            ));
-        }
-
-        let tuic_config = TuicConfig {
-            server,
-            port,
-            version: credentials.version(),
-            uuid: uuid_str,
-            password,
-            alpn,
-            sni,
-            skip_cert_verify,
-            disable_sni,
-            congestion_control,
-            udp_relay_mode,
-            zero_rtt_handshake,
-            heartbeat,
-            reduce_rtt,
+        let (tuic_config, auth) = TuicConfig::parse(&config)?;
+        let auth_key = match auth {
+            TuicAuth::V4(token) => AuthKey::V4(Blake3::digest(token.as_bytes())),
+            TuicAuth::V5(uuid, _) => AuthKey::V5(uuid),
         };
 
         debug!(
@@ -543,10 +334,11 @@ impl TuicOutbound {
         );
 
         Ok(Self {
-            config,
+            udp_enabled: crate::engine::config::proxy_options::flag(&config, "udp", true)?,
+            tag: config.tag,
             tuic_config,
-            credentials,
-            connection: Mutex::new(None),
+            auth_key,
+            connection: SessionCache::default(),
             #[cfg(test)]
             fixture_root: None,
         })
@@ -556,7 +348,29 @@ impl TuicOutbound {
         &self.tuic_config
     }
 
-    fn build_quic_config(&self, socket_addr: SocketAddr) -> Result<QuicClientConfig> {
+    fn authentication(
+        &self,
+        exporter: impl FnOnce(&[u8; 16], &[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(50);
+        buf.extend_from_slice(&[self.tuic_config.version, TUIC_CMD_AUTHENTICATE]);
+        match &self.auth_key {
+            AuthKey::V4(hash) => buf.extend_from_slice(hash),
+            AuthKey::V5(uuid) => {
+                let mut token = exporter(uuid.as_bytes(), self.tuic_config.password.as_bytes())?;
+                if token.len() != 32 {
+                    crate::crypto::util::zeroize(&mut token);
+                    return Err(Error::protocol("Invalid TUIC exporter length"));
+                }
+                buf.extend_from_slice(uuid.as_bytes());
+                buf.extend_from_slice(&token);
+                crate::crypto::util::zeroize(&mut token);
+            }
+        }
+        Ok(buf)
+    }
+
+    fn build_quic_config(&self, socket_addr: SocketAddr) -> QuicClientConfig {
         let server_name = self
             .tuic_config
             .sni
@@ -576,7 +390,7 @@ impl TuicOutbound {
         cfg.max_concurrent_bidi_streams = 0;
         cfg.max_concurrent_uni_streams = 100;
         cfg.congestion_control = self.tuic_config.congestion_control;
-        Ok(cfg)
+        cfg
     }
 
     fn get_or_create_connection(&self) -> Result<Arc<TuicConnection>> {
@@ -584,62 +398,32 @@ impl TuicOutbound {
     }
 
     fn connect_until(&self, end: Instant) -> Result<Arc<TuicConnection>> {
-        let mut conn_guard = self
-            .connection
-            .try_lock_until(end)
-            .ok_or_else(|| Error::network("TUIC connection lock timed out"))?;
-
-        if let Some(conn) = conn_guard.as_ref() {
-            if !conn.is_closed() {
-                return Ok(conn.clone());
-            }
-            conn.close();
-            *conn_guard = None;
-        }
-
-        let network = courierust::courierust_net::outbound::generation();
-        let socket_addr: SocketAddr = crate::common::socket::resolve_host(
-            &self.tuic_config.server,
-            self.tuic_config.port,
-            remaining(end)?,
-        )
-        .map_err(|e| {
-            Error::network(format!(
-                "Failed to resolve TUIC server {}:{}: {e}",
-                self.tuic_config.server, self.tuic_config.port
-            ))
-        })?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            Error::network(format!(
-                "No addresses found for TUIC server {}:{}",
-                self.tuic_config.server, self.tuic_config.port
-            ))
-        })?;
-
-        let mut quic_config = self.build_quic_config(socket_addr)?;
-        quic_config.handshake_timeout = quic_config.handshake_timeout.min(remaining(end)?);
-        let client = QuicClient::new(quic_config);
-        let connection = client.connect().map_err(super::tcp::quic_setup_error)?;
-
-        debug!("TUIC QUIC connection established to {socket_addr}");
-
-        let tuic_conn = Arc::new(TuicConnection {
-            connection,
-            version: self.credentials.version(),
-            udp_relay_mode: self.tuic_config.udp_relay_mode,
-            udp: Associations::default(),
-            next_packet: std::sync::atomic::AtomicU16::new(crate::engine::random::u16()),
-            network,
-        });
-        tuic_conn
-            .authenticate_until(&self.credentials, end)
-            .inspect_err(|_| tuic_conn.close())?;
-
-        *conn_guard = Some(tuic_conn.clone());
-
-        Ok(tuic_conn)
+        self.connection.get_or_connect(end, || {
+            let (connection, network) = super::quic_relay::dial(
+                "TUIC",
+                &self.tuic_config.server,
+                self.tuic_config.port,
+                end,
+                |addr| self.build_quic_config(addr),
+            )?;
+            let session = TuicConnection {
+                connection,
+                version: self.tuic_config.version,
+                udp_relay_mode: self.tuic_config.udp_relay_mode,
+                udp: Associations::default(),
+                next_packet: std::sync::atomic::AtomicU16::new(crate::engine::random::u16()),
+                network,
+            };
+            self.authentication(|uuid, password| {
+                session
+                    .connection
+                    .tuic_token(uuid, password)
+                    .map_err(|e| Error::network(format!("TUIC session exporter: {e}")))
+            })
+            .and_then(|buf| session.authenticate_until(buf, end))
+            .inspect_err(|_| session.close())?;
+            Ok(session)
+        })
     }
 
     fn udp_connection(
@@ -671,21 +455,18 @@ impl OutboundProxy for TuicOutbound {
         let _conn = self.get_or_create_connection()?;
         info!(
             "TUIC outbound '{}' sent authentication to {}:{}",
-            self.config.tag, self.tuic_config.server, self.tuic_config.port
+            self.tag, self.tuic_config.server, self.tuic_config.port
         );
         Ok(())
     }
 
     fn disconnect(&self) -> Result<()> {
-        let mut conn_guard = self.connection.lock();
-        if let Some(conn) = conn_guard.take() {
-            conn.close();
-        }
+        self.connection.disconnect();
         Ok(())
     }
 
     fn tag(&self) -> &str {
-        &self.config.tag
+        &self.tag
     }
 
     fn server_addr(&self) -> Option<(String, u16)> {
@@ -697,11 +478,7 @@ impl OutboundProxy for TuicOutbound {
     }
 
     fn supports_udp(&self) -> bool {
-        self.config
-            .options
-            .get("udp")
-            .and_then(nextjson::Value::as_bool)
-            .unwrap_or(true)
+        self.udp_enabled
     }
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
@@ -772,7 +549,6 @@ mod tests {
         let proxy = TuicOutbound::new(cfg).unwrap();
         assert_eq!(proxy.tuic_config().version, 4);
         let auth = proxy
-            .credentials
             .authentication(|_, _| panic!("unexpected exporter"))
             .unwrap();
         assert_eq!(
@@ -782,7 +558,7 @@ mod tests {
         assert!(!proxy.supports_udp());
         let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
         assert!(proxy.relay_udp_packet(&target, b"disabled").is_err());
-        assert!(proxy.connection.lock().is_none());
+        assert!(proxy.connection.current().is_none());
         let implicit = TuicOutbound::new(profile(r#"{"token":"abc"}"#)).unwrap();
         assert_eq!(implicit.tuic_config().version, 4);
         assert!(implicit.supports_udp());
@@ -793,10 +569,12 @@ mod tests {
                 .to_string()
                 .contains("datagram limit")
         );
-        assert!(implicit.connection.lock().is_none());
+        assert!(implicit.connection.current().is_none());
         let v5 = profile(r#"{"uuid":"01010101-0101-0101-0101-010101010101","password":"abc"}"#);
-        let credentials = Credentials::parse(&v5).unwrap();
-        let auth = credentials
+        let proxy = TuicOutbound::new(v5).unwrap();
+        let debug = format!("{:?}", proxy.tuic_config());
+        assert!(!debug.contains("01010101") && !debug.contains("abc"));
+        let auth = proxy
             .authentication(|label, context| {
                 assert_eq!(label, &[1; 16]);
                 assert_eq!(context, b"abc");
@@ -804,7 +582,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(auth, [&[5, 0][..], &[1; 16], &[2; 32]].concat());
-        assert!(credentials.authentication(|_, _| Ok(vec![0; 31])).is_err());
+        assert!(proxy.authentication(|_, _| Ok(vec![0; 31])).is_err());
         for options in [
             r#"{"version":4}"#,
             r#"{"version":4,"token":""}"#,
@@ -814,7 +592,7 @@ mod tests {
             r#"{"version":"4","token":"x"}"#,
             r#"{"token":"x","uuid":"y"}"#,
         ] {
-            assert!(Credentials::parse(&profile(options)).is_err(), "{options}");
+            assert!(TuicConfig::parse(&profile(options)).is_err(), "{options}");
         }
     }
 

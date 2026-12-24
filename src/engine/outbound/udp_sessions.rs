@@ -147,6 +147,21 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         drop(retired);
     }
 
+    #[cfg(any(unix, windows))]
+    pub(super) fn try_existing(
+        &self,
+        sink: &Arc<UdpReplySink>,
+        target: &TargetAddr,
+    ) -> Option<Arc<T>> {
+        let id = (Arc::as_ptr(sink) as usize, generation());
+        self.0
+            .try_lock()?
+            .associations
+            .get(&id)?
+            .get(target)
+            .cloned()
+    }
+
     pub(super) fn lifetime(&self) -> Weak<()> {
         self.0.lock().lifetime()
     }

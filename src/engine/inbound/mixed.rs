@@ -93,6 +93,7 @@ impl MixedInbound {
         let router = Arc::clone(&self.router);
         let outbound_manager = Arc::clone(&self.outbound_manager);
         let auth = Arc::clone(&self.auth);
+        let tag = self.config.tag.clone();
 
         let mut server = ConnectionListener::new(listener, addr, PROXY_MAX_CONNECTIONS);
         server
@@ -108,6 +109,7 @@ impl MixedInbound {
                     &auth,
                     &handler,
                     &server_config,
+                    &tag,
                 ) {
                     tracing::debug!("Mixed connection from {peer} ended: {e}");
                 }
@@ -143,6 +145,7 @@ fn dispatch(
     auth: &Arc<InboundAuth>,
     handler: &Arc<HttpProxyHandler>,
     server_config: &Arc<ServerConfig>,
+    tag: &str,
 ) -> Result<()> {
     let peer = client.peer;
     let stream = &client.stream;
@@ -165,7 +168,7 @@ fn dispatch(
             Arc::clone(router),
             Arc::clone(outbound_manager),
             Arc::clone(auth),
-            "mixed",
+            tag,
             handler.listen_port(),
         )
     } else {

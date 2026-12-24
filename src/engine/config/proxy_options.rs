@@ -92,13 +92,7 @@ pub(crate) struct Socks4Options {
 
 impl Socks4Options {
     pub fn parse(config: &OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .clone()
-            .ok_or_else(|| Error::config("Missing server address for SOCKS4"))?;
-        let port = config
-            .port
-            .ok_or_else(|| Error::config("Missing port for SOCKS4"))?;
+        let (server, port) = config.server_endpoint(&config.tag)?;
 
         // `username` is the SOCKS5 spelling and appears in profiles that
         // switch dialects; accept both, prefer the SOCKS4 name.
@@ -123,7 +117,7 @@ impl Socks4Options {
         let version = Socks4Version::parse(text(config, "version")?)?;
 
         Ok(Self {
-            server,
+            server: server.to_owned(),
             port,
             user_id,
             version,
@@ -137,17 +131,12 @@ pub(crate) struct Socks5Options {
     pub username: Option<String>,
     pub password: Option<String>,
     pub udp: bool,
+    pub uot: Option<UotVersion>,
 }
 
 impl Socks5Options {
     pub fn parse(config: &OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .as_ref()
-            .ok_or_else(|| Error::config("Missing server address"))?
-            .clone();
-
-        let port = config.port.ok_or_else(|| Error::config("Missing port"))?;
+        let (server, port) = config.server_endpoint(&config.tag)?;
 
         let (username, password) = credentials(config)?;
 
@@ -162,17 +151,14 @@ impl Socks5Options {
             }
         }
 
-        let udp = match config.options.get("udp").map(nextjson::Value::as_bool) {
-            None | Some(Some(true)) => true,
-            Some(Some(false)) => false,
-            Some(None) => return Err(Error::config("SOCKS5 udp must be a boolean")),
-        };
+        let udp = flag(config, "udp", true)?;
         Ok(Self {
-            server,
+            server: server.to_owned(),
             port,
             username,
             password,
             udp,
+            uot: UotVersion::parse(config, false)?,
         })
     }
 }
@@ -194,14 +180,8 @@ pub(crate) struct HttpTlsOptions {
 
 impl HttpOptions {
     pub fn parse(config: &OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .as_ref()
-            .ok_or_else(|| Error::config("Missing server address for HTTP proxy"))?
-            .clone();
-        let port = config
-            .port
-            .ok_or_else(|| Error::config("Missing port for HTTP proxy"))?;
+        let (server, port) = config.server_endpoint(&config.tag)?;
+        let server = server.to_owned();
 
         let (username, password) = credentials(config)?;
 
@@ -278,4 +258,140 @@ pub(crate) fn wants_tls(config: &OutboundConfig) -> Result<bool> {
             .ok_or_else(|| Error::config("HTTP proxy 'tls' must be a boolean"));
     }
     Ok(security.is_some_and(|s| s.trim().eq_ignore_ascii_case("tls")))
+}
+
+pub(crate) struct GostRelayOptions<'a> {
+    pub server: &'a str,
+    pub port: u16,
+    pub credentials: Option<(&'a str, &'a str)>,
+    pub tls_name: Option<&'a str>,
+    pub eager: bool,
+    pub udp: bool,
+}
+
+impl<'a> GostRelayOptions<'a> {
+    pub fn parse(config: &'a OutboundConfig) -> Result<Self> {
+        let (server, port) = config.server_endpoint(&config.tag)?;
+        let valid_name = |name: &str| {
+            !name.is_empty()
+                && !name.contains(char::is_whitespace)
+                && !name.contains(char::is_control)
+        };
+        let credentials = match (text(config, "username")?, text(config, "password")?) {
+            (None, None) => None,
+            (Some(user), Some(password))
+                if (1..=255).contains(&user.len()) && (1..=255).contains(&password.len()) =>
+            {
+                Some((user, password))
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::config(
+                    "GOST credentials must be strings of 1..255 bytes",
+                ));
+            }
+            _ => {
+                return Err(Error::config(
+                    "GOST Relay requires both username and password",
+                ));
+            }
+        };
+        let tls_name = match (flag(config, "tls", false)?, text(config, "sni")?) {
+            (false, Some(_)) => return Err(Error::config("GOST Relay SNI requires TLS")),
+            (false, None) => None,
+            (true, Some(name)) if !valid_name(name) => {
+                return Err(Error::config("Invalid GOST TLS server name"));
+            }
+            (true, name) => Some(name.unwrap_or(server)),
+        };
+        Ok(Self {
+            server,
+            port,
+            credentials,
+            tls_name,
+            eager: flag(config, "nodelay", false)?,
+            udp: flag(config, "udp", true)?,
+        })
+    }
+}
+
+pub(crate) struct MieruOptions<'a> {
+    pub server: &'a str,
+    pub port: u16,
+    pub username: &'a str,
+    pub password: &'a str,
+    pub udp: bool,
+}
+
+impl<'a> MieruOptions<'a> {
+    pub fn parse(config: &'a OutboundConfig) -> Result<Self> {
+        for key in config.options.keys() {
+            if !matches!(
+                key.as_str(),
+                "username" | "password" | "protocol" | "udp" | "icon"
+            ) {
+                return Err(Error::config(format!("Unsupported Mieru option '{key}'")));
+            }
+        }
+        if let Some(protocol) = config.options.get("protocol")
+            && !protocol
+                .as_str()
+                .is_some_and(|p| p.eq_ignore_ascii_case("tcp"))
+        {
+            return Err(Error::config("Mieru requires TCP transport"));
+        }
+        let required = |key: &str| {
+            config
+                .options
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .ok_or_else(|| Error::config(format!("Invalid or missing Mieru {key}")))
+        };
+        let (server, port) = config.server_endpoint(&config.tag)?;
+        Ok(Self {
+            server,
+            port,
+            username: required("username")?,
+            password: required("password")?,
+            udp: flag(config, "udp", true)?,
+        })
+    }
+}
+
+pub(in crate::engine) struct NaiveOptions<'a> {
+    pub server: &'a str,
+    pub port: u16,
+    pub sni: Option<&'a str>,
+    pub credentials: Option<(&'a str, &'a str)>,
+    pub uot: Option<UotVersion>,
+}
+
+impl<'a> NaiveOptions<'a> {
+    pub(in crate::engine) fn parse(config: &'a OutboundConfig) -> Result<Self> {
+        if config.outbound_type != crate::engine::config::OutboundType::Naive {
+            return Err(Error::config("Expected a NaiveProxy outbound"));
+        }
+        let uot = UotVersion::parse(config, false)?;
+        if uot.is_none() && flag(config, "udp", false)? {
+            return Err(Error::config("NaiveProxy UDP requires udp-over-tcp"));
+        }
+        let (server, port) = config.server_endpoint(&config.tag)?;
+        let option = |key: &str| config.options.get(key).and_then(nextjson::Value::as_str);
+        let credentials = match (
+            option("username").or_else(|| option("user")),
+            option("password"),
+        ) {
+            (None, None) => None,
+            (Some(user), Some(pass)) => Some((user, pass)),
+            _ => return Err(Error::config("NaiveProxy requires paired credentials")),
+        };
+        let sni = option("sni").or_else(|| option("server-name"));
+        Ok(Self {
+            server,
+            port,
+            sni,
+            credentials,
+            uot,
+        })
+    }
 }

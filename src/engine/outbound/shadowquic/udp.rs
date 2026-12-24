@@ -1,7 +1,9 @@
 //! One open control bistream per (local association, destination). All of them
 //! share the connection's datagram queue and independent send/receive ID spaces.
 
-use super::{Session, TargetAddr, UdpReplySink, encode_destination, remaining, transport_error};
+use super::{
+    QuicSession, Session, TargetAddr, UdpReplySink, encode_destination, remaining, transport_error,
+};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::udp_sessions::SessionSink;
 use crate::protocol::quic::{QuicRecvStream, QuicSendStream};

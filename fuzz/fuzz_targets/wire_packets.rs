@@ -1,6 +1,6 @@
 #![no_main]
 
-//! Offline invariants for the address codec, SIP022, STUN, SSTP and SolidTCP's dual-stack
+//! Offline invariants for the address codecs, SIP022, STUN, SSTP and SolidTCP's dual-stack
 //! packet path. Generated packets exercise checksums even for non-IP inputs.
 use corduit::nat::stun::Message;
 use corduit::netstack::solidtcp::packet::{
@@ -9,6 +9,7 @@ use corduit::netstack::solidtcp::packet::{
 use corduit::protocol;
 use corduit::protocol::address::{Address, AddressRef};
 use corduit::protocol::sstp::{self, ControlMessage, SstpStream, ppp::PppFrame};
+use corduit::protocol::uot;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 // Exercise the private parser *after* authentication. Random ciphertext
@@ -95,6 +96,41 @@ fn address(data: &[u8]) {
     assert_eq!(owned, view.to_owned());
     assert_eq!(&owned.to_bytes().unwrap()[..], &data[..n]);
     assert!(AddressRef::parse(&data[..n - 1]).is_err());
+}
+
+fn uot_address(data: &[u8]) {
+    use std::io::Read;
+    let mut stream = data;
+    let streamed = uot::read_address(&mut stream);
+    let Some((&tag, rest)) = data.split_first() else {
+        assert!(streamed.is_err());
+        return;
+    };
+    let socks_tag = match tag {
+        0 => 1,
+        1 => 4,
+        2 => 3,
+        _ => {
+            assert!(streamed.is_err());
+            assert!(uot::parse_address(data).is_err());
+            return;
+        }
+    };
+    let tag = [socks_tag];
+    let mut reference = tag.as_slice().chain(rest);
+    let expected = Address::read_from_reader(&mut reference).ok();
+    let parsed = uot::parse_address(data).ok();
+    assert_eq!(parsed.map(|(addr, _)| addr.to_owned()), expected);
+    assert_eq!(streamed.ok(), expected);
+    if let Some((addr, consumed)) = parsed {
+        assert_eq!(stream, reference.into_inner().1);
+        assert_eq!(stream, &data[consumed..]);
+        assert!(uot::parse_address(&data[..consumed - 1]).is_err());
+        let mut encoded = vec![0xff];
+        uot::write_address(addr, &mut encoded).unwrap();
+        assert_eq!(encoded[0], 0xff);
+        assert_eq!(&encoded[1..], &data[..consumed]);
+    }
 }
 
 fn stun(data: &[u8]) {
@@ -236,6 +272,7 @@ pub unsafe extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) ->
         // SAFETY: The nonempty buffer is borrowed only within this invocation.
         let data = unsafe { std::slice::from_raw_parts(data, size) };
         address(data);
+        uot_address(data);
         session_headers(data);
         packet_numbers(data);
         stun(data);

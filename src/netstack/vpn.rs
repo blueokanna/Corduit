@@ -192,10 +192,22 @@ impl TunPacketProcessor {
         dns: ClientDnsSettings,
         credentials: Option<(String, String)>,
     ) -> Result<Self> {
+        Self::try_new_with_dns_filter(proxy_addr, mtu, tun_tx, dns, credentials, None)
+    }
+
+    pub(crate) fn try_new_with_dns_filter(
+        proxy_addr: SocketAddr,
+        mtu: u16,
+        tun_tx: impl Into<PacketSender>,
+        dns: ClientDnsSettings,
+        credentials: Option<(String, String)>,
+        filter: Option<crate::tun_config::FakeIpMatcher>,
+    ) -> Result<Self> {
         let mut builder = StackBuilder::new()
             .proxy_addr(proxy_addr)
             .mtu(usize::from(mtu))
-            .client_dns(dns);
+            .client_dns(dns)
+            .dns_rule_filter(filter);
         if let Some((username, password)) = credentials {
             builder = builder.proxy_auth(username, password);
         }

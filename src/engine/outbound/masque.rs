@@ -9,6 +9,7 @@ use super::udp_sessions::{SessionSink, UdpSession, UdpSessions};
 use super::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::masque_options::{MasqueOptions, valid_name};
 use crate::engine::error::{Error, Result};
 use crate::engine::tls::{ClientConfig, TlsConnector};
 use bytes::{Buf, BytesMut};
@@ -46,23 +47,6 @@ enum Transport {
     },
     #[cfg(feature = "quic")]
     Http3,
-}
-
-fn valid_name(name: &str) -> bool {
-    name.len() <= 253
-        && name
-            .strip_suffix('.')
-            .unwrap_or(name)
-            .split('.')
-            .all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
 }
 
 fn target_path(target: &TargetAddr) -> Result<String> {
@@ -128,44 +112,21 @@ impl MasqueOutbound {
     }
 
     fn endpoint(config: OutboundConfig) -> Result<Self> {
-        crate::engine::config::validate_node_options(&config, &config.tag)?;
-        let host = config
-            .server
-            .filter(|h| valid_name(h) || h.parse::<IpAddr>().is_ok())
-            .ok_or_else(|| Error::config("Invalid MASQUE server"))?;
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Invalid MASQUE server port"))?;
-        let option = |k: &str| config.options.get(k).and_then(nextjson::Value::as_str);
-        let identity = option("sni").unwrap_or(&host).to_owned();
-        if !valid_name(&identity) || identity.parse::<IpAddr>().is_ok() {
-            return Err(Error::config(
-                "MASQUE requires a DNS identity for certificate verification",
-            ));
-        }
-        let auth = match (option("username"), option("password")) {
-            (None, None) => None,
-            (Some(u), Some(p))
-                if !u.is_empty()
-                    && !p.is_empty()
-                    && !u.contains(':')
-                    && !u.contains(char::is_control)
-                    && !p.contains(char::is_control)
-                    && u.len() + p.len() <= 4096 =>
-            {
-                Some(courierust::courierust_crypto::base64::encode(
-                    format!("{u}:{p}").as_bytes(),
-                ))
-            }
-            _ => return Err(Error::config("MASQUE requires paired Basic credentials")),
-        };
-        let required = config
-            .options
-            .get("alpn")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|p| p.as_str());
+        let MasqueOptions {
+            host,
+            port,
+            identity,
+            credentials,
+            required,
+        } = MasqueOptions::parse(&config)?;
+        let host = host.to_owned();
+        let identity = identity.to_owned();
+        let auth = credentials.map(|(user, password)| {
+            let mut bytes = format!("{user}:{password}").into_bytes();
+            let encoded = courierust::courierust_crypto::base64::encode(&bytes);
+            crate::crypto::util::zeroize(&mut bytes);
+            encoded
+        });
         let transport = match required {
             #[cfg(feature = "quic")]
             Some("h3") => Transport::Http3,

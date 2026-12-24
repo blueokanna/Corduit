@@ -307,8 +307,7 @@ impl Session {
     pub(super) fn connect(options: &Options, endpoint: SocketAddr, setup: Setup) -> Result<Self> {
         let socket = Transport::connect(options.proto, endpoint, setup.deadline)?;
         let channel = Channel::start(socket, setup, options.protection.clone())?;
-        let mut tls = options
-            .connector()?
+        let mut tls = super::config::connector(options)?
             .connect(&options.sni, channel.clone(), channel.clone())
             .map_err(tls_error)?;
         if tls.peer_certificate().is_none() {

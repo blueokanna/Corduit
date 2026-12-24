@@ -9,7 +9,7 @@ mod session;
 mod tests;
 
 use self::{pool::Pool, session::Session};
-use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink, tcp, transport, uot};
+use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink, tcp, uot};
 use crate::common::stream::handshake::{Handshake, interrupt, left};
 use crate::common::{
     CancellationToken,
@@ -19,6 +19,7 @@ use crate::common::{
 };
 use crate::crypto::hash::Sha256;
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::anytls_options::AnyTlsOptions;
 use crate::engine::error::{Error, Result};
 use crate::engine::tls::{AdvancedTlsOptions, ClientConfig, TlsConnector, connect_advanced_tls};
 use crate::protocol::Address;
@@ -42,41 +43,25 @@ pub struct AnyTlsOutbound {
     udp: Option<uot::Client>,
 }
 
+impl Drop for AnyTlsOutbound {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.password);
+    }
+}
+
 impl AnyTlsOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = transport::server_name(
-            config
-                .server
-                .as_deref()
-                .ok_or_else(|| Error::config("Missing AnyTLS server"))?,
-        )?;
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Invalid AnyTLS port"))?;
-        let password = config
-            .options
-            .get("password")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::config("AnyTLS requires a nonempty password"))?;
-        let password = Sha256::digest(password.as_bytes());
-        let (sni, skip_cert_verify, reality) = transport::tls_settings(&config, true)?;
-        let sni = sni.unwrap_or_else(|| server.clone());
-        if reality
-            || !transport::flag(&config, "tls", true)?
-            || !matches!(
-                transport::Transport::parse(&config, &sni, false)?,
-                transport::Transport::Tcp
-            )
-        {
-            return Err(Error::config("AnyTLS requires TLS over TCP"));
-        }
-        let advanced = AdvancedTlsOptions::from_options(&config.options, &sni)?;
-        let alpn = transport::Transport::Tcp.alpn(&config)?;
-        if alpn.iter().map(|p| p.len() + 1).sum::<usize>() > 4096 {
-            return Err(Error::config("AnyTLS ALPN offer too large"));
-        }
+        let AnyTlsOptions {
+            server,
+            port,
+            skip_cert_verify,
+            alpn,
+            advanced,
+            sni,
+            password,
+            udp,
+            idle,
+        } = AnyTlsOptions::parse(&config)?;
         let tls = TlsConnector::new(ClientConfig {
             server_name: Some(sni),
             alpn,
@@ -84,8 +69,9 @@ impl AnyTlsOutbound {
             enable_sni: true,
         })
         .map_err(|e| Error::config(format!("AnyTLS TLS configuration: {e}")))?;
-        let udp = uot::Client::from_config(&config, true)?;
-        let pool = Pool::new(&config)?;
+        let password = Sha256::digest(password.as_bytes());
+        let udp = udp.map(uot::Client::new);
+        let pool = Pool::new(idle);
         Ok(Self {
             tag: config.tag,
             server,

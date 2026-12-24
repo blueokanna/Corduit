@@ -22,10 +22,10 @@ pub(in super::super) struct Native {
 impl Service {
     pub(in super::super) fn listen(
         self: &Arc<Self>,
-        addr: SocketAddr,
+        socket: UdpSocket,
         inbound: &ProtocolInbound,
     ) -> Result<Datagrams> {
-        let socket = UdpSocket::bind(addr)?;
+        let addr = socket.local_addr()?;
         let protocol = Native {
             service: self.clone(),
             replies: Mutex::new(Some(socket.try_clone()?)),

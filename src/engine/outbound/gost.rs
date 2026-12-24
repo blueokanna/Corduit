@@ -1,5 +1,5 @@
 //! GOST Relay v1 CONNECT. UDP uses one destination per stream.
-use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink, tcp, transport, uot};
+use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink, tcp, uot};
 use crate::common::CancellationToken;
 use crate::common::http_probe::HttpProbe;
 use crate::common::stream::handshake::{Handshake, cancel_handshake, left};
@@ -29,85 +29,65 @@ pub struct GostRelayOutbound {
     udp: Option<uot::Client>,
 }
 
+struct Request(Vec<u8>);
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.0);
+    }
+}
+
+impl Drop for GostRelayOutbound {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.auth);
+    }
+}
+
 impl GostRelayOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let (Some(server), Some(port @ 1..)) = (&config.server, config.port) else {
-            return Err(Error::config("GOST Relay requires a server and port"));
-        };
-        if server.is_empty() || server.contains(char::is_whitespace) {
-            return Err(Error::config("Invalid GOST Relay server"));
-        }
-        let mut auth = vec![];
-        match (
-            config.options.get("username"),
-            config.options.get("password"),
-        ) {
-            (None, None) => (),
-            (Some(user), Some(password)) => {
-                for value in [user, password] {
-                    let s = value
-                        .as_str()
-                        .filter(|s| (1..=255).contains(&s.len()))
-                        .ok_or_else(|| {
-                            Error::config("GOST credentials must be strings of 1..255 bytes")
-                        })?;
-                    auth.push(s.len() as u8);
-                    auth.extend_from_slice(s.as_bytes());
-                }
-            }
-            _ => {
-                return Err(Error::config(
-                    "GOST Relay requires both username and password",
-                ));
-            }
-        }
-        let sni = config.options.get("sni");
-        let tls = if transport::flag(&config, "tls", false)? {
-            let name = match sni {
-                None => server,
-                Some(value) => value
-                    .as_str()
-                    .filter(|s| {
-                        !s.is_empty()
-                            && !s.contains(char::is_whitespace)
-                            && !s.contains(char::is_control)
-                    })
-                    .ok_or_else(|| Error::config("Invalid GOST TLS server name"))?,
-            };
-            Some(
+        let options = crate::engine::config::proxy_options::GostRelayOptions::parse(&config)?;
+        let tls = options
+            .tls_name
+            .map(|name| {
                 TlsConnector::new(ClientConfig {
-                    server_name: Some(name.into()),
+                    server_name: Some(name.to_owned()),
                     alpn: vec![],
                     skip_cert_verify: false,
                     enable_sni: true,
                 })
-                .map_err(|_| Error::config("Invalid GOST TLS configuration"))?,
-            )
-        } else {
-            if sni.is_some() {
-                return Err(Error::config("GOST Relay SNI requires TLS"));
+                .map_err(|_| Error::config("Invalid GOST TLS configuration"))
+            })
+            .transpose()?;
+        let mut auth = Vec::new();
+        if let Some((user, password)) = options.credentials {
+            auth.reserve_exact(user.len() + password.len() + 2);
+            for value in [user, password] {
+                auth.push(value.len() as u8);
+                auth.extend_from_slice(value.as_bytes());
             }
-            None
-        };
+        }
         Ok(Self {
-            eager: transport::flag(&config, "nodelay", false)?,
-            udp: transport::flag(&config, "udp", true)?.then(uot::Client::length_prefixed),
-            tag: config.tag,
-            server: server.clone(),
-            port,
+            eager: options.eager,
+            udp: options.udp.then(uot::Client::length_prefixed),
+            server: options.server.to_owned(),
+            port: options.port,
             auth,
             tls,
+            tag: config.tag,
         })
     }
 
-    fn request(&self, target: &TargetAddr, udp: bool) -> Result<Vec<u8>> {
+    fn request(&self, target: &TargetAddr, udp: bool) -> Result<Request> {
         if target.port() == 0
-            || matches!(target, TargetAddr::Domain(name, _) if name.is_empty() || name.bytes().any(|b| b <= 32 || b == 127))
+            || matches!(target, TargetAddr::Domain(name, _) if name.is_empty() || name.len() > 255 || name.bytes().any(|b| b <= 32 || b == 127))
         {
             return Err(Error::protocol("Invalid GOST destination"));
         }
         let addr = Address::from(target);
-        let mut bytes = Vec::with_capacity(15 + self.auth.len() + addr.serialized_len());
+        let mut request = Request(Vec::with_capacity(
+            15 + self.auth.len() + addr.serialized_len(),
+        ));
+        let bytes = &mut request.0;
         // The legacy UDP flag and the network feature agree on older and newer peers.
         bytes.extend_from_slice(&[1, if udp { 0x81 } else { 1 }, 0, 0]);
         if udp {
@@ -120,11 +100,11 @@ impl GostRelayOutbound {
         }
         bytes.push(2);
         bytes.extend_from_slice(&(addr.serialized_len() as u16).to_be_bytes());
-        addr.write_to_vec(&mut bytes)
+        addr.write_to_vec(bytes)
             .map_err(|e| Error::protocol(e.to_string()))?;
         let len = bytes.len() - 4;
         bytes[2..4].copy_from_slice(&(len as u16).to_be_bytes());
-        Ok(bytes)
+        Ok(request)
     }
 
     fn transport(
@@ -156,12 +136,23 @@ impl GostRelayOutbound {
         cancel: Option<&CancellationToken>,
     ) -> Result<BoxStream> {
         let request = self.request(target, udp)?;
-        let (mut stream, _guard) = self.transport(end, cancel)?;
+        let (stream, _guard) = self.transport(end, cancel)?;
+        self.establish(stream, request, end, cancel)
+    }
+
+    fn establish(
+        &self,
+        mut stream: BoxStream,
+        request: Request,
+        end: Instant,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<BoxStream> {
         let mut handshake = Handshake {
             io: &mut *stream,
             end,
         };
-        handshake.write_all(&request)?;
+        handshake.write_all(&request.0)?;
+        drop(request);
         handshake.flush()?;
         let mut response = Response::default();
         if self.eager {
@@ -309,6 +300,9 @@ impl SyncStream for PendingResponse {
     fn peer_addr(&self) -> Option<SocketAddr> {
         self.stream.peer_addr()
     }
+    fn enable_tcp_keepalive(&self) {
+        self.stream.enable_tcp_keepalive();
+    }
     fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
         self.stream.set_read_timeout(t)?;
         self.read_timeout.set(t);
@@ -318,6 +312,31 @@ impl SyncStream for PendingResponse {
         self.stream.set_write_timeout(t)
     }
 }
+impl super::StreamHandshake for GostRelayOutbound {
+    fn accepts_target(&self, _: &TargetAddr) -> bool {
+        self.tls.is_none()
+    }
+
+    fn tunnel_over(
+        &self,
+        stream: BoxStream,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        if self.tls.is_some() {
+            return Err(Error::config(
+                "GOST over TLS requires the first relay position",
+            ));
+        }
+        self.establish(
+            stream,
+            self.request(target, false)?,
+            end.min(Instant::now() + TIMEOUT),
+            None,
+        )
+    }
+}
+
 impl super::RelayEntry for GostRelayOutbound {
     fn dial_entry(
         &self,
@@ -335,7 +354,11 @@ impl super::RelayEntry for GostRelayOutbound {
 }
 impl OutboundProxy for GostRelayOutbound {
     fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
-        Some(super::TcpHop::Entry(self))
+        Some(if self.tls.is_some() {
+            super::TcpHop::Entry(self)
+        } else {
+            super::TcpHop::Stream(self)
+        })
     }
 
     fn tag(&self) -> &str {

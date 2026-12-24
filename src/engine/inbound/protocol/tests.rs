@@ -243,6 +243,24 @@ fn rejects_truncation_unsupported_commands_and_invalid_addresses() {
     assert!(wire::datagram(&mut &b"\x01\x7f\0\0\x01\0\x35\0\0\rX"[..], None).is_err());
 }
 
+#[test]
+fn ephemeral_pair_releases_tcp_and_reselects_on_udp_conflict() {
+    let (reserved, conflict, _busy) =
+        bind_pair(0, || bind_tcp_listener("127.0.0.1", 0, "test")).unwrap();
+    let mut first = Some(reserved);
+    let (tcp, addr, udp) = bind_pair(0, || {
+        if let Some(socket) = first.take() {
+            return Ok((socket, conflict));
+        }
+        let _released = TcpListener::bind(conflict)?;
+        bind_tcp_listener("127.0.0.1", 0, "test")
+    })
+    .unwrap();
+    assert_ne!(addr, conflict);
+    assert_eq!(tcp.local_addr().unwrap(), addr);
+    assert_eq!(udp.local_addr().unwrap(), addr);
+}
+
 struct Fixture {
     listener: ProtocolInbound,
     addr: SocketAddr,

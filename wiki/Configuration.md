@@ -138,7 +138,7 @@ Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.
 | `fallback_filter.domain` | string[] | `[]` | 这些域名总是走 `fallback` |
 | `enhanced_mode` | string | `normal` | `normal` / `fake-ip`。`fake-ip` 是 **netstack（TUN）** 的职责：只有它能反查合成地址；`dns.listen` 始终回真实地址 |
 | `fake_ip_range` | string | `198.18.0.1/16` | fake-IP 池（必须 IPv4，/16–/24） |
-| `fake_ip_filter` | string[] | `[]` | 返回真实地址的域名。裸域名沿用后缀匹配，`time.*.test` 中的星号匹配一层，`*.stun.*.*` 允许任意前缀，`*` 匹配全部 |
+| `fake_ip_filter` | string[] | `[]` | 返回真实地址的域名，支持域名模式及规则集引用，见 [Fake-IP 过滤](#fake-ip-过滤) |
 | `fake_ip_ttl` | u32 | `10` | 交给客户端的 fake 地址 TTL（秒），实际值不会超过 TUN Fake-IP 租约寿命 |
 | `hosts` | map | `{}` | 静态映射先于缓存和上游。值须为 IP 地址，键支持精确域名和通配模式，禁止单独的 `*`。精确映射优先于通配映射 |
 | `use_hosts` | bool | `true` | 是否启用 `hosts` |
@@ -161,7 +161,7 @@ Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.
 dns:
   nameserver: [192.0.2.53]
   nameserver-policy:
-    '+.internal.example': [192.0.2.54]
+    'router.home.arpa, +.internal.example': [192.0.2.54]
   proxy-server-nameserver: [192.0.2.55]
   proxy-server-nameserver-policy:
     '+.edge.example': [192.0.2.56]
@@ -172,6 +172,26 @@ dns:
 ```
 
 同名域名可得到不同地址。路由判断使用普通解析器，实际拨号按角色选择。交由远端代理解析的域名保留原值。选定上游后，超时或否定应答不会引发跨组或系统重试。各角色独立缓存，持久化文件也分开保存。
+
+两个策略表都接受逗号分隔的域名选择器，共享同一组上游。重复选择器会使导入失败，大小写、末尾根点和等价的后缀写法均计入重复。默认上游写在 `nameserver`，DNS 策略键中的 `rule-set:` 与 `geosite:` 指令暂未实现。
+
+### Fake-IP 过滤
+
+在 TUN 中启用 Fake-IP 后，命中下列任意一项的域名走真实 DNS。裸域名按后缀匹配。`time.*.test` 中的星号匹配一级，`*.stun.*.*` 匹配任意前缀，`*` 匹配全部。
+
+```yaml
+dns:
+  enhanced-mode: fake-ip
+  fake-ip-filter: ['+.home.arpa', 'rule-set:internal', 'geosite:private']
+rule-providers:
+  internal:
+    type: file
+    behavior: domain
+    format: text
+    path: ./rules/internal.txt
+```
+
+`rule-set:` 必须引用已声明且 `behavior: domain` 的提供器。`geosite:` 使用已加载的 GeoSite 类别，也可由 `geosite-providers` 显式映射到域名规则集。选择器会在加载配置时校验，提供器刷新后的内容在后续查询中生效。此过滤决定 TUN 是否分配地址，真实应答的上游仍由 DNS 分流策略选择。
 
 ### 上游写法
 
@@ -234,9 +254,33 @@ Linux 和 Android 的本地配置还可在 `inbounds` 中声明 `redir` 或 `tpr
 
 ## outbounds（出站）
 
-节点和策略组的 `icon` 可写 Material Symbols Rounded 名称，如 `material:auto_awesome`，或不含用户信息、查询串和片段的 HTTPS 地址。内核只保存和返回元数据。宿主决定是否显示、下载和缓存图标。
-
 通用字段：`type`、`tag`、`server?`、`port?`，其余协议字段 flatten 进 `options`。
+
+### 图标元数据
+
+节点和策略组的 `icon` 可写 Material Symbols 名称，如 `material:auto_awesome`，或不含用户信息、查询串和片段的 HTTPS 地址。Material Symbols 还支持对象写法，用于向采用 Material Design 3 Expressive 的宿主传递字形样式。
+
+```yaml
+icon:
+  source: 'material:auto_awesome'
+  family: rounded
+  fill: true
+  weight: 600
+  grade: 25
+  optical-size: 32
+```
+
+| 字段 | 取值 | 默认 |
+| --- | --- | --- |
+| `family` | `outlined`、`rounded`、`sharp` | `rounded` |
+| `fill` | 布尔值 | `false` |
+| `weight` | 100–700 | 400 |
+| `grade` | −25–200 | 0 |
+| `optical-size` | 20–48 | 24 |
+
+Rust 宿主可调用 `OutboundConfig::icon_metadata()` 读取完整设置。DTO 的 `icon` 字段提供来源字符串。显示、字体加载及 HTTPS 图标下载由宿主管理。
+
+### 协议字段
 
 | 协议 | `type` 值 | 常用 options |
 |---|---|---|
@@ -386,7 +430,7 @@ VMess 的 `udp_submit` 按回包接收端、目标和网络代次复用连接。
 
 原生组用 `outbounds` 引用节点，Clash 组用 `proxies`。选择组可用 `use` 引用节点订阅。`load-balance` 的 `strategy: smart` 使用 1 至 8 个不同的 HTTP(S) 探测地址，选路与退避规则见[策略组](Rules.md#7-策略组选择健康检查与防抖)。
 
-`relay` 按顺序串联 2 至 8 个不同的静态 TCP 节点。任意位置均可使用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、Snell v3 至 v5、ShadowsocksR 或无插件的 Shadowsocks 2017 和 2022。首跳还可使用 HTTPS 代理、NaiveProxy、AnyTLS、GOST Relay、Mieru、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 或 CONNECT-IP。SSH 要求第二跳的主机名为 ASCII。
+`relay` 按顺序串联 2 至 8 个不同的静态 TCP 节点。任意位置均可使用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v5、ShadowsocksR 或无插件的 Shadowsocks 2017 和 2022。首跳还可使用 HTTPS 代理、NaiveProxy、AnyTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 或 CONNECT-IP。SSH 要求第二跳的主机名为 ASCII。
 
 客户端只拨号首跳，随后通过已建立的隧道请求下一跳。整条链共享握手期限。缺失节点、重复节点、嵌套组、`use` 和不兼容的跳点都会使配置校验失败。任一跳拒绝连接时终止该请求。桥接接口使用 `relay-chain` 标记此语义，配置文件保持 `type: relay`。
 

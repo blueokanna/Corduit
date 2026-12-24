@@ -209,12 +209,14 @@ impl Default for StackConfig {
 
 pub struct StackBuilder {
     config: StackConfig,
+    dns_rule_filter: Option<crate::tun_config::FakeIpMatcher>,
 }
 
 impl StackBuilder {
     pub fn new() -> Self {
         Self {
             config: StackConfig::default(),
+            dns_rule_filter: None,
         }
     }
 
@@ -256,6 +258,14 @@ impl StackBuilder {
         self
     }
 
+    pub(crate) fn dns_rule_filter(
+        mut self,
+        filter: Option<crate::tun_config::FakeIpMatcher>,
+    ) -> Self {
+        self.dns_rule_filter = filter;
+        self
+    }
+
     pub fn tcp_timeout(mut self, timeout: Duration) -> Self {
         self.config.tcp.idle_timeout = timeout;
         self
@@ -267,7 +277,7 @@ impl StackBuilder {
     }
 
     pub fn try_build(self) -> Result<SolidStack> {
-        SolidStack::try_new(self.config)
+        SolidStack::try_new_with_dns_filter(self.config, self.dns_rule_filter)
     }
 
     pub fn build(self) -> SolidStack {
@@ -314,7 +324,14 @@ impl SolidStack {
         Self::try_new(config).expect("invalid SolidTCP stack configuration")
     }
 
-    pub fn try_new(mut config: StackConfig) -> Result<Self> {
+    pub fn try_new(config: StackConfig) -> Result<Self> {
+        Self::try_new_with_dns_filter(config, None)
+    }
+
+    fn try_new_with_dns_filter(
+        mut config: StackConfig,
+        filter: Option<crate::tun_config::FakeIpMatcher>,
+    ) -> Result<Self> {
         config.nat.validate()?;
         let mtu_mss = config
             .device
@@ -326,6 +343,7 @@ impl SolidStack {
         let dns_handler = Arc::new(DnsHandler::from_owned(
             Arc::clone(&fake_ip_pool),
             std::mem::take(&mut config.dns),
+            filter,
         ));
 
         let stats = Arc::new(StackStats::new());

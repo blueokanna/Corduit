@@ -32,7 +32,9 @@ use super::{OutboundProxy, RelayEntry, TargetAddr, TcpDialer, TcpHop, UdpReplySi
 use crate::common::CancellationToken;
 use crate::common::socket::resolve_host;
 use crate::common::stream::BoxStream;
-use crate::engine::config::{OutboundConfig, OutboundType, validate_node_options};
+use crate::engine::config::OutboundConfig;
+#[cfg(test)]
+use crate::engine::config::OutboundType;
 use crate::engine::error::{Error, Result};
 use courierust::courierust_net::outbound::generation;
 use parking_lot::Mutex;
@@ -77,10 +79,6 @@ pub struct OpenVpnOutbound {
 impl OpenVpnOutbound {
     /// Parse the profile and validate trust material without connecting.
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        if config.outbound_type != OutboundType::OpenVpn {
-            return Err(Error::config("Expected an OpenVPN outbound"));
-        }
-        validate_node_options(&config, &config.tag)?;
         let options = Options::parse(&config)?;
         Ok(Self {
             tag: config.tag,

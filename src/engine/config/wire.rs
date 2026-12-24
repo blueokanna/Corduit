@@ -43,34 +43,6 @@ impl InboundConfig {
 impl OutboundConfig {
     pub(crate) const RESERVED_FIELDS: [&'static str; 4] = ["type", "tag", "server", "port"];
 
-    /// A Material Symbols Rounded name (`material:public`) or an HTTPS reference.
-    /// This is display metadata. The engine never downloads an icon.
-    pub fn icon(&self) -> Option<&str> {
-        self.options.get("icon")?.as_str()
-    }
-
-    pub(super) fn valid_icon(&self) -> bool {
-        if !self.options.contains_key("icon") {
-            return true;
-        }
-        let Some(icon) = self.icon() else {
-            return false;
-        };
-        if let Some(symbol) = icon.strip_prefix("material:") {
-            return (1..=64).contains(&symbol.len())
-                && symbol.split('_').all(|part| {
-                    !part.is_empty()
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                });
-        }
-        icon.len() <= 2048
-            && icon.starts_with("https://")
-            && !icon.contains(['?', '#'])
-            && crate::common::http::parse_url(icon).is_ok_and(|url| url.scheme == "https")
-    }
-
     pub(super) fn validate_options(&self) -> nextjson::Result<()> {
         if Self::RESERVED_FIELDS
             .iter()

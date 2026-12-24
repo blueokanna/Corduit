@@ -49,7 +49,9 @@ fn load(path: &std::path::Path) -> Result<Corduit, Box<dyn std::error::Error>> {
 
 ## 配置与路由
 
-`Config::import_file` 读取 JSON、YAML、TOML 和 RustBinary（`.rbin`）。导入器接受原生配置及支持的 Clash 字段，在启动监听前检查字段类型、策略组引用、规则目标和协议参数。每份配置上限为 16 MiB。需要保留节点或规则提供器时，应传递完整的 `ImportedConfig`。
+`Config::import_file` 读取 JSON、YAML、TOML 和 RustBinary（`.rbin`）。每份配置上限为 16 MiB。需要保留节点或规则提供器时，应传递完整的 `ImportedConfig`。
+
+导入器接受原生配置及支持的 Clash 字段，检查字段类型、策略组引用、规则目标和协议参数。离线校验与运行时共用协议解析器，校验期间不创建出站或连接池。本地 VPN 配置可能需要读取证书和密钥文件。[订阅导入](wiki/Profile-Workflows.zh-CN.md#导入与启用)会在读取文件前拒绝此类引用。
 
 ```yaml
 mixed-port: 17890
@@ -67,7 +69,9 @@ rules:
 
 订阅刷新会复用配置不变的节点及其探测结果。同名节点更换服务器或凭据后，内核会清除该节点的健康记录，重建依赖它的策略组。手动选择的名称仍在组内时，选择继续生效。
 
-`relay` 按顺序连接 2 至 8 个不同的静态 TCP 节点。Snell 和 ShadowsocksR 可用于任意一跳。OpenVPN 和 SSTP 仅限首跳，第二跳须直接填写单播 IPv4 地址。完整限制见[各跳协议说明](wiki/Transports.zh-CN.md#故障切换与多跳代理)。
+节点和策略组可携带 Material Symbols 元数据，包括字形系列、填充、字重、粗细和光学尺寸。Rust 宿主通过 `OutboundConfig::icon_metadata()` 读取设置，并在自己的界面中渲染。[图标配置](wiki/Configuration.md#图标元数据)
+
+`relay` 按顺序连接 2 至 8 个不同的静态 TCP 节点，本机只拨号首跳。Snell、ShadowsocksR、Mieru 和未启用 TLS 的 GOST Relay 可用于任意一跳。启用 TLS 的 GOST Relay、OpenVPN 和 SSTP 仅限首跳。使用 OpenVPN 或 SSTP 时，第二跳须直接填写单播 IPv4 地址。完整限制见[各跳协议说明](wiki/Transports.zh-CN.md#故障切换与多跳代理)。
 
 转发 UDP 时，自动组先检查节点能否处理目标地址和回包来源。Snell 入口即使请求域名，回包也需要源 IP。UoT v2 在这种情况下逐包携带地址。对端要求见 [UDP 路径选择](wiki/Transports.zh-CN.md#udp-路径选择)。
 
@@ -100,6 +104,10 @@ rules: ["MATCH,DIRECT"]
 
 `native` 返回真实地址，`hijack` 遵循 `dns.enhanced-mode`，`auto` 默认处理 UDP 53 的 A 和 AAAA 查询，`disabled` 将 DNS 交给普通路由。显式设置的拦截选择器会替换默认值。详见 [TUN 配置](wiki/Configuration.md#tun)。
 
+普通查询使用 `nameserver-policy`，代理节点使用 `proxy-server-nameserver-policy`。键 `'router.home.arpa, +.internal.example'` 将两个匹配条件分配给同一组上游。直连拨号可配置 `direct-nameserver`。[DNS 分流配置](wiki/Configuration.md#节点和直连分流)
+
+TUN 使用 Fake-IP 时，`fake-ip-filter` 支持域名模式、`rule-set:<域名规则提供器>` 和 `geosite:<类别>`。每次查询使用当前规则数据，命中时返回真实 DNS 应答。[Fake-IP 过滤配置](wiki/Configuration.md#fake-ip-过滤)
+
 ### 配置工具
 
 - [WebAssembly](wiki/Profile-Workflows.zh-CN.md#webassembly-接口) 支持配置转换、路由条件及[授权 TLS 检查中的 HTTP 策略](wiki/Profile-Workflows.zh-CN.md#http-策略)。默认执行使用独立状态和有限预算，不开放宿主导入。Rust 应用可通过 `apply_trusted` 为已审查的配置转换模块注册宿主函数。
@@ -112,8 +120,8 @@ rules: ["MATCH,DIRECT"]
 
 | 路径 | 支持范围 |
 | --- | --- |
-| 入站 | HTTP、SOCKS5、混合监听、Shadowsocks 2017 和 2022、Snell v3 至 v5，以及强制 TLS 和协议认证的 Trojan、VLESS 和 GOST Relay v1。每条 VLESS 连接可并发承载最多 64 个 XUDP 会话。可按需启用经授权的 HTTP/1.1 TLS 检查。Linux 和 Android 支持 TCP REDIRECT 和 TPROXY。为 TPROXY 设置 `udp: true` 可在同一端口接收透明 UDP。 |
-| HTTP 与 SOCKS 出站 | HTTP CONNECT 可选 TLS，SOCKS4/4a 支持 TCP，SOCKS5 支持 CONNECT 和 UDP ASSOCIATE。普通 SOCKS5 CONNECT 等待上游建立。按 IP 嗅探域名的路径可能需要先回复，才能取得客户端首包。 |
+| 入站 | HTTP、SOCKS5、混合监听、Shadowsocks 2017 和 2022、Snell v3 至 v5，以及强制 TLS 和协议认证的 Trojan、VLESS 和 GOST Relay v1。SOCKS5 和混合监听支持 UDP ASSOCIATE 与 UoT v1/v2。每条 VLESS 连接可并发承载最多 64 个 XUDP 会话。可按需启用经授权的 HTTP/1.1 TLS 检查。Linux 和 Android 支持 TCP REDIRECT 和 TPROXY。为 TPROXY 设置 `udp: true` 可在同一端口接收透明 UDP。 |
+| HTTP 与 SOCKS 出站 | HTTP CONNECT 可选 TLS，SOCKS4/4a 支持 TCP，SOCKS5 支持 CONNECT、UDP ASSOCIATE 及兼容对端的 UoT v1/v2。普通 SOCKS5 CONNECT 等待上游建立。按 IP 嗅探域名的路径可能需要先回复，才能取得客户端首包。 |
 | Shadowsocks | AEAD 2017 和 [Shadowsocks 2022](wiki/Transports.zh-CN.md#shadowsocks-2022) 的入站和出站均支持 TCP、原生 UDP 与 UoT v1/v2。每个监听器使用一组凭据。2022 版 AES 出站支持 SIP023 身份头。出站启用 TCP 插件后，数据报需走 UoT。 |
 | ShadowsocksR、Snell | SSR 部分方法支持原生 UDP。Snell v3 至 v5 客户端和服务端均可通过 TCP 承载 UDP。监听器逐包选路，回包须提供源 IP。 |
 | VMess、VLESS、Trojan | VMess 出站和 VLESS 双向支持普通 UDP 分帧、仅限 IP 目标的 PacketAddr 及 XUDP。出站按客户端和目标隔离关联，支持一发多回。Vision 要求在 TCP 上使用 TLS 1.3，UDP 只走 XUDP。客户端还可使用 REALITY。Trojan 复用 TLS 流传递带地址的 UDP 帧。 |
@@ -121,7 +129,9 @@ rules: ["MATCH,DIRECT"]
 | 其他出站 | AnyTLS 支持 UoT v1/v2。另支持 GOST Relay v1、TCP 上的 Mieru v3，以及固定主机公钥的 SSH `direct-tcpip`。SSH 只转发 TCP。ShadowQUIC 需要 `quic` 特性。 |
 | 系统流量策略 | Linux 和已取得 root 权限的 Android 可通过 cgroup v2 eBPF 按 UID 标记新建 TCP、UDP 套接字，双栈策略路由可由 Corduit 或宿主管理。Windows 使用 IP Helper 管理 Wintun 路由，可选用动态 WFP 过滤器将指定程序的连接限制在 Wintun 与回环接口上。详见[平台验收](wiki/Verification.zh-CN.md#系统流量策略)。 |
 | IP 隧道与组网 | 支持 WireGuard、IKEv2/IPsec、Tailscale/Headscale 和 EasyTier。[SSTP](wiki/Transports.zh-CN.md#sstp) 通过校验证书的 TLS 和 PPP 转发 IPv4 TCP 与 UDP。OpenVPN 客户端使用 `ip-tunnel`，支持用户态 IPv4 TUN、AES-GCM 和 [tls-auth、tls-crypt v1](wiki/Transports.zh-CN.md#openvpn-控制通道)。部分模式依赖系统权限或原生网络接口。 |
-| 可选传输 | ShadowTLS v3、TUIC v4 或 v5、Hysteria v1 和 Hysteria2。TUIC v4 使用令牌，v5 使用 UUID 与密码。Hysteria2 通过服务端协商启用数据报。 |
+| 可选传输 | ShadowTLS v3 只承载 TCP。TUIC v4 使用令牌，v5 使用 UUID 与密码，两者均支持原生数据报和 QUIC 流封装的 UDP。Hysteria v1 和 Hysteria2 均支持 TCP 与 UDP。Hysteria2 的 UDP 需服务端明确许可并协商 QUIC DATAGRAM。 |
+
+[免 root 的 tailnet 服务](wiki/Transports.zh-CN.md#免-root-的-tailnet-服务)通过 Rust 用户态协议栈将指定 TCP、UDP 端口映射到本机回环服务。每个节点使用独立身份，无需创建系统 TUN 设备。接管整机流量仍需满足相应平台的权限要求。
 
 SOCKS5 UDP 按客户端关联和目标维护已认证的控制连接，支持多次回包，丢弃分片，并将中继地址限制为控制连接对端。仅提供 TCP 的上游可设置 `udp: false`。TUN 通过平台接口启动。用户态协议栈支持 IPv4 和 IPv6 的 TCP、UDP，不提供通用 ICMP 转发或 IP 分片重组。
 
@@ -141,10 +151,10 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## 部署与验证
 
-[集成验收](wiki/Verification.zh-CN.md)列出了订阅样本、双版本客户端联调、规则互通和设备测试方法。
+CI 使用固定版本的 Concord、mihomo 和 sing-box 进行回环互通测试。配置、WebAssembly 和报文使用覆盖率引导模糊测试，并按周执行更长的测试。[集成验收](wiki/Verification.zh-CN.md)
 
 只需本机访问时，监听地址应限制在回环接口。控制令牌、CA 私钥、订阅地址和提供器缓存均需限制访问。[TLS 检查](wiki/Profile-Workflows.zh-CN.md#授权范围内的-tls-检查) 要求客户端授权、独立签发 CA 和上游证书校验。该路径处理 CONNECT 隧道内的 HTTP/1.1，不覆盖 HTTP/2、HTTP/3 和协议升级。
 
-[性能记录](wiki/Performance.md) 保留了构建版本、平台、测试条件和原始数据。2026 年 12 月的 Windows 对照测试使用 Corduit 0.4.6，负载为 SOCKS5 DIRECT 环回转发。TUN、移动网络、加密出站和 DNS 需要分别测量。
+[SOCKS5 回环测试](wiki/Verification.zh-CN.md#socks5-回环测量)在 Windows 上对比 Corduit 0.4.9 与 Concord v0.1.0+3。[UDP 配对测量](wiki/Performance.md#socks5-udp-配对测量)记录每批 16 份应答全部校验完成的耗时。[四内核 TCP 对照](wiki/Performance.md#049-的十二轮-tcp-对照)记录吞吐、RTT 和每 GiB 的 CPU 时间。两组测量均单独采样代理进程，构建摘要与原始数据见[性能记录](wiki/Performance.md)。TUN、移动网络、加密出站和 DNS 需要分别测量。
 
 可复现的缺陷请提交至 [GitHub Issues](https://github.com/blueokanna/Corduit/issues)，附上源码版本、编译特性、目标平台、地址族和脱敏配置。请移除令牌、密码、订阅地址和私钥。分发条款见 [LICENSE](LICENSE)。

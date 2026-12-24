@@ -46,7 +46,7 @@ fn mandatory_pin_and_exclusive_credentials() {
     let cfg = config(22, &public);
     assert_eq!(
         SshOutbound::new(cfg.clone()).unwrap().pin,
-        auth::parse_pin(&pin(&blob)).unwrap()
+        crate::engine::config::ssh_options::parse_pin(&pin(&blob)).unwrap()
     );
     for name in ["username", "password", "host-key"] {
         let mut invalid = cfg.clone();

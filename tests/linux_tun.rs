@@ -1,23 +1,40 @@
-//! Runs only in a fresh Linux network namespace with no external interfaces.
-#![cfg(all(feature = "std", target_os = "linux", not(target_env = "ohos")))]
+//! Runs only in a fresh Linux or Android namespace with no external interfaces.
+#![cfg(all(
+    feature = "std",
+    any(
+        target_os = "android",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
 
+#[cfg(target_os = "linux")]
 use corduit::{
     api,
     common::socket::udp_bind_for,
     netstack::{RouteManager, TunConfig, TunDevice, route::DesktopRouteOptions},
 };
+#[cfg(target_os = "linux")]
 use courierust::courierust_net::outbound;
+#[cfg(target_os = "linux")]
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, UdpSocket};
+#[cfg(target_os = "linux")]
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 #[path = "linux_tun/ebpf.rs"]
 mod ebpf;
 #[path = "linux_tun/tproxy.rs"]
+#[cfg(target_os = "linux")]
 mod tproxy;
+#[cfg(target_os = "linux")]
 mod tun_peer;
+#[cfg(target_os = "linux")]
 use tun_peer::TIMEOUT;
+#[cfg(target_os = "android")]
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn ip(args: &str) -> String {
     let output = Command::new("ip")
@@ -32,6 +49,7 @@ fn ip(args: &str) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn check_route(target: IpAddr, device: &str, pinned: bool) {
     let family = if target.is_ipv4() { "-4" } else { "-6" };
     let path = ip(&format!("{family} route get {target}"));
@@ -61,6 +79,7 @@ fn check_route(target: IpAddr, device: &str, pinned: bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn tcp_round_trip(listener: &TcpListener, target: IpAddr, port: u16) {
     let destination = SocketAddr::new(target, port);
     std::thread::scope(|scope| {
@@ -84,6 +103,7 @@ fn tcp_round_trip(listener: &TcpListener, target: IpAddr, port: u16) {
 
 // The dummy WAN never answers a SYN. Observe the engine's second, physical
 // connection in the namespace TCP table while the original client uses TUN.
+#[cfg(target_os = "linux")]
 fn direct_syn(target: IpAddr, port: u16) {
     fn kernel_address(ip: IpAddr) -> String {
         let octets = match ip {
@@ -158,6 +178,7 @@ fn dns_round_trip(target: IpAddr) {
     assert_eq!(buffer[len - 4..len], [192, 0, 2, 99]);
 }
 
+#[cfg(target_os = "linux")]
 fn desktop_route_options() {
     let mut device = TunDevice::with_config(TunConfig {
         name: "testtun".into(),
@@ -245,12 +266,22 @@ fn require_empty_namespace() {
         std::fs::read_link("/proc/1/ns/net").unwrap()
     );
     let links = ip("-o link show");
+    #[cfg(target_os = "linux")]
     assert!(
         links.lines().count() == 1 && links.contains(": lo:"),
         "expected an empty namespace"
     );
+    // Android may instantiate inactive kernel tunnel interfaces in every new
+    // namespace. No running links or default routes should precede the fixture.
+    #[cfg(target_os = "android")]
+    {
+        assert!(links.contains(": lo:") && !links.contains("LOWER_UP"));
+        assert!(ip("-4 route show default").trim().is_empty());
+        assert!(ip("-6 route show default").trim().is_empty());
+    }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a fresh network namespace, CAP_NET_ADMIN and /dev/net/tun"]
 fn global_capture_and_teardown() {

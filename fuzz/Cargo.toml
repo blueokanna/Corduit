@@ -29,3 +29,6 @@ doc = false
 bench = false
 
 [workspace]
+
+[profile.dev]
+opt-level = 1

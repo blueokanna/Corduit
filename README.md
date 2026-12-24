@@ -49,7 +49,9 @@ Keep the returned instance for the lifetime of the service. Use `reload_profile`
 
 ## Configuration and routing
 
-`Config::import_file` reads JSON, YAML, TOML and RustBinary (`.rbin`). The importer accepts native profiles and supported Clash fields. It checks types, group references, rule targets and protocol options before listeners start. The 16 MiB limit applies to each profile. Keep the complete `ImportedConfig` to retain provider declarations.
+`Config::import_file` reads JSON, YAML, TOML and RustBinary (`.rbin`). Each profile can contain up to 16 MiB. Keep the complete `ImportedConfig` to retain provider declarations.
+
+The importer checks native profiles and supported Clash fields, including group references, rule targets and protocol options. It runs the same protocol parsers as the engine without creating outbounds or connection pools. Local VPN profiles may require access to certificate and key files. [Subscription restrictions](wiki/Profile-Workflows.md#import-and-activation) apply before those files can be read.
 
 ```yaml
 mixed-port: 17890
@@ -67,7 +69,9 @@ Groups support manual selection, latency testing, fallback, load balancing and a
 
 Subscription refreshes reuse unchanged nodes and their probe results. Changing a server or credentials under an existing name resets the affected node’s health and rebuilds the groups that depend on it. Manual selections survive while the selected name remains a member.
 
-A `relay` group chains two to eight distinct static TCP hops. Snell and ShadowsocksR work at any position. OpenVPN and SSTP require the first position and a unicast IPv4 literal for the second hop. See [hop restrictions](wiki/Transports.md#failover-and-ordered-chains) for the full list.
+Nodes and groups can carry Material Symbols metadata, including family, fill, weight, grade and optical size. Rust hosts can read these settings through `OutboundConfig::icon_metadata()` and render them in their own interface. [Icon configuration](wiki/Configuration.md#图标元数据)
+
+A `relay` group chains two to eight distinct static TCP hops. Only the first hop is dialed locally. Snell, ShadowsocksR, Mieru and GOST Relay without TLS can run at any position. GOST Relay over TLS, OpenVPN and SSTP must come first. OpenVPN and SSTP require a unicast IPv4 literal for the second hop. See [hop restrictions](wiki/Transports.md#failover-and-ordered-chains) for the full list.
 
 For UDP, automatic groups check destination and reply address support before selecting a member. A Snell listener needs a numeric reply source even for a domain target. UoT v2 uses per-packet addresses in this case. See [UDP routing](wiki/Transports.md#choosing-a-udp-path) for peer requirements.
 
@@ -100,6 +104,10 @@ rules: ["MATCH,DIRECT"]
 
 `native` returns real addresses. `hijack` follows `dns.enhanced-mode`. `auto` handles UDP port 53 A and AAAA queries by default. `disabled` routes DNS like other traffic. Explicit interception selectors replace the defaults. See [platform requirements](wiki/Home.en.md#packet-capture).
 
+Use `nameserver-policy` for client queries and `proxy-server-nameserver-policy` for node hostnames. A comma-separated key such as `'router.home.arpa, +.internal.example'` shares one upstream group across both selectors. Use `direct-nameserver` for direct dials. [Split DNS configuration](wiki/Configuration.md#节点和直连分流)
+
+When TUN uses Fake-IP, `fake-ip-filter` accepts domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. Matches use the current rule data and receive real DNS answers. [Fake-IP filter configuration](wiki/Configuration.md#fake-ip-过滤)
+
 ### Profile tools
 
 - [WebAssembly](wiki/Profile-Workflows.md#webassembly-interfaces) supports profile transforms, routing predicates and [HTTP policies for authorized TLS inspection](wiki/Profile-Workflows.md#http-policies). Each invocation starts with fresh state, a finite budget and no host imports by default. Rust hosts can link functions for reviewed profile transforms through `apply_trusted`.
@@ -112,8 +120,8 @@ The [protocol guide](wiki/Transports.md) covers UDP framing, authenticated liste
 
 | Path | Scope |
 | --- | --- |
-| Listeners | HTTP, SOCKS5, mixed, Shadowsocks 2017 and 2022, Snell v3–v5, and authenticated Trojan, VLESS and GOST Relay v1 over TLS. Each VLESS connection can carry up to 64 concurrent XUDP sessions. Authorized HTTP/1.1 TLS inspection is optional. On Linux and Android, REDIRECT accepts TCP. TPROXY accepts TCP and can bind UDP on the same port with `udp: true`. |
-| HTTP and SOCKS outbounds | HTTP CONNECT with optional TLS, SOCKS4/4a TCP, SOCKS5 CONNECT and UDP ASSOCIATE. An ordinary SOCKS5 CONNECT waits for the outbound relay. IP sniffing can require an early reply to obtain the client preface. |
+| Listeners | HTTP, SOCKS5, mixed, Shadowsocks 2017 and 2022, Snell v3–v5, and authenticated Trojan, VLESS and GOST Relay v1 over TLS. SOCKS5 and mixed listeners accept UDP ASSOCIATE and UoT v1/v2. Each VLESS connection can carry up to 64 concurrent XUDP sessions. Authorized HTTP/1.1 TLS inspection is optional. On Linux and Android, REDIRECT accepts TCP. TPROXY accepts TCP and can bind UDP on the same port with `udp: true`. |
+| HTTP and SOCKS outbounds | HTTP CONNECT with optional TLS, SOCKS4/4a TCP, SOCKS5 CONNECT, UDP ASSOCIATE and UoT v1/v2 with a compatible peer. An ordinary SOCKS5 CONNECT waits for the outbound relay. IP sniffing can require an early reply to obtain the client preface. |
 | Shadowsocks | AEAD 2017 and [Shadowsocks 2022](wiki/Transports.md#shadowsocks-2022) support TCP, native UDP and UoT v1/v2 in both directions. Each listener uses one credential. AES 2022 outbounds support SIP023 identity headers. TCP plugins require UoT for datagrams. |
 | ShadowsocksR, Snell | SSR supports native UDP for selected methods. Snell v3–v5 clients and listeners carry UDP over TCP. The listener routes each datagram independently and requires an IP source for replies. |
 | VMess, VLESS, Trojan | VMess clients and both ends of VLESS support plain UDP framing, PacketAddr for IP destinations and XUDP. Outbound associations isolate clients and destinations and accept multiple replies. Vision requires TLS 1.3 over TCP and carries UDP exclusively over XUDP. Clients can also use REALITY. Trojan carries addressed UDP frames over a reusable TLS stream. |
@@ -121,7 +129,9 @@ The [protocol guide](wiki/Transports.md) covers UDP framing, authenticated liste
 | Stream protocols | AnyTLS over TLS with UoT v1/v2, GOST Relay v1, Mieru v3 over TCP and SSH `direct-tcpip` with a pinned host key. SSH forwards TCP only. ShadowQUIC requires `quic`. |
 | Native traffic policy | On Linux and rooted Android, cgroup v2 eBPF marks new TCP and UDP sockets by UID. Corduit or the host can manage dual-stack policy routes. Windows uses IP Helper for Wintun routing and optional dynamic WFP filters to restrict selected executables to Wintun and loopback. See [platform checks](wiki/Verification.md#native-traffic-policy). |
 | IP tunnels and overlays | WireGuard, IKEv2/IPsec, Tailscale/Headscale and EasyTier. [SSTP](wiki/Transports.md#sstp) uses verified TLS and PPP for IPv4 TCP and UDP. OpenVPN uses `ip-tunnel` for userspace IPv4 TUN with AES-GCM and supports [tls-auth and tls-crypt v1](wiki/Transports.md#openvpn-control-channel). Some modes require elevated privileges or access to native network APIs. |
-| Optional transports | ShadowTLS v3, TUIC v4 with a token or v5 with a UUID and password, Hysteria v1 and Hysteria2. Hysteria2 negotiates datagram support with the server. |
+| Optional transports | ShadowTLS v3 carries TCP. TUIC v4 uses a token and v5 uses a UUID and password. Both support native datagrams and UDP over QUIC streams. Hysteria v1 and Hysteria2 support TCP and UDP. Hysteria2 requires server permission and QUIC DATAGRAM for UDP. |
+
+[Rootless tailnet services](wiki/Transports.md#rootless-tailnet-services) map selected TCP and UDP ports to loopback services through the Rust userspace stack. Each node has its own identity and does not need a system TUN device. Network-wide traffic capture has separate platform requirements.
 
 SOCKS5 UDP keeps an authenticated control connection per association and destination, accepts multiple replies, discards fragments and pins the relay to the control peer. Set `udp: false` for a TCP-only server. TUN capture is started through the platform API. The userspace stack carries IPv4 and IPv6 TCP/UDP. General ICMP forwarding and IP fragment reassembly are outside its scope.
 
@@ -141,10 +151,10 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## Operational boundaries
 
-The [integration test guide](wiki/Verification.md) covers subscription fixtures, client builds, rule set interoperability and device checks.
+CI checks loopback interoperability with pinned Concord, mihomo and sing-box releases. It also runs coverage-guided fuzzing for profiles, WebAssembly and packets, with longer runs on a weekly schedule. [Integration tests](wiki/Verification.md)
 
 Keep listeners on loopback unless remote access is intentional. Protect controller tokens, CA keys, subscription URLs and provider caches. [TLS inspection](wiki/Profile-Workflows.md#authorized-tls-inspection) requires authorized clients, a dedicated signing CA and independent origin verification. It handles HTTP/1.1 over CONNECT. HTTP/2, HTTP/3 and upgraded protocols are outside the inspection path.
 
-The [performance record](wiki/Performance.md) includes revisions, platform details and raw measurements. The December 2026 Windows comparison used Corduit 0.4.6 and a SOCKS5 DIRECT loopback workload. Those numbers describe that build and path. TUN, mobile networks, encrypted outbounds and DNS require separate measurements.
+The [SOCKS5 loopback tests](wiki/Verification.md#socks5-loopback-measurements) pair Corduit 0.4.9 with Concord v0.1.0+3 on Windows. UDP measures the time to verify sixteen replies per batch. The [four-engine TCP comparison](benches/relay/windows-x64-2026-12-24-socks5-tcp-paired.txt) measures bulk throughput, RTT and CPU time per GiB. Both tests sample the proxy process separately from the driver. See the [performance record](wiki/Performance.md) for build hashes and test conditions. TUN, mobile networks, encrypted outbounds and DNS require separate measurements.
 
 Report reproducible defects through [GitHub Issues](https://github.com/blueokanna/Corduit/issues). Include the revision, enabled features, target, address family and a redacted profile. Remove tokens, passwords, subscription URLs and private keys. See [LICENSE](LICENSE) for distribution terms.

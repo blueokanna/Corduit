@@ -114,6 +114,20 @@ impl OutboundProxy for MeteredOutbound {
                 .relay_tcp_with_connection(inbound, target, connection)
         })
     }
+    fn try_udp_submit(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &Arc<UdpReplySink>,
+    ) -> Result<bool> {
+        let sent = self
+            .dial
+            .try_scope(|| self.inner.try_udp_submit(target, data, sink))?;
+        if sent {
+            self.uploaded(&sink.tracker, data.len());
+        }
+        Ok(sent)
+    }
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
         self.dial
             .try_scope(|| self.inner.udp_submit(target, data, sink))?;

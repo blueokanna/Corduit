@@ -80,6 +80,20 @@ impl OutboundProxy for DirectOutbound {
             })
     }
 
+    #[cfg(any(unix, windows))]
+    fn try_udp_submit(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &Arc<UdpReplySink>,
+    ) -> Result<bool> {
+        let Some(session) = self.udp_sessions.try_existing(sink, target) else {
+            return Ok(false);
+        };
+        self.dial.ensure_active()?;
+        session.try_send(data)
+    }
+
     /// Session-based submission; replies stream back through `sink`.
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
         self.udp_sessions
@@ -173,6 +187,9 @@ impl DirectOutbound {
 
     fn open_udp(&self, sink: SessionSink, target: &TargetAddr) -> Result<DirectUdpSession> {
         let socket = self.connect_udp(target, Duration::from_secs(10), DIRECT_UDP_POLL)?;
+        // The reply reader waits for readiness before receiving on these platforms.
+        #[cfg(any(unix, windows))]
+        socket.set_nonblocking(true)?;
         let target = if sink
             .upgrade()
             .is_some_and(|sink| sink.prefers_ip_reply(target))
@@ -204,12 +221,37 @@ impl UdpSession for DirectUdpSession {
     }
 
     fn send(&self, data: &[u8]) -> Result<()> {
+        if self.try_send(data)? {
+            return Ok(());
+        }
+        #[cfg(any(unix, windows))]
+        {
+            use crate::common::readiness::{Events, wait};
+            let write = Events {
+                read: false,
+                write: true,
+            };
+            if wait([&self.socket], [write], DIRECT_UDP_POLL)?[0].write && self.try_send(data)? {
+                return Ok(());
+            }
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into())
+    }
+}
+
+impl DirectUdpSession {
+    fn try_send(&self, data: &[u8]) -> Result<bool> {
         if !self.sink.active() {
             return Err(Error::network("DIRECT UDP association closed"));
         }
-        datagram::send(&self.socket, data)?;
-        *self.last_active.lock() = Instant::now();
-        Ok(())
+        match datagram::send(&self.socket, data) {
+            Ok(()) => {
+                *self.last_active.lock() = Instant::now();
+                Ok(true)
+            }
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -300,6 +342,40 @@ mod tests {
         let tcp = proxy.as_direct().unwrap().open_tcp(&target).unwrap();
         assert_eq!(tcp.peer_addr().unwrap(), addr);
         assert_eq!(resolver.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn nonblocking_submission_only_uses_the_live_mapping_of_its_owner() {
+        let manager = manager(Arc::default());
+        let proxy = manager.get_proxy("local").unwrap();
+        let tracker = manager.connection_tracker();
+        let client = || UdpReplySink::with_tracker(tracker.clone(), |_, _| ());
+        let sink = client();
+        let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        origin
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let target = TargetAddr::Ip(origin.local_addr().unwrap());
+        let send = |s: &Arc<UdpReplySink>| proxy.try_udp_submit(&target, b"warm", s).unwrap();
+        assert!(!send(&sink));
+        proxy.udp_submit(&target, b"open", &sink).unwrap();
+        let mut bytes = [0; 16];
+        let (n, first) = origin.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..n], b"open");
+        assert!(!send(&client()));
+        assert!(send(&sink));
+        let (n, peer) = origin.recv_from(&mut bytes).unwrap();
+        assert_eq!(first, peer);
+        assert_eq!(&bytes[..n], b"warm");
+        assert!(
+            proxy
+                .try_udp_submit(&target, &vec![0; 65_508], &sink)
+                .is_err()
+        );
+        proxy.disconnect().unwrap();
+        assert!(!send(&sink));
+        assert_eq!(tracker.route_totals(), (8, 0, 0, 0));
     }
 
     #[test]

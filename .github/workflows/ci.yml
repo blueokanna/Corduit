@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '39 3 * * 2'
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,6 +20,7 @@ jobs:
   # ---- Native matrix: build + full test on the three desktop OSes ----------
   native:
     name: ${{ matrix.os }} (stable)
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -71,15 +77,29 @@ jobs:
           export CORDUIT_SING_BOX="$work/$archive/sing-box"
           python3 scripts/check_sing_box.py
 
-      - name: Fuzz profiles, Wasm and dual-stack packets with LLVM coverage
-        if: runner.os == 'Linux'
-        timeout-minutes: 15
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      - name: Check Shadowsocks ingress against Concord and mihomo
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
+        shell: pwsh
         run: |
-          python3 scripts/fuzz_profiles.py --runs 512
-          python3 scripts/fuzz_profiles.py --target wasm_transform --runs 4096
-          python3 scripts/fuzz_profiles.py --target wire_packets --runs 32768
+          $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'clash-peers')
+          function Get-PeerAsset($url, $file, $sha256) {
+            curl.exe -fsSL --retry 3 --max-time 120 $url -o $file
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $file).Hash -ne $sha256) {
+              throw "Could not verify $file"
+            }
+          }
+          $env:CORDUIT_CONCORD = Join-Path $work.FullName 'concord.exe'
+          Get-PeerAsset 'https://github.com/concord-net/concord/releases/download/v0.1.0%2B3/concord-v0.1.0.3-x86_64-pc-windows-msvc.exe' $env:CORDUIT_CONCORD '6ddccdbb94b4fb5de537ea2f649142a4fca306826711729fd099ef42cbb94d42'
+          $archive = Join-Path $work.FullName 'mihomo.zip'
+          Get-PeerAsset 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-v1.19.35.zip' $archive '802bfedf75c9ae55dbf8140941467dffb38750e802a2332dc3f6ad66fc436a18'
+          Expand-Archive -LiteralPath $archive -DestinationPath $work.FullName
+          $env:CORDUIT_MIHOMO = Join-Path $work.FullName 'mihomo-windows-amd64.exe'
+          $result = cargo test --locked --all-features --test transport_interop -- --ignored --exact --test-threads=1 --color=never concord_shadowsocks mihomo_shadowsocks_and_uot
+          $result
+          if ($LASTEXITCODE -ne 0 -or -not ($result -match '^test result: ok\. 2 passed;')) {
+            throw 'The two required Concord and mihomo peer tests must both pass'
+          }
 
       - name: Linux dual-stack TUN, cgroup eBPF and transparent UDP in isolated network namespaces
         if: runner.os == 'Linux'
@@ -150,6 +170,7 @@ jobs:
   # ---- MSRV job: the declared rust-version must really compile --------------
   msrv:
     name: MSRV 1.95 (${{ matrix.os }})
+    if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -200,7 +221,8 @@ jobs:
 
   # ---- Android: cross-check via `cross` (handles the NDK in Docker) --------
   android:
-    name: Android (aarch64 + x86_64)
+    name: Android (aarch64 + armv7 + x86_64)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -208,7 +230,7 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android, x86_64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -225,6 +247,13 @@ jobs:
         with:
           command: check
           target: x86_64-linux-android
+          args: --locked --workspace --all-targets --all-features
+
+      - name: Cross check armv7 (Android)
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: check
+          target: armv7-linux-androideabi
           args: --locked --workspace --all-targets --all-features
 
       # Full-feature Android at the declared MSRV, with the NDK toolchain.
@@ -244,6 +273,7 @@ jobs:
   # ---- iOS: cross-check on macOS (needs the Xcode toolchain) ---------------
   ios:
     name: iOS (aarch64-apple-ios)
+    if: github.event_name != 'schedule'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -285,6 +315,7 @@ jobs:
 
   harmonyos:
     name: HarmonyOS (aarch64-unknown-linux-ohos)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -303,6 +334,7 @@ jobs:
   # ---- Lints: keep the tree warning-free -----------------------------------
   lint:
     name: clippy (stable)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -320,11 +352,15 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Format check
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path scripts/profile-policy/Cargo.toml -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
   # ---- Feature matrix: the optional QUIC/TUIC/Hysteria2 code must compile ---
   features:
     name: feature matrix (ubuntu)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -349,9 +385,9 @@ jobs:
       - name: Test (std, no optional protocols)
         run: cargo test --locked --workspace --no-default-features --features std
 
-      - name: Check independent tunnel and QUIC features
+      - name: Check independent tunnel, mesh, QUIC and ShadowTLS features
         run: |
-          for feature in sstp-core ip-tunnel sstp quic tuic hysteria hysteria2; do
+          for feature in sstp-core ip-tunnel wireguard ikev2 sstp tailscale easytier quic tuic hysteria hysteria2 shadowtls; do
             cargo check --locked --no-default-features --features "$feature" --lib
           done
 
@@ -362,9 +398,66 @@ jobs:
           cargo check --locked --no-default-features --features reality-core --target x86_64-unknown-none
       - name: Test (no_std core)
         run: cargo test --locked --no-default-features --features reality-core --lib
+
+  fuzz:
+    name: LLVM fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: profile_roundtrip, runs: 512, extended: 50000 }
+          - { target: wasm_transform, runs: 4096, extended: 100000 }
+          - { target: wire_packets, runs: 32768, extended: 1000000 }
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          shared-key: fuzz-${{ matrix.target }}
+      - name: Verify the compiler-rt fuzzing runtime
+        run: |
+          runtime=libclang_rt.fuzzer-x86_64.a
+          clang_path=$(command -v clang || true)
+          if [[ -z "$clang_path" ]] || [[ ! -f "$("$clang_path" --print-file-name="$runtime")" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install --no-install-recommends -y clang libclang-rt-dev
+            clang_path=/usr/bin/clang
+          fi
+          test -f "$("$clang_path" --print-file-name="$runtime")"
+          echo "CLANG=$clang_path" >> "$GITHUB_ENV"
+      - name: Run coverage-guided fuzzing
+        env:
+          TARGET: ${{ matrix.target }}
+          RUNS: ${{ matrix.runs }}
+          EXTENDED: ${{ matrix.extended }}
+        run: |
+          seed=20261224
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            RUNS=$EXTENDED
+            seed=$(((GITHUB_RUN_ID + GITHUB_RUN_ATTEMPT) % 4294967295 + 1))
+          fi
+          python3 scripts/fuzz_profiles.py --target "$TARGET" --runs "$RUNS" --seed "$seed" --work "$RUNNER_TEMP/corduit-fuzz"
+      - name: Retain failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/corduit-fuzz/crash-*
+            ${{ runner.temp }}/corduit-fuzz/timeout-*
+            ${{ runner.temp }}/corduit-fuzz/oom-*
+          retention-days: 14
+
   wiki:
     name: Publish Wiki
-    needs: [native, msrv, lint, features]
+    needs: [native, msrv, android, ios, harmonyos, lint, features, fuzz]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

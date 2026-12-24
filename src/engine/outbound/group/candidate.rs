@@ -4,7 +4,7 @@ use super::{
     relay_success,
 };
 use crate::common::stream::BoxStream;
-use crate::engine::config::validator::MAX_GROUP_DEPTH;
+use crate::engine::config::group_options::MAX_GROUP_DEPTH;
 use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{TargetAddr, tcp};

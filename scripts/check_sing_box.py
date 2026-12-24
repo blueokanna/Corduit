@@ -13,6 +13,8 @@ VERSION = '1.14.10'
 TESTS = (
     'sing_box_srs_matches_source_and_preserves_rules_on_unsupported_updates',
     'authenticated_socks5_tcp_and_udp',
+    'authenticated_socks5_uot_versions',
+    'socks5_ingress_uot_with_sing_box',
     'shadowsocks_tcp_and_udp',
     'shadowsocks_2022_tcp_and_udp',
     'vmess_tcp_and_udp',

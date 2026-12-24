@@ -1,9 +1,11 @@
 //! One HTTP/2 connection per tunnel. The codec retains both flow-control
 //! windows and partial frames across socket timeouts.
-use super::HttpOptions;
-use super::grpc::{self, Grpc};
+use super::grpc;
 use crate::common::stream::{BoxStream, SyncStream};
 use crate::crypto::uuid::Uuid;
+#[cfg(test)]
+use crate::engine::config::transport::{Grpc, HttpOptions};
+use crate::engine::config::transport::{H2Config, Xhttp, XhttpMode as Mode};
 use courierust::courierust_bytes::Bytes;
 use courierust::courierust_error::ErrorKind;
 use courierust::courierust_h2::connection::{Config, Connection, Event};
@@ -24,22 +26,6 @@ mod tests;
 
 const CHUNK: usize = 16 * 1024;
 const IO_BUDGET: Duration = Duration::from_secs(30);
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-pub(in crate::engine::outbound) enum Mode {
-    One,
-    Split,
-    Packet,
-}
-
-pub(in crate::engine::outbound) struct Xhttp {
-    pub http: HttpOptions,
-    pub mode: Mode,
-    pub no_grpc: bool,
-    pub padding: usize,
-    pub max_post: usize,
-    pub interval: Duration,
-}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -124,11 +110,6 @@ impl courierust_io::Write for Io {
     fn flush(&mut self) -> courierust::Result<()> {
         self.0.lock().flush().map_err(Into::into)
     }
-}
-
-pub(in crate::engine::outbound) enum H2Config {
-    Xhttp(Xhttp),
-    Grpc(Grpc),
 }
 
 impl H2Config {

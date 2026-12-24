@@ -1,87 +1,18 @@
 //! Xray's Tun and TunMulti carry a stream of uncompressed protobuf byte fields.
-use super::authority;
-use crate::engine::error::{Error, Result};
+use crate::engine::config::transport::Grpc;
 use courierust::courierust_bytes::Bytes;
 use courierust::courierust_grpc::{
     CONTENT_TYPE, DEFAULT_MAX_MESSAGE_SIZE, TE_VALUE, proto, status,
 };
 use courierust::courierust_hpack::{HeaderField, HeaderList};
 use courierust::courierust_http::header::{HeaderName, HeaderValue};
-use nextjson::Map;
 use std::io::{self, Read};
 
 const FRAME_PREFIX: usize = 5;
 // One tag and at most four varint bytes for the 4 MiB message limit.
 const MAX_FIELD_PREFIX: usize = 1 + 4;
 
-pub(in crate::engine::outbound) struct Grpc {
-    host: String,
-    path: String,
-    pub multi: bool,
-}
-
 impl Grpc {
-    pub(super) fn parse(options: &Map, sni: &str, inline: bool) -> Result<Self> {
-        let mut service = None;
-        let mut multi = None;
-        let mut host = sni;
-        for (key, value) in options.iter() {
-            match key {
-                "type" if inline => (),
-                "authority" => {
-                    host = value
-                        .as_str()
-                        .ok_or_else(|| Error::config("Invalid gRPC authority"))?
-                }
-                "grpc-service-name" | "serviceName" if service.is_none() => {
-                    service = Some(
-                        value
-                            .as_str()
-                            .ok_or_else(|| Error::config("Invalid gRPC service name"))?,
-                    );
-                }
-                "multiMode" if multi.is_none() => {
-                    multi = Some(
-                        value
-                            .as_bool()
-                            .ok_or_else(|| Error::config("Invalid gRPC multiMode"))?,
-                    );
-                }
-                "grpc-mode" if multi.is_none() => {
-                    multi = Some(match value.as_str() {
-                        Some("gun") => false,
-                        Some("multi") => true,
-                        _ => return Err(Error::config("Invalid gRPC mode")),
-                    });
-                }
-                _ => return Err(Error::config("Unsupported or conflicting gRPC option")),
-            }
-        }
-        let multi = multi.unwrap_or(false);
-        let service = service.unwrap_or("");
-        let valid = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
-        if service.len() > 1024
-            || !service.bytes().all(|b| valid(b) || b == b'/')
-            || service.split('/').any(|part| matches!(part, "." | ".."))
-        {
-            return Err(Error::config("Invalid gRPC service path"));
-        }
-        let path = if let Some(custom) = service.strip_prefix('/') {
-            if !custom.contains('/') || custom.split('/').any(str::is_empty) {
-                return Err(Error::config("Expected a full gRPC method path"));
-            }
-            service.to_owned()
-        } else {
-            let method = if multi { "TunMulti" } else { "Tun" };
-            format!("/{}/{method}", service.replace('/', "%2F"))
-        };
-        Ok(Self {
-            host: authority(host)?,
-            path,
-            multi,
-        })
-    }
-
     pub(super) fn headers(&self) -> io::Result<HeaderList> {
         let field = |name, value| HeaderField::new(HeaderName::from_lowercase(name), value);
         Ok(vec![

@@ -1,14 +1,11 @@
 //! RFC 4251 strings and RFC 4253 packets with OpenSSH's RFC 5647 AES-GCM framing.
+pub(super) use crate::engine::ssh_wire::{Fields, invalid};
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::io::{self, Read, Write};
 
 const MAX_PACKET: usize = 64 * 1024;
 const TAG: usize = 16;
-
-pub(super) fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
 
 pub(super) fn random(out: &mut [u8]) -> io::Result<()> {
     SystemRandom::new()
@@ -23,40 +20,6 @@ pub(super) fn uint(out: &mut Vec<u8>, n: u32) {
 pub(super) fn string(out: &mut Vec<u8>, s: &[u8]) {
     uint(out, s.len() as u32);
     out.extend_from_slice(s);
-}
-
-pub(super) struct Fields<'a>(pub &'a [u8]);
-
-impl<'a> Fields<'a> {
-    pub fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        let (value, rest) = self
-            .0
-            .split_at_checked(n)
-            .ok_or_else(|| invalid("Truncated SSH field"))?;
-        self.0 = rest;
-        Ok(value)
-    }
-
-    pub fn byte(&mut self) -> io::Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    pub fn uint(&mut self) -> io::Result<u32> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    pub fn string(&mut self) -> io::Result<&'a [u8]> {
-        let n = self.uint()?;
-        self.take(n as usize)
-    }
-
-    pub fn end(self) -> io::Result<()> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(invalid("Trailing SSH fields"))
-        }
-    }
 }
 
 pub(super) struct Cipher {

@@ -54,7 +54,7 @@ def build(host, runtime, target):
     raise ValueError(f'Cargo did not report a {target} executable')
 
 
-def exercise(binary, work, runs, target):
+def exercise(binary, work, runs, target, seed):
     corpus = work / 'corpus'
     corpus.mkdir(parents=True, exist_ok=True)
     if target == 'wasm_transform':
@@ -74,6 +74,9 @@ def exercise(binary, work, runs, target):
         for name, body in [
             ('ipv4', '017f0000010035'), ('ipv6', '04' + '00' * 15 + '0101bb'),
             ('domain', '03076578616d706c6501bb'),
+            ('uot-ipv4', '007f00000100350000'),
+            ('uot-ipv6', '01' + '00' * 15 + '0101bb00012a'),
+            ('uot-domain', '02076578616d706c6501bb0000'),
             ('sip022-variable', '03076578616d706c6501bb00010102'),
             ('sip022-client', '00' + '00' * 7 + '640001ff017f0000010035'),
             ('sip022-reply', '01' + '00' * 7 + '82' + '07' * 8 + '000004' + '00' * 15 + '0101bb'),
@@ -96,7 +99,7 @@ def exercise(binary, work, runs, target):
         for strategy in range(8):
             (corpus / f'group-{strategy}').write_bytes(bytes([
                 strategy | (128 if strategy % 2 else 0), 1, 187, 141, 0, 53, 209, 0, strategy]))
-    command = [binary, corpus, f'-runs={runs}', '-seed=20261224', f'-max_len={limit}',
+    command = [binary, corpus, f'-runs={runs}', f'-seed={seed}', f'-max_len={limit}',
                '-rss_limit_mb=2048', '-timeout=30']
     counters = coverage = False
     completed = 0
@@ -120,17 +123,21 @@ def exercise(binary, work, runs, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runs', type=int, default=512)
+    parser.add_argument('--seed', type=int, default=20261224)
     parser.add_argument('--target', choices=TARGETS, default='profile_roundtrip')
     parser.add_argument('--work', type=Path)
     parser.add_argument('--runtime', type=Path, help='MSVC compiler-rt coverage thunk archive')
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('--runs must be positive')
+    if not 1 <= args.seed <= 4294967295:
+        parser.error('--seed must be a nonzero 32-bit unsigned integer')
     try:
         version = subprocess.check_output(['rustc', '-vV'], cwd=ROOT, text=True)
         host = next(line[6:] for line in version.splitlines() if line.startswith('host: '))
         work = args.work or ROOT / 'target' / TARGETS[args.target]
-        exercise(build(host, args.runtime, args.target), work.resolve(), args.runs, args.target)
+        exercise(build(host, args.runtime, args.target), work.resolve(), args.runs, args.target,
+                 args.seed)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'{args.target} check failed. {error}\n')
 

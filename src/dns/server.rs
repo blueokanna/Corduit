@@ -383,7 +383,7 @@ mod tests {
 
         let mut policy = HashMap::new();
         policy.insert(
-            "+.node.test".to_string(),
+            "exact.test, +.node.test".to_string(),
             vec![format!("udp://127.0.0.1:{port}")],
         );
         let server = listener(EngineDnsSettings {
@@ -392,13 +392,14 @@ mod tests {
             ..EngineDnsSettings::default()
         });
 
-        let reply = Message::parse(&ask_udp(server.bound()[0], &query_for("entry.node.test")))
-            .expect("a parsable reply");
-        assert_eq!(reply.answers.len(), 1);
-        assert_eq!(
-            reply.answers[0].rdata,
-            RData::A("203.0.113.7".parse().expect("ip"))
-        );
+        for response in [
+            ask_udp(server.bound()[0], &query_for("entry.node.test")),
+            ask_tcp(server.bound()[1], &query_for("exact.test")),
+        ] {
+            let reply = Message::parse(&response).expect("a parsable reply");
+            assert_eq!(reply.answers.len(), 1);
+            assert_eq!(reply.answers[0].rdata, RData::A([203, 0, 113, 7].into()));
+        }
 
         server.stop();
         drop(handle);

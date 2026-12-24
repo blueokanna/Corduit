@@ -980,6 +980,21 @@ impl RuleProviderManager {
         }
     }
 
+    pub(crate) fn matches_domain(&self, names: &[String], domain: &str) -> bool {
+        let input = RuleMatchInput {
+            domain: Some(domain),
+            no_resolve: true,
+            ..Default::default()
+        };
+        let providers = self.providers.read();
+        names.iter().any(|name| {
+            providers.get(name).is_some_and(|provider| {
+                provider.config().behavior == RuleProviderBehavior::Domain
+                    && provider.matches(&input)
+            })
+        })
+    }
+
     /// Whether the named set carries address entries a resolved answer could
     /// decide. Unknown providers answer `false`, the same default that makes
     /// their rules never match.
@@ -1675,6 +1690,41 @@ mod tests {
             process_path: Some(r"C:\Tools\curl.exe"),
             ..RuleMatchInput::default()
         }));
+    }
+
+    #[test]
+    fn classical_process_wildcards_require_metadata_and_work_in_logical_rules() {
+        let set = test_provider(RuleProviderBehavior::Classical)
+            .compile_payload(
+                br"AND,((PROCESS-NAME-WILDCARD,tool?.exe),(PROCESS-PATH-WILDCARD,C:\Tools\*))",
+            )
+            .unwrap();
+        let input = RuleMatchInput {
+            process_name: Some("TOOL4.EXE"),
+            process_path: Some(r"c:\tools\tool4.exe"),
+            ..RuleMatchInput::default()
+        };
+        assert!(set.matches(&input));
+        for mismatch in [
+            RuleMatchInput {
+                process_path: None,
+                ..input
+            },
+            RuleMatchInput {
+                process_name: Some("tool24.exe"),
+                ..input
+            },
+            RuleMatchInput {
+                process_path: Some(r"c:\opt\tool4.exe"),
+                ..input
+            },
+        ] {
+            assert!(!set.matches(&mismatch));
+        }
+        let all_names = test_provider(RuleProviderBehavior::Classical)
+            .compile_payload(b"PROCESS-NAME-WILDCARD,*")
+            .unwrap();
+        assert!(!all_names.matches(&RuleMatchInput::default()));
     }
 
     #[test]

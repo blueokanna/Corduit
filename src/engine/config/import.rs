@@ -1,7 +1,7 @@
 //! Strict, offline import. No runtime providers, listeners or global settings are touched.
 pub(crate) mod codec;
 mod nodes;
-pub(in crate::engine) use nodes::options as validate_node_options;
+use super::fields::{invalid, text, unknown};
 pub(in crate::engine) use nodes::provider_candidates;
 pub(crate) use nodes::provider_nodes;
 mod providers;
@@ -193,6 +193,7 @@ impl ImportedConfig {
             .iter()
             .map(|p| (p.name.as_str(), p.behavior))
             .collect();
+        validator::ConfigValidator::validate_fake_ip_providers(&config.dns, &sets)?;
         let mut predicates = rule_compiler::PredicateValidator::default();
         for (i, rule) in config.rules.iter().enumerate() {
             rules::validate(
@@ -274,7 +275,7 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
                 )
             }));
     let (general, inbounds) = settings::listeners(&mut root, clash)?;
-    let dns = settings::dns(&mut root, clash)?;
+    let mut dns = settings::dns(&mut root, clash)?;
     let (proxy_providers, rule_providers) = providers::read(&mut root, clash)?;
     let (outbounds, clash_nodes) = nodes::read(&mut root, clash)?;
     let aliases = if clash {
@@ -282,6 +283,14 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
     } else {
         Map::new()
     };
+    for selector in &mut dns.fake_ip_filter {
+        if let Ok(Some(crate::tun_config::FakeIpRule::GeoSite(category))) =
+            crate::tun_config::FakeIpRule::parse(selector)
+            && let Some(provider) = aliases.get(category).and_then(Value::as_str)
+        {
+            *selector = format!("rule-set:{provider}");
+        }
+    }
     let parse_table = |values: Vec<Value>, label: &str| {
         values
             .into_iter()
@@ -328,23 +337,6 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
     Ok((profile, clash_nodes))
 }
 
-fn invalid(path: &str, message: &str) -> Error {
-    Error::config(format!("{path}: {message}"))
-}
-
-fn unknown(path: &str, key: &str) -> Error {
-    let field = if key.len() <= 64
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        key
-    } else {
-        "<field>"
-    };
-    invalid(&format!("{path}.{field}"), "unsupported field")
-}
-
 fn object(value: Value, path: &str) -> Result<Map> {
     value
         .into_object()
@@ -357,13 +349,6 @@ fn array(root: &mut Map, key: &str) -> Result<Vec<Value>> {
         Some(Value::Array(values)) => Ok(values),
         _ => Err(invalid(key, "expected an array")),
     }
-}
-
-fn text<'a>(value: &'a Value, path: &str) -> Result<&'a str> {
-    value
-        .as_str()
-        .filter(|s| !s.trim().is_empty() && !s.contains(['\r', '\n', '\0']))
-        .ok_or_else(|| invalid(path, "expected a non-empty string"))
 }
 
 fn rename(map: &mut Map, from: &str, to: &str, path: &str) -> Result<()> {

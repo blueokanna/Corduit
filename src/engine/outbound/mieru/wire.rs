@@ -33,6 +33,12 @@ pub(super) struct Credentials {
     hash: [u8; 32],
 }
 
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.hash);
+    }
+}
+
 impl Credentials {
     pub(super) fn new(user: &str, password: &str) -> Self {
         let mut hash = Sha256::new();
@@ -70,6 +76,12 @@ impl Credentials {
 struct Direction {
     key: [u8; 32],
     nonce: [u8; NONCE],
+}
+
+impl Drop for Direction {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.key);
+    }
 }
 
 impl Direction {
@@ -343,6 +355,7 @@ pub(super) fn start(
         closed: false,
     };
     sender.send(io, OPEN, request)?;
+    io.flush()?;
     let mut nonce = [0; NONCE];
     io.read_exact(&mut nonce)?;
     if nonce[..16] == seed[..16] || nonce[20..] != credentials.user_id(&nonce) {
@@ -412,6 +425,106 @@ mod tests {
         let header = Header::parse(&data, 0x61052030, 1, minute).unwrap();
         assert_eq!((header.kind, header.size, header.prefix), (RECEIVE, 10, 63));
         assert_eq!(&body[..10], &[5, 0, 0, 1, 127, 0, 0, 1, 236, 31]);
+    }
+
+    #[test]
+    fn socks_gost_mieru_chain_preserves_domains_and_first_payload() {
+        use crate::common::CancellationToken;
+        use crate::engine::config::Config;
+        use crate::engine::outbound::{OutboundManager, TargetAddr, group::chain::tests::accept};
+        use std::{net::TcpListener, sync::Arc, thread, time::Duration};
+
+        for eager in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let profile = Config::import_yaml(&format!(r#"
+proxies:
+  - {{type: socks5, name: entry, server: 127.0.0.1, port: {port}}}
+  - {{type: gost-relay, name: middle, server: only-at-entry.invalid, port: 3128, nodelay: {eager}}}
+  - {{type: mieru, name: exit, server: exit.invalid, port: 1080, username: wire, password: test-only}}
+proxy-groups:
+  - {{type: relay, name: path, proxies: [entry, middle, exit]}}
+rules: ['MATCH,path']"#)).unwrap();
+            let manager =
+                OutboundManager::new(Arc::new(parking_lot::RwLock::new(profile.config))).unwrap();
+            let worker = thread::spawn(move || {
+                let mut io = accept(listener);
+                let expected = b"\x01\x01\0\x13\x02\0\x10\x03\x0cexit.invalid\x04\x38";
+                let mut request = [0; 23];
+                io.read_exact(&mut request).unwrap();
+                assert_eq!(&request, expected);
+                if eager {
+                    io.write_all(&[1, 0, 0, 0]).unwrap();
+                }
+                let credentials = Credentials::new("wire", "test-only");
+                let mut nonce = [0; NONCE];
+                io.read_exact(&mut nonce).unwrap();
+                assert_eq!(credentials.user_id(&nonce), nonce[20..]);
+                let mut meta = [0; META + TAG];
+                io.read_exact(&mut meta).unwrap();
+                // The OPEN can cross a two-minute key boundary in flight.
+                let received = now().unwrap();
+                let mut rx = [received, received.saturating_sub(120)]
+                    .into_iter()
+                    .find_map(|time| {
+                        let mut rx = Direction {
+                            key: credentials.key(time),
+                            nonce,
+                        };
+                        let mut header = meta;
+                        rx.open(&mut header).ok()?;
+                        meta = header;
+                        Some(rx)
+                    })
+                    .expect("authenticated Mieru OPEN");
+                assert_eq!(meta[0], OPEN);
+                let len = u16::from_be_bytes([meta[15], meta[16]]) as usize;
+                let mut payload = vec![0; len + TAG + meta[17] as usize];
+                io.read_exact(&mut payload).unwrap();
+                rx.open(&mut payload[..len + TAG]).unwrap();
+                assert_eq!(&payload[..len], b"\x05\x01\0\x03\x06origin\x01\xbb");
+
+                let mut reply = if eager { Vec::new() } else { vec![1, 0, 0, 0] };
+                nonce[0] ^= 1;
+                let hint = credentials.user_id(&nonce);
+                nonce[20..].copy_from_slice(&hint);
+                reply.extend_from_slice(&nonce);
+                let mut tx = Direction { key: rx.key, nonce };
+                let data = b"\x05\0\0\x01\x7f\0\0\x01\0\x50ready";
+                let mut header = [0; META];
+                header[0] = OPENED;
+                header[2..14].copy_from_slice(&meta[2..14]);
+                header[15..17].copy_from_slice(&(data.len() as u16).to_be_bytes());
+                tx.seal(&mut reply, &header).unwrap();
+                tx.seal(&mut reply, data).unwrap();
+                io.write_all(&reply).unwrap();
+                io.read_exact(&mut meta).unwrap();
+                rx.open(&mut meta).unwrap();
+                assert_eq!(meta[0], SEND);
+                assert_eq!(&meta[22..24], &[0, 4]);
+                let mut upload = vec![0; 4 + TAG + meta[24] as usize];
+                io.read_exact(&mut upload).unwrap();
+                rx.open(&mut upload[..4 + TAG]).unwrap();
+                assert_eq!(&upload[..4], b"ping");
+            });
+            let path = manager.get_proxy("path").unwrap();
+            let mut tunnel = path
+                .tcp_dialer()
+                .unwrap()
+                .dial_tcp(
+                    &CancellationToken::new(),
+                    &TargetAddr::Domain("origin".into(), 443),
+                )
+                .unwrap();
+            tunnel
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut greeting = [0; 5];
+            tunnel.read_exact(&mut greeting).unwrap();
+            assert_eq!(&greeting, b"ready");
+            tunnel.write_all(b"ping").unwrap();
+            worker.join().unwrap();
+        }
     }
 
     fn direction() -> Direction {

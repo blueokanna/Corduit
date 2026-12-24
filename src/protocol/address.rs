@@ -245,6 +245,14 @@ impl Address {
     /// path). The read is bounded by the socket's read timeout.
     #[cfg(feature = "std")]
     pub fn read_from_reader<R: std::io::Read>(reader: &mut R) -> Result<Self> {
+        Self::read_with_address_type(reader, AddressType::try_from)
+    }
+
+    #[cfg(feature = "std")]
+    pub(super) fn read_with_address_type<R: std::io::Read>(
+        reader: &mut R,
+        decode_type: impl FnOnce(u8) -> Result<AddressType>,
+    ) -> Result<Self> {
         let mut get = |buf: &mut [u8]| -> Result<()> {
             reader
                 .read_exact(buf)
@@ -252,7 +260,7 @@ impl Address {
         };
         let mut one = [0u8; 1];
         get(&mut one)?;
-        let addr_type = AddressType::try_from(one[0])?;
+        let addr_type = decode_type(one[0])?;
 
         match addr_type {
             AddressType::IPv4 => {
@@ -329,32 +337,36 @@ fn take_u16(buf: &mut &[u8]) -> Result<u16> {
 
 impl<'a> AddressRef<'a> {
     pub fn parse(buf: &'a [u8]) -> Result<(Self, usize)> {
-        let mut rest: &[u8] = buf;
-        let addr = Self::parse_buf(&mut rest)?;
-        Ok((addr, buf.len() - rest.len()))
+        Self::parse_with_address_type(buf, AddressType::try_from)
     }
 
-    fn parse_buf(buf: &mut &'a [u8]) -> Result<Self> {
-        let addr_type = AddressType::try_from(take_byte(buf)?)?;
-        match addr_type {
+    pub(super) fn parse_with_address_type(
+        buf: &'a [u8],
+        decode_type: impl FnOnce(u8) -> Result<AddressType>,
+    ) -> Result<(Self, usize)> {
+        let original_len = buf.len();
+        let mut rest = buf;
+        let buf = &mut rest;
+        let addr = match decode_type(take_byte(buf)?)? {
             AddressType::IPv4 => {
                 let ip: [u8; 4] = take(buf, 4)?.try_into().unwrap();
                 let port = take_u16(buf)?;
-                Ok(Self::Ipv4(Ipv4Addr::from(ip), port))
+                Self::Ipv4(Ipv4Addr::from(ip), port)
             }
             AddressType::IPv6 => {
                 let ip: [u8; 16] = take(buf, 16)?.try_into().unwrap();
                 let port = take_u16(buf)?;
-                Ok(Self::Ipv6(Ipv6Addr::from(ip), port))
+                Self::Ipv6(Ipv6Addr::from(ip), port)
             }
             AddressType::Domain => {
                 let len = usize::from(take_byte(buf)?);
                 let domain = core::str::from_utf8(take(buf, len)?)
                     .map_err(|_| ProtocolError::AddressParse("Invalid UTF-8 domain".into()))?;
                 let port = take_u16(buf)?;
-                Ok(Self::Domain(domain, port))
+                Self::Domain(domain, port)
             }
-        }
+        };
+        Ok((addr, original_len - rest.len()))
     }
 
     #[inline]

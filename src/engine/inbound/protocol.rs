@@ -6,6 +6,7 @@ mod snell;
 mod tests;
 mod tls;
 mod udp;
+pub(super) use wire::UotHeader;
 mod wire;
 
 use super::{InboundListener, bind_tcp_listener, session::Session};
@@ -23,7 +24,7 @@ use courierust::courierust_tls::{Identity, ServerConfig, TlsAcceptor, TlsVersion
 use parking_lot::{Mutex, RwLock};
 pub(super) use psk::SaltHistories;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -98,6 +99,22 @@ fn pem(path: &str) -> Result<String> {
     Ok(text)
 }
 
+fn bind_pair(
+    port: u16,
+    mut bind_tcp: impl FnMut() -> Result<(TcpListener, SocketAddr)>,
+) -> Result<(TcpListener, SocketAddr, UdpSocket)> {
+    // TCP and UDP have separate port spaces. Only an ephemeral request may move.
+    let mut retries = if port == 0 { 15 } else { 0 };
+    loop {
+        let (tcp, addr) = bind_tcp()?;
+        match UdpSocket::bind(addr) {
+            Ok(udp) => return Ok((tcp, addr, udp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => retries -= 1,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 impl InboundListener for ProtocolInbound {
     fn start(&self) -> Result<()> {
         let mut running = self.running.lock();
@@ -135,12 +152,18 @@ impl InboundListener for ProtocolInbound {
             _ => return Err(Error::config("Unexpected replay state for listener")),
         };
         let label = access.label();
-        let (socket, addr) = bind_tcp_listener(&self.config.listen, self.config.port, label)?;
-        let clients = Arc::new(Mutex::new(Clients::default()));
-        let udp = match &access {
-            Access::Shadowsocks(service) if service.udp => Some(service.listen(addr, self)?),
-            _ => None,
+        let bind_tcp = || bind_tcp_listener(&self.config.listen, self.config.port, label);
+        let (socket, addr, udp) = match &access {
+            Access::Shadowsocks(service) if service.udp => {
+                let (tcp, addr, udp) = bind_pair(self.config.port, bind_tcp)?;
+                (tcp, addr, Some(service.listen(udp, self)?))
+            }
+            _ => {
+                let (tcp, addr) = bind_tcp()?;
+                (tcp, addr, None)
+            }
         };
+        let clients = Arc::new(Mutex::new(Clients::default()));
         let server = Server {
             access,
             clients: clients.clone(),
@@ -214,6 +237,38 @@ fn close_on_cancel(token: &CancellationToken, raw: &Arc<TcpStream>) {
             let _ = socket.shutdown(Shutdown::Both);
         }
     });
+}
+
+pub(super) fn relay_socks_uot(
+    Accepted {
+        mut stream, slot, ..
+    }: Accepted,
+    session: Session,
+    header: UotHeader,
+) -> Result<()> {
+    let (target, framing) = header.read(&mut crate::common::stream::handshake::Handshake {
+        io: &mut stream,
+        end: std::time::Instant::now() + HANDSHAKE,
+    })?;
+    let route = matches!(framing, wire::Framing::LengthPrefixed)
+        .then(|| session.route(&target, Network::Udp));
+    let tracker = session.outbounds.connection_tracker();
+    let tracked = tracker.track(session.record(&target, true, route.as_ref()));
+    let _handle = ConnectionHandle::new(tracker, Arc::clone(&tracked));
+    let raw = Arc::new(stream.try_clone()?);
+    close_on_cancel(&tracked.cancellation_token(), &raw);
+    udp::relay(
+        Box::new(stream),
+        raw,
+        slot,
+        session,
+        tracked,
+        udp::Binding {
+            framing,
+            target,
+            outbound: route.map(|decision| decision.outbound),
+        },
+    )
 }
 
 impl Server {

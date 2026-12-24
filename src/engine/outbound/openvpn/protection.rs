@@ -1,30 +1,21 @@
 //! Static-key protection of OpenVPN control packets, outside the TLS stream.
 //! <https://build.openvpn.net/doxygen/group__tls__crypt.html>
-use super::config::pem;
 use super::replay::Window;
 use crate::crypto::Digest;
 use crate::crypto::hash::{Sha1, Sha256, Sha384, Sha512};
 use crate::crypto::mac::Hmac;
 use crate::crypto::stream::Ctr;
 use crate::crypto::util::{ct_eq, zeroize};
+#[cfg(test)]
 use crate::engine::config::OutboundConfig;
+pub(super) use crate::engine::config::vpn_options::openvpn::Keys;
+use crate::engine::config::vpn_options::openvpn::Mode;
 use crate::engine::error::{Error, Result};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEADER: usize = 9;
 const PID: usize = 8;
-const BEGIN: &str = "-----BEGIN OpenVPN Static key V1-----";
-const END: &str = "-----END OpenVPN Static key V1-----";
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    AuthSha1,
-    AuthSha256,
-    AuthSha384,
-    AuthSha512,
-    Crypt,
-}
 
 impl Mode {
     fn size(self) -> usize {
@@ -53,105 +44,6 @@ impl Mode {
             Self::AuthSha512 => compute::<Sha512>(slot, auth, out),
             Self::Crypt => compute::<Sha256>(slot, [header, pid, body], out),
         }
-    }
-}
-
-pub(super) struct Keys {
-    slots: [[u8; 128]; 2],
-    mode: Mode,
-    tx: usize,
-    rx: usize,
-}
-
-impl Drop for Keys {
-    fn drop(&mut self) {
-        zeroize(self.slots.as_flattened_mut());
-    }
-}
-
-impl Keys {
-    pub(super) fn parse(config: &OutboundConfig) -> Result<Option<Arc<Self>>> {
-        let opts = &config.options;
-        let direction = opts.get("key-direction");
-        let digest = opts.get("auth");
-        let (value, mode, tx, rx) = match (opts.get("tls-auth"), opts.get("tls-crypt")) {
-            (Some(_), Some(_)) => {
-                return Err(Error::config(
-                    "OpenVPN tls-auth and tls-crypt are mutually exclusive",
-                ));
-            }
-            (None, _) if direction.is_some() || digest.is_some() => {
-                return Err(Error::config(
-                    "OpenVPN auth and key-direction require tls-auth",
-                ));
-            }
-            (None, None) => return Ok(None),
-            (None, Some(value)) => (value, Mode::Crypt, 1, 0),
-            (Some(value), None) => {
-                let (tx, rx) = match direction {
-                    None => (0, 0),
-                    Some(v) if v.as_u64() == Some(0) || v.as_str() == Some("0") => (0, 1),
-                    Some(v) if v.as_u64() == Some(1) || v.as_str() == Some("1") => (1, 0),
-                    _ => return Err(Error::config("Invalid OpenVPN key-direction")),
-                };
-                let mode = match digest
-                    .map(|v| v.as_str().unwrap_or_default().to_ascii_uppercase())
-                    .as_deref()
-                {
-                    None | Some("SHA1") => Mode::AuthSha1,
-                    Some("SHA256") => Mode::AuthSha256,
-                    Some("SHA384") => Mode::AuthSha384,
-                    Some("SHA512") => Mode::AuthSha512,
-                    _ => return Err(Error::config("Unsupported OpenVPN tls-auth digest")),
-                };
-                (value, mode, tx, rx)
-            }
-        };
-        let text = value
-            .as_str()
-            .filter(|v| !v.is_empty() && !v.contains('\0'))
-            .ok_or_else(|| Error::config("Invalid OpenVPN control key"))?;
-        let text = pem(text)?;
-        let mut keys = Arc::new(Self {
-            slots: [[0; 128]; 2],
-            mode,
-            tx,
-            rx,
-        });
-        let result = Arc::get_mut(&mut keys).unwrap().load(&text);
-        zeroize(&mut text.into_bytes());
-        result?;
-        Ok(Some(keys))
-    }
-
-    fn load(&mut self, text: &str) -> Result<()> {
-        let invalid = || Error::config("Expected one 2048-bit OpenVPN Static key V1");
-        let mut lines = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'));
-        if lines.next() != Some(BEGIN) {
-            return Err(invalid());
-        }
-        let mut dst = self.slots.as_flattened_mut().iter_mut();
-        let mut high = None;
-        while let Some(line) = lines.next() {
-            if line == END {
-                if high.is_some() || dst.len() != 0 || lines.next().is_some() {
-                    return Err(invalid());
-                }
-                return Ok(());
-            }
-            for c in line.chars() {
-                let nibble = c.to_digit(16).ok_or_else(invalid)? as u8;
-                if let Some(upper) = high.take() {
-                    *dst.next().ok_or_else(invalid)? = (upper << 4) | nibble;
-                } else {
-                    high = Some(nibble);
-                }
-            }
-        }
-        Err(invalid())
     }
 }
 

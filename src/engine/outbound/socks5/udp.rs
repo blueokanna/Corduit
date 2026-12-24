@@ -2,7 +2,7 @@
 
 use super::{Arc, Duration, Error, Result, Socks5Outbound, TargetAddr, UdpReplySink, Write};
 use crate::common::{datagram, socket};
-use crate::engine::outbound::udp_sessions::{SessionSink, matches_source, validate};
+use crate::engine::outbound::udp_sessions::{SessionSink, UdpSessions, matches_source, validate};
 use crate::protocol::address::AddressRef;
 use parking_lot::Mutex;
 use std::io::ErrorKind;
@@ -151,14 +151,11 @@ impl Socks5Outbound {
 
     pub(super) fn submit_udp(
         &self,
+        sessions: &UdpSessions<Session>,
         target: &TargetAddr,
         data: &[u8],
         sink: &Arc<UdpReplySink>,
     ) -> Result<()> {
-        let sessions = self
-            .sessions
-            .as_ref()
-            .ok_or_else(|| Error::config("SOCKS5 UDP disabled"))?;
         let packet = Self::packet(target, data)?;
         let session = sessions.get_or_open(sink, target, "corduit-socks5-udp", |sink| {
             Ok((
@@ -181,9 +178,6 @@ impl Socks5Outbound {
     }
 
     pub(super) fn exchange_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        if self.sessions.is_none() {
-            return Err(Error::config("SOCKS5 UDP disabled"));
-        }
         let packet = Self::packet(target, data)?;
         let relay = Association::open(self)?;
         relay.send(&packet)?;

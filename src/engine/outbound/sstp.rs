@@ -2,7 +2,7 @@
 //! (LCP + PAP / MS-CHAPv2 / EAP-MSCHAPv2 + IPCP), and the shared in-process
 //! IP stack for TCP/UDP relay.
 
-use super::ip_stack::{IpLink, ipv4_destination as destination, ipv4_hop, valid_ipv4};
+use super::ip_stack::{IpLink, ipv4_destination as destination, ipv4_hop};
 
 use super::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::common::cancel::CancellationToken;
@@ -11,9 +11,10 @@ use crate::common::socket::resolve_host;
 use crate::common::stream::handshake::{Handshake, interrupt};
 use crate::common::stream::{BoxStream, PrefixedStream};
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::vpn_options::sstp::Options;
 use crate::engine::error::{Error, Result};
 use crate::protocol::sstp::message_type;
-use crate::protocol::sstp::ppp::{self as ppp_mod, PppAuth, PppClient, PppFrame};
+use crate::protocol::sstp::ppp::{self as ppp_mod, PppClient, PppFrame};
 use crate::protocol::sstp::{
     self, ControlMessage, SstpStream, call_connect_request, call_connected, certificate_hash,
     message_type as msg, parse_connect_ack, select_hash_protocol,
@@ -32,15 +33,7 @@ const RETRANSMIT: Duration = Duration::from_secs(2);
 
 pub struct SstpOutbound {
     tag: String,
-    server: String,
-    port: u16,
-    sni: String,
-    username: String,
-    password: String,
-    auth: PppAuth,
-    roots: Vec<Vec<u8>>,
-    local_address: Option<std::net::Ipv4Addr>,
-    mtu: usize,
+    options: Options,
     link: Mutex<Option<Arc<Link>>>,
 }
 
@@ -68,30 +61,6 @@ fn check_setup(cancel: &CancellationToken, network: u64) -> Result<()> {
         .into());
     }
     Ok(())
-}
-
-fn option<'a>(config: &'a OutboundConfig, names: &[&str]) -> Option<&'a str> {
-    names
-        .iter()
-        .find_map(|name| config.options.get(*name))
-        .and_then(nextjson::Value::as_str)
-}
-
-fn read_roots(value: &str) -> Result<Vec<Vec<u8>>> {
-    if value.contains("-----BEGIN") {
-        return courierust::courierust_tls::x509::parse_pem_certificates(value)
-            .map_err(|e| Error::config(format!("SSTP ca-cert: {e}")));
-    }
-    let bytes =
-        std::fs::read(value).map_err(|e| Error::config(format!("SSTP ca-cert '{value}': {e}")))?;
-    if bytes.starts_with(b"-----BEGIN") {
-        let text =
-            String::from_utf8(bytes).map_err(|_| Error::config("SSTP ca-cert is not UTF-8 PEM"))?;
-        courierust::courierust_tls::x509::parse_pem_certificates(&text)
-            .map_err(|e| Error::config(format!("SSTP ca-cert: {e}")))
-    } else {
-        Ok(vec![bytes])
-    }
 }
 
 fn random_guid() -> String {
@@ -154,128 +123,10 @@ fn http_upgrade(mut stream: BoxStream, host: &str, deadline: Instant) -> Result<
 
 impl SstpOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        crate::engine::config::validate_node_options(&config, &config.tag)?;
-        for names in [
-            &["auth", "auth-method", "method"][..],
-            &["sni", "server-name", "servername"],
-            &["username", "user"],
-            &["local-address", "localAddress", "ip"],
-            &[
-                "ca-cert",
-                "ca",
-                "server-ca",
-                "server-cert",
-                "root-ca",
-                "ca-certificate",
-            ],
-        ] {
-            if names
-                .iter()
-                .filter(|name| config.options.contains_key(**name))
-                .nth(1)
-                .is_some()
-            {
-                return Err(Error::config(format!(
-                    "Conflicting SSTP {} options",
-                    names[0]
-                )));
-            }
-        }
-        let server = config
-            .server
-            .clone()
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-            .ok_or_else(|| Error::config("Invalid SSTP server"))?;
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Invalid SSTP port"))?;
-        if config
-            .options
-            .get("skip-cert-verify")
-            .and_then(nextjson::Value::as_bool)
-            == Some(true)
-        {
-            return Err(Error::config("SSTP requires TLS certificate verification"));
-        }
-        let username = option(&config, &["username", "user"])
-            .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-            .ok_or_else(|| Error::config("SSTP requires username"))?
-            .to_string();
-        let password = option(&config, &["password"])
-            .filter(|s| !s.contains(char::is_control))
-            .ok_or_else(|| Error::config("SSTP requires password"))?
-            .to_string();
-        let method = option(&config, &["auth", "auth-method", "method"])
-            .unwrap_or("mschapv2")
-            .to_ascii_lowercase();
-        let auth = match method.as_str() {
-            "mschapv2" | "ms-chap-v2" | "mschap" | "chap" | "ms-chapv2" => PppAuth::MsChapV2,
-            "pap" => PppAuth::Pap,
-            "eap" | "eap-mschapv2" | "eap_mschapv2" => PppAuth::EapMsChapV2,
-            other => {
-                return Err(Error::config(format!(
-                    "Unsupported SSTP PPP authentication method '{other}'"
-                )));
-            }
-        };
-        auth.validate_credentials(&username, &password)
-            .map_err(|_| Error::config("SSTP PPP credential too long"))?;
-        let roots = match option(
-            &config,
-            &[
-                "ca-cert",
-                "ca",
-                "server-ca",
-                "server-cert",
-                "root-ca",
-                "ca-certificate",
-            ],
-        ) {
-            Some(value) => read_roots(value)?,
-            None => Vec::new(),
-        };
-        let sni = option(&config, &["sni", "server-name", "servername"]).unwrap_or(&server);
-        let sni = sni.strip_suffix('.').unwrap_or(sni);
-        let sni = match sni.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            Some(literal) if literal.parse::<std::net::Ipv6Addr>().is_ok() => literal,
-            _ if sni.parse::<IpAddr>().is_ok() || crate::common::domain::is_hostname(sni) => sni,
-            _ => return Err(Error::config("Invalid SSTP TLS server name")),
-        }
-        .to_owned();
-        let local_address = option(&config, &["local-address", "localAddress", "ip"])
-            .map(|value| {
-                let addr = match value.split_once('/') {
-                    Some((ip, bits)) if bits.parse::<u8>().is_ok_and(|n| n <= 32) => ip,
-                    Some(_) => return Err(Error::config("Invalid SSTP IPv4 prefix length")),
-                    None => value,
-                };
-                addr.parse::<std::net::Ipv4Addr>()
-                    .ok()
-                    .filter(|ip| valid_ipv4(*ip))
-                    .ok_or_else(|| Error::config("SSTP local address must be unicast IPv4"))
-            })
-            .transpose()?;
-        let mtu = config
-            .options
-            .get("mtu")
-            .and_then(nextjson::Value::as_u64)
-            .unwrap_or(1400);
-        // The 12-bit SSTP length includes both the SSTP and PPP headers.
-        if !(576..=(sstp::MAX_PACKET_LEN - 8) as u64).contains(&mtu) {
-            return Err(Error::config("Invalid SSTP MTU"));
-        }
+        let options = Options::parse(&config)?;
         Ok(Self {
             tag: config.tag,
-            server,
-            port,
-            sni,
-            username,
-            password,
-            auth,
-            roots,
-            local_address,
-            mtu: mtu as usize,
+            options,
             link: Mutex::new(None),
         })
     }
@@ -302,7 +153,11 @@ impl SstpOutbound {
         if let Some(old) = current.take() {
             old.stop();
         }
-        let endpoints = resolve_host(&self.server, self.port, remaining(deadline)?)?;
+        let endpoints = resolve_host(
+            &self.options.server,
+            self.options.port,
+            remaining(deadline)?,
+        )?;
         let mut failure = Error::network("SSTP endpoint unavailable");
         for (index, endpoint) in endpoints.iter().enumerate() {
             check_setup(cancel, network)?;
@@ -316,7 +171,7 @@ impl SstpOutbound {
             match result {
                 Ok((stream, assigned, ppp)) => {
                     remaining(attempt_end)?;
-                    let mtu = self.mtu.min(usize::from(ppp.transmit_mru()));
+                    let mtu = self.options.mtu.min(usize::from(ppp.transmit_mru()));
                     let receive_mru = usize::from(ppp.receive_mru());
                     let link = Arc::new(Link::new(assigned, mtu, network));
                     let worker = link.clone();
@@ -366,23 +221,23 @@ impl SstpOutbound {
         tcp.set_read_timeout(Some(timeout))?;
         tcp.set_write_timeout(Some(timeout))?;
         let connector = TlsConnector::new(ClientConfig {
-            server_name: Some(self.sni.clone()),
+            server_name: Some(self.options.sni.clone()),
             alpn: Vec::new(),
             skip_cert_verify: false,
             enable_sni: true,
         })
         .map_err(crate::engine::tls::handshake_error)?;
         let (stream, peer_cert) = connector
-            .connect_capture(tcp, &self.sni, &self.roots)
+            .connect_capture(tcp, &self.options.sni, &self.options.roots)
             .map_err(crate::engine::tls::handshake_error)?;
         let peer_cert = peer_cert.ok_or_else(|| Error::Tls {
             message: "SSTP server presented no certificate".into(),
             source: None,
         })?;
-        let host = if self.sni.contains(':') {
-            format!("[{}]", self.sni)
+        let host = if self.options.sni.contains(':') {
+            format!("[{}]", self.options.sni)
         } else {
-            self.sni.clone()
+            self.options.sni.clone()
         };
         let stream = http_upgrade(stream, &host, deadline)?;
         let mut sstp = SstpStream::new(stream);
@@ -428,13 +283,13 @@ impl SstpOutbound {
                         let parsed = parse_connect_ack(&frame)
                             .map_err(|e| Error::protocol(format!("SSTP ACK: {e}")))?;
                         let (mut client, initial) = PppClient::new(
-                            self.auth,
-                            &self.username,
-                            &self.password,
-                            self.mtu as u16,
+                            self.options.auth,
+                            &self.options.username,
+                            &self.options.password,
+                            self.options.mtu as u16,
                         )
                         .map_err(|e| Error::protocol(format!("SSTP PPP entropy: {e}")))?;
-                        if let Some(address) = self.local_address {
+                        if let Some(address) = self.options.local_address {
                             client
                                 .request_ipv4(address)
                                 .map_err(|_| Error::config("Invalid SSTP local address"))?;
@@ -657,7 +512,7 @@ impl OutboundProxy for SstpOutbound {
     }
 
     fn server_addr(&self) -> Option<(String, u16)> {
-        Some((self.server.clone(), self.port))
+        Some((self.options.server.clone(), self.options.port))
     }
 
     fn accepts_udp_domain(&self, _: bool) -> bool {
@@ -711,7 +566,8 @@ mod tests {
         let mut config: OutboundConfig = nextjson::from_str(r#"{"type":"sstp","tag":"vpn","server":"127.0.0.1","sni":"localhost","auth":"pap","username":"u","password":"p"}"#).unwrap();
         config.port = Some(port);
         let mut out = SstpOutbound::new(config).unwrap();
-        out.roots
+        out.options
+            .roots
             .push(crate::engine::outbound::test_tls::CERT.to_vec());
         out
     }
@@ -795,7 +651,7 @@ mod tests {
             false,
         );
         let mut out = fixture(443);
-        out.server = "vpn.invalid".into();
+        out.options.server = "vpn.invalid".into();
         let end = Instant::now() + Duration::from_secs(12);
         std::thread::scope(|scope| {
             let worker =

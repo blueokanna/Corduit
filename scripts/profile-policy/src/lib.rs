@@ -276,6 +276,32 @@ fn services(policy: &Value, profile: &mut Value, selectors: &[Value]) -> Option<
     } else {
         fallback
     });
+
+    let mut exceptions = [
+        "geosite-private",
+        "geosite-geolocation-cn",
+        "geosite-cn",
+        "geosite-googlefcm",
+    ]
+    .into_iter()
+    .filter(|name| providers.contains_key(*name))
+    .map(|name| Value::String(format!("rule-set:{name}")))
+    .peekable();
+    if exceptions.peek().is_some() {
+        if !doc.contains_key("dns") {
+            doc.insert("dns".into(), Value::Object(Map::new()));
+        }
+        let dns = doc.get_mut("dns")?.as_object_mut()?;
+        if !dns.contains_key("fake-ip-filter") {
+            dns.insert("fake-ip-filter".into(), Value::Array(Vec::new()));
+        }
+        let filters = dns.get_mut("fake-ip-filter")?.as_array_mut()?;
+        for entry in exceptions {
+            if !filters.contains(&entry) {
+                filters.push(entry);
+            }
+        }
+    }
     doc.insert("rule-providers".into(), Value::Object(providers));
     Some(())
 }
@@ -468,6 +494,9 @@ mod tests {
         for name in ["geosite-cn", "geoip-cn"] {
             assert!(providers.contains_key(name));
         }
+        let filters = output["dns"]["fake-ip-filter"].as_array().unwrap();
+        assert!(filters.contains(&Value::from("rule-set:geosite-cn")));
+        assert!(!filters.contains(&Value::from("rule-set:geosite-googlefcm")));
         let rules = output["rules"].as_array().unwrap();
         assert!(
             rules
@@ -489,6 +518,12 @@ mod tests {
         ]);
         let output: Value = nextjson::from_slice(&rewrite_with(source, policy).unwrap()).unwrap();
         assert!(output["rule-providers"].as_object().unwrap().is_empty());
+        assert!(
+            !output["dns"]
+                .as_object()
+                .unwrap()
+                .contains_key("fake-ip-filter")
+        );
         assert_eq!(
             output["rules"].as_array().unwrap().last().unwrap().as_str(),
             Some("MATCH,漏网之鱼")

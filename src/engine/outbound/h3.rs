@@ -54,13 +54,13 @@ pub(super) fn setup(
     Ok(streams)
 }
 
-pub(super) fn encode_fields(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn encode_fields(fields: &[(&str, impl AsRef<[u8]>)]) -> Vec<u8> {
     let table = DynamicTable::new(0);
     let mut out = Vec::with_capacity(128);
     encode_field_section_prefix(0, 0, 0, &mut out);
     for (name, value) in fields {
         let start = out.len();
-        encode_field_line(name, value, &table, 0, &mut out);
+        encode_field_line(name, value.as_ref(), &table, 0, &mut out);
         if matches!(*name, "proxy-authorization" | "hysteria-auth") {
             // Both use literal values. N is bit 5 with a name reference,
             // bit 4 with a literal name (RFC 9204 sections 4.5.4 and 4.5.6).

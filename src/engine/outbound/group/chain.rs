@@ -88,23 +88,25 @@ pub(in crate::engine::outbound) fn open_cancellable(
     check()?;
     left(end)?;
     let token = cancel.clone().unwrap_or_default();
+    let connect = || -> Result<_> {
+        let entry = &hops[0].1;
+        let tcp = crate::common::socket::connect_host(&entry.host(), entry.port(), left(end)?)?;
+        // Keep cancellation and the absolute deadline active below every stream wrapper.
+        let guard = interrupt(&tcp, end, &token)?;
+        check()?;
+        tcp.set_read_timeout(Some(left(end)?))?;
+        tcp.set_write_timeout(Some(left(end)?))?;
+        Ok((tcp, guard))
+    };
     let (mut stream, _handshake_socket) = match hops[0].0 {
         RelayHandshake::Entry(entry) => (entry.dial_entry(&token, next(0), end)?, None),
-        ref first => {
-            let entry = &hops[0].1;
-            let tcp = crate::common::socket::connect_host(&entry.host(), entry.port(), left(end)?)?;
-            // A nested handshake can perform several raw reads per call. Keep the
-            // socket deadline and cancellation active until the last hop succeeds.
-            let guard = interrupt(&tcp, end, &token)?;
-            check()?;
-            tcp.set_read_timeout(Some(left(end)?))?;
-            tcp.set_write_timeout(Some(left(end)?))?;
-            let tunnel = match first {
-                RelayHandshake::Socket(hop) => hop.handshake_socket(tcp, next(0), end)?,
-                RelayHandshake::Stream(hop) => hop.tunnel_over(Box::new(tcp), next(0), end)?,
-                RelayHandshake::Entry(_) => unreachable!(),
-            };
-            (tunnel, Some(guard))
+        RelayHandshake::Socket(hop) => {
+            let (tcp, guard) = connect()?;
+            (hop.handshake_socket(tcp, next(0), end)?, Some(guard))
+        }
+        RelayHandshake::Stream(hop) => {
+            let (tcp, guard) = connect()?;
+            (hop.tunnel_over(Box::new(tcp), next(0), end)?, Some(guard))
         }
     };
     for (i, (hop, _)) in hops.iter().enumerate().skip(1) {
@@ -204,7 +206,7 @@ pub(in crate::engine::outbound) mod tests {
         assert_eq!(bytes, expected);
     }
 
-    fn accept(listener: TcpListener) -> TcpStream {
+    pub(in crate::engine::outbound) fn accept(listener: TcpListener) -> TcpStream {
         let mut stream = listener.accept().unwrap().0;
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -220,7 +222,7 @@ pub(in crate::engine::outbound) mod tests {
     }
 
     #[test]
-    fn gost_entry_defers_status_until_the_socks_handshake_and_rejects_reversed_order() {
+    fn gost_entry_defers_status_until_the_socks_handshake_and_tls_requires_entry() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let input = format!(
@@ -231,10 +233,13 @@ pub(in crate::engine::outbound) mod tests {
             "rules":["MATCH,path"]}}"#
         );
         let profile = Config::import_json(&input).unwrap();
-        assert!(
-            Config::import_json(&input.replace(r#"["entry","exit"]"#, r#"["exit","entry"]"#))
-                .is_err()
+        let reversed = input.replace(r#"["entry","exit"]"#, r#"["exit","entry"]"#);
+        Config::import_json(&reversed).unwrap();
+        let tls = reversed.replace(
+            r#""type":"gost-relay""#,
+            r#""type":"gost-relay","tls":true"#,
         );
+        assert!(Config::import_json(&tls).is_err());
         let manager = crate::engine::outbound::OutboundManager::new(Arc::new(
             parking_lot::RwLock::new(profile.config),
         ))

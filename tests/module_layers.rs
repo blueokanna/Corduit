@@ -60,6 +60,7 @@ const LAYERS: &[(&str, &[&str])] = &[
             "logging",
             "netstack",
             "platform",
+            "tun_config",
             "types",
         ],
     ),
@@ -186,6 +187,14 @@ fn config_validation_is_independent_of_runtime_services() {
         ),
         ("inbound", "mod nested { use super::super::inbound; }"),
         (
+            "outbound",
+            "fn validate() { crate::engine::outbound::validate_leaf(); }",
+        ),
+        (
+            "outbound",
+            "#[cfg(feature = \"quic\")] pub use super::outbound as protocols;",
+        ),
+        (
             "inbound",
             "use crate::engine as e; fn check() { e::inbound::validate(); }",
         ),
@@ -239,6 +248,26 @@ fn rejects_unknown_modules_and_missing_conditional_files() {
     assert!(errors.iter().any(|e| e.contains("unavailable_win.rs")));
     assert!(errors.iter().any(|e| e.contains("unavailable_unix.rs")));
     assert!(!errors.iter().any(|e| e.contains("test_double.rs")));
+}
+
+#[test]
+fn tun_configuration_stays_independent_of_its_callers() {
+    let errors = fixture(
+        r#"
+        mod runtime { use crate::tun_config::FakeIpMatcher; }
+        mod engine { use crate::tun_config::FakeIpRule; }
+        mod netstack { use crate::tun_config::FakeIpMatcher; }
+        mod tun_config { use crate::{engine, netstack, runtime}; }
+        "#,
+    );
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    for caller in ["engine", "netstack", "runtime"] {
+        let reverse = format!("tun_config -> {caller}");
+        assert!(
+            errors.iter().any(|error| error.contains(&reverse)),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]

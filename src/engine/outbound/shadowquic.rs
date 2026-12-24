@@ -8,16 +8,19 @@ mod jls;
 mod tests;
 mod udp;
 
+use super::quic_session::{QuicSession, SessionCache};
 use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink, tcp::check_cancelled};
 use crate::common::{CancellationToken, http_probe::HttpProbe, stream::BoxStream};
-use crate::engine::config::{OutboundConfig, OutboundType};
+use crate::engine::config::OutboundConfig;
+#[cfg(test)]
+use crate::engine::config::OutboundType;
+use crate::engine::config::quic_options::shadowquic::ShadowQuicOptions;
 use crate::engine::error::{Error, Result};
 use crate::protocol::Address;
 use crate::protocol::quic::{
     ClientConfig, ClientConnection, QuicClient, QuicError, QuicStreamPair,
 };
 use courierust::courierust_net::outbound::generation;
-use parking_lot::Mutex;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -30,7 +33,7 @@ pub struct ShadowQuicOutbound {
     sni: String,
     auth: Arc<jls::Jls>,
     udp: bool,
-    session: Mutex<Option<Arc<Session>>>,
+    session: SessionCache<Session>,
 }
 
 struct Session {
@@ -39,9 +42,13 @@ struct Session {
     udp: udp::Associations,
 }
 
-impl Session {
+impl QuicSession for Session {
     fn live(&self) -> bool {
         self.generation == generation() && !self.connection.is_closed()
+    }
+
+    fn close(&self) {
+        self.connection.close();
     }
 }
 
@@ -80,94 +87,43 @@ fn tcp_request(target: &TargetAddr) -> Result<Vec<u8>> {
 
 impl ShadowQuicOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        if config.outbound_type != OutboundType::ShadowQuic {
-            return Err(Error::config("Expected a ShadowQUIC outbound"));
-        }
-        crate::engine::config::validate_node_options(&config, &config.tag)?;
-        let required = |name: &str| {
-            config
-                .options
-                .get(name)
-                .and_then(nextjson::Value::as_str)
-                .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-                .map(str::to_owned)
-                .ok_or_else(|| Error::config(format!("ShadowQUIC requires a nonempty {name}")))
-        };
-        let auth = Arc::new(jls::Jls {
-            username: required("username")?,
-            password: required("password")?,
-        });
-        let sni = if config.options.contains_key("sni") {
-            if config.options.contains_key("server-name") {
-                return Err(Error::config("conflicting ShadowQUIC server names"));
-            }
-            required("sni")?
-        } else {
-            required("server-name")?
-        };
-        if !crate::common::domain::is_hostname(&sni) || sni.parse::<std::net::IpAddr>().is_ok() {
-            return Err(Error::config("ShadowQUIC requires a DNS server name"));
-        }
-        let udp = match config.options.get("udp").map(nextjson::Value::as_bool) {
-            None => true,
-            Some(Some(enabled)) => enabled,
-            Some(None) => return Err(Error::config("ShadowQUIC udp must be a boolean")),
-        };
-        let server = config
-            .server
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| Error::config("Missing ShadowQUIC server"))?;
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Missing ShadowQUIC port"))?;
+        let options = ShadowQuicOptions::parse(&config)?;
         Ok(Self {
             tag: config.tag,
-            server,
-            port,
-            sni,
-            auth,
-            udp,
-            session: Mutex::new(None),
+            server: options.server,
+            port: options.port,
+            sni: options.sni,
+            auth: Arc::new(jls::Jls {
+                username: options.username,
+                password: options.password,
+            }),
+            udp: options.udp,
+            session: SessionCache::default(),
         })
     }
 
     fn connect_until(&self, end: Instant) -> Result<Arc<Session>> {
-        let mut slot = self
-            .session
-            .try_lock_until(end)
-            .ok_or_else(|| Error::network("ShadowQUIC connection busy"))?;
-        if let Some(session) = slot.as_ref().filter(|s| s.live()) {
-            return Ok(session.clone());
-        }
-        if let Some(stale) = slot.take() {
-            stale.connection.close();
-        }
-        let network = generation();
-        let server = crate::common::socket::resolve_host(&self.server, self.port, remaining(end)?)
-            .map_err(|e| Error::network(format!("ShadowQUIC server resolution: {e}")))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::network("No address for ShadowQUIC server"))?;
-        let mut config = ClientConfig::new(server, self.sni.clone());
-        config.max_concurrent_bidi_streams = 0;
-        config.max_concurrent_uni_streams = 0;
-        config.handshake_timeout = config.handshake_timeout.min(remaining(end)?);
-        let connection = QuicClient::with_hello_auth(config, self.auth.clone())
-            .connect()
-            .map_err(super::tcp::quic_setup_error)?;
-        let session = Arc::new(Session {
-            connection,
-            generation: network,
-            udp: udp::Associations::default(),
-        });
-        if !session.live() {
-            return Err(Error::network(
-                "ShadowQUIC connection expired during handshake",
-            ));
-        }
-        *slot = Some(session.clone());
-        Ok(session)
+        self.session.get_or_connect(end, || {
+            let network = generation();
+            let server =
+                crate::common::socket::resolve_host(&self.server, self.port, remaining(end)?)
+                    .map_err(|e| Error::network(format!("ShadowQUIC server resolution: {e}")))?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Error::network("No address for ShadowQUIC server"))?;
+            let mut config = ClientConfig::new(server, self.sni.clone());
+            config.max_concurrent_bidi_streams = 0;
+            config.max_concurrent_uni_streams = 0;
+            config.handshake_timeout = config.handshake_timeout.min(remaining(end)?);
+            let connection = QuicClient::with_hello_auth(config, self.auth.clone())
+                .connect()
+                .map_err(super::tcp::quic_setup_error)?;
+            Ok(Session {
+                connection,
+                generation: network,
+                udp: udp::Associations::default(),
+            })
+        })
     }
 
     fn open_tcp(
@@ -227,9 +183,7 @@ impl OutboundProxy for ShadowQuicOutbound {
     }
 
     fn disconnect(&self) -> Result<()> {
-        if let Some(session) = self.session.lock().take() {
-            session.connection.close();
-        }
+        self.session.disconnect();
         Ok(())
     }
 

@@ -7,6 +7,45 @@ use std::time::{Duration, Instant};
 mod associations;
 pub(super) use associations::{Associations, Packet, UdpRelay, validate_udp};
 
+pub(super) fn dial(
+    protocol: &str,
+    server: &str,
+    port: u16,
+    end: Instant,
+    configure: impl FnOnce(std::net::SocketAddr) -> crate::protocol::quic::ClientConfig,
+) -> Result<(std::sync::Arc<crate::protocol::quic::ClientConnection>, u64)> {
+    let network = courierust::courierust_net::outbound::generation();
+    let addr = crate::common::socket::resolve_host(server, port, remaining(end)?)
+        .map_err(|e| {
+            Error::network(format!(
+                "Failed to resolve {protocol} server {server}:{port}: {e}"
+            ))
+        })?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            Error::network(format!(
+                "No addresses found for {protocol} server {server}:{port}"
+            ))
+        })?;
+    let mut config = configure(addr);
+    config.handshake_timeout = config.handshake_timeout.min(remaining(end)?);
+    let connection = crate::protocol::quic::QuicClient::new(config)
+        .connect()
+        .map_err(super::tcp::quic_setup_error)?;
+    if network != courierust::courierust_net::outbound::generation() {
+        connection.close();
+        return Err(Error::network(format!(
+            "Network changed during {protocol} handshake"
+        )));
+    }
+    Ok((connection, network))
+}
+
+pub(super) fn wipe_credential(value: &mut String) {
+    crate::crypto::util::zeroize(&mut std::mem::take(value).into_bytes());
+}
+
 /// All fields of a handshake share the original absolute deadline. The QUIC
 /// reader parks internally and checks the deadline on each wakeup.
 pub(super) struct ControlReader<'a>(

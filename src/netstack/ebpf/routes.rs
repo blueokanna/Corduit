@@ -2,7 +2,7 @@
 //! creation is exclusive. The cgroup hook is attached last and detached first.
 mod netlink;
 
-use super::{SocketMarkLink, UidSelection};
+use super::{SocketMarkLink, UidSelection, native::SocketMarkProgram};
 use netlink::{DELROUTE, DELRULE, GETROUTE, GETRULE, NEWROUTE, NEWRULE, Netlink, Request};
 use std::ffi::CString;
 use std::fs::File;
@@ -70,6 +70,7 @@ impl SocketMarkRoutes {
         if index == 0 {
             return Err(io::Error::last_os_error());
         }
+        let marker = SocketMarkProgram::load(cgroup, bit, users)?;
         let mut guard = Self {
             socket: Netlink::open()?,
             link: None,
@@ -125,7 +126,7 @@ impl SocketMarkRoutes {
                 V6,
                 &std::net::Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0x17).octets(),
             )?;
-            guard.link = Some(SocketMarkLink::attach(cgroup, bit, users)?);
+            guard.link = Some(marker.attach()?);
             Ok(())
         })();
         if let Err(error) = install {

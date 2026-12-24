@@ -1,7 +1,12 @@
 //! The test process stays outside the new cgroup. Only the short-lived socket
 //! producers run inside it. Route changes disappear with the network namespace.
-use super::{TIMEOUT, TunConfig, TunDevice, ip, require_empty_namespace};
-use corduit::netstack::ebpf::{SocketMarkLink, SocketMarkRoutes, UidSelection};
+#[cfg(target_os = "linux")]
+use super::{TIMEOUT, TunConfig, TunDevice};
+use super::{ip, require_empty_namespace};
+use corduit::netstack::ebpf::UidSelection;
+#[cfg(target_os = "linux")]
+use corduit::netstack::ebpf::{SocketMarkLink, SocketMarkRoutes};
+#[cfg(target_os = "linux")]
 use corduit::netstack::solidtcp::packet::{TransportInfo, parse_packet};
 use socket2::{Domain, Socket, Type};
 use std::fs::{self, File};
@@ -9,6 +14,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 const BIT: u32 = 0x4000_0000;
@@ -98,6 +104,7 @@ fn socket_producer() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires an isolated network namespace, writable cgroup v2, BPF links and TUN"]
 fn marked_sockets_reach_tun() {
     require_empty_namespace();
@@ -177,7 +184,7 @@ fn marked_sockets_reach_tun() {
     assert_eq!(snapshot(), existing);
     ip("-6 rule del priority 90 to 2001:db8:2::/64 unreachable");
     let initial = snapshot();
-    // A non-cgroup directory makes BPF_LINK_CREATE fail after route installation.
+    // Reject a non-cgroup directory before any route changes.
     assert!(attach(&File::open("/proc").unwrap()).is_err());
     assert_eq!(snapshot(), initial);
     let mut routes = attach(&directory).unwrap();
@@ -222,6 +229,47 @@ fn marked_sockets_reach_tun() {
     device.stop().unwrap();
 }
 
+fn start_dns_proxy() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    corduit::api::start_proxy_from_yaml(format!(
+        r#"{{
+        "general":{{"mode":"rule","ipv6":true,"socks_port":{port},"tun":{{"auto-route":false}}}},
+        "dns":{{"enable":false,"hosts":{{"tun.test":"192.0.2.99"}}}},
+        "inbounds":[{{"type":"socks5","tag":"local","listen":"127.0.0.1","port":{port}}}],
+        "outbounds":[{{"type":"direct","tag":"DIRECT"}}],
+        "rules":[{{"type":"match","outbound":"DIRECT"}}]
+    }}"#
+    ))
+    .unwrap();
+}
+
+#[cfg(target_os = "android")]
+#[test]
+#[ignore = "requires a rooted Android device and a fresh network namespace with TUN"]
+fn rooted_tun_forwards_host_routed_dns_and_stops() {
+    use corduit::api;
+    require_empty_namespace();
+    ip("link set lo up");
+    start_dns_proxy();
+    let status =
+        api::start_rooted_android_tun("rule", "fdfe:dcba:9876::1/128".parse().unwrap()).unwrap();
+    assert!(status.enabled && status.error.is_none(), "{status:?}");
+    for target in TARGETS {
+        let addr = target.parse::<SocketAddr>().unwrap().ip();
+        let prefix = if addr.is_ipv4() { 32 } else { 128 };
+        ip(&format!("route add {addr}/{prefix} dev corduit0"));
+        super::dns_round_trip(addr);
+    }
+    api::stop_proxy().unwrap();
+    let status = api::get_tun_status().unwrap();
+    assert!(!status.enabled && status.error.is_none(), "{status:?}");
+    assert!(!ip("-o link show").contains(": corduit0:"));
+}
+
 #[test]
 #[ignore = "requires an isolated network namespace, writable cgroup v2, BPF links and TUN"]
 fn runtime_uid_policy_forwards_dns_and_cleans_up_on_stop() {
@@ -240,23 +288,14 @@ fn runtime_uid_policy_forwards_dns_and_cleans_up_on_stop() {
         || api::attach_tun_uid_policy(&dir, 40123, 100, BIT, UidSelection::Only(&[SELECTED]));
     assert!(attach().is_err());
     let original = [ip("-4 rule show"), ip("-6 rule show")];
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    api::start_proxy_from_yaml(format!(
-        r#"{{
-        "general":{{"mode":"rule","ipv6":true,"socks_port":{port},"tun":{{"auto-route":false}}}},
-        "dns":{{"enable":false,"hosts":{{"tun.test":"192.0.2.99"}}}},
-        "inbounds":[{{"type":"socks5","tag":"local","listen":"127.0.0.1","port":{port}}}],
-        "outbounds":[{{"type":"direct","tag":"DIRECT"}}],
-        "rules":[{{"type":"match","outbound":"DIRECT"}}]
-    }}"#
-    ))
-    .unwrap();
+    start_dns_proxy();
     for drain in [true, false] {
+        #[cfg(target_os = "linux")]
         let status = api::enable_tun_mode_with_mode("rule".into()).unwrap();
+        #[cfg(target_os = "android")]
+        let status =
+            api::start_rooted_android_tun("rule", "fdfe:dcba:9876::1/128".parse().unwrap())
+                .unwrap();
         assert!(status.enabled && status.error.is_none(), "{status:?}");
         attach().unwrap();
         assert!(attach().is_err());
@@ -272,7 +311,12 @@ fn runtime_uid_policy_forwards_dns_and_cleans_up_on_stop() {
             group.check(SELECTED, false);
             assert!(ip("route get 203.0.113.17 mark 0x40000001").contains(" dev corduit0 "));
         }
-        let status = api::disable_tun_mode().unwrap();
+        let status = if cfg!(target_os = "android") && !drain {
+            api::stop_proxy().unwrap();
+            api::get_tun_status().unwrap()
+        } else {
+            api::disable_tun_mode().unwrap()
+        };
         assert!(!status.enabled && status.error.is_none(), "{status:?}");
         group.check(SELECTED, false);
         assert_eq!([ip("-4 rule show"), ip("-6 rule show")], original);

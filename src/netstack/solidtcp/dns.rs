@@ -324,8 +324,22 @@ impl ClientDnsSettings {
         filter: &[String],
         hosts: &[(String, Vec<IpAddr>)],
     ) -> std::result::Result<Self, String> {
-        let mut normalized = Vec::with_capacity(filter.len());
-        for entry in filter.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Self::from_filter_entries(
+            mode,
+            fake_ip_range,
+            filter.iter().map(String::as_str),
+            hosts,
+        )
+    }
+
+    pub(crate) fn from_filter_entries<'a>(
+        mode: ClientDnsMode,
+        fake_ip_range: &str,
+        filter: impl Iterator<Item = &'a str>,
+        hosts: &[(String, Vec<IpAddr>)],
+    ) -> std::result::Result<Self, String> {
+        let mut normalized = Vec::with_capacity(filter.size_hint().0);
+        for entry in filter.map(str::trim).filter(|s| !s.is_empty()) {
             let pattern = DomainPattern::parse(entry).map_err(|e| e.to_string())?;
             normalized.push(match pattern {
                 DomainPattern::Any | DomainPattern::Wildcard(_) => entry.to_ascii_lowercase(),
@@ -402,6 +416,7 @@ struct AnswerPolicy {
     interception: DnsInterception,
     filter: Vec<String>,
     patterns: Vec<DomainPattern>,
+    rule_filter: Option<crate::tun_config::FakeIpMatcher>,
     hosts: HostsTable,
     ipv6: bool,
     fake_ip_ttl: u32,
@@ -438,6 +453,7 @@ impl AnswerPolicy {
             interception: settings.interception,
             filter,
             patterns,
+            rule_filter: None,
             hosts,
             ipv6: settings.ipv6,
             fake_ip_ttl: settings.fake_ip_ttl,
@@ -452,7 +468,9 @@ impl AnswerPolicy {
         if any_suffix_matches(domain, LOCAL_HOSTNAME_SUFFIXES) || suffix_matches(domain, "arpa") {
             return true;
         }
-        if self.patterns.iter().any(|pattern| pattern.matches(name)) {
+        if self.patterns.iter().any(|pattern| pattern.matches(name))
+            || self.rule_filter.as_ref().is_some_and(|rule| rule(domain))
+        {
             return true;
         }
         if self.filter.is_empty() {
@@ -509,15 +527,21 @@ pub struct DnsHandler {
 
 impl DnsHandler {
     pub fn new(pool: Arc<FakeIpPool>, settings: &ClientDnsSettings) -> Self {
-        Self::from_owned(pool, settings.clone())
+        Self::from_owned(pool, settings.clone(), None)
     }
 
-    pub(super) fn from_owned(pool: Arc<FakeIpPool>, mut settings: ClientDnsSettings) -> Self {
+    pub(super) fn from_owned(
+        pool: Arc<FakeIpPool>,
+        mut settings: ClientDnsSettings,
+        rule_filter: Option<crate::tun_config::FakeIpMatcher>,
+    ) -> Self {
         settings.fake_ip_ttl =
             u64::from(settings.fake_ip_ttl).min(pool.config.ttl.as_secs()) as u32;
+        let mut policy = AnswerPolicy::from_settings(settings);
+        policy.rule_filter = rule_filter;
         Self {
             fake_ip_pool: pool,
-            policy: AnswerPolicy::from_settings(settings),
+            policy,
             observed: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
         }
     }
@@ -1163,6 +1187,41 @@ mod tests {
             DnsVerdict::Forward => panic!("an A query must be answered, not forwarded"),
         }
         assert_eq!(pool.size(), 0);
+    }
+
+    #[test]
+    fn domain_rules_filter_intercepted_tcp_and_udp() {
+        let settings = fake_ip_mode().with_interception("hijack", &[]).unwrap();
+        let pool = Arc::new(FakeIpPool::with_config(settings.fake_ip.clone()));
+        let handler = DnsHandler::from_owned(
+            Arc::clone(&pool),
+            settings,
+            Some(Box::new(|name| name == "192.0.2.9")),
+        );
+        for transport in [Transport::Udp, Transport::Tcp] {
+            let DnsVerdict::Answer {
+                bytes,
+                faked_domain,
+            } = handler
+                .handle_query_for(&query_bytes(1, "192.0.2.9", 1), transport)
+                .unwrap()
+            else {
+                panic!("expected real answer");
+            };
+            assert!(faked_domain.is_none());
+            assert_eq!(
+                Message::parse(&bytes).unwrap().answers[0].rdata,
+                RData::A(Ipv4Addr::new(192, 0, 2, 9))
+            );
+            assert!(matches!(
+                handler.handle_query_for(&query_bytes(2, "192.0.2.10", 1), transport),
+                Ok(DnsVerdict::Answer {
+                    faked_domain: Some(_),
+                    ..
+                })
+            ));
+        }
+        assert_eq!(pool.size(), 1);
     }
 
     #[test]

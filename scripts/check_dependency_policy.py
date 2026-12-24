@@ -60,8 +60,8 @@ def dependency_errors(root: Path, paths: list[Path]) -> tuple[list[str], int, in
         if 'package' in manifest:
             package = manifest['package']
             local.add((package['name'], package['version']))
-        if not any(lock.parent in path.parents for lock in locks):
-            errors.append(f'{path} has no lockfile')
+        if path.with_name('Cargo.lock') not in locks:
+            errors.append(f'{path} has no adjacent lockfile')
         tables = [manifest, manifest.get('workspace', {}), *manifest.get('target', {}).values()]
         for table in tables:
             for section in ('dependencies', 'dev-dependencies', 'build-dependencies'):

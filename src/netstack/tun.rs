@@ -258,6 +258,7 @@ pub struct TunDevice {
     running: Arc<AtomicBool>,
     shutdown: Option<CancellationToken>,
     #[cfg(any(
+        target_os = "android",
         target_os = "macos",
         all(target_os = "linux", not(target_env = "ohos"))
     ))]
@@ -306,6 +307,7 @@ impl TunDevice {
         }
         #[cfg(any(
             all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "android",
             target_os = "macos",
             target_os = "freebsd",
             target_os = "openbsd",
@@ -329,6 +331,7 @@ impl TunDevice {
             running: Arc::new(AtomicBool::new(false)),
             shutdown: None,
             #[cfg(any(
+                target_os = "android",
                 target_os = "macos",
                 all(target_os = "linux", not(target_env = "ohos"))
             ))]
@@ -381,6 +384,17 @@ impl TunDevice {
         Self::prepare_open(false)
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn start_rooted(&mut self, ipv6: ipnet::Ipv6Net) -> Result<()> {
+        self.release_workers();
+        self.running = Arc::new(AtomicBool::new(true));
+        if let Err(error) = self.start_unix(false, Some(ipv6)) {
+            self.release_workers();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     // Pin the host's open file description before teardown. Change shared status
     // flags only after the previous workers have restored their original state.
     fn prepare_open(_prefix_routes: bool) -> Result<impl FnOnce(&mut Self) -> Result<()>> {
@@ -408,7 +422,7 @@ impl TunDevice {
             #[cfg(target_os = "macos")]
             let result = match fd {
                 Some(host) => device.start_from_fd(host),
-                None => device.start_unix(_prefix_routes),
+                None => device.start_unix(_prefix_routes, None),
             };
             #[cfg(any(
                 all(target_os = "linux", not(target_env = "ohos")),
@@ -416,7 +430,7 @@ impl TunDevice {
                 target_os = "openbsd",
                 target_os = "netbsd"
             ))]
-            let result = device.start_unix(_prefix_routes);
+            let result = device.start_unix(_prefix_routes, None);
             #[cfg(not(any(
                 windows,
                 target_os = "linux",
@@ -616,18 +630,23 @@ impl TunDevice {
 
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "android",
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
     ))]
-    fn start_unix(&mut self, _prefix_routes: bool) -> Result<()> {
+    fn start_unix(&mut self, _prefix_routes: bool, ipv6: Option<ipnet::Ipv6Net>) -> Result<()> {
         use std::io::ErrorKind;
 
         let name = &self.config.name;
         let network = ipnet::Ipv4Net::new(self.config.address, self.config.prefix_len())
             .map_err(|error| NetStackError::TunError(error.to_string()))?;
         let builder = fastun::Tun::builder().mtu(u32::from(self.config.mtu));
+        let builder = match ipv6 {
+            Some(net) => builder.address(net.into()),
+            None => builder,
+        };
         #[cfg(target_os = "macos")]
         let builder = match utun_name(name)? {
             None => builder,
@@ -635,15 +654,19 @@ impl TunDevice {
         };
         #[cfg(not(target_os = "macos"))]
         let builder = builder.name(name);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         let builder = builder
             .address(network.into())
             .prefix_routes(_prefix_routes)
             .reuse(false);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         let builder = builder.peer_address(network.into(), network.broadcast().into());
 
-        let offload_supported = cfg!(any(target_os = "linux", target_os = "openbsd"));
+        let offload_supported = cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "openbsd"
+        ));
         let build = builder.clone().offload(offload_supported).build();
         let (device, mut queues) = match build {
             Err(error)
@@ -658,7 +681,7 @@ impl TunDevice {
         }
         .map_err(|error| NetStackError::TunError(format!("Failed to create TUN: {error}")))?;
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         if network.prefix_len() < 32
             && let Err(error) = device.add_route(network.trunc().into(), None)
             && error.kind() != ErrorKind::AlreadyExists
@@ -675,6 +698,7 @@ impl TunDevice {
             .ok_or_else(|| NetStackError::InvalidConfig("Invalid TUN MTU".into()))?;
         let offload = device.offload();
         #[cfg(any(
+            target_os = "android",
             target_os = "macos",
             all(target_os = "linux", not(target_env = "ohos"))
         ))]
@@ -1004,6 +1028,7 @@ impl TunDevice {
         self.tx = None;
         self.rx = None;
         #[cfg(any(
+            target_os = "android",
             target_os = "macos",
             all(target_os = "linux", not(target_env = "ohos"))
         ))]

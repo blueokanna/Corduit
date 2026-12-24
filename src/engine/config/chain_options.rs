@@ -89,7 +89,9 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                     && !node.options.contains_key("security")
             };
             let supported = match node.outbound_type {
-                Snell | ShadowsocksR => true,
+                Snell | ShadowsocksR | Mieru => true,
+                GostRelay => super::proxy_options::GostRelayOptions::parse(node)
+                    .is_ok_and(|opts| index == 0 || opts.tls_name.is_none()),
                 Socks5 => plain_socks(),
                 Socks4 => {
                     plain_socks()
@@ -105,10 +107,8 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                         })
                 }),
                 Shadowsocks => ShadowsocksOptions::supports_hop(node),
-                Naive | AnyTls | GostRelay | Mieru | Vless | Vmess | Trojan | ShadowQuic | Tuic
-                | Hysteria | Hysteria2 => {
-                    index == 0 && node.outbound_type.disabled_feature().is_none()
-                }
+                Naive | AnyTls | Vless | Vmess | Trojan | ShadowQuic | Tuic | Hysteria
+                | Hysteria2 => index == 0 && node.outbound_type.disabled_feature().is_none(),
                 Ssh if index == 0 => {
                     !matches!(&hops[1].1, TargetAddr::Domain(name, _) if !name.is_ascii())
                 }
@@ -132,7 +132,7 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
             };
             if !supported {
                 return Err(Error::config(format!(
-                    "Relay '{}' hop {} '{}' is incompatible with its position or next endpoint. After the first hop use plain SOCKS5, SOCKS4a (IPv4 or hostname), HTTP CONNECT, Snell, ShadowsocksR or plugin-free Shadowsocks AEAD. IP tunnels require a compatible unicast IP at hop 2",
+                    "Relay '{}' hop {} '{}' is incompatible with its position or next endpoint. After the first hop use plain SOCKS5, SOCKS4a (IPv4 or hostname), HTTP CONNECT, non-TLS GOST Relay, Mieru, Snell, ShadowsocksR or plugin-free Shadowsocks AEAD. IP tunnels require a compatible unicast IP at hop 2",
                     group.tag,
                     index + 1,
                     node.tag

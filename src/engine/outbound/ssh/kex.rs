@@ -261,8 +261,10 @@ impl Transport {
         if self.next(io)? != request {
             return Err(invalid("SSH userauth service refused"));
         }
-        let request = credential.request(username, self.session_id.as_ref().unwrap());
-        self.tx.send(io, &request)?;
+        let mut request = credential.request(username, self.session_id.as_ref().unwrap());
+        let sent = self.tx.send(io, &request);
+        crate::crypto::util::zeroize(&mut request);
+        sent?;
         for _ in 0..16 {
             match self.next(io)?.as_slice() {
                 [52] => return Ok(()),

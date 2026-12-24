@@ -12,6 +12,7 @@ fn compare(expected: &ImportedConfig, actual: &ImportedConfig) {
     );
     let (a, b) = (&expected.config.dns, &actual.config.dns);
     assert_eq!(a.nameserver_policy, b.nameserver_policy);
+    assert_eq!(a.fake_ip_filter, b.fake_ip_filter);
     assert_eq!(
         a.proxy_server_nameserver_policy,
         b.proxy_server_nameserver_policy
@@ -142,11 +143,24 @@ fn exercise(input: &[u8]) {
         2 => "target-sub-rule: children, target-rematch-name: ''",
         _ => "target-rematch-name: checked, target-sub-rule: ''",
     };
+    let (filter, providers) = if input[0] & 16 == 0 {
+        ("'geosite:private', '+.lan.example'", "")
+    } else {
+        (
+            "'rule-set:private', 'stun.*.example'",
+            "rule-providers:\n  private: {type: file, behavior: domain, format: text, path: private.txt}\n",
+        )
+    };
+    let icon = if input[0] & 64 == 0 {
+        "'material:public'"
+    } else {
+        "{source: 'material:public', family: outlined, fill: true, weight: 500, grade: -20, optical-size: 40}"
+    };
     let source = format!(
         "{nodes}  - {{name: reroute, type: rematch, {destination}}}\n\
-         proxy-groups:\n  - {{name: pool, type: {strategy}, proxies: [{}], disable-udp: {disabled}, icon: 'material:public'}}\n\
-         dns:\n  direct-nameserver: ['127.0.0.1:5301']\n  direct-nameserver-follow-policy: {follow}\n  proxy-server-hosts: {{'s0.example': '2001:db8::7'}}\n  proxy-server-nameserver-policy: {{'+.example': '127.0.0.1:5302'}}\n\
-         sub-rules:\n  children:\n{rules}    - 'MATCH,pool'\nrules:\n  - 'REMATCH-NAME,checked,pool'\n  - 'SUB-RULE,(NETWORK,tcp),children'\n  - 'MATCH,reroute'\n",
+         proxy-groups:\n  - {{name: pool, type: {strategy}, proxies: [{}], disable-udp: {disabled}, icon: {icon}}}\n\
+         dns:\n  direct-nameserver: ['127.0.0.1:5301']\n  direct-nameserver-follow-policy: {follow}\n  proxy-server-hosts: {{'s0.example': '2001:db8::7'}}\n  proxy-server-nameserver-policy: {{'+.example': '127.0.0.1:5302'}}\n  fake-ip-filter: [{filter}]\n\
+         {providers}sub-rules:\n  children:\n{rules}    - 'MATCH,pool'\nrules:\n  - 'REMATCH-NAME,checked,pool'\n  - 'SUB-RULE,(NETWORK,tcp),children'\n  - 'MATCH,reroute'\n",
         names.join(", ")
     );
     let profile = Config::import_yaml(&source).unwrap();

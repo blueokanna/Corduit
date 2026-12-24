@@ -253,6 +253,15 @@ pub enum LogicalMode {
     Or,
 }
 
+/// A classical provider's byte wildcard over process metadata.
+#[derive(Debug, Clone)]
+pub enum ProcessGlob {
+    /// Match the executable name.
+    Name(regex::bytes::Regex),
+    /// Match the full path.
+    Path(regex::bytes::Regex),
+}
+
 /// One rule from a rule set, in the form matching uses.
 #[derive(Debug, Default, Clone)]
 pub struct HeadlessRule {
@@ -288,6 +297,8 @@ pub struct HeadlessRule {
     pub process_paths: Vec<Box<str>>,
     /// Regular expressions over the executable path.
     pub process_path_regexes: Vec<Regex>,
+    /// An anchored process wildcard from a classical provider.
+    pub process_glob: Option<Box<ProcessGlob>>,
     /// Whether the rule's own result is negated.
     pub invert: bool,
     /// Children of a logical rule, when this one is logical.
@@ -386,6 +397,15 @@ impl HeadlessRule {
             return false;
         }
 
+        if let Some(glob) = &self.process_glob {
+            let (regex, value) = match glob.as_ref() {
+                ProcessGlob::Name(regex) => (regex, input.process_name),
+                ProcessGlob::Path(regex) => (regex, input.process_path),
+            };
+            return value
+                .is_some_and(|value| regex.is_match(lowercase_mihomo_hostname(value).as_bytes()));
+        }
+
         true
     }
 
@@ -432,6 +452,7 @@ impl HeadlessRule {
             || !self.process_paths.is_empty()
             || !self.process_name_regexes.is_empty()
             || !self.process_path_regexes.is_empty()
+            || self.process_glob.is_some()
             || self
                 .logical
                 .as_ref()
@@ -454,6 +475,7 @@ impl HeadlessRule {
             + self.process_name_regexes.len()
             + self.process_paths.len()
             + self.process_path_regexes.len()
+            + usize::from(self.process_glob.is_some())
             + usize::from(!self.network.is_empty())
     }
 }

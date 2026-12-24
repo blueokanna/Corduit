@@ -2,7 +2,7 @@
 //! member between those two steps. Bound the actual synchronous call path for
 //! TCP, UDP, endpoint inspection and HTTP probes, including manual selectors.
 use super::{Error, GroupOutbound, Result};
-use crate::engine::config::validator::MAX_GROUP_DEPTH;
+use crate::engine::config::group_options::MAX_GROUP_DEPTH;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 

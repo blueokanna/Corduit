@@ -12,7 +12,7 @@
 
 | 出站 | 数据报格式与部署条件 |
 | --- | --- |
-| SOCKS5 | 使用 RFC 1928 UDP ASSOCIATE。TCP 控制连接须保持打开，中继地址须与控制连接对端一致。丢弃带分片标志的报文。 |
+| SOCKS5 | 默认使用 RFC 1928 UDP ASSOCIATE。TCP 控制连接须保持打开，中继地址须与控制连接对端一致。丢弃带分片标志的报文。支持 UoT 的服务端可以通过已认证的 SOCKS5 CONNECT 承载 UDP。 |
 | Shadowsocks 2017 和 2022 | 默认使用原生 UDP。启用 TCP 插件后，服务端须支持 UDP-over-TCP（UoT）。2022 版需使用[固定长度密钥](#shadowsocks-2022)。 |
 | ShadowsocksR | 每个原生 UDP 报文使用独立 IV。`auth_aes128_md5` 和 `auth_aes128_sha1` 校验数据报。`origin` 和 `auth_sha1_v4` 的 UDP 路径没有认证，TCP 混淆也不保护 UDP。 |
 | Snell | v3、v4、v5 均在 TCP 上承载 UDP 记录，默认 v4。v3 不接受非空 `client-id`。不支持连接复用。 |
@@ -24,12 +24,14 @@
 | Mieru | 使用 v3、`username` 和 `password`。TCP 连接和 UDP 关联均以 TCP 为外层传输。 |
 | GOST Relay | `gost-relay` 对接 Relay v1，每条 UDP 流绑定一个目标。携带凭据时应启用 `tls: true`。`nodelay: true` 会在拨号阶段等待对端确认。默认允许状态与首份应答一起到达，此时客户端可能已经发送数据。 |
 | TUIC | 需 `tuic` 特性。v4 使用 `version: 4` 和 `token`，v5 使用 `version: 5`、`uuid` 和 `password`。省略版本时按凭据推断。`udp-relay-mode` 的 `native` 使用数据报，`quic` 使用流。仅支持 NewReno，不发送 0-RTT 数据。 |
-| Hysteria | v1 的 TCP 和 UDP 需 `hysteria` 特性，上下行带宽按正整数 Mbps 填写。不支持 FakeTCP 和 WeChat 封装。Hysteria2 需 `hysteria2` 特性，UDP 要求协商 QUIC DATAGRAM 并取得服务端许可。两个版本均支持多回包和分片重组。 |
+| Hysteria | v1 的 TCP 和 UDP 需 `hysteria` 特性，上下行带宽按正整数 Mbps 填写。不支持 FakeTCP 和 WeChat 封装。两个版本均支持多回包和分片重组。 |
+| Hysteria2 | 需 `hysteria2` 特性。HTTP/3 认证返回状态码 233 后，TCP 和 UDP 才能使用该连接。UDP 还要求协商 QUIC DATAGRAM，且最终响应须携带 `Hysteria-UDP: true`。 |
+| ShadowTLS | 仅支持 TCP，需 `shadowtls` 特性，使用 v3。`sni`、`server-name`、`tls-host` 三选一，最多填写 256 个不含端口的主机名，以逗号或分号分隔。`alpn` 使用逗号分隔的字符串。默认开启证书校验。 |
 | ShadowQUIC | 需 `quic` 特性。填写 `username`、`password` 和域名形式的 `sni` 或 `server-name`。使用 JLS v3、QUIC v1、`h3` 和 1-RTT。UDP 走 RFC 9221 数据报，负载上限为 1,150 字节。 |
 | SSH | 仅支持 TCP `direct-tcpip`。用 `host-key` 固定 Ed25519 主机公钥，接受 OpenSSH 公钥或 `SHA256:` 指纹。填写 `username`，再提供 `password` 或内联、未加密的 OpenSSH Ed25519 `private-key`。对端需支持 Curve25519、Ed25519 和 AES-128-GCM。 |
 | OpenVPN | 需 `ip-tunnel` 特性。使用 IPv4 TUN、密钥方法 2、AES-GCM 和 `P_DATA_V2`，外层为 `proto: tcp` 或 `udp`。强制校验服务端证书。用户名和密码、`client-cert` 和 `client-key` 两组凭据可提供任一组或同时提供。`ca-cert` 替换系统信任根。详见[控制通道配置](#openvpn-控制通道)。 |
 
-Shadowsocks 和 Naive 节点可设置 `udp-over-tcp: true`，再用 `udp-over-tcp-version` 选择 1 或 2。v2 默认采用连接模式。Snell、XUDP、Trojan 或逐包寻址的 UoT 入口请求域名目标时，内核选择 v2 非连接模式，使回包能携带源地址。v1 始终逐包携带地址。底层流丢包可能阻塞后续数据报。支持 `udp` 开关的节点可通过 `udp: false` 关闭 UDP。
+SOCKS5、Shadowsocks 和 Naive 节点可设置 `udp-over-tcp: true` 启用 UoT，默认使用 v2。若对端要求 v1，设置 `udp-over-tcp-version: 1`。v2 默认采用连接模式。Snell、XUDP、Trojan 或逐包寻址的 UoT 入口请求域名目标时，内核选择 v2 非连接模式，使回包能携带源地址。v1 始终逐包携带地址。底层流丢包可能阻塞后续数据报。支持 `udp` 开关的节点可通过 `udp: false` 关闭 UDP。
 
 每个 Shadowsocks 2017 出站实例为 TCP、原生 UDP 和 UoT 共用一个包含 32,768 条记录的盐值窗口。发送前登记本地盐值，对端盐值通过认证后才登记。重放不会延长记录寿命。出站实例被替换时重新建立窗口，与入站监听器的窗口相互独立。
 
@@ -38,6 +40,8 @@ Shadowsocks 和 Naive 节点可设置 `udp-over-tcp: true`，再用 `udp-over-tc
 普通 `UdpReplySink` 回调收到原目标。XUDP、Trojan 与逐包寻址的 UoT 入口优先使用对端返回的 IP，缺失时可以保留域名。Snell 回包必须使用 IP。因此，处理 Snell 的域名请求时，自动组在发送前排除普通 UDP 模式的 VMess 与 VLESS、GOST Relay、CONNECT-UDP 和 ShadowQUIC。PacketAddr 对所有入口都要求 IP 目标。手动选择的节点不兼容时直接失败，不替换成员。若逐包寻址的对端只返回域名或省略地址，Snell 会丢弃该回复。
 
 自定义出站应实现 `udp_submit`，只有能够返回经校验的源 IP 时才让 `accepts_udp_domain(true)` 返回真。默认适配器将空向量视为无回复。会话实现可直接投递零长度数据报。对于同一域名，Smart 分别记录要求源 IP 和允许使用域名的 UDP 选路结果。
+
+可选接口 [`try_udp_submit`](../src/engine/outbound.rs) 只能复用已有映射，不能解析域名、拨号或等待套接字就绪。默认返回 `Ok(false)`，表示确认尚未提交，工作线程可继续调用 `udp_submit`。返回 `Ok(true)` 或 `Err` 时均结束本次尝试。提交成功不能保证对端已经收到数据。
 
 Snell v4、v5 的 TCP 客户端可以先发送业务数据。服务端可能将隧道状态与首段下行数据合并发送。Corduit 在首次读取时校验状态，丢弃诊断文本，收到拒绝后终止该流，不重放业务数据。v4、v5 的 UDP 会等待服务端确认后才发送首个数据报。
 
@@ -90,6 +94,10 @@ TCP 响应须通过请求盐值校验。监听器精确保存 61 秒内的请求
 每条 Snell UDP 记录携带一个目标，按包独立选路。单条记录最多 16,383 字节，含地址和封装字段。回复必须包含源 IP 和端口，IPv4 和 IPv6 的净载荷上限分别为 16,376 和 16,364 字节。域名目标应选用能返回实际 IP 的出站。缺少源 IP 时丢弃该回复，避免在本地重复解析。设置 `udp: false` 可拒绝 UDP 关联。同一实例中使用相同 PSK 的 Snell 监听器共享最近 32,768 个盐值，保留密钥重载时延续原窗口。Shadowsocks 使用独立窗口。
 
 SOCKS5 和混合入口为每条控制连接分配独立的 UDP 中继端口。即使客户端使用通配 IP，声明的非零源端口仍生效。源端口未知时，控制连接对端发来的首份合法报文确定客户端端点。每条关联的等待队列最多保存 256 帧，负载缓冲区总容量上限为 512 KiB。队列满时丢包。控制连接关闭后取消回包。
+
+在 Windows 和 Unix 的直连模式下，若关联没有排队或执行中的任务，接收线程可通过已有的 IP 映射直接发送。映射必须同时匹配客户端、目标地址和当前网络代次。新建映射、域名解析和策略选路仍交给工作线程。非阻塞发送返回 `WouldBlock` 时可转入队列，发送结果不确定时不重放。切回规则模式后，即使映射仍在，也要逐包匹配规则。
+
+SOCKS5 入口及混合端口的 SOCKS 分支也可通过 CONNECT 接收 UoT v1 和 v2，并先执行已配置的 SOCKS 认证。v2 连接模式按握手中的目标选路。v1 和 v2 非连接模式按各数据报的目标选路。路由规则可匹配配置中的监听标签、绑定端口和已认证用户。
 
 `trojan`、`vless` 和 `gost-relay` 入口强制使用 TLS。在本地配置中填写 `listen`、`port`、`tag`、`cert-file` 和 `key-file`。Trojan 使用 `password`，VLESS 使用 `uuid`，GOST Relay 使用 `username` 和 `password`。多用户模式改用 `users` 数组，包含 1 至 256 项。每项填写 `name` 和协议所需的 `uuid` 或 `password`。名称和凭据均不得重复。GOST Relay 使用 `name` 登录。设置 `udp: false` 后仅接受 TCP。
 
@@ -145,7 +153,7 @@ Smart 分别记录 TCP 拨号耗时和 TLS ClientHello 到 ServerHello 的首响
 
 | 位置 | 支持的协议 |
 | --- | --- |
-| 任意跳 | SOCKS5、SOCKS4a、明文 HTTP CONNECT、Snell v3 至 v5、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022 |
-| 仅首跳 | HTTPS 代理、NaiveProxy、AnyTLS、GOST Relay、Mieru、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 和 CONNECT-IP |
+| 任意跳 | SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v5、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022 |
+| 仅首跳 | HTTPS 代理、NaiveProxy、AnyTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 和 CONNECT-IP |
 
 SSH 要求第二跳主机名使用 ASCII。IP 隧道要求兼容的单播地址。OpenVPN 和 SSTP 要求直接填写 IPv4 地址和非零端口。第二跳使用域名时，内核在建立 VPN 前拒绝该配置，避免将域名交给本机 DNS。

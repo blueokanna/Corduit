@@ -30,7 +30,7 @@ use tracing::debug;
 
 use crate::common::socket::connect_host;
 use crate::common::stream::{BoxStream, SyncStream, is_benign_shutdown_error};
-use crate::engine::config::OutboundConfig;
+use crate::engine::config::{OutboundConfig, proxy_options::NaiveOptions};
 use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
@@ -811,31 +811,18 @@ impl core::fmt::Debug for NaiveOutbound {
 
 impl NaiveOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        if config.outbound_type != crate::engine::config::OutboundType::Naive {
-            return Err(Error::config("Expected a NaiveProxy outbound"));
-        }
         crate::engine::config::validate_node_options(&config, &config.tag)?;
-        let uot = super::uot::Client::from_config(&config, false)?;
-        if uot.is_none() && super::transport::flag(&config, "udp", false)? {
-            return Err(Error::config("NaiveProxy UDP requires udp-over-tcp"));
-        }
-        let server = config
-            .server
-            .filter(|s| {
-                !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains(char::is_control)
-            })
-            .ok_or_else(|| Error::config("Invalid server address for NaiveProxy"))?;
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Invalid port for NaiveProxy"))?;
-        let option = |key: &str| config.options.get(key).and_then(nextjson::Value::as_str);
-        let authorization = match (
-            option("username").or_else(|| option("user")),
-            option("password"),
-        ) {
-            (None, None) => None,
-            (Some(user), Some(pass)) => {
+        let NaiveOptions {
+            server,
+            port,
+            sni,
+            credentials,
+            uot,
+        } = NaiveOptions::parse(&config)?;
+        let uot = uot.map(super::uot::Client::new);
+        let authorization = match credentials {
+            None => None,
+            Some((user, pass)) => {
                 let encoded = courierust::courierust_crypto::base64::encode(
                     format!("{user}:{pass}").as_bytes(),
                 );
@@ -844,12 +831,9 @@ impl NaiveOutbound {
                         .map_err(|_| Error::config("Invalid NaiveProxy authorization"))?,
                 )
             }
-            _ => return Err(Error::config("NaiveProxy requires paired credentials")),
         };
         let tls = TlsConnector::new(ClientConfig {
-            server_name: option("sni")
-                .or_else(|| option("server-name"))
-                .map(str::to_owned),
+            server_name: sni.map(str::to_owned),
             alpn: vec!["h2".into()],
             skip_cert_verify: false,
             enable_sni: true,
@@ -860,8 +844,8 @@ impl NaiveOutbound {
         })?;
 
         Ok(Self {
+            server: server.to_owned(),
             tag: config.tag,
-            server,
             port,
             authorization,
             tls,

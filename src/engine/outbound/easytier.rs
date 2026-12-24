@@ -14,6 +14,7 @@ use crate::crypto::hash::Sha256;
 use crate::crypto::mac::Hmac;
 use crate::crypto::util::ct_eq;
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::mesh_options::easytier::{EasytierOptions, LocalAddress};
 use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
 use crate::protocol::easytier::crypto::{EncryptionAlgorithm, PacketCipher, network_secret_digest};
@@ -24,7 +25,6 @@ use crate::protocol::easytier::proto::{
     RpcPacket, SyncRouteInfoRequest, SyncRouteInfoResponse,
 };
 use crate::protocol::easytier::secure::SecureSession;
-use nextjson::Value;
 use parking_lot::{Condvar, Mutex};
 use smoltcp::wire::IpAddress;
 use std::collections::HashMap;
@@ -54,25 +54,6 @@ const SECURE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const FLAG_LIVENESS_PROBE: u8 = 0x20;
 const FLAG_LIVENESS_ECHO: u8 = 0x80;
 const RPC_COMPRESSION_NONE: u32 = 0;
-
-fn option<'a>(config: &'a OutboundConfig, names: &[&str]) -> Option<&'a str> {
-    names
-        .iter()
-        .find_map(|name| config.options.get(*name))
-        .and_then(Value::as_str)
-}
-
-fn option_string(config: &OutboundConfig, names: &[&str]) -> Option<String> {
-    option(config, names).map(str::to_string)
-}
-
-fn option_u64(config: &OutboundConfig, names: &[&str]) -> Option<u64> {
-    names
-        .iter()
-        .find_map(|name| config.options.get(*name))
-        .and_then(Value::as_u64)
-        .or_else(|| option(config, names).and_then(|value| value.trim().parse::<u64>().ok()))
-}
 
 fn remaining(deadline: Instant) -> Result<Duration> {
     deadline
@@ -147,73 +128,6 @@ impl Cidr {
     }
 }
 
-fn parse_peer_endpoint(server: &str, default_port: u16) -> Result<(String, u16)> {
-    let invalid = || Error::config("Invalid EasyTier endpoint");
-    let server = server.trim();
-    let authority = match server.split_once("://") {
-        Some((scheme, value)) if scheme.eq_ignore_ascii_case("tcp") => {
-            value.strip_suffix('/').unwrap_or(value)
-        }
-        Some(_) => {
-            return Err(Error::config(
-                "EasyTier outbound supports the tcp transport",
-            ));
-        }
-        None => server,
-    };
-    if authority.contains(char::is_whitespace)
-        || authority.contains(char::is_control)
-        || authority.contains(['/', '@', '?', '#', '\\'])
-    {
-        return Err(invalid());
-    }
-    if let Ok(endpoint) = authority.parse::<SocketAddr>() {
-        return (endpoint.port() != 0)
-            .then(|| (endpoint.ip().to_string(), endpoint.port()))
-            .ok_or_else(invalid);
-    }
-    let (host, port) = if authority.parse::<Ipv6Addr>().is_ok() {
-        (authority, default_port)
-    } else if let Some(host) = authority
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-    {
-        host.parse::<Ipv6Addr>().map_err(|_| invalid())?;
-        (host, default_port)
-    } else if let Some((host, port)) = authority.split_once(':') {
-        (host, port.parse::<u16>().map_err(|_| invalid())?)
-    } else {
-        (authority, default_port)
-    };
-    if host.is_empty() || host.contains(['[', ']']) || port == 0 {
-        return Err(invalid());
-    }
-    Ok((host.to_owned(), port))
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LocalAddress {
-    ip: IpAddr,
-    prefix: u8,
-}
-
-impl LocalAddress {
-    fn parse(value: &str) -> Option<Self> {
-        if let Some((addr, bits)) = value.split_once('/') {
-            let ip = addr.parse::<IpAddr>().ok()?;
-            let bits = bits.parse::<u8>().ok()?;
-            let max = if ip.is_ipv4() { 32 } else { 128 };
-            (bits <= max).then_some(Self { ip, prefix: bits })
-        } else {
-            let ip = value.parse::<IpAddr>().ok()?;
-            Some(Self {
-                ip,
-                prefix: if ip.is_ipv4() { 24 } else { 64 },
-            })
-        }
-    }
-}
-
 /// EasyTier outbound proxy.
 pub struct EasytierOutbound {
     tag: String,
@@ -251,49 +165,17 @@ struct SessionConfig {
 
 impl EasytierOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        crate::engine::config::validate_node_options(&config, &config.tag)?;
-        let (server_raw, port) = {
-            let endpoint_option = option(
-                &config,
-                &[
-                    "peer",
-                    "static-peer",
-                    "server-url",
-                    "control-url",
-                    "public-server",
-                    "relay-server",
-                ],
-            );
-            let server = endpoint_option
-                .or(config.server.as_deref())
-                .ok_or_else(|| Error::config("Invalid EasyTier server"))?;
-            parse_peer_endpoint(server, config.port.unwrap_or(11010))?
-        };
-        if let Some(protocol) = option(&config, &["protocol"])
-            && !matches!(protocol.trim().to_ascii_lowercase().as_str(), "tcp")
-        {
-            return Err(Error::config(
-                "EasyTier outbound supports the tcp transport",
-            ));
-        }
-        let network_name = option_string(&config, &["network-name", "networkName"])
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-            .unwrap_or_else(|| "default".to_string());
-        let secret = option_string(
-            &config,
-            &["network-secret", "networkSecret", "secret", "credential"],
-        );
-        let secure_mode = config
-            .options
-            .get("secure-mode")
-            .or_else(|| config.options.get("secureMode"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if secure_mode && secret.is_none() {
-            return Err(Error::config(
-                "EasyTier secure mode requires network-secret",
-            ));
-        }
+        let EasytierOptions {
+            server,
+            port,
+            network_name,
+            secret,
+            secure_mode,
+            peer_id,
+            hostname,
+            local,
+            mtu,
+        } = EasytierOptions::parse(&config)?;
         let digest = match &secret {
             Some(secret) => network_secret_digest(&network_name, secret),
             None => [0u8; 32],
@@ -303,26 +185,12 @@ impl EasytierOutbound {
             EncryptionAlgorithm::AesGcm,
             true,
         );
-        let peer_id_configured = ["peer-id", "peerId"]
-            .iter()
-            .any(|name| config.options.contains_key(*name));
-        let my_peer_id = match option_u64(&config, &["peer-id", "peerId"]) {
-            Some(value) if (1..=u32::MAX as u64).contains(&value) => value as u32,
-            Some(_) => return Err(Error::config("Invalid EasyTier peer-id")),
-            None if peer_id_configured => return Err(Error::config("Invalid EasyTier peer-id")),
+        let my_peer_id = match peer_id {
+            Some(id) => id,
             None => random_u32_nonzero()?,
         };
-        let hostname = option_string(&config, &["hostname", "instance-name"])
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-            .or_else(|| std::env::var("COMPUTERNAME").ok())
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .unwrap_or_else(|| "corduit".to_string());
-        let local = match option(
-            &config,
-            &["local-address", "localAddress", "ip", "ipv4", "ipv6"],
-        ) {
-            Some(value) => LocalAddress::parse(value)
-                .ok_or_else(|| Error::config("Invalid EasyTier local address"))?,
+        let local = match local {
+            Some(address) => address,
             None => {
                 let host = random_bytes::<1>()?[0];
                 LocalAddress {
@@ -331,15 +199,11 @@ impl EasytierOutbound {
                 }
             }
         };
-        let mtu = option_u64(&config, &["mtu"]).unwrap_or(1380);
-        if !(576..=1900).contains(&mtu) {
-            return Err(Error::config("Invalid EasyTier MTU (576..=1900)"));
-        }
         let instance_id = random_bytes::<16>()?;
         let peer_route_id = random_u64()?;
         Ok(Self {
             tag: config.tag,
-            server: server_raw,
+            server,
             port,
             network_name,
             secret,
@@ -351,7 +215,7 @@ impl EasytierOutbound {
             instance_id,
             peer_route_id,
             local,
-            mtu: mtu as usize,
+            mtu,
             link: Mutex::new(None),
         })
     }
@@ -1710,21 +1574,9 @@ mod tests {
         PEER_MANAGER_HEADER_SIZE, decode_rpc_request, decode_rpc_response, encode_rpc_request,
         encode_rpc_response,
     };
+    use nextjson::Value;
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
-
-    #[test]
-    fn peer_endpoint_parser_accepts_tcp_and_ipv6_forms() {
-        assert_eq!(
-            parse_peer_endpoint("tcp://127.0.0.1:11010", 1).unwrap(),
-            ("127.0.0.1".to_string(), 11010)
-        );
-        assert_eq!(
-            parse_peer_endpoint("[2001:db8::1]", 11010).unwrap(),
-            ("2001:db8::1".to_string(), 11010)
-        );
-        assert!(parse_peer_endpoint("udp://127.0.0.1:11010", 1).is_err());
-    }
 
     fn checksum(data: &[u8]) -> u16 {
         let mut sum = 0u32;

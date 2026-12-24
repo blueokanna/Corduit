@@ -832,35 +832,54 @@ proxies:
 
     #[test]
     fn shadowsocks_2022_refresh_checks_keys_before_replacing_live_nodes() {
-        let provider = ProxyProvider::new(nextjson::from_str(r#"{"name":"feed","type":"file"}"#).unwrap());
+        let provider =
+            ProxyProvider::new(nextjson::from_str(r#"{"name":"feed","type":"file"}"#).unwrap());
         let key = "AAECAwQFBgcICQoLDA0ODw==";
-        let feed = |cipher: &str, secret: &str| format!(r#"{{"proxies":[
+        let feed = |cipher: &str, secret: &str| {
+            format!(
+                r#"{{"proxies":[
             {{"name":"stable","type":"http","server":"example.org","port":80}},
             {{"name":"edge","type":"ss","server":"example.org","port":443,"cipher":"{cipher}","password":"{secret}"}}
-        ]}}"#);
+        ]}}"#
+            )
+        };
         let aes = "2022-blake3-aes-128-gcm";
         let initial = feed(aes, key);
-        provider.publish(provider.prepare(initial.as_bytes()).unwrap().unwrap()).unwrap();
+        provider
+            .publish(provider.prepare(initial.as_bytes()).unwrap().unwrap())
+            .unwrap();
         let stable = provider.get_proxy("stable").unwrap();
         let original = provider.get_proxy("edge").unwrap();
-        for doc in [feed(aes, "sensitive"), feed(aes, &format!("sensitive:{key}")),
-            feed("2022-blake3-aes-256-gcm", key), feed("2022-blake3-chacha8-poly1305", key)] {
+        for doc in [
+            feed(aes, "sensitive"),
+            feed(aes, &format!("sensitive:{key}")),
+            feed("2022-blake3-aes-256-gcm", key),
+            feed("2022-blake3-chacha8-poly1305", key),
+        ] {
             let parse = provider.parse_proxies(&doc).unwrap_err();
-            let refresh = provider.prepare(doc.as_bytes()).err().expect("rejected refresh");
-            for error in [parse,refresh] {
+            let refresh = provider
+                .prepare(doc.as_bytes())
+                .err()
+                .expect("rejected refresh");
+            for error in [parse, refresh] {
                 assert!(error.to_string().contains("proxies[1]"), "{error}");
-                for secret in [key,"sensitive"] {
+                for secret in [key, "sensitive"] {
                     assert!(!format!("{error:?} {error}").contains(secret));
                 }
             }
-            assert!(Arc::ptr_eq(&original,&provider.get_proxy("edge").unwrap()));
+            assert!(Arc::ptr_eq(&original, &provider.get_proxy("edge").unwrap()));
         }
         assert!(provider.prepare(initial.as_bytes()).unwrap().is_none());
         let new = feed(aes, &format!("{key}:AQEBAQEBAQEBAQEBAQEBAQ=="));
         provider.parse_proxies(&new).unwrap();
-        provider.publish(provider.prepare(new.as_bytes()).unwrap().unwrap()).unwrap();
-        assert!(!Arc::ptr_eq(&original,&provider.get_proxy("edge").unwrap()));
-        assert!(Arc::ptr_eq(&stable,&provider.get_proxy("stable").unwrap()));
+        provider
+            .publish(provider.prepare(new.as_bytes()).unwrap().unwrap())
+            .unwrap();
+        assert!(!Arc::ptr_eq(
+            &original,
+            &provider.get_proxy("edge").unwrap()
+        ));
+        assert!(Arc::ptr_eq(&stable, &provider.get_proxy("stable").unwrap()));
     }
 
     #[test]

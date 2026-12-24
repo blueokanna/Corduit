@@ -22,6 +22,12 @@ struct Auth {
     user_key: Vec<u8>,
 }
 
+impl Drop for Auth {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.user_key);
+    }
+}
+
 impl Auth {
     fn tag(&self, key: &[u8], bytes: &[u8]) -> Vec<u8> {
         if self.sha1 {

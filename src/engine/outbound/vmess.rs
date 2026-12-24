@@ -1,6 +1,6 @@
 use super::packet_encoding::{self, Encoding};
 use super::stream_udp::{BUDGET, DatagramStream, Reply, Sessions, remaining};
-use super::transport::{self, Transport};
+use super::transport::TlsOptions;
 use super::{UdpReplySink, udp_sessions};
 use crate::common::CancellationToken;
 use crate::common::lru::LruCache;
@@ -10,8 +10,10 @@ use crate::crypto::aead::{Aead, Aes128Gcm, ChaCha20Poly1305};
 use crate::crypto::digest::Digest;
 use crate::crypto::hash::{Md5, Sha256};
 use crate::crypto::stream::Aes;
-use crate::crypto::uuid::Uuid;
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::transport::Transport;
+pub use crate::engine::config::v2ray_options::VmessCipher;
+use crate::engine::config::v2ray_options::VmessOptions;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
 use bytes::Bytes;
@@ -55,41 +57,6 @@ impl VmessCommand {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VmessCipher {
-    Auto,
-    Aes128Gcm,
-    Chacha20Poly1305,
-    None,
-    Zero,
-}
-
-impl VmessCipher {
-    pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "aes-128-gcm" | "aes128gcm" => VmessCipher::Aes128Gcm,
-            "chacha20-poly1305" | "chacha20poly1305" => VmessCipher::Chacha20Poly1305,
-            "none" => VmessCipher::None,
-            "zero" => VmessCipher::Zero,
-            _ => VmessCipher::Auto,
-        }
-    }
-
-    /// The `SecurityType` byte of the request header, using the v2ray/xray
-    /// enum: `AUTO=2`, `AES128_GCM=3`, `CHACHA20_POLY1305=4`, `NONE=5`,
-    /// `ZERO=6`. `Auto` must be resolved to a concrete cipher before it goes
-    /// on the wire; AES-128-GCM is chosen because every current server
-    /// implements it.
-    pub fn as_byte(self) -> u8 {
-        match self {
-            VmessCipher::Aes128Gcm | VmessCipher::Auto => 0x03,
-            VmessCipher::Chacha20Poly1305 => 0x04,
-            VmessCipher::None => 0x05,
-            VmessCipher::Zero => 0x06,
-        }
-    }
-}
-
 #[repr(u8)]
 #[derive(Debug, Clone, Copy)]
 pub enum VmessAddressType {
@@ -122,7 +89,7 @@ struct VmessDatagrams {
 }
 
 pub struct VmessOutbound {
-    config: OutboundConfig,
+    tag: String,
     server: String,
     port: u16,
     cipher: VmessCipher,
@@ -163,39 +130,21 @@ pub struct VmessHeader {
 
 impl VmessOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = transport::server_name(
-            config
-                .server
-                .as_deref()
-                .ok_or_else(|| Error::config("Missing server address for VMess"))?,
-        )?;
-
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Missing port for VMess"))?;
-
-        let uuid_str = config
-            .options
-            .get("uuid")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::config("Missing UUID for VMess"))?;
-
-        let uuid =
-            Uuid::parse_str(uuid_str).map_err(|e| Error::config(format!("Invalid UUID: {}", e)))?;
-
-        let uuid_bytes = *uuid.as_bytes();
-        let alter_id = match (
-            config.options.get("alterId"),
-            config.options.get("alter-id"),
-        ) {
-            (None, None) => 0,
-            (Some(v), None) | (None, Some(v)) => v
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .ok_or_else(|| Error::config("Invalid VMess alterId"))?,
-            _ => return Err(Error::config("Conflicting VMess alterId options")),
-        };
+        let VmessOptions {
+            server,
+            port,
+            transport,
+            skip_cert_verify,
+            alpn,
+            advanced,
+            uuid_bytes,
+            udp_enabled,
+            udp_encoding,
+            alter_id,
+            cipher,
+            tls_enabled,
+            sni,
+        } = VmessOptions::parse(&config)?;
         let legacy = alter_id > 0;
         let alter_uuids = if legacy {
             build_alter_list(uuid_bytes, alter_id)
@@ -209,33 +158,7 @@ impl VmessOutbound {
             );
         }
 
-        let cipher_str = config
-            .options
-            .get("cipher")
-            .map_or(Some("auto"), |v| v.as_str())
-            .ok_or_else(|| Error::config("Invalid VMess cipher"))?;
-        let cipher = VmessCipher::from_str(cipher_str);
-        if cipher == VmessCipher::Auto && !cipher_str.eq_ignore_ascii_case("auto") {
-            return Err(Error::config("Unsupported VMess cipher"));
-        }
-        let udp_enabled = transport::flag(&config, "udp", true)?;
-        let udp_encoding = Encoding::parse(&config, false)?;
-        let tls_enabled = transport::flag(&config, "tls", false)?;
-        let (sni, skip_cert_verify, reality) = transport::tls_settings(&config, tls_enabled)?;
-        let host = sni.as_deref().unwrap_or(&server);
-        let transport = Transport::parse(&config, host, reality)?;
-        if !tls_enabled && matches!(transport, Transport::Http2(_)) {
-            return Err(Error::config("VMess XHTTP and gRPC require TLS"));
-        }
-        let alpn = transport.alpn(&config)?;
-
         let cmd_key = generate_cmd_key(&uuid_bytes);
-
-        let advanced = crate::engine::tls::AdvancedTlsOptions::from_options(
-            &config.options,
-            sni.as_deref().unwrap_or(&server),
-        )?;
-
         tracing::info!(
             "VMess outbound '{}' created: server={}:{}, tls={}, udp={}",
             config.tag,
@@ -246,7 +169,7 @@ impl VmessOutbound {
         );
 
         Ok(Self {
-            config,
+            tag: config.tag,
             server,
             port,
             cipher,
@@ -442,7 +365,7 @@ impl VmessOutbound {
     }
 
     fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
-        let tls = self.tls_enabled.then_some(transport::TlsOptions {
+        let tls = self.tls_enabled.then_some(TlsOptions {
             sni: self.sni.as_deref().unwrap_or(&self.server),
             alpn: &self.alpn,
             skip_cert_verify: self.skip_cert_verify,
@@ -704,7 +627,7 @@ impl OutboundProxy for VmessOutbound {
         let _stream = self.connect_transport(Duration::from_secs(30))?;
         tracing::info!(
             "VMess outbound '{}' can reach {}:{}",
-            self.config.tag,
+            self.tag,
             self.server,
             self.port
         );
@@ -718,7 +641,7 @@ impl OutboundProxy for VmessOutbound {
     }
 
     fn tag(&self) -> &str {
-        &self.config.tag
+        &self.tag
     }
 
     fn server_addr(&self) -> Option<(String, u16)> {

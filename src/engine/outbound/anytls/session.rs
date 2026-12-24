@@ -21,6 +21,7 @@ const SERVER_SETTINGS: u8 = 10;
 const NEGOTIATE: Duration = Duration::from_millis(500);
 const HEART_INTERVAL: Duration = Duration::from_secs(30);
 const HEART_TIMEOUT: Duration = Duration::from_secs(10);
+const HEART_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const ACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -171,7 +172,7 @@ impl Session {
             } else {
                 end
             };
-            if !self.poll(limit)? {
+            if !self.poll(limit, limit)? {
                 left(end)?;
                 if self.version.is_none() && self.incoming.is_empty() && Instant::now() >= grace {
                     return Ok(());
@@ -189,7 +190,7 @@ impl Session {
 
     pub(super) fn read(&mut self, buf: &mut [u8], end: Instant) -> io::Result<usize> {
         while self.ready.is_empty() && !self.closed {
-            if !self.poll(end)? {
+            if !self.poll(end, end)? {
                 return Err(ErrorKind::TimedOut.into());
             }
         }
@@ -200,21 +201,24 @@ impl Session {
     }
 
     pub(super) fn poll_idle(&mut self, end: Instant) -> io::Result<()> {
-        let until = end.min(Instant::now() + Duration::from_millis(2));
-        while self.poll(until)? {}
+        // Keep quiet-session checks short while giving control writes time to flush.
+        let now = Instant::now();
+        let read_end = end.min(now + Duration::from_millis(2));
+        let write_end = end.min(now + HEART_WRITE_TIMEOUT);
+        while self.poll(read_end, write_end)? {}
         Ok(())
     }
 
     // Only a caller's read poll is transient. Incomplete frames, missing SYNACK
     // and unanswered heartbeats retain their own non-extendable deadlines.
-    fn poll(&mut self, end: Instant) -> io::Result<bool> {
+    fn poll(&mut self, read_end: Instant, write_end: Instant) -> io::Result<bool> {
         loop {
             self.registration.dial.check()?;
             let now = Instant::now();
-            if now >= end {
+            if now >= read_end {
                 return Ok(false);
             }
-            let mut limit = end;
+            let mut limit = read_end;
             if let Some(deadline) = self.partial {
                 if now >= deadline {
                     return Err(invalid("AnyTLS frame timed out"));
@@ -240,7 +244,7 @@ impl Session {
                     }
                     limit = limit.min(deadline);
                 } else if now >= self.last_rx + HEART_INTERVAL {
-                    self.control(HEART_REQUEST, 0, end.min(now + Duration::from_secs(1)))?;
+                    self.control(HEART_REQUEST, 0, write_end.min(now + HEART_WRITE_TIMEOUT))?;
                     self.ping = Some(now + HEART_TIMEOUT);
                     continue;
                 } else {
@@ -261,7 +265,7 @@ impl Session {
                     ));
                 }
                 if h[0] == SYN_ACK && id != 0 && id == self.id && !self.closed && size > HEADER {
-                    let _ = self.control(FIN, id, end.min(now + super::CLOSE_BUDGET));
+                    let _ = self.control(FIN, id, write_end.min(now + super::CLOSE_BUDGET));
                     return Err(io::Error::new(
                         ErrorKind::PermissionDenied,
                         "AnyTLS stream refused",
@@ -275,7 +279,7 @@ impl Session {
                     // A following frame may already be complete. Don't charge
                     // the caller's time consuming this payload to that frame.
                     self.partial = None;
-                    self.dispatch(command, id, packet, end)?;
+                    self.dispatch(command, id, packet, write_end)?;
                     return Ok(true);
                 }
             }
@@ -370,7 +374,41 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpStream;
+    use crate::common::stream::SyncStream;
+    use std::net::{Shutdown, TcpStream};
+
+    struct HeartbeatTransport(TcpStream);
+
+    impl Read for HeartbeatTransport {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for HeartbeatTransport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl SyncStream for HeartbeatTransport {
+        fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            self.0.shutdown(how)
+        }
+
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.0.set_read_timeout(timeout)
+        }
+
+        fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            assert!(timeout.is_some_and(|time| time > Duration::from_millis(10)));
+            self.0.set_write_timeout(timeout)
+        }
+    }
 
     #[test]
     fn missing_heartbeat_reply_evicts_an_idle_v2_session() {
@@ -383,7 +421,7 @@ mod tests {
                 .pool
                 .register(&socket, client.pool.begin_dial())
                 .unwrap(),
-            Box::new(socket),
+            Box::new(HeartbeatTransport(socket)),
             Arc::new(Scheme::parse(b"stop=0").unwrap()),
         );
         session.version = Some(2);

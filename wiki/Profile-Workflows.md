@@ -6,7 +6,7 @@ These interfaces describe the 0.4.9 source tree. `std` includes profile transfor
 
 ## Import and activation
 
-Proxy subscriptions, WebDAV transfers and the default WASM transform reject endpoint references to local certificate files, private key files, Tailscale state and inbound tailnet services. Use inline PEM for supported tunnel credentials and keep TLS listeners that require local files in the host configuration. The check runs before protocol constructors read files. Review provider paths, DNS persistence, listeners and routes separately before activation. Inline credentials travel with the document.
+Proxy subscriptions, WebDAV transfers and the default WASM transform reject endpoint references to local certificate files, private key files, Tailscale state and inbound tailnet services. This check precedes credential parsing. Local VPN profiles can read certificate and key files during validation, before the engine creates an outbound. Use inline PEM for supported tunnel credentials and keep TLS listeners that require local files in the host configuration. Review provider paths, DNS persistence, listeners and routes separately before activation. Inline credentials travel with the document.
 
 `Config::import_json`, `import_yaml`, `import_toml`, `import_binary` and `import_file` return `ImportedConfig`. Keep the entire value when a document declares providers. `Corduit::from_profile` builds an instance and `reload_profile` replaces its configuration. Reading only `.config` drops the provider declarations. The document limit is 16 MiB. Validation checks references and local configuration. It cannot prove that a proxy accepts the credentials or that a remote provider is reachable.
 
@@ -23,8 +23,10 @@ Run from the Corduit repository root with the standard Cargo target directory.
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release
-cargo test --locked --all-features --test profile_policy -- --ignored
+RUST_MIN_STACK=16777216 cargo test --locked --all-features --test profile_policy -- --ignored --test-threads=1
 ```
+
+In PowerShell, set `$env:RUST_MIN_STACK = '16777216'` before running the test command.
 
 The artifact is `scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm`. Build it from reviewed source before running the ignored tests. They load it through the production ABI and check groups, chains, DNS policy, providers and the final route. The default runtime test verifies all 512 endpoints and their order. A separate `apply_trusted` test checks the module's own limit of 10,000 endpoints and rejection of 10,001. The default execution budget can stop a large transform earlier. To verify local rule files, set `CORDUIT_POLICY_MRS_DIR` to the directory containing `geoip/` and `geosite/`. Tests never fetch rules from the network.
 
@@ -38,9 +40,9 @@ The [policy file](../scripts/profile-policy/policy.json) is part of the compiled
 | `remote-rules` | Generate MRS declarations from `appshubcc/bett-rules` via jsDelivr. When disabled, only the local rules in `profile` remain. Review the source and cache paths before activation. |
 | `minimal`, `include-all-in-services` | Omit regional and service groups in minimal mode, or include individual nodes in the generated service selectors. |
 | `block-foreign-quic` | With remote rules enabled, add a UDP port 443 rejection rule using the CN domain and IP sets. Other protocols using UDP 443 are affected too. |
-| `import-node-dns` | Off by default. Expand subscription host and DNS patterns only to retained subscription server names. Local exact entries take precedence. Review the resolvers and addresses before enabling. |
+| `import-node-dns` | Off by default. Expands subscription hosts and grouped DNS selectors only for retained server names. Local exact mappings take precedence. Literal upstreams can retain a qualified TLS identity. Review the resolvers and addresses before enabling. |
 
-This Rust policy adapts the [reference script](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js) to Corduit. The module never executes JavaScript, inherits subscription listener settings, sets the system clock or enables TUN.
+This Rust policy adapts the reference script to Corduit. It adds Fake-IP exclusions for domain providers present in the generated profile. Imported endpoint DNS uses domain patterns. Selecting DNS upstreams by a rule-set or GeoSite key remains unsupported. The module generates a loopback profile from local policy settings. [Reference script](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js)
 
 ## WebAssembly interfaces
 
@@ -64,12 +66,12 @@ Use `ProfileScript::apply_trusted` only for reviewed code controlled by the oper
 
 `apply_metered` and `apply_trusted_metered` return the validated profile and a `ScriptUsage` record. Fuel includes instance setup, the start function, `alloc` and `transform`. Linear memory reports the guest's final byte length. These counters exclude host memory, host calls and profile validation.
 
-Run `cargo test --locked --all-features --test profile_policy -- --ignored --nocapture --test-threads=1` after building the module. The [test input](../tests/profile_policy.rs) uses synthetic SOCKS5 nodes. On Windows x64, the 0.4.9 interpreter produced the following measurements with policy SHA-256 `87d6f3d34b666c23a371ef14a95612bae39e550ac240ba04a586fd20ea066ccb`.
+Add `--nocapture` to the policy test command to display the fuel and memory measurements. The 0.4.9 interpreter produced the following results on Windows x64 using synthetic SOCKS5 nodes and policy SHA-256 `ffd5f0c72f0b7773638e9badcacb23b716f190a41961029904940505aae90a55`. [Test source](../tests/profile_policy.rs)
 
 | Nodes | Execution | Input JSON bytes | Output JSON bytes | Fuel | Guest memory bytes |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 512 | Default | 38,193 | 163,670 | 30,823,180 | 2,621,440 |
-| 10,000 | Trusted | 767,793 | 3,023,678 | 666,335,089 | 25,493,504 |
+| 512 | Default | 38,193 | 163,779 | 30,888,499 | 2,621,440 |
+| 10,000 | Trusted | 767,793 | 3,023,787 | 667,382,428 | 25,493,504 |
 
 The larger fixture exceeds the default 600,000,000 fuel ceiling. Node counts alone cannot predict whether a different subscription fits. Keep downloaded modules on the bounded path.
 

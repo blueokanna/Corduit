@@ -596,6 +596,10 @@ impl Router {
             }
         }
         Self::validate_provider_references(&rules, &configured_names)?;
+        super::config::validator::ConfigValidator::validate_fake_ip_providers(
+            &config.dns,
+            &configured_names,
+        )?;
         for (name, table) in &config.sub_rules {
             let table = RuleTable::from(rule_compiler::compile_table(table, &mut budget)?);
             Self::validate_provider_references(&table, &configured_names)?;
@@ -698,6 +702,42 @@ impl Router {
     /// provider updater for interval refreshes).
     pub fn rule_provider_manager_arc(&self) -> Arc<RuleProviderManager> {
         Arc::clone(&self.rule_provider_manager)
+    }
+
+    pub(crate) fn fake_ip_matcher(
+        &self,
+        filters: &[String],
+    ) -> Result<Option<crate::tun_config::FakeIpMatcher>> {
+        use crate::tun_config::FakeIpRule;
+
+        let mut providers = Vec::new();
+        let mut categories = Vec::new();
+        for entry in filters {
+            match FakeIpRule::parse(entry).map_err(Error::config)? {
+                Some(FakeIpRule::RuleSet(name)) => providers.push(name.to_owned()),
+                Some(FakeIpRule::GeoSite(name)) => categories.push(name.to_owned()),
+                None => (),
+            }
+        }
+        if providers.is_empty() && categories.is_empty() {
+            return Ok(None);
+        }
+        providers.sort_unstable();
+        providers.dedup();
+        categories.sort_unstable();
+        categories.dedup();
+        for category in &categories {
+            self.geoip_manager.validate_geosite(category)?;
+        }
+
+        let manager = self.rule_provider_manager_arc();
+        let geodata = Arc::clone(&self.geoip_manager);
+        Ok(Some(Box::new(move |domain| {
+            (!providers.is_empty() && manager.matches_domain(&providers, domain))
+                || categories
+                    .iter()
+                    .any(|category| geodata.matches_geosite(category, domain))
+        })))
     }
 
     /// Decide which outbound serves one connection attempt.
@@ -851,6 +891,11 @@ impl Router {
             proxy_mode::RULE => Mode::Rule,
             _ => self.config.read().general.mode,
         }
+    }
+
+    /// Only direct mode has an unconditional target without evaluating a request.
+    pub(super) fn direct_mode_target(&self) -> Option<String> {
+        matches!(self.effective_mode(), Mode::Direct).then(|| self.defaults.read().direct.clone())
     }
 
     fn decide(
@@ -1472,6 +1517,44 @@ pub(crate) mod tests {
     /// of well-known test IPs, so routing tests are independent of any
     /// on-disk `Country.mmdb`.
     struct StubCountryMatcher;
+
+    #[test]
+    fn fake_ip_filter_uses_the_live_domain_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("hosts.txt");
+        std::fs::write(&path, "+.old.test\n").unwrap();
+        let path_json = nextjson::to_string(&path.to_string_lossy().as_ref()).unwrap();
+        let profile = Config::import_json(&format!(
+            r#"{{"dns":{{"fake-ip-filter":["rule-set:hosts","geosite:netflix"]}},
+                "rule-providers":{{"hosts":{{"type":"file","format":"text","behavior":"domain","path":{path_json}}}}},
+                "rules":["MATCH,DIRECT"]}}"#
+        )).unwrap();
+        let filters = profile.config.dns.fake_ip_filter.clone();
+        let router = Router::new_with_providers(
+            Arc::new(RwLock::new(profile.config)),
+            profile.rule_providers,
+        )
+        .unwrap();
+        // One GeoSite category containing the suffix netflix.com.
+        router
+            .load_geoip_database_from_bytes(
+                b"\x0a\x1a\x0a\x07netflix\x12\x0f\x08\x02\x12\x0bnetflix.com".to_vec(),
+            )
+            .unwrap();
+        let matches = router.fake_ip_matcher(&filters).unwrap().unwrap();
+        assert!(matches("one.old.test"));
+        assert!(!matches("notold.test"));
+        assert!(matches("video.Netflix.com."));
+
+        std::fs::write(&path, "+.new.test\n").unwrap();
+        router
+            .rule_provider_manager()
+            .reload_provider("hosts")
+            .unwrap();
+        assert!(!matches("one.old.test"));
+        assert!(matches("one.new.test"));
+        assert!(matches("video.Netflix.com."));
+    }
 
     impl CountryMatcher for StubCountryMatcher {
         fn lookup_asn(&self, ip: IpAddr) -> Option<u32> {

@@ -1,4 +1,4 @@
-use super::{UdpReplySink, udp_sessions::UdpSessions};
+use super::{UdpReplySink, stream_udp, udp_sessions::UdpSessions, uot};
 use crate::common::stream::BoxStream;
 use crate::common::stream::handshake::{Handshake, cancel_handshake};
 use crate::engine::config::OutboundConfig;
@@ -7,7 +7,7 @@ use crate::engine::outbound::{OutboundProxy, TargetAddr};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod udp;
 
@@ -39,7 +39,12 @@ pub struct Socks5Outbound {
     port: u16,
     username: Option<String>,
     password: Option<String>,
-    sessions: Option<UdpSessions<udp::Session>>,
+    datagrams: Option<Datagrams>,
+}
+
+enum Datagrams {
+    Native(UdpSessions<udp::Session>),
+    Stream(Box<uot::Client>),
 }
 
 impl super::StreamHandshake for Socks5Outbound {
@@ -47,7 +52,7 @@ impl super::StreamHandshake for Socks5Outbound {
         &self,
         mut stream: BoxStream,
         target: &TargetAddr,
-        end: std::time::Instant,
+        end: Instant,
     ) -> Result<BoxStream> {
         self.connect_over(
             &mut Handshake {
@@ -66,15 +71,27 @@ impl OutboundProxy for Socks5Outbound {
     }
 
     fn supports_udp(&self) -> bool {
-        self.sessions.is_some()
+        self.datagrams.is_some()
     }
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        self.exchange_udp(target, data)
+        match &self.datagrams {
+            Some(Datagrams::Native(_)) => self.exchange_udp(target, data),
+            Some(Datagrams::Stream(client)) => {
+                client.exchange(target, data, |wire, end| self.connect_uot(wire, end))
+            }
+            None => Err(Error::config("SOCKS5 UDP disabled")),
+        }
     }
 
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
-        self.submit_udp(target, data, sink)
+        match &self.datagrams {
+            Some(Datagrams::Native(sessions)) => self.submit_udp(sessions, target, data, sink),
+            Some(Datagrams::Stream(client)) => {
+                client.submit(target, data, sink, |wire, end| self.connect_uot(wire, end))
+            }
+            None => Err(Error::config("SOCKS5 UDP disabled")),
+        }
     }
 
     fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
@@ -86,8 +103,10 @@ impl OutboundProxy for Socks5Outbound {
     }
 
     fn disconnect(&self) -> Result<()> {
-        if let Some(sessions) = &self.sessions {
-            sessions.disconnect();
+        match &self.datagrams {
+            Some(Datagrams::Native(sessions)) => sessions.disconnect(),
+            Some(Datagrams::Stream(client)) => client.disconnect(),
+            None => (),
         }
         Ok(())
     }
@@ -128,7 +147,7 @@ impl super::TcpDialer for Socks5Outbound {
         super::tcp::check_cancelled(cancel)?;
         let mut handshake = Handshake {
             io: &mut outbound,
-            end: std::time::Instant::now() + Duration::from_secs(60),
+            end: Instant::now() + Duration::from_secs(60),
         };
         self.connect_over(&mut handshake, target)?;
         outbound.set_read_timeout(None)?;
@@ -142,6 +161,22 @@ impl Socks5Outbound {
     fn connect_proxy(&self) -> Result<std::net::TcpStream> {
         crate::common::socket::connect_host(&self.server, self.port, Duration::from_secs(30))
             .map_err(Error::from)
+    }
+
+    fn connect_uot(&self, target: &TargetAddr, end: Instant) -> Result<BoxStream> {
+        let mut stream = crate::common::socket::connect_host(
+            &self.server,
+            self.port,
+            stream_udp::remaining(end)?,
+        )?;
+        self.connect_over(
+            &mut Handshake {
+                io: &mut stream,
+                end,
+            },
+            target,
+        )?;
+        Ok(Box::new(stream))
     }
 
     pub(super) fn connect_over<S: Read + Write>(
@@ -162,10 +197,14 @@ impl Socks5Outbound {
             username,
             password,
             udp,
+            uot,
         } = Socks5Options::parse(&config)?;
-        let sessions = udp.then(UdpSessions::new);
+        let datagrams = udp.then(|| match uot {
+            Some(version) => Datagrams::Stream(Box::new(uot::Client::new(version))),
+            None => Datagrams::Native(UdpSessions::new()),
+        });
         Ok(Self {
-            sessions,
+            datagrams,
             config,
             server,
             port,

@@ -40,18 +40,18 @@ use super::quic_relay::Fragments;
 use super::quic_relay::{
     Associations, ControlReader, Packet, UdpRelay, remaining, skip_field, validate_udp,
 };
+use super::quic_session::{QuicSession, SessionCache};
 use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
+pub use crate::engine::config::quic_options::hysteria2::{Hysteria2Config, ObfsType};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
-use crate::engine::tls::yaml_value_to_string;
 use crate::protocol::quic::{
-    ClientConfig as QuicClientConfig, ClientConnection, PacketObfs, QuicClient, QuicRecvStream,
-    QuicSendStream, QuicStreamPair, Salamander,
+    ClientConfig as QuicClientConfig, ClientConnection, PacketObfs, QuicRecvStream, QuicSendStream,
+    QuicStreamPair, Salamander,
 };
 use bytes::Buf;
-use parking_lot::{Mutex, RwLock};
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -81,147 +81,75 @@ fn auth_response(block: &[u8]) -> Result<Option<bool>> {
     }
 }
 
-/// Obfuscation configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum ObfsType {
-    #[default]
-    None,
-    /// Salamander with a pre-shared string key (`obfs-password`).
-    Salamander(String),
-}
-
-/// Hysteria2 outbound settings (kept for `hy2_config()` introspection and tests).
-#[derive(Debug, Clone)]
-pub struct Hysteria2Config {
-    pub server: String,
-    pub port: u16,
-    pub password: String,
-    pub obfs: ObfsType,
-    pub sni: Option<String>,
-    pub skip_cert_verify: bool,
-    pub alpn: Vec<String>,
-    pub up_mbps: Option<u32>,
-    pub down_mbps: Option<u32>,
-    pub fingerprint: Option<String>,
-    pub ports: Option<String>,
-    pub hop_interval: Option<u32>,
-    pub disable_mtu_discovery: bool,
-}
-
-impl Default for Hysteria2Config {
-    fn default() -> Self {
-        Self {
-            server: String::new(),
-            port: 443,
-            password: String::new(),
-            obfs: ObfsType::None,
-            sni: None,
-            skip_cert_verify: false,
-            alpn: vec!["h3".to_string()],
-            up_mbps: None,
-            down_mbps: None,
-            fingerprint: None,
-            ports: None,
-            hop_interval: None,
-            disable_mtu_discovery: false,
-        }
-    }
-}
-
 /// A live, authenticated Hysteria2 session over one QUIC connection.
 pub struct Hysteria2Connection {
     connection: Arc<ClientConnection>,
     network: u64,
-    password: String,
-    control_streams: Mutex<Option<Vec<QuicSendStream>>>,
-    down_mbps: Option<u32>,
+    _control_streams: Vec<QuicSendStream>,
     associations: Associations,
     next_fragmented_packet: std::sync::atomic::AtomicU16,
-    udp_enabled: RwLock<bool>,
+    udp_enabled: bool,
 }
 
 impl Hysteria2Connection {
-    fn new(
-        connection: Arc<ClientConnection>,
+    /// Keep the HTTP/3 control streams alive and publish the session only after status 233.
+    fn authenticate_until(
+        connection: &Arc<ClientConnection>,
         network: u64,
-        password: String,
-        down_mbps: Option<u32>,
-    ) -> Self {
-        Self {
-            connection,
-            network,
-            password,
-            control_streams: Mutex::new(None),
-            down_mbps,
-            associations: Associations::default(),
-            next_fragmented_packet: crate::engine::random::u16().into(),
-            udp_enabled: RwLock::new(false),
-        }
-    }
-
-    /// Authenticate over HTTP/3 (`POST /auth`), waiting for `:status 233`.
-    fn authenticate_until(&self, deadline: Instant) -> Result<()> {
-        let mut control_streams = self
-            .control_streams
-            .try_lock_until(deadline)
-            .ok_or_else(|| Error::network("Hysteria2 authentication timed out"))?;
-        if control_streams.is_some() {
-            return Ok(());
-        }
-
-        let streams = h3::setup(&self.connection, &[], deadline)?;
-
-        let (send, mut recv) = self
-            .connection
+        config: &Hysteria2Config,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let streams = h3::setup(connection, &[], deadline)?;
+        let (send, mut recv) = connection
             .open_bi_until(Some(deadline))
             .map_err(|e| Error::network(format!("Failed to open auth stream: {e}")))?;
 
         let padding = random_padding();
-        let rx_bps = self.down_mbps.map(|m| (m as u64) * 125_000).unwrap_or(0);
-
-        let fields: Vec<(&str, Vec<u8>)> = vec![
-            (":method", b"POST".to_vec()),
-            (":scheme", b"https".to_vec()),
-            (":authority", b"hysteria".to_vec()),
-            (":path", b"/auth".to_vec()),
-            ("hysteria-auth", self.password.as_bytes().to_vec()),
-            ("hysteria-cc-rx", rx_bps.to_string().into_bytes()),
-            ("hysteria-padding", padding),
+        let rx_bps = (u64::from(config.down_mbps.unwrap_or_default()) * 125_000).to_string();
+        let fields: [(&str, &[u8]); 7] = [
+            (":method", b"POST"),
+            (":scheme", b"https"),
+            (":authority", b"hysteria"),
+            (":path", b"/auth"),
+            ("hysteria-auth", config.password.as_bytes()),
+            ("hysteria-cc-rx", rx_bps.as_bytes()),
+            ("hysteria-padding", &padding),
         ];
-        // QPACK field section with no dynamic references: the prefix is
-        // Required Insert Count 0 / Base 0, then one field line per header
-        // (courierust picks the static-table form when it applies).
-        let qpack = h3::encode_fields(&fields);
-
-        let mut msg = Vec::with_capacity(qpack.len() + 8);
+        let mut qpack = h3::encode_fields(&fields);
+        let mut msg = Vec::with_capacity(qpack.len() + 9);
         write_varint(&mut msg, H3_FRAME_HEADERS);
         write_varint(&mut msg, qpack.len() as u64);
         msg.extend_from_slice(&qpack);
+        crate::crypto::util::zeroize(&mut qpack);
+        let sent = send.send_final(&msg, deadline);
+        crate::crypto::util::zeroize(&mut msg);
+        sent.map_err(|e| Error::network(format!("Failed to send auth request: {e}")))?;
 
-        send.send_final(&msg, deadline)
-            .map_err(|e| Error::network(format!("Failed to send auth request: {e}")))?;
-
-        // All control streams and response frames share the same deadline.
         let mut reader = ControlReader(&mut recv, deadline);
-        loop {
+        let udp_enabled = loop {
             let (frame_type, payload) = read_h3_frame(&mut reader, 16384)?;
             if frame_type == H3_FRAME_HEADERS {
                 let Some(enabled) = auth_response(&payload)? else {
                     continue;
                 };
-                *self.udp_enabled.write() = enabled;
-                break;
+                break enabled;
             }
             if matches!(frame_type, 0 | 3 | 4 | 5 | 7 | 13) {
                 return Err(Error::protocol(
                     "unexpected HTTP/3 frame before authentication response",
                 ));
             }
-        }
+        };
 
-        *control_streams = Some(streams);
         debug!("Hysteria2 authentication completed");
-        Ok(())
+        Ok(Self {
+            connection: Arc::clone(connection),
+            network,
+            _control_streams: streams,
+            associations: Associations::default(),
+            next_fragmented_packet: crate::engine::random::u16().into(),
+            udp_enabled,
+        })
     }
 
     /// Open a TCP relay: send the `0x401` request and read the status byte.
@@ -230,8 +158,6 @@ impl Hysteria2Connection {
         target: &TargetAddr,
         end: Instant,
     ) -> Result<(QuicSendStream, QuicRecvStream)> {
-        self.authenticate_until(end)?;
-
         let (mut send, mut recv) = self
             .connection
             .open_bi_until(Some(end))
@@ -265,6 +191,16 @@ impl Hysteria2Connection {
     }
 }
 
+impl QuicSession for Hysteria2Connection {
+    fn live(&self) -> bool {
+        !self.is_closed()
+    }
+
+    fn close(&self) {
+        Self::close(self);
+    }
+}
+
 impl UdpRelay for Hysteria2Connection {
     type Reader = ();
 
@@ -285,7 +221,7 @@ impl UdpRelay for Hysteria2Connection {
         _: &TargetAddr,
         _: Instant,
     ) -> Result<(u32, Option<(QuicSendStream, QuicRecvStream)>)> {
-        if !*self.udp_enabled.read() || !self.connection.supports_datagrams() {
+        if !self.udp_enabled || !self.connection.supports_datagrams() {
             return Err(Error::protocol("Hysteria2 server did not negotiate UDP"));
         }
         Ok((self.associations.allocate_id(u32::MAX)?, None))
@@ -562,148 +498,26 @@ fn random_padding() -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 pub struct Hysteria2Outbound {
-    config: OutboundConfig,
+    tag: String,
+    udp_configured: bool,
     hy2_config: Hysteria2Config,
-    connection: Mutex<Option<Arc<Hysteria2Connection>>>,
+    connection: SessionCache<Hysteria2Connection>,
     #[cfg(test)]
     pub(super) fixture_root: Option<&'static [u8]>,
 }
 
+impl Drop for Hysteria2Outbound {
+    fn drop(&mut self) {
+        super::quic_relay::wipe_credential(&mut self.hy2_config.password);
+        if let ObfsType::Salamander(secret) = &mut self.hy2_config.obfs {
+            super::quic_relay::wipe_credential(secret);
+        }
+    }
+}
+
 impl Hysteria2Outbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        crate::engine::config::validate_node_options(&config, &config.tag)?;
-        let server = config
-            .server
-            .as_ref()
-            .ok_or_else(|| Error::config("Missing server address for Hysteria2"))?
-            .clone();
-
-        let port = config
-            .port
-            .ok_or_else(|| Error::config("Missing port for Hysteria2"))?;
-
-        let password = config
-            .options
-            .get("password")
-            .or_else(|| config.options.get("auth"))
-            .and_then(nextjson::Value::as_str)
-            .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-            .map(str::to_owned)
-            .ok_or_else(|| Error::config("Missing password for Hysteria2"))?;
-
-        let obfs = if let Some(obfs_type) = config.options.get("obfs").map(yaml_value_to_string) {
-            if obfs_type.eq_ignore_ascii_case("salamander") {
-                let obfs_password = config
-                    .options
-                    .get("obfs-password")
-                    .and_then(nextjson::Value::as_str)
-                    .filter(|s| s.len() >= 4)
-                    .ok_or_else(|| {
-                        Error::config("Salamander requires a key of at least four bytes")
-                    })?
-                    .to_owned();
-                ObfsType::Salamander(obfs_password)
-            } else {
-                return Err(Error::config("Unsupported Hysteria2 obfuscation"));
-            }
-        } else {
-            ObfsType::None
-        };
-
-        let sni = config
-            .options
-            .get("sni")
-            .map(yaml_value_to_string)
-            .filter(|s| !s.is_empty());
-
-        let skip_cert_verify = config
-            .options
-            .get("skip-cert-verify")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let alpn = config
-            .options
-            .get("alpn")
-            .and_then(|v| v.as_array())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["h3".to_string()]);
-
-        let rate = |name: &str| {
-            config
-                .options
-                .get(name)
-                .map(|v| {
-                    v.as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| Error::config(format!("Invalid Hysteria2 {name} Mbps")))
-                })
-                .transpose()
-        };
-        let up_mbps = rate("up")?;
-        let down_mbps = rate("down")?;
-
-        let fingerprint = config
-            .options
-            .get("fingerprint")
-            .map(yaml_value_to_string)
-            .filter(|s| !s.is_empty());
-
-        let ports = config
-            .options
-            .get("ports")
-            .map(yaml_value_to_string)
-            .filter(|s| !s.is_empty());
-
-        let hop_interval = config
-            .options
-            .get("hop-interval")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
-
-        let disable_mtu_discovery = config
-            .options
-            .get("disable-mtu-discovery")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        if fingerprint.is_some()
-            || ports.is_some()
-            || hop_interval.is_some()
-            || disable_mtu_discovery
-        {
-            return Err(Error::config(
-                "Unsupported Hysteria2 fingerprint, port hopping or MTU option",
-            ));
-        }
-        if alpn.as_slice() != ["h3"]
-            || config.options.contains_key("auth") && config.options.contains_key("password")
-            || config.options.contains_key("obfs-password") && !config.options.contains_key("obfs")
-        {
-            return Err(Error::config(
-                "Hysteria2 requires h3 and unambiguous credentials",
-            ));
-        }
-
-        let hy2_config = Hysteria2Config {
-            server,
-            port,
-            password,
-            obfs,
-            sni,
-            skip_cert_verify,
-            alpn,
-            up_mbps,
-            down_mbps,
-            fingerprint,
-            ports,
-            hop_interval,
-            disable_mtu_discovery,
-        };
+        let hy2_config = Hysteria2Config::parse(&config)?;
 
         debug!(
             "Creating Hysteria2 outbound: server={}:{}, obfs={:?}, up={:?}Mbps, down={:?}Mbps",
@@ -715,9 +529,10 @@ impl Hysteria2Outbound {
         );
 
         Ok(Self {
-            config,
+            udp_configured: crate::engine::config::proxy_options::flag(&config, "udp", true)?,
+            tag: config.tag,
             hy2_config,
-            connection: Mutex::new(None),
+            connection: SessionCache::default(),
             #[cfg(test)]
             fixture_root: None,
         })
@@ -727,7 +542,7 @@ impl Hysteria2Outbound {
         &self.hy2_config
     }
 
-    fn build_quic_config(&self, socket_addr: SocketAddr) -> Result<QuicClientConfig> {
+    fn build_quic_config(&self, socket_addr: SocketAddr) -> QuicClientConfig {
         let server_name = self
             .hy2_config
             .sni
@@ -751,7 +566,7 @@ impl Hysteria2Outbound {
                 pwd.as_bytes(),
             ))));
         }
-        Ok(cfg)
+        cfg
     }
 
     fn get_or_create_connection(&self) -> Result<Arc<Hysteria2Connection>> {
@@ -759,67 +574,17 @@ impl Hysteria2Outbound {
     }
 
     fn connect_until(&self, end: Instant) -> Result<Arc<Hysteria2Connection>> {
-        let mut conn_guard = self
-            .connection
-            .try_lock_until(end)
-            .ok_or_else(|| Error::network("Hysteria2 connection lock timed out"))?;
-
-        if let Some(conn) = conn_guard.as_ref() {
-            if !conn.is_closed() {
-                return Ok(conn.clone());
-            }
-            conn.close();
-            *conn_guard = None;
-        }
-
-        let network = courierust::courierust_net::outbound::generation();
-        let socket_addr: SocketAddr = crate::common::socket::resolve_host(
-            &self.hy2_config.server,
-            self.hy2_config.port,
-            remaining(end)?,
-        )
-        .map_err(|e| {
-            Error::network(format!(
-                "Failed to resolve Hysteria2 server {}:{}: {e}",
-                self.hy2_config.server, self.hy2_config.port
-            ))
-        })?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            Error::network(format!(
-                "No addresses found for Hysteria2 server {}:{}",
-                self.hy2_config.server, self.hy2_config.port
-            ))
-        })?;
-
-        let mut quic_config = self.build_quic_config(socket_addr)?;
-        quic_config.handshake_timeout = quic_config.handshake_timeout.min(remaining(end)?);
-        let client = QuicClient::new(quic_config);
-        let connection = client.connect().map_err(super::tcp::quic_setup_error)?;
-
-        debug!("Hysteria2 QUIC connection established to {socket_addr}");
-
-        let hy2_conn = Arc::new(Hysteria2Connection::new(
-            connection,
-            network,
-            self.hy2_config.password.clone(),
-            self.hy2_config.down_mbps,
-        ));
-
-        hy2_conn
-            .authenticate_until(end)
-            .inspect_err(|_| hy2_conn.close())?;
-        if hy2_conn.is_closed() {
-            hy2_conn.close();
-            return Err(Error::network(
-                "Hysteria2 connection closed during authentication",
-            ));
-        }
-
-        *conn_guard = Some(hy2_conn.clone());
-
-        Ok(hy2_conn)
+        self.connection.get_or_connect(end, || {
+            let (connection, network) = super::quic_relay::dial(
+                "Hysteria2",
+                &self.hy2_config.server,
+                self.hy2_config.port,
+                end,
+                |addr| self.build_quic_config(addr),
+            )?;
+            Hysteria2Connection::authenticate_until(&connection, network, &self.hy2_config, end)
+                .inspect_err(|_| connection.close())
+        })
     }
 
     fn udp_connection(
@@ -828,19 +593,11 @@ impl Hysteria2Outbound {
         data: &[u8],
         end: Instant,
     ) -> Result<Arc<Hysteria2Connection>> {
-        if !self.udp_configured() {
+        if !self.udp_configured {
             return Err(Error::config("Hysteria2 UDP disabled by configuration"));
         }
         validate_udp(target, data)?;
         self.connect_until(end)
-    }
-
-    fn udp_configured(&self) -> bool {
-        self.config
-            .options
-            .get("udp")
-            .and_then(nextjson::Value::as_bool)
-            .unwrap_or(true)
     }
 
     pub fn relay_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
@@ -855,21 +612,18 @@ impl OutboundProxy for Hysteria2Outbound {
         let _conn = self.get_or_create_connection()?;
         info!(
             "Hysteria2 outbound '{}' connected to {}:{}",
-            self.config.tag, self.hy2_config.server, self.hy2_config.port
+            self.tag, self.hy2_config.server, self.hy2_config.port
         );
         Ok(())
     }
 
     fn disconnect(&self) -> Result<()> {
-        let mut conn_guard = self.connection.lock();
-        if let Some(conn) = conn_guard.take() {
-            conn.close();
-        }
+        self.connection.disconnect();
         Ok(())
     }
 
     fn tag(&self) -> &str {
-        &self.config.tag
+        &self.tag
     }
 
     fn server_addr(&self) -> Option<(String, u16)> {
@@ -881,10 +635,9 @@ impl OutboundProxy for Hysteria2Outbound {
     }
 
     fn supports_udp(&self) -> bool {
-        self.udp_configured()
-            && self.connection.lock().as_ref().is_none_or(|conn| {
-                conn.is_closed()
-                    || (*conn.udp_enabled.read() && conn.connection.supports_datagrams())
+        self.udp_configured
+            && self.connection.current().is_none_or(|conn| {
+                conn.is_closed() || (conn.udp_enabled && conn.connection.supports_datagrams())
             })
     }
 
@@ -982,7 +735,19 @@ mod tests {
             proxy.relay_udp_packet(&target, b"data"),
             Err(Error::Config { .. })
         ));
-        assert!(proxy.connection.lock().is_none());
+        assert!(proxy.connection.current().is_none());
+    }
+
+    #[test]
+    fn diagnostics_omit_authentication_and_salamander_credentials() {
+        let config = Hysteria2Config {
+            password: "test-auth-value".into(),
+            obfs: ObfsType::Salamander("test-obfs-value".into()),
+            ..Default::default()
+        };
+        let debug = format!("{config:#?} {:?}", config.obfs);
+        assert!(debug.contains("Salamander"));
+        assert!(!debug.contains("test-auth-value") && !debug.contains("test-obfs-value"));
     }
 
     #[test]

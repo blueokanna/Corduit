@@ -1,13 +1,31 @@
+pub(super) mod anytls_options;
 mod capabilities;
 pub(super) mod chain_options;
 pub use capabilities::{EndpointCapabilities, EndpointDirection, UdpDelivery};
 mod controller;
+mod fields;
 pub(super) mod group_options;
+mod icon;
+pub use icon::{IconMetadata, MaterialIcon, MaterialSymbolFamily};
 pub(super) mod listener_options;
+pub(super) mod masque_options;
+#[cfg(any(feature = "tailscale", feature = "easytier"))]
+pub(super) mod mesh_options;
+mod node_fields;
 pub(super) mod proxy_options;
+#[cfg(feature = "quic")]
+pub(super) mod quic_options;
 pub(super) mod rule_compiler;
 pub(super) mod shadowsocks_options;
+#[cfg(feature = "shadowtls")]
+pub(super) mod shadowtls_options;
 pub(super) mod snell_options;
+pub(super) mod ssh_options;
+pub(super) mod ssr_options;
+pub(super) mod transport;
+pub(super) mod v2ray_options;
+#[cfg(feature = "ip-tunnel")]
+pub(super) mod vpn_options;
 pub use controller::ExternalControllerConfig;
 mod import;
 pub(crate) mod inspection;
@@ -21,9 +39,10 @@ pub mod validator;
 mod wire;
 pub use tun::TunSettings;
 
-pub(super) use import::{provider_candidates, validate_node_options};
+pub(super) use import::provider_candidates;
 pub use import::{ImportedConfig, import_config_json, parse_clash_rule};
 pub(crate) use import::{codec, provider_nodes, split_ffi_profile};
+pub(super) use node_fields::validate_node_options;
 
 use nextjson::{NsonDeserialize, NsonSerialize};
 use std::collections::HashMap;

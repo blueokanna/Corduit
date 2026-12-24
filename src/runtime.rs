@@ -13,9 +13,19 @@ pub use traffic::*;
 
 #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
 mod apple_metrics;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios"
+))]
 pub(crate) mod unix_tun;
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+#[cfg(target_os = "android")]
+pub use unix_tun::start_rooted_android_tun;
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 pub use unix_tun::{attach_tun_uid_policy, detach_tun_uid_policy};
 #[cfg(windows)]
 mod windows_metrics;
@@ -468,15 +478,56 @@ fn client_dns_settings(config: &Config) -> Result<crate::netstack::solidtcp::Cli
         .map(|(name, address)| (name.to_owned(), vec![address]))
         .collect();
 
-    let settings =
-        ClientDnsSettings::from_parts(mode, &dns.fake_ip_range, &dns.fake_ip_filter, &hosts)
-            .map_err(CorduitError::Config)?;
+    let mut literals = Vec::with_capacity(dns.fake_ip_filter.len());
+    for entry in &dns.fake_ip_filter {
+        if crate::tun_config::FakeIpRule::parse(entry)
+            .map_err(|error| CorduitError::Config(format!("dns.fake-ip-filter: {error}")))?
+            .is_none()
+        {
+            literals.push(entry.as_str());
+        }
+    }
+    let settings = ClientDnsSettings::from_filter_entries(
+        mode,
+        &dns.fake_ip_range,
+        literals.into_iter(),
+        &hosts,
+    )
+    .map_err(CorduitError::Config)?;
     let tun = &config.general.tun;
     settings
         .with_ipv6(config.general.ipv6)
         .with_fake_ip_ttl(dns.fake_ip_ttl)
         .with_interception(&tun.dns_mode, &tun.dns_hijack)
         .map_err(CorduitError::Config)
+}
+
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos"
+))]
+fn client_dns_policy(
+    engine: &crate::engine::Corduit,
+) -> Result<(
+    crate::netstack::solidtcp::ClientDnsSettings,
+    Option<crate::tun_config::FakeIpMatcher>,
+)> {
+    let config = engine.config();
+    let settings = client_dns_settings(config)?;
+    let matcher = if settings.mode == crate::netstack::solidtcp::ClientDnsMode::FakeIp
+        && !settings.interception.native()
+    {
+        engine
+            .proxy_manager()
+            .router()
+            .fake_ip_matcher(&config.dns.fake_ip_filter)?
+    } else {
+        None
+    };
+    Ok((settings, matcher))
 }
 
 /// The credentials the TUN stack must present to the engine's own SOCKS5
@@ -737,7 +788,7 @@ pub(crate) fn stop_engine_locked() -> Result<()> {
         }
     }
     #[cfg(target_os = "android")]
-    if handles::get_android_vpn_processor().is_some() {
+    if tun_attached() {
         stop_android_vpn_inner()?;
     }
 
@@ -1333,7 +1384,7 @@ fn tun_attached() -> bool {
     }
     #[cfg(target_os = "android")]
     {
-        handles::get_android_vpn_processor().is_some()
+        unix_tun::RUNTIME.lock().device.is_some() || handles::get_android_vpn_processor().is_some()
     }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
     {
@@ -1787,7 +1838,7 @@ pub(crate) fn enable_tun_mode_locked(mode: String) -> Result<TunStatus> {
     {
         use crate::netstack::{TunConfig, TunDevice, WindowsRouteManager, WindowsVpnProcessor};
         tracing::info!(%mode, "Enabling Windows TUN");
-        let (proxy_addr, proxy_servers, credentials, dns, settings) =
+        let (proxy_addr, proxy_servers, credentials, (dns, filter), settings) =
             match with_instance(|engine| {
                 if !engine.is_running()? {
                     return Err(CorduitError::Network("Proxy service is stopped".into()));
@@ -1801,7 +1852,7 @@ pub(crate) fn enable_tun_mode_locked(mode: String) -> Result<TunStatus> {
                     tun_proxy_addr(config)?,
                     hosts,
                     tun_proxy_credentials(config),
-                    client_dns_settings(config)?,
+                    client_dns_policy(engine)?,
                     config.general.tun.clone(),
                 ))
             }) {
@@ -1958,12 +2009,13 @@ pub(crate) fn enable_tun_mode_locked(mode: String) -> Result<TunStatus> {
         };
 
         let processor = std::sync::Arc::new(
-            WindowsVpnProcessor::try_new_with_dns_and_auth(
+            WindowsVpnProcessor::try_new_with_dns_filter(
                 proxy_addr,
                 config.mtu,
                 tun_tx,
                 dns,
                 credentials,
+                filter,
             )
             .map_err(|e| {
                 crate::dns::trusted::clear();
@@ -2103,8 +2155,11 @@ pub fn disable_tun_mode() -> Result<TunStatus> {
 
     #[cfg(target_os = "android")]
     {
+        let rooted = unix_tun::RUNTIME.lock().device.is_some();
         stop_android_vpn_inner()?;
-        crate::engine::set_runtime_proxy_mode(0);
+        if !rooted {
+            crate::engine::set_runtime_proxy_mode(0);
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
@@ -2147,6 +2202,9 @@ pub fn get_tun_status() -> Result<TunStatus> {
 
     #[cfg(target_os = "android")]
     {
+        if unix_tun::RUNTIME.lock().device.is_some() {
+            return Ok(unix_tun::status());
+        }
         let device = handles::ANDROID_TUN_DEVICE.lock();
         if let Some(device) = device.as_ref() {
             let enabled = device.is_running()
@@ -2662,6 +2720,11 @@ fn start_android_vpn_inner() -> Result<bool> {
     {
         use crate::netstack::{TunConfig, TunDevice};
 
+        if unix_tun::RUNTIME.lock().device.is_some() {
+            return Err(CorduitError::Network(
+                "Rooted Android tunnel is active".into(),
+            ));
+        }
         let fd = crate::netstack::get_android_vpn_fd();
         if fd < 0 {
             tracing::error!("Android VPN fd not set");
@@ -2686,7 +2749,7 @@ fn start_android_vpn_inner() -> Result<bool> {
             return Ok(false);
         }
 
-        let (proxy_addr, credentials, dns, mtu) = {
+        let (proxy_addr, credentials, (dns, filter), mtu) = {
             let instance = get_corduit_instance()?;
             let corduit_guard = instance.read();
             if let Some(ref corduit) = *corduit_guard {
@@ -2710,7 +2773,7 @@ fn start_android_vpn_inner() -> Result<bool> {
                 (
                     tun_proxy_addr(config)?,
                     tun_proxy_credentials(config),
-                    client_dns_settings(config)?,
+                    client_dns_policy(corduit)?,
                     mtu,
                 )
             } else {
@@ -2765,12 +2828,13 @@ fn start_android_vpn_inner() -> Result<bool> {
         };
 
         let processor = std::sync::Arc::new(
-            crate::netstack::AndroidVpnProcessor::try_new_with_dns_and_auth(
+            crate::netstack::AndroidVpnProcessor::try_new_with_dns_filter(
                 proxy_addr,
                 config.mtu,
                 tun_tx,
                 dns,
                 credentials,
+                filter,
             )
             .map_err(|e| CorduitError::Network(e.to_string()))?,
         );
@@ -2836,6 +2900,9 @@ fn stop_android_packet_path() {
 fn stop_android_vpn_inner() -> Result<bool> {
     #[cfg(target_os = "android")]
     {
+        if unix_tun::RUNTIME.lock().device.is_some() {
+            unix_tun::stop(false)?;
+        }
         stop_android_packet_path();
 
         crate::netstack::clear_android_vpn_fd();

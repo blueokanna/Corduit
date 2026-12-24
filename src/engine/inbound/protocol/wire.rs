@@ -5,6 +5,7 @@ use crate::engine::config::listener_options::{TlsAuth, TlsProtocol as Kind};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::TargetAddr;
 use crate::protocol::Address;
+use crate::protocol::uot;
 use crate::protocol::vless::{DATA, END, KEEP, KEEP_ALIVE, METADATA_SIZE, NEW, UDP, xudp_header};
 use std::collections::HashMap;
 use std::io::Read;
@@ -24,6 +25,46 @@ pub(super) enum Framing {
     Snell,
     Uot,
     Xudp { id: u16, initial_data: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::engine::inbound) enum UotHeader {
+    V1,
+    V2,
+}
+
+impl UotHeader {
+    pub(in crate::engine::inbound) fn for_host(host: &str, port: u16) -> Option<Self> {
+        if port != 0 {
+            return None;
+        }
+        if host.eq_ignore_ascii_case(uot::V1_HOST) {
+            Some(Self::V1)
+        } else if host.eq_ignore_ascii_case(uot::V2_HOST) {
+            Some(Self::V2)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn read(self, input: &mut impl Read) -> Result<(TargetAddr, Framing)> {
+        if matches!(self, Self::V2) {
+            let [mode] = read(input)?;
+            if mode > 1 {
+                return Err(Error::protocol("Unknown UoT v2 mode"));
+            }
+            let addr = Address::read_from_reader(input)
+                .map_err(|_| Error::protocol("Invalid UoT v2 destination"))?;
+            if mode == 1 {
+                return Ok((destination(addr, false)?, Framing::LengthPrefixed));
+            }
+        }
+        let host = match self {
+            Self::V1 => uot::V1_HOST,
+            Self::V2 => uot::V2_HOST,
+        };
+        Ok((TargetAddr::Domain(host.into(), 0), Framing::Uot))
+    }
 }
 
 pub(super) fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
@@ -248,15 +289,9 @@ impl Decoder {
                 super::snell::datagram(&buffer[..n])?
             }
             Self::Uot => {
-                let tag = match read::<1>(input)? {
-                    [0] => 1,
-                    [1] => 4,
-                    [2] => 3,
-                    _ => return Err(Error::protocol("Unknown UoT address type")),
-                };
-                let first = [tag];
-                let mut address = first.as_slice().chain(&mut *input);
-                let target = trojan_address(&mut address, false)?;
+                let address = uot::read_address(input)
+                    .map_err(|e| Error::protocol(format!("Invalid UoT address: {e}")))?;
+                let target = destination(address, false)?;
                 datagram(input, Some(&target))?
             }
             Self::LengthPrefixed(target) => datagram(input, Some(target))?,
@@ -338,17 +373,7 @@ impl Framing {
                 .write_to_vec(&mut frame)
                 .ok()?,
             Self::Xudp { .. } => xudp_header(&mut frame, id, source.into(), false).ok()?,
-            Self::Uot => {
-                crate::protocol::address::AddressRef::from(source)
-                    .write_to_vec(&mut frame)
-                    .ok()?;
-                frame[0] = match frame[0] {
-                    1 => 0,
-                    4 => 1,
-                    3 => 2,
-                    _ => return None,
-                };
-            }
+            Self::Uot => uot::write_address(source.into(), &mut frame).ok()?,
             Self::PacketAddr => {
                 let TargetAddr::Ip(address) = source else {
                     return None;

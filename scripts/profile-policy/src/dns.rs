@@ -9,7 +9,14 @@ fn scoped<'a>(table: Option<&'a Map>, endpoints: &BTreeSet<String>) -> BTreeMap<
     let Some(table) = table else { return result };
     let index: BTreeMap<_, _> = table
         .iter()
-        .map(|(k, v)| (k.trim_end_matches('.').to_ascii_lowercase(), v))
+        .flat_map(|(key, value)| {
+            key.split(',').map(move |pattern| {
+                (
+                    pattern.trim().trim_end_matches('.').to_ascii_lowercase(),
+                    value,
+                )
+            })
+        })
         .collect();
     for name in endpoints {
         let mut suffix = name.as_str();
@@ -52,6 +59,57 @@ fn usable(ip: IpAddr) -> bool {
             IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
             IpAddr::V6(v6) => !v6.is_unicast_link_local(),
         }
+}
+
+fn literal_upstream(server: &str) -> bool {
+    if server.is_empty() || server.len() > 2048 || server.contains('?') {
+        return false;
+    }
+    let (endpoint, identity) = server
+        .split_once('#')
+        .map_or((server, None), |(address, name)| (address, Some(name)));
+    let (scheme, endpoint) = endpoint.split_once("://").unwrap_or(("udp", endpoint));
+    if !matches!(scheme, "udp" | "tcp" | "tls" | "https" | "quic" | "h3") {
+        return false;
+    }
+    if let Some(name) = identity {
+        // Route and interface annotations are ambiguous with a TLS name.
+        // Preserve only an explicit qualified identity on an encrypted URI.
+        let name = name.strip_suffix('.').unwrap_or(name);
+        if matches!(scheme, "udp" | "tcp")
+            || !name.contains('.')
+            || name.len() > 253
+            || !name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        {
+            return false;
+        }
+    }
+    let host = match endpoint.split_once('/') {
+        Some((host, path)) if matches!(scheme, "https" | "h3") => {
+            if !path.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
+                return false;
+            }
+            host
+        }
+        Some(_) => return false,
+        None => endpoint,
+    };
+    if let Ok(socket) = host.parse::<std::net::SocketAddr>() {
+        return socket.port() != 0 && usable(socket.ip());
+    }
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<IpAddr>()
+        .is_ok_and(usable)
 }
 
 /// Preserve explicit node DNS only when enabled in the local policy. Keep the
@@ -106,21 +164,13 @@ pub(super) fn merge(profile: &mut Value, source: &Value, nodes: &[Value]) -> Opt
             if hosts.contains_key(&name) || policy.contains_key(&name) {
                 continue;
             }
-            let mut servers = Vec::new();
-            for server in strings(value) {
-                let server = server.split('#').next()?.trim();
-                let raw = server
-                    .strip_prefix("https://")
-                    .or_else(|| server.strip_prefix("tls://"));
-                let host = raw.map_or(server, |url| url.split('/').next().unwrap_or_default());
-                let ip = host
-                    .parse::<std::net::SocketAddr>()
-                    .map(|a| a.ip())
-                    .or_else(|_| host.trim_matches(['[', ']']).parse::<IpAddr>());
-                if ip.is_ok_and(usable) && servers.len() < 8 && server.len() <= 2048 {
-                    servers.push(Value::from(server));
-                }
-            }
+            let servers: Vec<_> = strings(value)
+                .map(str::trim)
+                .map(|server| server.strip_suffix("#DIRECT").unwrap_or(server))
+                .filter(|server| literal_upstream(server))
+                .take(8)
+                .map(Value::from)
+                .collect();
             if !servers.is_empty() {
                 policy.insert(name, Value::Array(servers));
             }

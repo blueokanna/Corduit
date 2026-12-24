@@ -1,11 +1,12 @@
-use super::transport::{self, Transport};
+use super::transport::TlsOptions;
 use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
 use crate::common::stream::handshake::{Handshake, left};
 use crate::crypto::codec::hex_encode;
 use crate::crypto::digest::Digest;
 use crate::crypto::hash::Sha224;
-use crate::engine::config::OutboundConfig;
+use crate::engine::config::transport::Transport;
+use crate::engine::config::{OutboundConfig, v2ray_options::TrojanOptions};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use std::io::{Read, Write};
@@ -22,7 +23,7 @@ pub enum TrojanCommand {
 }
 
 pub struct TrojanOutbound {
-    config: OutboundConfig,
+    tag: String,
     server: String,
     port: u16,
     transport: Transport,
@@ -34,52 +35,29 @@ pub struct TrojanOutbound {
     udp: Option<super::uot::Client>,
 }
 
+impl Drop for TrojanOutbound {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.password_hash);
+    }
+}
+
 impl TrojanOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = transport::server_name(
-            config
-                .server
-                .as_deref()
-                .ok_or_else(|| Error::config("Missing server address for Trojan"))?,
-        )?;
-
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Missing port for Trojan"))?;
-
-        let password = config
-            .options
-            .get("password")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-
-        if password.is_empty() {
-            return Err(Error::config("Missing password for Trojan"));
-        }
-
-        if !transport::flag(&config, "tls", true)? {
-            return Err(Error::config("Trojan requires TLS"));
-        }
-        let (sni, skip_cert_verify, reality) = transport::tls_settings(&config, true)?;
-        let sni = sni.unwrap_or_else(|| server.clone());
-        let transport = Transport::parse(&config, &sni, reality)?;
-        let alpn = transport.alpn(&config)?;
-
-        if config.options.contains_key("udp-over-tcp")
-            || config.options.contains_key("udp-over-tcp-version")
-        {
-            return Err(Error::config("Trojan uses native UDP ASSOCIATE framing"));
-        }
-        let udp = transport::flag(&config, "udp", true)?.then(super::uot::Client::trojan);
-
-        let password_hash = compute_password_hash(&password);
-
-        let advanced = crate::engine::tls::AdvancedTlsOptions::from_options(&config.options, &sni)?;
-
+        let TrojanOptions {
+            server,
+            port,
+            transport,
+            skip_cert_verify,
+            alpn,
+            advanced,
+            sni,
+            password,
+            udp,
+        } = TrojanOptions::parse(&config)?;
+        let password_hash = compute_password_hash(password);
+        let udp = udp.then(super::uot::Client::trojan);
         Ok(Self {
-            config,
+            tag: config.tag,
             server,
             port,
             transport,
@@ -93,7 +71,7 @@ impl TrojanOutbound {
     }
 
     fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
-        let tls = Some(transport::TlsOptions {
+        let tls = Some(TlsOptions {
             sni: &self.sni,
             alpn: &self.alpn,
             skip_cert_verify: self.skip_cert_verify,
@@ -163,7 +141,7 @@ impl OutboundProxy for TrojanOutbound {
         let _tls_stream = self.connect_transport(Duration::from_secs(30))?;
         tracing::info!(
             "Trojan outbound '{}' can reach {}:{}",
-            self.config.tag,
+            self.tag,
             self.server,
             self.port
         );
@@ -178,7 +156,7 @@ impl OutboundProxy for TrojanOutbound {
     }
 
     fn tag(&self) -> &str {
-        &self.config.tag
+        &self.tag
     }
 
     fn server_addr(&self) -> Option<(String, u16)> {

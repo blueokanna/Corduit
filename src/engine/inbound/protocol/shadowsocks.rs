@@ -4,7 +4,7 @@ pub(super) use native::Datagrams;
 
 use super::HANDSHAKE;
 use super::psk::{Modern, Replay};
-use super::wire::{Framing, Request, destination};
+use super::wire::{Request, UotHeader, destination};
 use crate::common::error::{Error, Result};
 use crate::common::stream::{BoxStream, SyncStream};
 use crate::engine::config::listener_options::ShadowsocksOptions;
@@ -16,9 +16,6 @@ use std::io::Read;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
-
-const V1: &str = "sp.udp-over-tcp.arpa";
-const V2: &str = "sp.v2.udp-over-tcp.arpa";
 
 enum Method {
     Legacy {
@@ -83,21 +80,15 @@ impl Service {
                 })?
             }
         };
-        let (target, udp) = match &addr {
-            Address::Domain(name, 0) if self.udp && name.eq_ignore_ascii_case(V1) => {
-                (destination(addr, true)?, Some(Framing::Uot))
-            }
-            Address::Domain(name, 0) if self.udp && name.eq_ignore_ascii_case(V2) => {
-                let mut mode = [0];
-                stream.read_exact(&mut mode)?;
-                let address = read_address(&mut stream)?;
-                match mode {
-                    [1] => (destination(address, false)?, Some(Framing::LengthPrefixed)),
-                    [0] => (destination(addr, true)?, Some(Framing::Uot)),
-                    _ => return Err(Error::protocol("Unknown UoT v2 mode")),
-                }
-            }
-            _ => (destination(addr, false)?, None),
+        let uot = match &addr {
+            Address::Domain(name, port) if self.udp => UotHeader::for_host(name, *port),
+            _ => None,
+        };
+        let (target, udp) = if let Some(header) = uot {
+            let (target, framing) = header.read(&mut stream)?;
+            (target, Some(framing))
+        } else {
+            (destination(addr, false)?, None)
         };
         stream.set_read_timeout(None)?;
         Ok((

@@ -10,7 +10,10 @@ use crate::common::driver_wake::{queued, transient};
 use crate::common::socket::{resolve_host, udp_bind_for};
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
-use crate::engine::config::chain_options::{compatible_peer, wireguard_address};
+use crate::engine::config::chain_options::compatible_peer;
+use crate::engine::config::vpn_options::wireguard::Options;
+#[cfg(test)]
+pub(super) use crate::engine::config::vpn_options::wireguard::decode_base64_key;
 use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
 use crate::protocol::wireguard::{
@@ -19,7 +22,6 @@ use crate::protocol::wireguard::{
 };
 use courierust::courierust_net::outbound::generation;
 use parking_lot::Mutex;
-use smoltcp::wire::IpAddress;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,13 +32,7 @@ pub(super) const POLL: Duration = Duration::from_millis(5);
 
 pub struct WireguardOutbound {
     tag: String,
-    server: String,
-    port: u16,
-    private_key: [u8; 32],
-    peer_public_key: [u8; 32],
-    preshared_key: Option<[u8; 32]>,
-    local_address: IpAddr,
-    mtu: usize,
+    options: Options,
     pub(super) link: Mutex<Option<Arc<Link>>>,
 }
 
@@ -52,12 +48,6 @@ impl std::ops::Deref for Link {
     }
 }
 
-pub(super) fn decode_base64_key(s: &str) -> Result<[u8; 32]> {
-    crate::crypto::codec::base64_decode(s)
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| Error::config("WireGuard keys must encode exactly 32 bytes"))
-}
-
 fn remaining(deadline: Instant) -> Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
@@ -71,59 +61,10 @@ fn protocol(e: crate::protocol::wireguard::WireGuardError) -> Error {
 
 impl WireguardOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        crate::engine::config::validate_node_options(&config, &config.tag)?;
-        let local_address = wireguard_address(&config)?;
-        let server = config
-            .server
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-            .ok_or_else(|| Error::config("Invalid WireGuard server"))?;
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Invalid WireGuard port"))?;
-        let option = |names: &[&str]| {
-            names
-                .iter()
-                .find_map(|k| config.options.get(*k))
-                .and_then(nextjson::Value::as_str)
-        };
-        let key = |names: &[&str]| {
-            let key = decode_base64_key(
-                option(names)
-                    .ok_or_else(|| Error::config(format!("WireGuard requires {}", names[0])))?,
-            )?;
-            if key == [0; 32] {
-                return Err(Error::config("WireGuard requires nonzero keys"));
-            }
-            Ok(key)
-        };
-        let private_key = key(&["private-key", "privateKey"])?;
-        let peer_public_key = key(&["public-key", "publicKey", "peer-public-key"])?;
-        let preshared_key = option(&["preshared-key", "presharedKey", "pre-shared-key"])
-            .map(decode_base64_key)
-            .transpose()?;
-        let mtu = config
-            .options
-            .get("mtu")
-            .and_then(nextjson::Value::as_u64)
-            .unwrap_or(1420) as usize;
-        if !IpAddress::from(local_address).is_unicast()
-            || local_address.is_loopback()
-            || (local_address.is_ipv6() && mtu < 1280)
-        {
-            return Err(Error::config(
-                "WireGuard requires a unicast local address and IPv6 MTU of at least 1280",
-            ));
-        }
+        let options = Options::parse(&config)?;
         Ok(Self {
             tag: config.tag,
-            server,
-            port,
-            private_key,
-            peer_public_key,
-            preshared_key,
-            local_address,
-            mtu,
+            options,
             link: Mutex::new(None),
         })
     }
@@ -152,8 +93,9 @@ impl WireguardOutbound {
     }
 
     pub(super) fn destination(&self, target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {
-        let valid =
-            |addr: &SocketAddr| addr.port() != 0 && compatible_peer(self.local_address, addr.ip());
+        let valid = |addr: &SocketAddr| {
+            addr.port() != 0 && compatible_peer(self.options.local_address, addr.ip())
+        };
         match target {
             TargetAddr::Ip(addr) => Some(*addr).filter(valid),
             TargetAddr::Domain(host, port) => {
@@ -188,7 +130,11 @@ impl WireguardOutbound {
             old.stop();
         }
         let network = generation();
-        let endpoints = resolve_host(&self.server, self.port, remaining(deadline)?)?;
+        let endpoints = resolve_host(
+            &self.options.server,
+            self.options.port,
+            remaining(deadline)?,
+        )?;
         let mut failure = Error::network("WireGuard endpoint unavailable");
         for (i, endpoint) in endpoints.iter().enumerate() {
             if cancel.is_cancelled() || network != generation() {
@@ -197,9 +143,14 @@ impl WireguardOutbound {
             let share = remaining(deadline)? / (endpoints.len() - i) as u32;
             match self.handshake(*endpoint, Instant::now() + share, cancel, network) {
                 Ok((socket, tunnel)) => {
-                    let link = Arc::new(Link::new(self.local_address, self.mtu, network, &tunnel));
+                    let link = Arc::new(Link::new(
+                        self.options.local_address,
+                        self.options.mtu,
+                        network,
+                        &tunnel,
+                    ));
                     let worker = link.clone();
-                    let mtu = self.mtu;
+                    let mtu = self.options.mtu;
                     std::thread::Builder::new()
                         .name("corduit-wireguard".into())
                         .spawn(move || {
@@ -239,9 +190,9 @@ impl WireguardOutbound {
         socket.connect(peer)?;
         socket.set_write_timeout(Some(remaining(deadline)?.min(Duration::from_secs(1))))?;
         let mut tunnel = WireGuardTunnel::new(
-            self.private_key,
-            self.peer_public_key,
-            self.preshared_key,
+            self.options.private_key,
+            self.options.peer_public_key,
+            self.options.preshared_key,
             peer,
         );
         let mut next = Instant::now();
@@ -470,7 +421,7 @@ impl crate::engine::outbound::RelayEntry for WireguardOutbound {
     }
 
     fn accepts_next_hop(&self, next: &TargetAddr) -> bool {
-        crate::engine::config::chain_options::accepts_peer(self.local_address, next)
+        crate::engine::config::chain_options::accepts_peer(self.options.local_address, next)
     }
 
     fn dial_entry(
@@ -503,7 +454,7 @@ impl OutboundProxy for WireguardOutbound {
         Some(super::TcpHop::Wireguard(self))
     }
     fn server_addr(&self) -> Option<(String, u16)> {
-        Some((self.server.clone(), self.port))
+        Some((self.options.server.clone(), self.options.port))
     }
     fn accepts_udp_domain(&self, _: bool) -> bool {
         self.supports_udp()

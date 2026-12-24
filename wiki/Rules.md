@@ -281,11 +281,13 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 |---|---|
 | `domain` | `example.com` 精确匹配，`.example.com` 匹配子域，`+.example.com` 匹配根域及子域，`*` 匹配单个标签。Corduit 还支持 `full:`、`keyword:`、`regexp:` / `regex:`。 |
 | `ip-cidr` | IPv4 和 IPv6 CIDR。 |
-| `classical` | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`PROCESS-NAME`、`PROCESS-NAME-REGEX`、`PROCESS-PATH`、`PROCESS-PATH-REGEX`、`SRC-PORT`、`DST-PORT`、`NETWORK`，以及嵌套 `AND`、`OR`、`NOT`。IP CIDR 支持 `src` 和 `no-resolve` 参数。 |
+| `classical` | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`PROCESS-NAME`、`PROCESS-NAME-REGEX`、`PROCESS-NAME-WILDCARD`、`PROCESS-PATH`、`PROCESS-PATH-REGEX`、`PROCESS-PATH-WILDCARD`、`SRC-PORT`、`DST-PORT`、`NETWORK`，以及嵌套 `AND`、`OR`、`NOT`。IP CIDR 支持 `src` 和 `no-resolve` 参数。 |
 
 Classical 逻辑使用 `AND,((DOMAIN,example.com),(NOT,((NETWORK,udp))))` 这样的格式。每个子规则带括号，`NOT` 只接受一个子规则。载入时会拒绝空组、非法分隔符及超过 100 层或 4096 个节点的逻辑规则。`DOMAIN-WILDCARD` 匹配整个域名，模式限 4096 字节，`*` 匹配零个或多个字节，`?` 匹配一个字节。`PROCESS-NAME-REGEX` 默认忽略大小写，使用 Rust `regex` 语法，Mihomo 的 .NET 正则扩展（例如环视、反向引用）不受支持。
 
-Classical 仍不支持 `GEOSITE`、`GEOIP`、`SRC-GEOIP`、`IP-ASN`、`SRC-IP-ASN`、`IP-SUFFIX`、`SRC-IP-SUFFIX`、`IN-PORT`、`IN-TYPE`、`IN-NAME`、`IN-USER`、`REMATCH-NAME`、`DSCP`、`UID`、`PROCESS-NAME-WILDCARD`、`PROCESS-PATH-WILDCARD`、`MATCH`、`RULE-SET` 或 `SUB-RULE`。逻辑子规则中的括号须按 Mihomo 的原始字符规则成对出现。含可解析目标 CIDR 的规则集仍由 Corduit 路由器在匹配前统一解析，逻辑分支的顺序不控制 DNS 请求。
+`PROCESS-NAME-WILDCARD` 与 `PROCESS-PATH-WILDCARD` 分别匹配整个进程名和完整路径，沿用上述字节通配符语义。缺少对应元数据时，正向条件不匹配。
+
+Classical 仍不支持 `GEOSITE`、`GEOIP`、`SRC-GEOIP`、`IP-ASN`、`SRC-IP-ASN`、`IP-SUFFIX`、`SRC-IP-SUFFIX`、`IN-PORT`、`IN-TYPE`、`IN-NAME`、`IN-USER`、`REMATCH-NAME`、`DSCP`、`UID`、`MATCH`、`RULE-SET` 或 `SUB-RULE`。逻辑子规则中的括号须按 Mihomo 的原始字符规则成对出现。含可解析目标 CIDR 的规则集仍由 Corduit 路由器在匹配前统一解析，逻辑分支的顺序不控制 DNS 请求。
 
 裸域名现在按 Mihomo 语义精确匹配。需要原来的后缀匹配时，将 `example.com` 改成 `+.example.com`。
 
@@ -468,7 +470,7 @@ payload         域集 / 地址集
 
 | 组类型 | 每次选谁 | 关键选项 |
 |---|---|---|
-| `relay` | 按列表顺序逐跳完成 TCP 握手，测速覆盖整条链 | 2 至 8 个不同的静态节点。任意跳可用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、Snell v3 至 v5、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022。其他首跳及地址约束见[链式代理配置](Configuration.md#策略组) |
+| `relay` | 按列表顺序逐跳完成 TCP 握手，测速覆盖整条链 | 2 至 8 个不同的静态节点。任意跳可用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v5、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022。其他首跳及地址约束见[链式代理配置](Configuration.md#策略组) |
 | `selector` | 用户手选的那个（没有则第一个成员）；健康状态只上报不干预 | — |
 | `url-test` | 实测延迟最低的可用成员，带 **tolerance 防抖** | `url`（默认 `http://www.gstatic.com/generate_204`）、`interval`（秒）、`timeout`（毫秒）、`tolerance`（毫秒，默认 **50**） |
 | `fallback` | 按配置顺序第一个可用成员 | `url`、`interval`、`timeout` |

@@ -56,6 +56,8 @@ mod provider_groups;
 mod quic_interop;
 #[cfg(any(feature = "hysteria", feature = "hysteria2", feature = "tuic"))]
 mod quic_relay;
+#[cfg(feature = "quic")]
+mod quic_session;
 mod reject;
 #[cfg(test)]
 mod service_tests;
@@ -551,6 +553,18 @@ pub trait OutboundProxy: Send + Sync {
         )))
     }
 
+    /// Try an existing mapping without dialing, resolving or waiting for socket I/O.
+    /// `Ok(false)` guarantees no submission and permits dispatch to a worker.
+    /// Both `Ok(true)` and `Err` are terminal for this datagram.
+    fn try_udp_submit(
+        &self,
+        _target: &TargetAddr,
+        _data: &[u8],
+        _sink: &Arc<UdpReplySink>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Submit one datagram to `target`; every reply reaches `sink`.
     ///
     /// The default implementation performs the blocking one-shot relay and
@@ -627,10 +641,6 @@ fn build_registered_proxy(
             dial,
         )) as Arc<dyn OutboundProxy>
     }))
-}
-
-pub(super) fn validate_leaf(config: &OutboundConfig) -> Result<()> {
-    build_leaf(config, &DialContext::new(None, false), None).map(drop)
 }
 
 fn build_leaf(

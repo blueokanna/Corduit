@@ -16,13 +16,12 @@ use crate::common::driver_wake::{queued, transient};
 use crate::common::socket::resolve_host;
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::vpn_options::ikev2::Options;
 use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
-use crate::protocol::cert::SigningKey;
 use crate::protocol::ikev2::esp::EspSa;
-use crate::protocol::ikev2::message::id_type;
 use crate::protocol::ikev2::session::{
-    AuthConfig, ChildSa, ClientAuth, Handshake, HandshakeStep, PostHandshakeOutcome, default_suites,
+    ChildSa, Handshake, HandshakeStep, PostHandshakeOutcome, default_suites,
 };
 use courierust::courierust_net::outbound::generation;
 use parking_lot::Mutex;
@@ -138,13 +137,7 @@ impl EspState {
 
 pub struct Ikev2Outbound {
     tag: String,
-    server: String,
-    port: u16,
-    auth: AuthConfig,
-    local_address: Option<IpAddr>,
-    mtu: usize,
-    force_nat_t: bool,
-    disable_nat_t: bool,
+    options: Options,
     link: Mutex<Option<Arc<Link>>>,
 }
 
@@ -167,228 +160,18 @@ fn remaining(deadline: Instant) -> Result<Duration> {
         .ok_or_else(|| Error::network("IKEv2 connection timed out"))
 }
 
-fn option<'a>(config: &'a OutboundConfig, names: &[&str]) -> Option<&'a str> {
-    names
-        .iter()
-        .find_map(|name| config.options.get(*name))
-        .and_then(nextjson::Value::as_str)
-}
-
-fn option_u64(config: &OutboundConfig, names: &[&str]) -> Option<u64> {
-    names
-        .iter()
-        .find_map(|name| config.options.get(*name))
-        .and_then(nextjson::Value::as_u64)
-}
-
-fn read_pem_certs(value: &str, field: &str) -> Result<Vec<Vec<u8>>> {
-    let text = if value.contains("-----BEGIN") {
-        value.to_string()
-    } else {
-        std::fs::read_to_string(value)
-            .map_err(|e| Error::config(format!("IKEv2 {field} '{value}': {e}")))?
-    };
-    courierust::courierust_tls::x509::parse_pem_certificates(&text)
-        .map_err(|e| Error::config(format!("IKEv2 {field}: {e}")))
-}
-
-fn read_cert_chain(value: &str, field: &str) -> Result<Vec<Vec<u8>>> {
-    if value.contains("-----BEGIN") || !std::path::Path::new(value).exists() {
-        return read_pem_certs(value, field);
-    }
-    let bytes =
-        std::fs::read(value).map_err(|e| Error::config(format!("IKEv2 {field} '{value}': {e}")))?;
-    if bytes.starts_with(b"-----BEGIN") {
-        let text = String::from_utf8(bytes)
-            .map_err(|_| Error::config(format!("IKEv2 {field} is not UTF-8 PEM")))?;
-        return read_pem_certs(&text, field);
-    }
-    Ok(vec![bytes])
-}
-
-fn read_key(value: &str, field: &str) -> Result<SigningKey> {
-    let bytes = if value.contains("-----BEGIN") {
-        value.as_bytes().to_vec()
-    } else {
-        std::fs::read(value).map_err(|e| Error::config(format!("IKEv2 {field} '{value}': {e}")))?
-    };
-    SigningKey::from_pem_or_der(&bytes).map_err(|e| Error::config(format!("IKEv2 {field}: {e}")))
-}
-
-fn parse_local_id(value: &str) -> (u8, Vec<u8>) {
-    if let Ok(ip) = value.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(ip) => (id_type::IPV4_ADDR, ip.octets().to_vec()),
-            IpAddr::V6(ip) => (id_type::IPV6_ADDR, ip.octets().to_vec()),
-        }
-    } else {
-        (id_type::FQDN, value.as_bytes().to_vec())
-    }
-}
-
 impl Ikev2Outbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        crate::engine::config::validate_node_options(&config, &config.tag)?;
-        let server = config
-            .server
-            .clone()
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-            .ok_or_else(|| Error::config("Invalid IKEv2 server"))?;
-        let port = config.port.unwrap_or(500);
-        if port == 0 {
-            return Err(Error::config("Invalid IKEv2 port"));
-        }
-        let method = option(&config, &["auth", "auth-method", "method"])
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let psk = option(
-            &config,
-            &[
-                "psk",
-                "preshared-key",
-                "pre-shared-key",
-                "preSharedKey",
-                "shared-secret",
-                "secret",
-            ],
-        );
-        let username = option(&config, &["username", "user", "eap-username"]);
-        let password = option(&config, &["password", "eap-password"]);
-        let cert = option(
-            &config,
-            &["client-cert", "client-certificate", "certificate", "cert"],
-        );
-        let key = option(&config, &["client-key", "private-key", "privateKey", "key"]);
-        let auth_kind = if !method.is_empty() {
-            method.clone()
-        } else if cert.is_some() || key.is_some() {
-            "cert".into()
-        } else if let Some(user) = username
-            && password.is_some()
-        {
-            let _ = user;
-            "eap".into()
-        } else if psk.is_some() {
-            "psk".into()
-        } else {
-            return Err(Error::config(
-                "IKEv2 requires psk, eap credentials (username/password), or client cert/key",
-            ));
-        };
-        let auth = match auth_kind.as_str() {
-            "psk" | "shared-key" | "shared" => {
-                let psk = psk
-                    .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-                    .ok_or_else(|| Error::config("IKEv2 PSK authentication requires psk"))?
-                    .as_bytes()
-                    .to_vec();
-                ClientAuth::Psk(psk)
-            }
-            "cert" | "certificate" | "x509" => {
-                let cert_value = cert
-                    .ok_or_else(|| Error::config("IKEv2 certificate auth requires client-cert"))?;
-                let key_value =
-                    key.ok_or_else(|| Error::config("IKEv2 certificate auth requires client-key"))?;
-                let chain = read_cert_chain(cert_value, "client-cert")?;
-                let signing_key = read_key(key_value, "client-key")?;
-                ClientAuth::Certificate {
-                    cert_chain_der: chain,
-                    key: Arc::new(signing_key),
-                }
-            }
-            "eap" | "eap-mschapv2" | "mschapv2" | "eap_mschapv2" => {
-                let username = username
-                    .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-                    .ok_or_else(|| Error::config("IKEv2 EAP requires username"))?;
-                let password = password
-                    .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-                    .ok_or_else(|| Error::config("IKEv2 EAP requires password"))?;
-                ClientAuth::EapMschapV2 {
-                    username: username.to_string(),
-                    password: password.to_string(),
-                }
-            }
-            other => {
-                return Err(Error::config(format!(
-                    "Unsupported IKEv2 authentication method '{other}'"
-                )));
-            }
-        };
-        let ca_value = option(
-            &config,
-            &[
-                "ca-cert",
-                "ca",
-                "server-ca",
-                "server-cert",
-                "root-ca",
-                "ca-certificate",
-            ],
-        );
-        let server_roots = match ca_value {
-            Some(value) => read_cert_chain(value, "ca-cert")?,
-            None => Vec::new(),
-        };
-        if matches!(auth, ClientAuth::EapMschapV2 { .. }) && server_roots.is_empty() {
-            return Err(Error::config(
-                "IKEv2 EAP requires ca-cert for responder authentication",
-            ));
-        }
-        if matches!(auth, ClientAuth::Certificate { .. }) && server_roots.is_empty() {
-            return Err(Error::config(
-                "IKEv2 certificate authentication requires ca-cert for responder verification",
-            ));
-        }
-        // Certificate EAP responder checks need roots; PSK does not.
-        let local_id_value = option(&config, &["local-id", "local-identity", "identity"])
-            .or(username)
-            .unwrap_or(&config.tag);
-        let (local_id_type, local_id) = parse_local_id(local_id_value);
-        let remote_id =
-            option(&config, &["server-id", "remote-id", "remote-identity"]).map(parse_local_id);
-        let local_address = crate::engine::config::chain_options::ikev2_address(&config)?;
-        let mtu = option_u64(&config, &["mtu"]).unwrap_or(1400) as usize;
-        if !(576..=65535).contains(&mtu) {
-            return Err(Error::config("Invalid IKEv2 MTU"));
-        }
-        let nat_option = config
-            .options
-            .get("nat-t")
-            .and_then(nextjson::Value::as_bool);
-        let force_nat_t = port == 4500 || nat_option == Some(true);
-        let disable_nat_t = nat_option == Some(false) && port != 4500;
-        let request_internal_ipv4 = config
-            .options
-            .get("request-internal-ip")
-            .and_then(nextjson::Value::as_bool)
-            .unwrap_or(true);
-        let auth = AuthConfig {
-            auth,
-            local_id_type,
-            local_id,
-            remote_id,
-            server_roots,
-            request_internal_ipv4,
-            local_ts: Vec::new(),
-            remote_ts: Vec::new(),
-            initial_contact: true,
-            child_spi: None,
-        };
+        let options = Options::parse(&config)?;
         Ok(Self {
             tag: config.tag,
-            server,
-            port,
-            auth,
-            local_address,
-            mtu,
-            force_nat_t,
-            disable_nat_t,
+            options,
             link: Mutex::new(None),
         })
     }
 
     pub(super) fn destination(&self, target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {
-        let local = self.local_address;
+        let local = self.options.local_address;
         let valid = |addr: &SocketAddr| {
             addr.port() != 0
                 && IpAddress::from(addr.ip()).is_unicast()
@@ -429,7 +212,11 @@ impl Ikev2Outbound {
             old.stop();
         }
         let network = generation();
-        let endpoints = resolve_host(&self.server, self.port, remaining(deadline)?)?;
+        let endpoints = resolve_host(
+            &self.options.server,
+            self.options.port,
+            remaining(deadline)?,
+        )?;
         let mut failure = Error::network("IKEv2 endpoint unavailable");
         for (index, endpoint) in endpoints.iter().enumerate() {
             if cancel.is_cancelled() || network != generation() {
@@ -439,8 +226,9 @@ impl Ikev2Outbound {
                 let share = left / (endpoints.len() - index) as u32;
                 match self.establish(*endpoint, Instant::now() + share, cancel, network) {
                     Ok((socket, raw_esp, remote, child, assigned, handshake)) => {
-                        let link = Arc::new(Link::new(assigned, self.mtu, network, child.nat_t));
-                        let mtu = self.mtu;
+                        let link =
+                            Arc::new(Link::new(assigned, self.options.mtu, network, child.nat_t));
+                        let mtu = self.options.mtu;
                         let worker = link.clone();
                         std::thread::Builder::new()
                             .name("corduit-ikev2".into())
@@ -500,19 +288,19 @@ impl Ikev2Outbound {
         socket.set_nonblocking(false)?;
         let local_addr = socket.local_addr()?;
         socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-        let mut remote = if self.force_nat_t && server.port() == 500 {
+        let mut remote = if self.options.force_nat_t && server.port() == 500 {
             SocketAddr::new(server.ip(), 4500)
         } else {
             server
         };
-        let mut nat_t = self.force_nat_t || remote.port() == 4500;
-        let nat_context = if self.disable_nat_t {
+        let mut nat_t = self.options.force_nat_t || remote.port() == 4500;
+        let nat_context = if self.options.disable_nat_t {
             None
         } else {
             Some((local_addr, remote))
         };
         let (mut handshake, mut request) =
-            Handshake::new(&default_suites(), self.auth.clone(), nat_context)
+            Handshake::new(&default_suites(), self.options.auth.clone(), nat_context)
                 .map_err(|e| Error::protocol(format!("IKEv2 configuration: {e}")))?;
         handshake.set_nat_t(nat_t);
         send_ike(&socket, &request, remote, nat_t)?;
@@ -569,7 +357,7 @@ impl Ikev2Outbound {
                                 .assigned_ipv4
                                 .map(IpAddr::V4)
                                 .or(child.assigned_ipv6.map(IpAddr::V6))
-                                .or(self.local_address)
+                                .or(self.options.local_address)
                                 .ok_or_else(|| {
                                     Error::network(
                                         "IKEv2 responder did not assign an inner address and no local-address is configured",
@@ -925,7 +713,8 @@ impl crate::engine::outbound::RelayEntry for Ikev2Outbound {
     }
 
     fn accepts_next_hop(&self, next: &TargetAddr) -> bool {
-        self.local_address
+        self.options
+            .local_address
             .is_some_and(|local| crate::engine::config::chain_options::accepts_peer(local, next))
     }
 
@@ -957,7 +746,7 @@ impl OutboundProxy for Ikev2Outbound {
     }
 
     fn server_addr(&self) -> Option<(String, u16)> {
-        Some((self.server.clone(), self.port))
+        Some((self.options.server.clone(), self.options.port))
     }
 
     fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {

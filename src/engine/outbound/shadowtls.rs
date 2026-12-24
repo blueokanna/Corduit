@@ -83,6 +83,8 @@ use crate::crypto::hash::{Sha1, Sha256};
 use crate::crypto::mac::Hmac;
 use crate::crypto::util::ct_eq;
 use crate::engine::config::OutboundConfig;
+pub use crate::engine::config::shadowtls_options::ShadowTlsConfig;
+use crate::engine::config::shadowtls_options::ShadowTlsOptions;
 use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
@@ -665,36 +667,6 @@ impl SyncStream for ShadowTlsStream {
 // Outbound
 // ---------------------------------------------------------------------------
 
-/// The first configured spelling of an option that is present.
-fn option_string(config: &OutboundConfig, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        config
-            .options
-            .get(*key)
-            .and_then(|value| value.as_str())
-            .map(|text| text.to_string())
-    })
-}
-
-/// A boolean option, with the spellings a profile may use.
-///
-/// An unparsable value is an error rather than a `false`: `insecure` decides
-/// whether the handshake's certificate is checked, and guessing at that is a
-/// decision the user did not make.
-fn option_bool(config: &OutboundConfig, keys: &[&str]) -> Result<Option<bool>> {
-    let Some(raw) = option_string(config, keys) else {
-        return Ok(None);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(Some(true)),
-        "0" | "false" | "no" | "off" => Ok(Some(false)),
-        other => Err(Error::config(format!(
-            "ShadowTLS option `{}` must be a boolean, got '{other}'",
-            keys[0]
-        ))),
-    }
-}
-
 /// Unix seconds, for the certificate validity window.
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -703,22 +675,8 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// ShadowTLS settings, kept for introspection and tests.
-///
-/// The password is deliberately absent: it lives in the outbound, next to
-/// nothing that formats or logs it.
-#[derive(Debug, Clone)]
-pub struct ShadowTlsConfig {
-    pub server: String,
-    pub port: u16,
-    pub sni: Vec<String>,
-    pub fingerprint: String,
-    pub alpn: Vec<String>,
-    pub insecure: bool,
-}
-
 pub struct ShadowTlsOutbound {
-    config: OutboundConfig,
+    tag: String,
     settings: ShadowTlsConfig,
     password: Vec<u8>,
     fingerprint: Fingerprint,
@@ -729,7 +687,7 @@ pub struct ShadowTlsOutbound {
 impl core::fmt::Debug for ShadowTlsOutbound {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ShadowTlsOutbound")
-            .field("tag", &self.config.tag)
+            .field("tag", &self.tag)
             .field("server", &self.settings.server)
             .field("port", &self.settings.port)
             .field("sni", &self.settings.sni)
@@ -740,74 +698,23 @@ impl core::fmt::Debug for ShadowTlsOutbound {
     }
 }
 
+impl Drop for ShadowTlsOutbound {
+    fn drop(&mut self) {
+        crate::crypto::util::zeroize(&mut self.password);
+    }
+}
+
 impl ShadowTlsOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .clone()
-            .ok_or_else(|| Error::config("Missing server address for ShadowTLS"))?;
-        let port = config
-            .port
-            .ok_or_else(|| Error::config("Missing port for ShadowTLS"))?;
-
-        let password = option_string(&config, &["password"])
-            .ok_or_else(|| Error::config("ShadowTLS requires a `password`"))?;
-
-        let version = option_string(&config, &["version"]).unwrap_or_else(|| "3".to_string());
-        if version.trim() != "3" {
-            return Err(Error::config(format!(
-                "ShadowTLS version {version} is not implemented: v1 and v2 sign the handshake with \
-                 a different construction and v2 frames differently, so speaking v3's rules to them \
-                 would fail in a way that looks like a wrong password. Version 3 only."
-            )));
-        }
-
-        let sni: Vec<String> = option_string(&config, &["sni", "server-name", "tls-host"])
-            .unwrap_or_default()
-            .split([';', ','])
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .collect();
-        if sni.is_empty() {
-            return Err(Error::config(
-                "ShadowTLS requires an `sni`: the handshake it hides behind is a real one, so it \
-                 has to name the site the server will proxy to",
-            ));
-        }
-
-        let fingerprint_name = option_string(&config, &["fingerprint", "client-fingerprint"])
-            .unwrap_or_else(|| "chrome".to_string());
-        let fingerprint = Fingerprint::parse(&fingerprint_name)
-            .map_err(|e| Error::config(format!("ShadowTLS `fingerprint`: {e}")))?;
-
-        let alpn: Vec<String> = option_string(&config, &["alpn"])
-            .unwrap_or_default()
-            .split(',')
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
-
-        let insecure = option_bool(&config, &["insecure", "skip-cert-verify", "tls-insecure"])?
-            .unwrap_or(false);
-
-        debug!(
-            "Creating ShadowTLS outbound: server={server}:{port}, sni={sni:?}, fingerprint={:?}, \
-             alpn={alpn:?}, certificate verification: {}",
-            fingerprint.canonical_name(),
-            if insecure { "off" } else { "on" }
-        );
-
+        let ShadowTlsOptions {
+            settings,
+            password,
+            fingerprint,
+        } = ShadowTlsOptions::parse(&config)?;
         Ok(Self {
-            config,
-            settings: ShadowTlsConfig {
-                server,
-                port,
-                sni,
-                fingerprint: fingerprint_name,
-                alpn,
-                insecure,
-            },
-            password: password.into_bytes(),
+            password: password.as_bytes().to_vec(),
+            tag: config.tag,
+            settings,
             fingerprint,
         })
     }
@@ -937,7 +844,7 @@ impl OutboundProxy for ShadowTlsOutbound {
     }
 
     fn tag(&self) -> &str {
-        &self.config.tag
+        &self.tag
     }
 
     fn server_addr(&self) -> Option<(String, u16)> {
@@ -964,7 +871,7 @@ impl OutboundProxy for ShadowTlsOutbound {
             "testing '{test_url}' through the ShadowTLS outbound '{}' would need an HTTP responder \
              at the far end, but ShadowTLS's peer is a TLS pass-through for the handshake and the \
              inner protocol's own framing afterwards: a raw GET has nothing to answer it",
-            self.config.tag
+            self.tag
         )))
     }
 
@@ -1415,6 +1322,21 @@ mod tests {
             .to_string()
             .contains("boolean")
         );
+
+        for flag in [false, true] {
+            let mut fields = vec![
+                ("password", string("x")),
+                ("sni", string("example.org")),
+                ("version", nextjson::Value::from(3u64)),
+                ("skip-cert-verify", nextjson::Value::Bool(flag)),
+            ];
+            assert_eq!(build(&fields).unwrap().shadowtls_config().insecure, flag);
+            fields.push(("insecure", nextjson::Value::Bool(!flag)));
+            assert!(build(&fields).is_err());
+            fields.pop();
+            fields[2].1 = nextjson::Value::from(2u64);
+            assert!(build(&fields).is_err());
+        }
 
         let outbound = build(&[
             ("password", string("x")),

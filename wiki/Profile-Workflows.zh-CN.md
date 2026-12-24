@@ -6,7 +6,7 @@
 
 ## 导入与启用
 
-代理订阅、WebDAV 传输和默认 WASM 转换会在协议构造器读取文件之前，拒绝端点引用本地证书文件、私钥文件、Tailscale 状态文件和入站服务。支持 PEM 的隧道凭据可直接内联，需要本地文件的 TLS 监听器应在宿主配置中设置。启用前还需核对提供器路径、DNS 持久化、监听地址和路由。内联凭据会随配置一同传输。
+代理订阅、WebDAV 传输和默认 WASM 转换会在解析凭据前拒绝端点引用本地证书文件、私钥文件、Tailscale 状态文件和入站服务。本地 VPN 配置在校验阶段就可能读取证书和密钥文件，此时尚未创建出站。支持 PEM 的隧道凭据可直接内联，需要本地文件的 TLS 监听器应在宿主配置中设置。启用前还需核对提供器路径、DNS 持久化、监听地址和路由。内联凭据会随配置一同传输。
 
 `Config::import_json`、`import_yaml`、`import_toml`、`import_binary` 和 `import_file` 返回 `ImportedConfig`。含有规则集或节点提供器的配置需要完整保留这个值。仅取 `.config` 会丢失提供器声明。首次创建使用 `Corduit::from_profile`，更新使用 `reload_profile`。文档上限为 16 MiB。离线校验能发现字段和引用错误，远端可达性、账号有效性需要单独验证。
 
@@ -23,8 +23,10 @@ ArcadiaPlus 在保存导入结果前，使用当前内核编译进程正则和 W
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release
-cargo test --locked --all-features --test profile_policy -- --ignored
+RUST_MIN_STACK=16777216 cargo test --locked --all-features --test profile_policy -- --ignored --test-threads=1
 ```
+
+在 PowerShell 中，先执行 `$env:RUST_MIN_STACK = '16777216'`，再运行测试命令。
 
 产物为 `scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm`。请先用已审查的源码编译模块，再运行上述集成测试。测试通过正式接口验证节点组、多跳链路、DNS、规则提供器和最终路由。默认执行路径逐一核对 512 个节点及其顺序。单独的 `apply_trusted` 测试验证策略模块能保留 10,000 个节点并拒绝第 10,001 个。默认路径可能更早耗尽执行预算。需要验证本地规则快照时，将 `CORDUIT_POLICY_MRS_DIR` 指向包含 `geosite/` 和 `geoip/` 的目录。测试期间不会下载外部规则。
 
@@ -38,9 +40,9 @@ cargo test --locked --all-features --test profile_policy -- --ignored
 | `remote-rules` | 从经 jsDelivr 分发的 `appshubcc/bett-rules` 生成 MRS 声明。关闭后只保留 `profile` 中的本地规则。启用前应审查来源和缓存目录。 |
 | `minimal`、`include-all-in-services` | 极简模式省略区域和服务组。生成服务组时，可以将单个节点也加入备选项。 |
 | `block-foreign-quic` | 启用远程规则时，根据 CN 域名及 IP 规则集增加 UDP 443 拒绝规则。使用相同端口的其他 UDP 协议也受影响。 |
-| `import-node-dns` | 默认关闭。仅对保留的订阅服务器名称展开原订阅的 hosts 和 DNS 匹配项。已有的本地精确映射优先。启用前应审查服务器地址及解析器。 |
+| `import-node-dns` | 默认关闭。仅对保留的订阅服务器名称展开原订阅的 hosts 和分组 DNS 匹配项。已有的本地精确映射优先。IP 字面量上游可保留完整限定的 TLS 身份。启用前应审查服务器地址及解析器。 |
 
-策略依据[参考脚本](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js)用 Rust 编写。模块不执行 JavaScript，不继承订阅的监听设置，也不会修改系统时钟或自动开启 TUN。
+策略依据参考脚本用 Rust 编写，为生成配置中已声明的域名提供器添加 Fake-IP 排除项。导入节点 DNS 时使用域名模式。按规则集或 GeoSite 类别选择 DNS 上游仍未支持。模块使用本地策略设置生成回环监听配置。[参考脚本](https://github.com/AIsouler/MyClash/blob/main/Script/concordScript.js)
 
 ## WebAssembly 接口
 
@@ -62,12 +64,12 @@ Corduit 的 [wasm32 解释器](../src/engine/wasm_vm.rs)先校验再执行，使
 
 `apply_metered` 和 `apply_trusted_metered` 返回通过校验的配置和本次调用的 `ScriptUsage`。执行预算包括实例初始化、启动函数、`alloc` 和 `transform`。线性内存按执行结束时的字节数统计。统计不包括宿主内存、宿主函数和配置校验开销。
 
-构建策略模块后运行 `cargo test --locked --all-features --test profile_policy -- --ignored --nocapture --test-threads=1` 即可复测。[测试输入](../tests/profile_policy.rs)使用合成的 SOCKS5 节点。下表使用 Windows x64、0.4.9 解释器和 SHA-256 为 `87d6f3d34b666c23a371ef14a95612bae39e550ac240ba04a586fd20ea066ccb` 的策略模块。
+在策略测试命令中加入 `--nocapture` 即可查看 fuel 和内存用量。下表使用合成的 SOCKS5 节点、Windows x64 上的 0.4.9 解释器，以及 SHA-256 为 `ffd5f0c72f0b7773638e9badcacb23b716f190a41961029904940505aae90a55` 的策略模块。[测试源码](../tests/profile_policy.rs)
 
 | 节点数 | 执行入口 | 输入 JSON 字节 | 输出 JSON 字节 | 消耗的 fuel | 线性内存字节 |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 512 | 默认 | 38,193 | 163,670 | 30,823,180 | 2,621,440 |
-| 10,000 | 受信 | 767,793 | 3,023,678 | 666,335,089 | 25,493,504 |
+| 512 | 默认 | 38,193 | 163,779 | 30,888,499 | 2,621,440 |
+| 10,000 | 受信 | 767,793 | 3,023,787 | 667,382,428 | 25,493,504 |
 
 一万个节点的测试输入超过默认 600,000,000 fuel 上限。实际消耗还取决于订阅内容和策略逻辑。对未经审核的模块应保留默认限制。
 

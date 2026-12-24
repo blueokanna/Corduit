@@ -4,6 +4,7 @@ use crate::common::http_probe::HttpProbe;
 use crate::engine::error::{Error, Result};
 use std::time::Duration;
 
+pub(in crate::engine) const MAX_GROUP_DEPTH: usize = 32;
 pub(crate) const MAX_URLS: usize = 8;
 pub(crate) const DEFAULT_TEST_URL: &str = "http://www.gstatic.com/generate_204";
 pub(crate) const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(5);

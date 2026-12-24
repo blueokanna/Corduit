@@ -6,11 +6,10 @@ use super::udp_sessions::{matches_source, validate};
 use super::{TargetAddr, UdpReplySink};
 use crate::common::stream::handshake::Handshake;
 use crate::common::stream::{BoxStream, RELAY_READ_POLL};
-use crate::engine::config::OutboundConfig;
 use crate::engine::config::proxy_options::UotVersion;
 use crate::engine::error::{Error, Result};
 use crate::protocol::address::AddressRef;
-use crate::protocol::{Address, ProtocolError};
+use crate::protocol::{ProtocolError, uot};
 use bytes::BytesMut;
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -44,13 +43,6 @@ impl Client {
             UotVersion::V1 => Wire::V1,
             UotVersion::V2 => Wire::V2,
         })
-    }
-
-    pub(super) fn from_config(
-        config: &OutboundConfig,
-        default_enabled: bool,
-    ) -> Result<Option<Self>> {
-        Ok(UotVersion::parse(config, default_enabled)?.map(Self::new))
     }
 
     /// The caller negotiates UDP with the actual target. Each subsequent
@@ -122,11 +114,8 @@ impl Wire {
         dial: impl FnOnce(&TargetAddr, Instant) -> Result<BoxStream>,
     ) -> Result<Tunnel> {
         let mut io = match self {
-            Self::V1 => dial(&TargetAddr::Domain("sp.udp-over-tcp.arpa".into(), 0), end)?,
-            Self::V2 | Self::V2Addressed => dial(
-                &TargetAddr::Domain("sp.v2.udp-over-tcp.arpa".into(), 0),
-                end,
-            )?,
+            Self::V1 => dial(&TargetAddr::Domain(uot::V1_HOST.into(), 0), end)?,
+            Self::V2 | Self::V2Addressed => dial(&TargetAddr::Domain(uot::V2_HOST.into(), 0), end)?,
             Self::Trojan | Self::LengthPrefixed => dial(target, end)?,
         };
         io.set_read_timeout(Some(RELAY_READ_POLL))?;
@@ -159,18 +148,12 @@ impl Wire {
         };
         let header = if self == Self::Trojan { 4 } else { 2 };
         let mut packet = Vec::with_capacity(prefix + header + data.len());
-        if addressed {
-            address
-                .write_to_vec(&mut packet)
-                .map_err(|e| Error::protocol(e.to_string()))?;
+        match self {
+            Self::V1 | Self::V2Addressed => uot::write_address(address, &mut packet),
+            Self::Trojan => address.write_to_vec(&mut packet),
+            _ => Ok(()),
         }
-        if matches!(self, Self::V1 | Self::V2Addressed) {
-            packet[0] = match address {
-                AddressRef::Ipv4(..) => 0,
-                AddressRef::Ipv6(..) => 1,
-                AddressRef::Domain(..) => 2,
-            };
-        }
+        .map_err(|e| Error::protocol(e.to_string()))?;
         packet.extend_from_slice(&(data.len() as u16).to_be_bytes());
         if self == Self::Trojan {
             packet.extend_from_slice(b"\r\n");
@@ -185,31 +168,24 @@ impl Wire {
             let (offset, source) = if matches!(self, Self::V2 | Self::LengthPrefixed) {
                 (0, None)
             } else {
-                let Some(&tag) = input.first() else {
-                    return Ok(None);
+                let parsed = match self {
+                    Self::V1 | Self::V2Addressed => uot::parse_address(input),
+                    _ => AddressRef::parse(input),
                 };
-                if matches!(self, Self::V1 | Self::V2Addressed) {
-                    input[0] = match tag {
-                        0 => 1,
-                        1 => 4,
-                        2 => 3,
-                        _ => return Err(Error::protocol("Unknown UoT address type")),
-                    };
-                }
-                let parsed = Address::read_from(input);
-                input[0] = tag;
                 let (source, offset) = match parsed {
                     Ok(result) => result,
                     Err(ProtocolError::BufferTooSmall) => return Ok(None),
                     Err(e) => return Err(Error::protocol(e.to_string())),
                 };
-                let source = TargetAddr::from(source);
-                validate(&source, 0)?;
                 (offset, Some(source))
             };
             let header = offset + if self == Self::Trojan { 4 } else { 2 };
             if input.len() < header {
                 return Ok(None);
+            }
+            let source = source.map(|address| TargetAddr::from(address.to_owned()));
+            if let Some(source) = &source {
+                validate(source, 0)?;
             }
             let size = u16::from_be_bytes([input[offset], input[offset + 1]]) as usize;
             if size > source.as_ref().unwrap_or(target).udp_payload_limit() {
@@ -515,7 +491,9 @@ mod tests {
                 .unwrap();
             let wire = if connected { Wire::V2 } else { Wire::V1 };
             let mut expected = vec![u8::from(connected)];
-            Address::from(dst).write_to_vec(&mut expected).unwrap();
+            crate::protocol::Address::from(dst)
+                .write_to_vec(&mut expected)
+                .unwrap();
             expected.extend(wire.packet(dst, b"one").unwrap());
             expected.extend(wire.packet(dst, b"").unwrap());
             let mut actual = vec![0; expected.len()];

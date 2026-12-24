@@ -3,8 +3,8 @@ use crate::engine::error::{Error, Result};
 use crate::engine::geo::ipset::IpRangeSet;
 use crate::engine::ruleset::succinct::DomainMatcher;
 use crate::engine::ruleset::{
-    DomainCondition, HeadlessRule, LogicalMode, MAX_LOGICAL_DEPTH, RuleBudget, Transport,
-    append_port_ranges, compile_glob, compile_regex,
+    DomainCondition, HeadlessRule, LogicalMode, MAX_LOGICAL_DEPTH, ProcessGlob, RuleBudget,
+    Transport, append_port_ranges, compile_glob, compile_regex,
 };
 use ipnet::IpNet;
 use std::borrow::Cow;
@@ -168,7 +168,7 @@ fn leaf(
             }
         }
     }
-    if regex || kind == "DOMAIN-WILDCARD" {
+    if regex || kind.ends_with("-WILDCARD") {
         budget.spend_regexes(1)?;
     } else if kind == "DOMAIN-KEYWORD" {
         budget.spend_keywords(1)?;
@@ -207,6 +207,12 @@ fn leaf(
                 "PROCESS-PATH" => rule.process_paths.push(pattern.into()),
                 "PROCESS-NAME-REGEX" => rule.process_name_regexes.push(compile_regex(pattern)?),
                 "PROCESS-PATH-REGEX" => rule.process_path_regexes.push(compile_regex(pattern)?),
+                "PROCESS-NAME-WILDCARD" => {
+                    rule.process_glob = Some(Box::new(ProcessGlob::Name(compile_glob(pattern)?)))
+                }
+                "PROCESS-PATH-WILDCARD" => {
+                    rule.process_glob = Some(Box::new(ProcessGlob::Path(compile_glob(pattern)?)))
+                }
                 "NETWORK" => rule
                     .network
                     .push(Transport::parse(pattern).ok_or_else(invalid)?),

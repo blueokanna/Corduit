@@ -195,5 +195,5 @@ fn reference_server_tcp_udp_and_authentication() {
             .connect_until(Instant::now() + Duration::from_secs(2))
             .is_err()
     );
-    assert!(proxy.session.lock().is_none());
+    assert!(proxy.session.current().is_none());
 }

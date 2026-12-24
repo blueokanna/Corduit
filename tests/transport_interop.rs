@@ -5,7 +5,8 @@ use corduit::engine::config::UdpDelivery;
 use corduit::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use corduit::engine::{Config, Corduit};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -148,7 +149,9 @@ fn check_peer(inbound: &str, outbound: &str, expected: UdpDelivery) {
     let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reservation.local_addr().unwrap().port();
     let inbound = format!(r#"{inbound},"listen":"127.0.0.1","listen_port":{port}"#);
-    let dual_stack = outbound.starts_with("type: vmess,") || outbound.contains("2022-blake3-");
+    let dual_stack = outbound.starts_with("type: vmess,")
+        || outbound.contains("2022-blake3-")
+        || outbound.contains("udp-over-tcp: true");
     let udp6 = dual_stack.then(|| UdpSocket::bind("[::1]:0").unwrap());
     let settings = match &udp6 {
         Some(socket) => test_peer::addressed_settings(
@@ -210,6 +213,149 @@ fn check_peer(inbound: &str, outbound: &str, expected: UdpDelivery) {
 }
 
 #[test]
+#[ignore = "requires a loopback Mieru v3 server allowing TCP and UDP to loopback origins"]
+fn mieru_v3_loopback() {
+    let port: u16 = std::env::var("CORDUIT_MIERU_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = http.local_addr().unwrap().port();
+    let credential = |name: &str| nextjson::to_string(&std::env::var(name).unwrap()).unwrap();
+    let username = credential("CORDUIT_MIERU_USER");
+    let password = credential("CORDUIT_MIERU_PASSWORD");
+    let profile = Config::import_json(&format!(
+        r#"{{"proxies":[
+            {{"name":"peer","type":"mieru","server":"127.0.0.1","port":{port},
+              "username":{username},"password":{password}}},
+            {{"name":"exit","type":"http","server":"127.0.0.1","port":{tcp_port}}}],
+            "proxy-groups":[{{"name":"chain","type":"relay","proxies":["peer","exit"]}}],
+            "rules":["MATCH,peer"]}}"#
+    ))
+    .unwrap();
+    let engine = Corduit::from_profile(profile).unwrap();
+    let proxies = engine.proxy_manager();
+    let manager = proxies.outbound_manager();
+    let proxy = manager.get_proxy("peer").unwrap();
+    check_tcp(&*proxy, &http, false);
+    check_tcp(&*manager.get_proxy("chain").unwrap(), &http, true);
+    for addr in ["127.0.0.1:0", "[::1]:0"] {
+        let udp = UdpSocket::bind(addr).unwrap();
+        check_udp(&*proxy, &udp, TargetAddr::Ip(udp.local_addr().unwrap()));
+        check_isolated_datagrams(&*proxy, udp);
+    }
+    proxy.disconnect().unwrap();
+}
+
+fn check_clash_client(binary: &str, args: &[&str], uot: Option<u8>) {
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp6 = UdpSocket::bind("[::1]:0").unwrap();
+    let socks_reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ss_reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socks_port = socks_reservation.local_addr().unwrap().port();
+    let inbound_port = ss_reservation.local_addr().unwrap().port();
+    let mut key = [0; 16];
+    getrandom::fill(&mut key).unwrap();
+    let password = format!("p{:032x}", u128::from_ne_bytes(key));
+    let listener = Corduit::from_profile(
+        Config::import_yaml(&format!(
+            "inbounds: [{{tag: ss-in, type: shadowsocks, listen: 127.0.0.1, port: {inbound_port}, cipher: aes-128-gcm, password: {password}, udp: true}}]\n\
+             outbounds: [{{type: direct, tag: DIRECT}}, {{type: reject, tag: REJECT}}]\n\
+             rules:\n  - {{type: ip-cidr, payload: 127.0.0.1/32, outbound: DIRECT, no-resolve: true}}\n  - {{type: ip-cidr, payload: '::1/128', outbound: DIRECT, no-resolve: true}}\n  - {{type: match, outbound: REJECT}}"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(ss_reservation);
+    listener.start().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let extra = uot.map_or_else(String::new, |version| {
+        format!(", udp-over-tcp: true, udp-over-tcp-version: {version}")
+    });
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "socks-port: {socks_port}\n\
+             allow-lan: false\n\
+             bind-address: 127.0.0.1\n\
+             ipv6: true\n\
+             mode: rule\n\
+             log-level: warning\n\
+             dns: {{enable: false}}\n\
+             tun: {{enable: false}}\n\
+             geo-auto-update: false\n\
+             proxies: [{{name: edge, type: ss, server: 127.0.0.1, port: {inbound_port}, cipher: aes-128-gcm, password: {password}, udp: true{extra}}}]\n\
+             rules: ['IP-CIDR,127.0.0.1/32,edge,no-resolve', 'IP-CIDR6,::1/128,edge,no-resolve', 'MATCH,REJECT']"
+        ),
+    )
+    .unwrap();
+    let executable = std::fs::canonicalize(std::env::var_os(binary).expect(binary)).unwrap();
+    drop(socks_reservation);
+    let mut peer = test_peer::Peer(
+        Command::new(executable)
+            .current_dir(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let address = ([127, 0, 0, 1], socks_port).into();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(peer.0.try_wait().unwrap().is_none(), "{binary} exited");
+        if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{binary} failed to listen");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let client = Corduit::from_profile(
+        Config::import_yaml(&format!(
+            "proxies: [{{name: peer, type: socks5, server: 127.0.0.1, port: {socks_port}, udp: true}}]"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let proxy = client
+        .proxy_manager()
+        .outbound_manager()
+        .get_proxy("peer")
+        .unwrap();
+    check_tcp(&*proxy, &http, false);
+    for origin in [udp4, udp6] {
+        check_udp(
+            &*proxy,
+            &origin,
+            TargetAddr::Ip(origin.local_addr().unwrap()),
+        );
+    }
+    proxy.disconnect().unwrap();
+    drop(peer);
+    listener.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires CORDUIT_MIHOMO"]
+fn mihomo_shadowsocks_and_uot() {
+    for uot in [None, Some(1), Some(2)] {
+        check_clash_client("CORDUIT_MIHOMO", &["-d", ".", "-f", "config.yaml"], uot);
+    }
+}
+
+#[test]
+#[ignore = "requires CORDUIT_CONCORD"]
+fn concord_shadowsocks() {
+    check_clash_client(
+        "CORDUIT_CONCORD",
+        &["run", "-c", "config.yaml", "-d", "."],
+        None,
+    );
+}
+
+#[test]
 #[ignore = "requires CORDUIT_SING_BOX"]
 fn authenticated_socks5_tcp_and_udp() {
     check_peer(
@@ -217,6 +363,83 @@ fn authenticated_socks5_tcp_and_udp() {
         "type: socks5, username: user, password: local-test",
         UdpDelivery::Association,
     );
+}
+
+#[test]
+#[ignore = "requires CORDUIT_SING_BOX"]
+fn authenticated_socks5_uot_versions() {
+    for version in [1, 2] {
+        check_peer(
+            r#""type":"socks","users":[{"username":"user","password":"local-test"}]"#,
+            &format!(
+                "type: socks5, username: user, password: local-test, udp-over-tcp: true, udp-over-tcp-version: {version}"
+            ),
+            UdpDelivery::Association,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CORDUIT_SING_BOX"]
+fn socks5_ingress_uot_with_sing_box() {
+    for (kind, version) in [("socks5", 1), ("socks5", 2), ("mixed", 1), ("mixed", 2)] {
+        eprintln!("{kind} listener with UoT v{version}");
+        let udp4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp6 = UdpSocket::bind("[::1]:0").unwrap();
+        let ports = [
+            udp4.local_addr().unwrap().port(),
+            udp6.local_addr().unwrap().port(),
+        ];
+        let inbound = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = inbound.local_addr().unwrap().port();
+        let front_port = front.local_addr().unwrap().port();
+        let listener = Corduit::from_profile(Config::import_yaml(&format!(
+            "general: {{ipv6: true, authentication: [{{username: tester, password: local-test}}]}}\n\
+             inbounds: [{{type: {kind}, tag: edge, listen: 127.0.0.1, port: {port}}}]\n\
+             outbounds: [{{type: direct, tag: DIRECT}}, {{type: reject, tag: REJECT}}]\n\
+             rules:\n  - {{match: 'AND,((IN-NAME,edge),(IN-USER,tester),(NETWORK,UDP),(OR,((IP-CIDR,127.0.0.1/32),(IP-CIDR6,::1/128))))', action: direct}}\n  - {{type: match, outbound: REJECT}}"
+        )).unwrap()).unwrap();
+        drop(inbound);
+        listener.start().unwrap();
+
+        let settings = format!(
+            r#"{{"log":{{"level":"info","output":"peer.log"}},
+                "inbounds":[{{"type":"socks","listen":"127.0.0.1","listen_port":{front_port}}}],
+                "outbounds":[{{"type":"socks","tag":"edge","server":"127.0.0.1","server_port":{port},
+                    "username":"tester","password":"local-test","udp_over_tcp":{{"enabled":true,"version":{version}}}}}],
+                "route":{{"rules":[
+                    {{"network":"udp","ip_cidr":["127.0.0.1/32","::1/128"],"port":[{},{}],"action":"route","outbound":"edge"}},
+                    {{"action":"reject"}}]}}}}"#,
+            ports[0], ports[1]
+        );
+        drop(front);
+        let (peer, _directory) = test_peer::temporary(settings);
+
+        let client = Corduit::from_profile(
+            Config::import_yaml(&format!(
+                "proxies: [{{name: front, type: socks5, server: 127.0.0.1, port: {front_port}}}]"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let proxy = client
+            .proxy_manager()
+            .outbound_manager()
+            .get_proxy("front")
+            .unwrap();
+        for socket in [&udp4, &udp6] {
+            check_udp(
+                &*proxy,
+                socket,
+                TargetAddr::Ip(socket.local_addr().unwrap()),
+            );
+        }
+        check_isolated_datagrams(&*proxy, udp4);
+        proxy.disconnect().unwrap();
+        drop(peer);
+        listener.stop().unwrap();
+    }
 }
 
 #[test]

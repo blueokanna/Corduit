@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$Driver,
     [Parameter(Mandatory)][string]$Assets,
-    [ValidateRange(1, 100)][int]$Rounds = 4
+    [ValidateRange(1, 100)][int]$Rounds = 4,
+    [switch]$Socks5Udp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -99,7 +100,8 @@ rules: ["MATCH,DIRECT"]
             }
         }
         $clientDir = (New-Item -ItemType Directory -Path (Join-Path $dir 'driver')).FullName
-        $load = New-RelayCommand (Join-Path $root 'corduit.exe') '' $clientDir
+        $driverArgs = if ($Socks5Udp) { '--socks5-udp' } else { '' }
+        $load = New-RelayCommand (Join-Path $root 'corduit.exe') $driverArgs $clientDir
         $load.EnvironmentVariables['CORDUIT_BENCH_PROXY'] = "127.0.0.1:$port"
         $load.EnvironmentVariables['CORDUIT_BENCH_PID'] = [string]$proxy.Id
         $load.RedirectStandardOutput = $true
@@ -107,8 +109,13 @@ rules: ["MATCH,DIRECT"]
         try {
             if (!$client.WaitForExit(60000)) { throw "$Name driver timeout" }
             $line = $client.StandardOutput.ReadToEnd().Trim()
-            if ($client.ExitCode -ne 0 -or $proxy.HasExited -or $line -notmatch 'rtt_p99_us=' -or $line -notmatch 'parallel_MiB_s=') {
-                throw "$Name trial failed $line"
+            $complete = if ($Socks5Udp) {
+                $line -match 'requests=4096 replies=8192 .*batch_p99_us='
+            } else {
+                $line -match 'rtt_p99_us=' -and $line -match 'parallel_MiB_s='
+            }
+            if ($client.ExitCode -ne 0 -or $proxy.HasExited -or !$complete) {
+                throw "Round $Round $Name trial failed $line"
             }
             "round=$Round name=$Name $line"
         } finally {
@@ -134,6 +141,15 @@ try {
     Copy-Item -LiteralPath $Driver -Destination (Join-Path $root 'corduit.exe')
     Copy-Item -LiteralPath (Join-Path $Assets 'concord-v0.1.0.3-x86_64-pc-windows-msvc.exe') -Destination (Join-Path $root 'concord.exe')
     Assert-ReleaseHash (Join-Path $root 'concord.exe') '6ddccdbb94b4fb5de537ea2f649142a4fca306826711729fd099ef42cbb94d42'
+    if ($Socks5Udp) {
+        $pair = 'corduit','concord'
+        for ($round = 1; $round -le $Rounds; $round++) {
+            Invoke-RelayTrial $pair[($round - 1) % 2] $round
+            Invoke-RelayTrial $pair[$round % 2] $round
+        }
+        return
+    }
+
     Expand-ReleaseExe 'mihomo-windows-amd64-v1.19.35.zip' '802bfedf75c9ae55dbf8140941467dffb38750e802a2332dc3f6ad66fc436a18' `
         'mihomo-windows-amd64.exe' (Join-Path $root 'mihomo.exe')
     Expand-ReleaseExe 'sing-box-1.14.10-windows-amd64.zip' 'd7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77' `

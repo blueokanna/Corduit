@@ -111,6 +111,7 @@ pub(crate) mod salts;
 pub(crate) mod shadowsocks;
 #[cfg(feature = "std")]
 pub(crate) mod snell;
+pub mod uot;
 
 #[cfg(all(feature = "std", feature = "quic"))]
 pub mod quic;

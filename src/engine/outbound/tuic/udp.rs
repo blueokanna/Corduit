@@ -1,10 +1,9 @@
 use super::{
     ClientConnection, Error, MAX_TUIC_DATAGRAM, Packet, QuicRecvStream, QuicSendStream, Result,
     TUIC_CMD_DISSOCIATE, TUIC_CMD_PACKET, TargetAddr, TuicConnection, UdpRelay, UdpRelayMode, V4,
-    V5, build_udp_message, encode_address_bytes, parse_address, parse_udp_packet, remaining,
-    validate_udp,
+    V5, build_udp_message, encode_address_bytes, parse_address, parse_udp_packet, validate_udp,
 };
-use crate::engine::outbound::quic_relay::Associations;
+use crate::engine::outbound::quic_relay::{Associations, remaining};
 use bytes::{Buf, BufMut};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};

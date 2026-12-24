@@ -13,11 +13,10 @@
 //! A DIRECT TCP tunnel can move to a shared worker after the handshake.
 //! Its listener permit remains held until the tunnel closes.
 //!
-//! `UDP ASSOCIATE` submits incoming datagrams to that pool and frames every
-//! reply back to the client, whether it arrives from the synchronous one-shot
-//! relay or later, from a session's reader thread. Only the client that owns
-//! the TCP control connection may use its relay socket (source-IP check), so
-//! the bound UDP port is never an open relay.
+//! Each `UDP ASSOCIATE` pins its client and owns a bounded work queue.
+//! In direct mode an idle queue can submit to an existing nonblocking IP
+//! mapping on the receive thread. Workers handle setup and policy routing.
+//! Each reply returns to the pinned endpoint while the control session lives.
 
 use crate::common::listener::{Accepted, ConnectionListener};
 use crate::engine::config::InboundConfig;
@@ -89,16 +88,14 @@ enum Socks5Addr {
 
 /// Serve one accepted SOCKS5 connection.
 ///
-/// `kind` labels the connection in the traffic tracker (`socks5` / `mixed`)
-/// and `listen_port` is the inbound's own port; both travel into the routing
-/// request so `in-name` / `in-type` / `in-port` rules see where the
-/// connection arrived.
+/// The configured listener tag and bound port remain available to routing
+/// rules for both SOCKS datagram transports and ordinary CONNECT requests.
 pub(crate) fn serve_connection(
     mut client: Accepted,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     auth: Arc<InboundAuth>,
-    kind: &'static str,
+    tag: &str,
     listen_port: u16,
 ) -> Result<()> {
     let stream = &mut client.stream;
@@ -116,8 +113,24 @@ pub(crate) fn serve_connection(
     };
     let (target_addr, target_port, command) = read_request(stream)?;
 
+    if command == SOCKS5_CMD_CONNECT
+        && let Some(header) = uot_header(&target_addr, target_port)
+    {
+        send_reply(stream, SOCKS5_REPLY_SUCCESS)?;
+        let session = super::session::Session {
+            label: "SOCKS5",
+            tag: tag.to_owned(),
+            port: listen_port,
+            user,
+            peer: client.peer,
+            router,
+            outbounds: outbound_manager,
+        };
+        return super::protocol::relay_socks_uot(client, session, header);
+    }
+
     let inbound = InboundContext {
-        name: Some(kind),
+        name: Some(tag),
         inbound_type: Some("SOCKS5"),
         user: user.as_deref(),
         port: Some(listen_port),
@@ -138,7 +151,7 @@ pub(crate) fn serve_connection(
             declared_udp_peer(&target_addr, target_port, client.peer.ip()),
             router,
             outbound_manager,
-            kind,
+            tag,
             listen_port,
             user,
         ),
@@ -263,13 +276,20 @@ fn read_request(stream: &mut TcpStream) -> Result<(Socks5Addr, u16, u8)> {
             return Err(Error::protocol("Unsupported SOCKS5 address type"));
         }
     };
-    if command == SOCKS5_CMD_CONNECT && port == 0 {
+    if command == SOCKS5_CMD_CONNECT && port == 0 && uot_header(&addr, port).is_none() {
         send_reply(stream, SOCKS5_REPLY_BAD_ADDRESS)?;
         return Err(Error::protocol(
             "SOCKS5 CONNECT requires a nonzero destination port",
         ));
     }
     Ok((addr, port, command))
+}
+
+fn uot_header(addr: &Socks5Addr, port: u16) -> Option<super::protocol::UotHeader> {
+    let Socks5Addr::Domain(host) = addr else {
+        return None;
+    };
+    super::protocol::UotHeader::for_host(host, port)
 }
 
 /// The two-byte big-endian port of a SOCKS5 request.
@@ -429,7 +449,7 @@ fn handle_udp_associate(
     declared_peer: Option<SocketAddr>,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
-    kind: &'static str,
+    tag: &str,
     listen_port: u16,
     user: Option<String>,
 ) -> Result<()> {
@@ -441,7 +461,7 @@ fn handle_udp_associate(
     // The identity the worker pool needs, in owned form: the relay outlives
     // this frame, and each job it submits carries a handle of its own.
     let inbound = UdpInboundIdentity {
-        name: kind,
+        name: Arc::from(tag),
         flow,
         owner: router.flow_identity(flow, Network::Udp),
         port: listen_port,
@@ -477,7 +497,7 @@ fn handle_udp_associate(
 /// user string must not be allocated again per datagram.
 #[derive(Clone)]
 struct UdpInboundIdentity {
-    name: &'static str,
+    name: Arc<str>,
     flow: Option<Flow>,
     owner: crate::engine::process::Identity,
     port: u16,
@@ -551,7 +571,7 @@ fn run_udp_relay(
     let tracker = outbound_manager.connection_tracker();
     // The association has one relay endpoint but may use a different exit per datagram.
     let tracked = tracker.track(TrackedConnection::new(
-        inbound.name.into(),
+        inbound.name.to_string(),
         String::new(),
         bound.ip().to_string(),
         bound.port(),
@@ -713,10 +733,7 @@ fn run_udp_relay(
                 inbound: inbound.clone(),
             })
         });
-        pool.submit(UdpRelayJob {
-            target,
-            payload: crate::common::datagram::Frame::copy_from(payload),
-        });
+        pool.submit(target, payload);
     }
     Ok(())
 }
@@ -802,10 +819,39 @@ impl UdpRelayPool {
         Self(Arc::new(association))
     }
 
-    fn submit(&self, job: UdpRelayJob) {
+    fn submit(&self, target: TargetAddr, payload: &[u8]) {
         if self.0.tracked.cancellation_token().is_cancelled() {
             return;
         }
+        // The association has one producer. Never overtake work already queued or in flight.
+        if matches!(target, TargetAddr::Ip(_))
+            && let Some(tag) = self.0.router.direct_mode_target()
+            && self
+                .0
+                .queue
+                .try_lock()
+                .is_some_and(|q| q.busy == 0 && q.pending.is_empty())
+            && let Some(proxy) = self.0.outbound_manager.get_proxy(&tag)
+        {
+            if self.0.tracked.cancellation_token().is_cancelled() {
+                return;
+            }
+            match proxy.try_udp_submit(&target, payload, &self.0.sink) {
+                Ok(true) => {
+                    self.0.tracked.add_upload(payload.len() as u64);
+                    return;
+                }
+                Err(e) => {
+                    tracing::debug!("UDP relay error via '{tag}': {e}");
+                    return;
+                }
+                Ok(false) => (),
+            }
+        }
+        let job = UdpRelayJob {
+            target,
+            payload: crate::common::datagram::Frame::copy_from(payload),
+        };
         if !self.0.queue.lock().enqueue(job) {
             self.0.ready.notify_one();
             return;
@@ -878,7 +924,7 @@ fn relay_udp_datagram(association: &UdpAssociation, job: UdpRelayJob) {
             process_path: association.inbound.owner.path.as_deref(),
             network: Network::Udp,
             inbound: InboundContext {
-                name: Some(association.inbound.name),
+                name: Some(&association.inbound.name),
                 inbound_type: Some(if flow.is_some() { "TUN" } else { "SOCKS5" }),
                 user: association.inbound.user.as_deref(),
                 port: Some(association.inbound.port),
@@ -1058,6 +1104,7 @@ impl Socks5Inbound {
         let router = Arc::clone(&self.router);
         let outbound_manager = Arc::clone(&self.outbound_manager);
         let auth = Arc::clone(&self.auth);
+        let tag = self.config.tag.clone();
         let listen_port = addr.port();
 
         let mut server = ConnectionListener::new(listener, addr, MAX_CONNECTIONS);
@@ -1072,7 +1119,7 @@ impl Socks5Inbound {
                     Arc::clone(&router),
                     Arc::clone(&outbound_manager),
                     Arc::clone(&auth),
-                    "socks5",
+                    &tag,
                     listen_port,
                 ) {
                     tracing::debug!("SOCKS5 connection error from {peer}: {e}");
@@ -1579,8 +1626,9 @@ rules:
         use crate::engine::proxy::ProxyManager;
         let config: Config = nextjson::from_str(
             r#"{
-            "outbounds":[{"type":"direct","tag":"DIRECT"}],
-            "rules":[{"type":"match","outbound":"DIRECT"}]
+            "general":{"mode":"direct"},
+            "outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"reject","tag":"deny"}],
+            "rules":[{"type":"match","outbound":"deny"}]
         }"#,
         )
         .unwrap();
@@ -1613,7 +1661,7 @@ rules:
                 manager,
                 stream,
                 UdpInboundIdentity {
-                    name: "test",
+                    name: "test".into(),
                     flow: None,
                     owner: Default::default(),
                     port: endpoint.port(),
@@ -1660,6 +1708,21 @@ rules:
         assert_eq!(connections.len(), 1);
         assert_eq!(connections[0].get_upload(), 8);
         assert_eq!(connections[0].get_download(), 8);
+
+        // The existing DIRECT mapping must not survive a mode change as a routing shortcut.
+        let router = proxy.router();
+        router.set_runtime_proxy_mode(crate::engine::routing::proxy_mode::RULE);
+        client
+            .send_to(&build_udp_reply(&target, b"deny"), endpoint)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while router.rule_hits()[0] == 0 {
+            assert!(Instant::now() < deadline, "UDP rule was never evaluated");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        router.set_runtime_proxy_mode(crate::engine::routing::proxy_mode::DIRECT);
+        round_trip();
+        assert_eq!(tracker.route_totals(), (12, 12, 0, 0));
         proxy.stop().unwrap();
         closed.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(tracker.active_count(), 0);

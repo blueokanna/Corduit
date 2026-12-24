@@ -42,6 +42,61 @@ fn icons_round_trip_as_metadata_and_invalid_sources_are_rejected() {
 }
 
 #[test]
+fn material_symbol_axes_round_trip_on_nodes_and_groups() {
+    let doc = "proxies: [{name: edge, type: socks5, server: edge.test, port: 1080, icon: {source: 'material:public', family: outlined}}]\n\
+               proxy-groups: [{name: pool, type: select, proxies: [edge], icon: {source: 'material:auto_awesome', family: sharp, fill: true, weight: 600, grade: -15, optical-size: 32}}]\n\
+               rules: ['MATCH,pool']";
+    let profile = Config::import_yaml(doc).unwrap();
+    let profile = Config::import_yaml(&profile.to_yaml().unwrap()).unwrap();
+    let profile = Config::import_binary(&profile.to_binary().unwrap()).unwrap();
+    let icon = |tag| {
+        profile
+            .config
+            .outbounds
+            .iter()
+            .find(|node| node.tag == tag)
+            .unwrap()
+    };
+    assert_eq!(icon("edge").icon(), Some("material:public"));
+    assert!(matches!(
+        icon("edge").icon_metadata(),
+        Some(IconMetadata::Material(MaterialIcon {
+            family: MaterialSymbolFamily::Outlined,
+            fill: false,
+            weight: 400,
+            grade: 0,
+            optical_size: 24,
+            ..
+        }))
+    ));
+    assert_eq!(
+        icon("pool").icon_metadata(),
+        Some(IconMetadata::Material(MaterialIcon {
+            name: "auto_awesome",
+            family: MaterialSymbolFamily::Sharp,
+            fill: true,
+            weight: 600,
+            grade: -15,
+            optical_size: 32,
+        }))
+    );
+    for (old, invalid) in [
+        ("weight: 600", "weight: 701"),
+        ("grade: -15", "grade: -26"),
+        ("optical-size: 32", "optical-size: 49"),
+        ("fill: true", "fill: 1"),
+        ("family: sharp", "family: bespoke"),
+        ("family: sharp", "unknown-field: true"),
+        ("material:auto_awesome", "https://icons.example/pool.svg"),
+    ] {
+        assert!(
+            Config::import_yaml(&doc.replace(old, invalid)).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn portable_nodes_cannot_select_local_identity_files_or_tailnet_services() {
     for (kind, field) in [
         ("ikev2", "privateKey"),
@@ -480,18 +535,49 @@ fn imports_clash_settings_nodes_and_rules_and_roundtrips_native_json() {
 fn geosite_overrides_are_explicit_recursive_and_restricted_to_domain_sets() {
     let raw = r#"{"rule-providers":{"local":{"type":"file","path":"domains.mrs","behavior":"domain"}},
         "geosite-providers":{"work":"local"},
+        "dns":{"fake-ip-filter":["geosite:work","geosite:cn","+.local.test"]},
         "rules":["NOT,((GEOSITE,work)),REJECT","GEOSITE,local,DIRECT","MATCH,REJECT"]}"#;
     let profile = Config::import_json(raw).unwrap();
     let rules = &profile.config.rules;
     assert_eq!(rules[0].rules[0]["type"].as_str(), Some("rule-set"));
     assert_eq!(rules[0].rules[0]["payload"].as_str(), Some("local"));
     assert_eq!(rules[1].rule_type, RuleType::Geosite);
-    Config::import_json(&nextjson::to_string(&profile).unwrap()).unwrap();
+    assert_eq!(
+        profile.config.dns.fake_ip_filter,
+        ["rule-set:local", "geosite:cn", "+.local.test"]
+    );
+    let native = Config::import_json(&nextjson::to_string(&profile).unwrap()).unwrap();
+    assert_eq!(
+        native.config.dns.fake_ip_filter,
+        profile.config.dns.fake_ip_filter
+    );
     for invalid in [
         raw.replace("\"work\":\"local\"", "\"work\":\"missing\""),
         raw.replace("\"domain\"", "\"ipcidr\""),
     ] {
         assert!(Config::import_json(&invalid).is_err());
+    }
+}
+
+#[test]
+fn fake_ip_filter_references_require_declared_domain_providers() {
+    let raw = r#"{"rule-providers":{"hosts":{"type":"file","path":"hosts.txt","format":"text","behavior":"domain"}},
+        "dns":{"fake-ip-filter":["rule-set:hosts"]},"rules":["MATCH,DIRECT"]}"#;
+    let mut profile = Config::import_json(raw).unwrap();
+    profile.rule_providers.clear();
+    assert!(
+        profile
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("dns.fake-ip-filter")
+    );
+    for invalid in [
+        raw.replace("\"domain\"", "\"ipcidr\""),
+        raw.replace("rule-set:hosts", "rule-set: "),
+        raw.replace("rule-set:hosts", "geosite: "),
+    ] {
+        assert!(Config::import_json(&invalid).is_err(), "{invalid}");
     }
 }
 
@@ -681,6 +767,60 @@ fn malformed_rules_cannot_turn_into_catchalls() {
         "NETWORK,bad,DIRECT",
     ] {
         assert!(parse_clash_rule(rule).is_err(), "{rule}");
+    }
+}
+
+#[cfg(feature = "shadowtls")]
+#[test]
+fn shadowtls_import_checks_every_handshake_candidate_and_verification_alias() {
+    let profile = |opts: &str| {
+        format!(
+            r#"{{"proxies":[{{"name":"edge","type":"shadowtls","server":"127.0.0.1","port":443,"version":3,"password":"private-value","sni":"a.example,b.example",{opts}}}],"rules":["MATCH,edge"]}}"#
+        )
+    };
+    for flag in [false, true] {
+        let raw = profile(&format!(
+            r#""skip-cert-verify":{flag},"alpn":"h2,http/1.1""#
+        ));
+        let imported = Config::import_json(&raw).unwrap();
+        let node = &imported.config.outbounds[0];
+        let parsed =
+            crate::engine::config::shadowtls_options::ShadowTlsOptions::parse(node).unwrap();
+        assert_eq!(parsed.settings.insecure, flag);
+        assert_eq!(parsed.settings.sni, ["a.example", "b.example"]);
+    }
+    let names = (0..256)
+        .map(|i| format!("s{i}.example"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let protocols = vec!["x".repeat(255); 64].join(",");
+    let boundary =
+        profile(&format!(r#""alpn":"{protocols}""#)).replace("a.example,b.example", &names);
+    let imported = Config::import_json(&boundary).unwrap();
+    let parsed = crate::engine::config::shadowtls_options::ShadowTlsOptions::parse(
+        &imported.config.outbounds[0],
+    )
+    .unwrap();
+    assert!(!parsed.settings.insecure);
+    assert_eq!(parsed.settings.sni.last().unwrap(), "s255.example");
+    assert_eq!(parsed.settings.alpn.len(), 64);
+    for raw in [
+        boundary.replace("s255.example", "s255.example;s256.example"),
+        boundary.replace(&protocols, &format!("{protocols},h2")),
+        profile(r#""server-name":"extra.example""#),
+        profile(r#""tls-host":"extra.example""#),
+        profile(r#""insecure":true,"skip-cert-verify":false"#),
+        profile(r#""insecure":"true""#),
+        profile(r#""alpn":"h2,,http/1.1""#),
+        profile(&format!(r#""alpn":"{}""#, "x".repeat(256))),
+        profile(r#""insecure":false"#).replace("b.example", "bad name"),
+        profile(r#""insecure":false"#).replace("b.example", "b.example:443"),
+    ] {
+        let error = Config::import_json(&raw).unwrap_err().to_string();
+        assert!(
+            error.contains("proxies[0]") && !error.contains("private-value"),
+            "{error}"
+        );
     }
 }
 

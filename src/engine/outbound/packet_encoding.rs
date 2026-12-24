@@ -9,12 +9,7 @@ use crate::protocol::packetaddr;
 use std::io::{self, Read};
 use std::time::Instant;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Encoding {
-    Plain,
-    PacketAddr,
-    Xudp,
-}
+pub(super) use crate::engine::config::v2ray_options::PacketEncoding as Encoding;
 
 impl Encoding {
     pub(super) fn accepts_domain(self, require_ip_reply: bool) -> bool {
@@ -23,31 +18,6 @@ impl Encoding {
             Self::PacketAddr => false,
             Self::Xudp => true,
         }
-    }
-
-    pub(super) fn parse(
-        config: &crate::engine::config::OutboundConfig,
-        vision: bool,
-    ) -> Result<Self> {
-        for unsupported in ["packet_encoding", "xudp", "mux", "smux", "multiplex"] {
-            if config.options.contains_key(unsupported) {
-                return Err(Error::config(format!(
-                    "Unsupported option {unsupported}, use packet-encoding"
-                )));
-            }
-        }
-        let value = config.options.get("packet-encoding");
-        let encoding = match value.map(|v| v.as_str()) {
-            None if vision => Self::Xudp,
-            None | Some(Some("" | "none" | "plain")) => Self::Plain,
-            Some(Some("packetaddr")) => Self::PacketAddr,
-            Some(Some("xudp")) => Self::Xudp,
-            _ => return Err(Error::config("Unsupported UDP packet-encoding")),
-        };
-        if vision && encoding != Self::Xudp {
-            return Err(Error::config("VLESS Vision requires XUDP for UDP"));
-        }
-        Ok(encoding)
     }
 
     pub(super) fn destination(self, target: &TargetAddr) -> std::borrow::Cow<'_, TargetAddr> {

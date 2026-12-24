@@ -1,8 +1,7 @@
 use super::{padding::Scheme, session::Session};
 use crate::common::stream::handshake::left;
 use crate::common::{exec, timer};
-use crate::engine::config::OutboundConfig;
-use crate::engine::error::{Error, Result};
+use crate::engine::config::anytls_options::{IdlePolicy, MAX_IDLE};
 use courierust::courierust_net::outbound::generation;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};
@@ -12,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
-const MAX_IDLE: usize = 32;
 // Only the immutable initial scheme is shared. Server updates replace the
 // owning pool's Arc without changing other pools or leases in flight.
 static DEFAULT_SCHEME: LazyLock<Arc<Scheme>> = LazyLock::new(|| Arc::new(Scheme::default()));
@@ -73,15 +71,8 @@ impl Drop for Registration {
 }
 
 impl Pool {
-    pub(super) fn new(config: &OutboundConfig) -> Result<Arc<Self>> {
-        let number = |name: &str, default, min, max| {
-            config.options.get(name).map_or(Ok(default), |v| {
-                v.as_u64()
-                    .filter(|n| (min..=max).contains(n))
-                    .ok_or_else(|| Error::config(format!("AnyTLS {name} must be in {min}..={max}")))
-            })
-        };
-        Ok(Arc::new(Self {
+    pub(super) fn new(policy: IdlePolicy) -> Arc<Self> {
+        Arc::new(Self {
             scheme: RwLock::new(Arc::clone(&DEFAULT_SCHEME)),
             state: Mutex::new(State {
                 next: 0,
@@ -92,10 +83,10 @@ impl Pool {
                 checking: false,
             }),
             sockets: Mutex::new(HashMap::new()),
-            interval: Duration::from_secs(number("idle-session-check-interval", 30, 1, 86400)?),
-            timeout: Duration::from_secs(number("idle-session-timeout", 60, 1, 86400)?),
-            retain: number("min-idle-session", 0, 0, MAX_IDLE as u64)? as usize,
-        }))
+            interval: policy.interval,
+            timeout: policy.timeout,
+            retain: policy.retain,
+        })
     }
 
     // Capture before checkout or DNS. One flag shared by all leases also

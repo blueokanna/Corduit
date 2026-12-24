@@ -12,7 +12,7 @@ Manual selectors follow the user's choice. Automatic groups filter for UDP befor
 
 | Outbound | Datagram transport and deployment constraints |
 | --- | --- |
-| SOCKS5 | RFC 1928 UDP ASSOCIATE. Keep the TCP control connection open. The relay must use the control peer's address. Fragmented envelopes are discarded. |
+| SOCKS5 | Defaults to RFC 1928 UDP ASSOCIATE. Keep the TCP control connection open. The relay must use the control peer's address. Fragmented envelopes are discarded. A server that supports UoT can carry UDP through an authenticated SOCKS5 CONNECT. |
 | Shadowsocks 2017 and 2022 | Native UDP by default. A TCP plugin needs a compatible UDP-over-TCP (UoT) peer. See [2022 keys](#shadowsocks-2022) for the required format. |
 | ShadowsocksR | Native UDP with a fresh IV per datagram. `auth_aes128_md5` and `auth_aes128_sha1` authenticate datagrams. `origin` and `auth_sha1_v4` lack UDP authentication. TCP obfuscation does not protect UDP. |
 | Snell | Versions 3, 4 and 5 carry UDP records over TCP. The default version is 4. Version 3 rejects a nonempty `client-id`. Connection reuse is unavailable. |
@@ -24,12 +24,14 @@ Manual selectors follow the user's choice. Automatic groups filter for UDP befor
 | Mieru | v3 with `username` and `password`. The outer transport is TCP for both TCP streams and UDP associations. |
 | GOST Relay | `gost-relay` speaks Relay v1. Each UDP stream has one destination. Use `tls: true` to protect credentials. With `nodelay: true` the dial waits for peer status. The default permits status to arrive with the first reply, after the client may have written data. |
 | TUIC | Enable `tuic`. Use `version: 4` and `token`, or `version: 5` and `uuid` plus `password`. The credentials select the version when omitted. `udp-relay-mode` accepts `native` for datagrams or `quic` for streams. NewReno only, no 0-RTT. |
-| Hysteria | Enable `hysteria` for v1 TCP and UDP. Both bandwidth values are positive integer Mbps. No FakeTCP or WeChat transport. Hysteria2 uses `hysteria2` and requires both QUIC DATAGRAM and server permission. Both versions support multiple replies and fragment reassembly. |
+| Hysteria | Enable `hysteria` for v1 TCP and UDP. Specify bandwidth in positive integer Mbps. FakeTCP and WeChat transports are unsupported. Both versions support multiple replies and fragment reassembly. |
+| Hysteria2 | Enable `hysteria2`. A connection becomes available to TCP and UDP only after the HTTP/3 authentication response returns status 233. UDP also requires QUIC DATAGRAM and `Hysteria-UDP: true` in the final response. |
+| ShadowTLS | TCP only. Enable `shadowtls` and use version 3. Set one of `sni`, `server-name` or `tls-host` to a list of up to 256 hostnames separated by commas or semicolons. Each name must omit the port. `alpn` accepts a comma-separated string. Certificate verification is on by default. |
 | ShadowQUIC | Enable `quic`. Requires `username`, `password` and a DNS server name in `sni` or `server-name`. Uses JLS v3, QUIC v1, `h3` and 1-RTT. UDP uses RFC 9221 datagrams with up to 1,150 payload bytes. |
 | SSH | TCP `direct-tcpip` only. Pin an Ed25519 host key with `host-key` as an OpenSSH public key or `SHA256:` fingerprint. Supply `username` and either `password` or an inline, unencrypted OpenSSH Ed25519 `private-key`. Requires Curve25519, Ed25519 and AES-128-GCM. |
 | OpenVPN | Enable `ip-tunnel`. IPv4 TUN, key method 2, AES-GCM and `P_DATA_V2` over `proto: tcp` or `udp`. The client verifies the server certificate. Supply a username/password pair, `client-cert` and `client-key`, or both pairs. `ca-cert` replaces system roots. See [control channel settings](#openvpn-control-channel). |
 
-For Shadowsocks and Naive, add `udp-over-tcp: true` and choose `udp-over-tcp-version: 1` or `2` on the node. Version 2 defaults to connected mode. For a domain destination from Snell, XUDP, Trojan or addressed UoT, Corduit selects unconnected v2 so each reply can carry its source. Version 1 always carries per-packet addresses. Packet loss on an ordered stream can delay later datagrams. `udp: false` disables UDP on nodes that expose that switch.
+Set `udp-over-tcp: true` on SOCKS5, Shadowsocks or Naive nodes to enable UoT. The default wire version is 2. Set `udp-over-tcp-version: 1` for a peer that requires v1. Version 2 defaults to connected mode. For a domain destination from Snell, XUDP, Trojan or addressed UoT, Corduit selects unconnected v2 so each reply can carry its source. Version 1 always carries per-packet addresses. Packet loss on an ordered stream can delay later datagrams. `udp: false` disables UDP on nodes that expose that switch.
 
 Each Shadowsocks 2017 outbound instance shares a 32,768-entry salt window across TCP, native UDP and UoT. Local salts are recorded before transmission. Peer salts enter the window after authentication. Replays do not extend their lifetime. Replacing an outbound starts a fresh window. The window is separate from listener state.
 
@@ -38,6 +40,8 @@ For single-destination relays that report a UDP source, Corduit checks the port 
 Ordinary `UdpReplySink` callbacks receive the original target. XUDP, Trojan and addressed UoT listeners prefer a reported IP and can fall back to a name. Snell requires a numeric source. For a Snell domain request, automatic groups exclude plain VMess and VLESS, GOST Relay, CONNECT-UDP and ShadowQUIC before dispatch. PacketAddr requires an IP destination regardless of the listener. An incompatible manual selection fails without switching members. If an addressed peer returns only a name or omits the source, Snell drops the reply.
 
 For a custom outbound, implement `udp_submit` and opt in with `accepts_udp_domain(true)` only if replies can carry a verified IP. The default adapter treats an empty return vector as no reply. Session implementations can deliver zero-length datagrams directly. Smart keeps separate UDP selections for the same domain with and without a numeric reply requirement.
+
+The optional [`try_udp_submit`](../src/engine/outbound.rs) method may reuse an existing mapping without resolving a host, dialing or waiting for socket readiness. The default `Ok(false)` guarantees that no datagram was submitted, so a worker may call `udp_submit`. Both `Ok(true)` and `Err` end the attempt. A successful submission gives no guarantee of remote delivery.
 
 Snell v4 and v5 TCP clients can send application data before the first response. A server may combine the tunnel status with its first downstream bytes. Corduit validates the status on the first read, discards any diagnostic text and closes a refused stream without replay. For UDP, v4 and v5 wait for acceptance before sending the first datagram.
 
@@ -90,6 +94,10 @@ A `snell` listener accepts native TCP records with one `psk`. Set `version` to 3
 Each Snell UDP record carries one destination and is routed independently. The 16,383-byte record limit includes the address and framing. Replies require an IP address and port, leaving up to 16,376 payload bytes for IPv4 or 16,364 for IPv6. For domain targets, choose an outbound that reports the resolved IP. Corduit drops unencodable replies without performing a second DNS lookup. Set `udp: false` to refuse UDP associations. Snell listeners with the same PSK share a 32,768-salt replay window within one engine across reloads. Shadowsocks has a separate window.
 
 SOCKS5 and mixed listeners bind a UDP relay to each control session. A nonzero declared source port is enforced even with a wildcard IP. For an unknown port, the first valid datagram from the control peer fixes the endpoint. The queue retains at most 256 frames and 512 KiB of payload buffers per association. A full queue drops packets. Closing the control channel cancels delivery.
+
+On Windows and Unix, a listener in direct mode can send to an existing IP mapping on the receive thread when no work is queued or in flight. The mapping must match the client, destination and current network generation. Setup, domain resolution and policy routing stay on workers. A nonblocking send that would block can be queued. An ambiguous send error ends the attempt to prevent duplicate delivery. Switching to rule mode restores per-packet rule evaluation even for an established mapping.
+
+The same listeners accept UoT v1 and v2 over SOCKS5 CONNECT, including the SOCKS side of a mixed port. They perform the configured SOCKS authentication before accepting UoT. Connected v2 selects the route from the handshake destination. Version 1 and unconnected v2 route each datagram by its own destination. Routing can match the configured listener tag, bound port and authenticated user.
 
 The `trojan`, `vless` and `gost-relay` listeners require TLS. Set `listen`, `port`, `tag`, `cert-file` and `key-file` in the local profile. Trojan requires a `password`, VLESS a `uuid` and GOST Relay a `username` and `password`. Alternatively, supply 1–256 `users` with unique names and credentials. Each entry uses `name` and either `uuid` or `password`. For GOST Relay, `name` is the login. Set `udp: false` to accept TCP only.
 
@@ -145,7 +153,7 @@ Smart scores successful TCP setup and the delay between the initial TLS ClientHe
 
 | Position | Supported transports |
 | --- | --- |
-| Any hop | SOCKS5, SOCKS4a, plain HTTP CONNECT, Snell v3–v5, ShadowsocksR and plugin-free Shadowsocks 2017 or 2022 |
-| Entry only | HTTPS proxies, NaiveProxy, AnyTLS, GOST Relay, Mieru, SSH, VMess, VLESS, Trojan, ShadowQUIC, TUIC, Hysteria v1/v2, WireGuard, OpenVPN, SSTP, IKEv2 and CONNECT-IP |
+| Any hop | SOCKS5, SOCKS4a, plain HTTP CONNECT, GOST Relay without TLS, Mieru, Snell v3–v5, ShadowsocksR and plugin-free Shadowsocks 2017 or 2022 |
+| Entry only | HTTPS proxies, NaiveProxy, AnyTLS, GOST Relay over TLS, SSH, VMess, VLESS, Trojan, ShadowQUIC, TUIC, Hysteria v1/v2, WireGuard, OpenVPN, SSTP, IKEv2 and CONNECT-IP |
 
 SSH requires an ASCII host at hop two. IP tunnels require a compatible unicast address. OpenVPN and SSTP require an IPv4 literal and a nonzero port. Corduit rejects a hostname at that position before opening the VPN, so the second hop never reaches the local DNS resolver.

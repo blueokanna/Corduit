@@ -7,6 +7,24 @@ const BPF_PROG_LOAD: u32 = 5;
 const BPF_LINK_CREATE: u32 = 28;
 const BPF_PROG_TYPE_CGROUP_SOCK: u32 = 9;
 const BPF_CGROUP_INET_SOCK_CREATE: u32 = 2;
+const CGROUP2_SUPER_MAGIC: libc::c_long = 0x6367_7270;
+
+fn validate_cgroup(cgroup: &File) -> io::Result<()> {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs writes a statfs on success. The descriptor stays open.
+    if unsafe { libc::fstatfs(cgroup.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The syscall succeeded and initialized stat.
+    let stat = unsafe { stat.assume_init() };
+    if stat.f_type != CGROUP2_SUPER_MAGIC as _ || !cgroup.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a cgroup v2 directory",
+        ));
+    }
+    Ok(())
+}
 
 /// One unpinned kernel BPF link. Dropping the handle or exiting closes the
 /// descriptor. No global detach, bpffs mount or persistent program is used.
@@ -23,18 +41,30 @@ impl SocketMarkLink {
     /// `bit` must have exactly one bit set. Up to 256 UID entries are accepted.
     /// The engine must keep its real UID for the lifetime of this link.
     pub fn attach(cgroup: &File, bit: u32, users: UidSelection<'_>) -> io::Result<Self> {
-        if !cgroup.metadata()?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a cgroup v2 directory",
-            ));
-        }
+        SocketMarkProgram::load(cgroup, bit, users)?.attach()
+    }
+}
+
+pub(super) struct SocketMarkProgram<'a> {
+    cgroup: &'a File,
+    program: OwnedFd,
+}
+
+impl<'a> SocketMarkProgram<'a> {
+    pub(super) fn load(cgroup: &'a File, bit: u32, users: UidSelection<'_>) -> io::Result<Self> {
+        validate_cgroup(cgroup)?;
         // SAFETY: getuid takes no arguments and cannot fail.
         let code = program(bit, users, unsafe { libc::getuid() })?;
-        let prog = load(&code)?;
+        Ok(Self {
+            cgroup,
+            program: load(&code)?,
+        })
+    }
+
+    pub(super) fn attach(self) -> io::Result<SocketMarkLink> {
         let attrs = [
-            prog.as_raw_fd() as u32,
-            cgroup.as_raw_fd() as u32,
+            self.program.as_raw_fd() as u32,
+            self.cgroup.as_raw_fd() as u32,
             BPF_CGROUP_INET_SOCK_CREATE,
             0,
         ];
@@ -48,7 +78,7 @@ impl SocketMarkLink {
                 size_of_val(&attrs),
             )
         };
-        Ok(Self { _link: owned(fd)? })
+        Ok(SocketMarkLink { _link: owned(fd)? })
     }
 }
 
@@ -73,4 +103,12 @@ fn load(code: &[Insn]) -> io::Result<OwnedFd> {
     // and the instruction count corresponds to the borrowed slice.
     let fd = unsafe { libc::syscall(libc::SYS_bpf, BPF_PROG_LOAD, attr.as_ptr(), attr.len()) };
     owned(fd)
+}
+
+#[test]
+fn rejects_a_directory_outside_cgroup_v2_before_loading() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = File::open(temp.path()).unwrap();
+    let error = SocketMarkLink::attach(&directory, 1 << 24, UidSelection::Except(&[])).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }

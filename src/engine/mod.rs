@@ -83,6 +83,7 @@ pub mod routing;
 pub mod rule_provider;
 pub mod ruleset;
 pub mod script;
+mod ssh_wire;
 mod target;
 pub mod tls;
 pub mod traffic_stats;

@@ -21,6 +21,7 @@ flowchart TD
     N --> D
     N --> T["tun_config · Fake-IP 与拦截规则"]
     E --> T
+    RT --> T
     E --> G["geodata · 地址与域名分类"]
     D --> G
     G --> I["rule_index · 二进制索引"]
@@ -39,7 +40,7 @@ flowchart TD
 
 [流量和连接接口](../src/runtime/traffic.rs)从默认引擎的连接表生成 Rust 和 RPC 视图。订阅事件读取累计字节数，不重置轮询接口的速率计算窗口。TUN 经入站转发的连接只统计一次。每个 WebSocket 连接分别保存订阅主题、下次发送时间和日志游标。
 
-运行 `cargo test --locked --no-default-features --test module_layers` 可检查顶层模块依赖。测试解析 Rust 源文件中的导入、重导出、限定路径和条件编译分支，并用违规样例验证诊断。它不会展开过程宏，也不能代替各目标平台的编译和设备测试。
+运行 `cargo test --locked --no-default-features --test module_layers` 可检查顶层模块依赖。`engine::config` 的生产代码禁止引用 `inbound`、`outbound`、`routing` 和 `script`。测试扫描 Rust 源文件的导入、重导出、限定路径和条件编译分支，不展开过程宏。各平台的编译和设备测试仍需单独执行。
 
 ## 配置与解析器
 
@@ -47,13 +48,21 @@ flowchart TD
 
 [订阅声明](../src/engine/config/subscriptions.rs)定义来源、刷新间隔、健康检查和规则格式。离线导入和运行时管理器读取相同的声明。预加载使用待安装配置的解析策略，不读写运行中的 DNS 快照。
 
-HTTP CONNECT、SOCKS4/4a 和 SOCKS5 共用[类型化选项解析器](../src/engine/config/proxy_options.rs)。导入时只检查配置，建立出站时才分配 TLS 连接器和 UDP 会话表。[策略组配置](../src/engine/config/group_options.rs)负责检查 Smart 探测地址和静态链成员。部分协议仍复用出站构造器校验凭据。
+[节点字段规则](../src/engine/config/node_fields.rs)检查字段类型、别名冲突和嵌套选项，错误保留原始配置路径。[配置校验器](../src/engine/config/validator.rs)按协议调用与运行时共用的参数解析器。离线校验不创建出站、UDP 会话表或连接池。本地 VPN 配置仍可能读取证书和私钥文件。订阅导入在解析凭据之前拒绝本地文件引用。
+
+[VLESS、VMess 和 Trojan](../src/engine/config/v2ray_options.rs) 共用[传输参数解析](../src/engine/config/transport.rs)，包括 WebSocket、gRPC、XHTTP 和 ALPN 约束。[AnyTLS](../src/engine/config/anytls_options.rs) 在导入时检查空闲会话策略，运行时才创建池。[策略组配置](../src/engine/config/group_options.rs)定义嵌套深度上限、探测地址和成员约束。[静态链校验](../src/engine/config/chain_options.rs)逐跳检查协议与目标地址的兼容性。
 
 [引擎解析器](../src/dns/engine_resolver.rs) 在离线阶段编译 RecurseX 分域策略。拨号时先检查 IP 字面量，再按 DNS 标签匹配静态 hosts 和 `localhost` 子树。只有需要访问上游时才初始化解析器。不可达的分域组保留原有编号，避免请求落入其他组。
 
 [上游选择](../src/dns/address.rs) 由地址解析和 TUN 原生查询共用。一次双栈查询只选择一次分域策略，A 和 AAAA 共用同一组解析器。地址过滤和按国家或地区重试分别处理两族的应答。引擎与客户端监听器各自维护 RecurseX 缓存，SolidTCP 单独管理可反查的 Fake-IP 租约。
 
 启用持久化后，解析计划根据转发组、分域规则、静态映射、TTL 和信任锚生成缓存命名空间。重载时，旧解析器完成最后一次保存后，替换它的解析器才能恢复快照。独立实例之间不共用发布锁。独立监听器在 UDP 与 TCP 均绑定成功后启动维护线程，停止时等待服务循环退出，再关闭解析器并回收线程。
+
+### DNS 上游规则集选择的设计约束
+
+RecurseX 0.2.7 的监听器直接调用解析器，分域表只接收固定域名模式。按规则集选择上游需要解析器在读取缓存和合并请求之前调用动态选择器。拨号、独立 DNS 监听和 TUN 查询应使用同一选择逻辑。每次查询只读取一次规则快照，并复用规则提供器和 GeoSite 索引。
+
+缓存和合并请求按解析角色及选定的上游组区分。规则更新后，如果域名移入另一个组，查询应使用新组的缓存。一个解析器继续共享现有缓存容量，组数增加时无需为每组分配一份缓存。UDP 截断、TCP 重试、DNSSEC 和访问控制由现有解析路径负责。显式匹配的组不可用时，应返回查询失败。
 
 [桌面路由](../src/netstack/route/desktop.rs) 先选择可用物理出口，再绑定出站套接字，最后安装排除路由与接管路由。每条变更在成功后记入日志。启动失败和正常关闭共用逆序撤销逻辑。Apple 扩展通过 [Packet Tunnel Provider](Apple-Packet-Tunnel.md) 管理系统网络设置，内核以会话 ID 隔离不同代次的报文队列。
 
@@ -63,7 +72,11 @@ HTTP CONNECT、SOCKS4/4a 和 SOCKS5 共用[类型化选项解析器](../src/engi
 
 [SOCKS5 入口](../src/engine/inbound/socks5.rs)按控制连接维护 UDP 队列。调度器在同一把锁下核算待处理帧、缓冲容量和工作线程名额，路由、解析与网络 I/O 均在锁外执行。每条关联最多 24 个工作线程，额外线程空闲 10 秒后退出。控制连接关闭时取消关联、清空待处理帧并唤醒空闲线程。
 
-[结构化动作](Rules.md#结构化路由动作)和字符串规则共用有序路由表。导入时检查条件、目标与引用，生成新表失败时保留正在使用的表。[WebAssembly 条件](../src/engine/predicate.rs)读取当前连接的数值元数据。短整数条件使用固定栈，其他模块由[内核解释器](../src/engine/wasm_vm.rs)在独立实例中执行。[配置转换器](../src/engine/script.rs)只在宿主主动调用时运行，输出经过完整导入校验。
+在直连模式下，接收线程逐包查询当前出口。若关联空闲且目标是 IP，入口可借用接收缓冲区调用 [OutboundProxy](../src/engine/outbound.rs) 的 `try_udp_submit`。仅 `Ok(false)` 表示尚未发送，可复制到队列交给工作线程。成功时由[计量层](../src/engine/outbound/metered.rs)记账，错误时结束本次提交。入口无需访问具体协议的会话表。
+
+原生配置校验、严格导入和路由表构建共用[规则编译器](../src/engine/config/rule_compiler.rs)。严格导入保留条件所在的字段路径。主表、命名子表及嵌套逻辑条件共享 WebAssembly 模块数量和字节预算。运行时路由器为[结构化动作](Rules.md#结构化路由动作)和字符串规则建立有序索引，生成新表失败时保留正在使用的表。
+
+[WebAssembly 条件](../src/engine/predicate.rs)通过[路由输入适配器](../src/engine/routing/wasm_input.rs)读取连接的数值元数据。短整数条件使用固定栈，其他模块由[内核解释器](../src/engine/wasm_vm.rs)在独立实例中执行。[配置转换器](../src/engine/script.rs)只在宿主主动调用时运行，输出经过完整导入校验。
 
 [Geo 数据库](../src/geodata/geoip.rs)由路由器按需初始化。非空规则表若只含 `MATCH`、域名、CIDR 或本地 `GEOIP,LAN`、`GEOIP,PRIVATE` 等条件，路由器会跳过默认数据库的文件读取和索引构建。空规则表仍为 CN 自动直连准备数据库。启动和重载会递归检查逻辑规则中的外部 `GEOIP`、`GEOSITE` 引用，缺少资源时拒绝激活新表。宿主显式安装和 DNS 应答过滤有各自的加载路径。
 
@@ -89,6 +102,10 @@ DIRECT、SOCKS5、Shadowsocks 和 ShadowsocksR 共用[数据报收发](../src/co
 
 [XUDP 入站](../src/engine/inbound/protocol/udp.rs)为每个会话号创建独立的回包接收端。提交任务和已排队的回复只持有会话有效期的弱引用。收到 `END` 后，即使某次阻塞发送尚未返回，原来的回复也无法进入复用该会话号的新映射。
 
+TUIC、Hysteria v1/v2 和 ShadowQUIC 使用同一套[会话缓存逻辑](../src/engine/outbound/quic_session.rs)，每个出站独立保存连接。并发请求等待同一次建连，各自遵守原有截止时间。DNS 查询和握手期间不持有缓存锁。断开出站会唤醒等待者并使本次建连失效。旧握手即使稍后成功，返回的连接也会关闭，无法覆盖新会话。
+
+[Hysteria2](../src/engine/outbound/hysteria2.rs) 收到 HTTP/3 最终响应 233 后才缓存连接。控制流随连接保留，后续 TCP 流无需重新认证。UDP 还需服务端明确许可，并协商 QUIC DATAGRAM。TUIC 的认证命令没有独立应答，发送成功只能说明本地已提交认证数据。
+
 TUIC 和两个版本的 Hysteria 共用[QUIC 关联表](../src/engine/outbound/quic_relay/associations.rs)。每条连接最多一个 UDP 读取线程，同时处理单次交换和持续回包。最后一个关联结束后线程退出，已释放的会话号隔离 30 秒。
 
 [Smart 计时](../src/engine/outbound/group/smart/timing.rs)分别记录成功拨号与 TLS 首响应延迟。每次写入前核对代理实例和网络代次，锁繁忙时跳过采样。慢站点和地址族故障记录按需分配，每张表最多 2,048 项。两个不同主机在 60 秒内的慢样本才会影响其他目的地。任一样本被淘汰后，这项跨站惩罚随之失效。
@@ -97,7 +114,7 @@ TUIC 和两个版本的 Hysteria 共用[QUIC 关联表](../src/engine/outbound/q
 
 [静态代理链](../src/engine/outbound/group/chain.rs)是策略组的私有模块。它在一次注册表读取中取得全链节点的共享引用。释放读锁后仅拨号首跳，后续握手沿同一条流依次建立。HTTP CONNECT 响应后已经到达的字节交给下一跳或最终接收方。
 
-首跳实现 TCP 层的 `RelayEntry`，单跳拨号和多跳协商共用协议握手。[公共流模块](../src/common/stream/handshake.rs)用 `Handshake` 和 `BoundedSocket` 在每次底层读写前计算剩余时间，`cancel_handshake` 负责中断等待。具体协议直接使用这些工具和[借用地址编码](../src/protocol/address.rs)，不需要调用策略组调度器。
+[TCP 握手接口](../src/engine/outbound/tcp.rs)区分三种连接方式。`RelayEntry` 自行建立首跳，`SocketHandshake` 接收首跳的原始 TCP 套接字，`StreamHandshake` 可在已有流上继续协商。调度器只允许第三种接口出现在后续跳位。Mieru 和明文 GOST Relay 可以复用已有流，启用 TLS 的 GOST Relay 仅能作为首跳。所有握手共享同一截止时间。[公共流模块](../src/common/stream/handshake.rs)负责计算剩余时间和中断阻塞读写。
 
 [NaiveProxy](../src/engine/outbound/naive.rs) 与 [MASQUE](../src/engine/outbound/masque.rs) 共用 HTTP/2 帧处理、流控和关闭逻辑。NaiveProxy 使用普通 CONNECT 承载 TCP。MASQUE 的扩展 CONNECT 需先确认对端 SETTINGS，数据由 Capsule 边界分隔。MASQUE 也可由 TLS 协商 HTTP/1.1，再执行 Upgrade。
 

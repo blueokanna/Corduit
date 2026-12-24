@@ -84,7 +84,7 @@ In rule mode the first matching rule wins. The first line permits TCP to `exampl
 
 `src` and `no-resolve` may appear together in either order. The source address requires no DNS lookup. Repeating a modifier fails import. For SRS, MRS and sing-box source JSON, `ipcidr` accepts only destination address ranges and `domain` accepts only domain tables. Auto-detection applies the same checks. Use `classical` for mixed conditions, inversion or logical groups. A rejected update leaves the active index and cache intact.
 
-`IP-SUFFIX` and `SRC-IP-SUFFIX` compare low-order address bits. `IP-ASN` and `SRC-IP-ASN` require a separate ASN database, selectable with `CORDUIT_ASN_DB`. `DOMAIN-WILDCARD`, `PROCESS-NAME-WILDCARD` and `PROCESS-PATH-WILDCARD` accept `*` and `?`.
+`IP-SUFFIX` and `SRC-IP-SUFFIX` compare low-order address bits. `IP-ASN` and `SRC-IP-ASN` require a separate ASN database, selectable with `CORDUIT_ASN_DB`. `DOMAIN-WILDCARD`, `PROCESS-NAME-WILDCARD` and `PROCESS-PATH-WILDCARD` accept `*` and `?` in route rules and in nested classical provider rules.
 
 `REMATCH-NAME` compares the current name, initially supplied by `RouteRequest.rematch_name`. A `rematch` target updates metadata and restarts matching before any connection opens.
 

@@ -34,7 +34,7 @@
 //! on the first lookup, and a failed attempt is retried on a slow timer instead
 //! of being re-attempted once per dial.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
@@ -61,6 +61,33 @@ use crate::dns::{DnsPersistence, DnssecTrustAnchor};
 #[path = "address.rs"]
 mod address;
 use address::RoutedQuery;
+
+/// One upstream group can serve multiple selectors. Check equivalent spellings
+/// before assigning precedence so the same domain cannot silently choose a
+/// different resolver according to its spelling or map iteration order.
+pub(crate) fn compile_nameserver_policy<'a>(
+    entries: impl Iterator<Item = (&'a str, usize)>,
+) -> Result<NameserverPolicy, &'static str> {
+    let mut rules = Vec::new();
+    let mut seen = HashSet::new();
+    for (key, group) in entries {
+        for selector in key.split(',').map(str::trim) {
+            if selector.contains(':') {
+                return Err("expected a domain pattern, not a DNS rule-set directive");
+            }
+            let pattern = DomainPattern::parse(selector).map_err(|_| "invalid domain selector")?;
+            if matches!(pattern, DomainPattern::Any) {
+                return Err("use nameservers for the default route");
+            }
+            if !seen.insert(pattern.to_string()) {
+                return Err("duplicate domain selector");
+            }
+            rules.push((selector.to_owned(), group));
+        }
+    }
+    rules.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    NameserverPolicy::new(&rules).map_err(|_| "invalid nameserver policy")
+}
 
 /// Per-resolution default. Bootstrap and a country-filter retry are separate calls.
 const QUERY_BUDGET_MS: u64 = 5_000;
@@ -464,14 +491,17 @@ impl EngineResolver {
             anchors: anchors.unwrap_or_default(),
         };
 
-        // Choose deterministic tie-breaks before RecurseX orders by specificity.
         let mut entries: Vec<_> = settings.policy.into_iter().collect();
         entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let mut policy = Vec::with_capacity(entries.len());
-        let mut rules = Vec::with_capacity(entries.len());
-        for (pattern, servers) in entries {
-            // RecurseX reserves groups 0 and 1 for default and fallback.
-            rules.push((pattern, 2 + policy.len()));
+        // RecurseX reserves groups 0 and 1 for default and fallback.
+        let routes = compile_nameserver_policy(
+            entries
+                .iter()
+                .enumerate()
+                .map(|(i, (key, _))| (key.as_str(), i + 2)),
+        );
+        for (_, servers) in entries {
             let mut group = parse_upstreams(&servers, "nameserver-policy");
             if group.len() != servers.len() || !valid_transport_group(&group) {
                 // Keep the policy slot so a malformed group cannot use a partial
@@ -497,7 +527,7 @@ impl EngineResolver {
                     .chain(policy.iter().flatten())
                     .any(Upstream::needs_bootstrap);
         }
-        let routes = NameserverPolicy::new(&rules).ok().filter(|_| valid);
+        let routes = routes.ok().filter(|_| valid);
         if routes.is_none() {
             warn!(
                 "Invalid DNS policy, validation or transport settings, disabling upstream queries"
@@ -2036,7 +2066,7 @@ mod tests {
     fn policy_group_ids_start_at_two_and_are_contiguous() {
         let engine = EngineResolver::from_settings(EngineDnsSettings {
             policy: [
-                ("a.test".into(), vec!["192.0.2.1".into()]),
+                ("a.test, +.private.test".into(), vec!["192.0.2.1".into()]),
                 ("b.test".into(), vec!["https://unresolved.test".into()]),
                 ("c.test".into(), vec!["[2001:db8::53]:5353".into()]),
             ]
@@ -2046,7 +2076,12 @@ mod tests {
         .unwrap();
         let groups = engine.plan.upstream_groups(None);
         let routes = engine.plan.routes.as_ref().unwrap();
-        for (name, id) in [("a.test", 2), ("b.test", 3), ("c.test", 4)] {
+        for (name, id) in [
+            ("a.test", 2),
+            ("sub.private.test", 2),
+            ("b.test", 3),
+            ("c.test", 4),
+        ] {
             assert_eq!(routes.route(&parse_name(name).unwrap()), Route::Group(id));
             assert!(engine.uses_policy(name));
         }

@@ -1,9 +1,8 @@
+use super::group_options::MAX_GROUP_DEPTH;
 use super::subscriptions::ProxyProviderConfig;
 use crate::engine::config::*;
 use crate::engine::error::{Error, Result};
 use std::collections::{HashMap, HashSet};
-
-pub(in crate::engine) const MAX_GROUP_DEPTH: usize = 32;
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -143,23 +142,17 @@ impl ConfigValidator {
                 &dns.proxy_server_nameserver_policy,
             ),
         ] {
-            let mut seen = std::collections::HashSet::new();
-            for (suffix, servers) in policy {
-                let key = suffix.trim().trim_end_matches('.').to_ascii_lowercase();
-                if key.is_empty() || !seen.insert(key) {
-                    return Err(Error::config(format!(
-                        "dns.{label} contains an empty or duplicate key"
-                    )));
-                }
-                recurse_x::routing::NameserverPolicy::new(&[(suffix.clone(), 2)]).map_err(
-                    |_| Error::config(format!("dns.{label} contains an invalid pattern")),
-                )?;
+            crate::dns::engine_resolver::compile_nameserver_policy(
+                policy.keys().map(|key| (key.as_str(), 2)),
+            )
+            .map_err(|reason| Error::config(format!("dns.{label}: {reason}")))?;
+            for (selectors, servers) in policy {
                 if servers.is_empty() {
                     return Err(Error::config(format!(
                         "dns.{label} contains an empty group"
                     )));
                 }
-                check_group(&format!("{label}['{suffix}']"), servers, true)?;
+                check_group(&format!("{label}['{selectors}']"), servers, true)?;
             }
         }
         if dns.dnssec && needs_bootstrap && !has_bootstrap {
@@ -200,8 +193,13 @@ impl ConfigValidator {
             .map_err(|error| Error::config(format!("dns.{error}")))?;
 
         for entry in &dns.fake_ip_filter {
-            recurse_x::pattern::DomainPattern::parse(entry)
-                .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?;
+            if crate::tun_config::FakeIpRule::parse(entry)
+                .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?
+                .is_none()
+            {
+                recurse_x::pattern::DomainPattern::parse(entry)
+                    .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?;
+            }
         }
 
         for network in &dns.fallback_filter.ipcidr {
@@ -245,6 +243,27 @@ impl ConfigValidator {
             ));
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn validate_fake_ip_providers(
+        dns: &DnsConfig,
+        providers: &std::collections::HashMap<&str, super::subscriptions::RuleProviderBehavior>,
+    ) -> Result<()> {
+        use super::subscriptions::RuleProviderBehavior;
+        use crate::tun_config::FakeIpRule;
+
+        for entry in &dns.fake_ip_filter {
+            let rule = FakeIpRule::parse(entry)
+                .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?;
+            if let Some(FakeIpRule::RuleSet(name)) = rule
+                && providers.get(name) != Some(&RuleProviderBehavior::Domain)
+            {
+                return Err(Error::config(format!(
+                    "dns.fake-ip-filter requires a declared domain provider for '{name}'"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -394,21 +413,80 @@ impl ConfigValidator {
     }
 
     pub(super) fn validate_protocol(config: &OutboundConfig) -> Result<()> {
-        use super::proxy_options::{HttpOptions, Socks4Options, Socks5Options};
+        use super::proxy_options::{
+            GostRelayOptions, HttpOptions, MieruOptions, Socks4Options, Socks5Options,
+        };
         match config.outbound_type {
             OutboundType::Direct | OutboundType::Reject => Ok(()),
             OutboundType::Rematch => config.rematch_targets().map(drop),
             OutboundType::Http => HttpOptions::parse(config).map(drop),
+            OutboundType::GostRelay => GostRelayOptions::parse(config).map(drop),
+            OutboundType::Mieru => MieruOptions::parse(config).map(drop),
+            OutboundType::Ssh => super::ssh_options::SshOptions::parse(config).map(drop),
+            OutboundType::Masque | OutboundType::ConnectIp => {
+                super::masque_options::MasqueOptions::parse(config).map(drop)
+            }
+            #[cfg(feature = "shadowtls")]
+            OutboundType::ShadowTls => {
+                super::shadowtls_options::ShadowTlsOptions::parse(config).map(drop)
+            }
+            OutboundType::Naive => super::proxy_options::NaiveOptions::parse(config).map(drop),
+            OutboundType::Vless => super::v2ray_options::VlessOptions::parse(config).map(drop),
+            OutboundType::Vmess => super::v2ray_options::VmessOptions::parse(config).map(drop),
+            OutboundType::Trojan => super::v2ray_options::TrojanOptions::parse(config).map(drop),
+            OutboundType::AnyTls => super::anytls_options::AnyTlsOptions::parse(config).map(drop),
             OutboundType::Socks4 => Socks4Options::parse(config).map(drop),
             OutboundType::Socks5 => Socks5Options::parse(config).map(drop),
             OutboundType::Snell => super::snell_options::SnellOptions::parse(config).map(drop),
+            OutboundType::ShadowsocksR => super::ssr_options::SsrOptions::parse(config).map(drop),
             OutboundType::Shadowsocks => {
                 super::shadowsocks_options::ShadowsocksOptions::parse(config).map(drop)
             }
-            // Some protocols still validate credentials in their constructors.
-            _ => tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
-                crate::engine::outbound::validate_leaf(config)
-            }),
+            #[cfg(feature = "quic")]
+            OutboundType::Tuic
+            | OutboundType::Hysteria
+            | OutboundType::Hysteria2
+            | OutboundType::ShadowQuic => super::quic_options::validate(config),
+            #[cfg(feature = "ip-tunnel")]
+            OutboundType::Wireguard
+            | OutboundType::Ikev2
+            | OutboundType::Sstp
+            | OutboundType::OpenVpn => super::vpn_options::validate(config),
+            #[cfg(any(feature = "tailscale", feature = "easytier"))]
+            OutboundType::Tailscale | OutboundType::Easytier => {
+                super::mesh_options::validate(config)
+            }
+            #[cfg(not(feature = "shadowtls"))]
+            OutboundType::ShadowTls => Err(disabled_protocol_error(&config.tag, "shadowtls")),
+            #[cfg(not(feature = "quic"))]
+            OutboundType::Tuic
+            | OutboundType::Hysteria
+            | OutboundType::Hysteria2
+            | OutboundType::ShadowQuic => Err(disabled_protocol_error(
+                &config.tag,
+                config.outbound_type.disabled_feature().unwrap_or("quic"),
+            )),
+            #[cfg(not(feature = "ip-tunnel"))]
+            OutboundType::Wireguard
+            | OutboundType::Ikev2
+            | OutboundType::Sstp
+            | OutboundType::OpenVpn => Err(disabled_protocol_error(
+                &config.tag,
+                config
+                    .outbound_type
+                    .disabled_feature()
+                    .unwrap_or("ip-tunnel"),
+            )),
+            #[cfg(not(any(feature = "tailscale", feature = "easytier")))]
+            OutboundType::Tailscale | OutboundType::Easytier => Err(disabled_protocol_error(
+                &config.tag,
+                config.outbound_type.as_str(),
+            )),
+            OutboundType::Selector
+            | OutboundType::Urltest
+            | OutboundType::Fallback
+            | OutboundType::Loadbalance
+            | OutboundType::Relay => Err(Error::config("Expected an individual outbound")),
         }
     }
 
@@ -438,56 +516,31 @@ impl ConfigValidator {
                 return Err(Error::config("Outbound tag cannot be empty"));
             }
 
-            if let Some(feature) = outbound.outbound_type.disabled_feature() {
-                return Err(disabled_protocol_error(&outbound.tag, feature));
+            if let Some((field, feature)) = outbound.missing_requirement() {
+                if field == "type" {
+                    return Err(disabled_protocol_error(&outbound.tag, feature));
+                }
+                return Err(Error::config(format!(
+                    "Outbound '{}' option '{field}' requires the `{feature}` cargo feature",
+                    outbound.tag
+                )));
             }
 
-            // Check for direct outbound
-            if outbound.outbound_type == OutboundType::Direct {
-                has_direct = true;
-            }
-
-            // Type-specific validation
             match outbound.outbound_type {
+                OutboundType::Direct => has_direct = true,
+                OutboundType::Reject => {}
                 OutboundType::Rematch => {
                     outbound.rematch_targets()?;
                 }
-                OutboundType::Direct | OutboundType::Reject => {
-                    // Direct and Reject don't need server/port
-                }
-                OutboundType::Socks5
-                | OutboundType::Socks4
-                | OutboundType::Http
-                | OutboundType::Shadowsocks
-                | OutboundType::ShadowsocksR
-                | OutboundType::Snell
-                | OutboundType::Vmess
-                | OutboundType::Vless
-                | OutboundType::Trojan
-                | OutboundType::Wireguard
-                | OutboundType::Tuic
-                | OutboundType::Hysteria
-                | OutboundType::Hysteria2
-                | OutboundType::ShadowTls
-                | OutboundType::Masque
-                | OutboundType::ConnectIp
-                | OutboundType::Ikev2
-                | OutboundType::Sstp
-                | OutboundType::Tailscale
-                | OutboundType::Easytier
-                | OutboundType::AnyTls
-                | OutboundType::Ssh
-                | OutboundType::Mieru
-                | OutboundType::OpenVpn
-                | OutboundType::ShadowQuic
-                | OutboundType::GostRelay
-                | OutboundType::Naive => {
-                    if !outbound.outbound_type.validates_own_endpoint() {
-                        Self::require_outbound_endpoint(outbound)?;
+                kind if kind.is_group() => {}
+                kind => {
+                    if !kind.validates_own_endpoint() {
+                        outbound.server_endpoint(&outbound.tag)?;
                     }
                     if matches!(
                         outbound.outbound_type,
                         OutboundType::Snell
+                            | OutboundType::Naive
                             | OutboundType::ShadowsocksR
                             | OutboundType::GostRelay
                             | OutboundType::AnyTls
@@ -496,7 +549,7 @@ impl ConfigValidator {
                             | OutboundType::OpenVpn
                             | OutboundType::ShadowQuic
                     ) {
-                        super::import::validate_node_options(outbound, &outbound.tag)?;
+                        super::validate_node_options(outbound, &outbound.tag)?;
                     }
                     Self::validate_protocol(outbound).map_err(|_| {
                         Error::config(format!(
@@ -505,14 +558,6 @@ impl ConfigValidator {
                             outbound.tag
                         ))
                     })?;
-                }
-                // Proxy group types don't need server/port
-                OutboundType::Selector
-                | OutboundType::Urltest
-                | OutboundType::Fallback
-                | OutboundType::Loadbalance
-                | OutboundType::Relay => {
-                    // Proxy groups reference other outbounds, no server needed
                 }
             }
         }
@@ -524,37 +569,6 @@ impl ConfigValidator {
             ));
         }
 
-        Ok(())
-    }
-
-    /// Validate that a server-based outbound has a non-empty server and a
-    /// valid port (1..=65535).
-    fn require_outbound_endpoint(outbound: &OutboundConfig) -> Result<()> {
-        let server = outbound
-            .server
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::config(format!(
-                    "Outbound '{}' requires a non-empty server address",
-                    outbound.tag
-                ))
-            })?;
-
-        let port = outbound.port.ok_or_else(|| {
-            Error::config(format!(
-                "Outbound '{}' requires a server port",
-                outbound.tag
-            ))
-        })?;
-        if port == 0 {
-            return Err(Error::config(format!(
-                "Outbound '{}' has invalid server port: must be between 1 and 65535",
-                outbound.tag
-            )));
-        }
-        let _ = server;
         Ok(())
     }
 
@@ -719,6 +733,46 @@ mod tests {
     }
 
     #[test]
+    fn individual_proxy_parsers_reject_unusable_endpoints() {
+        for kind in [
+            OutboundType::Socks4,
+            OutboundType::Socks5,
+            OutboundType::Http,
+        ] {
+            let mut node = OutboundConfig {
+                outbound_type: kind,
+                tag: "edge".into(),
+                server: Some("localhost".into()),
+                port: Some(0),
+                options: Default::default(),
+            };
+            let error = ConfigValidator::validate_protocol(&node).unwrap_err();
+            assert!(error.to_string().contains("edge.port"));
+            node.port = Some(1080);
+            for name in ["", "bad name", "user@host", "host/path", "bad\u{7f}host"] {
+                node.server = Some(name.into());
+                let error = ConfigValidator::validate_protocol(&node).unwrap_err();
+                assert!(error.to_string().contains("edge.server"));
+            }
+            node.server = Some("::1".into());
+            ConfigValidator::validate_protocol(&node).unwrap();
+        }
+    }
+
+    #[cfg(not(feature = "ip-tunnel"))]
+    #[test]
+    fn connect_ip_requires_tunnelling_even_with_valid_masque_parameters() {
+        let mut node: OutboundConfig = nextjson::from_str(
+            r#"{"type":"masque","tag":"edge","server":"proxy.example","port":443}"#,
+        )
+        .unwrap();
+        ConfigValidator::validate_protocol(&node).unwrap();
+        node.outbound_type = OutboundType::ConnectIp;
+        let error = ConfigValidator::validate_protocol(&node).unwrap_err();
+        assert!(error.to_string().contains("--features ip-tunnel"));
+    }
+
+    #[test]
     fn json_proxy_groups_reject_partial_or_malformed_lists() {
         for extra in [
             r#""outbounds":["DIRECT",false]"#,
@@ -817,7 +871,16 @@ mod tests {
 
     #[test]
     fn dns_policy_and_bootstrap_syntax_are_validated() {
-        for pattern in ["*", "bad..test", "+."] {
+        for pattern in [
+            "*",
+            "bad..test",
+            "+.",
+            "a.test,",
+            "a.test, A.TEST.",
+            "+.a.test, *.a.test",
+            "rule-set:private",
+            "geosite:cn",
+        ] {
             let mut dns = DnsConfig::default();
             dns.nameserver_policy
                 .insert(pattern.into(), vec!["127.0.0.1".into()]);

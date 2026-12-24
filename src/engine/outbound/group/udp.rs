@@ -4,7 +4,7 @@ use super::{
     DispatchGuard, Error, GroupOutbound, GroupStrategy, OutboundProxy, Result, Route, TargetAddr,
     relay_success,
 };
-use crate::engine::config::validator::MAX_GROUP_DEPTH;
+use crate::engine::config::group_options::MAX_GROUP_DEPTH;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;

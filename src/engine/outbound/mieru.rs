@@ -1,7 +1,7 @@
 //! One authenticated Mieru v3 session per TCP stream or UDP association.
 //! The opening payload is an RFC 1928 request, with no SOCKS method negotiation.
 
-use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink, tcp, transport};
+use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink, tcp};
 use crate::common::http_probe::HttpProbe;
 use crate::common::stream::handshake::{Handshake, cancel_handshake, left};
 use crate::common::stream::{BoxStream, SyncStream};
@@ -31,53 +31,32 @@ pub struct MieruOutbound {
 
 impl MieruOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        for key in config.options.keys() {
-            if !matches!(
-                key.as_str(),
-                "username" | "password" | "protocol" | "udp" | "icon"
-            ) {
-                return Err(Error::config(format!("Unsupported Mieru option '{key}'")));
-            }
-        }
-        if let Some(protocol) = config.options.get("protocol")
-            && !protocol
-                .as_str()
-                .is_some_and(|p| p.eq_ignore_ascii_case("tcp"))
-        {
-            return Err(Error::config("Mieru requires TCP transport"));
-        }
-        let required = |key: &str| {
-            config
-                .options
-                .get(key)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty() && !s.contains('\0'))
-                .ok_or_else(|| Error::config(format!("Invalid or missing Mieru {key}")))
-        };
-        let credentials = wire::Credentials::new(required("username")?, required("password")?);
-        let udp = transport::flag(&config, "udp", true)?.then(udp::Client::new);
-        let server = config
-            .server
-            .filter(|s| !s.is_empty() && !s.bytes().any(|b| b <= b' ' || b == 127))
-            .ok_or_else(|| Error::config("Invalid or missing Mieru server"))?;
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Invalid or missing Mieru port"))?;
+        let options = crate::engine::config::proxy_options::MieruOptions::parse(&config)?;
         Ok(Self {
+            server: options.server.to_owned(),
+            port: options.port,
+            credentials: wire::Credentials::new(options.username, options.password),
+            udp: options.udp.then(udp::Client::new),
             tag: config.tag,
-            server,
-            port,
-            credentials,
-            udp,
         })
     }
 
     fn open(&self, request: &[u8], end: Instant, cancel: &CancellationToken) -> Result<Tunnel> {
         tcp::check_cancelled(cancel)?;
-        let mut socket = socket::connect_host(&self.server, self.port, left(end)?)?;
+        let socket = socket::connect_host(&self.server, self.port, left(end)?)?;
         let _guard = cancel_handshake(&socket, cancel)?;
         tcp::check_cancelled(cancel)?;
+        let tunnel = self.establish(socket, request, end)?;
+        tcp::check_cancelled(cancel)?;
+        Ok(tunnel)
+    }
+
+    fn establish<S: SyncStream>(
+        &self,
+        mut socket: S,
+        request: &[u8],
+        end: Instant,
+    ) -> Result<Tunnel<S>> {
         let (sender, receiver) = wire::start(
             &mut Handshake {
                 io: &mut socket,
@@ -95,7 +74,6 @@ impl MieruOutbound {
         if !request.is_empty() {
             read_reply(&mut tunnel)?;
         }
-        tcp::check_cancelled(cancel)?;
         Ok(tunnel)
     }
 
@@ -105,9 +83,7 @@ impl MieruOutbound {
         end: Instant,
         cancel: &CancellationToken,
     ) -> Result<Tunnel> {
-        let mut request = vec![5, 1, 0];
-        append_target(&mut request, target)?;
-        self.open(&request, end, cancel)
+        self.open(&connect_request(target)?, end, cancel)
     }
 
     fn udp(&self) -> Result<&udp::Client> {
@@ -115,6 +91,12 @@ impl MieruOutbound {
             .as_ref()
             .ok_or_else(|| Error::config("Mieru UDP disabled"))
     }
+}
+
+fn connect_request(target: &TargetAddr) -> Result<Vec<u8>> {
+    let mut request = vec![5, 1, 0];
+    append_target(&mut request, target)?;
+    Ok(request)
 }
 
 fn append_target(output: &mut Vec<u8>, target: &TargetAddr) -> Result<()> {
@@ -153,17 +135,25 @@ impl super::RelayEntry for MieruOutbound {
         target: &TargetAddr,
         end: Instant,
     ) -> Result<BoxStream> {
-        let mut tunnel = self.connect_target(target, end, cancel)?;
-        tunnel.socket.set_read_timeout(None)?;
-        tunnel.socket.set_write_timeout(None)?;
-        tunnel.deadline = None;
-        Ok(Box::new(tunnel))
+        self.connect_target(target, end, cancel)?.into_stream()
+    }
+}
+
+impl super::StreamHandshake for MieruOutbound {
+    fn tunnel_over(
+        &self,
+        stream: BoxStream,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        self.establish(stream, &connect_request(target)?, end)?
+            .into_stream()
     }
 }
 
 impl OutboundProxy for MieruOutbound {
     fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
-        Some(super::TcpHop::Entry(self))
+        Some(super::TcpHop::Stream(self))
     }
 
     fn tag(&self) -> &str {
@@ -216,14 +206,23 @@ impl OutboundProxy for MieruOutbound {
     }
 }
 
-struct Tunnel {
-    socket: TcpStream,
+struct Tunnel<S = TcpStream> {
+    socket: S,
     sender: wire::Sender,
     receiver: wire::Receiver,
     deadline: Option<Instant>,
 }
 
-impl Read for Tunnel {
+impl<S: SyncStream + 'static> Tunnel<S> {
+    fn into_stream(mut self) -> Result<BoxStream> {
+        self.socket.set_read_timeout(None)?;
+        self.socket.set_write_timeout(None)?;
+        self.deadline = None;
+        Ok(Box::new(self))
+    }
+}
+
+impl<S: SyncStream> Read for Tunnel<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let result = match self.deadline {
             Some(end) => self.receiver.read(
@@ -249,7 +248,7 @@ impl Read for Tunnel {
     }
 }
 
-impl Write for Tunnel {
+impl<S: SyncStream> Write for Tunnel<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let result = match self.deadline {
             Some(end) => self.sender.write(
@@ -272,7 +271,7 @@ impl Write for Tunnel {
     }
 }
 
-impl SyncStream for Tunnel {
+impl<S: SyncStream> SyncStream for Tunnel<S> {
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.socket.shutdown(how)
     }
@@ -288,7 +287,7 @@ impl SyncStream for Tunnel {
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {
-        self.socket.peer_addr().ok()
+        self.socket.peer_addr()
     }
 
     fn enable_tcp_keepalive(&self) {

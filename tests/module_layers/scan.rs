@@ -186,7 +186,7 @@ impl Scan<'_> {
         if self.in_config
             && let Some(n) = self.engine_prefix(path)
             && let Some(target) = path.get(n)
-            && matches!(target.name(), "inbound" | "routing" | "script")
+            && matches!(target.name(), "inbound" | "outbound" | "routing" | "script")
         {
             self.graph.errors.push(format!(
                 "{}:{}: engine::config -> engine::{} (keep validation independent of runtime services)",

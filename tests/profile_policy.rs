@@ -85,7 +85,8 @@ fn minimal_policy_with_quic_and_endpoint_dns_passes_the_engine_importer() {
         .apply(
             r#"hosts: {a.example: 192.0.2.10, unused.example: 192.0.2.11}
 dns:
-  nameserver-policy: {'+.example': 'https://9.9.9.9/dns-query'}
+  nameserver-policy:
+    'ignored.test, +.example': ['https://9.9.9.9/dns-query#dns.quad9.net', 'https://8.8.8.8/dns-query#RULES']
 proxies:
   - {name: HK1, type: socks5, server: a.example, port: 1080}
   - {name: JP2, type: socks5, server: b.example, port: 1080}"#,
@@ -99,7 +100,7 @@ proxies:
     assert!(!cfg.dns.nameserver_policy.contains_key("b.example"));
     assert_eq!(
         cfg.dns.proxy_server_nameserver_policy["b.example"],
-        ["https://9.9.9.9/dns-query"]
+        ["https://9.9.9.9/dns-query#dns.quad9.net"]
     );
     assert!(
         !cfg.dns
@@ -249,6 +250,14 @@ rules: ['MATCH,DIRECT']"#;
         assert_eq!(profile.config.rules.last().unwrap().outbound, "漏网之鱼");
         assert!(!profile.config.general.allow_lan);
         assert!(profile.config.dns.nameserver_policy.contains_key("+.cn"));
+        assert_eq!(
+            profile.config.dns.fake_ip_filter,
+            [
+                "rule-set:geosite-private",
+                "rule-set:geosite-geolocation-cn",
+                "rule-set:geosite-googlefcm",
+            ]
+        );
     }
     assert_eq!(
         policy

@@ -23,6 +23,7 @@ use crate::common::http_probe::HttpProbe;
 use crate::common::stream::handshake::left;
 use crate::common::stream::{BoxStream, StreamHandle};
 use crate::engine::config::OutboundConfig;
+use crate::engine::config::ssh_options::{SshOptions, valid_host};
 use crate::engine::error::{Error, Result};
 use auth::Credential;
 use channel::Channel;
@@ -45,45 +46,18 @@ pub struct SshOutbound {
 
 impl SshOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .filter(|s| valid_host(s))
-            .ok_or_else(|| Error::config("Invalid SSH server"))?;
-        let port = config
-            .port
-            .filter(|&p| p != 0)
-            .ok_or_else(|| Error::config("Invalid SSH port"))?;
-        let option = |name: &str| {
-            config
-                .options
-                .get(name)
-                .map(|value| {
-                    value
-                        .as_str()
-                        .ok_or_else(|| Error::config(format!("SSH {name} must be a string")))
-                })
-                .transpose()
-        };
-        let username = option("username")?
-            .filter(|s| (1..=255).contains(&s.len()) && !s.contains('\0'))
-            .ok_or_else(|| Error::config("SSH username must be 1..=255 bytes without NUL"))?
-            .to_owned();
-        let pin = auth::parse_pin(
-            option("host-key")?.ok_or_else(|| Error::config("SSH host-key pin required"))?,
-        )?;
-        let credential = Credential::parse(option("password")?, option("private-key")?)?;
-        if config
-            .options
-            .get("udp")
-            .is_some_and(|v| v.as_bool() != Some(false))
-        {
-            return Err(Error::config("SSH direct-tcpip does not support UDP"));
-        }
-        Ok(Self {
-            tag: config.tag,
+        let SshOptions {
             server,
             port,
             username,
+            pin,
+            credential,
+        } = SshOptions::parse(&config)?;
+        Ok(Self {
+            server: server.to_owned(),
+            port,
+            username: username.to_owned(),
+            tag: config.tag,
             pin,
             credential,
         })
@@ -134,10 +108,6 @@ impl SshOutbound {
         left(end)?;
         Ok(Box::new(stream))
     }
-}
-
-fn valid_host(s: &str) -> bool {
-    (1..=255).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl super::RelayEntry for SshOutbound {

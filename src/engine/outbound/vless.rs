@@ -10,8 +10,9 @@ use super::transport::{self, Transport};
 use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
 use crate::common::stream::handshake::left;
-use crate::crypto::uuid::Uuid;
 use crate::engine::config::OutboundConfig;
+pub use crate::engine::config::v2ray_options::VlessFlow;
+use crate::engine::config::v2ray_options::VlessOptions;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
 #[cfg(test)]
@@ -28,38 +29,6 @@ pub enum VlessCommand {
     Tcp = 0x01,
     Udp = 0x02,
     Mux = 0x03,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VlessFlow {
-    None,
-    XtlsRprxVision,
-    XtlsRprxVisionUdp443,
-}
-
-impl VlessFlow {
-    pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "xtls-rprx-vision" | "vision" => VlessFlow::XtlsRprxVision,
-            "xtls-rprx-vision-udp443" => VlessFlow::XtlsRprxVisionUdp443,
-            _ => VlessFlow::None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            VlessFlow::None => "",
-            VlessFlow::XtlsRprxVision => "xtls-rprx-vision",
-            VlessFlow::XtlsRprxVisionUdp443 => "xtls-rprx-vision-udp443",
-        }
-    }
-
-    pub fn is_vision(&self) -> bool {
-        matches!(
-            self,
-            VlessFlow::XtlsRprxVision | VlessFlow::XtlsRprxVisionUdp443
-        )
-    }
 }
 
 #[cfg(test)]
@@ -86,108 +55,19 @@ pub struct VlessOutbound {
 
 impl VlessOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
-        let server = transport::server_name(
-            config
-                .server
-                .as_deref()
-                .ok_or_else(|| Error::config("Missing VLESS server"))?,
-        )?;
-        let port = config
-            .port
-            .filter(|p| *p != 0)
-            .ok_or_else(|| Error::config("Invalid VLESS port"))?;
-
-        let uuid_str = config
-            .options
-            .get("uuid")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::config("Missing UUID for VLess"))?;
-
-        let uuid =
-            Uuid::parse_str(uuid_str).map_err(|e| Error::config(format!("Invalid UUID: {}", e)))?;
-
-        let uuid_bytes = *uuid.as_bytes();
-
-        let text = |key: &str| {
-            config
-                .options
-                .get(key)
-                .map(|v| {
-                    v.as_str()
-                        .ok_or_else(|| Error::config(format!("VLESS {key} must be a string")))
-                })
-                .transpose()
-        };
-        let flag = |key: &str, default| match config.options.get(key) {
-            Some(v) => v
-                .as_bool()
-                .ok_or_else(|| Error::config(format!("VLESS {key} must be boolean"))),
-            None => Ok(default),
-        };
-        let security = text("security")?.unwrap_or("tls").to_ascii_lowercase();
-        if !flag("tls", true)? || !matches!(security.as_str(), "tls" | "reality") {
-            return Err(Error::config("VLESS requires TLS or REALITY"));
-        }
-        if !matches!(text("encryption")?, None | Some("" | "none")) {
-            return Err(Error::config("Unsupported VLESS encryption"));
-        }
-        for name in [
-            "h2-opts",
-            "http-opts",
-            "reality-opts",
-            "xhttpSettings",
-            "streamSettings",
-            "spider-x",
-            "spider_x",
-            "client-fingerprint",
-        ] {
-            if config.options.contains_key(name) {
-                return Err(Error::config(format!("Unsupported VLESS option {name}")));
-            }
-        }
-        let mut explicit_sni = None;
-        for key in ["sni", "servername", "server-name", "server_name"] {
-            if let Some(value) = text(key)?
-                && explicit_sni.replace(value).is_some_and(|s| s != value)
-            {
-                return Err(Error::config("Conflicting VLESS server names"));
-            }
-        }
-        let sni = transport::server_name(explicit_sni.unwrap_or(&server))?;
-        let skip_cert_verify = flag("skip-cert-verify", false)?;
-        let udp_enabled = flag("udp", true)?;
-        let transport = Transport::parse(&config, &sni, security == "reality")?;
-        let alpn = transport.alpn(&config)?;
-        let flow = match text("flow")?.unwrap_or("") {
-            "" => VlessFlow::None,
-            "xtls-rprx-vision" => VlessFlow::XtlsRprxVision,
-            "xtls-rprx-vision-udp443" => VlessFlow::XtlsRprxVisionUdp443,
-            _ => return Err(Error::config("Unsupported VLESS flow")),
-        };
-        if flow.is_vision() && !matches!(transport, Transport::Tcp) {
-            return Err(Error::config(
-                "VLESS Vision requires raw TCP over TLS 1.3 or REALITY",
-            ));
-        }
-        let udp_encoding = Encoding::parse(&config, flow.is_vision())?;
-        if text("fingerprint")?.is_some_and(|s| s.trim().is_empty()) {
-            return Err(Error::config("Invalid VLESS fingerprint"));
-        }
-        for key in [
-            "public-key",
-            "public_key",
-            "short-id",
-            "short_id",
-            "mldsa65-verify",
-            "mldsa65_verify",
-        ] {
-            if text(key)?.is_some() && security != "reality" {
-                return Err(Error::config(
-                    "VLESS REALITY settings require security=reality",
-                ));
-            }
-        }
-        let advanced = crate::engine::tls::AdvancedTlsOptions::from_options(&config.options, &sni)?;
+        let VlessOptions {
+            server,
+            port,
+            transport,
+            skip_cert_verify,
+            alpn,
+            advanced,
+            uuid_bytes,
+            udp_enabled,
+            udp_encoding,
+            sni,
+            flow,
+        } = VlessOptions::parse(&config)?;
         Ok(Self {
             tag: config.tag,
             transport,
@@ -436,7 +316,7 @@ mod tests {
         let Transport::Http2(config) = outbound.transport else {
             panic!()
         };
-        let transport::h2::H2Config::Xhttp(config) = config.as_ref() else {
+        let crate::engine::config::transport::H2Config::Xhttp(config) = config.as_ref() else {
             panic!()
         };
         assert_eq!(config.http.host, "[::1]");

@@ -210,6 +210,14 @@ fn main() -> corduit::engine::Result<()> {
 
 回包能力描述 `udp_submit` 的行为。VMess 启用 UDP 时报告 `Association`。同一客户端应复用一个 `UdpReplySink`，不同客户端应分别创建接收端。对同一目标的连续提交可复用映射并接收多份回复。阻塞接口 `relay_udp_packet` 每次最多返回一份回复，VMess 为每次阻塞交换独立建流。
 
+[OutboundProxy](../src/engine/outbound.rs) 的 `try_udp_submit` 仅尝试复用已建立的映射。该方法不解析域名、不拨号，也不等待套接字就绪。默认实现返回 `Ok(false)`。调用方应按下表处理结果。
+
+| 返回值 | 本次请求的处理方式 |
+| --- | --- |
+| `Ok(true)` | 已提交，保留接收端等待回包。发送成功不能证明目标已收到数据 |
+| `Ok(false)` | 确认尚未提交，可在工作线程调用 `udp_submit` |
+| `Err(error)` | 终止本次提交，保留错误信息，不重放数据报 |
+
 Hysteria2 报告 `NegotiatedAssociation`。服务端允许 UDP 且双方已协商 QUIC DATAGRAM 时，`udp_submit` 可接收多次应答。`udp: false` 时报告 `Unsupported`。旧的 `NegotiatedSingleReply` 变体保留，穷举匹配 `UdpDelivery` 的调用方需处理新增变体。
 
 ## 并发注意
