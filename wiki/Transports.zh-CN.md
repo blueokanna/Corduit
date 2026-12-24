@@ -22,7 +22,7 @@
 | NaiveProxy | 使用 HTTP/2 CONNECT。UDP 需要显式启用 UoT 并确认对端兼容。 |
 | AnyTLS | 在同一网络上可复用已认证的 TLS 会话，网络切换后旧会话失效。UDP 默认使用 UoT v2，域名请求需返回源 IP 时逐包携带地址。使用旧版封装可设置 `udp-over-tcp-version: 1`。关闭 UDP 时需移除版本字段。 |
 | Mieru | 使用 v3、`username` 和 `password`。TCP 连接和 UDP 关联均以 TCP 为外层传输。 |
-| GOST Relay | `gost-relay` 对接 Relay v1，每条 UDP 流绑定一个目标。携带凭据时应启用 `tls: true`。`nodelay: true` 会在拨号阶段等待对端确认。默认允许状态与首份应答一起到达，此时客户端可能已经发送数据。 |
+| GOST Relay | `gost-relay` 对接 Relay v1，每条 UDP 流绑定一个目标。携带凭据时应启用 `tls: true`。Corduit 设置 `nodelay: true` 时会在拨号阶段等待确认，需要服务端立即发送状态。默认允许状态与首份应答一起到达，此时客户端可能已经发送数据。 |
 | TUIC | 需 `tuic` 特性。v4 使用 `version: 4` 和 `token`，v5 使用 `version: 5`、`uuid` 和 `password`。省略版本时按凭据推断。`udp-relay-mode` 的 `native` 使用数据报，`quic` 使用流。仅支持 NewReno，不发送 0-RTT 数据。 |
 | Hysteria | v1 的 TCP 和 UDP 需 `hysteria` 特性，上下行带宽按正整数 Mbps 填写。不支持 FakeTCP 和 WeChat 封装。两个版本均支持多回包和分片重组。 |
 | Hysteria2 | 需 `hysteria2` 特性。HTTP/3 认证返回状态码 233 后，TCP 和 UDP 才能使用该连接。UDP 还要求协商 QUIC DATAGRAM，且最终响应须携带 `Hysteria-UDP: true`。 |
@@ -162,4 +162,4 @@ Smart 分别记录 TCP 拨号耗时和 TLS ClientHello 到 ServerHello 的首响
 | 任意跳 | SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v5、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022 |
 | 仅首跳 | HTTPS 代理、NaiveProxy、AnyTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 和 CONNECT-IP |
 
-SSH 要求第二跳主机名使用 ASCII。IP 隧道要求兼容的单播地址。OpenVPN 和 SSTP 要求直接填写 IPv4 地址和非零端口。第二跳使用域名时，内核在建立 VPN 前拒绝该配置，避免将域名交给本机 DNS。
+SSH 要求第二跳主机名使用 ASCII。IP 隧道要求兼容的单播地址和非零端口。OpenVPN 支持 IPv4 或 IPv6，会在拨号内层 TCP 前核对隧道已协商的地址族。SSTP 使用 IPv4。两种隧道均在建立 VPN 前拒绝第二跳域名。

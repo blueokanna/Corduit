@@ -80,7 +80,7 @@ jobs:
           export CORDUIT_SING_BOX="$work/$archive/sing-box"
           python3 scripts/check_sing_box.py
 
-      - name: Check sing-box, Concord and mihomo interoperability
+      - name: Check sing-box, Concord, mihomo and GOST interoperability
         if: runner.os == 'Windows'
         timeout-minutes: 12
         shell: pwsh
@@ -110,10 +110,18 @@ jobs:
           Get-PeerAsset 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-v1.19.35.zip' $archive '802bfedf75c9ae55dbf8140941467dffb38750e802a2332dc3f6ad66fc436a18'
           Expand-Archive -LiteralPath $archive -DestinationPath $work.FullName
           $env:CORDUIT_MIHOMO = Join-Path $work.FullName 'mihomo-windows-amd64.exe'
-          $result = cargo test --locked --all-features --test transport_interop -- --ignored --exact --test-threads=1 --color=never concord_shadowsocks mihomo_shadowsocks_and_uot
+          $archive = Join-Path $work.FullName 'gost.zip'
+          Get-PeerAsset 'https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_windows_amd64.zip' $archive 'b00441624a66ebed94a2ddcc01ab2832069f053e6ca0abf19d7104b84fad1f78'
+          $gostDir = Join-Path $work.FullName 'gost'
+          Expand-Archive -LiteralPath $archive -DestinationPath $gostDir
+          $env:CORDUIT_GOST = Join-Path $gostDir 'gost.exe'
+          if ((Get-FileHash -LiteralPath $env:CORDUIT_GOST).Hash -ne '029edddbc674d2798b92bbfbce1337c601e9db1afeb8c837b426a6226f59dd95') {
+            throw 'Could not verify extracted gost.exe'
+          }
+          $result = cargo test --locked --all-features --test transport_interop -- --ignored --exact --test-threads=1 --color=never concord_shadowsocks mihomo_shadowsocks_and_uot gost_v1_external_peer
           $result
-          if ($LASTEXITCODE -ne 0 -or -not ($result -match '^test result: ok\. 2 passed;')) {
-            throw 'The two required Concord and mihomo peer tests must both pass'
+          if ($LASTEXITCODE -ne 0 -or -not ($result -match '^test result: ok\. 3 passed;')) {
+            throw 'The three required Concord, mihomo and GOST peer tests must pass'
           }
 
       - name: Linux dual-stack TUN, cgroup eBPF and transparent UDP in isolated network namespaces

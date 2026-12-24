@@ -1,14 +1,21 @@
 mod support;
 
+use corduit::engine::Config;
+use corduit::engine::config::{RuleConfig, RuleType};
+use corduit::engine::routing::{RouteRequest, Router};
 use corduit::engine::rule_provider::{
     RuleMatchInput, RuleProvider, RuleProviderBehavior, RuleProviderConfig, RuleProviderType,
 };
 use std::fs::File;
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|arg| arg == "--inline-domains") {
+        return inline_domains();
+    }
     let count =
         std::env::var("CORDUIT_BENCH_RULES").map_or(Ok(300_000), |value| value.parse::<usize>())?;
     assert!((1..=1_000_000).contains(&count));
@@ -66,6 +73,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     #[cfg(windows)]
     println!("peak_working_set_bytes={}", support::peak_working_set()?);
+    Ok(())
+}
+
+fn inline_domains() -> Result<(), Box<dyn std::error::Error>> {
+    for (count, lookups) in [(1, 100_000), (8, 100_000), (100_000, 1000)] {
+        let mut rules: Vec<_> = (0..count)
+            .map(|index| {
+                let (rule_type, payload) = if index % 2 == 0 {
+                    (RuleType::DomainSuffix, "rules.test")
+                } else {
+                    (RuleType::Domain, "www.rules.test")
+                };
+                RuleConfig {
+                    rule_type,
+                    payload: payload.into(),
+                    outbound: "DIRECT".into(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        rules.push(RuleConfig {
+            rule_type: RuleType::Match,
+            outbound: "DIRECT".into(),
+            ..Default::default()
+        });
+        let router = Router::new(Arc::new(parking_lot::RwLock::new(Config {
+            rules,
+            ..Default::default()
+        })))?;
+        let request = RouteRequest {
+            domain: Some("www.rules.test"),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        for _ in 0..lookups {
+            let result = router.route(black_box(&request));
+            assert_eq!(result.rule_index, Some(0));
+            assert_eq!(result.outbound, "DIRECT");
+        }
+        println!(
+            "inline_domains={count} lookups={lookups} lookup_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     Ok(())
 }
 

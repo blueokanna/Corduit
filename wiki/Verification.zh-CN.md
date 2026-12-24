@@ -77,13 +77,13 @@ CORDUIT_SSTP_AUTH=mschapv2 cargo test --locked --all-features --lib sstp_interop
 
 [关联隔离测试](../src/engine/outbound/uot/interop.rs)分别使用 `127.0.0.1` 和 `::1` 作为 UDP 目标，覆盖 AnyTLS、Naive、Shadowsocks 2017 的 UoT v1/v2 及 Trojan 原生封装。两个客户端各发送两次请求。目标端检查两个源端口保持稳定且互不相同，再按客户端逆序为每次请求发送两份应答。每份应答都必须交付给原客户端，并携带原目标地址。
 
-Windows CI 校验 Concord `v0.1.0+3` 和 mihomo `v1.19.35` 发布文件后运行 Shadowsocks 入站互通测试。参考客户端开放回环 SOCKS5 端口，再连接 Corduit 的 Shadowsocks 监听器。两者均验证 TCP 与原生 UDP，mihomo 另测两版 UoT。UDP 用例逐一核对 IPv4、IPv6、稳定映射和每次提交的两份应答。本地复测时，将 `CORDUIT_CONCORD`、`CORDUIT_MIHOMO` 指向校验后的可执行文件。[测试源码](../tests/transport_interop.rs)
+Windows CI 校验 Concord `v0.1.0+3`、mihomo `v1.19.35` 和 GOST `v3.3.3` 的发布文件后运行对端测试。Concord 与 mihomo 通过回环 SOCKS5 接入 Corduit 的 Shadowsocks 监听器，验证 TCP 与原生 UDP，mihomo 另测两版 UoT。Corduit 通过 IPv4 和 IPv6 连接 GOST 服务端，验证立即与延迟应答、认证拒绝、双栈 TCP 和 UDP、映射复用与双客户端隔离。复测时，将 `CORDUIT_CONCORD`、`CORDUIT_MIHOMO` 和 `CORDUIT_GOST` 指向校验后的可执行文件。[测试源码](../tests/transport_interop.rs)
 
 ```sh
-cargo test --locked --all-features --test transport_interop -- --ignored --exact --test-threads=1 concord_shadowsocks mihomo_shadowsocks_and_uot
+cargo test --locked --all-features --test transport_interop -- --ignored --exact --test-threads=1 concord_shadowsocks mihomo_shadowsocks_and_uot gost_v1_external_peer
 ```
 
-[TUIC 和 Hysteria 测试](../src/engine/outbound/quic_interop.rs)还通过首跳接入 HTTP CONNECT 第二跳。TUIC v4 需将 `CORDUIT_TUIC_V4` 指向 tuic-server 0.8.5，并选择 `reference_server_tuic_v4_roundtrip`。该服务端在 Windows 上使用 IPv6 回环地址作为 UDP 目标。两个版本的 TUIC 均测试 `native` 和 `quic` 模式。凭据错误时，服务端可能在收到认证命令或打开首条流时关闭连接，目标端均不得收到连接。
+固定版本的 sing-box 测试对 Hysteria v1、Hysteria2 和 TUIC v5 分别验证 IPv4 和 IPv6 的 QUIC 外层、TCP 和 UDP 目标，以及 HTTP CONNECT 第二跳。Hysteria2 另行检查网络切换后的旧关联回收。测试 TUIC v4 时，将 `CORDUIT_TUIC_V4` 指向 tuic-server 0.8.5，选择 `reference_server_tuic_v4_roundtrip`。该服务端在 Windows 上使用 IPv6 回环 UDP 目标。两个版本的 TUIC 均测试 `native` 和 `quic`。凭据错误时，目标端不得收到连接。[QUIC 测试](../src/engine/outbound/quic_interop.rs)
 
 核对 [ShadowQUIC 0.4.16](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16) 对应平台的发布文件摘要，将 `CORDUIT_SHADOWQUIC` 指向可执行文件。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication`，确认实际运行一项测试。[该用例](../src/engine/outbound/shadowquic/tests.rs)检查 TCP 双向收发、访问同一目标的两条独立 UDP 映射、每次请求的两份应答及错误口令拒绝。认证失败后缓存应为空。
 
@@ -99,7 +99,7 @@ DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映�
 
 [三跳回环测试](../src/engine/outbound/mieru/wire.rs)在同一条连接上依次完成 SOCKS5、GOST Relay CONNECT 和 Mieru v3 握手。测试覆盖 GOST 立即应答和延迟应答，核对后续域名、随 Mieru 应答到达的首段业务数据及反向写入。对端运行在测试进程内。
 
-代理链测试验证 Snell v3 至 v5、ShadowsocksR AES-256-CFB 和用户态 OpenVPN 转发第二跳的 HTTP CONNECT，并核对紧随成功响应的业务字节。Snell v4、v5 对端在收到 CONNECT 后合并发送隧道状态和 HTTP 响应。另行检查 Snell v3 等待应答时取消，以及 OpenVPN 在拨号前拒绝不兼容的第二跳。链路用例使用进程内对端。GOST Relay v1 已覆盖本地报文交互，独立服务端仍待验收。Smart 测试将 TLS 头拆分到多次读取中，检查后续选路。[代理链用例](../src/engine/outbound/group/chain.rs)
+本地代理链测试验证 Snell v3 至 v5、ShadowsocksR AES-256-CFB 和用户态 OpenVPN 转发第二跳的 HTTP CONNECT，并核对紧随成功响应的业务字节。Snell v4、v5 对端在收到 CONNECT 后合并发送隧道状态和 HTTP 响应。另行检查 Snell v3 等待应答时取消，以及 OpenVPN 在拨号前拒绝不兼容的第二跳。独立 OpenVPN 服务端用例在每个已协商的地址族上验证 HTTP CONNECT 第二跳。Smart 测试将 TLS 头拆分到多次读取中，检查后续选路。[代理链用例](../src/engine/outbound/group/chain.rs) · [OpenVPN 对端测试](../src/engine/outbound/openvpn/tests.rs)
 
 执行 `cargo test --locked --all-features --lib -- socks5_udp_across mesh_tests service_tests failed_publication` 可在本地完成无需额外程序的测试。双引擎用例检查源端口绑定、远端解析、多次回包、字节计数和两端控制连接的回收。组网测试使用隔离的控制服务和 WireGuard 对端。部署[端口映射](Transports.zh-CN.md)前，应在获授权的 tailnet 上复核注册结果和 ACL。
 
@@ -126,6 +126,14 @@ Linux 验收脚本在同一隔离网络命名空间启动 OpenVPN 2.6。OpenVPN 
 在 Windows 上复测时，向[对照脚本](../scripts/compare-relay.ps1)传入 `-Rounds 12 -Socks5Udp`，将 `-Driver` 指向 Release 基准程序，`-Assets` 指向存放指定版本 Concord 可执行文件的目录。实际测量保留了宿主机的脚本执行策略，通过独立进程直接调用驱动。
 
 [TCP 记录](../benches/relay/windows-x64-2026-12-24-socks5-tcp-paired.txt)覆盖 Corduit 0.4.9、Concord v0.1.0+3、mihomo v1.19.35 和 sing-box 1.14.10 各 12 轮，每个内核在各顺位出现三次。每次建立 128 条隧道，校验 1.25 GiB 数据，再在另一条已建隧道上计时 512 次单字节回显。Corduit 与 Concord 的代理 CPU 时间分别为 618.80 和 824.80 ms/GiB。Corduit 四项吞吐中位数均较低，吞吐和 RTT 配对差区间均跨零。复测 TCP 时去掉 `-Socks5Udp`，备齐三个发布文件。[完整对照表](Performance.md#049-的十二轮-tcp-对照)
+
+### 资源回归
+
+定时器测试保留一项更早到期的任务，同时取消 10,000 项待执行任务。取消后队列中应只剩一项任务和一条截止时间索引。另有一项测试在周期定时器重新排程后取消它，检查回调捕获的状态是否释放。[定时器测试](../src/common/timer.rs)
+
+HTTP 测试按单字节交付固定长度、分块和以连接关闭定界的响应，并分别检查恰好达到响应体上限和超出一字节时的结果。Geo 数据库测试核对同一分类的并发首次匹配，并检查未知标签告警缓存的条数及字节上限。[HTTP 测试](../src/engine/inbound/forward.rs) · [Geo 数据库测试](../src/geodata/geo/mod.rs)
+
+执行 `cargo bench --locked --bench rule_provider -- --inline-domains`，可测量分别有 1、8 和 100,000 条内联规则命中时的路由耗时。每次查询都核对规则位置和出站。基准使用单线程合成查询，计时从规则编译完成后开始。Windows 上每组 8 轮，单条命中下执行 100,000 次查询，耗时中位数从 `d720763` 的 27.091 ms 降至 22.298 ms。[基准源码](../benches/rule_provider.rs) · [完整性能记录](Performance.md#内联域名路由)
 
 ## 覆盖率引导的模糊测试
 

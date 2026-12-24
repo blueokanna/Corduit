@@ -198,10 +198,7 @@ impl OutboundProxy for VlessOutbound {
         timeout: std::time::Duration,
     ) -> Result<std::time::Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
-        let target = match probe.url.host.parse() {
-            Ok(ip) => TargetAddr::Ip(std::net::SocketAddr::new(ip, probe.url.port)),
-            Err(_) => TargetAddr::Domain(probe.url.host.clone(), probe.url.port),
-        };
+        let target = TargetAddr::from(&probe);
         let mut transport = self.connect_transport(probe.remaining()?)?;
         transport.inner = probe.bound_stream(transport.inner);
         let stream = self.handshake(transport, &target, VlessCommand::Tcp)?;

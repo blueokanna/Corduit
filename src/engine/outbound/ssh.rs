@@ -146,7 +146,7 @@ impl OutboundProxy for SshOutbound {
 
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = HttpProbe::new(url, timeout.min(HANDSHAKE))?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let end = Instant::now() + probe.remaining()?;
         probe.finish_stream(self.open(&CancellationToken::new(), &target, end, true)?)
     }

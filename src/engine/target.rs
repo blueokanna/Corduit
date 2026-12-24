@@ -1,4 +1,6 @@
 //! Destination values shared by configuration checks and live traffic.
+use crate::common::http_probe::HttpProbe;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TargetAddr {
     Domain(String, u16),
@@ -57,6 +59,16 @@ impl From<TargetAddr> for crate::protocol::Address {
     }
 }
 
+impl From<&HttpProbe> for TargetAddr {
+    fn from(probe: &HttpProbe) -> Self {
+        let url = &probe.url;
+        match url.host.parse() {
+            Ok(ip) => Self::Ip(std::net::SocketAddr::new(ip, url.port)),
+            Err(_) => Self::Domain(url.host.clone(), url.port),
+        }
+    }
+}
+
 impl<'a> From<&'a TargetAddr> for crate::protocol::address::AddressRef<'a> {
     fn from(target: &'a TargetAddr) -> Self {
         match target {
@@ -88,6 +100,33 @@ impl From<crate::protocol::Address> for TargetAddr {
             crate::protocol::Address::Ipv6(ip, port) => TargetAddr::Ip(std::net::SocketAddr::V6(
                 std::net::SocketAddrV6::new(ip, port, 0, 0),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn probe_preserves_ip_literals_and_remote_names() {
+        for (url, expected) in [
+            (
+                "http://127.0.0.1:8080/",
+                TargetAddr::Ip("127.0.0.1:8080".parse().unwrap()),
+            ),
+            (
+                "https://[2001:db8::1]:8443/",
+                TargetAddr::Ip("[2001:db8::1]:8443".parse().unwrap()),
+            ),
+            (
+                "https://peer.invalid/",
+                TargetAddr::Domain("peer.invalid".into(), 443),
+            ),
+        ] {
+            let probe = HttpProbe::new(url, Duration::from_secs(1)).unwrap();
+            assert_eq!(TargetAddr::from(&probe), expected);
         }
     }
 }

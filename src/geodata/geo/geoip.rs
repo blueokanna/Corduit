@@ -16,14 +16,15 @@
 //! eagerly is the country list — the names an operator can be told about when a
 //! `GEOIP` rule names something the database does not have.
 
+use super::MissingLabels;
 use super::ipset::IpRangeSet;
 use super::proto::Decoder;
 use crate::common::error::{Error, Result};
-use parking_lot::RwLock;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// One country's position inside the file.
 #[derive(Debug)]
@@ -32,6 +33,7 @@ struct EntryMeta {
     code: Box<str>,
     /// Byte range of the `GeoIP` message body.
     span: Range<usize>,
+    compiled: OnceLock<std::result::Result<Arc<CompiledGeoIp>, Box<Error>>>,
 }
 
 /// A country decoded into an address set.
@@ -86,17 +88,17 @@ impl CompiledGeoIp {
                 2 => {
                     cidr_count += 1;
                     let mut cidr = field.decoder()?;
-                    let mut address: Option<Vec<u8>> = None;
+                    let mut address = None;
                     let mut prefix = 32u32;
                     while let Some(inner) = cidr.next_field()? {
                         match inner.number() {
-                            1 => address = Some(inner.bytes()?.to_vec()),
+                            1 => address = Some(inner.bytes()?),
                             2 => prefix = inner.varint_u32()?,
                             _ => {}
                         }
                     }
                     match address {
-                        Some(address) if ranges.insert_wire_cidr(&address, prefix) => {}
+                        Some(address) if ranges.insert_wire_cidr(address, prefix) => {}
                         Some(address) => rejected.push(format!(
                             "CIDR with {}-byte address and /{prefix} prefix",
                             address.len()
@@ -130,9 +132,7 @@ pub struct GeoIpIndex {
     data: super::file::Bytes,
     entries: Vec<EntryMeta>,
     by_code: HashMap<Box<str>, u32>,
-    compiled: RwLock<HashMap<u32, Arc<CompiledGeoIp>>>,
-    /// Codes a rule has asked for that the file does not have, reported once each.
-    missing: RwLock<std::collections::HashSet<Box<str>>>,
+    missing: MissingLabels,
 }
 
 impl core::fmt::Debug for GeoIpIndex {
@@ -225,7 +225,11 @@ impl GeoIpIndex {
             };
             let id = entries.len() as u32;
             by_code.insert(code.clone(), id);
-            entries.push(EntryMeta { code, span });
+            entries.push(EntryMeta {
+                code,
+                span,
+                compiled: OnceLock::new(),
+            });
         }
 
         if entries.is_empty() {
@@ -236,8 +240,7 @@ impl GeoIpIndex {
             data,
             entries,
             by_code,
-            compiled: RwLock::new(HashMap::new()),
-            missing: RwLock::new(std::collections::HashSet::new()),
+            missing: MissingLabels::default(),
         })
     }
 
@@ -258,7 +261,7 @@ impl GeoIpIndex {
 
     /// Whether a country or provider label exists.
     pub fn has_country(&self, code: &str) -> bool {
-        self.by_code.contains_key(&normalize_code(code))
+        self.by_code.contains_key(normalize_code(code).as_ref())
     }
 
     /// Whether `address` belongs to `code`.
@@ -272,8 +275,8 @@ impl GeoIpIndex {
     /// The compiled form of `code`, compiling it on first use.
     pub fn compiled(&self, code: &str) -> Option<Arc<CompiledGeoIp>> {
         let key = normalize_code(code);
-        let Some(&id) = self.by_code.get(&key) else {
-            if self.missing.write().insert(key.clone()) {
+        let Some(&id) = self.by_code.get(key.as_ref()) else {
+            if self.missing.record(&key) {
                 tracing::warn!(
                     "GeoIP code '{key}' is not in the database ({} countries loaded); the rule \
                      that names it will never match",
@@ -282,46 +285,43 @@ impl GeoIpIndex {
             }
             return None;
         };
-        if let Some(compiled) = self.compiled.read().get(&id) {
-            return Some(Arc::clone(compiled));
-        }
-
         let meta = self.entries.get(id as usize)?;
         let message = self.data.get(meta.span.clone())?;
-        let compiled = match CompiledGeoIp::compile(&meta.code, message) {
-            Ok(compiled) => Arc::new(compiled),
-            Err(error) => {
-                tracing::warn!(
+        let mut initialized = false;
+        let compiled = meta.compiled.get_or_init(|| {
+            initialized = true;
+            CompiledGeoIp::compile(&meta.code, message)
+                .map(Arc::new)
+                .map_err(Box::new)
+        });
+        if initialized {
+            match compiled {
+                Err(error) => tracing::warn!(
                     "GeoIP country '{}' is unreadable and will not match: {error}",
                     meta.code
-                );
-                return None;
+                ),
+                Ok(compiled) if !compiled.rejected.is_empty() => tracing::warn!(
+                    "GeoIP country '{}' compiled {} CIDRs, {} unusable; matches may be incomplete: {:?}",
+                    compiled.code,
+                    compiled.cidr_count,
+                    compiled.rejected.len(),
+                    &compiled.rejected[..compiled.rejected.len().min(3)],
+                ),
+                Ok(_) => {}
             }
-        };
-        if !compiled.rejected.is_empty() {
-            tracing::warn!(
-                "GeoIP country '{}' compiled {} CIDRs, {} unusable ({}); matches may be incomplete",
-                compiled.code,
-                compiled.cidr_count,
-                compiled.rejected.len(),
-                compiled
-                    .rejected
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            );
         }
-        let mut cache = self.compiled.write();
-        let entry = cache.entry(id).or_insert_with(|| Arc::clone(&compiled));
-        Some(Arc::clone(entry))
+        compiled.as_ref().ok().cloned()
     }
 }
 
 /// Country codes are compared the way every other rule payload is.
-fn normalize_code(code: &str) -> Box<str> {
-    code.trim().to_ascii_uppercase().into()
+fn normalize_code(code: &str) -> Cow<'_, str> {
+    let code = code.trim();
+    if code.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        Cow::Owned(code.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(code)
+    }
 }
 
 fn span_of(data: &[u8], slice: &[u8]) -> Range<usize> {

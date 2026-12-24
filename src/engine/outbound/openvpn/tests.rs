@@ -540,6 +540,8 @@ fn incompatible_chain_exits_fail_before_opening_a_vpn() {
             .unwrap();
     let mut nodes = [entry, exit, group];
     chain::validate_chains(&nodes).unwrap();
+    nodes[1].server = Some("[2001:db8::1]".into());
+    chain::validate_chains(&nodes).unwrap();
     let registry = ProxyRegistry::default();
     registry.write().insert(
         nodes[0].tag.clone(),
@@ -547,7 +549,11 @@ fn incompatible_chain_exits_fail_before_opening_a_vpn() {
     );
     for host in [
         "exit.invalid",
-        "[2001:db8::1]",
+        "[::]",
+        "[::1]",
+        "[fe80::1]",
+        "[ff02::1]",
+        "[::ffff:10.8.0.1]",
         "127.0.0.1",
         "0.0.0.0",
         "224.0.0.1",
@@ -712,14 +718,16 @@ fn openvpn_26_external_peer() {
             options.insert(key.to_owned(), value.into());
         }
     }
-    let outbound = OpenVpnOutbound::new(OutboundConfig {
-        tag: "openvpn-interop".into(),
-        outbound_type: OutboundType::OpenVpn,
-        server: Some(required("SERVER")),
-        port: Some(required("PORT").parse().unwrap()),
-        options,
-    })
-    .unwrap();
+    let outbound = Arc::new(
+        OpenVpnOutbound::new(OutboundConfig {
+            tag: "openvpn-interop".into(),
+            outbound_type: OutboundType::OpenVpn,
+            server: Some(required("SERVER")),
+            port: Some(required("PORT").parse().unwrap()),
+            options,
+        })
+        .unwrap(),
+    );
     outbound.connect().unwrap();
     if let Ok(addresses) = std::env::var("CORDUIT_OPENVPN_TEST_ORIGIN") {
         for ip in addresses.split(',') {
@@ -735,7 +743,9 @@ fn openvpn_26_external_peer() {
     outbound.disconnect().unwrap();
 }
 
-fn check_origins(outbound: &OpenVpnOutbound, ip: IpAddr) {
+fn check_origins(outbound: &Arc<OpenVpnOutbound>, ip: IpAddr) {
+    use crate::engine::outbound::{ProxyRegistry, build_outbound_proxy, chain};
+
     let tcp = TcpListener::bind((ip, 0)).unwrap();
     let udp = UdpSocket::bind((ip, 0)).unwrap();
     let target = TargetAddr::Ip(udp.local_addr().unwrap());
@@ -756,29 +766,31 @@ fn check_origins(outbound: &OpenVpnOutbound, ip: IpAddr) {
             }
         });
         scope.spawn(move || {
-            let deadline = Instant::now() + WAIT;
-            let mut stream = loop {
-                match tcp.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(err)
-                        if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(5));
+            let get = format!("GET /probe HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
+            for (request, reply) in [
+                (get.as_bytes(), &b"HTTP/1.1 204 No Content\r\n\r\n"[..]),
+                (CONNECT, CONNECTED),
+            ] {
+                let deadline = Instant::now() + WAIT;
+                let mut stream = loop {
+                    match tcp.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(err)
+                            if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("OpenVPN HTTP origin: {err}"),
                     }
-                    Err(err) => panic!("OpenVPN HTTP origin: {err}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream.set_read_timeout(Some(WAIT)).unwrap();
-            stream.set_write_timeout(Some(WAIT)).unwrap();
-            let request =
-                format!("GET /probe HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
-            let mut received = vec![0; request.len()];
-            stream.read_exact(&mut received).unwrap();
-            assert_eq!(received, request.as_bytes());
-            stream
-                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
-                .unwrap();
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                stream.set_write_timeout(Some(WAIT)).unwrap();
+                let mut received = vec![0; request.len()];
+                stream.read_exact(&mut received).unwrap();
+                assert_eq!(received, request);
+                stream.write_all(reply).unwrap();
+            }
         });
         assert_eq!(outbound.relay_udp_packet(&target, data).unwrap(), data);
         let (send, recv) = mpsc::channel();
@@ -795,5 +807,31 @@ fn check_origins(outbound: &OpenVpnOutbound, ip: IpAddr) {
         outbound
             .test_http_latency(&format!("http://{origin}/probe"), WAIT)
             .unwrap();
+        let exit = OutboundConfig {
+            tag: "exit".into(),
+            outbound_type: OutboundType::Http,
+            server: Some(ip.to_string()),
+            port: Some(origin.port()),
+            options: Default::default(),
+        };
+        let registry = ProxyRegistry::default();
+        registry
+            .write()
+            .insert(outbound.tag().into(), outbound.clone());
+        registry.write().insert(
+            exit.tag.clone(),
+            build_outbound_proxy(&exit).unwrap().unwrap(),
+        );
+        let mut stream = chain::open(
+            &registry,
+            &[outbound.tag().into(), exit.tag],
+            &TargetAddr::Domain("origin.invalid".into(), 80),
+            WAIT,
+        )
+        .unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut greeting = [0; 5];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(&greeting, b"ready");
     });
 }

@@ -387,7 +387,7 @@ impl OutboundProxy for GostRelayOutbound {
     }
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = HttpProbe::new(url, timeout.min(TIMEOUT))?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let io = self.open(&target, false, Instant::now() + probe.remaining()?, None)?;
         probe.finish_stream(probe.bound_stream(io))
     }

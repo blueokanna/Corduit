@@ -470,21 +470,6 @@ impl Write for TlsWriter<'_> {
     }
 }
 
-fn read_line_limited<R: BufRead>(reader: &mut R, line: &mut Vec<u8>, limit: usize) -> Result<()> {
-    line.clear();
-    let n = reader
-        .take(limit as u64 + 1)
-        .read_until(b'\n', line)
-        .map_err(|e| Error::network(format!("stream line read failed: {e}")))?;
-    if n == 0 {
-        return Err(Error::protocol("unexpected EOF in streamed framing"));
-    }
-    if line.len() > limit || !line.ends_with(b"\r\n") {
-        return Err(Error::protocol("streamed framing line exceeds limit"));
-    }
-    Ok(())
-}
-
 /// Stream the decoded payload with regenerated framing and no trailers.
 fn copy_chunked_framed<R: BufRead, W: Write>(
     reader: &mut R,
@@ -494,29 +479,12 @@ fn copy_chunked_framed<R: BufRead, W: Write>(
     let mut line = Vec::new();
     let mut total = 0u64;
     loop {
-        read_line_limited(reader, &mut line, 8 * 1024)?;
-        let text = std::str::from_utf8(&line[..line.len() - 2])
-            .map_err(|_| Error::protocol("invalid chunk size line"))?;
-        let size_text = text.split(';').next().unwrap_or_default();
-        if text.contains(char::is_control) || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Error::protocol("invalid chunk size line"));
-        }
-        let size = u64::from_str_radix(size_text, 16)
-            .map_err(|_| Error::protocol("invalid chunk size"))?;
+        let size = forward::read_chunk_size(reader, &mut line, 8 * 1024)?;
         if size == 0 {
             // Consume trailers locally. Never forward late framing or routing fields.
-            let mut remaining = MAX_HEAD;
-            loop {
-                read_line_limited(reader, &mut line, remaining.min(8192))?;
-                remaining -= line.len();
-                if line == b"\r\n" {
-                    writer.write_all(b"0\r\n\r\n")?;
-                    return Ok(total);
-                }
-                if !line.contains(&b':') || line[..line.len() - 2].contains(&b'\r') {
-                    return Err(Error::protocol("invalid chunk trailer"));
-                }
-            }
+            forward::discard_chunk_trailers(reader, &mut line, MAX_HEAD)?;
+            writer.write_all(b"0\r\n\r\n")?;
+            return Ok(total);
         }
         total = total
             .checked_add(size)
@@ -525,30 +493,10 @@ fn copy_chunked_framed<R: BufRead, W: Write>(
             return Err(Error::protocol("chunked body exceeds limit"));
         }
         write!(writer, "{size:x}\r\n")?;
-        let mut remaining = size;
-        let mut buf = [0u8; 64 * 1024];
-        while remaining > 0 {
-            let want = remaining.min(buf.len() as u64) as usize;
-            let n = reader
-                .read(&mut buf[..want])
-                .map_err(|e| Error::network(format!("chunk data read failed: {e}")))?;
-            if n == 0 {
-                return Err(Error::protocol("truncated chunk data"));
-            }
-            writer
-                .write_all(&buf[..n])
-                .map_err(|e| Error::network(format!("chunk data write failed: {e}")))?;
-            remaining -= n as u64;
-        }
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .map_err(|e| Error::network(format!("chunk terminator read failed: {e}")))?;
-        if crlf != *b"\r\n" {
-            return Err(Error::protocol("missing CRLF after chunk"));
-        }
+        forward::copy_body(reader, writer, size)?;
+        forward::read_chunk_end(reader)?;
         writer
-            .write_all(&crlf)
+            .write_all(b"\r\n")
             .map_err(|e| Error::network(format!("chunk terminator write failed: {e}")))?;
     }
 }

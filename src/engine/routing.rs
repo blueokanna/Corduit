@@ -13,7 +13,8 @@ use crate::engine::rule_provider::{RuleProviderConfig, RuleProviderManager, Rule
 use crate::engine::ruleset::lowercase_mihomo_hostname;
 use ipnet::IpNet;
 use parking_lot::RwLock;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, binary_heap::PeekMut};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
@@ -320,7 +321,15 @@ impl RuleTable {
     }
 
     fn candidates(&self, domain: Option<&str>) -> impl Iterator<Item = usize> + '_ {
-        let mut indexed = Vec::new();
+        let mut first: &[usize] = &[];
+        let mut remaining = BinaryHeap::new();
+        let mut add = |positions| {
+            if first.is_empty() {
+                first = positions;
+            } else {
+                remaining.push(Reverse(positions));
+            }
+        };
         if let Some(domain) = domain.filter(|_| !self.exact.is_empty() || !self.suffix.is_empty()) {
             let domain = domain.trim_end_matches('.');
             let lowercase;
@@ -331,12 +340,12 @@ impl RuleTable {
                 domain
             };
             if let Some(exact) = self.exact.get(normalized) {
-                indexed.extend_from_slice(exact);
+                add(exact.as_slice());
             }
             let mut tail = normalized;
             loop {
                 if let Some(suffix) = self.suffix.get(tail) {
-                    indexed.extend_from_slice(suffix);
+                    add(suffix.as_slice());
                 }
                 let Some((_, rest)) = tail.split_once('.') else {
                     break;
@@ -344,15 +353,30 @@ impl RuleTable {
                 tail = rest;
             }
         }
-        indexed.sort_unstable();
-        // Both streams are in profile order. Stop reading either stream as soon
-        // as the router accepts a rule, even with a large inline CIDR list.
-        let mut indexed = indexed.into_iter().peekable();
-        let mut residual = self.residual.iter().copied().peekable();
-        std::iter::from_fn(move || match (indexed.peek(), residual.peek()) {
-            (Some(a), Some(b)) if a < b => indexed.next(),
-            (_, Some(_)) => residual.next(),
-            _ => indexed.next(),
+        // Each slice is already in profile order. Keep the common single
+        // lookup inline and advance only the slice that supplies the next rule.
+        let mut residual = self.residual.as_slice();
+        std::iter::from_fn(move || {
+            let inline = match (first.first(), residual.first()) {
+                (Some(a), Some(b)) if a < b => &mut first,
+                (_, Some(_)) => &mut residual,
+                _ => &mut first,
+            };
+            if let Some(mut next) = remaining.peek_mut()
+                && inline.first().is_none_or(|&index| next.0[0] < index)
+            {
+                let index = next.0[0];
+                let tail = &next.0[1..];
+                if tail.is_empty() {
+                    PeekMut::pop(next);
+                } else {
+                    next.0 = tail;
+                }
+                return Some(index);
+            }
+            let (&index, tail) = inline.split_first()?;
+            *inline = tail;
+            Some(index)
         })
     }
 }
@@ -800,8 +824,6 @@ impl Router {
         outbounds: &crate::engine::outbound::OutboundManager,
         require_ip_reply: bool,
     ) -> RouteDecision {
-        // A DNS lookup for a rule does not change the address the caller
-        // will submit. Keep this decision tied to the original destination.
         let domain = request.domain.is_some() && request.dst_ip.is_none();
         let mut walk = crate::engine::outbound::UdpEligibility::for_destination(
             domain.then_some(require_ip_reply),
@@ -1290,10 +1312,6 @@ impl Router {
             RuleType::Geosite => context
                 .domain
                 .is_some_and(|domain| self.geoip_manager.matches_geosite(&rule.pattern, domain)),
-            // A `proxy-mode` rule names the routing mode it applies to. In global
-            // and direct mode the rule table is not consulted at all, so in
-            // practice this decides between "the mode the rules were written for" and
-            // nothing, which is what such a profile means by it.
             RuleType::ProxyMode => context.mode.as_str().eq_ignore_ascii_case(&rule.pattern),
             RuleType::And | RuleType::Or => {
                 let all = rule.rule_type == RuleType::And;
@@ -1504,9 +1522,6 @@ pub(crate) mod tests {
 
     impl Drop for ModeGuard {
         fn drop(&mut self) {
-            // `CONFIG` is the neutral value: the engine follows its own
-            // profile. Restoring the previous value instead would keep a
-            // leaked mode alive through the next test.
             set_runtime_proxy_mode(proxy_mode::CONFIG);
         }
     }
@@ -1535,7 +1550,6 @@ pub(crate) mod tests {
             profile.rule_providers,
         )
         .unwrap();
-        // One GeoSite category containing the suffix netflix.com.
         router
             .load_geoip_database_from_bytes(
                 b"\x0a\x1a\x0a\x07netflix\x12\x0f\x08\x02\x12\x0bnetflix.com".to_vec(),
@@ -3440,6 +3454,10 @@ mod domain_index_tests {
             (RuleType::DomainKeyword, "example"),
             (RuleType::Domain, "a.example.com"),
             (RuleType::Match, ""),
+            (RuleType::DomainSuffix, "com"),
+            (RuleType::Domain, "a.example.com"),
+            (RuleType::DomainSuffix, "example.com"),
+            (RuleType::DomainSuffix, "com"),
         ] {
             let mut rule = CompiledRule::blank();
             rule.rule_type = kind;
@@ -3447,8 +3465,8 @@ mod domain_index_tests {
             rules.push(rule);
         }
         let table = RuleTable::from(rules);
-        assert!(table.candidates(Some("A.Example.COM.")).eq([0, 1, 2, 3]));
-        assert!(table.candidates(Some("notexample.com")).eq([1, 3]));
+        assert!(table.candidates(Some("A.Example.COM.")).eq(0..8));
+        assert!(table.candidates(Some("notexample.com")).eq([1, 3, 4, 7]));
         assert!(table.candidates(None).eq([1, 3]));
     }
 

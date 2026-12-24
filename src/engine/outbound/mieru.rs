@@ -199,7 +199,7 @@ impl OutboundProxy for MieruOutbound {
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
         let probe = HttpProbe::new(test_url, timeout)?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let end = Instant::now() + probe.remaining()?;
         let tunnel = self.connect_target(&target, end, &CancellationToken::new())?;
         probe.finish_stream(Box::new(tunnel))

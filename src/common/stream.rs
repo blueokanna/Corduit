@@ -446,9 +446,8 @@ impl StreamHandle for TcpStream {
 
     fn shutdown_shared(&self, how: Shutdown) -> io::Result<()> {
         let result = shutdown_tcp(self, how);
-        // On Winsock shutdown prevents new reads but a pending recv can
-        // remain blocked until the peer sends data or closes the connection.
-        // Only cancellation/teardown owns both directions, never a FIN.
+        // Winsock may leave an issued recv blocked after shutdown. Full
+        // teardown owns that I/O; a half-close leaves the other direction live.
         #[cfg(windows)]
         if how == Shutdown::Both {
             cancel_socket_io(self);
@@ -474,12 +473,11 @@ fn allow_timeouts_after_shutdown(socket: &TcpStream) {
     use std::os::fd::AsRawFd;
 
     const SONPX_SETOPTSHUT: u32 = 1;
-    // Darwin rejects setsockopt once both halves have closed. A peer can
-    // send its final data and FIN together while a framed relay still has
-    // bytes to read. Enable rearming the read budget before sending our FIN.
+    // Arm this before our FIN so a framed relay can refresh its read timeout
+    // while consuming data queued before the peer's FIN.
     let extensions = [SONPX_SETOPTSHUT, SONPX_SETOPTSHUT];
-    // SAFETY: The borrowed socket keeps the descriptor live. The two u32s
-    // have the layout of Darwin's so_np_extensions (flags, mask).
+    // SAFETY: The borrowed stream owns the descriptor for this call. Darwin's
+    // so_np_extensions consists of two u32 fields in flags, mask order.
     let result = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -490,8 +488,6 @@ fn allow_timeouts_after_shutdown(socket: &TcpStream) {
         )
     };
     if result != 0 {
-        // A reset can close both halves before we get here. The following
-        // shutdown still determines the outcome of the half-close itself.
         tracing::trace!(error = %io::Error::last_os_error(), "Could not allow a TCP timeout update after shutdown");
     }
 }
@@ -501,9 +497,8 @@ fn allow_timeouts_after_shutdown(socket: &TcpStream) {
 fn cancel_socket_io(socket: &TcpStream) {
     use std::os::windows::io::AsRawSocket;
     use windows::Win32::{Foundation::HANDLE, System::IO::CancelIoEx};
-    // SAFETY: the borrowed stream keeps this socket handle alive for the
-    // call. A null OVERLAPPED cancels pending operations on this handle only.
-    // No pending operations (ERROR_NOT_FOUND) is a normal teardown race.
+    // SAFETY: The stream keeps its Winsock handle live during the call. A null
+    // OVERLAPPED selects pending I/O on that handle.
     let _ = unsafe { CancelIoEx(HANDLE(socket.as_raw_socket() as *mut _), None) };
 }
 

@@ -251,7 +251,7 @@ impl OutboundProxy for Socks4Outbound {
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
         let probe =
             crate::common::http_probe::HttpProbe::new(test_url, timeout.min(HANDSHAKE_TIMEOUT))?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let stream = self.open(&target, probe.remaining()?)?;
         probe.finish(&stream)
     }

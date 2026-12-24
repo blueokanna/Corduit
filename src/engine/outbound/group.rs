@@ -814,7 +814,7 @@ impl OutboundProxy for GroupOutbound {
         let _guard = DispatchGuard::enter(self)?;
         if self.strategy == GroupStrategy::Relay {
             let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
-            let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+            let target = TargetAddr::from(&probe);
             let stream = self.dial.try_scope(|| {
                 chain::open(&self.registry, &self.members, &target, probe.remaining()?)
             })?;

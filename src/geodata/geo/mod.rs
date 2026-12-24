@@ -26,7 +26,8 @@ pub use geoip::{CompiledGeoIp, GeoIpIndex};
 pub use geosite::{CompiledGeoSite, GeoSiteIndex};
 
 use crate::common::error::Result;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -37,6 +38,22 @@ use std::sync::Arc;
 /// 20 MiB, so the limit only catches a wrong file — a video, an ISO, a truncated
 /// download — before it is parsed.
 pub const MAX_DATABASE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Bound the memory used to suppress duplicate diagnostics for absent labels.
+#[derive(Default)]
+struct MissingLabels(Mutex<HashSet<Box<str>>>);
+
+impl MissingLabels {
+    fn record(&self, label: &str) -> bool {
+        const MAX_LABELS: usize = 128;
+        const MAX_LABEL_BYTES: usize = 128;
+        if label.len() > MAX_LABEL_BYTES {
+            return false;
+        }
+        let mut labels = self.0.lock();
+        labels.len() < MAX_LABELS && !labels.contains(label) && labels.insert(label.into())
+    }
+}
 
 /// Which database a payload holds, decided by content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +310,18 @@ mod tests {
         let mut mmdb = vec![0u8; 16];
         mmdb.extend_from_slice(MMDB_TRAILER);
         assert_eq!(identify(&mmdb), DatabaseKind::Mmdb);
+    }
+
+    #[test]
+    fn missing_label_diagnostics_have_size_and_count_limits() {
+        let labels = MissingLabels::default();
+        assert!(!labels.record(&"x".repeat(129)));
+        for label in 0..128 {
+            assert!(labels.record(&label.to_string()));
+        }
+        assert!(!labels.record("0"));
+        assert!(!labels.record("new"));
+        assert_eq!(labels.0.lock().len(), 128);
     }
 
     /// A real database ends with its metadata map, not with the trailer, so the

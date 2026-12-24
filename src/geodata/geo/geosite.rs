@@ -18,7 +18,7 @@
 //! hundred megabytes, and a profile names perhaps a dozen. So the file is parsed
 //! once into *spans* — a name and a byte range per category — and a category is
 //! decoded into its matcher the first time a rule asks for it, then cached. The
-//! retained cost of an unused category is its name and sixteen bytes.
+//! index keeps metadata and an empty matcher slot for each unused category.
 //!
 //! ## Matching semantics
 //!
@@ -27,14 +27,15 @@
 //! case-insensitive match over the hostname — the same reading v2ray and Mihomo
 //! give them.
 
+use super::MissingLabels;
 use super::proto::Decoder;
 use crate::common::error::{Error, Result};
 use crate::rule_index::succinct::DomainMatcher;
-use parking_lot::RwLock;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Domain kinds, as the schema numbers them.
 const TYPE_PLAIN: u64 = 0;
@@ -49,6 +50,7 @@ struct TagMeta {
     name: Box<str>,
     /// Byte range of the `GeoSite` message body.
     span: Range<usize>,
+    compiled: OnceLock<std::result::Result<Arc<CompiledGeoSite>, Box<Error>>>,
 }
 
 /// A category decoded into structures that answer a match.
@@ -242,8 +244,7 @@ pub struct GeoSiteIndex {
     data: super::file::Bytes,
     tags: Vec<TagMeta>,
     by_name: HashMap<String, u32>,
-    compiled: RwLock<HashMap<u32, Arc<CompiledGeoSite>>>,
-    missing: RwLock<std::collections::HashSet<String>>,
+    missing: MissingLabels,
 }
 
 impl core::fmt::Debug for GeoSiteIndex {
@@ -330,7 +331,11 @@ impl GeoSiteIndex {
             }
             let id = tags.len() as u32;
             by_name.insert(name.to_ascii_lowercase(), id);
-            tags.push(TagMeta { name, span });
+            tags.push(TagMeta {
+                name,
+                span,
+                compiled: OnceLock::new(),
+            });
         }
 
         if tags.is_empty() {
@@ -341,8 +346,7 @@ impl GeoSiteIndex {
             data,
             tags,
             by_name,
-            compiled: RwLock::new(HashMap::new()),
-            missing: RwLock::new(std::collections::HashSet::new()),
+            missing: MissingLabels::default(),
         })
     }
 
@@ -363,14 +367,13 @@ impl GeoSiteIndex {
 
     /// Whether a category exists.
     pub fn has_tag(&self, tag: &str) -> bool {
-        self.by_name.contains_key(&tag.to_ascii_lowercase())
+        self.by_name.contains_key(lowercase_tag(tag).as_ref())
     }
 
     /// Whether `domain` belongs to `tag`.
     ///
-    /// An unknown category is a miss, and the first miss is reported once: a
-    /// profile that says `geosite:netflex` must not look like a rule that simply
-    /// never fires.
+    /// An unknown category is a miss. A bounded set of distinct missing labels
+    /// is reported for configuration diagnostics.
     pub fn matches(&self, tag: &str, domain: &str) -> bool {
         match self.compiled(tag) {
             Some(compiled) => compiled.matches(domain),
@@ -380,9 +383,9 @@ impl GeoSiteIndex {
 
     /// The compiled form of `tag`, compiling it on first use.
     pub fn compiled(&self, tag: &str) -> Option<Arc<CompiledGeoSite>> {
-        let key = tag.trim().to_ascii_lowercase();
-        let Some(&id) = self.by_name.get(&key) else {
-            if self.missing.write().insert(key.clone()) {
+        let key = lowercase_tag(tag.trim());
+        let Some(&id) = self.by_name.get(key.as_ref()) else {
+            if self.missing.record(&key) {
                 tracing::warn!(
                     "Geosite category '{key}' is not in the database ({} categories loaded); \
                      the rule that names it will never match",
@@ -391,41 +394,40 @@ impl GeoSiteIndex {
             }
             return None;
         };
-        if let Some(compiled) = self.compiled.read().get(&id) {
-            return Some(Arc::clone(compiled));
-        }
-
         let meta = self.tags.get(id as usize)?;
         let message = self.data.get(meta.span.clone())?;
-        let compiled = match CompiledGeoSite::compile(&meta.name, message) {
-            Ok(compiled) => Arc::new(compiled),
-            Err(error) => {
-                tracing::warn!(
+        let mut initialized = false;
+        let compiled = meta.compiled.get_or_init(|| {
+            initialized = true;
+            CompiledGeoSite::compile(&meta.name, message)
+                .map(Arc::new)
+                .map_err(Box::new)
+        });
+        if initialized {
+            match compiled {
+                Err(error) => tracing::warn!(
                     "Geosite category '{}' is unreadable and will not match: {error}",
                     meta.name
-                );
-                return None;
+                ),
+                Ok(compiled) if !compiled.rejected.is_empty() => tracing::warn!(
+                    "Geosite category '{}' compiled {} entries, {} unusable; matches may be incomplete: {:?}",
+                    compiled.name,
+                    compiled.domain_count,
+                    compiled.rejected.len(),
+                    &compiled.rejected[..compiled.rejected.len().min(3)],
+                ),
+                Ok(_) => {}
             }
-        };
-        if !compiled.rejected.is_empty() {
-            tracing::warn!(
-                "Geosite category '{}' compiled {} entries, {} unusable ({}); \
-                 matches may be incomplete",
-                compiled.name,
-                compiled.domain_count,
-                compiled.rejected.len(),
-                compiled
-                    .rejected
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            );
         }
-        let mut cache = self.compiled.write();
-        let entry = cache.entry(id).or_insert_with(|| Arc::clone(&compiled));
-        Some(Arc::clone(entry))
+        compiled.as_ref().ok().cloned()
+    }
+}
+
+fn lowercase_tag(tag: &str) -> Cow<'_, str> {
+    if tag.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(tag.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(tag)
     }
 }
 
@@ -607,8 +609,18 @@ mod tests {
     #[test]
     fn a_compiled_category_is_cached() {
         let index = GeoSiteIndex::open(sample()).expect("database");
-        let first = index.compiled("netflix").expect("compiled");
-        let second = index.compiled("Netflix").expect("compiled");
-        assert!(Arc::ptr_eq(&first, &second));
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers = ["netflix", "Netflix", "NETFLIX", " netflix "].map(|label| {
+                let index = &index;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    index.compiled(label).expect("compiled")
+                })
+            });
+            let cached = workers.map(|worker| worker.join().unwrap());
+            assert!(cached.iter().all(|entry| Arc::ptr_eq(&cached[0], entry)));
+        });
     }
 }

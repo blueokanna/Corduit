@@ -28,7 +28,7 @@ use courierust::courierust_http::{
     HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Version,
 };
 use std::collections::{HashSet, VecDeque};
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -242,39 +242,36 @@ pub(crate) fn parse_response_head(
 /// `Transfer-Encoding: chunked`. `is_head` must be true for HEAD requests
 /// (responses to HEAD carry no body).
 pub(crate) fn read_http_response<R: Read>(read: &mut R, is_head: bool) -> Result<Response<Body>> {
-    let mut pending: Vec<u8> = Vec::new();
-    let mut eof = false;
-
-    let deadline = Instant::now() + RESPONSE_DEADLINE;
-
-    let (status, headers, chunked, content_length) =
-        read_head(read, &mut pending, &mut eof, deadline)?;
+    let mut reader = BufReader::new(ResponseReader {
+        stream: read,
+        deadline: Instant::now() + RESPONSE_DEADLINE,
+    });
+    let (status, headers, chunked, content_length) = read_head(&mut reader)?;
 
     let no_body = is_head
         || status.is_informational()
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED;
 
-    let body: Vec<u8> = if no_body {
-        Vec::new()
-    } else if chunked {
-        read_chunked(read, &mut pending, &mut eof, deadline)?
-    } else if let Some(length) = content_length {
-        read_exact(read, &mut pending, &mut eof, deadline, length)?
-    } else {
-        // No framing: the origin is expected to close the connection.
-        read_until_eof(read, &mut pending, &mut eof, deadline)?
-    };
+    let mut body = Vec::new();
+    if !no_body {
+        if chunked {
+            read_chunked(&mut reader, &mut body)?;
+        } else if let Some(length) = content_length {
+            check_body_limit(length, MAX_RESPONSE_BODY_BYTES)?;
+            copy_body(&mut reader, &mut body, length)?;
+        } else {
+            read_until_eof(&mut reader, &mut body, MAX_RESPONSE_BODY_BYTES)?;
+        }
+    }
 
-    // Re-frame for the client: drop framing/hop-by-hop headers; the inbound
-    // emits its own Content-Length based on the buffered body.
     let mut resp_headers = HeaderMap::new();
     let connection_named = connection_tokens(&headers);
     for (name, value) in headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str())
-            || connection_named.contains(&lower)
-            || lower == "content-length"
+        let name_str = name.as_str();
+        if HOP_BY_HOP.contains(&name_str)
+            || connection_named.contains(name_str)
+            || name_str == "content-length"
         {
             continue;
         }
@@ -290,90 +287,69 @@ pub(crate) fn read_http_response<R: Read>(read: &mut R, is_head: bool) -> Result
     })
 }
 
+struct ResponseReader<'a, R> {
+    stream: &'a mut R,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for ResponseReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if Instant::now() >= self.deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "response deadline"));
+            }
+            match self.stream.read(buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
 /// Read the response head (status line + headers) and return the parsed
 /// status, header map, chunked flag and content-length.
-fn read_head<R: Read>(
-    read: &mut R,
-    pending: &mut Vec<u8>,
-    eof: &mut bool,
-    deadline: Instant,
-) -> Result<(StatusCode, HeaderMap, bool, Option<u64>)> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 2048];
-
-    // Locate the end of the header block. The status line and headers are
-    // scanned from `buf` (the accumulated head), which may contain a few
-    // body bytes after the `\r\n\r\n` separator.
-    let parsed = loop {
-        if buf.len() > MAX_RESPONSE_HEADER_BYTES {
-            return Err(Error::network(format!(
-                "Response headers exceeded {} bytes",
-                MAX_RESPONSE_HEADER_BYTES
-            )));
+fn read_head(read: &mut impl BufRead) -> Result<(StatusCode, HeaderMap, bool, Option<u64>)> {
+    let mut head = Vec::new();
+    let mut limited = read.take(MAX_RESPONSE_HEADER_BYTES as u64);
+    while limited.limit() > 0 {
+        let length = limited
+            .read_until(b'\n', &mut head)
+            .map_err(|e| Error::network(format!("Failed to read response headers: {e}")))?;
+        if length == 0 {
+            return Err(Error::network("Missing response header terminator"));
         }
-        if let Some(end) = find_subsequence(&buf, b"\r\n\r\n") {
-            let head = &buf[..end];
-            let rest = &buf[end + 4..];
-            let parsed = parse_head(head)?;
-            break (parsed.0, parsed.1, parsed.2, parsed.3, rest.to_vec());
+        if let Some(block) = head.strip_suffix(b"\r\n\r\n") {
+            return parse_head(block);
         }
-
-        if Instant::now() > deadline {
-            return Err(Error::network("Timed out waiting for response headers"));
-        }
-        let n = match read.read(&mut tmp) {
-            Ok(0) => {
-                *eof = true;
-                if buf.is_empty() {
-                    return Err(Error::network("No response received from server"));
-                }
-                return Err(Error::network(
-                    "Malformed response: missing header terminator",
-                ));
-            }
-            Ok(n) => n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => return Err(Error::network(format!("Failed to read response: {e}"))),
-        };
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let (status, headers, chunked, content_length, body_pending) = parsed;
-    // Preserve any bytes already read past the header block.
-    pending.clear();
-    pending.extend_from_slice(&body_pending);
-    Ok((status, headers, chunked, content_length))
+    }
+    Err(Error::network("Response headers exceed limit"))
 }
 
 /// Parse a response head block (status line + header lines) into
 /// `(status, headers, chunked, content_length)`.
 fn parse_head(head: &[u8]) -> Result<(StatusCode, HeaderMap, bool, Option<u64>)> {
-    let lines: Vec<&[u8]> = head.split(|b| *b == b'\n').collect();
+    let mut lines = head.split(|b| *b == b'\n');
     let status_line = lines
-        .first()
+        .next()
         .ok_or_else(|| Error::network("Empty response head"))?;
     let status_line = status_line.strip_suffix(b"\r").unwrap_or(status_line);
-
-    // HTTP/1.x <code> <reason>
     let status = parse_status(status_line)?;
 
     let mut headers = HeaderMap::new();
     let mut chunked = false;
     let mut content_length: Option<u64> = None;
 
-    for line in lines.iter().skip(1) {
+    for line in lines {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             continue;
         }
-        // Split on the first `:` (slice::split_once is unstable).
         let colon = line
             .iter()
             .position(|&b| b == b':')
@@ -452,257 +428,106 @@ fn parse_status(line: &[u8]) -> Result<StatusCode> {
     Ok(StatusCode::from_u16(code))
 }
 
-/// Read a chunked response body (RFC 7230 §4.1), returning decoded bytes.
-fn read_chunked<R: Read>(
-    read: &mut R,
-    pending: &mut Vec<u8>,
-    eof: &mut bool,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut buf = std::mem::take(pending);
-
+fn read_chunked(read: &mut impl BufRead, body: &mut Vec<u8>) -> Result<()> {
+    let mut line = Vec::new();
     loop {
-        // Read a chunk-size line.
-        let size_line = loop {
-            if let Some(pos) = find_subsequence(&buf, b"\r\n") {
-                let line = buf.drain(..pos + 2).collect::<Vec<_>>();
-                break line;
-            }
-            if buf.len() > 1024 {
-                return Err(Error::network("Chunk size line too long"));
-            }
-            if Instant::now() > deadline {
-                return Err(Error::network("Timed out reading chunk size"));
-            }
-            // Read into a growing buffer.
-            let mut tmp = [0u8; 2048];
-            let n = match read.read(&mut tmp) {
-                Ok(0) => {
-                    *eof = true;
-                    return Err(Error::network("EOF in chunk size line"));
-                }
-                Ok(n) => n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(Error::network(format!("Failed to read chunk size: {e}"))),
-            };
-            buf.extend_from_slice(&tmp[..n]);
-        };
-
-        let size_str = std::str::from_utf8(
-            size_line
-                .strip_suffix(b"\r\n")
-                .unwrap_or(&size_line)
-                .split(|b| *b == b';')
-                .next()
-                .unwrap_or_default(),
-        )
-        .map_err(|_| Error::network("Invalid chunk size"))?;
-        let size = usize::from_str_radix(size_str.trim(), 16)
-            .map_err(|_| Error::network("Invalid chunk size"))?;
-
+        let size = read_chunk_size(read, &mut line, 1024)?;
         if size == 0 {
-            loop {
-                if buf.starts_with(b"\r\n") {
-                    buf.drain(..2);
-                    break;
-                }
-                if let Some(pos) = find_subsequence(&buf, b"\r\n") {
-                    buf.drain(..pos + 2);
-                    break;
-                }
-                let mut tmp = [0u8; 2048];
-                let n = match read.read(&mut tmp) {
-                    Ok(0) => {
-                        *eof = true;
-                        return Err(Error::network("EOF in trailers"));
-                    }
-                    Ok(n) => n,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(Error::network(format!("Failed to read trailers: {e}"))),
-                };
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            break;
+            return discard_chunk_trailers(read, &mut line, MAX_RESPONSE_HEADER_BYTES);
         }
-
-        if out.len().saturating_add(size) > MAX_RESPONSE_BODY_BYTES {
-            return Err(Error::network("Response body exceeds limit"));
-        }
-
-        // Read exactly `size` data bytes + CRLF.
-        let target = out.len() + size;
-        while out.len() < target {
-            let need = target - out.len();
-            if !buf.is_empty() {
-                let take = std::cmp::min(need, buf.len());
-                out.extend_from_slice(&buf.drain(..take).collect::<Vec<_>>());
-                continue;
-            }
-            let mut tmp = [0u8; 2048];
-            let n = match read.read(&mut tmp) {
-                Ok(0) => {
-                    *eof = true;
-                    return Err(Error::network("EOF in chunk data"));
-                }
-                Ok(n) => n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(Error::network(format!("Failed to read chunk data: {e}"))),
-            };
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        // Consume the trailing CRLF after the chunk data.
-        if buf.is_empty() {
-            let mut crlf = [0u8; 2];
-            let n = match read.read(&mut crlf) {
-                Ok(0) => {
-                    *eof = true;
-                    return Err(Error::network("EOF in chunk CRLF"));
-                }
-                Ok(n) => n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(Error::network(format!("Failed to read chunk CRLF: {e}"))),
-            };
-            let _ = n;
-        } else {
-            buf.drain(..std::cmp::min(2, buf.len()));
-        }
+        check_body_limit(size, MAX_RESPONSE_BODY_BYTES - body.len())?;
+        copy_body(read, body, size)?;
+        read_chunk_end(read)?;
     }
-
-    *pending = buf;
-    Ok(out)
 }
 
-/// Read exactly `length` bytes (using any already-buffered bytes first).
-fn read_exact<R: Read>(
-    read: &mut R,
-    pending: &mut Vec<u8>,
-    eof: &mut bool,
-    deadline: Instant,
-    length: u64,
-) -> Result<Vec<u8>> {
-    if length > MAX_RESPONSE_BODY_BYTES as u64 {
+pub(super) fn read_chunk_size(
+    read: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> Result<u64> {
+    read_framing_line(read, line, limit)?;
+    let text = std::str::from_utf8(&line[..line.len() - 2])
+        .map_err(|_| Error::protocol("Invalid chunk size line"))?;
+    let size = text
+        .split_once(';')
+        .map_or(text, |(size, _)| size.trim_end_matches([' ', '\t']));
+    if text.chars().any(|c| c.is_control() && c != '\t')
+        || !size.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(Error::protocol("Invalid chunk size line"));
+    }
+    u64::from_str_radix(size, 16).map_err(|_| Error::protocol("Invalid chunk size"))
+}
+
+pub(super) fn discard_chunk_trailers(
+    read: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    mut remaining: usize,
+) -> Result<()> {
+    loop {
+        read_framing_line(read, line, remaining.min(8192))?;
+        remaining -= line.len();
+        if line == b"\r\n" {
+            return Ok(());
+        }
+        if !line.contains(&b':') || line[..line.len() - 2].contains(&b'\r') {
+            return Err(Error::protocol("Invalid chunk trailer"));
+        }
+    }
+}
+
+fn read_framing_line(read: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> Result<()> {
+    line.clear();
+    read.take(limit as u64)
+        .read_until(b'\n', line)
+        .map_err(|e| Error::network(format!("Failed to read chunk framing: {e}")))?;
+    if !line.ends_with(b"\r\n") {
+        return Err(Error::protocol(
+            "Incomplete or oversized chunk framing line",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn read_chunk_end(read: &mut impl Read) -> Result<()> {
+    let mut crlf = [0; 2];
+    read.read_exact(&mut crlf)
+        .map_err(|e| Error::network(format!("Failed to read chunk terminator: {e}")))?;
+    if crlf != *b"\r\n" {
+        return Err(Error::protocol("Missing CRLF after chunk"));
+    }
+    Ok(())
+}
+
+fn check_body_limit(length: u64, limit: usize) -> Result<()> {
+    if length > limit as u64 {
         return Err(Error::network("Response body exceeds limit"));
     }
-    let mut out: Vec<u8> = Vec::with_capacity(length as usize);
-    let mut buf = std::mem::take(pending);
-
-    while (out.len() as u64) < length {
-        if Instant::now() > deadline {
-            return Err(Error::network("Timed out reading response body"));
-        }
-        let need = (length as usize) - out.len();
-        if !buf.is_empty() {
-            let take = std::cmp::min(need, buf.len());
-            out.extend_from_slice(&buf.drain(..take).collect::<Vec<_>>());
-            continue;
-        }
-        let mut tmp = [0u8; 2048];
-        let n = match read.read(&mut tmp) {
-            Ok(0) => {
-                *eof = true;
-                return Err(Error::network("Connection closed before body was complete"));
-            }
-            Ok(n) => n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => return Err(Error::network(format!("Failed to read response body: {e}"))),
-        };
-        buf.extend_from_slice(&tmp[..n]);
-    }
-
-    *pending = buf;
-    Ok(out)
+    Ok(())
 }
 
-/// Read until EOF (close-delimited body), bounded by the size limit.
-fn read_until_eof<R: Read>(
-    read: &mut R,
-    pending: &mut Vec<u8>,
-    eof: &mut bool,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut buf = std::mem::take(pending);
+pub(super) fn copy_body(read: &mut impl Read, body: &mut impl Write, length: u64) -> Result<()> {
+    let copied = io::copy(&mut read.take(length), body)
+        .map_err(|e| Error::network(format!("Failed to read response body: {e}")))?;
+    if copied != length {
+        return Err(Error::network("Connection closed before body was complete"));
+    }
+    Ok(())
+}
 
-    loop {
-        if out.len() > MAX_RESPONSE_BODY_BYTES {
+fn read_until_eof(read: &mut impl BufRead, body: &mut Vec<u8>, limit: usize) -> Result<()> {
+    let copied = io::copy(&mut read.take(limit as u64), body)
+        .map_err(|e| Error::network(format!("Failed to read response body: {e}")))?;
+    if copied == limit as u64 {
+        let extra = read
+            .fill_buf()
+            .map_err(|e| Error::network(format!("Failed to read response body: {e}")))?;
+        if !extra.is_empty() {
             return Err(Error::network("Response body exceeds limit"));
         }
-        if Instant::now() > deadline {
-            return Err(Error::network("Timed out reading response body"));
-        }
-        if !buf.is_empty() {
-            let take = std::cmp::min(MAX_RESPONSE_BODY_BYTES - out.len(), buf.len());
-            out.extend_from_slice(&buf.drain(..take).collect::<Vec<_>>());
-            continue;
-        }
-        let mut tmp = [0u8; 2048];
-        let n = match read.read(&mut tmp) {
-            Ok(0) => {
-                *eof = true;
-                break;
-            }
-            Ok(n) => n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => return Err(Error::network(format!("Failed to read response body: {e}"))),
-        };
-        buf.extend_from_slice(&tmp[..n]);
     }
-
-    *pending = buf;
-    Ok(out)
-}
-
-/// Find the first occurrence of `needle` in `haystack`.
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -955,6 +780,41 @@ mod tests {
         let reply = read_http_response(&mut wire, false).unwrap();
         assert!(!reply.headers.contains_key("x"));
         assert!(!reply.headers.contains_key("y"));
+    }
+
+    #[test]
+    fn fragmented_response_keeps_all_body_framing_in_sync() {
+        struct SingleByte<'a>(&'a [u8]);
+        impl Read for SingleByte<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                let length = output.len().min(1);
+                self.0.read(&mut output[..length])
+            }
+        }
+        for wire in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef"[..],
+            &b"HTTP/1.0 200 OK\r\n\r\nabcdef"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3 ;x=y\r\nabc\r\n3\r\ndef\r\n0\r\nX-Note: test\r\nX-Other: test\r\n\r\n"[..],
+        ] {
+            let mut reader = SingleByte(wire);
+            let reply = read_http_response(&mut reader, false).unwrap();
+            assert_eq!(reply.body.as_bytes().unwrap(), b"abcdef");
+            assert!(reader.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn close_delimited_body_distinguishes_exact_limit_from_overflow() {
+        let mut body = Vec::new();
+        let mut exact = &b"abcd"[..];
+        read_until_eof(&mut exact, &mut body, 4).unwrap();
+        assert_eq!(body, b"abcd");
+
+        body.clear();
+        let mut oversized = &b"abcde"[..];
+        assert!(read_until_eof(&mut oversized, &mut body, 4).is_err());
+        assert_eq!(body, b"abcd");
+        assert_eq!(oversized, b"e");
     }
 
     #[test]

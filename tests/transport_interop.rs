@@ -5,7 +5,7 @@ use corduit::engine::config::UdpDelivery;
 use corduit::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use corduit::engine::{Config, Corduit};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -15,6 +15,25 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[path = "../src/engine/outbound/test_peer.rs"]
 mod test_peer;
+
+fn reserve_tcp_udp() -> (u16, (TcpListener, UdpSocket)) {
+    // TCP and UDP have independent port allocations. A TCP-only reservation
+    // can collide with the UDP origin or a peer's previous association.
+    for _ in 0..32 {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        match TcpListener::bind(addr) {
+            Ok(tcp) => return (addr.port(), (tcp, udp)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+                ) => {}
+            Err(error) => panic!("Cannot reserve TCP port at {addr}: {error}"),
+        }
+    }
+    panic!("Could not reserve a loopback port for both TCP and UDP");
+}
 
 fn check_tcp(proxy: &dyn OutboundProxy, http: &TcpListener, chained: bool) {
     probe_tcp(proxy, http, chained, WAIT).unwrap();
@@ -161,8 +180,7 @@ fn check_peer(inbound: &str, outbound: &str, expected: UdpDelivery) {
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let tcp_port = http.local_addr().unwrap().port();
     let udp_port = udp.local_addr().unwrap().port();
-    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = reservation.local_addr().unwrap().port();
+    let (port, reservation) = reserve_tcp_udp();
     let inbound = format!(r#"{inbound},"listen":"127.0.0.1","listen_port":{port}"#);
     let dual_stack = outbound.starts_with("type: vmess,")
         || outbound.contains("2022-blake3-")
@@ -228,6 +246,81 @@ fn check_peer(inbound: &str, outbound: &str, expected: UdpDelivery) {
 }
 
 #[test]
+#[ignore = "requires CORDUIT_GOST pointing to GOST v3.3.3"]
+fn gost_v1_external_peer() {
+    let binary = std::fs::canonicalize(std::env::var_os("CORDUIT_GOST").unwrap()).unwrap();
+    for (bind, immediate) in [
+        ("127.0.0.1:0", false),
+        ("127.0.0.1:0", true),
+        ("[::1]:0", false),
+        ("[::1]:0", true),
+    ] {
+        let reservation = TcpListener::bind(bind).unwrap();
+        let endpoint = reservation.local_addr().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut key = [0; 16];
+        getrandom::fill(&mut key).unwrap();
+        let password = format!("p{:032x}", u128::from_ne_bytes(key));
+        let listen = format!("relay://corduit:{password}@{endpoint}?nodelay={immediate}");
+        drop(reservation);
+        let mut server = test_peer::Peer(
+            Command::new(&binary)
+                .args(["-L", &listen])
+                .current_dir(directory.path())
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + WAIT;
+        loop {
+            assert!(server.0.try_wait().unwrap().is_none(), "GOST exited");
+            if TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "GOST failed to listen at {endpoint}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let ip = endpoint.ip();
+        let port = endpoint.port();
+        let profile = Config::import_yaml(&format!(
+            "proxies:\n  - {{name: eager, type: gost-relay, server: '{ip}', port: {port}, username: corduit, password: {password}, nodelay: true}}\n  - {{name: deferred, type: gost-relay, server: '{ip}', port: {port}, username: corduit, password: {password}, nodelay: false}}\n  - {{name: denied, type: gost-relay, server: '{ip}', port: {port}, username: corduit, password: incorrect, nodelay: true}}"
+        )).unwrap();
+        let corduit = Corduit::from_profile(profile).unwrap();
+        let manager = corduit.proxy_manager();
+        let manager = manager.outbound_manager();
+        let denied = manager.get_proxy("denied").unwrap();
+        let origin = TcpListener::bind(bind).unwrap();
+        let url = format!("http://{}/probe", origin.local_addr().unwrap());
+        let error = denied.test_http_latency(&url, WAIT).unwrap_err();
+        assert!(error.to_string().contains("GOST"), "{error}");
+        origin.set_nonblocking(true).unwrap();
+        assert_eq!(origin.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        // A default peer can hold success until the first downstream payload.
+        // Eager dials require the peer to send status before application data.
+        let modes: &[&str] = if immediate {
+            &["eager", "deferred"]
+        } else {
+            &["deferred"]
+        };
+        for &tag in modes {
+            let proxy = manager.get_proxy(tag).unwrap();
+            for origin in ["127.0.0.1:0", "[::1]:0"] {
+                check_tcp(&*proxy, &TcpListener::bind(origin).unwrap(), false);
+                let udp = UdpSocket::bind(origin).unwrap();
+                check_udp(&*proxy, &udp, TargetAddr::Ip(udp.local_addr().unwrap()));
+                check_isolated_datagrams(&*proxy, udp);
+            }
+            proxy.disconnect().unwrap();
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a loopback Mieru v3 server allowing TCP and UDP to loopback origins"]
 fn mieru_v3_loopback() {
     let port: u16 = std::env::var("CORDUIT_MIERU_PORT")
@@ -267,10 +360,8 @@ fn check_clash_client(binary: &str, args: &[&str], uot: Option<u8>) {
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
     let udp4 = UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp6 = UdpSocket::bind("[::1]:0").unwrap();
-    let socks_reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-    let ss_reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-    let socks_port = socks_reservation.local_addr().unwrap().port();
-    let inbound_port = ss_reservation.local_addr().unwrap().port();
+    let (socks_port, socks_reservation) = reserve_tcp_udp();
+    let (inbound_port, ss_reservation) = reserve_tcp_udp();
     let mut key = [0; 16];
     getrandom::fill(&mut key).unwrap();
     let password = format!("p{:032x}", u128::from_ne_bytes(key));
@@ -412,10 +503,8 @@ fn socks5_ingress_uot_with_sing_box() {
             udp4.local_addr().unwrap().port(),
             udp6.local_addr().unwrap().port(),
         ];
-        let inbound = TcpListener::bind("127.0.0.1:0").unwrap();
-        let front = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = inbound.local_addr().unwrap().port();
-        let front_port = front.local_addr().unwrap().port();
+        let (port, inbound) = reserve_tcp_udp();
+        let (front_port, front) = reserve_tcp_udp();
         let listener = Corduit::from_profile(Config::import_yaml(&format!(
             "general: {{ipv6: true, authentication: [{{username: tester, password: local-test}}]}}\n\
              inbounds: [{{type: {kind}, tag: edge, listen: 127.0.0.1, port: {port}}}]\n\
@@ -492,10 +581,8 @@ fn relay_uot_with_sing_box() {
             );
             let udp4 = UdpSocket::bind("127.0.0.1:0").unwrap();
             let udp6 = UdpSocket::bind("[::1]:0").unwrap();
-            let exit = TcpListener::bind("127.0.0.1:0").unwrap();
-            let entry = TcpListener::bind("127.0.0.1:0").unwrap();
-            let exit_port = exit.local_addr().unwrap().port();
-            let entry_port = entry.local_addr().unwrap().port();
+            let (exit_port, exit) = reserve_tcp_udp();
+            let (entry_port, entry) = reserve_tcp_udp();
             let entry_engine = Corduit::from_profile(Config::import_yaml(&format!(
                 "socks-port: {entry_port}\n\
                  dns: {{nameserver: [], hosts: {{exit.invalid: 127.0.0.1}}}}\n\

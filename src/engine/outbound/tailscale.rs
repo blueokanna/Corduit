@@ -1866,7 +1866,7 @@ impl OutboundProxy for TailscaleOutbound {
             Mode::Control(control) => {
                 let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
                 let deadline = Instant::now() + probe.remaining()?;
-                let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+                let target = TargetAddr::from(&probe);
                 let token = CancellationToken::new();
                 let link = control.connected(deadline, &token)?;
                 let remote = control.destination(&target, deadline)?;

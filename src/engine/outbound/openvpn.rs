@@ -26,7 +26,7 @@ mod transport;
 use self::config::Options;
 use self::data::PING;
 use self::negotiate::Session;
-use super::ip_stack::{IpLink, MAX_BURST, ipv4_destination, ipv4_hop, valid_ipv4 as valid_ip};
+use super::ip_stack::{IpLink, MAX_BURST, ipv4_destination, valid_ipv4 as valid_ip};
 use super::{OutboundProxy, RelayEntry, TargetAddr, TcpDialer, TcpHop, UdpReplySink};
 use crate::common::CancellationToken;
 use crate::common::socket::{resolve_destination, resolve_host};
@@ -34,7 +34,7 @@ use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
 #[cfg(test)]
 use crate::engine::config::OutboundType;
-use crate::engine::config::chain_options::connect_ip_unicast;
+use crate::engine::config::chain_options::{connect_ip_unicast, openvpn_hop};
 use crate::engine::error::{Error, Result};
 use courierust::courierust_net::outbound::generation;
 use parking_lot::Mutex;
@@ -255,7 +255,7 @@ impl RelayEntry for OpenVpnOutbound {
     }
 
     fn accepts_next_hop(&self, next: &TargetAddr) -> bool {
-        ipv4_hop(next)
+        openvpn_hop(next)
     }
 
     fn dial_entry(
@@ -317,7 +317,7 @@ impl OutboundProxy for OpenVpnOutbound {
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
         let deadline = Instant::now() + probe.remaining()?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let cancel = CancellationToken::new();
         let link = self.connected(deadline, &cancel)?;
         let remote = destination(&target, deadline, &link)?;

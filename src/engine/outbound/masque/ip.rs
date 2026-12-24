@@ -488,7 +488,7 @@ impl OutboundProxy for ConnectIpOutbound {
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
         let end = Instant::now() + probe.remaining()?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let token = CancellationToken::new();
         let (session, remote) = self.destination(&target, TCP, end, &token)?;
         let stream = session.link.tcp(remote, end, &token, Some(end))?;

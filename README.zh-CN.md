@@ -71,7 +71,7 @@ rules:
 
 节点和策略组可携带 Material Symbols 元数据，包括字形系列、填充、字重、粗细和光学尺寸。Rust 宿主通过 `OutboundConfig::icon_metadata()` 读取设置，并在自己的界面中渲染。[图标配置](wiki/Configuration.md#图标元数据)
 
-`relay` 按顺序连接 2 至 8 个不同的静态 TCP 节点，本机只拨号首跳。Snell、ShadowsocksR、Mieru 和未启用 TLS 的 GOST Relay 可用于任意一跳。启用 TLS 的 GOST Relay、OpenVPN 和 SSTP 仅限首跳。使用 OpenVPN 或 SSTP 时，第二跳须直接填写单播 IPv4 地址。完整限制见[各跳协议说明](wiki/Transports.zh-CN.md#故障切换与多跳代理)。
+`relay` 按顺序连接 2 至 8 个不同的静态 TCP 节点，本机只拨号首跳。Snell、ShadowsocksR、Mieru 和未启用 TLS 的 GOST Relay 可用于任意一跳。启用 TLS 的 GOST Relay、OpenVPN 和 SSTP 仅限首跳。OpenVPN 第二跳可填写单播 IPv4 或 IPv6 地址，地址族须由隧道协商取得。SSTP 第二跳须填写单播 IPv4 地址。[各跳协议说明](wiki/Transports.zh-CN.md#故障切换与多跳代理)
 
 末跳为 SOCKS5 或无插件 Shadowsocks 且设置 `udp-over-tcp: true` 时，UDP 可沿整条链转发。末跳要求旧版封装时选用 v1。各条链独立维护 UDP 关联，前置节点只需支持 TCP。[多跳 UDP 配置](wiki/Transports.zh-CN.md#故障切换与多跳代理)
 
@@ -153,7 +153,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## 部署与验证
 
-CI 使用固定版本的 Concord、mihomo 和 sing-box 进行回环互通测试。配置、WebAssembly 和报文使用覆盖率引导模糊测试，并按周执行更长的测试。[集成验收](wiki/Verification.zh-CN.md)
+CI 使用固定版本的 Concord、GOST、mihomo 和 sing-box 进行回环互通测试。QUIC 矩阵覆盖 Hysteria、Hysteria2 和 TUIC v5 上的 IPv4、IPv6 TCP 和 UDP。配置、WebAssembly 和报文使用覆盖率引导模糊测试，并按周执行更长的测试。[集成验收](wiki/Verification.zh-CN.md)
 
 只需本机访问时，监听地址应限制在回环接口。控制令牌、CA 私钥、订阅地址和提供器缓存均需限制访问。[TLS 检查](wiki/Profile-Workflows.zh-CN.md#授权范围内的-tls-检查) 要求客户端授权、独立签发 CA 和上游证书校验。该路径处理 CONNECT 隧道内的 HTTP/1.1，不覆盖 HTTP/2、HTTP/3 和协议升级。
 

@@ -19,23 +19,25 @@ fn start(kind: OutboundType) -> (Server, OutboundConfig) {
 }
 
 fn start_with(kind: OutboundType, tuic_v4: bool, disable_udp: bool) -> (Server, OutboundConfig) {
-    launch(kind, tuic_v4, disable_udp, false)
+    launch(kind, tuic_v4, disable_udp, None)
 }
 
 fn launch(
     kind: OutboundType,
     tuic_v4: bool,
     disable_udp: bool,
-    sing_box: bool,
+    sing_box: Option<&str>,
 ) -> (Server, OutboundConfig) {
     let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
     super::test_tls::write_fixture(dir.path());
-    let addr = UdpSocket::bind("127.0.0.1:0")
+    let addr = UdpSocket::bind(sing_box.unwrap_or("127.0.0.1:0"))
         .unwrap()
         .local_addr()
         .unwrap();
     let (env, args, settings) = match kind {
-        OutboundType::Hysteria | OutboundType::Hysteria2 | OutboundType::Tuic if sing_box => {
+        OutboundType::Hysteria | OutboundType::Hysteria2 | OutboundType::Tuic
+            if sing_box.is_some() =>
+        {
             let (inbound, alpn) = if kind == OutboundType::Hysteria {
                 (r#""type":"hysteria","up_mbps":100,"down_mbps":100,"users":[{"auth_str":"local-test"}]"#.to_string(), "hysteria")
             } else if kind == OutboundType::Hysteria2 {
@@ -51,14 +53,15 @@ fn launch(
                     "h3",
                 )
             };
+            let ip = addr.ip();
             let port = addr.port();
             let config = format!(
                 r#"{{
                 "log":{{"level":"info","output":"peer.log"}},
-                "inbounds":[{{{inbound},"listen":"127.0.0.1","listen_port":{port},
+                "inbounds":[{{{inbound},"listen":"{ip}","listen_port":{port},
                 "tls":{{"enabled":true,"alpn":["{alpn}"],"certificate_path":"cert.pem","key_path":"key.pem"}}}}],
                 "outbounds":[{{"type":"direct","tag":"origin"}}],
-                "route":{{"rules":[{{"ip_cidr":"127.0.0.1/32","action":"route","outbound":"origin"}},{{"action":"reject"}}]}}
+                "route":{{"rules":[{{"ip_cidr":["127.0.0.1/32","::1/128"],"action":"route","outbound":"origin"}},{{"action":"reject"}}]}}
             }}"#
             );
             ("CORDUIT_SING_BOX", vec!["run"], config)
@@ -118,7 +121,7 @@ fn launch(
     }
     let mut server = Server(command.current_dir(dir.path()).spawn().unwrap(), dir);
     let start = Instant::now();
-    if sing_box {
+    if sing_box.is_some() {
         super::test_peer::wait_ready(&mut server.0, server.1.path());
     } else {
         while UdpSocket::bind(addr).is_ok() {
@@ -327,16 +330,18 @@ mod tcp {
     }
 
     const IPV4_ORIGIN: &str = "127.0.0.1:0";
+    const IPV6_ORIGIN: &str = "[::1]:0";
 
-    fn verify_chain_entry(proxy: std::sync::Arc<dyn OutboundProxy>) {
+    fn verify_chain_entry(proxy: std::sync::Arc<dyn OutboundProxy>, origin: &str) {
         use super::super::{ProxyRegistry, build_outbound_proxy, chain};
-        let exit = TcpListener::bind(IPV4_ORIGIN).unwrap();
+        let exit = TcpListener::bind(origin).unwrap();
+        let addr = exit.local_addr().unwrap();
         exit.set_nonblocking(true).unwrap();
         let node = OutboundConfig {
             tag: "exit".into(),
             outbound_type: OutboundType::Http,
-            server: Some("127.0.0.1".into()),
-            port: Some(exit.local_addr().unwrap().port()),
+            server: Some(addr.ip().to_string()),
+            port: Some(addr.port()),
             options: Default::default(),
         };
         let registry = ProxyRegistry::default();
@@ -385,11 +390,11 @@ mod tcp {
 
     fn verified(
         proxy: &dyn OutboundProxy,
-        udp_origin: &str,
+        [tcp_origin, udp_origin]: [&str; 2],
         large_udp: bool,
         extra_packets: usize,
     ) {
-        let dest = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dest = TcpListener::bind(tcp_origin).unwrap();
         let url = format!("http://{}/probe?q=1", dest.local_addr().unwrap());
         dest.set_nonblocking(true).unwrap();
         let worker = std::thread::spawn(move || {
@@ -488,9 +493,9 @@ mod tcp {
     // The pinned peer suite runs serially. Exercise the same process-wide
     // notification the host sends when a TUN binding changes.
     #[cfg(feature = "hysteria2")]
-    fn change_network(proxy: &dyn OutboundProxy) {
+    fn change_network(proxy: &dyn OutboundProxy, origin: &str) {
         use courierust::courierust_net::outbound::network_changed;
-        let echo = UdpSocket::bind(IPV4_ORIGIN).unwrap();
+        let echo = UdpSocket::bind(origin).unwrap();
         let target = TargetAddr::Ip(echo.local_addr().unwrap());
         let timeout = Duration::from_secs(5);
         echo.set_read_timeout(Some(timeout)).unwrap();
@@ -526,24 +531,28 @@ mod tcp {
     #[test]
     #[ignore = "requires CORDUIT_SING_BOX with Hysteria v1"]
     fn sing_box_hysteria_v1_tcp_and_udp() {
-        let (_server, cfg) = launch(OutboundType::Hysteria, false, false, true);
-        let mut bad = super::super::HysteriaOutbound::new(wrong_password(&cfg)).unwrap();
-        bad.fixture_root = Some(CERT);
-        rejects_password(&bad);
-        let mut proxy = super::super::HysteriaOutbound::new(cfg).unwrap();
-        rejects_untrusted_certificate(&proxy);
-        proxy.fixture_root = Some(CERT);
-        multiple_replies(&proxy, IPV4_ORIGIN);
-        verified(&proxy, IPV4_ORIGIN, true, 0);
-        verify_chain_entry(std::sync::Arc::new(proxy));
+        for origin in [IPV4_ORIGIN, IPV6_ORIGIN] {
+            let (_server, cfg) = launch(OutboundType::Hysteria, false, false, Some(origin));
+            let mut bad = super::super::HysteriaOutbound::new(wrong_password(&cfg)).unwrap();
+            bad.fixture_root = Some(CERT);
+            rejects_password(&bad);
+            let mut proxy = super::super::HysteriaOutbound::new(cfg).unwrap();
+            rejects_untrusted_certificate(&proxy);
+            proxy.fixture_root = Some(CERT);
+            multiple_replies(&proxy, origin);
+            verified(&proxy, [origin; 2], true, 0);
+            verify_chain_entry(std::sync::Arc::new(proxy), origin);
+        }
     }
 
     #[cfg(feature = "tuic")]
     #[test]
     #[ignore = "requires CORDUIT_SING_BOX with TUIC v5"]
     fn sing_box_tuic_v5_tcp_and_udp() {
-        let (_server, cfg) = launch(OutboundType::Tuic, false, false, true);
-        check_tuic(cfg, false);
+        for origin in [IPV4_ORIGIN, IPV6_ORIGIN] {
+            let (_server, cfg) = launch(OutboundType::Tuic, false, false, Some(origin));
+            check_tuic(cfg, false, origin);
+        }
     }
 
     #[cfg(feature = "hysteria")]
@@ -558,7 +567,7 @@ mod tcp {
         rejects_untrusted_certificate(&proxy);
         proxy.fixture_root = Some(CERT);
         multiple_replies(&proxy, IPV4_ORIGIN);
-        verified(&proxy, IPV4_ORIGIN, true, 0);
+        verified(&proxy, [IPV4_ORIGIN; 2], true, 0);
     }
 
     #[cfg(feature = "hysteria")]
@@ -591,19 +600,21 @@ mod tcp {
     #[ignore = "set CORDUIT_HYSTERIA_V2 to Hysteria v2"]
     fn reference_server_v2_roundtrip() {
         let (_server, cfg) = start(OutboundType::Hysteria2);
-        check_hysteria2(cfg);
+        check_hysteria2(cfg, IPV4_ORIGIN);
     }
 
     #[cfg(feature = "hysteria2")]
     #[test]
     #[ignore = "requires CORDUIT_SING_BOX with Hysteria2"]
     fn sing_box_hysteria_v2_tcp_and_udp() {
-        let (_server, cfg) = launch(OutboundType::Hysteria2, false, false, true);
-        check_hysteria2(cfg);
+        for origin in [IPV4_ORIGIN, IPV6_ORIGIN] {
+            let (_server, cfg) = launch(OutboundType::Hysteria2, false, false, Some(origin));
+            check_hysteria2(cfg, origin);
+        }
     }
 
     #[cfg(feature = "hysteria2")]
-    fn check_hysteria2(mut cfg: OutboundConfig) {
+    fn check_hysteria2(mut cfg: OutboundConfig, origin: &str) {
         cfg.options.insert("up".into(), nextjson::Value::from(1));
         let mut bad = super::super::Hysteria2Outbound::new(wrong_password(&cfg)).unwrap();
         bad.fixture_root = Some(CERT);
@@ -611,10 +622,10 @@ mod tcp {
         let mut proxy = super::super::Hysteria2Outbound::new(cfg).unwrap();
         rejects_untrusted_certificate(&proxy);
         proxy.fixture_root = Some(CERT);
-        multiple_replies(&proxy, IPV4_ORIGIN);
-        change_network(&proxy);
-        verified(&proxy, IPV4_ORIGIN, true, 0);
-        verify_chain_entry(std::sync::Arc::new(proxy));
+        multiple_replies(&proxy, origin);
+        change_network(&proxy, origin);
+        verified(&proxy, [origin; 2], true, 0);
+        verify_chain_entry(std::sync::Arc::new(proxy), origin);
     }
 
     #[cfg(feature = "tuic")]
@@ -634,11 +645,11 @@ mod tcp {
     #[cfg(feature = "tuic")]
     fn tuic_roundtrip(v4: bool) {
         let (_server, cfg) = start_with(OutboundType::Tuic, v4, false);
-        check_tuic(cfg, v4);
+        check_tuic(cfg, v4, IPV4_ORIGIN);
     }
 
     #[cfg(feature = "tuic")]
-    fn check_tuic(mut cfg: OutboundConfig, v4: bool) {
+    fn check_tuic(mut cfg: OutboundConfig, v4: bool, tcp_origin: &str) {
         let mut bad = super::super::TuicOutbound::new(wrong_password(&cfg)).unwrap();
         bad.fixture_root = Some(CERT);
         rejects_password(&bad);
@@ -652,19 +663,19 @@ mod tcp {
             proxy.fixture_root = Some(CERT);
             // tuic-server 0.8.5 opens an IPv6 socket for all UDP destinations.
             // Winsock rejects IPv4 send_to on that socket with WSAEFAULT.
-            let origin = if v4 && cfg!(windows) {
-                "[::1]:0"
+            let udp_origin = if v4 && cfg!(windows) {
+                IPV6_ORIGIN
             } else {
-                IPV4_ORIGIN
+                tcp_origin
             };
-            multiple_replies(&proxy, origin);
+            multiple_replies(&proxy, udp_origin);
             verified(
                 &proxy,
-                origin,
+                [tcp_origin, udp_origin],
                 !v4 || mode == "quic",
                 if mode == "quic" { 105 } else { 0 },
             );
-            verify_chain_entry(std::sync::Arc::new(proxy));
+            verify_chain_entry(std::sync::Arc::new(proxy), tcp_origin);
         }
     }
 }

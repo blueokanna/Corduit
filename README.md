@@ -71,7 +71,7 @@ Subscription refreshes reuse unchanged nodes and their probe results. Changing a
 
 Nodes and groups can carry Material Symbols metadata, including family, fill, weight, grade and optical size. Rust hosts can read these settings through `OutboundConfig::icon_metadata()` and render them in their own interface. [Icon configuration](wiki/Configuration.md#图标元数据)
 
-A `relay` group chains two to eight distinct static TCP hops. Only the first hop is dialed locally. Snell, ShadowsocksR, Mieru and GOST Relay without TLS can run at any position. GOST Relay over TLS, OpenVPN and SSTP must come first. OpenVPN and SSTP require a unicast IPv4 literal for the second hop. See [hop restrictions](wiki/Transports.md#failover-and-ordered-chains) for the full list.
+A `relay` group chains two to eight distinct static TCP hops. Only the first hop is dialed locally. Snell, ShadowsocksR, Mieru and GOST Relay without TLS can run at any position. GOST Relay over TLS, OpenVPN and SSTP must come first. OpenVPN accepts a unicast IPv4 or IPv6 literal for the second hop, provided the tunnel negotiated that address family. SSTP requires a unicast IPv4 literal. See [hop restrictions](wiki/Transports.md#failover-and-ordered-chains) for the full list.
 
 A SOCKS5 or plugin-free Shadowsocks exit with `udp-over-tcp: true` can carry UDP through the entire chain. Select v1 when the exit requires it. Each chain keeps its own associations and the earlier hops need only TCP. [Relay UDP configuration](wiki/Transports.md#failover-and-ordered-chains)
 
@@ -153,7 +153,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## Operational boundaries
 
-CI checks loopback interoperability with pinned Concord, mihomo and sing-box releases. It also runs coverage-guided fuzzing for profiles, WebAssembly and packets, with longer runs on a weekly schedule. [Integration tests](wiki/Verification.md)
+CI checks loopback interoperability with pinned Concord, GOST, mihomo and sing-box releases. The QUIC matrix includes IPv4 and IPv6 TCP and UDP over Hysteria, Hysteria2 and TUIC v5. CI also runs coverage-guided fuzzing for profiles, WebAssembly and packets, with longer runs on a weekly schedule. [Integration tests](wiki/Verification.md)
 
 Keep listeners on loopback unless remote access is intentional. Protect controller tokens, CA keys, subscription URLs and provider caches. [TLS inspection](wiki/Profile-Workflows.md#authorized-tls-inspection) requires authorized clients, a dedicated signing CA and independent origin verification. It handles HTTP/1.1 over CONNECT. HTTP/2, HTTP/3 and upgraded protocols are outside the inspection path.
 

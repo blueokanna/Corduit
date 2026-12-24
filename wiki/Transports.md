@@ -22,7 +22,7 @@ Manual selectors follow the user's choice. Automatic groups filter for UDP befor
 | NaiveProxy | HTTP/2 CONNECT. UDP requires explicit UoT on a compatible peer. |
 | AnyTLS | Authenticated TLS sessions can be reused on the same network. Network changes invalidate old sessions. UDP defaults to UoT v2, with per-packet addressing when a domain reply needs an IP. Set `udp-over-tcp-version: 1` for legacy framing. Omit the version when disabling UDP. |
 | Mieru | v3 with `username` and `password`. The outer transport is TCP for both TCP streams and UDP associations. |
-| GOST Relay | `gost-relay` speaks Relay v1. Each UDP stream has one destination. Use `tls: true` to protect credentials. With `nodelay: true` the dial waits for peer status. The default permits status to arrive with the first reply, after the client may have written data. |
+| GOST Relay | `gost-relay` speaks Relay v1. Each UDP stream has one destination. Use `tls: true` to protect credentials. Corduit's `nodelay: true` waits for peer status during the dial and requires a server configured to send status immediately. The default permits status to arrive with the first reply, after the client may have written data. |
 | TUIC | Enable `tuic`. Use `version: 4` and `token`, or `version: 5` and `uuid` plus `password`. The credentials select the version when omitted. `udp-relay-mode` accepts `native` for datagrams or `quic` for streams. NewReno only, no 0-RTT. |
 | Hysteria | Enable `hysteria` for v1 TCP and UDP. Specify bandwidth in positive integer Mbps. FakeTCP and WeChat transports are unsupported. Both versions support multiple replies and fragment reassembly. |
 | Hysteria2 | Enable `hysteria2`. A connection becomes available to TCP and UDP only after the HTTP/3 authentication response returns status 233. UDP also requires QUIC DATAGRAM and `Hysteria-UDP: true` in the final response. |
@@ -162,4 +162,4 @@ For datagrams, set `udp-over-tcp: true` on a SOCKS5 or plugin-free Shadowsocks e
 | Any hop | SOCKS5, SOCKS4a, plain HTTP CONNECT, GOST Relay without TLS, Mieru, Snell v3–v5, ShadowsocksR and plugin-free Shadowsocks 2017 or 2022 |
 | Entry only | HTTPS proxies, NaiveProxy, AnyTLS, GOST Relay over TLS, SSH, VMess, VLESS, Trojan, ShadowQUIC, TUIC, Hysteria v1/v2, WireGuard, OpenVPN, SSTP, IKEv2 and CONNECT-IP |
 
-SSH requires an ASCII host at hop two. IP tunnels require a compatible unicast address. OpenVPN and SSTP require an IPv4 literal and a nonzero port. Corduit rejects a hostname at that position before opening the VPN, so the second hop never reaches the local DNS resolver.
+SSH requires an ASCII host at hop two. IP tunnels require a compatible unicast address and nonzero port. OpenVPN accepts IPv4 or IPv6 and checks the negotiated address family before opening the inner TCP connection. SSTP accepts IPv4. Corduit rejects a hostname at either tunnel's second hop before opening the VPN, so the second hop never reaches the local DNS resolver.

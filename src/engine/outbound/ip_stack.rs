@@ -35,7 +35,7 @@ const UDP_QUEUE_PACKETS: usize = 4;
 const UDP_QUEUE_BYTES: usize = 65536;
 const WIREGUARD_HEADROOM: usize = 32;
 
-pub(super) use crate::engine::config::chain_options::{ipv4_hop, valid_ipv4};
+pub(super) use crate::engine::config::chain_options::valid_ipv4;
 
 /// IPv4-only tunnels must skip AAAA answers even when they come first.
 pub(super) fn ipv4_destination(target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {

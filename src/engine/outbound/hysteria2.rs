@@ -655,7 +655,7 @@ impl OutboundProxy for Hysteria2Outbound {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
         let end = Instant::now() + probe.remaining()?;
         let conn = self.connect_until(end)?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let (send, recv) = conn.open_tcp_until(&target, end)?;
         probe.finish_stream(probe.bound_stream(Box::new(QuicStreamPair::new(send, recv))))
     }

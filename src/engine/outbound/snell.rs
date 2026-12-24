@@ -197,7 +197,7 @@ impl OutboundProxy for SnellOutbound {
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let stream = self.dial_entry(
             &CancellationToken::new(),
             &target,

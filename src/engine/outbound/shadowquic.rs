@@ -227,7 +227,7 @@ impl OutboundProxy for ShadowQuicOutbound {
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
         let probe = HttpProbe::new(test_url, timeout)?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let stream = self.open_tcp(&target, Instant::now() + probe.remaining()?, None)?;
         probe.finish_stream(probe.bound_stream(stream))
     }

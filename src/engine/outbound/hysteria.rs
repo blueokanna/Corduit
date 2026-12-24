@@ -282,7 +282,7 @@ impl OutboundProxy for HysteriaOutbound {
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let conn = self.get_or_create_connection(probe.remaining()?)?;
         let (send, recv) =
             conn.open_tcp_stream(&target, probe.remaining()?.min(CONTROL_READ_TIMEOUT))?;

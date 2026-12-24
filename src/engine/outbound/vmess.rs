@@ -672,10 +672,7 @@ impl OutboundProxy for VmessOutbound {
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
-        let target = match probe.url.host.parse() {
-            Ok(ip) => TargetAddr::Ip(std::net::SocketAddr::new(ip, probe.url.port)),
-            Err(_) => TargetAddr::Domain(probe.url.host.clone(), probe.url.port),
-        };
+        let target = TargetAddr::from(&probe);
         let stream = probe.bound_stream(self.connect_transport(probe.remaining()?)?);
         let end = Instant::now() + probe.remaining()?;
         probe.finish_stream(Box::new(self.open_stream(

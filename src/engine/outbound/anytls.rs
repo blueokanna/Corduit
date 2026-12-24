@@ -263,10 +263,7 @@ impl OutboundProxy for AnyTlsOutbound {
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
         let probe = HttpProbe::new(test_url, timeout)?;
-        let target = match probe.url.host.parse() {
-            Ok(ip) => TargetAddr::Ip(SocketAddr::new(ip, probe.url.port)),
-            Err(_) => TargetAddr::Domain(probe.url.host.clone(), probe.url.port),
-        };
+        let target = TargetAddr::from(&probe);
         let stream = self.open(
             &target,
             Instant::now() + probe.remaining()?.min(BUDGET),

@@ -122,7 +122,7 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                     !matches!(&hops[1].1, TargetAddr::Domain(name, _) if !name.is_ascii())
                 }
                 #[cfg(feature = "ip-tunnel")]
-                OpenVpn if index == 0 => ipv4_hop(&hops[1].1),
+                OpenVpn if index == 0 => openvpn_hop(&hops[1].1),
                 #[cfg(feature = "sstp")]
                 Sstp if index == 0 => ipv4_hop(&hops[1].1),
                 #[cfg(feature = "ip-tunnel")]
@@ -160,6 +160,16 @@ pub(crate) fn valid_ipv4(ip: std::net::Ipv4Addr) -> bool {
 #[cfg(feature = "ip-tunnel")]
 pub(crate) fn ipv4_hop(target: &TargetAddr) -> bool {
     matches!(target, TargetAddr::Ip(std::net::SocketAddr::V4(addr)) if addr.port() != 0 && valid_ipv4(*addr.ip()))
+}
+
+#[cfg(feature = "ip-tunnel")]
+pub(crate) fn openvpn_hop(target: &TargetAddr) -> bool {
+    match target {
+        TargetAddr::Ip(std::net::SocketAddr::V6(addr)) => {
+            addr.port() != 0 && addr.scope_id() == 0 && connect_ip_unicast(IpAddr::V6(*addr.ip()))
+        }
+        _ => ipv4_hop(target),
+    }
 }
 
 #[cfg(feature = "ip-tunnel")]

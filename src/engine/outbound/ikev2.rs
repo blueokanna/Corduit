@@ -777,7 +777,7 @@ impl OutboundProxy for Ikev2Outbound {
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
         let deadline = Instant::now() + probe.remaining()?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let remote = self.destination(&target, deadline)?;
         let token = CancellationToken::new();
         let link = self.connected(deadline, &token)?;

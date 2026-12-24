@@ -113,7 +113,7 @@ impl OutboundProxy for ShadowsocksOutbound {
         timeout: std::time::Duration,
     ) -> Result<std::time::Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let transport = self.connect_transport(probe.remaining()?)?;
         let stream = self.handshake_stream(probe.bound_stream(transport), &target, None)?;
         probe.finish_stream(Box::new(stream))

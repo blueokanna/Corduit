@@ -2,7 +2,8 @@
 //! (LCP + PAP / MS-CHAPv2 / EAP-MSCHAPv2 + IPCP), and the shared in-process
 //! IP stack for TCP/UDP relay.
 
-use super::ip_stack::{IpLink, ipv4_destination as destination, ipv4_hop};
+use super::ip_stack::{IpLink, ipv4_destination as destination};
+use crate::engine::config::chain_options::ipv4_hop;
 
 use super::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::common::cancel::CancellationToken;
@@ -539,7 +540,7 @@ impl OutboundProxy for SstpOutbound {
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
         let deadline = Instant::now() + probe.remaining()?;
-        let target = TargetAddr::Domain(probe.url.host.clone(), probe.url.port);
+        let target = TargetAddr::from(&probe);
         let remote = destination(&target, deadline)?;
         let token = CancellationToken::new();
         let link = self.connected(deadline, &token)?;

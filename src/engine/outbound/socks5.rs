@@ -123,10 +123,7 @@ impl OutboundProxy for Socks5Outbound {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
         let tcp = crate::common::socket::connect_host(&self.server, self.port, probe.remaining()?)?;
         let mut transport = probe.transport(&tcp);
-        self.connect_over(
-            &mut transport,
-            &TargetAddr::Domain(probe.url.host.clone(), probe.url.port),
-        )?;
+        self.connect_over(&mut transport, &TargetAddr::from(&probe))?;
         probe.finish(&tcp)
     }
 

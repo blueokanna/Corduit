@@ -1,8 +1,8 @@
-//! A single-threaded timer wheel for the synchronous engine.
+//! A single-threaded timer scheduler for the synchronous engine.
 //!
 //! Corduit needs timers for health checks, provider refresh and idle
 //! reaping, but has no async runtime to schedule onto. [`Timer`] is a
-//! dedicated scheduler thread with a binary heap of deadlines. Callbacks run
+//! dedicated scheduler thread with an ordered queue of deadlines. Callbacks run
 //! on the timer thread and must be short — long-running work should be
 //! delegated to the work-stealing pool *by the callback itself*
 //! ([`crate::common::exec::spawn`]).
@@ -15,11 +15,9 @@
 //!   no interval drift accumulation.
 //!
 //! Every schedule returns a [`TimerHandle`]; dropping it cancels the timer.
-//! A cancelled entry is removed from the wheel promptly, so it does not
-//! linger in memory.
+//! Cancelling a timer removes its pending deadline and callback immediately.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -33,21 +31,15 @@ struct Entry {
     job: Job,
     /// Present for repeating timers: the period.
     period: Option<Duration>,
-    /// The wall-clock anchor used to compute the next drift-free deadline.
-    anchor: Instant,
-    /// Number of completed firings (informational).
-    fires: u64,
 }
 
 /// Scheduler state, guarded by the mutex in [`Core`]. Holding it makes the
 /// whole [`Core`] `Sync` (parking_lot's `Mutex<T>` is `Sync` when `T: Send`),
 /// which is what lets the timer live in a `static`.
 struct Inner {
-    /// Min-heap of `(deadline, id)` — the scheduler's next-event list.
-    heap: BinaryHeap<Reverse<(Instant, u64)>>,
-    /// Live entries by id. Cancellation removes the entry here; the stale
-    /// heap entry is skipped when it surfaces.
-    entries: HashMap<u64, Entry>,
+    jobs: BTreeMap<(Instant, u64), Entry>,
+    /// The current deadline for each scheduled handle, including after rearming.
+    deadlines: BTreeMap<u64, Instant>,
     /// Monotonic id source.
     next_id: u64,
     shutdown: bool,
@@ -58,7 +50,14 @@ struct Core {
     wake: parking_lot::Condvar,
 }
 
-/// A timer wheel. Drop stops the scheduler thread (joins it).
+impl Inner {
+    fn schedule(&mut self, id: u64, deadline: Instant, entry: Entry) {
+        self.jobs.insert((deadline, id), entry);
+        self.deadlines.insert(id, deadline);
+    }
+}
+
+/// A timer scheduler. Drop stops and joins its thread.
 pub struct Timer {
     core: Arc<Core>,
     /// The scheduler thread; joined by [`Drop`].
@@ -70,11 +69,14 @@ impl Drop for Timer {
     /// condvar until `shutdown` is set, so the join returns promptly rather
     /// than waiting for the next deadline.
     fn drop(&mut self) {
-        {
+        let pending = {
             let mut inner = self.core.inner.lock();
             inner.shutdown = true;
-        }
-        self.core.wake.notify_all();
+            inner.deadlines.clear();
+            std::mem::take(&mut inner.jobs)
+        };
+        self.core.wake.notify_one();
+        drop(pending);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -92,8 +94,8 @@ impl Timer {
     pub fn new() -> Self {
         let core = Arc::new(Core {
             inner: parking_lot::Mutex::new(Inner {
-                heap: BinaryHeap::new(),
-                entries: HashMap::new(),
+                jobs: BTreeMap::new(),
+                deadlines: BTreeMap::new(),
                 next_id: 0,
                 shutdown: false,
             }),
@@ -114,7 +116,10 @@ impl Timer {
         loop {
             let mut guard = core.inner.lock();
             while !guard.shutdown {
-                let next = guard.heap.peek().map(|&Reverse((d, _))| d);
+                let next = guard
+                    .jobs
+                    .first_key_value()
+                    .map(|(&(deadline, _), _)| deadline);
                 match next {
                     None => core.wake.wait(&mut guard),
                     Some(deadline) => {
@@ -130,32 +135,22 @@ impl Timer {
                 return;
             }
 
-            let Some(Reverse((_deadline, id))) = guard.heap.pop() else {
+            let Some(((deadline, id), mut entry)) = guard.jobs.pop_first() else {
                 continue;
             };
-            let Some(mut entry) = guard.entries.remove(&id) else {
-                continue;
-            };
+            guard.deadlines.remove(&id);
+            drop(guard);
             if entry.cancelled.load(Ordering::Acquire) {
                 continue;
             }
-            drop(guard);
 
             (entry.job)();
-            entry.fires += 1;
-
             if let Some(period) = entry.period {
-                let mut deadline = entry.anchor + period;
-                while deadline <= Instant::now() {
-                    deadline += period;
-                }
-                entry.anchor = deadline - period;
+                let deadline = next_deadline(deadline, period, Instant::now());
                 let mut guard = core.inner.lock();
-                guard.next_id += 1;
-                let new_id = guard.next_id;
-                guard.heap.push(Reverse((deadline, new_id)));
-                guard.entries.insert(new_id, entry);
-                core.wake.notify_one();
+                if !guard.shutdown && !entry.cancelled.load(Ordering::Acquire) {
+                    guard.schedule(id, deadline, entry);
+                }
             }
         }
     }
@@ -170,10 +165,13 @@ impl Timer {
 
     /// Fire `f` every `period`, serialized (next tick starts after the
     /// previous callback completes).
+    ///
+    /// Panics if `period` is zero.
     pub fn every<F>(&self, period: Duration, f: F) -> TimerHandle
     where
         F: FnMut() + Send + 'static,
     {
+        assert!(!period.is_zero(), "timer period must be positive");
         self.insert(Instant::now() + period, Some(period), f)
     }
 
@@ -185,24 +183,43 @@ impl Timer {
         guard.next_id += 1;
         let id = guard.next_id;
         let cancelled = Arc::new(AtomicBool::new(false));
-        guard.heap.push(Reverse((deadline, id)));
-        guard.entries.insert(
+        let wake = guard
+            .jobs
+            .first_key_value()
+            .is_none_or(|(&(first, _), _)| deadline < first);
+        guard.schedule(
             id,
+            deadline,
             Entry {
                 cancelled: cancelled.clone(),
                 job: Box::new(f),
                 period,
-                anchor: deadline,
-                fires: 0,
             },
         );
-        self.core.wake.notify_one();
+        drop(guard);
+        if wake {
+            self.core.wake.notify_one();
+        }
         TimerHandle {
             core: self.core.clone(),
             id,
             cancelled,
         }
     }
+}
+
+fn next_deadline(previous: Instant, period: Duration, now: Instant) -> Instant {
+    let elapsed = now.duration_since(previous);
+    if elapsed < period {
+        return previous + period;
+    }
+    // Preserve the phase even after missing many ticks during a slow callback.
+    let remainder = elapsed.as_nanos() % period.as_nanos();
+    let into_period = Duration::new(
+        (remainder / 1_000_000_000) as u64,
+        (remainder % 1_000_000_000) as u32,
+    );
+    now + (period - into_period)
 }
 
 /// A live timer. Dropping or calling [`TimerHandle::cancel`] cancels it.
@@ -218,8 +235,20 @@ impl TimerHandle {
     pub fn cancel(&self) {
         if !self.cancelled.swap(true, Ordering::AcqRel) {
             let mut guard = self.core.inner.lock();
-            guard.entries.remove(&self.id);
-            self.core.wake.notify_one();
+            if let Some(deadline) = guard.deadlines.remove(&self.id) {
+                let key = (deadline, self.id);
+                let wake = guard
+                    .jobs
+                    .first_key_value()
+                    .is_some_and(|(first, _)| *first == key);
+                let entry = guard.jobs.remove(&key);
+                drop(guard);
+                if wake {
+                    self.core.wake.notify_one();
+                }
+                // A callback can own another handle on this same scheduler.
+                drop(entry);
+            }
         }
     }
 
@@ -235,7 +264,7 @@ impl Drop for TimerHandle {
     }
 }
 
-/// The process-wide timer wheel.
+/// The process-wide timer scheduler.
 pub fn timer() -> &'static Timer {
     static TIMER: std::sync::LazyLock<Timer> = std::sync::LazyLock::new(Timer::new);
     &TIMER
@@ -288,6 +317,56 @@ mod tests {
         handle.cancel();
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cancelling_a_burst_only_retains_live_deadlines() {
+        let timer = Timer::new();
+        let delay = Duration::from_secs(600);
+        let oldest = timer.after(delay, || {});
+        for _ in 0..10_000 {
+            drop(timer.after(delay, || {}));
+        }
+        let inner = timer.core.inner.lock();
+        assert_eq!(inner.jobs.len(), 1);
+        assert_eq!(inner.deadlines.len(), 1);
+        drop(inner);
+        drop(oldest);
+    }
+
+    #[test]
+    fn cancelling_after_a_repeating_timer_reschedules_releases_its_job() {
+        let timer = Timer::new();
+        let token = Arc::new(());
+        let captured = Arc::clone(&token);
+        let (ready, fired) = std::sync::mpsc::sync_channel(1);
+        let handle = timer.insert(Instant::now(), Some(Duration::from_secs(600)), move || {
+            std::hint::black_box(&captured);
+            let _ = ready.try_send(());
+        });
+        fired.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if timer.core.inner.lock().deadlines.contains_key(&handle.id) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        handle.cancel();
+        assert_eq!(Arc::strong_count(&token), 1);
+    }
+
+    #[test]
+    fn next_tick_preserves_phase_after_missed_periods() {
+        let start = Instant::now();
+        let period = Duration::from_nanos(10);
+        let now = start + Duration::from_secs(60) + Duration::from_nanos(3);
+        assert_eq!(
+            next_deadline(start, period, now),
+            now + Duration::from_nanos(7)
+        );
     }
 
     #[test]
