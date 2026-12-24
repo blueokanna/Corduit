@@ -199,17 +199,25 @@ fn coalesces_writes_and_preserves_simultaneous_network_input() {
     transport.set_nonblocking(true).unwrap();
     let delay = Duration::from_secs(1);
     let fallback = Duration::from_millis(5);
+    // A successful loopback send can precede read readiness. Establish the
+    // inputs to each poll without consuming either datagram.
+    let ready = |socket: &UdpSocket| assert!(wait([socket], [READ], delay).unwrap()[0].read);
     assert_eq!(signal.arm(delay, fallback), delay);
     for _ in 0..16 {
         signal.notify();
     }
+    ready(wake);
     assert!(!signal.readable(&transport, delay).unwrap());
     assert!(!queued(wake).unwrap());
     signal.arm(delay, fallback);
     transport.send(b"x").unwrap();
     signal.notify();
+    ready(&transport);
+    ready(wake);
     assert!(signal.readable(&transport, delay).unwrap());
-    assert_eq!(transport.recv(&mut [0]).unwrap(), 1);
+    let mut byte = [0];
+    assert_eq!(transport.recv(&mut byte).unwrap(), 1);
+    assert_eq!(byte, *b"x");
     assert!(!queued(wake).unwrap());
     assert_eq!(signal.arm(Duration::ZERO, fallback), Duration::ZERO);
     assert_eq!(DriverWake::default().arm(delay, fallback), fallback);

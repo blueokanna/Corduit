@@ -475,6 +475,21 @@ pub fn cancellation_for(connection: Option<&Arc<TrackedConnection>>) -> Cancella
         .unwrap_or_default()
 }
 
+/// A UDP peer can receive the packet while the sending worker is still
+/// returning from send(). Only successful sends are charged to the tracker.
+#[cfg(test)]
+#[track_caller]
+pub(super) fn assert_udp_counters<T: Eq + std::fmt::Debug>(expected: T, read: impl Fn() -> T) {
+    use std::time::Duration;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut actual = read();
+    while actual != expected && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+        actual = read();
+    }
+    assert_eq!(actual, expected);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1658,6 +1658,7 @@ rules:
     #[test]
     fn udp_reply_uses_the_pinned_datagram_port_and_rejects_another_sender() {
         use crate::engine::config::Config;
+        use crate::engine::connection_tracker::assert_udp_counters;
         use crate::engine::network::InstanceNetwork;
         use crate::engine::proxy::ProxyManager;
         let config: Config = nextjson::from_str(
@@ -1739,11 +1740,16 @@ rules:
             .unwrap();
         let mut bytes = [0; 32];
         assert_eq!(destination.recv_from(&mut bytes).unwrap().0, 0);
-        assert_eq!(tracker.route_totals(), (8, 8, 0, 0));
         let connections = tracker.get_all();
         assert_eq!(connections.len(), 1);
-        assert_eq!(connections[0].get_upload(), 8);
-        assert_eq!(connections[0].get_download(), 8);
+        let counters = || {
+            (
+                tracker.route_totals(),
+                connections[0].get_upload(),
+                connections[0].get_download(),
+            )
+        };
+        assert_udp_counters(((8, 8, 0, 0), 8, 8), counters);
 
         // The existing DIRECT mapping must not survive a mode change as a routing shortcut.
         let router = proxy.router();
@@ -1758,7 +1764,7 @@ rules:
         }
         router.set_runtime_proxy_mode(crate::engine::routing::proxy_mode::DIRECT);
         round_trip();
-        assert_eq!(tracker.route_totals(), (12, 12, 0, 0));
+        assert_udp_counters(((12, 12, 0, 0), 12, 12), counters);
         proxy.stop().unwrap();
         closed.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(tracker.active_count(), 0);

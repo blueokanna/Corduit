@@ -199,6 +199,7 @@ fn two_concurrent_socks5_connections() {
 
 #[test]
 fn socks5_udp_across_two_instances_pins_the_client_and_releases_both_controls() {
+    use crate::engine::connection_tracker::assert_udp_counters;
     use std::net::UdpSocket;
     use std::time::Instant;
 
@@ -267,8 +268,12 @@ fn socks5_udp_across_two_instances_pins_the_client_and_releases_both_controls() 
             assert_eq!(&bytes[..n], packet.as_slice());
         }
     }
-    assert_eq!(entry.connection_tracker().route_totals(), (0, 0, 2, 4));
-    assert_eq!(exit.connection_tracker().route_totals(), (2, 4, 0, 0));
+    assert_udp_counters(((0, 0, 2, 4), (2, 4, 0, 0)), || {
+        (
+            entry.connection_tracker().route_totals(),
+            exit.connection_tracker().route_totals(),
+        )
+    });
     drop(control);
     let deadline = Instant::now() + wait;
     for engine in [&entry, &exit] {
