@@ -722,8 +722,9 @@ fn run_udp_relay(
         let pool = pool.get_or_insert_with(|| {
             let reply_socket = Arc::clone(&udp_socket);
             let delivery = tracked.clone();
-            let sink = UdpReplySink::with_tracker(tracker.clone(), move |target, payload| {
-                if delivery.cancellation_token().is_cancelled() {
+            let cancelled = cancel.clone();
+            let sink = UdpReplySink::nonblocking(tracker.clone(), move |target, payload| {
+                if cancelled.is_cancelled() {
                     return;
                 }
                 match send_udp_reply(&reply_socket, src_addr, target, payload) {

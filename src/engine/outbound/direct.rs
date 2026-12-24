@@ -1,7 +1,10 @@
 //! DIRECT outbound: connect straight to the target.
 //!
 //! TCP uses the common bidirectional relay. Each UDP association gets a
-//! connected socket and a reply reader per destination.
+//! connected socket per destination. Nonblocking sinks can share a reader.
+
+#[cfg(any(unix, windows))]
+mod replies;
 
 use super::udp_sessions::{SessionSink, UdpSession, UdpSessions};
 use crate::common::socket::DialContext;
@@ -18,11 +21,14 @@ use std::time::{Duration, Instant};
 const DIRECT_UDP_SESSION_IDLE: Duration = Duration::from_secs(120);
 /// Read timeout of the session reader between liveness checks.
 const DIRECT_UDP_POLL: Duration = Duration::from_millis(500);
+const READER_NAME: &str = "corduit-direct-udp";
 
 pub struct DirectOutbound {
     config: OutboundConfig,
     dial: DialContext,
     udp_sessions: UdpSessions<DirectUdpSession>,
+    #[cfg(any(unix, windows))]
+    readers: replies::Pool,
 }
 
 impl OutboundProxy for DirectOutbound {
@@ -33,6 +39,8 @@ impl OutboundProxy for DirectOutbound {
 
     fn disconnect(&self) -> Result<()> {
         self.udp_sessions.disconnect();
+        #[cfg(any(unix, windows))]
+        self.readers.wake();
         Ok(())
     }
 
@@ -96,8 +104,19 @@ impl OutboundProxy for DirectOutbound {
 
     /// Session-based submission; replies stream back through `sink`.
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        #[cfg(any(unix, windows))]
+        if sink.nonblocking {
+            super::udp_sessions::validate(target, data.len())?;
+            let session = self.udp_sessions.get_or_schedule(
+                sink,
+                target,
+                |sink| Ok((self.open_udp(sink, target)?, ())),
+                |session, (), register| self.readers.schedule(session, register),
+            )?;
+            return session.send(data);
+        }
         self.udp_sessions
-            .submit(sink, target, data, "corduit-direct-udp", |sink| {
+            .submit(sink, target, data, READER_NAME, |sink| {
                 self.open_udp(sink, target)
             })
     }
@@ -136,6 +155,8 @@ impl DirectOutbound {
             config,
             dial,
             udp_sessions: UdpSessions::new(),
+            #[cfg(any(unix, windows))]
+            readers: replies::Pool::default(),
         }
     }
 
@@ -217,7 +238,11 @@ struct DirectUdpSession {
 
 impl UdpSession for DirectUdpSession {
     fn read_replies(session: Arc<Self>) {
-        pump_direct_udp_replies(session);
+        while session.sink.active() {
+            if !session.receive(datagram::recv(&session.socket, DIRECT_UDP_POLL)) {
+                break;
+            }
+        }
     }
 
     fn send(&self, data: &[u8]) -> Result<()> {
@@ -240,8 +265,7 @@ impl UdpSession for DirectUdpSession {
 }
 
 impl DirectUdpSession {
-    fn receive_burst(&self) -> std::io::Result<()> {
-        let packet = datagram::recv(&self.socket, DIRECT_UDP_POLL)?;
+    fn receive_burst(&self, packet: datagram::Datagram) -> std::io::Result<()> {
         let deliver = |packet: &[u8]| {
             let sink = self.sink.upgrade()?;
             *self.last_active.lock() = Instant::now();
@@ -266,6 +290,31 @@ impl DirectUdpSession {
         Ok(())
     }
 
+    fn receive(&self, first: std::io::Result<datagram::Datagram>) -> bool {
+        match first.and_then(|packet| self.receive_burst(packet)) {
+            Ok(()) => self.sink.active(),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                self.live()
+            }
+            Err(e) => {
+                tracing::debug!("DIRECT UDP session ended: {e}");
+                false
+            }
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.sink.active() && self.last_active.lock().elapsed() < DIRECT_UDP_SESSION_IDLE
+    }
+
     fn try_send(&self, data: &[u8]) -> Result<bool> {
         if !self.sink.active() {
             return Err(Error::network("DIRECT UDP association closed"));
@@ -277,31 +326,6 @@ impl DirectUdpSession {
             }
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
             Err(e) => Err(e),
-        }
-    }
-}
-
-fn pump_direct_udp_replies(session: Arc<DirectUdpSession>) {
-    while session.sink.active() {
-        match session.receive_burst() {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                if session.last_active.lock().elapsed() >= DIRECT_UDP_SESSION_IDLE {
-                    break;
-                }
-            }
-            Err(e) => {
-                tracing::debug!("DIRECT UDP session ended: {e}");
-                break;
-            }
         }
     }
 }

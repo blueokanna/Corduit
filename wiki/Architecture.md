@@ -96,6 +96,8 @@ RecurseX 0.2.7 的监听器直接调用解析器，分域表只接收固定域�
 
 DIRECT、SOCKS5、Shadowsocks 和 ShadowsocksR 共用[数据报收发](../src/common/datagram.rs)。在 Unix 和 Windows 上，套接字可读后才借用接收缓冲区，空闲时最多缓存 16 块。发送前按实际对端检查封装后的报文长度，IPv4 映射地址按 IPv4 处理。Socks5 的认证控制连接关闭时，读取线程丢弃已到达的迟到回复。
 
+SOCKS5 的非阻塞回包路径使用每个 DIRECT 出站各自的[读取线程池](../src/engine/outbound/direct/replies.rs)。在 Unix 和 Windows 上，每个线程最多管理 4 个套接字，每轮每个套接字最多读取 16 份应答。客户端、目的地址和网络代次仍分别决定映射。断开出站时，旧映射失效并唤醒读取线程。自定义回调和无法创建回环通知套接字的环境使用独立读取线程。
+
 [Snell 记录层](../src/protocol/snell.rs)处理双向密钥派生、认证和记录边界。入站负责鉴权与选路，出站负责拨号和握手。Snell 与 Shadowsocks 复用[盐值窗口](../src/protocol/salts.rs)，由[监听器注册表](../src/engine/inbound/protocol/psk.rs)按内核实例、协议和凭据摘要隔离。同一凭据在重载期间沿用原窗口。接收端先验证完整记录，再登记盐值，最后交付明文。
 
 [Vision 编解码器](../src/protocol/vless/vision.rs)由 VLESS 入站和出站共用。两端从握手开始按记录读取外层 TLS，避免预读同一 TCP 段中紧随 `DIRECT` 的字节。VLESS 响应头由 TLS 适配器写入，首个 XUDP 会话帧由 Vision 解码。XUDP 连接禁止切换为直传。

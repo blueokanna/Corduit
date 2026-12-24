@@ -184,15 +184,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         R: FnOnce(Arc<T>) + Send + 'static,
     {
         self.get_or_schedule(sink, target, open, |reader, read, register| {
-            std::thread::Builder::new()
-                .name(name.into())
-                .stack_size(crate::common::stream::RELAY_THREAD_STACK)
-                .spawn(move || {
-                    let _registration = register();
-                    read(reader);
-                })
-                .map_err(|e| Error::network(format!("Failed to spawn {name}: {e}")))?;
-            Ok(())
+            spawn_reader(name, reader, read, register)
         })
     }
 
@@ -259,6 +251,23 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
 }
 
 pub(super) type Register<T> = Box<dyn FnOnce() -> Registration<T> + Send>;
+
+pub(super) fn spawn_reader<T: Send + Sync + 'static>(
+    name: &'static str,
+    session: Arc<T>,
+    read: impl FnOnce(Arc<T>) + Send + 'static,
+    register: Register<T>,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(crate::common::stream::RELAY_THREAD_STACK)
+        .spawn(move || {
+            let _registration = register();
+            read(session);
+        })
+        .map_err(|e| Error::network(format!("Failed to spawn {name}: {e}")))?;
+    Ok(())
+}
 
 pub(super) struct Registration<T> {
     sessions: Weak<RwLock<Table<T>>>,

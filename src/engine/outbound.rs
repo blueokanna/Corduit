@@ -256,6 +256,8 @@ pub struct UdpReplySink {
     deliver: Arc<UdpReplyFn>,
     tracker: Arc<ConnectionTracker>,
     address: ReplyAddress,
+    #[cfg(any(unix, windows))]
+    nonblocking: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,6 +283,20 @@ impl UdpReplySink {
         Self::with_source_preference(tracker, ReplyAddress::Original, deliver)
     }
 
+    /// Only internal, nonblocking delivery callbacks may share a reply worker.
+    pub(crate) fn nonblocking<F>(tracker: Arc<ConnectionTracker>, deliver: F) -> Arc<Self>
+    where
+        F: Fn(&TargetAddr, &[u8]) + Send + Sync + 'static,
+    {
+        Arc::new(Self {
+            deliver: Arc::new(deliver),
+            tracker,
+            address: ReplyAddress::Original,
+            #[cfg(any(unix, windows))]
+            nonblocking: true,
+        })
+    }
+
     /// Some inbound wire formats can carry only a literal reply address.
     pub(crate) fn with_source_preference<F>(
         tracker: Arc<ConnectionTracker>,
@@ -294,6 +310,8 @@ impl UdpReplySink {
             deliver: Arc::new(deliver),
             tracker,
             address,
+            #[cfg(any(unix, windows))]
+            nonblocking: false,
         })
     }
 

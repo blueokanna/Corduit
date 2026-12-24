@@ -57,6 +57,8 @@ See [Protocols and forwarding](Transports.md) for wire modes, deployment constra
 
 For VMess, `Association` describes `udp_submit`. Reuse the same `UdpReplySink` for a client to retain its mapping and receive late or multiple replies. The blocking `relay_udp_packet` API returns at most one reply. VMess opens a separate stream for each blocking exchange.
 
+On Unix and Windows, the SOCKS5 listener uses [shared readers](../src/engine/outbound/direct/replies.rs) for nonblocking DIRECT UDP replies. Each worker handles up to four sockets and drains at most 16 replies per ready socket per pass. Each association retains its own destination mappings. Custom callbacks and systems without an IPv4 loopback signal socket use dedicated readers.
+
 These are local capabilities. A successful import cannot establish whether a server accepts the chosen credentials, transport options or UDP mode. The [build manifest](../Cargo.toml) lists the dependencies of every feature. Enable `tuic`, `hysteria` or `hysteria2` for the corresponding QUIC protocol. `reality`, `tls13` and `shadowtls` are separate build choices.
 
 ## Profiles and rules
