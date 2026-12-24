@@ -445,7 +445,7 @@ impl StreamHandle for TcpStream {
     }
 
     fn shutdown_shared(&self, how: Shutdown) -> io::Result<()> {
-        let result = TcpStream::shutdown(self, how);
+        let result = shutdown_tcp(self, how);
         // On Winsock shutdown prevents new reads but a pending recv can
         // remain blocked until the peer sends data or closes the connection.
         // Only cancellation/teardown owns both directions, never a FIN.
@@ -453,10 +453,46 @@ impl StreamHandle for TcpStream {
         if how == Shutdown::Both {
             cancel_socket_io(self);
         }
-        match result {
-            Err(error) if is_benign_shutdown_error(&error) => Ok(()),
-            other => other,
-        }
+        result
+    }
+}
+
+fn shutdown_tcp(socket: &TcpStream, how: Shutdown) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    if how != Shutdown::Both {
+        allow_timeouts_after_shutdown(socket);
+    }
+    match TcpStream::shutdown(socket, how) {
+        Err(error) if is_benign_shutdown_error(&error) => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+fn allow_timeouts_after_shutdown(socket: &TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    const SONPX_SETOPTSHUT: u32 = 1;
+    // Darwin rejects setsockopt once both halves have closed. A peer can
+    // send its final data and FIN together while a framed relay still has
+    // bytes to read. Enable rearming the read budget before sending our FIN.
+    let extensions = [SONPX_SETOPTSHUT, SONPX_SETOPTSHUT];
+    // SAFETY: The borrowed socket keeps the descriptor live. The two u32s
+    // have the layout of Darwin's so_np_extensions (flags, mask).
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NP_EXTENSIONS,
+            extensions.as_ptr().cast(),
+            std::mem::size_of_val(&extensions) as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        // A reset can close both halves before we get here. The following
+        // shutdown still determines the outcome of the half-close itself.
+        tracing::trace!(error = %io::Error::last_os_error(), "Could not allow a TCP timeout update after shutdown");
     }
 }
 
@@ -476,10 +512,7 @@ impl SyncStream for TcpStream {
     /// `shutdown(Write)` is `ENOTCONN` on macOS and a vanished peer can answer
     /// with a reset, but neither leaves the half usable.
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        match TcpStream::shutdown(self, how) {
-            Err(error) if is_benign_shutdown_error(&error) => Ok(()),
-            other => other,
-        }
+        shutdown_tcp(self, how)
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {
@@ -661,8 +694,6 @@ enum Side {
 impl Side {
     fn new(stream: BoxStream, shared: Option<SharedStream>) -> Self {
         match shared {
-            // The original handle is dropped. The transport stays open because
-            // the shared handle is a second descriptor for the same object.
             Some(shared) => Side::Shared(shared),
             None => Side::Serialized(Arc::new(Mutex::new(stream))),
         }
@@ -820,7 +851,6 @@ impl RelayControl {
                 return;
             }
             if Instant::now() < idle.at {
-                // Traffic can advance the deadline without scheduling a timer per chunk.
                 self.arm_idle_timer(&mut idle);
                 return;
             }
@@ -828,8 +858,6 @@ impl RelayControl {
             self.finished.store(true, Ordering::Release);
         }
         for side in self.sides.iter().filter_map(Weak::upgrade) {
-            // Serialized transports observe the stop between bounded I/O calls.
-            // Their shutdown can perform protocol I/O on the calling thread.
             if let Side::Shared(stream) = &*side {
                 let _ = stream.shutdown(Shutdown::Both);
             }
@@ -1427,6 +1455,27 @@ mod tests {
         assert!(SyncStream::shutdown(&client, Shutdown::Write).is_ok());
         assert!(SyncStream::shutdown(&client, Shutdown::Write).is_ok());
         assert!(SyncStream::shutdown(&client, Shutdown::Both).is_ok());
+    }
+
+    #[test]
+    fn tcp_can_rearm_read_timeout_after_both_fins() {
+        let (client, mut server) = socket_pair();
+        let mut client: BoxStream = Box::new(client);
+        let budget = Some(Duration::from_secs(3));
+        server.set_read_timeout(budget).unwrap();
+        server.set_write_timeout(budget).unwrap();
+        client.set_read_timeout(budget).unwrap();
+        client.finish_write().unwrap();
+
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        server.write_all(b"reply after FIN").unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"reply after FIN");
+        client.set_read_timeout(budget).unwrap();
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
     }
 
     /// A connected pair of loopback sockets, as a client/proxy or proxy/server
