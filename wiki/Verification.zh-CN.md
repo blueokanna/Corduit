@@ -125,6 +125,14 @@ Linux 验收脚本在同一隔离网络命名空间启动 OpenVPN 2.6。OpenVPN 
 
 ### SOCKS5 回环测量
 
+`dce417a` 分别对照 Concord `v0.1.1+3` 和 `v0.1.0+3`，每版各测八轮 TCP、UDP 和四种路由组合。[Windows x64 原始记录](../benches/relay/windows-x64-2026-12-25-policies.txt)包含程序摘要和 128 次测量。复测时给[对照脚本](../scripts/compare-relay.ps1)传入 `-ConcordVersion 0.1.1+3 -Rounds 8 -Record -RouteRules`，将结果保存为 ASCII 文本。用 `python scripts/summarize_relay.py <log> --require-routes` 核验每轮数据并计算中位数和配对差。
+
+对照 `v0.1.1+3` 时，Corduit 和 Concord 使用原生 `IP-CIDR` 的建连回显 P50 中位数分别为 440.75 和 439.55 µs。改用等价的[整数 Wasm 与 QuickJS 规则](../benches/relay/rules.rs)后，分别为 436.70 和 1,054.60 µs。每次先验证拒绝 `127.0.0.2`，再向 `127.0.0.1` 预热 32 次、计时 256 次。结果包含 TCP 建连、SOCKS5 协商和单字节回显，只适用于这条地址规则，无法推断 JSON 条件、配置转换或解释器本身的性能。
+
+Corduit 单路 TCP 下载八轮均较快，中位数为 1,358.15 对 1,126.50 MiB/s。八路下载中位数较低，为 5,364.25 对 6,165.80 MiB/s。UDP 吞吐八轮均较低，中位数为每秒 26,993.45 对 30,179.25 次请求。每轮代理 CPU 为 196 对 336 ms，工作集为 11.29 对 19.08 MiB。[完整对照表](Performance.md#http-规则和动态-dns-构建与-concord-对照)
+
+对照 `v0.1.0+3` 时，脚本建连回显 P50 中位数为 448.40 对 1,059.25 µs。记录保留了 Corduit 原生规则的两次高延迟。对照 `v0.1.1+3` 第四轮的 P99 为 1,838.6 µs，对照 `v0.1.0+3` 第五轮为 16,090.1 µs。现有数据无法确定原因。
+
 执行 `cargo bench --locked --bench relay -- --socks5-udp` 运行 [UDP 基准](../benches/relay/udp.rs)。每批 8 份请求、16 份应答，按批交替访问两个目标，逐份校验回复。[最初五轮测量](../benches/relay/windows-x64-2026-12-24-socks5-udp.txt)使用较早的构建。
 
 [配对记录](../benches/relay/windows-x64-2026-12-24-socks5-udp-paired.txt)覆盖 Corduit 0.4.9 的两个构建，各与 Concord v0.1.0+3 对测 12 轮。每轮交替启动顺序，每个进程预热 32 批、计时 512 批。第二组中，Corduit 与 Concord 的整批 P99 中位数分别为 320.35 和 370.55 µs，计时结束工作集分别为 11.21 和 18.71 MiB。吞吐配对差区间跨零。测试仅覆盖 IPv4 回环直连。批次耗时包含校验，内存样本无法反映峰值。[统计方法和结果](Performance.md#socks5-udp-配对测量)

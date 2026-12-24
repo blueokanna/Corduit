@@ -125,6 +125,14 @@ To use a separate server, set `CORDUIT_OPENVPN_SERVER`, `CORDUIT_OPENVPN_PORT`, 
 
 ### SOCKS5 loopback measurements
 
+On `dce417a`, each Concord release (`v0.1.1+3` and `v0.1.0+3`) ran eight rounds of TCP, UDP and four routing cases. The [Windows x64 log](../benches/relay/windows-x64-2026-12-25-policies.txt) records the executable hashes and all 128 trials. To repeat a series, pass `-ConcordVersion 0.1.1+3 -Rounds 8 -Record -RouteRules` to the [runner](../scripts/compare-relay.ps1) and save its output as ASCII. Run `python scripts/summarize_relay.py <log> --require-routes` to verify each round and report medians and paired differences.
+
+Against `v0.1.1+3`, native `IP-CIDR` rules gave median connection and echo P50s of 440.75 µs for Corduit and 439.55 µs for Concord. The equivalent [integer Wasm and QuickJS rules](../benches/relay/rules.rs) gave 436.70 and 1,054.60 µs. Each trial checked rejection of `127.0.0.2` and timed 256 allowed tunnels to `127.0.0.1` after 32 warmups. This includes TCP setup, SOCKS5 negotiation and a one-byte echo. The result applies to this address predicate only. It cannot establish the relative cost of JSON scripts, profile transforms or the interpreters in isolation.
+
+Corduit's single-stream TCP download was faster in all eight pairs (1,358.15 versus 1,126.50 MiB/s by median). Its median eight-stream download was lower (5,364.25 versus 6,165.80 MiB/s). UDP throughput was lower in every pair (26,993.45 versus 30,179.25 requests/s), with lower proxy CPU (196 versus 336 ms per trial) and working set (11.29 versus 19.08 MiB). [Full table](Performance.md#http-规则和动态-dns-构建与-concord-对照)
+
+The `v0.1.0+3` series gave scripted P50 medians of 448.40 and 1,059.25 µs. The log retains two high Corduit native-rule P99s, 1,838.6 µs in round four against `v0.1.1+3` and 16,090.1 µs in round five against `v0.1.0+3`. The measurements do not identify their cause.
+
 Run `cargo bench --locked --bench relay -- --socks5-udp` for the [UDP workload](../benches/relay/udp.rs). Each batch sends eight requests to one of two alternating destinations and checks all sixteen replies. The [initial five runs](../benches/relay/windows-x64-2026-12-24-socks5-udp.txt) used an earlier build.
 
 The [paired data](../benches/relay/windows-x64-2026-12-24-socks5-udp-paired.txt) cover two builds of Corduit 0.4.9, each tested against Concord v0.1.0+3 for 12 rounds. The proxies took turns running first. Each process handled 32 warmup batches and 512 timed batches. In the second series, the median batch P99 was 320.35 µs for Corduit and 370.55 µs for Concord. The corresponding working sets were 11.21 and 18.71 MiB at the end of the timed phase. The confidence interval for the median paired throughput difference included zero. These runs measure IPv4 loopback in direct mode. Batch times include validation, and the memory samples do not capture peaks.
