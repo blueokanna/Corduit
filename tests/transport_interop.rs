@@ -5,7 +5,7 @@ use corduit::engine::config::UdpDelivery;
 use corduit::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use corduit::engine::{Config, Corduit};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, UdpSocket};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -17,6 +17,15 @@ const WAIT: Duration = Duration::from_secs(10);
 mod test_peer;
 
 fn check_tcp(proxy: &dyn OutboundProxy, http: &TcpListener, chained: bool) {
+    probe_tcp(proxy, http, chained, WAIT).unwrap();
+}
+
+fn probe_tcp(
+    proxy: &dyn OutboundProxy,
+    http: &TcpListener,
+    chained: bool,
+    timeout: Duration,
+) -> Result<(), corduit::engine::Error> {
     let addr = http.local_addr().unwrap();
     http.set_nonblocking(true).unwrap();
     let host = if chained {
@@ -25,14 +34,20 @@ fn check_tcp(proxy: &dyn OutboundProxy, http: &TcpListener, chained: bool) {
         addr.to_string()
     };
     thread::scope(|scope| {
-        let probe = scope.spawn(|| proxy.test_http_latency(&format!("http://{host}/probe"), WAIT));
-        let deadline = Instant::now() + WAIT;
+        let probe =
+            scope.spawn(|| proxy.test_http_latency(&format!("http://{host}/probe"), timeout));
+        let deadline = Instant::now() + timeout;
         let mut connection = loop {
             match http.accept() {
                 Ok((io, _)) => break io,
-                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                    if probe.is_finished() {
-                        panic!("probe ended before reaching origin: {:?}", probe.join());
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if probe.is_finished() || Instant::now() >= deadline {
+                        return match probe.join().unwrap() {
+                            Err(error) => Err(error),
+                            Ok(_) => {
+                                panic!("HTTP probe succeeded without reaching the expected origin")
+                            }
+                        };
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -40,8 +55,8 @@ fn check_tcp(proxy: &dyn OutboundProxy, http: &TcpListener, chained: bool) {
             }
         };
         connection.set_nonblocking(false).unwrap();
-        connection.set_read_timeout(Some(WAIT)).unwrap();
-        connection.set_write_timeout(Some(WAIT)).unwrap();
+        connection.set_read_timeout(Some(timeout)).unwrap();
+        connection.set_write_timeout(Some(timeout)).unwrap();
         if chained {
             let expected = format!(
                 "CONNECT {host} HTTP/1.1\r\nHost: {host}\r\nProxy-Connection: keep-alive\r\n\r\n"
@@ -59,8 +74,8 @@ fn check_tcp(proxy: &dyn OutboundProxy, http: &TcpListener, chained: bool) {
             .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
             .unwrap();
         drop(connection);
-        probe.join().unwrap().unwrap();
-    });
+        probe.join().unwrap().map(drop)
+    })
 }
 
 fn check_udp(proxy: &dyn OutboundProxy, udp: &UdpSocket, target: TargetAddr) {
@@ -248,6 +263,7 @@ fn mieru_v3_loopback() {
 }
 
 fn check_clash_client(binary: &str, args: &[&str], uot: Option<u8>) {
+    eprintln!("Testing {binary}, UoT version {uot:?}");
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
     let udp4 = UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp6 = UdpSocket::bind("[::1]:0").unwrap();
@@ -301,17 +317,6 @@ fn check_clash_client(binary: &str, args: &[&str], uot: Option<u8>) {
             .spawn()
             .unwrap(),
     );
-    let address = ([127, 0, 0, 1], socks_port).into();
-    let deadline = Instant::now() + WAIT;
-    loop {
-        assert!(peer.0.try_wait().unwrap().is_none(), "{binary} exited");
-        if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{binary} failed to listen");
-        thread::sleep(Duration::from_millis(20));
-    }
-
     let client = Corduit::from_profile(
         Config::import_yaml(&format!(
             "proxies: [{{name: peer, type: socks5, server: 127.0.0.1, port: {socks_port}, udp: true}}]"
@@ -324,6 +329,23 @@ fn check_clash_client(binary: &str, args: &[&str], uot: Option<u8>) {
         .outbound_manager()
         .get_proxy("peer")
         .unwrap();
+    // mihomo binds the SOCKS port before its tunnel starts accepting work.
+    // Probe a separate origin so a startup reset cannot consume a test case.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(peer.0.try_wait().unwrap().is_none(), "{binary} exited");
+        let ready = TcpListener::bind("127.0.0.1:0").unwrap();
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(500));
+        match probe_tcp(&*proxy, &ready, false, timeout) {
+            Ok(()) => break,
+            Err(error) if Instant::now() >= deadline => {
+                panic!("{binary} did not forward a readiness request: {error}")
+            }
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
     check_tcp(&*proxy, &http, false);
     for origin in [udp4, udp6] {
         check_udp(

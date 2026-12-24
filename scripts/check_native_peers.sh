@@ -13,7 +13,9 @@ test -c /dev/net/tun
 test -d /run/sshd
 ip link set lo up
 
-work=$(mktemp -d /run/corduit-peers.XXXXXX)
+# OpenVPN executes the authentication hook. On hosts with a noexec /run,
+# keep the fixture on the same file system as the installed configuration.
+work=$(mktemp -d /etc/openvpn/corduit-peers.XXXXXX)
 peer_pid=
 stop_peer() {
     if [ -n "$peer_pid" ]; then
