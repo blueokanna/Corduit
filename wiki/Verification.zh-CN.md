@@ -179,7 +179,7 @@ Linux CI 使用 Clang 和 compiler-rt 分别执行三个目标。每周任务更
 
 [执行脚本](../scripts/fuzz_profiles.py)要求 LLVM 计数器与 PC 表项数一致、最终覆盖计数非零，且实际完成次数达到目标。语料和失败输入分别存放在 `target/profile-fuzz`、`target/wasm-fuzz` 与 `target/wire-fuzz`。用 `--work` 设置独立目录，用 `--runs` 增加次数。`CLANG` 指定编译器，`CORDUIT_LIBFUZZER` 指定运行库归档路径。Windows x64 的 MSVC 构建会自动查找 `clang_rt.asan_dynamic_runtime_thunk-x86_64.lib` 来链接计数器边界，可用 `--runtime` 覆盖路径。AddressSanitizer 需要另行插桩。语料库不得包含生产凭据。
 
-Windows x64 使用种子 `20261225` 完成了 50,000 次配置、100,000 次 WebAssembly 和 1,000,000 次报文测试。LLVM 覆盖计数分别为 11,685、4,851 和 1,224。三个测试程序的计数器数量均与 PC 表项数一致。覆盖计数受构建和语料影响。
+在 Windows x64 上，`18ac269` 使用种子 `20261225` 和新建语料库完成了 50,000 次配置、100,000 次 WebAssembly 和 1,000,000 次报文测试。LLVM 覆盖计数依次为 11,767、4,892 和 1,225。三个程序的计数器数量与各自的 PC 表项数一致，依次为 88,969、184,771 和 2,888。计数受构建和语料影响。
 
 ## 兼容范围与设备验收
 

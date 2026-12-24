@@ -16,7 +16,8 @@ WORKLOAD = {
 METRICS = {
     'tcp': ('upload_MiB_s', 'download_MiB_s', 'duplex_MiB_s', 'parallel_MiB_s',
             'rtt_p50_us', 'rtt_p95_us', 'rtt_p99_us', 'cpu_ms_per_GiB', 'idle_private', 'loaded_rss'),
-    'udp': ('requests_s', 'batch_p50_us', 'batch_p95_us', 'batch_p99_us', 'cpu_ms', 'loaded_rss'),
+    'udp': ('requests_s', 'batch_p50_us', 'batch_p95_us', 'batch_p99_us', 'cpu_ms',
+            'loaded_rss', 'loaded_private'),
     'route': ('connect_p50_us', 'connect_p95_us', 'connect_p99_us', 'cpu_ms', 'loaded_rss'),
 }
 ENGINES = ('corduit', 'concord')
@@ -25,8 +26,29 @@ UDP_ORDER = ('baseline corduit concord', 'corduit concord baseline', 'concord ba
              'concord corduit baseline', 'baseline concord corduit', 'corduit baseline concord')
 
 
+def check_samples(row, protocol, index):
+    # Memory samples come from the Windows proxy process, in bytes. Check the
+    # snapshots and signed deltas even when the report omits a column.
+    phases = {'route': ('loaded',), 'udp': ('warm', 'loaded', 'closed'),
+              'tcp': ('warm', 'idle', 'loaded', 'closed')}[protocol]
+    units = ('rss',) if protocol == 'route' else ('rss', 'private')
+    for unit in units:
+        samples = {phase: int(row[f'{phase}_{unit}']) for phase in phases}
+        if min(samples.values()) <= 0:
+            raise ValueError(f'invalid {unit} sample at line {index}')
+        if protocol == 'tcp':
+            field = 'delta_bytes' if unit == 'rss' else 'delta_private'
+            if int(row[field]) != samples['idle'] - samples['warm']:
+                raise ValueError(f'inconsistent {field} at line {index}')
+    cpu = int(row['cpu_ms'])
+    # The driver transfers 256 MiB in each of five directions or phases.
+    if cpu < 0 or cpu >= 2**64 or (protocol == 'tcp' and float(row['cpu_ms_per_GiB']) != cpu / 1.25):
+        raise ValueError(f'inconsistent CPU time at line {index}')
+
+
 def parse(lines, rounds, require_routes=False, udp_baseline=False):
     series = {}
+    peers = set()
     release = None
     driver = None
     baseline = None
@@ -42,9 +64,13 @@ def parse(lines, rounds, require_routes=False, udp_baseline=False):
                     or not re.fullmatch('[a-f0-9]{64}', digest) or digest == driver):
                 raise ValueError(f'invalid or unexpected UDP baseline at line {index}')
             baseline = digest
-        elif header := re.fullmatch(r'Concord (v\S+) SHA-256: [a-fA-F0-9]{64}', line):
+        elif header := re.fullmatch(r'Concord (v\S+) SHA-256: ([a-fA-F0-9]{64})', line):
             if not driver:
                 raise ValueError(f'missing driver before release at line {index}')
+            digest = header[2].lower()
+            if digest in (driver, baseline) or digest in peers:
+                raise ValueError(f'reused executable at line {index}')
+            peers.add(digest)
             release = header[1]
             if release in series or udp_baseline and series:
                 raise ValueError(f'duplicate release at line {index}')
@@ -67,12 +93,17 @@ def parse(lines, rounds, require_routes=False, udp_baseline=False):
             else:
                 pair, position = divmod(len(samples), 2)
                 expected = (ENGINES[(pair + position) % 2], None)
-            if (len(row) != len(fields) or (row['name'], row.get('policy')) != expected
-                    or int(row['round']) != pair + 1
-                    or any(int(row[k]) != v for k, v in WORKLOAD[protocol].items())):
-                raise ValueError(f'unexpected fields, order or workload at line {index}')
-            values = {k: float(row[k]) for k in METRICS[protocol]}
-            if any(not math.isfinite(v) or v < 0 for v in values.values()):
+            try:
+                if (len(row) != len(fields) or (row['name'], row.get('policy')) != expected
+                        or int(row['round']) != pair + 1
+                        or any(int(row[k]) != v for k, v in WORKLOAD[protocol].items())):
+                    raise ValueError(f'unexpected fields, order or workload at line {index}')
+                check_samples(row, protocol, index)
+                values = {k: float(row[k]) for k in METRICS[protocol]}
+            except KeyError as error:
+                raise ValueError(f'missing {error.args[0]} at line {index}') from error
+            if any(not math.isfinite(v) or v < 0 or (v == 0 and k.endswith('_s'))
+                   for k, v in values.items()):
                 raise ValueError(f'invalid measurement at line {index}')
             prefix = {'route': 'connect', 'tcp': 'rtt', 'udp': 'batch'}[protocol]
             p50, p95, p99 = (values[f'{prefix}_p{p}_us'] for p in (50, 95, 99))
@@ -107,7 +138,7 @@ def report(series, udp_baseline=False):
     for version, group in series.items():
         for protocol, samples in group.items():
             for key in METRICS[protocol]:
-                scale = 2**20 if key in ('idle_private', 'loaded_rss') else 1
+                scale = 2**20 if key.endswith(('_private', '_rss')) else 1
                 label = key + ('_MiB' if scale > 1 else '')
                 def values(policy, peer='concord'):
                     return [[row[key] / scale for engine, kind, row in samples

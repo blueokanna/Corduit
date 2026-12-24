@@ -49,7 +49,9 @@ jobs:
 
       - name: Verify published relay trials and parser checks
         if: runner.os == 'Linux'
-        run: python3 scripts/test_relay_logs.py
+        run: |
+          python3 scripts/test_relay_logs.py
+          python3 scripts/test_fuzz_profiles.py
 
       - name: Report Rust file sizes against the first parent
         if: runner.os == 'Linux'

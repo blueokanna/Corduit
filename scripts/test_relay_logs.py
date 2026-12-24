@@ -48,11 +48,27 @@ class RelayLogs(unittest.TestCase):
                 parse(case, 12, udp_baseline=True)
         for src, dst in [('replies=8192', 'replies=8191'), ('round=1 ', 'round=2 '),
                          ('batch_p95_us=', 'batch_p95_us=9999999'), ('cpu_ms=', 'cpu_ms=-'),
+                         ('loaded_private=', 'missing='), ('warm_rss=', 'warm_rss=-'),
                          ('name=baseline', 'name=baseline name=baseline')]:
             case = lines.copy()
             case[first] = case[first].replace(src, dst)
             with self.subTest(field=src), self.assertRaises(ValueError):
                 parse(case, 12, udp_baseline=True)
+
+    def test_rejects_invalid_samples_and_reused_peers(self):
+        lines = log('policies')
+        for field, invalid in [('delta_private', '0'), ('delta_bytes', '0'), ('cpu_ms_per_GiB', '1'),
+                               ('requests_s', '0'), ('parallel_MiB_s', 'nan'), ('connect_p99_us', 'inf')]:
+            case = lines.copy()
+            index = next(i for i, line in enumerate(case) if f' {field}=' in line)
+            value = next(part for part in case[index].split() if part.startswith(field + '='))
+            case[index] = case[index].replace(value, f'{field}={invalid}')
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                parse(case, 8, require_routes=True)
+        first, second = [i for i, line in enumerate(lines) if line.startswith('Concord v')]
+        lines[second] = lines[second].rsplit(' ', 1)[0] + ' ' + lines[first].split()[-1]
+        with self.assertRaises(ValueError):
+            parse(lines, 8, require_routes=True)
 
 
 if __name__ == '__main__':

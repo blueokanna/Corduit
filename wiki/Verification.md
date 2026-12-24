@@ -173,7 +173,7 @@ Linux CI runs the targets independently with Clang and compiler-rt. The weekly w
 
 Profile generation includes quoted HTTP conditions, reusable scripts and live DNS policies. The Wasm target compares the result of a named JSON predicate against the original URL or User-Agent bytes, including invalid UTF-8 and characters that need JSON escaping.
 
-On Windows x64, seed `20261225` completed 50,000 profile, 100,000 WebAssembly and 1,000,000 packet iterations. LLVM reported coverage counts of 11,685, 4,851 and 1,224 respectively. The counter and PC table sizes matched in each binary. These counts depend on the build and corpus.
+On Windows x64, `18ac269` completed 50,000 profile, 100,000 WebAssembly and 1,000,000 packet iterations with seed `20261225` and fresh corpora. LLVM reported coverage counts of 11,767, 4,892 and 1,225 respectively. Each binary had matching counter and PC table sizes (88,969, 184,771 and 2,888). Counts depend on the build and corpus.
 
 - [Profiles](../fuzz/fuzz_targets/profile_roundtrip.rs) compares YAML and RustBinary round trips across `rematch`, both orders of `src` and `no-resolve`, nested rules, role-specific DNS, Fake-IP rule references, group strategies, `disable-udp`, Material Symbols axes and transport options.
 - [WebAssembly](../fuzz/fuzz_targets/wasm_transform.rs) feeds raw modules and mutated function bodies to the production decoder. Independent Rust models check integer expressions, fills, overlapping copies and unaligned loads. A 16-slot table model verifies initialization, growth, null entries and indirect calls after mutations. The guest has bounded memory and fuel and no host imports.
