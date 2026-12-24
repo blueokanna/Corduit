@@ -27,6 +27,7 @@ TESTS = (
     'engine::outbound::ip_stack::wireguard_tests::wireguard_interop_chain_negotiates_inside_the_tunnel_and_cancels_only_one_flow',
     'engine::outbound::naive::interop::reference_server_stream_udp',
     'engine::outbound::naive::tests::reference_server_naive_h2',
+    'engine::outbound::quic_interop::tcp::loss::sing_box_recovers_streams_through_loss_reordering_and_duplication',
     'engine::outbound::quic_interop::tcp::sing_box_hysteria_v1_tcp_and_udp',
     'engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_tcp_and_udp',
     'engine::outbound::quic_interop::tcp::sing_box_tuic_v5_tcp_and_udp',

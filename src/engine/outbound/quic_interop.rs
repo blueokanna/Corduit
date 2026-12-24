@@ -315,6 +315,9 @@ mod tcp {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    #[cfg(all(feature = "tuic", feature = "hysteria", feature = "hysteria2"))]
+    mod loss;
+
     fn rejects_untrusted_certificate(proxy: &dyn OutboundProxy) {
         let dest = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/probe?q=1", dest.local_addr().unwrap());

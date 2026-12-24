@@ -1295,14 +1295,20 @@ impl QuicConn {
             self.retire_stream(st, stream_id);
             return Ok(());
         }
+        let was_empty = s.receive.is_empty();
         if end.saturating_sub(s.recv_contig) > MAX_RECV_BUFFER
             || !s.receive.insert(s.recv_contig, offset, data)
         {
             return Err(QuicError::Protocol("receive buffer overflow".into()));
         }
 
-        s.recv_notify.notify_waiters();
-        st.streams_notify.notify_waiters();
+        // Readers check the queue under this same lock before parking. A
+        // gap or an already readable stream needs no extra wake. FIN can
+        // make a peer stream acceptable even before a missing prefix arrives.
+        if fin || (was_empty && !s.receive.is_empty()) {
+            s.recv_notify.notify_waiters();
+            st.streams_notify.notify_waiters();
+        }
         Ok(())
     }
 
@@ -2904,6 +2910,63 @@ mod tests {
         }
         assert!(conn.send_datagram(&mut st, vec![0]).is_err());
         assert_eq!(st.datagram_tx.len(), MAX_DATAGRAM_QUEUE);
+    }
+
+    #[test]
+    fn stream_wakes_readers_on_new_readable_data_and_fin() {
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        let input = st.streams_notify.clone();
+        conn.on_stream(&mut st, 3, 2, b"cd".to_vec(), false)
+            .unwrap();
+        let reader = conn.stream_recv_notify(&st, 3);
+        let check = |expected| {
+            assert_eq!(input.notified(), expected);
+            assert_eq!(reader.notified(), expected);
+        };
+        check(false);
+        assert_eq!(conn.accept_uni_ready(&mut st), None);
+        conn.on_stream(&mut st, 3, 0, b"ab".to_vec(), false)
+            .unwrap();
+        check(true);
+        assert_eq!(conn.accept_uni_ready(&mut st), Some(3));
+        conn.on_stream(&mut st, 3, 4, b"ef".to_vec(), false)
+            .unwrap();
+        check(false);
+        let mut buf = [0; 6];
+        assert!(matches!(
+            conn.recv_into(&mut st, 3, &mut buf),
+            RecvOutcome::Data(6)
+        ));
+        assert_eq!(&buf, b"abcdef");
+        conn.on_stream(&mut st, 3, 4, b"ef".to_vec(), false)
+            .unwrap();
+        check(false);
+        conn.on_stream(&mut st, 3, 6, vec![], true).unwrap();
+        check(true);
+        assert!(matches!(
+            conn.recv_into(&mut st, 3, &mut buf),
+            RecvOutcome::Eof
+        ));
+
+        // An out-of-order FIN wakes accept, then filling the hole wakes read.
+        input.notified();
+        conn.on_stream(&mut st, 7, 1, b"b".to_vec(), true).unwrap();
+        assert!(input.notified());
+        assert_eq!(conn.accept_uni_ready(&mut st), Some(7));
+        assert!(matches!(
+            conn.recv_into(&mut st, 7, &mut buf),
+            RecvOutcome::WouldBlock
+        ));
+        let reader = conn.stream_recv_notify(&st, 7);
+        assert!(reader.notified());
+        conn.on_stream(&mut st, 7, 0, b"a".to_vec(), false).unwrap();
+        assert!(reader.notified() && input.notified());
+        assert!(matches!(
+            conn.recv_into(&mut st, 7, &mut buf),
+            RecvOutcome::Data(2)
+        ));
+        assert_eq!(&buf[..2], b"ab");
     }
 
     #[test]

@@ -43,10 +43,11 @@ impl Gaps {
             }
             suffix.drain(..overlap);
             if suffix.len() > run.len() {
-                suffix.reserve(run.len());
-                for byte in run.into_iter().rev() {
-                    suffix.push_front(byte);
-                }
+                // VecDeque rotates the shorter side. Prepend a whole frame
+                // without shifting the accumulated suffix on every arrival.
+                let added = run.len();
+                suffix.append(&mut run);
+                suffix.rotate_right(added);
                 run = suffix;
             } else {
                 run.append(&mut suffix);
