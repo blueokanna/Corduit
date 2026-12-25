@@ -153,6 +153,16 @@ TUIC v4/v5 和 Hysteria v1/v2 的 [UDP 接收线程](../src/engine/outbound/quic
 
 [ShadowQUIC](../src/engine/outbound/shadowquic/udp.rs) 保留已解码的原始报文，回调直接借用两字节服务端 ID 后的载荷。单次请求原地移除 ID，再把缓冲区交给通道。启用 panic 栈展开时，TUIC、Hysteria 和 ShadowQUIC 的共享接收线程会在回调 panic 后关闭受影响的关联。测试检查另一个客户端仍能收到回包。回调同步执行，应及时返回。
 
+[分配基准](../benches/relay/quic_datagrams.rs)在 Windows x64 上用 Rust 1.97.0 测试构建对照 `b5ea29b` 和 `8210140`。每项预热 32 次，再逐字节校验 4,096 个 IPv4 数据报。下表列出每个数据报的平均堆分配请求，包含重新分配。
+
+| 操作 | 分配次数，前 → 后 | 请求字节数，前 → 后 |
+| --- | ---: | ---: |
+| TUIC v4/v5、Hysteria v1/v2，1,024 字节完整回包 | 1 → 0 | 1,024 → 0 |
+| TUIC v5、Hysteria v1/v2，三个 800 字节分片按 2、0、1 顺序到达 | 5 → 4 | 5,088 → 4,200 |
+| TUIC v5，编码地址和 1,024 字节载荷 | 4 → 1 | 2,103 → 1,041 |
+
+回包测量从已解码的 QUIC 载荷开始，到同步回调结束，不含套接字、QUIC 解密、帧解码和关联注册。分配次数不能推算吞吐。运行 `python scripts/compare_quic_datagrams.py benches/relay/windows-x64-2026-12-25-quic-datagrams.txt` 核对[原始记录](../benches/relay/windows-x64-2026-12-25-quic-datagrams.txt)。本地具备两个提交和锁定依赖的缓存时，运行 `python scripts/compare_quic_datagrams.py --record new-run.txt` 复测。[脚本](../scripts/compare_quic_datagrams.py)只在临时 Git 快照中加入计数器。
+
 [接收队列](../src/protocol/quic/transport/receive.rs)直接接管解码后按序到达的 STREAM 载荷，合并相邻小块以限制队列元数据。每条流及每个握手加密级别最多保留 1,024 个不连续的乱序区间。达到上限后，重复帧和填补缺口的帧仍可处理。解码、去除重叠、压缩存储和读入应用缓冲区时仍可能复制数据。
 
 [Windows 队列微基准](Performance.md#quic-流接收队列)对照 `0a7faa9` 和 `4a4aeb9`，每项交替顺序测 12 对。每帧 1,152 字节时，每批 32 帧顺序插入的耗时中位数下降 85.56%，每批 512 帧逆序插入下降 95.60%。单字节帧耗时增加 9.04%。读前载荷与描述符的预留容量多 96 至 1,248 字节，读空后释放载荷。计时不含解密、套接字和线程唤醒。

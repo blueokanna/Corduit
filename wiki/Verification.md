@@ -153,6 +153,16 @@ For TUIC v4/v5 and Hysteria v1/v2, the [UDP reader](../src/engine/outbound/quic_
 
 [ShadowQUIC](../src/engine/outbound/shadowquic/udp.rs) keeps the decoded packet until dispatch. The callback borrows the bytes after the two-byte server ID. For a one-shot reply, the reader removes the ID in place and transfers the buffer to the channel. With panic unwinding enabled, the shared TUIC, Hysteria and ShadowQUIC readers retire the affected association if a callback panics. Tests check that a second client still receives its replies. Callbacks run synchronously and must return promptly.
 
+The [allocation benchmark](../benches/relay/quic_datagrams.rs) compared `b5ea29b` with `8210140` on Windows x64 using Rust 1.97.0's test profile. Each case warmed up for 32 operations and then checked 4,096 IPv4 datagrams byte for byte. The table gives mean heap requests per datagram, including reallocation requests.
+
+| Operation | Calls before → after | Requested bytes before → after |
+| --- | ---: | ---: |
+| TUIC v4/v5 and Hysteria v1/v2, 1,024-byte reply | 1 → 0 | 1,024 → 0 |
+| TUIC v5 and Hysteria v1/v2, three 800-byte fragments in order 2, 0, 1 | 5 → 4 | 5,088 → 4,200 |
+| TUIC v5, encode address and 1,024-byte payload | 4 → 1 | 2,103 → 1,041 |
+
+Reply measurements start with the decoded QUIC payload and end at the synchronous callback. They exclude sockets, QUIC decryption, frame decoding and association setup. These counts do not measure throughput. Check the [record](../benches/relay/windows-x64-2026-12-25-quic-datagrams.txt) with `python scripts/compare_quic_datagrams.py benches/relay/windows-x64-2026-12-25-quic-datagrams.txt`. To repeat the run, use `python scripts/compare_quic_datagrams.py --record new-run.txt` with both commits available locally and the locked dependencies cached. The [runner](../scripts/compare_quic_datagrams.py) instruments temporary Git archives only.
+
 The [receive queue](../src/protocol/quic/transport/receive.rs) takes ownership of decoded, in-order STREAM payloads. It combines small adjacent chunks to bound queue metadata. Each stream and handshake level allows up to 1,024 disjoint out-of-order runs. At that limit, duplicates and frames that close gaps still work. Overlap removal, compaction, decoding and reads into application buffers can still copy bytes.
 
 The [Windows queue benchmark](Performance.md#quic-流接收队列) compared `0a7faa9` with `4a4aeb9` in 12 alternating pairs per case. Median time for 32 ordered 1,152-byte frames per batch fell 85.56%. With 512 such frames in reverse order, it fell 95.60%. Single-byte frames took 9.04% longer. A full batch used 96–1,248 more bytes of buffer and descriptor capacity, while draining released the payloads. These measurements exclude decryption, sockets and thread wakeups.

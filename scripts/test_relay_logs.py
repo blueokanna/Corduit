@@ -6,6 +6,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import compare_quic_datagrams
 import compare_quic_receive
 import compare_solidtcp
 from summarize_relay import check_samples, parse, parse_four_tcp
@@ -80,6 +81,25 @@ class RelayLogs(unittest.TestCase):
             row[field] = '-1'
             with self.subTest(field=field), self.assertRaises(ValueError):
                 compare_solidtcp.parse([final[0], json.dumps(row), *final[2:]], 8)
+
+    def test_quic_datagram_allocations(self):
+        lines = log('quic-datagrams')
+        results = compare_quic_datagrams.parse(lines)
+        self.assertEqual(len(results), 8)
+        for case, pair in results.items():
+            if case == 'encode-v5-1024':
+                self.assertEqual(pair, [(4, 2103), (1, 1041)])
+            elif case.endswith('-2400'):
+                self.assertEqual(pair, [(5, 5088), (4, 4200)])
+            else:
+                self.assertEqual(pair, [(1, 1024), (0, 0)])
+        for invalid in [lines[:-1], lines + lines[-1:], lines[:4] + lines[5:6] + lines[5:]]:
+            with self.assertRaises(ValueError):
+                compare_quic_datagrams.parse(invalid)
+        for index, value in [(2, '0' * 64), (3, lines[12]), (4, 'dispatch-v4-1024 0 0 0'),
+                             (4, 'dispatch-v4-1024 4096 0 1024'), (4, 'dispatch-v4-1024 4096 1 0')]:
+            with self.subTest(index=index, value=value), self.assertRaises(ValueError):
+                compare_quic_datagrams.parse([*lines[:index], value, *lines[index + 1:]])
 
     def test_quic_receive_pairs(self):
         lines = log('quic-receive')
