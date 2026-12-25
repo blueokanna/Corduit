@@ -103,13 +103,22 @@ fn bind_pair(
     port: u16,
     mut bind_tcp: impl FnMut() -> Result<(TcpListener, SocketAddr)>,
 ) -> Result<(TcpListener, SocketAddr, UdpSocket)> {
+    use std::io::ErrorKind;
     // TCP and UDP have separate port spaces. Only an ephemeral request may move.
+    // On Windows an exclusive wildcard UDP bind can reject a specific address
+    // with WSAEACCES even though the TCP bind succeeded.
     let mut retries = if port == 0 { 15 } else { 0 };
     loop {
         let (tcp, addr) = bind_tcp()?;
         match UdpSocket::bind(addr) {
             Ok(udp) => return Ok((tcp, addr, udp)),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => retries -= 1,
+            Err(e)
+                if retries > 0
+                    && (e.kind() == ErrorKind::AddrInUse
+                        || cfg!(windows) && e.kind() == ErrorKind::PermissionDenied) =>
+            {
+                retries -= 1;
+            }
             Err(e) => return Err(e.into()),
         }
     }

@@ -778,6 +778,29 @@ pub fn recv_udp_timeout(sock: &UdpSocket, buf: &mut [u8], timeout: Duration) -> 
     }
 }
 
+/// Tests that release and rebind a port race with automatic port selection.
+/// Spread initial reservations below the usual ephemeral range so one excluded
+/// block cannot exhaust all candidates. A rebind must use the original port.
+#[cfg(test)]
+pub(crate) fn reserve_test_port<T>(mut bind: impl FnMut(u16) -> io::Result<T>) -> T {
+    use std::sync::atomic::AtomicU32;
+    static OFFSET: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..32 {
+        let slot = std::process::id().wrapping_add(OFFSET.fetch_add(509, Ordering::Relaxed));
+        let port = 16_384 + (slot % 16_384) as u16;
+        match bind(port) {
+            Ok(bound) => return bound,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) => {}
+            Err(e) => panic!("cannot reserve loopback port {port}: {e}"),
+        }
+    }
+    panic!("no available loopback port")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -786,26 +809,10 @@ mod tests {
         use std::net::SocketAddr;
         let timeout = std::time::Duration::from_secs(2);
         for host in ["127.0.0.1", "::1"] {
-            // Stay below the usual ephemeral range. A concurrent TCP+UDP
-            // listener can otherwise claim the port between drop and rebind.
             let ip = host.parse().unwrap();
-            let first = (0..32)
-                .find_map(|offset| {
-                    let port = 16_384 + ((std::process::id() + offset) % 16_384) as u16;
-                    match super::udp_bind(SocketAddr::new(ip, port), timeout) {
-                        Ok(socket) => Some(socket),
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                ErrorKind::AddrInUse | ErrorKind::PermissionDenied
-                            ) =>
-                        {
-                            None
-                        }
-                        Err(e) => panic!("cannot bind {host} for test: {e}"),
-                    }
-                })
-                .expect("no available loopback port");
+            let first = super::reserve_test_port(|port| {
+                super::udp_bind(SocketAddr::new(ip, port), timeout)
+            });
             let addr = first.local_addr().unwrap();
             assert_eq!(
                 super::udp_bind(addr, timeout).unwrap_err().kind(),

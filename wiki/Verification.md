@@ -103,6 +103,8 @@ The standalone Hysteria2 `v2.9.0` and ShadowQUIC `v0.4.16` Windows x64 executabl
 
 The [local listener tests](../src/engine/inbound/protocol/tests.rs) open two XUDP sessions to the same destination over one TLS connection. They check distinct source ports, interleaved replies, closing one session and reusing its ID. Shadowsocks tests reserve both TCP and UDP on each port before starting the engine. They send empty datagrams to a single-character host, check replay rejection across listeners and reloads, and verify isolation between engines. The rollback test keeps UDP occupied and releases TCP so only the UDP bind can fail. Separate IPv4 and IPv6 checks reject duplicate TCP listeners and unicast UDP bindings, then rebind after the first socket closes.
 
+On Windows, an exclusive wildcard UDP socket can block a port that TCP just selected. `exclusive_udp_wildcard_only_retries_ephemeral_pairs` reproduces Winsock error 10013 with `SO_EXCLUSIVEADDRUSE`. A Shadowsocks listener requesting port zero releases TCP and tries a new port, up to 16 attempts in total. A fixed port returns the original error immediately.
+
 DIRECT and ShadowsocksR tests keep the reply sink alive across a disconnect. A delayed packet for the retired mapping must never appear on the next association. For the independent Xray tests, see the [28 transport combinations and archive hashes](Performance.md#vlessvmess-和-trojan-互通验证).
 
 On Linux, run `cargo test --locked --all-features --lib transparent::udp::tests` for IPv4 and IPv6 destination metadata and malformed control messages. The ignored `replies_use_the_original_source_and_release_the_socket` test requires permission to set `IP_TRANSPARENT`.

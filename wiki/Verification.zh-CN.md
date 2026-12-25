@@ -103,6 +103,8 @@ Windows CI 校验发行文件摘要，在回环上分别运行 [TUIC v4](https:/
 
 [本地入站测试](../src/engine/inbound/protocol/tests.rs)在一条 TLS 连接上打开两个访问同一目标的 XUDP 会话，检查独立源端口、交错回包、单个会话关闭和会话号复用。Shadowsocks 测试在启动前同时预留每个端口的 TCP 和 UDP 套接字，使用单字符域名收发空报文，核对跨监听器、跨重载的重放拒绝及不同实例间的隔离。回滚测试只释放 TCP，确认失败来自 UDP 端口冲突。另有 IPv4 和 IPv6 用例检查 TCP 监听器与单播 UDP 套接字拒绝重复绑定，关闭后可重新绑定。
 
+Windows 上，TCP 刚选中的端口可能已被通配地址上的 UDP 套接字独占。`exclusive_udp_wildcard_only_retries_ephemeral_pairs` 使用 `SO_EXCLUSIVEADDRUSE` 复现 Winsock 错误 10013。Shadowsocks 监听器请求端口零时会释放 TCP 并重新选址，总共最多尝试 16 次。指定固定端口时立即返回原始错误。
+
 DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映射的迟到报文不会进入新关联。Xray 独立互通覆盖 [28 组传输](Performance.md#vlessvmess-和-trojan-互通验证)。
 
 在 Linux 上执行 `cargo test --locked --all-features --lib transparent::udp::tests`，检查 IPv4、IPv6 的原始目标和异常控制消息。默认忽略的 `replies_use_the_original_source_and_release_the_socket` 需要设置 `IP_TRANSPARENT` 的权限。

@@ -2,6 +2,7 @@ mod sip022;
 mod snell;
 
 use super::*;
+use crate::common::socket::reserve_test_port;
 use crate::engine::config::{Config, InboundType, listener_options::TlsOptions as Settings};
 use crate::engine::network::InstanceNetwork;
 use crate::engine::outbound::TargetAddr;
@@ -244,7 +245,10 @@ fn rejects_truncation_unsupported_commands_and_invalid_addresses() {
 }
 
 fn loopback_pair() -> (TcpListener, SocketAddr, UdpSocket) {
-    bind_pair(0, || bind_tcp_listener("127.0.0.1", 0, "test")).unwrap()
+    reserve_test_port(|port| {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        Ok((TcpListener::bind(addr)?, addr, UdpSocket::bind(addr)?))
+    })
 }
 
 #[test]
@@ -261,6 +265,42 @@ fn ephemeral_pair_releases_tcp_and_reselects_on_udp_conflict() {
     .unwrap();
     assert_ne!(addr, conflict);
     assert_eq!(tcp.local_addr().unwrap(), addr);
+    assert_eq!(udp.local_addr().unwrap(), addr);
+}
+
+#[cfg(windows)]
+#[test]
+fn exclusive_udp_wildcard_only_retries_ephemeral_pairs() {
+    use socket2::{Domain, Socket, Type};
+    let (conflict, _busy) = reserve_test_port(|port| {
+        let wildcard = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+        wildcard.set_exclusive_address(true)?;
+        wildcard.bind(&SocketAddr::from(([0; 4], port)).into())?;
+        let _tcp = TcpListener::bind(("127.0.0.1", port))?;
+        Ok((port, wildcard))
+    });
+    // Windows reports WSAEACCES when an exclusive wildcard owns the UDP port.
+    for (port, expected) in [(conflict, 1), (0, 16)] {
+        let mut attempts = 0;
+        let error = bind_pair(port, || {
+            attempts += 1;
+            bind_tcp_listener("127.0.0.1", conflict, "test")
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(attempts, expected);
+    }
+    let mut first = true;
+    let (_, addr, udp) = bind_pair(0, || {
+        let port = if std::mem::take(&mut first) {
+            conflict
+        } else {
+            0
+        };
+        bind_tcp_listener("127.0.0.1", port, "test")
+    })
+    .unwrap();
+    assert_ne!(addr.port(), conflict);
     assert_eq!(udp.local_addr().unwrap(), addr);
 }
 
