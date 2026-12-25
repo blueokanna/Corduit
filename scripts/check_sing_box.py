@@ -9,7 +9,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '1.14.10'
+VERSION = '1.14.11'
 TESTS = (
     'sing_box_srs_matches_source_and_preserves_rules_on_unsupported_updates',
     'authenticated_socks5_tcp_and_udp',

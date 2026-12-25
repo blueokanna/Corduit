@@ -10,7 +10,9 @@ param(
     [string]$UdpBaseline,
     [switch]$RouteRules,
     [switch]$TraceStages,
-    [switch]$Record
+    [switch]$Record,
+    [ValidateSet('1.19.35', '1.19.36')][string]$MihomoVersion = '1.19.35',
+    [ValidateSet('1.14.10', '1.14.11')][string]$SingBoxVersion = '1.14.10'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -246,12 +248,25 @@ try {
         return
     }
 
-    Expand-ReleaseExe 'mihomo-windows-amd64-v1.19.35.zip' '802bfedf75c9ae55dbf8140941467dffb38750e802a2332dc3f6ad66fc436a18' `
+    $mihomo = @{
+        '1.19.35' = @('802bfedf75c9ae55dbf8140941467dffb38750e802a2332dc3f6ad66fc436a18',
+                      'ae3ac5ffb692123e0ab06a0a2620a73381d945a5222ed9c3a843038e0c203db0')
+        '1.19.36' = @('be7d4d65be38412824e1e2b0a416ca05ddacaaf74153756b4f0b7285c678cde7',
+                      'f57bb7a7989c0a47aa48d397d0a7bd389e04780a1d2021afb34ad84da851d9aa')
+    }[$MihomoVersion]
+    $singBox = @{
+        '1.14.10' = @('d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77',
+                      '60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663')
+        '1.14.11' = @('8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405',
+                      '221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6')
+    }[$SingBoxVersion]
+    Expand-ReleaseExe "mihomo-windows-amd64-v$MihomoVersion.zip" $mihomo[0] `
         'mihomo-windows-amd64.exe' (Join-Path $root 'mihomo.exe')
-    Expand-ReleaseExe 'sing-box-1.14.10-windows-amd64.zip' 'd7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77' `
-        'sing-box-1.14.10-windows-amd64/sing-box.exe' (Join-Path $root 'sing-box.exe')
-    Assert-ReleaseHash (Join-Path $root 'mihomo.exe') 'ae3ac5ffb692123e0ab06a0a2620a73381d945a5222ed9c3a843038e0c203db0'
-    Assert-ReleaseHash (Join-Path $root 'sing-box.exe') '60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663'
+    $singBoxArchive = "sing-box-$SingBoxVersion-windows-amd64"
+    Expand-ReleaseExe "$singBoxArchive.zip" $singBox[0] `
+        "$singBoxArchive/sing-box.exe" (Join-Path $root 'sing-box.exe')
+    Assert-ReleaseHash (Join-Path $root 'mihomo.exe') $mihomo[1]
+    Assert-ReleaseHash (Join-Path $root 'sing-box.exe') $singBox[1]
 
     # Each engine occupies each position and follows each other engine once per block.
     $engines = 'corduit','concord','mihomo','sing-box'

@@ -52,7 +52,7 @@ fn provider(path: &Path, format: Option<Format>) -> RuleProvider {
 }
 
 #[test]
-#[ignore = "requires CORDUIT_SING_BOX pointing to sing-box 1.14.10"]
+#[ignore = "set CORDUIT_SING_BOX to the release pinned in scripts/check_sing_box.py"]
 fn sing_box_srs_matches_source_and_preserves_rules_on_unsupported_updates() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("provider.srs");

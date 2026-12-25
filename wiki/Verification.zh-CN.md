@@ -50,7 +50,7 @@ Fake-IP 回归测试涵盖提供器引用校验、GeoSite 匹配与规则集热�
 
 先[编译策略模块](Profile-Workflows.zh-CN.md#构建本地策略)，再运行 `profile_policy`。测试会在独立目录编译启用极简分组、UDP 443 规则和节点 DNS 合并的策略。默认策略声明 44 份 MRS 文件，启用 UDP 规则后增加 `geosite/cn.mrs`。设置 `CORDUIT_POLICY_MRS_DIR` 指向快照根目录，可核对每份文件与声明的域名或地址类型。上游分支内容可能变化，复测时应保留版本或文件摘要。
 
-将 `CORDUIT_SING_BOX` 指向已校验且包含 WireGuard 和 gVisor 的 sing-box 1.14.10 可执行文件。[SRS 互通测试](../tests/srs_interop.rs)用 sing-box 编译规则，逐项比对精确域名、后缀、地址段和逻辑条件，随后检查遇到不支持的更新时能否保留上一份有效规则。
+将 `CORDUIT_SING_BOX` 指向已校验且包含 WireGuard 和 gVisor 的 sing-box 1.14.11 可执行文件。[SRS 互通测试](../tests/srs_interop.rs)用 sing-box 编译规则，逐项比对精确域名、后缀、地址段和逻辑条件，随后检查遇到不支持的更新时能否保留上一份有效规则。
 
 [传输测试](../tests/transport_interop.rs)分别启动鉴权 SOCKS5、Shadowsocks 和 VMess 对端。每组都检查单跳 HTTP 探测、HTTP CONNECT 第二跳，以及连续两次 UDP 提交是否复用同一映射且每次收到两份回复。VMess 还检查两个客户端访问同一目标时的交错回包，以及阻塞请求之间的迟到回复隔离。其他测试覆盖三跳 Shadowsocks、Naive HTTP/2 认证与转发，以及用户态 WireGuard 端点的单跳和多跳连接。对端只将指定的测试目标转发至本机服务。
 
@@ -85,7 +85,7 @@ CORDUIT_SSTP_AUTH=mschapv2 cargo test --locked --all-features --lib sstp_interop
 
 [关联隔离测试](../src/engine/outbound/uot/interop.rs)分别使用 `127.0.0.1` 和 `::1` 作为 UDP 目标，覆盖 AnyTLS、Naive、Shadowsocks 2017 的 UoT v1/v2 及 Trojan 原生封装。两个客户端各发送两次请求。目标端检查两个源端口保持稳定且互不相同，再按客户端逆序为每次请求发送两份应答。每份应答都必须交付给原客户端，并携带原目标地址。
 
-Windows CI 校验 Concord `v0.1.0+3` 和 `v0.1.1+3`、mihomo `v1.19.35` 和 GOST `v3.3.3` 的发布文件后运行对端测试。两版 Concord 与 mihomo 通过回环 SOCKS5 接入 Corduit 的 Shadowsocks 监听器，验证 TCP 与原生 UDP，mihomo 另测两版 UoT。Corduit 通过 IPv4 和 IPv6 连接 GOST 服务端，验证立即与延迟应答、认证拒绝、双栈 TCP 和 UDP、映射复用与双客户端隔离。复测时，将 `CORDUIT_CONCORD`、`CORDUIT_MIHOMO` 和 `CORDUIT_GOST` 指向校验后的可执行文件。[测试源码](../tests/transport_interop.rs)
+Windows CI 校验 Concord `v0.1.0+3` 和 `v0.1.1+3`、mihomo `v1.19.36` 和 GOST `v3.3.3` 的发布文件后运行对端测试。两版 Concord 与 mihomo 通过回环 SOCKS5 接入 Corduit 的 Shadowsocks 监听器，验证 TCP 与原生 UDP，mihomo 另测两版 UoT。Corduit 通过 IPv4 和 IPv6 连接 GOST 服务端，验证立即与延迟应答、认证拒绝、双栈 TCP 和 UDP、映射复用与双客户端隔离。复测时，将 `CORDUIT_CONCORD`、`CORDUIT_MIHOMO` 和 `CORDUIT_GOST` 指向校验后的可执行文件。[测试源码](../tests/transport_interop.rs)
 
 ```sh
 cargo test --locked --all-features --test transport_interop -- --ignored --exact --test-threads=1 concord_shadowsocks mihomo_shadowsocks_and_uot gost_v1_external_peer

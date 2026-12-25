@@ -569,7 +569,7 @@ fn padding_splits_at_checks_and_rejects_oversized_rules() {
 }
 
 #[test]
-#[ignore = "requires CORDUIT_SING_BOX pointing to sing-box 1.14.10"]
+#[ignore = "set CORDUIT_SING_BOX to the release pinned in scripts/check_sing_box.py"]
 fn reference_server_anytls_tcp_and_uot() {
     let dir = tempfile::Builder::new()
         .prefix("anytls-peer-")

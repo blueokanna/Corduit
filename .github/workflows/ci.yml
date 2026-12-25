@@ -74,15 +74,15 @@ jobs:
           cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release --example route
           cargo test --locked --all-features --test profile_policy -- --ignored
 
-      - name: Check rule sets and loopback transports with sing-box 1.14.10
+      - name: Check rule sets and loopback transports with sing-box 1.14.11
         if: runner.os == 'Linux'
         timeout-minutes: 10
         shell: bash
         run: |
           work=$(mktemp -d)
-          archive=sing-box-1.14.10-linux-amd64
-          curl -fsSL --retry 3 --max-time 120 "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/$archive.tar.gz" -o "$work/release.tar.gz"
-          echo "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef  $work/release.tar.gz" | sha256sum -c -
+          archive=sing-box-1.14.11-linux-amd64
+          curl -fsSL --retry 3 --max-time 120 "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/$archive.tar.gz" -o "$work/release.tar.gz"
+          echo "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec  $work/release.tar.gz" | sha256sum -c -
           tar -C "$work" -xzf "$work/release.tar.gz" "$archive/sing-box"
           export CORDUIT_SING_BOX="$work/$archive/sing-box"
           python3 scripts/check_sing_box.py
@@ -101,12 +101,12 @@ jobs:
               throw "Could not verify $file"
             }
           }
-          $singBox = 'sing-box-1.14.10-windows-amd64'
+          $singBox = 'sing-box-1.14.11-windows-amd64'
           $archive = Join-Path $work.FullName "$singBox.zip"
-          Get-PeerAsset "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/$singBox.zip" $archive 'd7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77'
+          Get-PeerAsset "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/$singBox.zip" $archive '8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405'
           Expand-Archive -LiteralPath $archive -DestinationPath $work.FullName
           $env:CORDUIT_SING_BOX = Join-Path $work.FullName "$singBox/sing-box.exe"
-          if ((Get-FileHash -LiteralPath $env:CORDUIT_SING_BOX).Hash -ne '60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663') {
+          if ((Get-FileHash -LiteralPath $env:CORDUIT_SING_BOX).Hash -ne '221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6') {
             throw 'Could not verify extracted sing-box.exe'
           }
           python scripts/check_sing_box.py
@@ -114,9 +114,12 @@ jobs:
           $env:CORDUIT_CONCORD = Join-Path $work.FullName 'concord.exe'
           Get-PeerAsset 'https://github.com/concord-net/concord/releases/download/v0.1.0%2B3/concord-v0.1.0.3-x86_64-pc-windows-msvc.exe' $env:CORDUIT_CONCORD '6ddccdbb94b4fb5de537ea2f649142a4fca306826711729fd099ef42cbb94d42'
           $archive = Join-Path $work.FullName 'mihomo.zip'
-          Get-PeerAsset 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-v1.19.35.zip' $archive '802bfedf75c9ae55dbf8140941467dffb38750e802a2332dc3f6ad66fc436a18'
+          Get-PeerAsset 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-amd64-v1.19.36.zip' $archive 'be7d4d65be38412824e1e2b0a416ca05ddacaaf74153756b4f0b7285c678cde7'
           Expand-Archive -LiteralPath $archive -DestinationPath $work.FullName
           $env:CORDUIT_MIHOMO = Join-Path $work.FullName 'mihomo-windows-amd64.exe'
+          if ((Get-FileHash -LiteralPath $env:CORDUIT_MIHOMO).Hash -ne 'f57bb7a7989c0a47aa48d397d0a7bd389e04780a1d2021afb34ad84da851d9aa') {
+            throw 'Could not verify extracted mihomo-windows-amd64.exe'
+          }
           $archive = Join-Path $work.FullName 'gost.zip'
           Get-PeerAsset 'https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_windows_amd64.zip' $archive 'b00441624a66ebed94a2ddcc01ab2832069f053e6ca0abf19d7104b84fad1f78'
           $gostDir = Join-Path $work.FullName 'gost'

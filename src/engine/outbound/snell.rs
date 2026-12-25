@@ -216,7 +216,7 @@ impl OutboundProxy for SnellOutbound {
 }
 
 #[test]
-#[ignore = "requires CORDUIT_SING_BOX pointing to sing-box 1.14.10"]
+#[ignore = "set CORDUIT_SING_BOX to the release pinned in scripts/check_sing_box.py"]
 fn sing_box_snell_tcp_and_udp() {
     use super::{test_peer, uot::interop};
     use std::io::Read;
