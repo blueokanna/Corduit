@@ -93,13 +93,15 @@ cargo test --locked --all-features --test transport_interop -- --ignored --exact
 
 固定版本的 sing-box 测试对 Hysteria v1、Hysteria2 和 TUIC v5 分别验证 IPv4 和 IPv6 的 QUIC 外层、TCP 和 UDP 目标，以及 HTTP CONNECT 第二跳。Hysteria2 另行检查网络切换后的旧关联回收。测试 TUIC v4 时，将 `CORDUIT_TUIC_V4` 指向 tuic-server 0.8.5，选择 `reference_server_tuic_v4_roundtrip`。该服务端在 Windows 上使用 IPv6 回环 UDP 目标。两个版本的 TUIC 均测试 `native` 和 `quic`。凭据错误时，目标端不得收到连接。[QUIC 测试](../src/engine/outbound/quic_interop.rs)
 
-Windows CI 校验发行文件摘要，在回环上分别运行 [TUIC v4](https://github.com/tuic-protocol/tuic/releases/tag/0.8.5)、[TUIC v5](https://github.com/tuic-protocol/tuic/releases/tag/tuic-server-1.0.0)、Hysteria2 和 ShadowQUIC 独立服务端。每项用例使用新测试进程，ShadowQUIC 先建立 UDP 关联再测试 TCP。复测 TUIC v5 时，将 `CORDUIT_TUIC_V5` 指向 tuic-server 1.0.0，选择 `reference_server_tuic_roundtrip`。[CI](../.github/workflows/ci.yml) 检查四项用例是否全部执行并通过，过滤器未命中也会失败。
+Windows CI 校验发行文件摘要，在回环上分别运行 [TUIC v4](https://github.com/tuic-protocol/tuic/releases/tag/0.8.5)、[TUIC v5](https://github.com/tuic-protocol/tuic/releases/tag/tuic-server-1.0.0)、Hysteria v1、Hysteria2 和 ShadowQUIC 独立服务端。每项用例使用新测试进程，ShadowQUIC 先建立 UDP 关联再测试 TCP。复测 TUIC v5 时，将 `CORDUIT_TUIC_V5` 指向 tuic-server 1.0.0，选择 `reference_server_tuic_roundtrip`。[CI](../.github/workflows/ci.yml) 检查六项用例是否全部执行并通过，过滤器未命中也会失败。
+
+[Hysteria v1.3.5](https://github.com/HyNetworks/hysteria/releases/tag/v1.3.5) 按客户端通告的 QUIC DATAGRAM 帧上限切分回包。UDP 载荷上限为 1,200 字节时，Corduit 通告的帧上限为 1,171 字节，给短包头首字节、8 字节连接 ID、4 字节包号和认证标签预留 29 字节。帧类型和可选长度字段计入帧上限。将 `CORDUIT_HYSTERIA_V1` 指向校验后的程序，运行 `cargo test --locked --all-features --lib reference_server_v1_ -- --ignored --test-threads=1`。两项用例均须通过，覆盖 2,400 字节 UDP 回显和服务端禁用 UDP 时的拒绝行为。
 
 核对 [ShadowQUIC 0.4.16](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16) 对应平台的发布文件摘要，将 `CORDUIT_SHADOWQUIC` 指向可执行文件。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication`，确认实际运行一项测试。[该用例](../src/engine/outbound/shadowquic/tests.rs)检查 TCP 双向收发、访问同一目标的两条独立 UDP 映射、每次请求的两份应答及错误口令拒绝。认证失败后缓存应为空。
 
 在 `f13b8e2` 上，Hysteria2 `v2.9.0` 和 ShadowQUIC `v0.4.16` 的 Windows x64 独立服务端均通过各自的精确测试用例。复测 Hysteria2 时，将 `CORDUIT_HYSTERIA_V2` 指向服务端，并选择 `engine::outbound::quic_interop::tcp::reference_server_v2_roundtrip`。Concord `v0.1.1+3` 也通过了 `concord_shadowsocks`。[Hysteria2 发行版](https://github.com/HyNetworks/hysteria/releases/tag/app%2Fv2.9.0) · [ShadowQUIC 发行版](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16)
 
-[本地入站测试](../src/engine/inbound/protocol/tests.rs)在一条 TLS 连接上打开两个访问同一目标的 XUDP 会话，检查独立源端口、交错回包、单个会话关闭和会话号复用。Shadowsocks 测试使用单字符域名收发空报文，核对跨监听器、跨重载的重放拒绝及不同实例间的隔离。其他用例检查 UDP 绑定冲突回滚和仅启用 TCP 的配置。
+[本地入站测试](../src/engine/inbound/protocol/tests.rs)在一条 TLS 连接上打开两个访问同一目标的 XUDP 会话，检查独立源端口、交错回包、单个会话关闭和会话号复用。Shadowsocks 测试在启动前同时预留每个端口的 TCP 和 UDP 套接字，使用单字符域名收发空报文，核对跨监听器、跨重载的重放拒绝及不同实例间的隔离。回滚测试只释放 TCP，确认失败来自 UDP 端口冲突。另有 IPv4 和 IPv6 用例检查 TCP 监听器与单播 UDP 套接字拒绝重复绑定，关闭后可重新绑定。
 
 DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映射的迟到报文不会进入新关联。Xray 独立互通覆盖 [28 组传输](Performance.md#vlessvmess-和-trojan-互通验证)。
 

@@ -72,6 +72,9 @@ pub(crate) fn bind_tcp_listener_with_transparent(
         Some(socket2::Protocol::TCP),
     )
     .map_err(|error| Error::network_io(format_args!("Failed to create {name} socket"), error))?;
+    // Winsock permits two live listeners with SO_REUSEADDR to claim the
+    // same endpoint. Keep its default binding rules across engine instances.
+    #[cfg(not(windows))]
     socket
         .set_reuse_address(true)
         .map_err(|error| Error::network_io("Failed to set SO_REUSEADDR", error))?;
@@ -442,6 +445,18 @@ mod tests {
         let expected = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 7890);
         assert_eq!(parse_listen_addr("::1", 7890).unwrap(), expected);
         assert_eq!(parse_listen_addr("[::1]", 7890).unwrap(), expected);
+    }
+
+    #[test]
+    fn tcp_listener_rejects_a_second_owner_until_shutdown() {
+        for host in ["127.0.0.1", "::1"] {
+            let bind = |port| super::bind_tcp_listener(host, port, "test");
+            let (first, addr) = bind(0).unwrap();
+            assert!(bind(addr.port()).is_err());
+            drop(first);
+            let (_second, rebound) = bind(addr.port()).unwrap();
+            assert_eq!(rebound, addr);
+        }
     }
 
     #[test]

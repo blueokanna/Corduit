@@ -243,10 +243,13 @@ fn rejects_truncation_unsupported_commands_and_invalid_addresses() {
     assert!(wire::datagram(&mut &b"\x01\x7f\0\0\x01\0\x35\0\0\rX"[..], None).is_err());
 }
 
+fn loopback_pair() -> (TcpListener, SocketAddr, UdpSocket) {
+    bind_pair(0, || bind_tcp_listener("127.0.0.1", 0, "test")).unwrap()
+}
+
 #[test]
 fn ephemeral_pair_releases_tcp_and_reselects_on_udp_conflict() {
-    let (reserved, conflict, _busy) =
-        bind_pair(0, || bind_tcp_listener("127.0.0.1", 0, "test")).unwrap();
+    let (reserved, conflict, _busy) = loopback_pair();
     let mut first = Some(reserved);
     let (tcp, addr, udp) = bind_pair(0, || {
         if let Some(socket) = first.take() {
@@ -1004,11 +1007,8 @@ fn shadowsocks_empty_datagrams_share_replay_history_only_within_an_instance() {
     use crate::protocol::shadowsocks::{CipherSpec, open_datagram, seal_datagram};
 
     let engine = |count| {
-        let reservations: Vec<_> = (0..count).map(|_| udp_socket()).collect();
-        let addresses: Vec<_> = reservations
-            .iter()
-            .map(|s| s.local_addr().unwrap())
-            .collect();
+        let reservations: Vec<_> = (0..count).map(|_| loopback_pair()).collect();
+        let addresses: Vec<_> = reservations.iter().map(|(_, addr, _)| *addr).collect();
         let listeners = addresses.iter().enumerate().map(|(i, addr)| format!(
             r#"{{"type":"ss","tag":"edge{i}","listen":"127.0.0.1","port":{},"password":"{PASSWORD}","cipher":"aes-128-gcm"}}"#, addr.port()
         )).collect::<Vec<_>>().join(",");
@@ -1069,11 +1069,9 @@ fn shadowsocks_reload_preserves_salts_and_rolls_back_a_udp_bind_conflict() {
         ))
         .unwrap()
     };
-    let available = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let (tcp, available, udp) = loopback_pair();
     let engine = Corduit::from_profile(profile(available.port())).unwrap();
+    drop((tcp, udp));
     engine.start().unwrap();
     let origin = udp_socket();
     let client = udp_socket();
@@ -1092,14 +1090,13 @@ fn shadowsocks_reload_preserves_salts_and_rolls_back_a_udp_bind_conflict() {
     send(&old);
     send(&seal_datagram(PASSWORD, spec, &target, b"published").unwrap());
     receive(&origin, b"published");
-    let occupied = udp_socket();
-    let conflict = occupied.local_addr().unwrap();
+    let (tcp, conflict, _occupied_udp) = loopback_pair();
     let next = inbound.prepare_reload(&profile(conflict.port()).config);
-    assert!(
-        inbound
-            .install_listeners(next, || panic!("published unbound listener"))
-            .is_err()
-    );
+    drop(tcp);
+    let error = inbound
+        .install_listeners(next, || panic!("published unbound listener"))
+        .unwrap_err();
+    assert!(matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::AddrInUse));
     let _released = TcpListener::bind(conflict).unwrap();
     send(&old);
     send(&seal_datagram(PASSWORD, spec, &target, b"restored").unwrap());
@@ -1192,13 +1189,10 @@ fn sing_box_tcp_and_multi_reply_udp() {
 fn check_client(kind: InboundType, encoding: &str, method: &str, password: &str) {
     eprintln!("sing-box client {kind:?} encoding={encoding} method={method}");
     let fixture = Fixture::configured(kind, true, encoding == "vision", method, password);
-    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (origin, dest, udp) = loopback_pair();
     origin.set_nonblocking(true).unwrap();
-    let dest = origin.local_addr().unwrap();
-    let udp = UdpSocket::bind(dest).unwrap();
     udp.set_read_timeout(Some(WAIT)).unwrap();
-    let reserve = TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen = reserve.local_addr().unwrap();
+    let (tcp_reservation, listen, udp_reservation) = loopback_pair();
     let dir = tempfile::Builder::new()
         .prefix(".corduit-peer-")
         .tempdir_in(".")
@@ -1243,7 +1237,7 @@ fn check_client(kind: InboundType, encoding: &str, method: &str, password: &str)
         fixture.addr.port()
     );
     fs::write(dir.path().join("test.pem"), pem_encode("CERTIFICATE", CERT)).unwrap();
-    drop(reserve);
+    drop((tcp_reservation, udp_reservation));
     let peer = crate::engine::outbound::test_peer::launch(dir.path(), config);
     let mut tcp = TcpStream::connect_timeout(&listen, WAIT).unwrap();
     tcp.set_read_timeout(Some(WAIT)).unwrap();

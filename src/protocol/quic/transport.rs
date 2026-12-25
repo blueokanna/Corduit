@@ -479,6 +479,7 @@ pub(crate) struct ConnState {
     pending_max_stream_data: BTreeSet<u64>,
     /// Outbound datagrams waiting to be sent.
     datagram_tx: VecDeque<Vec<u8>>,
+    max_datagram_frame_size: usize,
     pub(crate) datagram_rx: VecDeque<Vec<u8>>,
     pub(crate) datagram_notify: Arc<Notify>,
     pub(crate) streams_notify: Arc<Notify>,
@@ -590,6 +591,9 @@ impl QuicConn {
             initial_max_streams_bidi: config.max_concurrent_bidi_streams,
             initial_max_streams_uni: config.max_concurrent_uni_streams,
             max_udp_payload_size: config.max_udp_payload_size,
+            // Some peers size fragments solely from RFC 9221's frame limit.
+            // Leave room for the short header, our CID, a 4-byte PN and the tag.
+            max_datagram_frame_size: config.max_udp_payload_size - (1 + scid.len() as u64 + 4 + 16),
             ack_delay_exponent: ACK_DELAY_EXPONENT,
             max_ack_delay: MAX_ACK_DELAY_MS,
             ..Default::default()
@@ -646,6 +650,7 @@ impl QuicConn {
             pending_max_data: false,
             pending_max_stream_data: BTreeSet::new(),
             datagram_tx: VecDeque::new(),
+            max_datagram_frame_size: tp.max_datagram_frame_size as usize,
             datagram_rx: VecDeque::new(),
             datagram_notify: Arc::new(Notify::new()),
             streams_notify: Arc::new(Notify::new()),
@@ -970,6 +975,10 @@ impl QuicConn {
         while pos < plain.len() {
             let (frame, used) =
                 Frame::decode(&plain[pos..]).map_err(|e| QuicError::Protocol(e.to_string()))?;
+            // Count the actual wire encoding, including a non-minimal length varint.
+            if used > st.max_datagram_frame_size && matches!(frame, Frame::Datagram { .. }) {
+                return Err(QuicError::Protocol("oversized QUIC DATAGRAM frame".into()));
+            }
             pos += used;
             if space != PnSpace::Application
                 && !matches!(
@@ -2204,8 +2213,10 @@ impl QuicConn {
         if st.datagram_tx.len() >= MAX_DATAGRAM_QUEUE {
             return Err(QuicError::Io("QUIC datagram queue full".into()));
         }
+        // The packet limit below bounds the length varint to one or two bytes.
+        let frame_header = if data.len() < 64 { 2 } else { 3 };
         if data.len() as u64 > max_datagram.saturating_sub(DATAGRAM_OVERHEAD)
-            || data.len() as u64 + 3 > frame_limit
+            || data.len() as u64 + frame_header > frame_limit
         {
             return Err(QuicError::DatagramTooLarge);
         }
@@ -2896,10 +2907,74 @@ mod tests {
     }
 
     #[test]
+    fn advertised_datagram_fits_a_protected_packet_and_bounds_received_frames() {
+        use courierust::courierust_quic::protection::TLS_AES_128_GCM_SHA256;
+
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        let tp = super::super::tls13::client_transport_parameters(&st.tls.client_hello);
+        let limit = tp.max_datagram_frame_size as usize;
+        assert_eq!(tp.max_udp_payload_size, 1200);
+        assert_eq!(tp.initial_source_connection_id, st.scid);
+        let key = PacketKey::from_secret(TLS_AES_128_GCM_SHA256, &[1; 32]).unwrap();
+        let app = PnSpace::Application.index();
+        st.spaces[app].key = Some(key.clone());
+        let packet = |pn, width, frame: &[u8]| {
+            let cid = &tp.initial_source_connection_id;
+            let mut bytes = packet::encode_short(cid, pn, width, false).unwrap();
+            let body = key.seal(pn, &bytes, frame).unwrap();
+            bytes.extend_from_slice(&body);
+            key.protect_header(&mut bytes, 1 + cid.len(), false)
+                .unwrap();
+            bytes
+        };
+        let mut frame = vec![0x30; limit]; // DATAGRAM without LEN
+        let mut full = packet(1, 4, &frame);
+        assert_eq!(full.len() as u64, tp.max_udp_payload_size);
+        conn.process_inbound(&mut st, &mut full).unwrap();
+        assert_eq!(st.datagram_rx.pop_front().unwrap(), &frame[1..]);
+
+        // The same payload fits with a two-byte LEN. A four-byte encoding
+        // exceeds the frame limit even though the whole packet still fits.
+        let size = limit - 3;
+        frame[0] = 0x31;
+        frame[1..3].copy_from_slice(&(0x4000 | size as u16).to_be_bytes());
+        conn.process_inbound(&mut st, &mut packet(2, 1, &frame))
+            .unwrap();
+        assert_eq!(st.datagram_rx.pop_front().unwrap(), &frame[3..]);
+        frame.splice(1..3, (0x8000_0000 | size as u32).to_be_bytes());
+        let mut oversized = packet(3, 1, &frame);
+        assert!(oversized.len() as u64 <= tp.max_udp_payload_size);
+        assert!(matches!(
+            conn.process_inbound(&mut st, &mut oversized),
+            Err(QuicError::Protocol(_))
+        ));
+        assert!(st.datagram_rx.is_empty());
+        assert_eq!(st.spaces[app].largest_recv_pn, 2);
+    }
+
+    #[test]
     fn datagrams_require_negotiation_and_bounded_queue_space() {
         let conn = prepared(false);
         let mut st = conn.lock();
         assert!(conn.send_datagram(&mut st, vec![0]).is_err());
+        for size in [0, 1, 63, 64] {
+            let frame = Frame::Datagram {
+                length: Some(size as u64),
+                data: vec![1; size],
+            };
+            st.tls.peer_tp = Some(TransportParameters {
+                max_datagram_frame_size: frame.to_bytes().len() as u64,
+                ..Default::default()
+            });
+            conn.send_datagram(&mut st, vec![1; size]).unwrap();
+            assert_eq!(st.datagram_tx.pop_front().unwrap().len(), size);
+            st.tls.peer_tp.as_mut().unwrap().max_datagram_frame_size -= 1;
+            assert!(matches!(
+                conn.send_datagram(&mut st, vec![1; size]),
+                Err(QuicError::DatagramTooLarge)
+            ));
+        }
         st.tls.peer_tp = Some(TransportParameters {
             max_datagram_frame_size: 103,
             ..Default::default()

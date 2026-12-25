@@ -113,6 +113,7 @@ const TP_MAX_ACK_DELAY: u64 = 0x0b;
 const TP_DISABLE_ACTIVE_MIGRATION: u64 = 0x0c;
 const TP_INITIAL_SOURCE_CONNECTION_ID: u64 = 0x0f;
 const TP_MAX_UDP_PAYLOAD_SIZE: u64 = 0x03;
+const TP_MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
 
 /// Encode the client's transport parameters (extension value body, without
 /// the 2-byte extension type/length).
@@ -157,8 +158,11 @@ pub(crate) fn encode_client_tp(tp: &TransportParameters, scid: &[u8]) -> Vec<u8>
     push_tp(&mut out, TP_MAX_ACK_DELAY, &varint(tp.max_ack_delay));
     push_tp(&mut out, TP_DISABLE_ACTIVE_MIGRATION, &[]);
     push_tp(&mut out, TP_INITIAL_SOURCE_CONNECTION_ID, scid);
-    // RFC 9221. Frame size includes the type and any length field.
-    push_tp(&mut out, 0x20, &varint(tp.max_udp_payload_size));
+    push_tp(
+        &mut out,
+        TP_MAX_DATAGRAM_FRAME_SIZE,
+        &varint(tp.max_datagram_frame_size),
+    );
     out
 }
 
@@ -166,6 +170,21 @@ fn push_tp(out: &mut Vec<u8>, id: u64, value: &[u8]) {
     out.extend_from_slice(&varint(id));
     out.extend_from_slice(&varint(value.len() as u64));
     out.extend_from_slice(value);
+}
+
+#[cfg(test)]
+pub(super) fn client_transport_parameters(hello: &[u8]) -> TransportParameters {
+    // Skip the handshake header, version, random and the three TLS vectors.
+    let mut pos = 4 + 2 + 32;
+    pos += 1 + usize::from(hello[pos]);
+    pos += 2 + usize::from(u16::from_be_bytes([hello[pos], hello[pos + 1]]));
+    pos += 1 + usize::from(hello[pos]);
+    let (_, data) = parse_extensions(hello, &mut pos)
+        .unwrap()
+        .into_iter()
+        .find(|(kind, _)| *kind == EXT_QUIC_TP)
+        .unwrap();
+    parse_tp(&data).unwrap()
 }
 
 /// Encode a QUIC varint (RFC 9000 §16).
@@ -232,7 +251,7 @@ pub(crate) fn parse_tp(data: &[u8]) -> Result<TransportParameters> {
         match id {
             0x00 => tp.original_destination_connection_id = Some(value.to_vec()),
             0x10 => tp.retry_source_connection_id = Some(value.to_vec()),
-            0x20 => tp.max_datagram_frame_size = parse_tp_u64(value)?,
+            TP_MAX_DATAGRAM_FRAME_SIZE => tp.max_datagram_frame_size = parse_tp_u64(value)?,
             TP_INITIAL_MAX_DATA => tp.initial_max_data = parse_tp_u64(value)?,
             TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL => {
                 tp.initial_max_stream_data_bidi_local = parse_tp_u64(value)?

@@ -711,7 +711,11 @@ pub fn udp_bind_for(
         }
         apply_outbound_interface(&sock, addr)?;
     }
-    sock.set_reuse_address(true)?;
+    // Unicast associations must own their return address. Sharing it can
+    // deliver one session's replies to a different socket.
+    if bind.ip().is_multicast() {
+        sock.set_reuse_address(true)?;
+    }
     sock.bind(&bind.into())?;
     let udp: UdpSocket = sock.into();
     udp.set_read_timeout(Some(read_timeout))?;
@@ -773,6 +777,19 @@ pub fn recv_udp_timeout(sock: &UdpSocket, buf: &mut [u8], timeout: Duration) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unicast_udp_binding_has_one_owner_until_drop() {
+        let timeout = std::time::Duration::from_secs(2);
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let first = super::udp_bind(local.parse().unwrap(), timeout).unwrap();
+            let addr = first.local_addr().unwrap();
+            assert!(super::udp_bind(addr, timeout).is_err());
+            drop(first);
+            let second = super::udp_bind(addr, timeout).unwrap();
+            assert_eq!(second.local_addr().unwrap(), addr);
+        }
+    }
+
     #[test]
     fn udp_wildcard_follows_the_peer_and_preserves_mapped_addresses() {
         use std::net::{SocketAddr, UdpSocket};

@@ -139,15 +139,19 @@ jobs:
           }
           $env:CORDUIT_TUIC_V4 = Join-Path $work.FullName 'tuic-0.8.5.exe'
           $env:CORDUIT_TUIC_V5 = Join-Path $work.FullName 'tuic-1.0.0.exe'
+          $env:CORDUIT_HYSTERIA_V1 = Join-Path $work.FullName 'hysteria-1.3.5.exe'
           $env:CORDUIT_HYSTERIA_V2 = Join-Path $work.FullName 'hysteria.exe'
           $env:CORDUIT_SHADOWQUIC = Join-Path $work.FullName 'shadowquic.exe'
           Get-PeerAsset 'https://github.com/tuic-protocol/tuic/releases/download/0.8.5/tuic-server-0.8.5-x86_64-windows-msvc.exe' $env:CORDUIT_TUIC_V4 '2f073b34b4da510a561613c68bfd8ba667bb0ffba7a7b9870420b58d8811d1db'
           Get-PeerAsset 'https://github.com/tuic-protocol/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-x86_64-pc-windows-msvc.exe' $env:CORDUIT_TUIC_V5 '09c3bf3790117bf4c0d0505ada439800f19b68a52a018ca2cda7e7f8125adeb6'
+          Get-PeerAsset 'https://github.com/HyNetworks/hysteria/releases/download/v1.3.5/hysteria-windows-amd64.exe' $env:CORDUIT_HYSTERIA_V1 '1001bd4a83f6addac166bfdfc3e777f3b751bb397e11b5d8f1d6ec1c2dd44023'
           Get-PeerAsset 'https://github.com/HyNetworks/hysteria/releases/download/app/v2.9.0/hysteria-windows-amd64.exe' $env:CORDUIT_HYSTERIA_V2 '36771f0a6c41eb53f835dd9b0db6caa662b358848a779a03e852f4b1afd12389'
           Get-PeerAsset 'https://github.com/spongebob888/shadowquic/releases/download/v0.4.16/shadowquic-x86_64-windows.exe' $env:CORDUIT_SHADOWQUIC '60a3b18ef91b581dc8b6a3695ae2c28f554787c219badfa1f3cc21d6b18f4791'
           $cases = @(
             'engine::outbound::quic_interop::tcp::reference_server_tuic_v4_roundtrip'
             'engine::outbound::quic_interop::tcp::reference_server_tuic_roundtrip'
+            'engine::outbound::quic_interop::tcp::reference_server_v1_tcp_roundtrip'
+            'engine::outbound::quic_interop::tcp::reference_server_v1_rejects_disabled_udp'
             'engine::outbound::quic_interop::tcp::reference_server_v2_roundtrip'
             'engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication'
           )
