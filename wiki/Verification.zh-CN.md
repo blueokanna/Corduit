@@ -147,6 +147,8 @@ Linux 6.12.123 虚拟机运行调试版转发程序，覆盖 DIRECT、原生规�
 
 [QUIC](../src/protocol/quic/transport.rs) 在接收缓冲区原地解除头保护，复用解码后的 ACK 区间。使用两字节包号时，发送端只为头保护复制密文开头的 18 字节。支持分散写入的平台一次提交受保护的包头和原密文。Salamander 和 XPlus 原地处理这两段数据。载荷认证、加密和流重组仍需要存储空间。
 
+TUIC v4/v5 和 Hysteria v1/v2 的 [UDP 接收线程](../src/engine/outbound/quic_relay/associations.rs)直接借用已解码帧中的完整回包，释放关联表锁后再调用同步回调。经通道交付的单次请求仍需要独立的载荷存储。[分片重组](../src/engine/outbound/quic_relay/fragments.rs)只保存通过校验且仍需等待其他分片的数据，补齐最后一个缺口的分片直接写入结果。测试核对切片地址，并让 255 个分片依次作为最后到达的分片，逐字节检查 65,535 字节的重组缓冲区。交付时仍按目标地址执行更小的 UDP 载荷上限。
+
 [接收队列](../src/protocol/quic/transport/receive.rs)直接接管解码后按序到达的 STREAM 载荷，合并相邻小块以限制队列元数据。每条流及每个握手加密级别最多保留 1,024 个不连续的乱序区间。达到上限后，重复帧和填补缺口的帧仍可处理。解码、去除重叠、压缩存储和读入应用缓冲区时仍可能复制数据。
 
 [Windows 队列微基准](Performance.md#quic-流接收队列)对照 `0a7faa9` 和 `4a4aeb9`，每项交替顺序测 12 对。每帧 1,152 字节时，每批 32 帧顺序插入的耗时中位数下降 85.56%，每批 512 帧逆序插入下降 95.60%。单字节帧耗时增加 9.04%。读前载荷与描述符的预留容量多 96 至 1,248 字节，读空后释放载荷。计时不含解密、套接字和线程唤醒。
@@ -224,6 +226,7 @@ Linux CI 使用 Clang 和 compiler-rt 分别执行三个目标。每周任务更
 - [配置](../fuzz/fuzz_targets/profile_roundtrip.rs)检查 YAML 与 RustBinary 往返后的 `rematch`、`src` 与 `no-resolve` 的两种顺序、嵌套规则、分角色 DNS、Fake-IP 规则引用、组策略、`disable-udp`、Material Symbols 字形参数及传输选项。
 - [WebAssembly](../fuzz/fuzz_targets/wasm_transform.rs)将原始模块和变异函数体交给内核解码器。用独立的 Rust 模型核对整数表达式、内存填充、重叠复制与非对齐读取。另用 16 个槽位的函数表模型核对初始化、增长、空引用和修改后的间接调用。执行期间限制内存和指令预算，禁止宿主导入。
 - [报文](../fuzz/fuzz_targets/wire_packets.rs)比对 SOCKS 与 UoT 地址的流式和切片解码结果，检查 STUN 规范化及双栈 TCP、UDP 报文。SIP022 明文头与独立流式解析结果比对，重放窗口与包号列表逐项核对。另行比对 SSTP 流式和整帧解码结果，核对控制属性和 PPP 编解码往返。生成的报文覆盖 IPv6 原子分片、截断和负载篡改。普通 IPv6 UDP 报文必须携带非零校验和。
+- 独立数组模型核对 TUIC 和 Hysteria 的分片顺序与重组内容。两条关联各使用两个包号，输入覆盖重复序号、空分片、源地址冲突、分片总数变化和关联注销。
 
 [SolidTCP 发送队列测试](../fuzz/fuzz_targets/solidtcp_sender.rs)按绝对偏移逐段核对发送内容与原始输入。操作序列覆盖序号回绕、累积确认、重复确认、无效确认、超时、窗口重开和 FIN。每步都会核对剩余队列容量。
 

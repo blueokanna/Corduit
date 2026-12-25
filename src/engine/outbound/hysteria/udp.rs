@@ -47,7 +47,7 @@ fn encode(
     Ok(())
 }
 
-fn decode(mut frame: &[u8]) -> Result<Packet> {
+fn decode(mut frame: &[u8]) -> Result<Packet<'_>> {
     if frame.len() < FIXED_HEADER {
         return Err(Error::protocol("Short Hysteria UDP header"));
     }
@@ -78,7 +78,7 @@ fn decode(mut frame: &[u8]) -> Result<Packet> {
         frag_id,
         frag_total,
         target: Some(target),
-        payload: frame.to_vec(),
+        payload: frame,
     })
 }
 
@@ -150,7 +150,7 @@ impl UdpRelay for HysteriaConnection {
             .map_err(|e| Error::network(format!("Hysteria UDP receive: {e}")))
     }
 
-    fn parse(&self, frame: &[u8]) -> Result<Packet> {
+    fn parse<'a>(&self, frame: &'a [u8]) -> Result<Packet<'a>> {
         decode(frame)
     }
 }

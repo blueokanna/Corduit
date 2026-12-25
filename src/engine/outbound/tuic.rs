@@ -130,7 +130,7 @@ fn read_v4_response(reader: &mut impl std::io::Read) -> Result<()> {
     }
 }
 
-fn encode_address(buf: &mut BytesMut, target: &TargetAddr) -> Result<()> {
+fn encode_address(buf: &mut impl BufMut, target: &TargetAddr) -> Result<()> {
     if target.port() == 0 {
         return Err(Error::protocol("Invalid TUIC port"));
     }
@@ -160,11 +160,17 @@ fn encode_address(buf: &mut BytesMut, target: &TargetAddr) -> Result<()> {
     Ok(())
 }
 
-/// Encode the shared TUIC address discriminator and endpoint.
-fn encode_address_bytes(target: &TargetAddr) -> Result<Vec<u8>> {
-    let mut buf = BytesMut::new();
-    encode_address(&mut buf, target)?;
-    Ok(buf.to_vec())
+// Discriminator, domain length, at most 255 name bytes and a port.
+const MAX_ADDRESS: usize = 1 + 1 + 255 + 2;
+
+fn encode_address_bytes<'a>(
+    target: &TargetAddr,
+    buf: &'a mut [u8; MAX_ADDRESS],
+) -> Result<&'a [u8]> {
+    let mut tail = &mut buf[..];
+    encode_address(&mut tail, target)?;
+    let len = MAX_ADDRESS - tail.len();
+    Ok(&buf[..len])
 }
 
 /// Build one TUIC v5 UDP packet message: `[VER][CMD=0x02][assoc_id u16]
@@ -183,7 +189,8 @@ fn build_udp_message(
             data.len()
         )));
     }
-    let mut buf = BytesMut::with_capacity(addr.len() + data.len() + 16);
+    let addr = if frag_id == 0 { addr } else { &[0xff] };
+    let mut buf = Vec::with_capacity(10 + addr.len() + data.len());
     buf.put_u8(V5);
     buf.put_u8(TUIC_CMD_PACKET);
     buf.put_u16(assoc_id);
@@ -191,16 +198,12 @@ fn build_udp_message(
     buf.put_u8(frag_total);
     buf.put_u8(frag_id);
     buf.put_u16(data.len() as u16);
-    if frag_id == 0 {
-        buf.put_slice(addr);
-    } else {
-        buf.put_u8(0xff);
-    }
+    buf.put_slice(addr);
     buf.put_slice(data);
-    Ok(buf.to_vec())
+    Ok(buf)
 }
 
-fn parse_udp_packet(data: &[u8]) -> Result<Packet> {
+fn parse_udp_packet(data: &[u8]) -> Result<Packet<'_>> {
     if data.len() < 11 {
         return Err(Error::protocol("UDP packet too short"));
     }
@@ -240,14 +243,13 @@ fn parse_udp_packet(data: &[u8]) -> Result<Packet> {
         return Err(Error::protocol("UDP packet data truncated"));
     }
 
-    let payload = remaining[..length].to_vec();
     Ok(Packet {
         assoc_id,
         packet_id,
         frag_total,
         frag_id,
         target,
-        payload,
+        payload: remaining,
     })
 }
 
@@ -438,7 +440,8 @@ impl TuicOutbound {
         validate_udp(target, data)?;
         if self.tuic_config.version == V4 && self.tuic_config.udp_relay_mode == UdpRelayMode::Native
         {
-            udp::check_v4_native(encode_address_bytes(target)?.len(), data.len())?;
+            let len = encode_address_bytes(target, &mut [0; MAX_ADDRESS])?.len();
+            udp::check_v4_native(len, data.len())?;
         }
         self.connect_until(end)
     }
@@ -741,8 +744,9 @@ mod tests {
     fn test_parse_udp_packet_roundtrip() {
         let target = TargetAddr::Domain("example.com".to_string(), 443);
         let payload = b"hello udp";
-        let addr = encode_address_bytes(&target).unwrap();
-        let msg = build_udp_message(0x1234, 0x5678, 3, 0, &addr, payload).unwrap();
+        let mut storage = [0; MAX_ADDRESS];
+        let addr = encode_address_bytes(&target, &mut storage).unwrap();
+        let msg = build_udp_message(0x1234, 0x5678, 3, 0, addr, payload).unwrap();
 
         let Packet {
             assoc_id,
@@ -758,6 +762,7 @@ mod tests {
         assert_eq!(frag_id, 0);
         assert_eq!(decoded_target, Some(target));
         assert_eq!(decoded_payload, payload);
+        assert!(std::ptr::eq(decoded_payload, &msg[10 + addr.len()..]));
     }
 
     #[test]
@@ -776,22 +781,24 @@ mod tests {
 
     #[test]
     fn test_udp_message_rejects_oversize() {
+        let mut storage = [0; MAX_ADDRESS];
         let addr =
-            encode_address_bytes(&TargetAddr::Domain("example.com".to_string(), 443)).unwrap();
+            encode_address_bytes(&TargetAddr::Domain("x".repeat(255), 443), &mut storage).unwrap();
+        assert_eq!(addr.len(), MAX_ADDRESS);
         let big = vec![0u8; u16::MAX as usize + 1];
-        assert!(build_udp_message(0, 0, 1, 0, &addr, &big).is_err());
+        assert!(build_udp_message(0, 0, 1, 0, addr, &big).is_err());
+        assert!(
+            encode_address_bytes(&TargetAddr::Domain("x".repeat(256), 443), &mut storage).is_err()
+        );
     }
 
     #[test]
     fn test_fragment_assembler_reassembles() {
         let mut a = Fragments::default();
         let target = TargetAddr::Domain("example.com".to_string(), 443);
-        assert!(a.add((7, 1), 2, 3, None, b"ld".to_vec()).is_none());
-        assert!(
-            a.add((7, 1), 0, 3, Some(target.clone()), b"hel".to_vec())
-                .is_none()
-        );
-        let (t, full) = a.add((7, 1), 1, 3, None, b"lo wor".to_vec()).unwrap();
+        assert!(a.add((7, 1), 2, 3, None, b"ld").is_none());
+        assert!(a.add((7, 1), 0, 3, Some(target.clone()), b"hel").is_none());
+        let (t, full) = a.add((7, 1), 1, 3, None, b"lo wor").unwrap();
         assert_eq!(t, target);
         assert_eq!(full, b"hello world");
     }
@@ -801,14 +808,12 @@ mod tests {
         let mut a = Fragments::default();
         let t1 = TargetAddr::Domain("a.example".to_string(), 1);
         let t2 = TargetAddr::Domain("b.example".to_string(), 2);
-        a.add((1, 0), 0, 2, Some(t1.clone()), b"aa".to_vec());
-        let (t, full) = a
-            .add((2, 0), 0, 1, Some(t2.clone()), b"b".to_vec())
-            .unwrap();
+        a.add((1, 0), 0, 2, Some(t1.clone()), b"aa");
+        let (t, full) = a.add((2, 0), 0, 1, Some(t2.clone()), b"b").unwrap();
         assert_eq!(t, t2);
         assert_eq!(full, b"b");
         // Association 1 is still incomplete.
-        let (t, full) = a.add((1, 0), 1, 2, None, b"bb".to_vec()).unwrap();
+        let (t, full) = a.add((1, 0), 1, 2, None, b"bb").unwrap();
         assert_eq!(t, t1);
         assert_eq!(full, b"aabb");
     }

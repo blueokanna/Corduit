@@ -5,6 +5,7 @@ use crate::engine::outbound::udp_sessions::{SessionSink, matches_source};
 use crate::engine::outbound::{TargetAddr, UdpReplySink};
 use crate::protocol::quic::{QuicRecvStream, QuicSendStream};
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -38,15 +39,16 @@ pub(in crate::engine::outbound) fn validate_udp(target: &TargetAddr, data: &[u8]
     Ok(())
 }
 
-pub(in crate::engine::outbound) struct Packet {
+pub(in crate::engine::outbound) struct Packet<'a> {
     pub assoc_id: u32,
     pub packet_id: u16,
     pub frag_total: u8,
     pub frag_id: u8,
     pub target: Option<TargetAddr>,
-    pub payload: Vec<u8>,
+    pub payload: &'a [u8],
 }
 
+type Delivery<'a> = (Arc<UdpReplySink>, TargetAddr, Cow<'a, [u8]>);
 type Control = (QuicSendStream, QuicRecvStream);
 
 pub(in crate::engine::outbound) enum Recipient {
@@ -98,7 +100,7 @@ struct Table {
 impl Table {
     fn remove(&mut self, id: u32) -> Option<Association> {
         let session = self.entries.remove(&id)?;
-        self.fragments.0.retain(|(owner, _), _| *owner != id);
+        self.fragments.discard(id);
         self.retired.push_back((Instant::now(), id));
         Some(session)
     }
@@ -144,7 +146,9 @@ impl Table {
         })
     }
 
-    fn receive(&mut self, packet: Packet) -> Option<(Arc<UdpReplySink>, TargetAddr, Vec<u8>)> {
+    // A synchronous sink can read the frame after the table lock is released.
+    // Only retained fragments and replies crossing a channel need owned bytes.
+    fn receive<'a>(&mut self, packet: Packet<'a>) -> Option<Delivery<'a>> {
         let id = packet.assoc_id;
         let entry = self.entries.get_mut(&id)?;
         if !entry.live()
@@ -156,21 +160,22 @@ impl Table {
             return None;
         }
         let (source, data) = if packet.frag_total == 1 {
-            (packet.target?, packet.payload)
+            (packet.target?, Cow::Borrowed(packet.payload))
         } else {
-            self.fragments.add(
+            let (source, data) = self.fragments.add(
                 (id, packet.packet_id),
                 packet.frag_id,
                 packet.frag_total,
                 packet.target,
                 packet.payload,
-            )?
+            )?;
+            (source, Cow::Owned(data))
         };
         validate_udp(&source, &data).ok()?;
         entry.last = Instant::now();
         match &entry.recipient {
             Recipient::One(tx, _) => {
-                let _ = tx.try_send(data);
+                let _ = tx.try_send(data.into_owned());
                 None
             }
             Recipient::Many(_, sink) => {
@@ -212,7 +217,7 @@ pub(in crate::engine::outbound) trait UdpRelay:
     fn send_udp_until(&self, id: u32, target: &TargetAddr, data: &[u8], end: Instant)
     -> Result<()>;
     fn poll(&self, reader: &mut Self::Reader) -> Result<Option<Vec<u8>>>;
-    fn parse(&self, frame: &[u8]) -> Result<Packet>;
+    fn parse<'a>(&self, frame: &'a [u8]) -> Result<Packet<'a>>;
 
     fn check_alive(&self) -> Result<()> {
         if !self.is_alive() {
@@ -377,7 +382,7 @@ fn closed_connections_reject_registration_and_queued_one_shot_answers() {
                 frag_id: 0,
                 frag_total: 1,
                 target: Some(target.clone()),
-                payload: b"stale".to_vec(),
+                payload: b"stale",
             });
             self.closed.store(true, Ordering::Release);
             Ok(())
@@ -385,7 +390,7 @@ fn closed_connections_reject_registration_and_queued_one_shot_answers() {
         fn poll(&self, _: &mut ()) -> Result<Option<Vec<u8>>> {
             Ok(None)
         }
-        fn parse(&self, _: &[u8]) -> Result<Packet> {
+        fn parse<'a>(&self, _: &'a [u8]) -> Result<Packet<'a>> {
             unreachable!()
         }
     }
@@ -419,11 +424,11 @@ fn association_capacity_recovers_after_idle_expiry_without_reusing_recent_ids() 
         );
     }
     assert!(table.admit().is_err());
-    table.fragments.add((0, 1), 0, 2, Some(target), vec![1]);
+    table.fragments.add((0, 1), 0, 2, Some(target), &[1]);
     table.entries.get_mut(&0).unwrap().last -= IDLE;
     assert_eq!(table.sweep(true), [0]);
     table.admit().unwrap();
-    assert!(table.fragments.0.is_empty());
+    assert!(table.fragments.add((0, 1), 1, 2, None, &[2]).is_none());
     assert!(table.used.contains(&0));
     table.retired.front_mut().unwrap().0 -= RETIRE;
     table.admit().unwrap();
@@ -507,20 +512,31 @@ fn fragmented_domain_reply_reports_only_the_verified_source_when_requested() {
                 closed: false,
             },
         );
+        let bytes = [0, 1];
         let fragment = |frag_id, target| Packet {
             assoc_id: 42,
             packet_id: 1,
             frag_id,
             frag_total: 2,
             target,
-            payload: vec![frag_id],
+            payload: std::slice::from_ref(&bytes[usize::from(frag_id)]),
         };
         assert!(table.receive(fragment(1, None)).is_none());
         let invalid = TargetAddr::Ip("[2001:db8::1]:54".parse().unwrap());
         assert!(table.receive(fragment(0, Some(invalid))).is_none());
         let (_, addr, payload) = table.receive(fragment(0, Some(source.clone()))).unwrap();
         assert_eq!(&addr, if prefer_ip { &source } else { &target });
-        assert_eq!(payload, [0, 1]);
+        assert!(matches!(payload, Cow::Owned(_)));
+        assert_eq!(&*payload, [0, 1]);
+        let (_, addr, payload) = table
+            .receive(Packet {
+                frag_total: 1,
+                payload: &bytes,
+                ..fragment(0, Some(source.clone()))
+            })
+            .unwrap();
+        assert_eq!(&addr, if prefer_ip { &source } else { &target });
+        assert!(std::ptr::eq(payload.as_ref(), &bytes[..]));
     }
 }
 
@@ -550,7 +566,7 @@ fn one_shot_recipients_ignore_unknown_associations() {
             frag_id: 0,
             frag_total: 1,
             target: Some(target.clone()),
-            payload: vec![id as u8],
+            payload: &[id as u8],
         });
     }
     for (id, rx) in pending {

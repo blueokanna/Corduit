@@ -1,7 +1,8 @@
 use super::{
-    ClientConnection, Error, MAX_TUIC_DATAGRAM, Packet, QuicRecvStream, QuicSendStream, Result,
-    TUIC_CMD_DISSOCIATE, TUIC_CMD_PACKET, TargetAddr, TuicConnection, UdpRelay, UdpRelayMode, V4,
-    V5, build_udp_message, encode_address_bytes, parse_address, parse_udp_packet, validate_udp,
+    ClientConnection, Error, MAX_ADDRESS, MAX_TUIC_DATAGRAM, Packet, QuicRecvStream,
+    QuicSendStream, Result, TUIC_CMD_DISSOCIATE, TUIC_CMD_PACKET, TargetAddr, TuicConnection,
+    UdpRelay, UdpRelayMode, V4, V5, build_udp_message, encode_address_bytes, parse_address,
+    parse_udp_packet, validate_udp,
 };
 use crate::engine::outbound::quic_relay::{Associations, remaining};
 use bytes::{Buf, BufMut};
@@ -9,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const V4_HEADER: usize = 8;
-const MAX_STREAM: usize = 10 + 259 + 65_527;
+const MAX_STREAM: usize = 10 + MAX_ADDRESS + 65_527;
 const MAX_PENDING: usize = 64;
 const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -34,7 +35,7 @@ fn encode_v4(id: u32, addr: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn decode_v4(mut buf: &[u8]) -> Result<Packet> {
+fn decode_v4(mut buf: &[u8]) -> Result<Packet<'_>> {
     if buf.len() < V4_HEADER || buf.get_u8() != V4 || buf.get_u8() != TUIC_CMD_PACKET {
         return Err(Error::protocol("Invalid TUIC v4 packet header"));
     }
@@ -51,7 +52,7 @@ fn decode_v4(mut buf: &[u8]) -> Result<Packet> {
         frag_total: 1,
         frag_id: 0,
         target: Some(source),
-        payload: payload.to_vec(),
+        payload,
     })
 }
 
@@ -164,8 +165,8 @@ impl UdpRelay for TuicConnection {
         data: &[u8],
         end: Instant,
     ) -> Result<()> {
-        let addr = encode_address_bytes(target)?;
-        let packet = self.next_packet.fetch_add(1, Ordering::Relaxed);
+        let mut storage = [0; MAX_ADDRESS];
+        let addr = encode_address_bytes(target, &mut storage)?;
         let native = self.udp_relay_mode == UdpRelayMode::Native;
         let emit = |message| {
             remaining(end)?;
@@ -182,11 +183,12 @@ impl UdpRelay for TuicConnection {
             }
         };
         if self.version == V4 {
-            return emit(encode_v4(id, &addr, data)?);
+            return emit(encode_v4(id, addr, data)?);
         }
+        let packet = self.next_packet.fetch_add(1, Ordering::Relaxed);
         let chunk = MAX_TUIC_DATAGRAM - 10 - addr.len();
         if !native || data.len() <= chunk {
-            return emit(build_udp_message(id as u16, packet, 1, 0, &addr, data)?);
+            return emit(build_udp_message(id as u16, packet, 1, 0, addr, data)?);
         }
         let count = data.len().div_ceil(chunk) as u8;
         for (index, part) in data.chunks(chunk).enumerate() {
@@ -195,7 +197,7 @@ impl UdpRelay for TuicConnection {
                 packet,
                 count,
                 index as u8,
-                &addr,
+                addr,
                 part,
             )?)?;
         }
@@ -212,7 +214,7 @@ impl UdpRelay for TuicConnection {
         }
     }
 
-    fn parse(&self, frame: &[u8]) -> Result<Packet> {
+    fn parse<'a>(&self, frame: &'a [u8]) -> Result<Packet<'a>> {
         match self.version {
             V4 => decode_v4(frame),
             V5 => parse_udp_packet(frame),
@@ -228,8 +230,9 @@ mod tests {
     #[test]
     fn v4_packet_and_dissociate_use_all_four_id_bytes() {
         let target = TargetAddr::Domain("a.b".into(), 443);
-        let addr = encode_address_bytes(&target).unwrap();
-        let frame = encode_v4(0x12345678, &addr, b"hi").unwrap();
+        let mut storage = [0; MAX_ADDRESS];
+        let addr = encode_address_bytes(&target, &mut storage).unwrap();
+        let frame = encode_v4(0x12345678, addr, b"hi").unwrap();
         assert_eq!(
             frame,
             [
@@ -242,6 +245,10 @@ mod tests {
         assert_eq!(packet.assoc_id, 0x12345678);
         assert_eq!(packet.target, Some(target));
         assert_eq!(packet.payload, b"hi");
+        assert!(std::ptr::eq(
+            packet.payload,
+            &frame[V4_HEADER + addr.len()..]
+        ));
         for end in 0..frame.len() {
             assert!(decode_v4(&frame[..end]).is_err());
         }
@@ -251,10 +258,10 @@ mod tests {
             assert!(decode_v4(&bad).is_err());
         }
         assert!(parse_udp_packet(&frame).is_err());
-        assert!(decode_v4(&build_udp_message(1, 1, 1, 0, &addr, b"hi").unwrap()).is_err());
+        assert!(decode_v4(&build_udp_message(1, 1, 1, 0, addr, b"hi").unwrap()).is_err());
         let budget = MAX_TUIC_DATAGRAM - V4_HEADER - addr.len();
         check_v4_native(addr.len(), budget).unwrap();
         assert!(check_v4_native(addr.len(), budget + 1).is_err());
-        assert!(encode_v4(1, &addr, &vec![0; 65_536]).is_err());
+        assert!(encode_v4(1, addr, &vec![0; 65_536]).is_err());
     }
 }

@@ -233,16 +233,8 @@ impl UdpRelay for Hysteria2Connection {
             .map_err(|e| Error::network(format!("Hysteria2 UDP receive: {e}")))
     }
 
-    fn parse(&self, frame: &[u8]) -> Result<Packet> {
-        let (assoc_id, packet_id, frag_id, frag_total, target, payload) = parse_udp_message(frame)?;
-        Ok(Packet {
-            assoc_id,
-            packet_id,
-            frag_id,
-            frag_total,
-            target: Some(target),
-            payload,
-        })
+    fn parse<'a>(&self, frame: &'a [u8]) -> Result<Packet<'a>> {
+        parse_udp_message(frame)
     }
 
     fn send_udp_until(
@@ -441,7 +433,7 @@ fn write_udp_message(
     full
 }
 
-fn parse_udp_message(data: &[u8]) -> Result<(u32, u16, u8, u8, TargetAddr, Vec<u8>)> {
+fn parse_udp_message(data: &[u8]) -> Result<Packet<'_>> {
     if data.len() < 8 {
         return Err(Error::protocol("UDP message too short"));
     }
@@ -461,9 +453,14 @@ fn parse_udp_message(data: &[u8]) -> Result<(u32, u16, u8, u8, TargetAddr, Vec<u
     }
     let addr_str = std::str::from_utf8(&addr_bytes[..addr_len as usize])
         .map_err(|_| Error::protocol("UDP address not UTF-8"))?;
-    let target = parse_address(addr_str)?;
-    let payload = addr_bytes[addr_len as usize..].to_vec();
-    Ok((session_id, packet_id, frag_id, frag_count, target, payload))
+    Ok(Packet {
+        assoc_id: session_id,
+        packet_id,
+        frag_id,
+        frag_total: frag_count,
+        target: Some(parse_address(addr_str)?),
+        payload: &addr_bytes[addr_len as usize..],
+    })
 }
 
 /// Parse a QUIC varint from a byte slice, returning `(value, rest)`.
@@ -845,14 +842,17 @@ mod tests {
         let payload = b"hello hysteria2 udp";
         let msg = write_udp_message(0xdeadbeef, 0x1234, 2, 5, &encode_address(&target), payload);
 
-        let (session, packet, frag_id, frag_count, decoded_target, decoded_payload) =
-            parse_udp_message(&msg).unwrap();
-        assert_eq!(session, 0xdeadbeef);
-        assert_eq!(packet, 0x1234);
-        assert_eq!(frag_id, 2);
-        assert_eq!(frag_count, 5);
-        assert_eq!(decoded_target, target);
-        assert_eq!(decoded_payload, payload);
+        let packet = parse_udp_message(&msg).unwrap();
+        assert_eq!(packet.assoc_id, 0xdeadbeef);
+        assert_eq!(packet.packet_id, 0x1234);
+        assert_eq!(packet.frag_id, 2);
+        assert_eq!(packet.frag_total, 5);
+        assert_eq!(packet.target, Some(target));
+        assert_eq!(packet.payload, payload);
+        assert!(std::ptr::eq(
+            packet.payload,
+            &msg[msg.len() - payload.len()..]
+        ));
     }
 
     #[test]
@@ -864,16 +864,10 @@ mod tests {
     fn test_fragment_assembler_reassembles() {
         let mut a = Fragments::default();
         let target = TargetAddr::Domain("example.com".to_string(), 443);
-        assert!(
-            a.add((1, 2), 0, 3, Some(target.clone()), b"hel".to_vec())
-                .is_none()
-        );
-        assert!(
-            a.add((1, 2), 2, 3, Some(target.clone()), b"lo".to_vec())
-                .is_none()
-        );
+        assert!(a.add((1, 2), 0, 3, Some(target.clone()), b"hel").is_none());
+        assert!(a.add((1, 2), 2, 3, Some(target.clone()), b"lo").is_none());
         let (t, full) = a
-            .add((1, 2), 1, 3, Some(target.clone()), b"lo wor".to_vec())
+            .add((1, 2), 1, 3, Some(target.clone()), b"lo wor")
             .unwrap();
         assert_eq!(t, target);
         assert_eq!(full, b"hello worlo");
@@ -883,20 +877,8 @@ mod tests {
     fn test_fragment_assembler_separates_packets() {
         let mut a = Fragments::default();
         // Two distinct packets; the assembler keeps them separate.
-        a.add(
-            (1, 1),
-            0,
-            2,
-            Some(TargetAddr::Domain("a".into(), 1)),
-            b"x".to_vec(),
-        );
-        let out = a.add(
-            (1, 2),
-            0,
-            1,
-            Some(TargetAddr::Domain("b".into(), 2)),
-            b"y".to_vec(),
-        );
+        a.add((1, 1), 0, 2, Some(TargetAddr::Domain("a".into(), 1)), b"x");
+        let out = a.add((1, 2), 0, 1, Some(TargetAddr::Domain("b".into(), 2)), b"y");
         assert_eq!(out.unwrap().1, b"y");
     }
 

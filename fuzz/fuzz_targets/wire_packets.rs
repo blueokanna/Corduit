@@ -2,6 +2,7 @@
 
 //! Offline invariants for address codecs, QUIC ACKs and reassembly, SIP022,
 //! STUN, SSTP and SolidTCP. Generated packets also exercise checksums.
+use corduit::engine::outbound::TargetAddr;
 use corduit::nat::stun::Message;
 use corduit::netstack::solidtcp::packet::{
     TcpFlags, TransportInfo, build_tcp, build_udp, parse_packet,
@@ -14,6 +15,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 #[path = "../../src/protocol/quic/transport/ack.rs"]
 mod ack;
+#[path = "../../src/engine/outbound/quic_relay/fragments.rs"]
+mod fragments;
 #[path = "../../src/protocol/quic/transport/receive.rs"]
 mod receive;
 mod solidtcp_sender;
@@ -124,6 +127,64 @@ fn quic_acks(data: &[u8]) {
         assert_eq!(decoded.is_some(), low >= 0);
         if let Some(decoded) = decoded {
             assert_eq!(i128::from(decoded.last().unwrap().0), low);
+        }
+    }
+}
+
+fn udp_fragments(data: &[u8]) {
+    // Two associations with two packet IDs each. Model the accepted slices
+    // by index independently of the relay's ordered map and completion path.
+    #[derive(Default)]
+    struct Message<'a> {
+        count: usize,
+        source: Option<TargetAddr>,
+        parts: [Option<&'a [u8]>; 8],
+    }
+    let mut slots: [Message; 4] = Default::default();
+    let mut relay = fragments::Fragments::default();
+    for op in data.chunks_exact(4).take(64) {
+        let id = op[0] & 1;
+        let packet = (op[0] >> 1) & 1;
+        if op[0] & 128 != 0 {
+            relay.discard(u32::from(id));
+            slots[usize::from(id)] = Message::default();
+            slots[usize::from(id) + 2] = Message::default();
+            continue;
+        }
+        let i = usize::from(op[1] & 7);
+        let n = usize::from(op[2] & 7);
+        let payload = &op[..usize::from(op[3] % 5)];
+        let port = 53 + u16::from(op[0] & 8);
+        let source = ((i == 0) ^ (op[0] & 4 != 0))
+            .then(|| TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port))));
+        let actual = relay.add(
+            (u32::from(id), u16::from(packet)),
+            i as u8,
+            n as u8,
+            source.clone(),
+            payload,
+        );
+        let slot = &mut slots[usize::from(op[0] & 3)];
+        if i < n
+            && (i != 0 || source.is_some())
+            && (slot.count == 0 || slot.count == n)
+            && slot.parts[i].is_none()
+            && (source.is_none() || slot.source.is_none() || source == slot.source)
+        {
+            slot.count = n;
+            slot.parts[i] = Some(payload);
+            if source.is_some() {
+                slot.source = source;
+            }
+        }
+        let parts = &slot.parts[..slot.count];
+        if !parts.is_empty() && parts.iter().all(Option::is_some) {
+            let (addr, bytes) = actual.unwrap();
+            assert_eq!(Some(addr), slot.source);
+            assert!(bytes.iter().eq(parts.iter().flat_map(|p| p.unwrap())));
+            *slot = Message::default();
+        } else {
+            assert!(actual.is_none());
         }
     }
 }
@@ -361,6 +422,7 @@ pub unsafe extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) ->
         session_headers(data);
         packet_numbers(data);
         quic_acks(data);
+        udp_fragments(data);
         quic_reassembly(data);
         solidtcp_sender::exercise(data);
         stun(data);

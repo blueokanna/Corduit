@@ -22,6 +22,7 @@ fn frames(id: u32, target: &TargetAddr, data: &[u8]) -> Vec<Vec<u8>> {
 fn v1_datagram_layout_limits_and_fragment_headers() {
     let domain = TargetAddr::Domain("a.b".into(), 443);
     let msg = frames(0x01234567, &domain, b"hi").pop().unwrap();
+    assert!(std::ptr::eq(decode(&msg).unwrap().payload, &msg[17..]));
     assert_eq!(
         msg,
         [
@@ -107,7 +108,7 @@ impl UdpRelay for Loopback {
             Err(e) => Err(e.into()),
         }
     }
-    fn parse(&self, frame: &[u8]) -> Result<Packet> {
+    fn parse<'a>(&self, frame: &'a [u8]) -> Result<Packet<'a>> {
         decode(frame)
     }
 }

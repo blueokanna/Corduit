@@ -660,6 +660,9 @@ pub fn configure(
 
 /// Bind a UDP socket to `bind` and set its read timeout.
 ///
+/// Only explicit multicast group addresses enable address reuse. To keep a
+/// unicast mapping across operations, reuse the socket or its `try_clone`.
+///
 /// No interface pin is applied here: the bind address of a wildcard socket
 /// says nothing about where its datagrams will go, and pinning a socket that
 /// answers a local client would push loopback traffic onto the physical
@@ -779,11 +782,35 @@ pub fn recv_udp_timeout(sock: &UdpSocket, buf: &mut [u8], timeout: Duration) -> 
 mod tests {
     #[test]
     fn unicast_udp_binding_has_one_owner_until_drop() {
+        use std::io::ErrorKind;
+        use std::net::SocketAddr;
         let timeout = std::time::Duration::from_secs(2);
-        for local in ["127.0.0.1:0", "[::1]:0"] {
-            let first = super::udp_bind(local.parse().unwrap(), timeout).unwrap();
+        for host in ["127.0.0.1", "::1"] {
+            // Stay below the usual ephemeral range. A concurrent TCP+UDP
+            // listener can otherwise claim the port between drop and rebind.
+            let ip = host.parse().unwrap();
+            let first = (0..32)
+                .find_map(|offset| {
+                    let port = 16_384 + ((std::process::id() + offset) % 16_384) as u16;
+                    match super::udp_bind(SocketAddr::new(ip, port), timeout) {
+                        Ok(socket) => Some(socket),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+                            ) =>
+                        {
+                            None
+                        }
+                        Err(e) => panic!("cannot bind {host} for test: {e}"),
+                    }
+                })
+                .expect("no available loopback port");
             let addr = first.local_addr().unwrap();
-            assert!(super::udp_bind(addr, timeout).is_err());
+            assert_eq!(
+                super::udp_bind(addr, timeout).unwrap_err().kind(),
+                ErrorKind::AddrInUse
+            );
             drop(first);
             let second = super::udp_bind(addr, timeout).unwrap();
             assert_eq!(second.local_addr().unwrap(), addr);
