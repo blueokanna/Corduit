@@ -283,12 +283,11 @@ impl H2Tunnel {
                 )));
             }
         }
-        if tunnel.accepted() && tunnel.peer_closed {
+        if tunnel.require_capsules && tunnel.accepted() && tunnel.peer_closed {
             return Err(Error::protocol(
-                "HTTP/2: the server ended the tunnel as soon as it opened it",
+                "HTTP/2: the server ended the capsule tunnel as soon as it opened it",
             ));
         }
-
         let status = tunnel.status.expect("the loop exits only with a status");
         if !tunnel.accepted() {
             let hint = match status {
@@ -688,16 +687,20 @@ impl H2Tunnel {
             return Ok(());
         }
         let increment = self.uncredited;
+        self.arm_handshake()?;
+        // Return both credits in a single transport write. Separate writes
+        // would each incur TLS framing and socket I/O.
+        let mut updates = BytesMut::with_capacity(2 * (frame::FRAME_HEADER_LEN + 4));
+        for stream_id in [0, self.stream_id] {
+            Frame::WindowUpdate {
+                stream_id,
+                increment,
+            }
+            .encode(&mut updates);
+        }
+        self.io.write_all(updates.as_slice())?;
         self.uncredited = 0;
-        // Both windows have to be widened: the connection's and the stream's.
-        self.send(&Frame::WindowUpdate {
-            stream_id: 0,
-            increment,
-        })?;
-        self.send(&Frame::WindowUpdate {
-            stream_id: self.stream_id,
-            increment,
-        })
+        Ok(())
     }
 
     /// Maximum wire payload allowed by both windows and the peer's frame size.
@@ -2036,6 +2039,63 @@ mod tests {
         let mut result = Vec::new();
         tunnel.read_to_end(&mut result).unwrap();
         assert_eq!(result, b"response");
+    }
+
+    #[test]
+    fn connect_response_end_stream_leaves_upload_open() {
+        let (client, mut server) = socket_pair();
+        let mut head = BytesMut::new();
+        Frame::Settings {
+            ack: false,
+            entries: Vec::new(),
+        }
+        .encode(&mut head);
+        Frame::Headers {
+            stream_id: 1,
+            block: Bytes::from(&[0x88][..]), // HPACK static entry for :status 200.
+            end_stream: true,
+            end_headers: true,
+            priority: None,
+        }
+        .encode(&mut head);
+        server.write_all(head.as_slice()).unwrap();
+
+        let fields = vec![
+            HeaderField::new(
+                HeaderName::from_lowercase(":method"),
+                HeaderValue::from_static("CONNECT"),
+            ),
+            HeaderField::new(
+                HeaderName::from_lowercase(":authority"),
+                HeaderValue::from_static("example.test:443"),
+            ),
+        ];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut tunnel =
+            H2Tunnel::connect(Box::new(client), "example.test:443", &fields, deadline).unwrap();
+        assert_eq!(tunnel.read(&mut [0; 1]).unwrap(), 0);
+        tunnel.write_all(b"upload").unwrap();
+        tunnel.finish_write().unwrap();
+
+        let mut preface = [0; frame::CLIENT_PREFACE.len()];
+        server.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, frame::CLIENT_PREFACE);
+        let frames: Vec<_> = (0..5)
+            .map(|_| {
+                let mut header = [0; frame::FRAME_HEADER_LEN];
+                server.read_exact(&mut header).unwrap();
+                let header = frame::decode_header(&header);
+                let mut data = vec![0; header.len as usize];
+                server.read_exact(&mut data).unwrap();
+                Frame::parse(header, &data, MAX_FRAME_SIZE as u32).unwrap()
+            })
+            .collect();
+        assert!(
+            matches!(&frames[3], Frame::Data { stream_id: 1, data, end_stream: false, .. } if data.as_slice() == b"upload")
+        );
+        assert!(
+            matches!(&frames[4], Frame::Data { stream_id: 1, data, end_stream: true, .. } if data.is_empty())
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! SSH-2 TCP forwarding. Each dial authenticates a fresh transport and opens a
 //! single RFC 4254 `direct-tcpip` channel. Destination names resolve remotely.
+//! Optional UDP uses a shared authenticated OpenSSH point-to-point tunnel.
 //!
 //! Set `server`, `port`, `username`, and `host-key` (OpenSSH `SHA256:...` or
 //! `ssh-ed25519 ...`). Supply exactly one `password` or `private-key` (inline
@@ -16,6 +17,8 @@ mod kex;
 mod packet;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "ip-tunnel")]
+mod tunnel;
 
 use super::{OutboundProxy, TargetAddr, TcpDialer, tcp};
 use crate::common::CancellationToken;
@@ -42,6 +45,8 @@ pub struct SshOutbound {
     username: String,
     pin: [u8; 32],
     credential: Credential,
+    #[cfg(feature = "ip-tunnel")]
+    tunnel: Option<tunnel::Client>,
 }
 
 impl SshOutbound {
@@ -52,6 +57,8 @@ impl SshOutbound {
             username,
             pin,
             credential,
+            #[cfg(feature = "ip-tunnel")]
+            tunnel,
         } = SshOptions::parse(&config)?;
         Ok(Self {
             server: server.to_owned(),
@@ -60,6 +67,8 @@ impl SshOutbound {
             tag: config.tag,
             pin,
             credential,
+            #[cfg(feature = "ip-tunnel")]
+            tunnel: tunnel.map(tunnel::Client::new),
         })
     }
 
@@ -127,11 +136,19 @@ impl OutboundProxy for SshOutbound {
     }
 
     fn connect(&self) -> Result<()> {
+        #[cfg(feature = "ip-tunnel")]
+        if let Some(client) = &self.tunnel {
+            return client.link(self, Instant::now() + HANDSHAKE).map(drop);
+        }
         self.login(&CancellationToken::new(), Instant::now() + HANDSHAKE)
             .map(drop)
     }
 
     fn disconnect(&self) -> Result<()> {
+        #[cfg(feature = "ip-tunnel")]
+        if let Some(client) = &self.tunnel {
+            client.disconnect();
+        }
         Ok(())
     }
     fn tag(&self) -> &str {
@@ -142,6 +159,44 @@ impl OutboundProxy for SshOutbound {
     }
     fn tcp_dialer(&self) -> Option<&dyn TcpDialer> {
         Some(self)
+    }
+
+    #[cfg(feature = "ip-tunnel")]
+    fn supports_udp(&self) -> bool {
+        self.tunnel.is_some()
+    }
+
+    #[cfg(feature = "ip-tunnel")]
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
+    }
+
+    #[cfg(feature = "ip-tunnel")]
+    fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+        let client = self
+            .tunnel
+            .as_ref()
+            .ok_or_else(|| Error::config("SSH UDP disabled"))?;
+        let end = Instant::now() + HANDSHAKE;
+        let remote = client.destination(target, end)?;
+        client.link(self, end)?.exchange(remote, data)
+    }
+
+    #[cfg(feature = "ip-tunnel")]
+    fn udp_submit(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &Arc<super::UdpReplySink>,
+    ) -> Result<()> {
+        let client = self
+            .tunnel
+            .as_ref()
+            .ok_or_else(|| Error::config("SSH UDP disabled"))?;
+        let end = Instant::now() + HANDSHAKE;
+        client
+            .link(self, end)?
+            .submit(target, data, sink, || client.destination(target, end))
     }
 
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {

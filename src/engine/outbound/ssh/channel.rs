@@ -33,6 +33,8 @@ struct State {
     remaining: u32,
     consumed: u32,
     pending: VecDeque<u8>,
+    #[cfg(feature = "ip-tunnel")]
+    datagrams: Option<VecDeque<Vec<u8>>>,
     receiving: bool,
     sent_eof: bool,
     got_eof: bool,
@@ -40,6 +42,15 @@ struct State {
     failed: bool,
     read_timeout: Duration,
     write_timeout: Duration,
+}
+
+enum Endpoint<'a> {
+    Direct(&'a TargetAddr),
+    #[cfg(feature = "ip-tunnel")]
+    Tunnel {
+        unit: u32,
+        mtu: usize,
+    },
 }
 
 fn addressed(kind: u8, id: u32) -> Vec<u8> {
@@ -82,21 +93,56 @@ fn connection_request(tx: &mut Sender, io: &mut impl Write, packet: &[u8]) -> io
 impl Channel {
     pub fn open(
         socket: Arc<TcpStream>,
-        mut transport: Transport,
+        transport: Transport,
         target: &TargetAddr,
         end: Instant,
         probe: Option<Instant>,
     ) -> io::Result<Self> {
-        let origin = socket.local_addr()?;
+        Self::open_endpoint(socket, transport, Endpoint::Direct(target), end, probe)
+    }
+
+    #[cfg(feature = "ip-tunnel")]
+    pub(super) fn open_tunnel(
+        socket: Arc<TcpStream>,
+        transport: Transport,
+        unit: u32,
+        mtu: usize,
+        end: Instant,
+    ) -> io::Result<Self> {
+        Self::open_endpoint(socket, transport, Endpoint::Tunnel { unit, mtu }, end, None)
+    }
+
+    fn open_endpoint(
+        socket: Arc<TcpStream>,
+        mut transport: Transport,
+        endpoint: Endpoint<'_>,
+        end: Instant,
+        probe: Option<Instant>,
+    ) -> io::Result<Self> {
+        let name: &[u8] = match endpoint {
+            Endpoint::Direct(_) => b"direct-tcpip",
+            #[cfg(feature = "ip-tunnel")]
+            Endpoint::Tunnel { .. } => b"tun@openssh.com",
+        };
         let mut request = vec![90];
-        string(&mut request, b"direct-tcpip");
+        string(&mut request, name);
         uint(&mut request, 0);
         uint(&mut request, WINDOW);
         uint(&mut request, MAX_DATA);
-        string(&mut request, target.host().as_bytes());
-        uint(&mut request, target.port().into());
-        string(&mut request, origin.ip().to_string().as_bytes());
-        uint(&mut request, origin.port().into());
+        match endpoint {
+            Endpoint::Direct(target) => {
+                let origin = socket.local_addr()?;
+                string(&mut request, target.host().as_bytes());
+                uint(&mut request, target.port().into());
+                string(&mut request, origin.ip().to_string().as_bytes());
+                uint(&mut request, origin.port().into());
+            }
+            #[cfg(feature = "ip-tunnel")]
+            Endpoint::Tunnel { unit, .. } => {
+                uint(&mut request, 1); // point-to-point IP
+                uint(&mut request, unit);
+            }
+        }
         let mut io = Timed {
             socket: &socket,
             end,
@@ -113,7 +159,10 @@ impl Channel {
                 let reason = fields.uint()?;
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
-                    format!("SSH direct-tcpip refused (reason {reason})"),
+                    format!(
+                        "SSH {} refused (reason {reason})",
+                        String::from_utf8_lossy(name)
+                    ),
                 ));
             }
             if packet[0] != 91 {
@@ -126,6 +175,14 @@ impl Channel {
             if send_limit == 0 {
                 return Err(invalid("Zero SSH channel packet size"));
             }
+            #[cfg(feature = "ip-tunnel")]
+            if let Endpoint::Tunnel { mtu, .. } = endpoint
+                && (send_limit as usize) < mtu + 8
+            {
+                return Err(invalid(
+                    "Configured SSH tunnel MTU exceeds peer packet limit",
+                ));
+            }
             let state = State {
                 transport,
                 peer,
@@ -134,6 +191,8 @@ impl Channel {
                 remaining: WINDOW,
                 consumed: 0,
                 pending: VecDeque::new(),
+                #[cfg(feature = "ip-tunnel")]
+                datagrams: matches!(endpoint, Endpoint::Tunnel { .. }).then(VecDeque::new),
                 receiving: false,
                 sent_eof: false,
                 got_eof: false,
@@ -221,11 +280,82 @@ impl Channel {
         };
         self.check(state)?;
         io.end = io.end.min(self.deadline(state.write_timeout));
+        #[cfg(feature = "ip-tunnel")]
+        if packet[0] == 20 && state.datagrams.is_some() {
+            io.end = Instant::now() + HANDSHAKE;
+        }
         if let Err(e) = state.process(&mut io, &packet) {
             self.abort(state);
             return Err(e);
         }
         Ok(())
+    }
+
+    fn consume(&self, state: &mut State, size: usize) -> io::Result<()> {
+        state.consumed += size as u32;
+        if state.consumed >= WINDOW / 2 && !state.got_eof {
+            let mut adjust = addressed(93, state.peer);
+            uint(&mut adjust, state.consumed);
+            self.send(state, self.deadline(state.write_timeout), &adjust)?;
+            state.remaining += state.consumed;
+            state.consumed = 0;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "ip-tunnel", any(unix, windows)))]
+    pub(super) fn poll_source(&self) -> crate::common::stream::PollSource {
+        crate::common::stream::PollSource(self.0.socket.clone())
+    }
+
+    #[cfg(feature = "ip-tunnel")]
+    pub(super) fn receive_tunnel(&self, timeout: Duration) -> io::Result<()> {
+        let mut state = self.0.state.lock();
+        self.check(&mut state)?;
+        if state.got_eof {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.pump(&mut state, Instant::now() + timeout)
+    }
+
+    #[cfg(feature = "ip-tunnel")]
+    pub(super) fn drain_tunnel(&self, output: &mut Vec<Vec<u8>>, max: usize) -> io::Result<()> {
+        let mut state = self.0.state.lock();
+        let queue = state.datagrams.as_mut().expect("tunnel channel");
+        let from = output.len();
+        output.extend(queue.drain(..queue.len().min(max)));
+        self.consume(&mut state, output[from..].iter().map(Vec::len).sum())?;
+        if state.got_eof && output.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "ip-tunnel")]
+    pub(super) fn try_send_tunnel(&self, family: u32, packet: &[u8]) -> io::Result<bool> {
+        let mut state = self.0.state.lock();
+        let size = packet.len() as u32 + 4;
+        // OpenSSH charges the string header on its receive side.
+        let credit = size + 4;
+        if credit > state.send_limit {
+            return Err(invalid("IP datagram exceeds SSH channel packet limit"));
+        }
+        self.check(&mut state)?;
+        if state.got_eof || state.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if state.send_window < credit {
+            return Ok(false);
+        }
+        let mut data = addressed(94, state.peer);
+        data.reserve(credit as usize);
+        uint(&mut data, size);
+        uint(&mut data, family);
+        data.extend_from_slice(packet);
+        let end = self.deadline(state.write_timeout);
+        self.send(&mut state, end, &data)?;
+        state.send_window -= credit;
+        Ok(true)
     }
 }
 
@@ -258,6 +388,14 @@ impl State {
                     return Err(invalid("SSH channel data outside receive window"));
                 }
                 self.remaining -= data.len() as u32;
+                #[cfg(feature = "ip-tunnel")]
+                if let Some(queue) = &mut self.datagrams {
+                    if data.len() < 4 {
+                        return Err(invalid("Truncated SSH tunnel datagram"));
+                    }
+                    queue.push_back(data.to_vec());
+                    return fields.end();
+                }
                 self.pending.extend(data);
             }
             96 | 97 => {
@@ -274,7 +412,7 @@ impl State {
                 }
                 return Ok(());
             }
-            _ => return Err(invalid("Unexpected SSH direct-tcpip message")),
+            _ => return Err(invalid("Unexpected SSH channel message")),
         }
         fields.end()
     }
@@ -291,17 +429,9 @@ impl StreamHandle for Channel {
             self.check(&mut state)?;
             if !state.pending.is_empty() {
                 let n = buf.len().min(state.pending.len());
-                state.consumed += n as u32;
                 // Replenish only bytes handed to the application. A blocked
                 // writer pumping DATA therefore buffers at most one window.
-                if state.consumed >= WINDOW / 2 && !state.got_eof {
-                    let mut adjust = addressed(93, state.peer);
-                    uint(&mut adjust, state.consumed);
-                    let send_end = self.deadline(state.write_timeout);
-                    self.send(&mut state, send_end, &adjust)?;
-                    state.remaining += state.consumed;
-                    state.consumed = 0;
-                }
+                self.consume(&mut state, n)?;
                 state.pending.read_exact(&mut buf[..n])?;
                 return Ok(n);
             }

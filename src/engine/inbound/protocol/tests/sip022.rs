@@ -32,7 +32,14 @@ fn authenticated_session_migrates_without_merging_clients_or_resetting_replay() 
     for (method, len) in METHODS {
         let password = key(len);
         let keys = Keys::parse(method, &password).unwrap();
-        let fixture = Fixture::configured(InboundType::Shadowsocks, true, false, method, &password);
+        let fixture = Fixture::configured(
+            InboundType::Shadowsocks,
+            true,
+            false,
+            method,
+            &password,
+            None,
+        );
         let a = Association::new(keys.clone()).unwrap();
         let b = Association::new(keys).unwrap();
         let original = udp_socket();

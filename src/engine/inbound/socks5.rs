@@ -191,9 +191,10 @@ fn perform_handshake(stream: &mut TcpStream, auth: &InboundAuth) -> Result<Greet
         return Ok(Greeting::Rejected);
     }
 
-    let mut methods = vec![0u8; header[1] as usize];
+    let mut methods = [0; u8::MAX as usize];
+    let methods = &mut methods[..usize::from(header[1])];
     stream
-        .read_exact(&mut methods)
+        .read_exact(methods)
         .map_err(|e| Error::network(format!("Failed to read SOCKS5 methods: {e}")))?;
 
     if auth.required() {
@@ -238,11 +239,15 @@ fn read_request(stream: &mut TcpStream) -> Result<(Socks5Addr, u16, u8)> {
     let command = head[1];
     let (addr, port) = match head[3] {
         0x01 => {
-            let mut addr = [0u8; 4];
+            let mut endpoint = [0; 6];
             stream
-                .read_exact(&mut addr)
-                .map_err(|e| Error::network(format!("Failed to read IPv4 address: {e}")))?;
-            (Socks5Addr::Ipv4(Ipv4Addr::from(addr)), read_port(stream)?)
+                .read_exact(&mut endpoint)
+                .map_err(|e| Error::network(format!("Failed to read IPv4 endpoint: {e}")))?;
+            let (addr, port) = endpoint.split_first_chunk::<4>().unwrap();
+            (
+                Socks5Addr::Ipv4(Ipv4Addr::from(*addr)),
+                u16::from_be_bytes(port.try_into().unwrap()),
+            )
         }
         0x03 => {
             let mut len = [0u8; 1];
@@ -255,11 +260,7 @@ fn read_request(stream: &mut TcpStream) -> Result<(Socks5Addr, u16, u8)> {
                 .map_err(|e| Error::network(format!("Failed to read domain: {e}")))?;
             let domain = String::from_utf8(domain)
                 .map_err(|_| Error::protocol("Invalid domain encoding"))?;
-            // The name travels further than this file — outbounds splice it
-            // into fabricated request lines and h2 authorities — so a byte
-            // that could end a line (space, CR/LF, any control) is refused
-            // here, where the client's request is still fully in hand.
-            // A hostname cannot contain one.
+            // Outbounds can embed the destination in HTTP request lines and authorities.
             if domain.is_empty() || crate::common::text::has_line_breaking_byte(&domain) {
                 send_reply(stream, SOCKS5_REPLY_BAD_ADDRESS)?;
                 return Err(Error::protocol(
@@ -269,11 +270,15 @@ fn read_request(stream: &mut TcpStream) -> Result<(Socks5Addr, u16, u8)> {
             (Socks5Addr::Domain(domain), read_port(stream)?)
         }
         0x04 => {
-            let mut addr = [0u8; 16];
+            let mut endpoint = [0; 18];
             stream
-                .read_exact(&mut addr)
-                .map_err(|e| Error::network(format!("Failed to read IPv6 address: {e}")))?;
-            (Socks5Addr::Ipv6(Ipv6Addr::from(addr)), read_port(stream)?)
+                .read_exact(&mut endpoint)
+                .map_err(|e| Error::network(format!("Failed to read IPv6 endpoint: {e}")))?;
+            let (addr, port) = endpoint.split_first_chunk::<16>().unwrap();
+            (
+                Socks5Addr::Ipv6(Ipv6Addr::from(*addr)),
+                u16::from_be_bytes(port.try_into().unwrap()),
+            )
         }
         _ => {
             send_reply(stream, SOCKS5_REPLY_BAD_ADDRESS)?;
@@ -318,8 +323,7 @@ fn handle_connect(
     outbound_manager: Arc<OutboundManager>,
     inbound: InboundContext<'_>,
 ) -> Result<()> {
-    // The traffic list labels a connection the way its inbound does, and that
-    // name is the same one `in-name` rules read out of the request.
+    // The traffic list uses the same inbound name that routing rules see.
     let kind = inbound.name.unwrap_or("SOCKS5");
     let target = match target_addr {
         Socks5Addr::Domain(domain) => match domain.parse::<IpAddr>() {
@@ -974,21 +978,23 @@ fn send_reply(stream: &mut TcpStream, reply: u8) -> Result<()> {
 
 /// Send a reply carrying `addr` as `BND.ADDR` / `BND.PORT`.
 fn send_reply_with_addr(stream: &mut impl Write, reply: u8, addr: SocketAddr) -> Result<()> {
-    let mut packet = Vec::with_capacity(22);
-    packet.extend_from_slice(&[SOCKS5_VERSION, reply, 0x00]);
-    match addr.ip() {
+    let mut packet = [0; 22];
+    packet[..3].copy_from_slice(&[SOCKS5_VERSION, reply, 0x00]);
+    let port_at = match addr.ip() {
         IpAddr::V4(ip) => {
-            packet.push(0x01);
-            packet.extend_from_slice(&ip.octets());
+            packet[3] = 0x01;
+            packet[4..8].copy_from_slice(&ip.octets());
+            8
         }
         IpAddr::V6(ip) => {
-            packet.push(0x04);
-            packet.extend_from_slice(&ip.octets());
+            packet[3] = 0x04;
+            packet[4..20].copy_from_slice(&ip.octets());
+            20
         }
-    }
-    packet.extend_from_slice(&addr.port().to_be_bytes());
+    };
+    packet[port_at..port_at + 2].copy_from_slice(&addr.port().to_be_bytes());
     stream
-        .write_all(&packet)
+        .write_all(&packet[..port_at + 2])
         .map_err(|e| Error::network(format!("Failed to write SOCKS5 reply: {e}")))
 }
 

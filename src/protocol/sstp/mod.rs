@@ -505,8 +505,13 @@ impl<S: std::io::Read> SstpStream<S> {
 impl<S: std::io::Write> SstpStream<S> {
     /// Reuse the IP stack's transmit buffer and submit a single TLS write.
     #[cfg(feature = "sstp")]
-    pub(crate) fn write_ipv4(&mut self, packet: &mut Vec<u8>) -> std::io::Result<()> {
-        if packet.len() > MAX_PACKET_LEN - 8 || packet.first().is_none_or(|byte| byte >> 4 != 4) {
+    pub(crate) fn write_ip(&mut self, packet: &mut Vec<u8>) -> std::io::Result<()> {
+        let protocol = match packet.first().map(|byte| byte >> 4) {
+            Some(4) => ppp::protocol::IPV4,
+            Some(6) => ppp::protocol::IPV6,
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        };
+        if packet.len() > MAX_PACKET_LEN - 8 {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let n = packet.len();
@@ -514,7 +519,8 @@ impl<S: std::io::Write> SstpStream<S> {
         packet.resize(total, 0);
         packet.copy_within(..n, 8);
         let [hi, lo] = (total as u16).to_be_bytes();
-        packet[..8].copy_from_slice(&[VERSION_1_0, 0, hi, lo, 0xff, 3, 0, 0x21]);
+        let [proto_hi, proto_lo] = protocol.to_be_bytes();
+        packet[..8].copy_from_slice(&[VERSION_1_0, 0, hi, lo, 0xff, 3, proto_hi, proto_lo]);
         self.inner.write_all(packet)?;
         self.inner.flush()
     }

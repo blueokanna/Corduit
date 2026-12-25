@@ -126,6 +126,8 @@ impl Reply {
 pub(super) struct Stack {
     local: IpAddr,
     ipv6: Option<Ipv6Addr>,
+    #[cfg(feature = "sstp")]
+    ipv6_link_local: Option<Ipv6Addr>,
     mtu: usize,
     started: Instant,
     interface: Interface,
@@ -161,6 +163,8 @@ impl Stack {
         Self {
             local,
             ipv6: None,
+            #[cfg(feature = "sstp")]
+            ipv6_link_local: None,
             mtu,
             started: Instant::now(),
             interface,
@@ -217,6 +221,12 @@ impl Stack {
     }
 
     fn local_for(&self, remote: SocketAddr) -> Result<IpAddr> {
+        #[cfg(feature = "sstp")]
+        if matches!(remote.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local())
+            && let Some(link_local) = self.ipv6_link_local
+        {
+            return Ok(link_local.into());
+        }
         match (self.local, remote.ip()) {
             (local @ IpAddr::V4(_), IpAddr::V4(_)) | (local @ IpAddr::V6(_), IpAddr::V6(_)) => {
                 Ok(local)
@@ -379,6 +389,31 @@ impl IpLink {
             ));
         }
         Ok(Self::with_stack(stack, network))
+    }
+
+    #[cfg(feature = "sstp")]
+    pub(super) fn with_ppp_ipv6(
+        ipv4: Ipv4Addr,
+        ipv6: Option<Ipv6Addr>,
+        link_local: Ipv6Addr,
+        mtu: usize,
+        network: u64,
+    ) -> Result<Self> {
+        let link = Self::dual_stack(ipv4, ipv6.unwrap_or(link_local), mtu, network)?;
+        if ipv6.is_some() {
+            let mut stack = link.stack.lock();
+            let mut added = false;
+            stack.interface.update_ip_addrs(|addrs| {
+                added = addrs.push(IpCidr::new(link_local.into(), 64)).is_ok();
+            });
+            if !added {
+                return Err(Error::config(
+                    "IP stack has no capacity for the PPP link-local address",
+                ));
+            }
+            stack.ipv6_link_local = Some(link_local);
+        }
+        Ok(link)
     }
 
     fn with_stack(stack: Stack, network: u64) -> Self {

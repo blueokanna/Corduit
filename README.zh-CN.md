@@ -71,7 +71,7 @@ rules:
 
 节点和策略组可携带 Material Symbols 元数据，包括字形系列、填充、字重、粗细和光学尺寸。Rust 宿主通过 `OutboundConfig::icon_metadata()` 读取设置，并在自己的界面中渲染。[图标配置](wiki/Configuration.md#图标元数据)
 
-`relay` 按顺序连接 2 至 8 个不同的静态 TCP 节点，本机只拨号首跳。Snell、ShadowsocksR、Mieru 和未启用 TLS 的 GOST Relay 可用于任意一跳。启用 TLS 的 GOST Relay、OpenVPN 和 SSTP 仅限首跳。OpenVPN 第二跳可填写单播 IPv4 或 IPv6 地址，地址族须由隧道协商取得。SSTP 第二跳须填写单播 IPv4 地址。[各跳协议说明](wiki/Transports.zh-CN.md#故障切换与多跳代理)
+`relay` 按顺序连接 2 至 8 个不同的静态 TCP 节点，本机只拨号首跳。Snell、ShadowsocksR、Mieru 和未启用 TLS 的 GOST Relay 可用于任意一跳。启用 TLS 的 GOST Relay、OpenVPN 和 SSTP 仅限首跳。OpenVPN 和 SSTP 的第二跳填写单播 IP 地址。使用 IPv6 时，须配置并成功协商相应地址族。[各跳协议说明](wiki/Transports.zh-CN.md#故障切换与多跳代理)
 
 末跳为 SOCKS5 或无插件 Shadowsocks 且设置 `udp-over-tcp: true` 时，UDP 可沿整条链转发。末跳要求旧版封装时选用 v1。各条链独立维护 UDP 关联，前置节点只需支持 TCP。[多跳 UDP 配置](wiki/Transports.zh-CN.md#故障切换与多跳代理)
 
@@ -122,20 +122,20 @@ TUN 使用 Fake-IP 时，`fake-ip-filter` 支持域名模式、`rule-set:<域名
 
 | 路径 | 支持范围 |
 | --- | --- |
-| 入站 | HTTP、SOCKS5、混合监听、Shadowsocks 2017 和 2022、Snell v3 至 v5，以及强制 TLS 和协议认证的 Trojan、VLESS 和 GOST Relay v1。SOCKS5 和混合监听支持 UDP ASSOCIATE 与 UoT v1/v2。每条 VLESS 连接可并发承载最多 64 个 XUDP 会话。可按需启用经授权的 HTTP/1.1 TLS 检查。Linux 和 Android 支持 TCP REDIRECT 和 TPROXY。为 TPROXY 设置 `udp: true` 可在同一端口接收透明 UDP。 |
+| 入站 | HTTP、SOCKS5、混合监听、Shadowsocks 2017 和 2022、Snell v3 至 v6，以及强制 TLS 和协议认证的 Trojan、VLESS 和 GOST Relay v1。SOCKS5 和混合监听支持 UDP ASSOCIATE 与 UoT v1/v2。每条 VLESS 连接可并发承载最多 64 个 XUDP 会话。可按需启用经授权的 HTTP/1.1 TLS 检查。Linux 和 Android 支持 TCP REDIRECT 和 TPROXY。为 TPROXY 设置 `udp: true` 可在同一端口接收透明 UDP。 |
 | HTTP 与 SOCKS 出站 | HTTP CONNECT 可选 TLS，SOCKS4/4a 支持 TCP，SOCKS5 支持 CONNECT、UDP ASSOCIATE 及兼容对端的 UoT v1/v2。普通 SOCKS5 CONNECT 等待上游建立。按 IP 嗅探域名的路径可能需要先回复，才能取得客户端首包。 |
 | Shadowsocks | AEAD 2017 和 [Shadowsocks 2022](wiki/Transports.zh-CN.md#shadowsocks-2022) 的入站和出站均支持 TCP、原生 UDP 与 UoT v1/v2。每个监听器使用一组凭据。2022 版 AES 出站支持 SIP023 身份头。出站启用 TCP 插件后，数据报需走 UoT。 |
-| ShadowsocksR、Snell | SSR 部分方法支持原生 UDP。Snell v3 至 v5 客户端和服务端均可通过 TCP 承载 UDP。监听器逐包选路，回包须提供源 IP。 |
+| ShadowsocksR、Snell | SSR 部分方法支持原生 UDP。Snell v3 至 v6 客户端和服务端均可通过 TCP 承载 UDP。监听器逐包选路，回包须提供源 IP。 |
 | VMess、VLESS、Trojan | VMess 出站和 VLESS 双向支持普通 UDP 分帧、仅限 IP 目标的 PacketAddr 及 XUDP。出站按客户端和目标隔离关联，支持一发多回。Vision 要求在 TCP 上使用 TLS 1.3，UDP 只走 XUDP。客户端还可使用 REALITY。Trojan 复用 TLS 流传递带地址的 UDP 帧。 |
 | Naive 与 MASQUE | Naive 使用 HTTP/2 CONNECT，可选 UoT v1/v2。MASQUE 的 CONNECT-UDP 支持 HTTP/1.1、HTTP/2 和可选的 HTTP/3。CONNECT-IP 需要 `ip-tunnel`，支持 HTTP/1.1 和 HTTP/2。 |
-| 其他出站 | AnyTLS 支持 UoT v1/v2。另支持 GOST Relay v1、TCP 上的 Mieru v3，以及固定主机公钥的 SSH `direct-tcpip`。SSH 只转发 TCP。ShadowQUIC 需要 `quic` 特性。 |
+| 其他出站 | AnyTLS 支持 UoT v1/v2。另支持 GOST Relay v1、TCP 上的 Mieru v3，以及固定主机公钥的 SSH。SSH 的 TCP 使用 `direct-tcpip`，UDP 使用 OpenSSH 点对点隧道并需要 `ip-tunnel` 特性。ShadowQUIC 需要 `quic` 特性。 |
 | 系统流量策略 | Linux 和已取得 root 权限的 Android 可通过 cgroup v2 eBPF 按 UID 标记新建 TCP、UDP 套接字，双栈策略路由可由 Corduit 或宿主管理。Windows 使用 IP Helper 管理 Wintun 路由，可选用动态 WFP 过滤器将指定程序的连接限制在 Wintun 与回环接口上。详见[平台验收](wiki/Verification.zh-CN.md#系统流量策略)。 |
-| IP 隧道与组网 | 支持 WireGuard、IKEv2/IPsec、Tailscale/Headscale 和 EasyTier。SSTP 通过校验证书的 TLS 和 PPP 转发 IPv4 TCP 和 UDP。OpenVPN 使用 `ip-tunnel`，支持用户态 IPv4 或双栈 TUN、AES-GCM、`tls-auth` 和 `tls-crypt` v1。部分模式依赖系统权限或原生网络接口。[OpenVPN 配置](wiki/Transports.zh-CN.md#openvpn-控制通道) |
-| 可选传输 | ShadowTLS v3 只承载 TCP。TUIC v4 使用令牌，v5 使用 UUID 与密码，两者均支持原生数据报和 QUIC 流封装的 UDP。Hysteria v1 和 Hysteria2 均支持 TCP 与 UDP。Hysteria2 的 UDP 需服务端明确许可并协商 QUIC DATAGRAM。 |
+| IP 隧道与组网 | 支持 WireGuard、IKEv2/IPsec、Tailscale/Headscale 和 EasyTier。SSTP 通过校验证书的 TLS 和 PPP 转发 TCP 和 UDP，支持 IPCP 和可选的 IPv6CP。OpenVPN 使用 `ip-tunnel`，支持用户态 IPv4 或双栈 TUN、AES-GCM、`tls-auth` 和 `tls-crypt` v1。部分模式依赖系统权限或原生网络接口。[SSTP 配置](wiki/Transports.zh-CN.md#sstp) · [OpenVPN 配置](wiki/Transports.zh-CN.md#openvpn-控制通道) |
+| 可选传输 | ShadowTLS v1–v3 只承载 TCP。TUIC v4 使用令牌，v5 使用 UUID 与密码，两者均支持原生数据报和 QUIC 流封装的 UDP。Hysteria v1 和 Hysteria2 均支持 TCP 与 UDP。Hysteria2 的 UDP 需服务端明确许可并协商 QUIC DATAGRAM。 |
 
 [免 root 的 tailnet 服务](wiki/Transports.zh-CN.md#免-root-的-tailnet-服务)通过 Rust 用户态协议栈将指定 TCP、UDP 端口映射到本机回环服务。每个节点使用独立身份，无需创建系统 TUN 设备。接管整机流量仍需满足相应平台的权限要求。
 
-SOCKS5 UDP 按客户端关联和目标维护已认证的控制连接，支持多次回包，丢弃分片，并将中继地址限制为控制连接对端。仅提供 TCP 的上游可设置 `udp: false`。TUN 通过平台接口启动。用户态协议栈支持 IPv4 和 IPv6 的 TCP、UDP，不提供通用 ICMP 转发或 IP 分片重组。
+SOCKS5 UDP 按客户端关联和目标维护已认证的控制连接，支持多次回包，丢弃 SOCKS5 分片，并将中继地址限制为控制连接对端。仅提供 TCP 的上游可设置 `udp: false`。通过平台接口启动 TUN 后，SolidTCP 在 TCP、UDP 和 DNS 分流前重组入站 IPv4 和 IPv6 报文。
 
 接管流量前，可用 `Config::endpoint_capabilities()` 按索引检查入站和出站的编译特性与 UDP 回包方式。通过[鉴权后的 WebSocket](wiki/RPC-API.md#流量与日志订阅)可以订阅实时流量和日志。
 

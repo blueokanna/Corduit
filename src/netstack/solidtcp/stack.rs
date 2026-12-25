@@ -14,6 +14,7 @@ use crate::netstack::solidtcp::dns::{
     ClientDnsMode, ClientDnsSettings, DnsHandler, DnsVerdict, FakeIpPool, Transport,
 };
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
+use crate::netstack::solidtcp::fragment::{Fragment, Reassembly};
 use crate::netstack::solidtcp::nat::{NatConfig, NatKey, NatTable};
 use crate::netstack::solidtcp::packet::{
     ParsedPacket, TcpFlags, TcpInfo, TransportInfo, build_tcp, build_udp, parse_packet,
@@ -308,7 +309,14 @@ pub struct SolidStack {
     tcp_dns: tcp_dns::Workers,
     tcp_dialers: tcp_open::Dialers,
     tcp_relays: Arc<tcp_relay::Pool>,
+    fragments: Mutex<Reassembly>,
     lifecycle: Mutex<()>,
+}
+
+pub(crate) enum PacketInput {
+    Original(ParsedPacket),
+    Buffered,
+    Reassembled(Vec<u8>, ParsedPacket),
 }
 
 impl Drop for SolidStack {
@@ -367,6 +375,7 @@ impl SolidStack {
             tcp_dns: tcp_dns::Workers::default(),
             tcp_dialers: tcp_open::Dialers::default(),
             tcp_relays: Arc::default(),
+            fragments: Mutex::default(),
             lifecycle: Mutex::new(()),
             config,
         })
@@ -395,6 +404,7 @@ impl SolidStack {
     pub fn stop(&self) {
         let _guard = self.lifecycle.lock();
         self.running.store(false, Ordering::Release);
+        self.clear_fragments();
         self.tcp_manager.abort_all();
         self.tcp_dialers.stop();
         self.tcp_relays.stop();
@@ -437,11 +447,42 @@ impl SolidStack {
     }
 
     pub fn process_packet(&self, packet: &[u8]) -> Result<()> {
-        if !self.is_running() {
-            return Ok(());
+        match self.decode_ingress(packet) {
+            Ok(PacketInput::Original(parsed)) => self.process_decoded(packet, Ok(parsed)),
+            Ok(PacketInput::Reassembled(bytes, parsed)) => self.process_decoded(&bytes, Ok(parsed)),
+            Ok(PacketInput::Buffered) => Ok(()),
+            Err(error) => self.process_decoded(packet, Err(error)),
         }
+    }
 
-        self.process_decoded(packet, parse_packet(packet))
+    pub(crate) fn decode_ingress(&self, packet: &[u8]) -> Result<PacketInput> {
+        if !self.is_running() {
+            return Ok(PacketInput::Buffered);
+        }
+        self.stats.record_received(packet.len());
+        let error = match parse_packet(packet) {
+            Ok(parsed) => return Ok(PacketInput::Original(parsed)),
+            Err(error) => error,
+        };
+        let Some(fragment) = Fragment::parse(packet) else {
+            return Err(error);
+        };
+        let bytes = {
+            let mut pending = self.fragments.lock();
+            if !self.is_running() {
+                return Ok(PacketInput::Buffered);
+            }
+            pending.insert(fragment, Instant::now())?
+        };
+        let Some(bytes) = bytes else {
+            return Ok(PacketInput::Buffered);
+        };
+        let parsed = parse_packet(&bytes)?;
+        Ok(PacketInput::Reassembled(bytes, parsed))
+    }
+
+    pub(crate) fn clear_fragments(&self) {
+        *self.fragments.lock() = Reassembly::default();
     }
 
     pub(crate) fn process_decoded(
@@ -452,7 +493,6 @@ impl SolidStack {
         if !self.is_running() {
             return Ok(());
         }
-        self.stats.record_received(packet.len());
         let parsed = match parsed {
             Ok(p) => p,
             Err(e) => {
@@ -1047,6 +1087,7 @@ impl SolidStack {
             self.udp_manager.cleanup();
             self.nat_table.cleanup();
             self.fake_ip_pool.cleanup_expired();
+            self.fragments.lock().expire(Instant::now());
         }
     }
 }
@@ -1195,8 +1236,6 @@ impl StackProxy {
         let mut tcp_stream = Handshake::new(&control, active, timeout)?;
         Self::socks5_negotiate_auth(&mut tcp_stream, self.proxy_credentials.as_ref())?;
 
-        // Bind before ASSOCIATE so the in-process listener pins the actual
-        // datagram port before it accepts any flow metadata.
         let local = control.local_addr()?;
         let pending = if local.ip().to_canonical().is_loopback() {
             let socket = crate::common::socket::udp_bind(
@@ -1213,7 +1252,6 @@ impl StackProxy {
             SolidTcpError::ProxyError(format!("UDP associate request failed: {}", e))
         })?;
 
-        // The reply is variable length: the bound address dictates the tail.
         let mut assoc_head = [0u8; 4];
         tcp_stream.read_exact(&mut assoc_head).map_err(|e| {
             SolidTcpError::ProxyError(format!("UDP associate response failed: {}", e))
@@ -1860,7 +1898,7 @@ mod tests {
             }
             if closed_at.is_none() || reopened {
                 if offset == received.len() && received.len() >= 1000 && !dropped {
-                    dropped = true; // Lose one segment, retain subsequent out-of-order bytes.
+                    dropped = true;
                 } else if offset >= received.len() && offset + data.len() <= received.len() + 4096 {
                     reordered.entry(offset).or_insert_with(|| data.to_vec());
                     while let Some((&start, _)) = reordered.first_key_value() {

@@ -15,7 +15,7 @@
 | SOCKS5 | 默认使用 RFC 1928 UDP ASSOCIATE。TCP 控制连接须保持打开，中继地址须与控制连接对端一致。丢弃带分片标志的报文。支持 UoT 的服务端可以通过已认证的 SOCKS5 CONNECT 承载 UDP。 |
 | Shadowsocks 2017 和 2022 | 默认使用原生 UDP。启用 TCP 插件后，服务端须支持 UDP-over-TCP（UoT）。2022 版需使用[固定长度密钥](#shadowsocks-2022)。 |
 | ShadowsocksR | 每个原生 UDP 报文使用独立 IV。`auth_aes128_md5` 和 `auth_aes128_sha1` 校验数据报。`origin` 和 `auth_sha1_v4` 的 UDP 路径没有认证，TCP 混淆也不保护 UDP。 |
-| Snell | v3、v4、v5 均在 TCP 上承载 UDP 记录，默认 v4。v3 不接受非空 `client-id`。不支持连接复用。 |
+| Snell | v3–v6 均在 TCP 上承载 UDP 记录，默认 v4。v6 两端须使用相同的 `mode`，可选 `default`、`unshaped`、`unsafe-raw`。`unsafe-raw` 承载明文。每条 TCP 隧道使用独立连接。 |
 | VMess | 普通 UDP 和 PacketAddr 每包占用一个分块。空分块表示流结束，因此普通 UDP 拒绝空载荷。XUDP 帧可以跨分块传输，同一分块也可包含多帧。 |
 | VLESS | 普通 UDP 使用两字节长度前缀。Vision 自动选择 XUDP，要求原始 TCP 上的 TLS 1.3 或 REALITY。`xtls-rprx-vision` 拒绝 UDP 443，`xtls-rprx-vision-udp443` 允许该端口。 |
 | Trojan | 复用 TLS 流，每帧携带目标地址、长度、CRLF 和负载。分次到达的帧会保留到下一次读取。 |
@@ -26,9 +26,9 @@
 | TUIC | 需 `tuic` 特性。v4 使用 `version: 4` 和 `token`，v5 使用 `version: 5`、`uuid` 和 `password`。省略版本时按凭据推断。`udp-relay-mode` 的 `native` 使用数据报，`quic` 使用流。仅支持 NewReno，不发送 0-RTT 数据。 |
 | Hysteria | v1 的 TCP 和 UDP 需 `hysteria` 特性，上下行带宽按正整数 Mbps 填写。不支持 FakeTCP 和 WeChat 封装。两个版本均支持多回包和分片重组。 |
 | Hysteria2 | 需 `hysteria2` 特性。HTTP/3 认证返回状态码 233 后，TCP 和 UDP 才能使用该连接。UDP 还要求协商 QUIC DATAGRAM，且最终响应须携带 `Hysteria-UDP: true`。 |
-| ShadowTLS | 仅支持 TCP，需 `shadowtls` 特性，使用 v3。`sni`、`server-name`、`tls-host` 三选一，最多填写 256 个不含端口的主机名，以逗号或分号分隔。`alpn` 使用逗号分隔的字符串。默认开启证书校验。 |
+| ShadowTLS | 仅支持 TCP，需 `shadowtls` 特性，支持 v1–v3，默认 v3。v2、v3 需要 `password`。`sni`、`server-name`、`tls-host` 三选一，最多填写 256 个不含端口的主机名，以逗号或分号分隔。`alpn` 使用逗号分隔的字符串。默认开启证书校验。 |
 | ShadowQUIC | 需 `quic` 特性。填写 `username`、`password` 和域名形式的 `sni` 或 `server-name`。使用 JLS v3、QUIC v1、`h3` 和 1-RTT。UDP 走 RFC 9221 数据报，负载上限为 1,150 字节。 |
-| SSH | 仅支持 TCP `direct-tcpip`。用 `host-key` 固定 Ed25519 主机公钥，接受 OpenSSH 公钥或 `SHA256:` 指纹。填写 `username`，再提供 `password` 或内联、未加密的 OpenSSH Ed25519 `private-key`。对端需支持 Curve25519、Ed25519 和 AES-128-GCM。 |
+| SSH | TCP 使用 `direct-tcpip`。[UDP](#ssh-udp)使用 OpenSSH 点对点隧道，需 `ip-tunnel` 特性。用 `host-key` 固定 Ed25519 主机公钥，接受 OpenSSH 公钥或 `SHA256:` 指纹。填写 `username`，再提供 `password` 或内联、未加密的 OpenSSH Ed25519 `private-key`。对端需支持 Curve25519、Ed25519 和 AES-128-GCM。 |
 | OpenVPN | 需 `ip-tunnel` 特性。支持用户态 IPv4 或双栈 TUN、密钥方法 2、AES-GCM 和 `P_DATA_V2`，外层为 `proto: tcp` 或 `udp`。强制校验服务端证书。用户名和密码、`client-cert` 和 `client-key` 两组凭据可提供任一组或同时提供。`ca-cert` 替换系统信任根。[控制通道配置](#openvpn-控制通道) |
 
 SOCKS5、Shadowsocks 和 Naive 节点可设置 `udp-over-tcp: true` 启用 UoT，默认使用 v2。若对端要求 v1，设置 `udp-over-tcp-version: 1`。v2 默认采用连接模式。Snell、XUDP、Trojan 或逐包寻址的 UoT 入口请求域名目标时，内核选择 v2 非连接模式，使回包能携带源地址。v1 始终逐包携带地址。底层流丢包可能阻塞后续数据报。支持 `udp` 开关的节点可通过 `udp: false` 关闭 UDP。
@@ -55,7 +55,9 @@ PacketAddr 只接受 IPv4 或 IPv6 目标。需要远端解析域名时使用普
 
 启用 `sstp`，填写 `server`、`port`、`username` 和 `password`。使用 IP 拨号时，可用 `sni` 指定证书名称。`ca-cert` 在系统信任根的基础上增加证书。客户端拒绝 `skip-cert-verify: true`，HTTP 握手要求最终状态码为 200。
 
-`auth` 默认为 `mschapv2`，还可选择 `eap-mschapv2` 或 `pap`。服务端请求的认证方式必须与配置一致。PAP 在 TLS 隧道内直接传输密码，用户名和密码各限 255 字节。客户端通过 IPCP 协商 IPv4 地址。`local-address` 指定初始申请地址，服务端可以建议其他地址。暂不支持 IPv6CP 和压缩。`mtu` 范围为 576 至 4087 字节，默认 1400。实际发送上限还受对端接收能力限制。
+`auth` 默认为 `mschapv2`，还可选择 `eap-mschapv2` 或 `pap`。服务端请求的认证方式必须与配置一致。PAP 在 TLS 隧道内直接传输密码，用户名和密码各限 255 字节。客户端通过 IPCP 协商 IPv4 地址。`local-address` 指定初始申请地址，服务端可以建议其他地址。`mtu` 范围为 576 至 4087 字节，默认 1400。实际发送上限还受对端接收能力限制。
+
+`ipv6-address: link-local` 启用 IPv6CP，可访问隧道内的 IPv6 链路本地目标。访问可路由的 IPv6 目标时，填写服务端已为该 PPP 链路配置路由的静态全局或唯一本地单播地址。IPv6CP 协商链路本地接口标识，静态地址由配置提供。启用 IPv6 后，隧道 MTU 和双向协商的 MRU 均须至少为 1280 字节，IPCP 和 IPv6CP 均完成后才开始转发。PPP 控制状态机可通过 `sstp-core` 在 `no_std` 目标上编译。[RFC 5072](https://www.rfc-editor.org/rfc/rfc5072.html)
 
 ## OpenVPN 控制通道
 
@@ -93,9 +95,9 @@ TCP 响应须通过请求盐值校验。监听器精确保存 61 秒内的请求
 
 原生 UDP 使用 4 个工作线程。同一客户端始终交给同一线程，每个线程最多排队 16 个报文、维护 128 个客户端与目标地址的组合，空闲 90 秒后回收。同一实例中使用相同密码的 2017 版监听器共享最近 32,768 个已认证或本地生成的盐值，覆盖 TCP、原生 UDP 和 UoT。两个版本在保留凭据的重载中均延续重放记录。记录仅在实例内共享，最后一个持有者释放或进程重启后失效。
 
-`snell` 入口使用原生 TCP 记录，每个监听器配置一个 `psk`。`version` 可选 3、4 或 5，默认 4。v4、v5 可指定 `client-id`，按字节精确匹配，最长 255 字节。v3 要求该字段为空。`in-user` 规则只使用监听器配置的 `user`。上游连接建立后才确认 TCP CONNECT。入站拒绝混淆和连接复用选项。
+`snell` 入口使用原生 TCP 记录，每个监听器配置一个 `psk`。`version` 可选 3 至 6，默认 4。v4–v6 可指定 `client-id`，按字节精确匹配，最长 255 字节。v6 也接受 `user-key`。v3 要求该字段为空。`in-user` 规则使用监听器配置的 `user`。上游连接建立后才确认 TCP CONNECT。
 
-每条 Snell UDP 记录携带一个目标，按包独立选路。单条记录最多 16,383 字节，含地址和封装字段。回复必须包含源 IP 和端口，IPv4 和 IPv6 的净载荷上限分别为 16,376 和 16,364 字节。域名目标应选用能返回实际 IP 的出站。缺少源 IP 时丢弃该回复，避免在本地重复解析。设置 `udp: false` 可拒绝 UDP 关联。同一实例中使用相同 PSK 的 Snell 监听器共享最近 32,768 个盐值，保留密钥重载时延续原窗口。Shadowsocks 使用独立窗口。
+每条 Snell UDP 记录携带一个目标，按包独立选路。v3–v5 单条记录最多 16,383 字节，v6 最多 65,535 字节，均含地址和封装字段。回复必须包含源 IP 和端口。域名目标应选用能返回实际 IP 的出站。设置 `udp: false` 可拒绝 UDP 关联。同一实例中使用相同 PSK 的 Snell 监听器共享最近 32,768 个盐值，保留密钥重载时延续原窗口。
 
 SOCKS5 和混合入口为每条控制连接分配独立的 UDP 中继端口。即使客户端使用通配 IP，声明的非零源端口仍生效。源端口未知时，控制连接对端发来的首份合法报文确定客户端端点。每条关联的等待队列最多保存 256 帧，负载缓冲区总容量上限为 512 KiB。队列满时丢包。控制连接关闭后取消回包。
 
@@ -139,6 +141,12 @@ mesh-inbound:
 
 服务线程在配置生效后才开始连接控制面。内核启动成功后，仍需核对注册结果、网络映射、对端身份、访问策略和本地服务。只有通过身份校验且符合当前 ACL 的流量才能转发。每个地址族最多保留 128 个会话。策略变更可能关闭已有流。暂不接收 IP 分片或带扩展头的 IPv6 报文。Android 全设备流量接管仍需宿主取得 VPN 授权。
 
+## SSH UDP
+
+设置 `udp: true`，并通过 `udp-tunnel-ipv4` 或 `udp-tunnel-ipv6` 填写服务端预分配的客户端 IP，也可同时配置双栈。固定服务端设备时填写 `udp-tunnel-unit`，省略则由服务端分配。`udp-tunnel-mtu` 默认为 1400，上限为 9000。仅 IPv4 时下限为 576，启用 IPv6 时为 1280。两端 MTU 应一致。
+
+服务端须设置 `PermitTunnel point-to-point`、启用对应 TUN 设备并配置客户端地址的回程路由。在 Linux 上，SSH 用户须能打开 `/dev/net/tun` 并使用分配的 TUN 设备。访问服务端之外的目标时，还需配置服务端转发。Corduit 通过配置的解析器解析 UDP 目标，使用用户态 IP 栈，本机无需 TUN 设备。[OpenSSH 隧道扩展](https://github.com/openssh/openssh-portable/blob/V_10_2_P1/PROTOCOL#L224-L280)
+
 ## 故障切换与多跳代理
 
 `fallback`、`url-test` 和 `smart` 可在移交客户端流之前，针对暂时性 TCP 拨号错误重选成员。嵌套组共享最多 5 次尝试和 5 秒的重试窗口，已发起的握手按各自的超时处理。取消、明确拒绝和认证失败会终止选择。手动选择和亲和策略保留选定成员。数据流移交中继后不重放业务数据。
@@ -159,7 +167,7 @@ Smart 分别记录 TCP 拨号耗时和 TLS ClientHello 到 ServerHello 的首响
 
 | 位置 | 支持的协议 |
 | --- | --- |
-| 任意跳 | SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v5、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022 |
+| 任意跳 | SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v6、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022 |
 | 仅首跳 | HTTPS 代理、NaiveProxy、AnyTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 和 CONNECT-IP |
 
-SSH 要求第二跳主机名使用 ASCII。IP 隧道要求兼容的单播地址和非零端口。OpenVPN 支持 IPv4 或 IPv6，会在拨号内层 TCP 前核对隧道已协商的地址族。SSTP 使用 IPv4。两种隧道均在建立 VPN 前拒绝第二跳域名。
+SSH 要求第二跳主机名使用 ASCII。IP 隧道要求兼容的单播地址和非零端口。OpenVPN 支持 IPv4 或 IPv6，会在拨号内层 TCP 前核对隧道已协商的地址族。SSTP 支持 IPv4 及 `ipv6-address` 配置允许的 IPv6 目标。两种隧道均在建立 VPN 前拒绝第二跳域名。

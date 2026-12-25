@@ -6,6 +6,88 @@ use crate::engine::ssh_wire::{ED25519, Fields, invalid, public_key};
 use ring::digest::{SHA256, digest};
 use ring::signature::Ed25519KeyPair;
 use std::io;
+#[cfg(feature = "ip-tunnel")]
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+const TUNNEL_KEYS: [&str; 4] = [
+    "udp-tunnel-ipv4",
+    "udp-tunnel-ipv6",
+    "udp-tunnel-unit",
+    "udp-tunnel-mtu",
+];
+
+#[cfg(feature = "ip-tunnel")]
+#[derive(Clone, Copy)]
+pub(in crate::engine) struct TunnelOptions {
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+    pub unit: u32,
+    pub mtu: usize,
+}
+
+#[cfg(feature = "ip-tunnel")]
+impl TunnelOptions {
+    fn parse(config: &OutboundConfig) -> Result<Self> {
+        let options = &config.options;
+        let [v4, v6, unit, mtu] = TUNNEL_KEYS;
+        let address = |key: &str| {
+            options
+                .get(key)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .and_then(|text| text.parse::<std::net::IpAddr>().ok())
+                        .ok_or_else(|| Error::config(format!("Invalid SSH {key}")))
+                })
+                .transpose()
+        };
+        let ipv4 = match address(v4)? {
+            None => None,
+            Some(std::net::IpAddr::V4(ip)) if super::chain_options::valid_ipv4(ip) => Some(ip),
+            _ => {
+                return Err(Error::config(
+                    "SSH udp-tunnel-ipv4 requires a unicast IPv4 address",
+                ));
+            }
+        };
+        let ipv6 = match address(v6)? {
+            None => None,
+            Some(std::net::IpAddr::V6(ip))
+                if super::chain_options::connect_ip_unicast(ip.into()) =>
+            {
+                Some(ip)
+            }
+            _ => {
+                return Err(Error::config(
+                    "SSH udp-tunnel-ipv6 requires a routable unicast IPv6 address",
+                ));
+            }
+        };
+        if ipv4.is_none() && ipv6.is_none() {
+            return Err(Error::config(
+                "SSH UDP requires a provisioned udp-tunnel-ipv4 or udp-tunnel-ipv6 address",
+            ));
+        }
+        let number = |key: &str, min, max, default| {
+            options.get(key).map_or(Ok(default), |value| {
+                value
+                    .as_u64()
+                    .filter(|n| (min..=max).contains(n))
+                    .ok_or_else(|| {
+                        Error::config(format!("SSH {key} must be an integer in {min}..={max}"))
+                    })
+            })
+        };
+        let unit = number(unit, 0, 0x7fff_fffd, 0x7fff_ffff)? as u32;
+        let mtu = number(mtu, if ipv6.is_some() { 1280 } else { 576 }, 9000, 1400)? as usize;
+        Ok(Self {
+            ipv4,
+            ipv6,
+            unit,
+            mtu,
+        })
+    }
+}
 
 pub(in crate::engine) fn parse_pin(text: &str) -> Result<[u8; 32]> {
     let bad = || {
@@ -124,6 +206,8 @@ pub(in crate::engine) struct SshOptions<'a> {
     pub username: &'a str,
     pub pin: [u8; 32],
     pub credential: Credential,
+    #[cfg(feature = "ip-tunnel")]
+    pub tunnel: Option<TunnelOptions>,
 }
 
 impl<'a> SshOptions<'a> {
@@ -155,19 +239,27 @@ impl<'a> SshOptions<'a> {
             option("host-key")?.ok_or_else(|| Error::config("SSH host-key pin required"))?,
         )?;
         let credential = Credential::parse(option("password")?, option("private-key")?)?;
-        if config
-            .options
-            .get("udp")
-            .is_some_and(|v| v.as_bool() != Some(false))
-        {
-            return Err(Error::config("SSH direct-tcpip does not support UDP"));
+        let udp = super::proxy_options::flag(config, "udp", false)?;
+        if udp && !cfg!(feature = "ip-tunnel") {
+            return Err(Error::config("SSH UDP requires the ip-tunnel feature"));
         }
+        if !udp
+            && TUNNEL_KEYS
+                .iter()
+                .any(|key| config.options.contains_key(*key))
+        {
+            return Err(Error::config("SSH UDP tunnel options require udp: true"));
+        }
+        #[cfg(feature = "ip-tunnel")]
+        let tunnel = udp.then(|| TunnelOptions::parse(config)).transpose()?;
         Ok(Self {
             server,
             port,
             username,
             pin,
             credential,
+            #[cfg(feature = "ip-tunnel")]
+            tunnel,
         })
     }
 }

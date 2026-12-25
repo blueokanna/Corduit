@@ -71,7 +71,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
         ),
         Sstp => Some(
             "username user password auth auth-method method ca-cert ca server-ca server-cert root-ca \
-             ca-certificate skip-cert-verify sni server-name servername local-address localAddress ip mtu",
+             ca-certificate skip-cert-verify sni server-name servername local-address localAddress ip ipv6-address mtu",
         ),
         Tailscale => Some(
             "auth-key authKey authkey preauth-key preAuthKey control-url controlUrl control-server server-url \
@@ -142,7 +142,9 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
         AnyTls => {
             "password tls security sni servername server-name server_name skip-cert-verify alpn fingerprint udp udp-over-tcp udp-over-tcp-version idle-session-check-interval idle-session-timeout min-idle-session"
         }
-        Ssh => "username password private-key host-key udp",
+        Ssh => {
+            "username password private-key host-key udp udp-tunnel-ipv4 udp-tunnel-ipv6 udp-tunnel-unit udp-tunnel-mtu"
+        }
         Mieru => "username password protocol udp",
         ShadowQuic => "username password sni server-name udp",
         Shadowsocks => {
@@ -152,7 +154,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             "cipher method password protocol obfs obfs-host obfs_host protocol-param protocol_param udp"
         }
         Snell => {
-            "psk password version obfs obfs-host obfs-uri reuse client-id client_id user-id udp"
+            "psk password version obfs obfs-host obfs-uri reuse client-id client_id user-id userkey user-key mode udp"
         }
         Vless => {
             "uuid flow packet-encoding network transport xhttp-opts grpc-opts ws-opts tls sni servername server-name server_name encryption skip-cert-verify alpn udp security fingerprint public-key short-id"
@@ -168,7 +170,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
         }
         Masque | ConnectIp => "sni username password alpn udp",
         Wireguard => {
-            "private-key privateKey public-key publicKey peer-public-key preshared-key presharedKey pre-shared-key local-address localAddress ip ipv6 mtu udp"
+            "private-key privateKey public-key publicKey peer-public-key preshared-key presharedKey pre-shared-key local-address localAddress ip ipv6 mtu udp amnezia-wg-option"
         }
         Tuic => {
             "version token uuid password alpn sni skip-cert-verify disable-sni congestion-controller congestion_control udp-relay-mode reduce-rtt zero-rtt-handshake heartbeat-interval udp"
@@ -274,7 +276,8 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             }
             "version" if node.outbound_type == Tuic => matches!(v.as_u64(), Some(4 | 5)),
             "version" if node.outbound_type == ShadowTls => {
-                v.as_u64() == Some(3) || v.as_str() == Some("3")
+                matches!(v.as_u64(), Some(1..=3))
+                    || matches!(v.as_str().map(str::trim), Some("1" | "2" | "3"))
             }
             "username" | "user" | "password" if node.outbound_type == Naive => {
                 v.as_str().is_some_and(|s| {
@@ -320,18 +323,20 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             "udp" if matches!(node.outbound_type, Wireguard | Masque | ConnectIp) => {
                 v.as_bool() == Some(true)
             }
-            "udp" if matches!(node.outbound_type, Socks4 | Ssh) => v.as_bool() == Some(false),
+            "udp" if node.outbound_type == Socks4 => v.as_bool() == Some(false),
             "udp" if node.outbound_type == Naive || opts.contains_key("plugin") => {
                 v.as_bool() == Some(false)
                     || (v.as_bool() == Some(true)
                         && opts.get("udp-over-tcp").and_then(Value::as_bool) == Some(true))
             }
             "udp" => v.is_bool(),
+            "udp-tunnel-unit" | "udp-tunnel-mtu" => v.as_u64().is_some(),
             "reuse" | "disable-mtu-discovery" | "reduce-rtt" | "zero-rtt-handshake" => {
                 v.as_bool() == Some(false)
             }
             "alterId" | "alter-id" => v.as_u64().is_some_and(|n| n <= u16::MAX as u64),
             "mtu" => v.as_u64().is_some_and(|n| (576..=65472).contains(&n)),
+            "amnezia-wg-option" => v.is_object(),
             "local-address" | "localAddress" | "ip" | "ipv6" => v.as_str().is_some_and(|s| {
                 let addr = s
                     .parse::<std::net::IpAddr>()

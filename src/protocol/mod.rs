@@ -111,6 +111,8 @@ pub(crate) mod salts;
 pub(crate) mod shadowsocks;
 #[cfg(feature = "std")]
 pub(crate) mod snell;
+#[cfg(any(feature = "std", feature = "snell-core"))]
+pub mod snell_v6;
 pub mod uot;
 
 #[cfg(all(feature = "std", feature = "quic"))]
@@ -126,6 +128,8 @@ pub mod tls13;
 pub mod easytier;
 #[cfg(any(feature = "ikev2-core", feature = "ikev2"))]
 pub mod ikev2;
+#[cfg(feature = "shadowtls-core")]
+pub mod shadowtls;
 #[cfg(any(feature = "sstp-core", feature = "sstp"))]
 pub mod sstp;
 #[cfg(any(feature = "tailscale-core", feature = "tailscale"))]

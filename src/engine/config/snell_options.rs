@@ -2,6 +2,7 @@
 use super::{OutboundConfig, proxy_options::flag};
 use crate::engine::error::{Error, Result};
 use crate::engine::tls::yaml_value_to_string;
+use crate::protocol::snell_v6::Mode;
 
 /// Default `obfs-host` for TLS obfs when the profile names none, from the
 /// reference (`DefaultTLSObfsHost`).
@@ -29,10 +30,9 @@ pub struct SnellConfig {
     pub port: u16,
     pub psk: String,
     pub version: u8,
+    pub v6_mode: Option<Mode>,
     pub obfs: SnellObfs,
-    /// Sent in the request's client-id field. Empty by default: an empty field
-    /// is valid on the wire, and inventing an identifier the server never
-    /// issued would be worse than sending nothing.
+    /// Optional server-issued identifier sent in the Snell request.
     pub client_id: Vec<u8>,
 }
 
@@ -42,6 +42,7 @@ impl std::fmt::Debug for SnellConfig {
             .field("server", &self.server)
             .field("port", &self.port)
             .field("version", &self.version)
+            .field("v6_mode", &self.v6_mode)
             .field("obfs", &self.obfs)
             .finish_non_exhaustive()
     }
@@ -54,6 +55,7 @@ impl Default for SnellConfig {
             port: 443,
             psk: String::new(),
             version: 4,
+            v6_mode: None,
             obfs: SnellObfs::None,
             client_id: Vec::new(),
         }
@@ -90,21 +92,13 @@ impl SnellOptions {
                 .as_u64()
                 .ok_or_else(|| Error::config("Snell version must be an integer"))
         })?;
-        match version {
-            3..=5 => {}
-            6 => {
-                return Err(Error::config(
-                    "Snell version 6 adds shaped records whose parameters this build does not \
-                     reproduce; use version 5 against a v5/v6 server, or add the shaped mode",
-                ));
-            }
-            other => {
-                return Err(Error::config(format!(
-                    "Unsupported Snell version {other}, expected 3, 4 or 5"
-                )));
-            }
+        if !(3..=6).contains(&version) {
+            return Err(Error::config(format!(
+                "Unsupported Snell version {version}, expected 3 through 6"
+            )));
         }
         let version = version as u8;
+        let v6_mode = mode(version, config.options.get("mode"))?;
 
         let obfs = match config
             .options
@@ -152,17 +146,19 @@ impl SnellOptions {
                 )));
             }
         };
+        if version == 6 && obfs != SnellObfs::None {
+            return Err(Error::config("Snell v6 uses its own record modes"));
+        }
 
         if flag(config, "reuse", false)? {
             return Err(Error::config("Snell connection reuse is unsupported"));
         }
-        if ["mode", "userkey", "user-key"]
-            .iter()
-            .any(|key| config.options.contains_key(*key))
+        if version < 6
+            && ["userkey", "user-key"]
+                .iter()
+                .any(|key| config.options.contains_key(*key))
         {
-            return Err(Error::config(
-                "Snell v6 shaping and user keys are unsupported",
-            ));
+            return Err(Error::config("Snell user keys require version 6"));
         }
         let udp = flag(config, "udp", true)?;
 
@@ -171,12 +167,15 @@ impl SnellOptions {
             port,
             psk,
             version,
+            v6_mode,
             obfs,
             client_id: config
                 .options
                 .get("client-id")
                 .or_else(|| config.options.get("client_id"))
                 .or_else(|| config.options.get("user-id"))
+                .or_else(|| config.options.get("userkey"))
+                .or_else(|| config.options.get("user-key"))
                 .map(yaml_value_to_string)
                 .unwrap_or_default()
                 .into_bytes(),
@@ -184,10 +183,23 @@ impl SnellOptions {
 
         if settings.client_id.len() > 255 || (version == 3 && !settings.client_id.is_empty()) {
             return Err(Error::config(
-                "Snell client-id must be empty for v3 and at most 255 bytes for v4/v5",
+                "Snell client ID must be empty for v3 and at most 255 bytes for v4–v6",
             ));
         }
 
         Ok(Self { settings, udp })
+    }
+}
+
+pub(super) fn mode(version: u8, value: Option<&nextjson::Value>) -> Result<Option<Mode>> {
+    match (version, value) {
+        (6, None) => Ok(Some(Mode::Default)),
+        (6, Some(value)) => value
+            .as_str()
+            .and_then(|value| Mode::parse(value.trim()))
+            .map(Some)
+            .ok_or_else(|| Error::config("Snell v6 mode must be default, unshaped or unsafe-raw")),
+        (_, None) => Ok(None),
+        (_, Some(_)) => Err(Error::config("Snell mode requires version 6")),
     }
 }

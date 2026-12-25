@@ -190,7 +190,7 @@ pub fn parse_packet(data: &[u8]) -> Result<ParsedPacket> {
     }
 }
 
-fn parse_ipv4(data: &[u8]) -> Result<ParsedPacket> {
+pub(super) fn ipv4_packet(data: &[u8]) -> Result<Ipv4Packet<&[u8]>> {
     if data.len() < 20 {
         return Err(SolidTcpError::PacketTooShort {
             expected: 20,
@@ -212,6 +212,11 @@ fn parse_ipv4(data: &[u8]) -> Result<ParsedPacket> {
             "Invalid IPv4 header checksum".into(),
         ));
     }
+    Ok(pkt)
+}
+
+fn parse_ipv4(data: &[u8]) -> Result<ParsedPacket> {
+    let pkt = ipv4_packet(data)?;
     if pkt.more_frags() || pkt.frag_offset() != 0 {
         return Err(SolidTcpError::InvalidPacket(
             "Invalid or fragmented IPv4 datagram".into(),
@@ -235,13 +240,13 @@ fn parse_ipv4(data: &[u8]) -> Result<ParsedPacket> {
         src_addr: IpAddr::V4(src),
         dst_addr: IpAddr::V4(dst),
         protocol,
-        payload_offset: ihl,
+        payload_offset: usize::from(pkt.header_len()),
         payload_len: payload.len(),
         transport,
     })
 }
 
-fn parse_ipv6(data: &[u8]) -> Result<ParsedPacket> {
+pub(super) fn ipv6_packet(data: &[u8]) -> Result<Ipv6Packet<&[u8]>> {
     if data.len() < 40 {
         return Err(SolidTcpError::PacketTooShort {
             expected: 40,
@@ -254,12 +259,19 @@ fn parse_ipv6(data: &[u8]) -> Result<ParsedPacket> {
             "Truncated IPv6 payload".into(),
         ));
     }
-    let pkt = Ipv6Packet::new_checked(&data[..total_len])
-        .map_err(|e| SolidTcpError::InvalidPacket(format!("IPv6: {}", e)))?;
+    Ipv6Packet::new_checked(&data[..total_len])
+        .map_err(|e| SolidTcpError::InvalidPacket(format!("IPv6: {}", e)))
+}
 
-    let mut payload = pkt.payload();
-    let mut next = u8::from(pkt.next_header());
+pub(super) struct Ipv6Headers {
+    pub(super) next: u8,
+    pub(super) offset: usize,
+    pub(super) next_field: usize,
+}
+
+pub(super) fn ipv6_headers(mut next: u8, mut payload: &[u8]) -> Result<Ipv6Headers> {
     let mut offset = 40;
+    let mut next_field = 6;
     let mut fragment = false;
     let mut routing = false;
     let mut destinations = 0;
@@ -272,10 +284,13 @@ fn parse_ipv6(data: &[u8]) -> Result<ParsedPacket> {
         }
         let len = if next == 44 {
             // Atomic fragments carry a complete transport datagram (RFC 6946).
-            if fragment || u16::from_be_bytes([payload[2], payload[3]]) & 0xfff9 != 0 {
+            if fragment {
                 return Err(SolidTcpError::InvalidPacket(
-                    "IPv6 fragment requires reassembly".into(),
+                    "Multiple IPv6 Fragment headers".into(),
                 ));
+            }
+            if u16::from_be_bytes([payload[2], payload[3]]) & 0xfff9 != 0 {
+                break;
             }
             fragment = true;
             8
@@ -307,9 +322,31 @@ fn parse_ipv6(data: &[u8]) -> Result<ParsedPacket> {
             len
         };
         next = payload[0];
+        next_field = offset;
         offset += len;
         payload = &payload[len..];
     }
+    Ok(Ipv6Headers {
+        next,
+        offset,
+        next_field,
+    })
+}
+
+fn parse_ipv6(data: &[u8]) -> Result<ParsedPacket> {
+    let pkt = ipv6_packet(data)?;
+    let Ipv6Headers {
+        next,
+        offset,
+        next_field,
+    } = ipv6_headers(pkt.next_header().into(), pkt.payload())?;
+    if next == 44 {
+        debug_assert_eq!(data[next_field], 44);
+        return Err(SolidTcpError::InvalidPacket(
+            "IPv6 fragment requires reassembly".into(),
+        ));
+    }
+    let payload = &pkt.payload()[offset - 40..];
     let protocol = IpProtocol::from(next);
     let src = pkt.src_addr();
     let dst = pkt.dst_addr();

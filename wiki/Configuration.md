@@ -254,7 +254,7 @@ frame-limit = 33554432
 
 严格导入接受 `http`、`socks5`、`mixed`、`mitm`、`shadowsocks`、`snell`、`trojan`、`vless` 和 `gost-relay`。通用字段为 `type`、`tag`、`listen` 和 `port`。HTTP、SOCKS5 和混合入口使用 `general.authentication`。`mitm` 单独配置签发证书和主机范围。
 
-Shadowsocks 2017 和 2022 使用 `cipher` 和 `password`，Snell v3 至 v5 使用 `psk`。Trojan、VLESS 和 GOST Relay v1 要求本地证书、私钥和协议凭据。这五种入口均默认开启 UDP。参见[协议与转发](Transports.zh-CN.md)。
+Shadowsocks 2017 和 2022 使用 `cipher` 和 `password`，Snell v3 至 v6 使用 `psk`。Trojan、VLESS 和 GOST Relay v1 要求本地证书、私钥和协议凭据。这五种入口均默认开启 UDP。参见[协议与转发](Transports.zh-CN.md)。
 
 Linux 和 Android 的本地配置还可在 `inbounds` 中声明 `redir` 或 `tproxy`。可移植配置导入拒绝这两种入口。`redir` 仅接收 TCP，通过 `SO_ORIGINAL_DST` 读取重定向前的目标。`tproxy` 默认只绑定 TCP。显式设置布尔值 `udp: true` 后，监听器在相同地址和端口绑定 UDP。任一套接字初始化失败都会中止这次加载。`tun` 仍由平台接口启动。
 
@@ -296,11 +296,11 @@ Rust 宿主可调用 `OutboundConfig::icon_metadata()` 读取完整设置。DTO 
 | 拒绝 | `reject` | — |
 | Shadowsocks | `shadowsocks` / `ss` | `password`、`cipher`（2017 AEAD 或 [2022](Transports.zh-CN.md#shadowsocks-2022)）、`udp`、`udp-over-tcp`、`udp-over-tcp-version`。SIP003 使用 `plugin` 与 `plugin-opts`，支持 `obfs`、`simple-obfs`、`obfs-local`、`v2ray-plugin` 和 `shadow-tls`。 |
 | ShadowsocksR | `shadowsocksr` / `ssr` | `password`, `cipher`（SSR 方法名，如 `aes-256-cfb`、`chacha20-ietf`、`rc4-md5`）, `protocol`（`origin` / `auth_sha1_v4` / `auth_aes128_md5` / `auth_aes128_sha1`）, `obfs`（`plain` / `http_simple` / `http_post` / `tls1.2_ticket_auth`）, `obfs-host`（伪装域名；逗号分隔时每次连接随机取一个，末位是数字的域名会被丢弃——SNI 里出现 IP 本身就是特征；含空白/控制字节或超长的值在解析时直接报错）, `protocol-param`（`uid:key`） |
-| ShadowTLS v3（需 `shadowtls` feature） | `shadowtls` / `shadow-tls` | `password`, `sni`（要伪装成哪个真实站点，`;`/`,` 分隔可随机取一个；必填）, `fingerprint`（`chrome`/`randomized`/`off`，默认 `chrome`）, `alpn`, `insecure`/`skip-cert-verify`, `version`（只接受 `3`） |
+| ShadowTLS（需 `shadowtls` 特性） | `shadowtls` / `shadow-tls` | `version` 为 1、2 或 3，默认 3。v2、v3 要求 `password`。`sni` 必填，多个主机名用 `;` 或 `,` 分隔。另支持 `alpn`、`insecure`、`skip-cert-verify`。v3 的 `fingerprint` 可选 `chrome`、`randomized`、`off`，默认 `chrome`。v1、v2 使用 `off`。 |
 | NaiveProxy | `naive` / `naiveproxy` / `naive-proxy` / `naive+https` | HTTP/2 CONNECT，强制校验证书。可选 `username`（别名 `user`）与 `password` 必须成对提供，`sni` 与 `server-name` 互斥。显式指定时仅接受 `alpn: [h2]` 和 `tls: true`。UDP 需对端支持 `udp-over-tcp`，默认关闭。 |
 | MASQUE | `masque` / `connect-udp` | `server`、`port`，可选 `sni`、`alpn` 和成对的 `username`、`password`。校验代理证书，支持 HTTP/3、HTTP/2 扩展 CONNECT 和 HTTP/1.1 Upgrade。仅适用于 UDP 路由 |
 | MASQUE IP | `connect-ip` | `sni`、成对的 `username` 和 `password`、`alpn`。只接受 HTTP/2 和 HTTP/1.1。需启用 `ip-tunnel`，可转发 TCP 和 UDP、经隧道探测 HTTP 延迟或作为 TCP 链首跳 |
-| Snell | `snell` | `psk`、`version`（3、4 或 5，默认 4）、`udp`、`obfs`（`http` 或 `tls`）、`obfs-host`、`obfs-uri`（默认 `/`，必须以 `/` 开头）、`client-id`。不接受 `reuse: true`。 |
+| Snell | `snell` | `psk`、`version`（3 至 6，默认 4）、`udp`、`client-id`。v3–v5 支持 `obfs`、`obfs-host`、`obfs-uri`。v6 支持 `mode` 和 `user-key`。每条 TCP 隧道使用独立连接。 |
 | VMess | `vmess` | `uuid`、`alter-id` 或 `alterId`、`cipher`、`tls`、`sni`、`udp`、`packet-encoding`、`network` 或 `transport`。`alterId` 为零时使用 AEAD，大于零时使用旧版握手。XHTTP 和 gRPC 需要 `tls: true` |
 | VLESS | `vless` | `uuid`、`server`、`port`、`sni`、`udp`、`packet-encoding`、`security`、`network` 或 `transport`。`flow: xtls-rprx-vision` 要求 TCP 上的 TLS 1.3 或 REALITY。 |
 | Trojan | `trojan` | `password`、`sni`、`udp`、`network` 或 `transport`。TLS 默认开启且不能关闭 |
@@ -313,7 +313,7 @@ Rust 宿主可调用 `OutboundConfig::icon_metadata()` 读取完整设置。DTO 
 | AnyTLS | `anytls` | TCP 上的 TLS，要求 `password`。`idle-session-check-interval` 和 `idle-session-timeout` 以秒计，默认为 30 和 60。`min-idle-session` 取 0 至 32，默认 0。`udp-over-tcp-version` 可选 1 或 2，默认 2。设置 `udp: false` 或 `udp-over-tcp: false` 时须省略版本。 |
 | GOST Relay | `gost-relay` / `gost` | 版本 1。`username` 与 `password` 成对提供。`tls` 默认关闭，使用凭据时请启用 TLS。`sni` 仅适用于 TLS。`nodelay: true` 等待首个应答。 |
 | Mieru | `mieru` | v3，必填 `username`、`password`。`protocol` 只允许 `tcp`，可在该连接上传送 UDP 数据报。 |
-| SSH | `ssh` | 必填 `username` 和 `host-key`。主机公钥接受 OpenSSH `SHA256:` 指纹或 `ssh-ed25519` 公钥。`password` 与内联未加密 OpenSSH Ed25519 `private-key` 二选一。只支持 TCP 转发。 |
+| SSH | `ssh` | 必填 `username` 和 `host-key`。主机公钥接受 OpenSSH `SHA256:` 指纹或 `ssh-ed25519` 公钥。`password` 与内联未加密 OpenSSH Ed25519 `private-key` 二选一。TCP 使用 `direct-tcpip`，UDP 可通过 `udp: true` 启用 OpenSSH 点对点隧道。[UDP 配置](Transports.zh-CN.md#ssh-udp) |
 | ShadowQUIC | `shadowquic` | 需 `quic` 特性。必填 `username`、`password` 及域名形式的 `sni` 或 `server-name`。`udp` 默认开启。 |
 | OpenVPN | `openvpn` | 需 `ip-tunnel` 特性。支持 IPv4 或双栈 TUN、AES-GCM。`proto` 可选 `tcp` 或 `udp`，默认 TCP。`mtu` 为 576 至 1500，默认 1400。服务端分配 IPv6 时至少需要 1280。可使用成对的 `username` 和 `password`、成对的 `client-cert` 和 `client-key`，或同时使用两组凭据。客户端证书需要 TLS 1.3。`ca-cert` 替换系统信任根。必须验证服务器证书。按服务端设置选填 `tls-auth` 或 `tls-crypt`，两者互斥。仅 `tls-auth` 接受 `auth` 和 `key-direction`。[控制通道配置](Transports.zh-CN.md#openvpn-控制通道) |
 | SOCKS4 / SOCKS4a | `socks4` / `socks4a` / `socks4-a` | `version` 可选 `4` 或 `4a`，默认 `4a`。`user-id` 也接受 `username`。默认由远端解析域名，`version: 4` 由本机解析。两者均拒绝 IPv6 目标 |
@@ -329,7 +329,7 @@ Rust 宿主可调用 `OutboundConfig::icon_metadata()` 读取完整设置。DTO 
 
 > ShadowsocksR 支持 `origin`、`auth_sha1_v4`、`auth_aes128_md5` 和 `auth_aes128_sha1`。TCP 混淆可选 `plain`、`http_simple`、`http_post` 或 `tls1.2_ticket_auth`。原生 UDP 关联可通过 `udp: false` 关闭。`auth_chain_a/b`、`random_head`、`table` 和 AEAD 方法不在支持范围内。
 
-> **ShadowTLS v3** 仅支持 v3 客户端。v1 和 v2 使用不同的握手签名，配置校验会拒绝这些版本。客户端完成 TLS 1.3 握手后，在同一连接上切换到 ShadowTLS 帧。两个方向独立维护滚动 HMAC-SHA1。
+> ShadowTLS v1 完成 TLS 1.2 握手后转发原始 TCP 流。v2 支持 TLS 1.2 和 1.3，并在首个客户端记录携带服务端握手字节的 HMAC-SHA1 截断值。v3 使用 TLS 1.3，两个方向独立维护滚动 HMAC-SHA1。默认校验证书。
 
 > **NaiveProxy** 仅支持经验证的 TLS 和 HTTP/2。每个 CONNECT 隧道承载一条 TCP 流，伪头仅含 `:method` 和 `:authority`（RFC 9113 §8.3.1）。客户端发送 `padding` 和 `padding-type-request: 1, 0`。服务端用 `padding-type-reply` 选择类型 1 或 0，重复或未知类型会使握手失败。旧版服务端省略该字段时，响应中有 `padding` 就使用类型 1，否则使用类型 0。类型 1 在收发两个方向分别处理前 8 条记录，随后直接传输 TCP 数据。记录可以跨 HTTP/2 DATA 帧，流量控制计入记录头和填充字节。
 >
@@ -349,9 +349,9 @@ CONNECT-UDP 双方启用 `SETTINGS_H3_DATAGRAM` 且 QUIC 对端声明最大数�
 
 2026-12-21 在 Windows x64 上使用 [Xray 26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 的 HTTP/2 服务端复测。外层监听 IPv4 回环，内层 IPv4 和 IPv6 各双向校验 131,073 字节 TCP 载荷。UDP 分别先回显 1,252 和 1,232 字节，再用同一映射回显 17 字节。未受信证书在 TLS 阶段被拒绝，错误密码收到 HTTP 401。测试只允许转发到临时回环监听器。将 `CORDUIT_XRAY` 设为可执行文件路径后运行 `cargo test --locked --features ip-tunnel --lib reference_server_connect_ip_http2 -- --ignored --nocapture`。测试自行创建临时配置和证书文件，发行包不包含 Xray。
 >
-> Snell 默认选择 v4。客户端与服务端必须选用相容的协议版本和混淆设置。v6 的记录格式和用户密钥选项会被拒绝。
+> Snell 默认选择 v4。v6 两端的 `mode` 须一致。`default` 使用由 PSK 派生的记录整形，`unshaped` 使用加密记录，`unsafe-raw` 承载明文。`user-key` 是 v6 的 `client-id` 别名，最长 255 字节。
 >
-> Shadowsocks SIP003 支持 `obfs` 的 `http` 和 `tls` 模式、`v2ray-plugin` 的 `websocket` 模式，以及要求 `shadowtls` 特性的 `shadow-tls` v3。配置插件后原生 UDP 关闭。Shadowsocks 和 NaiveProxy 可通过 `udp-over-tcp: true` 将数据报封装到 TCP 流。`udp-over-tcp-version` 可选 1 或 2，默认 2。两端必须使用相同版本。该选项与 `udp: false` 互斥。
+> Shadowsocks SIP003 支持 `obfs` 的 `http` 和 `tls` 模式、`v2ray-plugin` 的 `websocket` 模式，以及要求 `shadowtls` 特性的 `shadow-tls` v1–v3。配置插件后原生 UDP 关闭。Shadowsocks 和 NaiveProxy 可通过 `udp-over-tcp: true` 将数据报封装到 TCP 流。`udp-over-tcp-version` 可选 1 或 2，默认 2。两端必须使用相同版本。该选项与 `udp: false` 互斥。
 >
 > 同样地，`fingerprint` 需要 `tls13` feature，`security: reality` 需要 `reality` feature（隐含 `tls13`）。REALITY 只实现客户端：session id 按参考格式密封（version/时间/short-id + AES-256-GCM，AAD 为 session-id 清零后的 ClientHello），服务端认证用临时证书证明（证书签名字段 = HMAC-SHA512）；`mldsa65-verify` 未实现，配置里出现会直接报错，收到真证书（回落/MITM）是硬错误。不宣告证书压缩（RFC 8879）与 ALPS。
 >
@@ -373,6 +373,8 @@ WireGuard 出站仅连接已配置的对端；节点发现、控制面和组网�
 
 `wireguard_interop_with_sing_box` 通过环境变量 `CORDUIT_SING_BOX` 读取独立参考程序。Windows x64 使用 sing-box 1.14.10 的用户态 WireGuard 端点，已验证预共享密钥、单次 UDP 请求的两次回复、带查询参数的 HTTP 204 和 HTTP 503。此程序只用于互通测试。
 
+`wireguard` 的 `amnezia-wg-option` 接受 AmneziaWG 1.x 和 2.x 的报文选项。`h1` 至 `h4` 可用整数或互不重叠的区间，`s1` 至 `s4` 为前缀长度，须与对端一致。`jc`、`jmin`、`jmax` 控制握手前的随机数据报。`i1` 至 `i5` 按顺序发送，支持 `<b 0x…>`、`<t>`、`<r N>`、`<rc N>` 和 `<rd N>`。选项键名忽略大小写。
+
 出站在首次握手及换钥期间处理 Cookie 质询。每轮定时握手最多立即重试一次，缓存的 Cookie 在 115 秒后失效。换钥成功后，旧会话在原有效期内接收迟到报文，两个会话分别检查重放。Cookie、错误回复、换钥及过期行为由本地测试验证，未对独立对端施加高负载。
 
 #### IKEv2、SSTP、Tailscale 与 EasyTier
@@ -382,7 +384,7 @@ WireGuard 出站仅连接已配置的对端；节点发现、控制面和组网�
 | 出站 | 类型写法 | 选项与行为 |
 |---|---|---|
 | IKEv2 | `ikev2` / `ike` / `ipsec` | `server`/`port`（默认 500，NAT-T 为 4500，自动探测 NAT-T 与 4 字节 Non-ESP 标记，`nat-t` 可强制开启或关闭探测）、`auth`/`auth-method`（`psk`、`cert`、`eap`）、`psk`/`preshared-key`、`username`/`password`、`client-cert`/`client-key`、`ca-cert`（校验服务端/响应者证书）、`server-id`、`local-id`、`local-address`、`mtu`、`nat-t`、`request-internal-ip`。支持 IKE_SA_INIT 的 INVALID_KE/Cookie 重试、IKE_AUTH（PSK/证书/EAP-MSCHAPv2，EAP 含 Identity/Challenge/Response/Success 全流程）、CP 内层地址分配；证书认证实现 RFC 7427 SHA-2 数字签名（RSA、ECDSA P-256/P-384、Ed25519）及传统 ECDSA 9/10，CERTREQ 发送信任锚 SPKI 的 SHA-1；建连后应答 INFORMATIONAL/DPD、发起 DPD 探测、处理对端发起的 CREATE_CHILD_SA IKE SA 换钥（`SKEYSEED = prf(SK_d_old, g^ir_new | Ni | Nr)`、新旧 SA 角色切换与消息计数器重置、旧 SA 上的 DELETE 应答）和 CHILD_SA 换钥（含旧 SA 过渡期）与 DELETE。未协商 NAT-T 时 IKE 使用 UDP 500，ESP 使用原始 IP 协议 50 套接字并在接收时校验外层 IPv4/IPv6 头（需要 `CAP_NET_RAW` 或管理员权限；不可用时明确失败关闭，不回退错误封装）。ESP 支持 AES-GCM-16、ChaCha20-Poly1305 与 AES-CBC+HMAC-SHA2，IKE DH 支持 X25519 与 MODP-2048。NAT-T 下每 15 秒发送 RFC 3948 0xFF 保活 |
-| SSTP | `sstp` | `server`/`port`、`username`/`password`、`auth`（`mschapv2` 默认、`pap`、`eap`）、`ca-cert`、`sni`、`local-address`、`mtu`。强制校验 TLS 证书；完成 HTTP `SSTP_DUPLEX_POST` 升级、Call Connect ACK/Connected 加密绑定（SHA-256 优先，SHA-1 兼容）、LCP、PAP/MS-CHAPv2（含 RFC 3079 HLAK）/EAP-MSCHAPv2 与 IPCP（服务器拒绝 DNS 选项时自动降级请求）；IP 数据经 PPP 帧进入共享 IP 栈 |
+| SSTP | `sstp` | `server`/`port`、`username`/`password`、`auth`（`mschapv2` 默认、`pap`、`eap`）、`ca-cert`、`sni`、`local-address`、`ipv6-address`、`mtu`。使用校验证书的 TLS 和 `SSTP_DUPLEX_POST`。认证后完成 SSTP 绑定，再协商 IPCP 和可选的 IPv6CP。[双栈配置](Transports.zh-CN.md#sstp) |
 | Tailscale | `tailscale` / `ts` | 控制面模式：`auth-key`/`preauth-key`、`control-url`（官方默认 `https://controlplane.tailscale.com`，Headscale 填其 HTTP/HTTPS 地址）、`hostname`、`state-file`（持久化 machine/node/disco 密钥）、`machine-key`/`node-key`、`control-key`/`server-public-key`、`ca-cert`、`mtu`、`advertise-exit-node`。静态 WireGuard 模式：`peer-public-key`（或 `static-peer`）、`private-key`、`preshared-key`、`local-address` 与 `server`/`port`（或 `endpoint`）。控制面支持 ts2021 Noise IK、`/key` 获取服务端公钥、HTTP/2 注册和流式 `/machine/map`（zstd 帧）、已解析的节点/AllowedIPs/Endpoint/DERP 拓扑；数据面使用 WireGuard，UDP 直连失败时回退到 DERP 中继（支持 `ca-cert` 与 `CertName: "sha256-raw:<hex>"` 固定）。后台主动维持 home DERP 连接以接收对端发起的中继流量，DERP 握手等待服务端 ServerInfo 完成 ClientInfo 验证，并按 IPv4→IPv6 顺序尝试节点端点 |
 | EasyTier | `easytier` / `et` | `server`/`port`（或 `peer`/`static-peer` 的 `tcp://host:port`）、`network-name`、`network-secret`、`local-address`/`ip`/`ipv4`/`ipv6`、`peer-id`、`hostname`、`mtu`（默认 1380，上限 1900）、`secure-mode`/`secureMode`（需 `network-secret`）。使用 TCP 4 字节小端长度帧 + 16 字节 PeerManagerHeader；普通模式以 `HandShake` 校验 magic、网络名和 SipHash-1-3 摘要，默认 AES-128-GCM 载荷加密与 `ENCRYPTED` 标记；安全模式执行 `Noise_XX_25519_ChaChaPoly_SHA256`（prologue `easytier-peerconn-noise`、消息 1/2/3 protobuf、HMAC-SHA256 网络密钥证明、root-key 会话），流量按对端 ID 方向与纪元从 root key 经 HKDF-SHA256 派生密钥（支持 AES-128-GCM、AES-256-GCM、ChaCha20 非对称算法协商），使用 `epoch||seq` 12 字节随机数尾部与 256 位重放窗口（并按包数/时间轮换纪元）。通过 `OspfRouteRpc` 同步 `RoutePeerInfo` 与连接关系（RPC 分片自动合并），Data 报文按目标 IP 映射到节点 ID 并经种子/静态节点转发 |
 
@@ -399,11 +401,20 @@ WireGuard 出站仅连接已配置的对端；节点发现、控制面和组网�
 - `control_plane_interop_with_headscale`：`CORDUIT_HEADSCALE_URL`、`CORDUIT_HEADSCALE_AUTHKEY`；可选 `CORDUIT_HEADSCALE_CA_CERT`（HTTPS 自签证书）。验证 `/key`、ts2021 Noise、EarlyNoise、HTTP/2 注册、`/machine/map` 及 `state-file` 持久化。
 - `derp_relay_interop_with_headscale`：`CORDUIT_HEADSCALE_URL`、`CORDUIT_HEADSCALE_AUTHKEY`、`CORDUIT_HEADSCALE_CA_CERT`。注册两个节点并验证真实 Headscale 内嵌 DERP 的 `/derp` 升级、ServerInfo 准入、节点间加密帧转发，以及经真实 DERP 的两个 Corduit 出站间完整 WireGuard + 内层 UDP 数据面（已在 Headscale 0.29.8 上通过）。
 
+### 数独客户端桥接
+
+在 Corduit 可访问的本机环境中运行官方数独客户端。客户端配置 `rule_urls: ["global"]`，由 Corduit 决定进入该节点的流量。官方客户端的 `local_port` 监听所有接口，应在宿主防火墙或网络命名空间中限制访问。Corduit 使用该监听器的 SOCKS5 接口承载 TCP 与 UDP。以下节点假定官方客户端监听本机 1080。[独立互通测试](Verification.zh-CN.md#数独客户端桥接)
+
+```yaml
+proxies:
+  - {name: sudoku, type: socks5, server: 127.0.0.1, port: 1080, udp: true}
+```
+
 ### 协议服务端
 
 `shadowsocks`（别名 `ss`）每个监听器使用一组 `cipher` 和 `password`。支持 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 和[三种 2022 版算法](Transports.zh-CN.md#shadowsocks-2022)。可选的 `user` 为通过认证的连接设置 `in-user` 路由标识。默认在同一端口绑定 TCP 和 UDP，并接受 UoT v1 和 v2。设置 `udp: false` 后仅绑定 TCP，同时拒绝 UoT。入站不加载 SIP003 插件。
 
-`snell` 监听器使用一个非空 `psk`，最长 1,024 字节。`version` 为整数 3、4 或 5，默认 4。v3 省略 `client-id` 或留空，v4、v5 可指定最长 255 字节的精确匹配值。`user` 为 `in-user` 规则提供固定身份，不从客户端标识推导。设置 `udp: false` 可关闭 UDP。原生 TCP 监听器不接受 `obfs`、`reuse` 或 `users`。
+`snell` 监听器使用一个非空 `psk`，最长 1,024 字节。`version` 为整数 3 至 6，默认 4。v3 的 `client-id` 为空，v4–v6 可指定最长 255 字节的精确匹配值。v6 另可配置 `mode` 和 `user-key`。`user` 为 `in-user` 规则提供固定身份。设置 `udp: false` 可关闭 UDP。
 
 `trojan`、`vless` 和 `gost-relay`（别名 `gost`）均要求 `cert-file` 和 `key-file`。Trojan 使用 `password`，VLESS 使用 `uuid`，GOST 使用 `username` 和 `password`。多用户配置改用含 1 至 256 个对象的 `users` 数组，每项填写唯一的 `name` 和对应的 `password` 或 `uuid`。GOST 以 `name` 登录。用户名和凭据均不得重复。
 
@@ -438,13 +449,13 @@ VMess 的 `udp_submit` 按回包接收端、目标和网络代次复用连接。
 
 原生组用 `outbounds` 引用节点，Clash 组用 `proxies`。选择组可用 `use` 引用节点订阅。`load-balance` 的 `strategy: smart` 使用 1 至 8 个不同的 HTTP(S) 探测地址，选路与退避规则见[策略组](Rules.md#7-策略组选择健康检查与防抖)。
 
-`relay` 按顺序串联 2 至 8 个不同的静态 TCP 节点。任意位置均可使用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v5、ShadowsocksR 或无插件的 Shadowsocks 2017 和 2022。首跳还可使用 HTTPS 代理、NaiveProxy、AnyTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 或 CONNECT-IP。SSH 要求第二跳的主机名为 ASCII。
+`relay` 按顺序串联 2 至 8 个不同的静态 TCP 节点。任意位置均可使用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v6、ShadowsocksR 或无插件的 Shadowsocks 2017 和 2022。首跳还可使用 HTTPS 代理、NaiveProxy、AnyTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 或 CONNECT-IP。SSH 要求第二跳的主机名为 ASCII。
 
 客户端只拨号首跳，随后通过已建立的隧道请求下一跳。整条链共享握手期限。缺失节点、重复节点、嵌套组、`use` 和不兼容的跳点都会使配置校验失败。任一跳拒绝连接时终止该请求。桥接接口使用 `relay-chain` 标记此语义，配置文件保持 `type: relay`。
 
 末跳为 SOCKS5 或无插件 Shadowsocks 时，可显式设置 `udp-over-tcp: true` 令整链转发 UDP。末跳须支持选定的 UoT 版本，默认 v2。原生 SOCKS5 UDP ASSOCIATE 和 Shadowsocks 原生 UDP 仍用于单独使用节点的路径。`disable-udp: true` 可关闭组上的数据报转发。
 
-首跳为 IP 隧道时，第二跳的 `server` 必须是兼容的单播 IP。OpenVPN 和 SSTP 要求直接填写 IPv4 地址和非零端口，配置校验和实际拨号前都会检查，避免在本机解析第二跳域名。WireGuard 要求地址与隧道内地址同族。CONNECT-IP 在建连时还会检查代理是否通告了允许该地址使用 TCP 的路由。后续握手仍可将目标域名交给远端代理。隧道建立后，取消单条链只关闭对应的内层 TCP 流。
+首跳为 IP 隧道时，第二跳的 `server` 必须是兼容的单播 IP。OpenVPN 和 SSTP 接受 IPv4，IPv6 取决于隧道配置和协商。两者均要求端口非零。WireGuard 要求地址与隧道内地址同族。CONNECT-IP 在建连时还会检查代理是否通告了允许该地址使用 TCP 的路由。后续握手仍可将目标域名交给远端代理。隧道建立后，取消单条链只关闭对应的内层 TCP 流。
 
 #### Shadowsocks 多跳互通
 

@@ -124,7 +124,10 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                 #[cfg(feature = "ip-tunnel")]
                 OpenVpn if index == 0 => openvpn_hop(&hops[1].1),
                 #[cfg(feature = "sstp")]
-                Sstp if index == 0 => ipv4_hop(&hops[1].1),
+                Sstp if index == 0 => {
+                    use super::vpn_options::sstp::{Ipv6Mode, accepts_hop};
+                    accepts_hop(Ipv6Mode::parse(node)?, &hops[1].1)
+                }
                 #[cfg(feature = "ip-tunnel")]
                 ConnectIp if index == 0 => {
                     matches!(&hops[1].1, TargetAddr::Ip(addr) if connect_ip_unicast(addr.ip()))

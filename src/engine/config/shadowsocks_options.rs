@@ -48,9 +48,13 @@ pub(crate) enum Plugin {
         /// map, as panels spell it).
         headers: HashMap<String, String>,
     },
-    /// ShadowTLS v3 under a Shadowsocks node.
+    /// ShadowTLS under a Shadowsocks node.
     #[cfg(feature = "shadowtls")]
-    ShadowTls { host: String, password: String },
+    ShadowTls {
+        host: String,
+        password: String,
+        version: super::shadowtls_options::ShadowTlsVersion,
+    },
 }
 
 impl Plugin {
@@ -174,31 +178,35 @@ impl Plugin {
                 }
                 #[cfg(feature = "shadowtls")]
                 {
+                    use super::shadowtls_options::ShadowTlsVersion;
                     let host = opt("host").ok_or_else(|| {
                         Error::config(
                             "shadow-tls requires `plugin-opts.host`: the handshake impersonates a \
                              real TLS session, so it has to name the site the server proxies to",
                         )
                     })?;
-                    let password = opt("password").ok_or_else(|| {
-                        Error::config("shadow-tls requires `plugin-opts.password`")
-                    })?;
+                    let version = opt("version")
+                        .map(|value| ShadowTlsVersion::parse(&value))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let password = opt("password").unwrap_or_default();
+                    if version != ShadowTlsVersion::V1 && password.is_empty() {
+                        return Err(Error::config(
+                            "shadow-tls v2 and v3 require plugin-opts.password",
+                        ));
+                    }
                     crate::protocol::obfs::validate_obfs_host(&host)
                         .map_err(|e| Error::config(format!("shadow-tls: {e}")))?;
-                    let version = opt("version").unwrap_or_else(|| "3".to_string());
-                    if version.trim() != "3" {
-                        return Err(Error::config(format!(
-                            "shadow-tls version {version} is not implemented: v1 and v2 sign the \
-                             handshake differently, so speaking v3's rules to them fails like a \
-                             wrong password. Version 3 only."
-                        )));
-                    }
-                    Ok(Plugin::ShadowTls { host, password })
+                    Ok(Plugin::ShadowTls {
+                        host,
+                        password,
+                        version,
+                    })
                 }
             }
             other => Err(Error::config(format!(
                 "the Shadowsocks plugin `{other}` is not implemented; this build implements \
-                 `obfs` (simple-obfs), `v2ray-plugin` (websocket) and `shadow-tls` (v3)"
+                 `obfs` (simple-obfs), `v2ray-plugin` (websocket) and `shadow-tls`"
             ))),
         }
     }

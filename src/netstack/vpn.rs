@@ -2,9 +2,10 @@
 
 use crate::netstack::error::{NetStackError, Result};
 use crate::netstack::packet_queue::PacketSender;
-use crate::netstack::solidtcp::packet::{ParsedPacket, parse_packet};
+use crate::netstack::solidtcp::packet::ParsedPacket;
+use crate::netstack::solidtcp::stack::PacketInput;
 use crate::netstack::solidtcp::{ClientDnsSettings, SolidStack, StackBuilder, StackStats};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -260,18 +261,33 @@ impl TunPacketProcessor {
             return Err(NetStackError::InvalidPacket("empty TUN packet".to_string()));
         }
 
-        match parse_packet(packet) {
-            Ok(parsed) if self.stack.intercepts_udp_dns(&parsed) => {
-                if !self.dns.submit(input.into(), parsed)? {
-                    self.stack.stats().record_dropped();
-                }
-                Ok(())
+        match self.stack.decode_ingress(packet) {
+            Ok(PacketInput::Original(parsed)) => self.dispatch_decoded(input, parsed),
+            Ok(PacketInput::Reassembled(bytes, parsed)) => {
+                self.dispatch_decoded(Bytes::from(bytes), parsed)
             }
-            decoded => self
+            Ok(PacketInput::Buffered) => Ok(()),
+            Err(error) => self
                 .stack
-                .process_decoded(packet, decoded)
+                .process_decoded(packet, Err(error))
                 .map_err(|error| NetStackError::InvalidPacket(error.to_string())),
         }
+    }
+
+    fn dispatch_decoded<P: AsRef<[u8]> + Into<BytesMut>>(
+        &self,
+        packet: P,
+        parsed: ParsedPacket,
+    ) -> Result<()> {
+        if self.stack.intercepts_udp_dns(&parsed) {
+            if !self.dns.submit(packet.into(), parsed)? {
+                self.stack.stats().record_dropped();
+            }
+            return Ok(());
+        }
+        self.stack
+            .process_decoded(packet.as_ref(), Ok(parsed))
+            .map_err(|error| NetStackError::InvalidPacket(error.to_string()))
     }
 
     pub fn connection_count(&self) -> usize {
@@ -321,6 +337,7 @@ impl TunPacketProcessor {
     }
 
     pub fn reset(&self) {
+        self.stack.clear_fragments();
         self.stack.fake_ip_pool().clear();
         self.stack.nat_table().clear();
         self.stack.tcp_manager().cleanup();
@@ -341,6 +358,7 @@ impl Drop for TunPacketProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netstack::solidtcp::packet::parse_packet;
     use crate::netstack::solidtcp::packet::{
         TcpFlags, TransportInfo, build_ipv4_tcp, build_ipv4_udp,
     };
@@ -401,6 +419,46 @@ mod tests {
         assert_eq!(processor.traffic_stats().dns_queries, 1);
         assert_eq!(processor.stack.fake_ip_pool().size(), 1);
         assert!(processor.dns.0.queue.lock().workers > 0);
+    }
+
+    #[test]
+    fn ipv6_fragments_reach_the_normal_dns_dispatch_once() {
+        use crate::netstack::solidtcp::packet::build_ipv6_udp;
+
+        let (tx, rx) = mpsc::channel::<BytesMut>();
+        let processor = TunPacketProcessor::new(7890, 1500, tx);
+        let server: Ipv6Addr = "2001:db8::53".parse().unwrap();
+        let query = b"\x12\x34\x01\x20\0\x01\0\0\0\0\0\0\x04node\x04test\0\0\x01\0\x01";
+        let packet = build_ipv6_udp(Ipv6Addr::LOCALHOST, server, 50000, 53, query);
+        let fragment = |offset: usize, last: bool| {
+            let mut bytes = packet[..40].to_vec();
+            bytes[6] = 44;
+            let flags = (offset as u16 | u16::from(!last)).to_be_bytes();
+            bytes.extend_from_slice(&[17, 0, flags[0], flags[1], 0, 0, 0, 1]);
+            let end = if last { packet.len() } else { 56 };
+            bytes.extend_from_slice(&packet[40 + offset..end]);
+            let len = (bytes.len() - 40) as u16;
+            bytes[4..6].copy_from_slice(&len.to_be_bytes());
+            bytes
+        };
+        let last = fragment(16, true);
+        let first = fragment(0, false);
+        processor.process_owned(BytesMut::from(&last[..])).unwrap();
+        assert_eq!(processor.dns.0.queue.lock().workers, 0);
+        processor.process_packet(&first).unwrap();
+
+        let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let parsed = parse_packet(&reply).unwrap();
+        let message = recurse_x::Message::parse(&reply[parsed.payload_offset + 8..]).unwrap();
+        assert_eq!(parsed.src_socket(), Some((server, 53).into()));
+        assert_eq!(message.id, 0x1234);
+        assert_eq!(message.answers.len(), 1);
+        let stats = processor.traffic_stats();
+        assert_eq!(stats.dns_queries, 1);
+        assert_eq!(stats.packets_received, 2);
+        assert_eq!(stats.bytes_received, (first.len() + last.len()) as u64);
+        assert_eq!(processor.stats().snapshot().parse_errors, 0);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -535,7 +593,7 @@ mod tests {
             (address, true)
         );
         processor.process_packet(&[0x45]).unwrap();
-        assert_eq!(processor.traffic_stats().packets_received, 1);
+        assert_eq!(processor.traffic_stats().packets_received, 2);
         processor.stop();
         assert!(processor.cleanup.lock().is_none());
         processor.stop();

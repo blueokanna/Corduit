@@ -7,6 +7,20 @@ use std::time::{Duration, Instant};
 const WARMUP: usize = 32;
 const SAMPLES: usize = 256;
 
+struct RequestTrace {
+    index: usize,
+    total: Duration,
+    phases: [Duration; 5],
+    echo_start: Instant,
+    echo_end: Instant,
+}
+
+struct TargetTrace {
+    ready: Instant,
+    received: Instant,
+    sending: Instant,
+}
+
 pub(crate) fn config(port: u16, policy: &str) -> corduit::engine::Config {
     // matches = (dst_family == 4) & (dst_addr[0] == 0x7f000001).
     const MODULE: &str = concat!(
@@ -44,24 +58,32 @@ fn check_rejection(proxy: SocketAddr) {
 
 // Keep the phases of a single request together. Independently sorted stage
 // percentiles would describe different connections and could hide a stall.
-fn trace_request(proxy: SocketAddr, port: u16, id: u8) -> (Duration, [Duration; 5]) {
+fn trace_request(proxy: SocketAddr, port: u16, index: usize) -> RequestTrace {
     let start = Instant::now();
-    let mut last = start;
-    let mut phases = [Duration::ZERO; 5];
-    let mut slots = phases.iter_mut();
-    let mut mark = || {
-        let now = Instant::now();
-        *slots.next().unwrap() = now - last;
-        last = now;
-    };
+    let mut marks = [start; 3];
+    let mut slots = marks.iter_mut();
+    let mut mark = || *slots.next().unwrap() = Instant::now();
     let mut stream = connect_observed(proxy, Ipv4Addr::LOCALHOST, port, &mut mark)
         .expect("allowed address rejected");
     mark();
-    checkpoint(&mut stream, id);
-    mark();
+    let [tcp, greeting, echo_start] = marks;
+    checkpoint(&mut stream, index as u8);
+    let echo_end = Instant::now();
     drop(stream);
-    mark();
-    (last - start, phases)
+    let closed = Instant::now();
+    RequestTrace {
+        index,
+        total: closed - start,
+        phases: [
+            tcp - start,
+            greeting - tcp,
+            echo_start - greeting,
+            echo_end - echo_start,
+            closed - echo_end,
+        ],
+        echo_start,
+        echo_end,
+    }
 }
 
 pub(crate) fn run(trace: bool) {
@@ -75,14 +97,29 @@ pub(crate) fn run(trace: bool) {
     let port = listener.local_addr().unwrap().port();
     let echo = std::thread::spawn(move || {
         use std::io::Write;
+        let mut traces = Vec::with_capacity(if trace { SAMPLES } else { 0 });
         for i in 0..WARMUP + SAMPLES {
             let (mut stream, _) = listener.accept().unwrap();
             configure(&stream);
             let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
-            assert_eq!(byte, [i as u8]);
+            if trace && i >= WARMUP {
+                let ready = Instant::now();
+                stream.read_exact(&mut byte).unwrap();
+                let received = Instant::now();
+                assert_eq!(byte, [i as u8]);
+                let sending = Instant::now();
+                traces.push(TargetTrace {
+                    ready,
+                    received,
+                    sending,
+                });
+            } else {
+                stream.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, [i as u8]);
+            }
             stream.write_all(&byte).unwrap();
         }
+        traces
     });
     let request = |i: usize| {
         let mut stream =
@@ -97,7 +134,7 @@ pub(crate) fn run(trace: bool) {
     let before = sample(pid);
     if trace {
         for i in WARMUP..WARMUP + SAMPLES {
-            traces.push(trace_request(proxy, port, i as u8));
+            traces.push(trace_request(proxy, port, i));
         }
     } else {
         for (i, time) in times.iter_mut().enumerate() {
@@ -107,13 +144,13 @@ pub(crate) fn run(trace: bool) {
         }
     }
     let after = sample(pid);
-    echo.join().unwrap();
+    let target_traces = echo.join().unwrap();
     let rank = |p: usize| (SAMPLES * p).div_ceil(100) - 1;
     if trace {
-        traces.sort_by_key(|row| row.0);
-        for (time, (total, phases)) in times.iter_mut().zip(&traces) {
-            assert_eq!(*total, phases.iter().sum::<Duration>());
-            *time = *total;
+        traces.sort_by_key(|row| row.total);
+        for (time, row) in times.iter_mut().zip(&traces) {
+            assert_eq!(row.total, row.phases.iter().sum::<Duration>());
+            *time = row.total;
         }
     } else {
         times.sort_unstable();
@@ -126,13 +163,25 @@ pub(crate) fn run(trace: bool) {
     );
     if trace {
         for (label, index) in [("p99", rank(99)), ("max", SAMPLES - 1)] {
-            let (total, phases) = traces[index];
-            print!(" {label}_total_ns={}", total.as_nanos());
+            let row = &traces[index];
+            print!(" {label}_total_ns={}", row.total.as_nanos());
             for (phase, time) in ["tcp", "greeting", "connect", "echo", "close"]
                 .iter()
-                .zip(phases)
+                .zip(row.phases)
             {
                 print!(" {label}_{phase}_ns={}", time.as_nanos());
+            }
+            let target = &target_traces[row.index - WARMUP];
+            let ready = target.ready.clamp(row.echo_start, row.echo_end);
+            let received = target.received.clamp(ready, row.echo_end);
+            let sending = target.sending.clamp(received, row.echo_end);
+            for (phase, time) in [
+                ("target_ready", ready - row.echo_start),
+                ("to_target", received - ready),
+                ("target_service", sending - received),
+                ("from_target", row.echo_end - sending),
+            ] {
+                print!(" {label}_echo_{phase}_ns={}", time.as_nanos());
             }
         }
     }

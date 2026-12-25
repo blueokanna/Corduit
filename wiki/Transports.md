@@ -15,7 +15,7 @@ Manual selectors follow the user's choice. Automatic groups filter for UDP befor
 | SOCKS5 | Defaults to RFC 1928 UDP ASSOCIATE. Keep the TCP control connection open. The relay must use the control peer's address. Fragmented envelopes are discarded. A server that supports UoT can carry UDP through an authenticated SOCKS5 CONNECT. |
 | Shadowsocks 2017 and 2022 | Native UDP by default. A TCP plugin needs a compatible UDP-over-TCP (UoT) peer. See [2022 keys](#shadowsocks-2022) for the required format. |
 | ShadowsocksR | Native UDP with a fresh IV per datagram. `auth_aes128_md5` and `auth_aes128_sha1` authenticate datagrams. `origin` and `auth_sha1_v4` lack UDP authentication. TCP obfuscation does not protect UDP. |
-| Snell | Versions 3, 4 and 5 carry UDP records over TCP. The default version is 4. Version 3 rejects a nonempty `client-id`. Connection reuse is unavailable. |
+| Snell | Versions 3–6 carry UDP records over TCP. The default version is 4. v6 peers use the same `mode`, one of `default`, `unshaped` or `unsafe-raw`. `unsafe-raw` carries plaintext. Each TCP tunnel opens a separate connection. |
 | VMess | Plain UDP and PacketAddr use one chunk per datagram. Plain UDP rejects empty payloads because an empty chunk closes the stream. XUDP frames may span chunks or share a chunk. |
 | VLESS | Plain UDP uses two-byte lengths. Vision selects XUDP automatically and requires raw TCP with TLS 1.3 or REALITY. `xtls-rprx-vision` blocks UDP port 443. `xtls-rprx-vision-udp443` permits it. |
 | Trojan | A reusable TLS stream carries destination, length, CRLF and payload for each datagram. The reader retains partial frames across polls. |
@@ -26,9 +26,9 @@ Manual selectors follow the user's choice. Automatic groups filter for UDP befor
 | TUIC | Enable `tuic`. Use `version: 4` and `token`, or `version: 5` and `uuid` plus `password`. The credentials select the version when omitted. `udp-relay-mode` accepts `native` for datagrams or `quic` for streams. NewReno only, no 0-RTT. |
 | Hysteria | Enable `hysteria` for v1 TCP and UDP. Specify bandwidth in positive integer Mbps. FakeTCP and WeChat transports are unsupported. Both versions support multiple replies and fragment reassembly. |
 | Hysteria2 | Enable `hysteria2`. A connection becomes available to TCP and UDP only after the HTTP/3 authentication response returns status 233. UDP also requires QUIC DATAGRAM and `Hysteria-UDP: true` in the final response. |
-| ShadowTLS | TCP only. Enable `shadowtls` and use version 3. Set one of `sni`, `server-name` or `tls-host` to a list of up to 256 hostnames separated by commas or semicolons. Each name must omit the port. `alpn` accepts a comma-separated string. Certificate verification is on by default. |
+| ShadowTLS | TCP only. The `shadowtls` feature provides v1–v3, with v3 as the default. v2 and v3 require a `password`. Set `sni`, `server-name` or `tls-host` to up to 256 hostnames without ports, separated by commas or semicolons. `alpn` accepts a comma-separated string. Certificate verification is on by default. |
 | ShadowQUIC | Enable `quic`. Requires `username`, `password` and a DNS server name in `sni` or `server-name`. Uses JLS v3, QUIC v1, `h3` and 1-RTT. UDP uses RFC 9221 datagrams with up to 1,150 payload bytes. |
-| SSH | TCP `direct-tcpip` only. Pin an Ed25519 host key with `host-key` as an OpenSSH public key or `SHA256:` fingerprint. Supply `username` and either `password` or an inline, unencrypted OpenSSH Ed25519 `private-key`. Requires Curve25519, Ed25519 and AES-128-GCM. |
+| SSH | TCP uses `direct-tcpip`. With `ip-tunnel`, UDP uses an [OpenSSH point-to-point tunnel](#ssh-udp). Pin an Ed25519 host key with `host-key` as an OpenSSH public key or `SHA256:` fingerprint. Supply `username` and either `password` or an inline, unencrypted OpenSSH Ed25519 `private-key`. Requires Curve25519, Ed25519 and AES-128-GCM. |
 | OpenVPN | Enable `ip-tunnel`. IPv4 or dual-stack userspace TUN, key method 2, AES-GCM and `P_DATA_V2` over `proto: tcp` or `udp`. The client verifies the server certificate. Supply a username/password pair, `client-cert` and `client-key`, or both pairs. `ca-cert` replaces system roots. [Control channel settings](#openvpn-control-channel) |
 
 Set `udp-over-tcp: true` on SOCKS5, Shadowsocks or Naive nodes to enable UoT. The default wire version is 2. Set `udp-over-tcp-version: 1` for a peer that requires v1. Version 2 defaults to connected mode. For a domain destination from Snell, XUDP, Trojan or addressed UoT, Corduit selects unconnected v2 so each reply can carry its source. Version 1 always carries per-packet addresses. Packet loss on an ordered stream can delay later datagrams. `udp: false` disables UDP on nodes that expose that switch.
@@ -55,7 +55,9 @@ PacketAddr requires an IPv4 or IPv6 destination. For remote DNS resolution use p
 
 Enable `sstp` and supply `server`, `port`, `username` and `password`. Use `sni` for the certificate name when dialing by address. `ca-cert` adds trust anchors to the system roots. The client rejects `skip-cert-verify: true`. The HTTP handshake requires a final status of 200.
 
-`auth` defaults to `mschapv2`. Other supported values are `eap-mschapv2` and `pap`. The server must request the configured method. PAP transmits the password inside TLS and limits each credential to 255 bytes. The client uses IPCP for IPv4. `local-address` proposes an initial address and the server may suggest another one. IPv6CP and compression are unsupported. Set `mtu` between 576 and 4087 bytes, default 1400. The peer's receive limit can further reduce the transmit size.
+`auth` defaults to `mschapv2`. Other supported values are `eap-mschapv2` and `pap`. The server must request the configured method. PAP transmits the password inside TLS and limits each credential to 255 bytes. The client uses IPCP for IPv4. `local-address` proposes an initial address and the server may suggest another one. Set `mtu` between 576 and 4087 bytes, default 1400. The peer's receive limit can further reduce the transmit size.
+
+Set `ipv6-address: link-local` to enable IPv6CP and reach link-local IPv6 targets within the tunnel. Set `ipv6-address` to a static global or unique-local unicast address for routed IPv6. The server or network operator must route that address through the PPP link. IPv6CP negotiates the link-local interface identifier. Global address configuration uses the supplied address and requires an MTU and negotiated MRUs of at least 1280 bytes. SSTP requires IPCP and, when enabled, IPv6CP to complete before forwarding. The PPP control state machine also builds with `sstp-core` on `no_std` targets. [RFC 5072](https://www.rfc-editor.org/rfc/rfc5072.html)
 
 ## OpenVPN control channel
 
@@ -93,9 +95,9 @@ A `shadowsocks` (`ss`) listener accepts one `password` and one `cipher`. Choose 
 
 Native UDP uses four workers. Each worker queues up to 16 datagrams and tracks up to 128 client and destination pairs, with a 90-second idle timeout. The same client always uses the same worker. Within one engine, 2017 listeners using the same password share the last 32,768 accepted and generated salts across TCP, UDP and UoT. Both editions retain replay state across a reload that keeps the credentials. The state is local to the engine and ends when its last owner is removed or the process restarts.
 
-A `snell` listener accepts native TCP records with one `psk`. Set `version` to 3, 4 (default) or 5. In v4 and v5, setting `client-id` requires an exact match of up to 255 bytes. Version 3 requires an empty ID. Only the configured `user` supplies the `in-user` routing identity. The listener acknowledges CONNECT after the upstream connection succeeds. It rejects obfuscation and connection reuse options.
+A `snell` listener accepts native TCP records with one `psk`. Set `version` to 3 through 6, with 4 as the default. In v4–v6, setting `client-id` requires an exact match of up to 255 bytes. v6 also accepts `user-key` for that field. Version 3 requires an empty ID. The configured `user` supplies the `in-user` routing identity. The listener acknowledges CONNECT after the upstream connection succeeds.
 
-Each Snell UDP record carries one destination and is routed independently. The 16,383-byte record limit includes the address and framing. Replies require an IP address and port, leaving up to 16,376 payload bytes for IPv4 or 16,364 for IPv6. For domain targets, choose an outbound that reports the resolved IP. Corduit drops unencodable replies without performing a second DNS lookup. Set `udp: false` to refuse UDP associations. Snell listeners with the same PSK share a 32,768-salt replay window within one engine across reloads. Shadowsocks has a separate window.
+Each Snell UDP record carries one destination and is routed independently. The record limit includes the address and framing and is 16,383 bytes in v3–v5 or 65,535 bytes in v6. Replies require a source IP and port. For domain targets, choose an outbound that reports the resolved IP. Set `udp: false` to refuse UDP associations. Snell listeners with the same PSK share a 32,768-salt replay window within one engine across reloads.
 
 SOCKS5 and mixed listeners bind a UDP relay to each control session. A nonzero declared source port is enforced even with a wildcard IP. For an unknown port, the first valid datagram from the control peer fixes the endpoint. The queue retains at most 256 frames and 512 KiB of payload buffers per association. A full queue drops packets. Closing the control channel cancels delivery.
 
@@ -139,6 +141,12 @@ mesh-inbound:
 
 The supervisor waits for profile activation before joining. A successful engine start does not prove enrollment. Check the control map, peer identity, packet filter and local service. Both the authenticated peer and the active ACL must permit the flow. Each address family admits at most 128 sessions. Policy changes can close established flows. Fragmented IP traffic and IPv6 extension headers are excluded. Android device-wide capture still requires the host's VPN authorization.
 
+## SSH UDP
+
+Set `udp: true` and at least one of `udp-tunnel-ipv4` and `udp-tunnel-ipv6` to the client IP assigned by the SSH server administrator. Set `udp-tunnel-unit` for a preconfigured device. Omitting it requests server-side allocation. `udp-tunnel-mtu` defaults to 1400, with a maximum of 9000 and a minimum of 576 for IPv4 or 1280 when IPv6 is enabled. Match the server device MTU.
+
+The server must permit point-to-point forwarding with `PermitTunnel point-to-point`, bring the device up and route traffic to the assigned client addresses. On Linux, give the SSH user access to `/dev/net/tun` and the assigned TUN device. Enable forwarding and a return route for destinations beyond the SSH server. Corduit resolves UDP hostnames through its configured resolver and uses its user-space IP stack. The local host needs no TUN device. [OpenSSH tunnel extension](https://github.com/openssh/openssh-portable/blob/V_10_2_P1/PROTOCOL#L224-L280)
+
 ## Failover and ordered chains
 
 `fallback`, `url-test` and `smart` can retry a transient TCP dial failure before handing over the client stream. Up to five attempts share a five-second window for starting another attempt, including nested groups. Each handshake retains its own deadline. Cancellation, explicit denials and authentication errors end selection. Manual and affinity choices remain pinned. Once a relay owns the stream, application data is never replayed.
@@ -159,7 +167,7 @@ For datagrams, set `udp-over-tcp: true` on a SOCKS5 or plugin-free Shadowsocks e
 
 | Position | Supported transports |
 | --- | --- |
-| Any hop | SOCKS5, SOCKS4a, plain HTTP CONNECT, GOST Relay without TLS, Mieru, Snell v3–v5, ShadowsocksR and plugin-free Shadowsocks 2017 or 2022 |
+| Any hop | SOCKS5, SOCKS4a, plain HTTP CONNECT, GOST Relay without TLS, Mieru, Snell v3–v6, ShadowsocksR and plugin-free Shadowsocks 2017 or 2022 |
 | Entry only | HTTPS proxies, NaiveProxy, AnyTLS, GOST Relay over TLS, SSH, VMess, VLESS, Trojan, ShadowQUIC, TUIC, Hysteria v1/v2, WireGuard, OpenVPN, SSTP, IKEv2 and CONNECT-IP |
 
-SSH requires an ASCII host at hop two. IP tunnels require a compatible unicast address and nonzero port. OpenVPN accepts IPv4 or IPv6 and checks the negotiated address family before opening the inner TCP connection. SSTP accepts IPv4. Corduit rejects a hostname at either tunnel's second hop before opening the VPN, so the second hop never reaches the local DNS resolver.
+SSH requires an ASCII host at hop two. IP tunnels require a compatible unicast address and nonzero port. OpenVPN accepts IPv4 or IPv6 and checks the negotiated address family before opening the inner TCP connection. SSTP accepts IPv4 and IPv6 endpoints allowed by `ipv6-address`. Corduit rejects a hostname at either tunnel's second hop before opening the VPN, so the second hop never reaches the local DNS resolver.

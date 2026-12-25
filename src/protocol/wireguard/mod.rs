@@ -1,3 +1,4 @@
+pub mod amnezia;
 #[cfg(feature = "std")]
 mod cookie;
 mod crypto;

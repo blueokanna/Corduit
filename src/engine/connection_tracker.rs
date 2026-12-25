@@ -5,7 +5,7 @@ use crate::common::cancel::CancellationToken;
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // IDs stay unique across managers so a stale ID cannot close an unrelated flow.
 static CONNECTION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -158,34 +158,43 @@ pub struct ConnectionTracker {
 struct TrackerState {
     connections: DashMap<String, Arc<TrackedConnection>>,
     total_connections: AtomicU64,
-    total_upload: AtomicU64,
-    total_download: AtomicU64,
     direct_upload: AtomicU64,
     direct_download: AtomicU64,
     proxy_upload: AtomicU64,
     proxy_download: AtomicU64,
-    // Real-time traffic counters (reset periodically for speed calculation)
-    realtime_upload: AtomicU64,
-    realtime_download: AtomicU64,
-    last_speed_update: std::sync::RwLock<Instant>,
+    clock_start: Instant,
+    next_sample_ms: AtomicU64,
+    speed_sample: parking_lot::Mutex<SpeedSample>,
     upload_speed: AtomicU64,
     download_speed: AtomicU64,
 }
 
+const SPEED_SAMPLE_INTERVAL_MS: u64 = 500;
+const SPEED_SAMPLE_INTERVAL: Duration = Duration::from_millis(SPEED_SAMPLE_INTERVAL_MS);
+
+struct SpeedSample {
+    time: Instant,
+    upload: u64,
+    download: u64,
+}
+
 impl Default for TrackerState {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             connections: DashMap::new(),
             total_connections: AtomicU64::new(0),
-            total_upload: AtomicU64::new(0),
-            total_download: AtomicU64::new(0),
             direct_upload: AtomicU64::new(0),
             direct_download: AtomicU64::new(0),
             proxy_upload: AtomicU64::new(0),
             proxy_download: AtomicU64::new(0),
-            realtime_upload: AtomicU64::new(0),
-            realtime_download: AtomicU64::new(0),
-            last_speed_update: std::sync::RwLock::new(Instant::now()),
+            clock_start: now,
+            next_sample_ms: AtomicU64::new(SPEED_SAMPLE_INTERVAL_MS),
+            speed_sample: parking_lot::Mutex::new(SpeedSample {
+                time: now,
+                upload: 0,
+                download: 0,
+            }),
             upload_speed: AtomicU64::new(0),
             download_speed: AtomicU64::new(0),
         }
@@ -202,19 +211,11 @@ impl ConnectionTracker {
     /// Record bytes uploaded through a proxy on this tracker.
     pub fn add_global_upload(&self, bytes: u64) {
         self.state.proxy_upload.fetch_add(bytes, Ordering::Relaxed);
-        self.add_upload_total(bytes);
+        self.maybe_update_speed();
     }
 
     pub fn add_direct_upload(&self, bytes: u64) {
         self.state.direct_upload.fetch_add(bytes, Ordering::Relaxed);
-        self.add_upload_total(bytes);
-    }
-
-    fn add_upload_total(&self, bytes: u64) {
-        self.state.total_upload.fetch_add(bytes, Ordering::Relaxed);
-        self.state
-            .realtime_upload
-            .fetch_add(bytes, Ordering::Relaxed);
         self.maybe_update_speed();
     }
 
@@ -223,64 +224,69 @@ impl ConnectionTracker {
         self.state
             .proxy_download
             .fetch_add(bytes, Ordering::Relaxed);
-        self.add_download_total(bytes);
+        self.maybe_update_speed();
     }
 
     pub fn add_direct_download(&self, bytes: u64) {
         self.state
             .direct_download
             .fetch_add(bytes, Ordering::Relaxed);
-        self.add_download_total(bytes);
-    }
-
-    fn add_download_total(&self, bytes: u64) {
-        self.state
-            .total_download
-            .fetch_add(bytes, Ordering::Relaxed);
-        self.state
-            .realtime_download
-            .fetch_add(bytes, Ordering::Relaxed);
         self.maybe_update_speed();
     }
 
     /// Update speed calculation if enough time has passed
     fn maybe_update_speed(&self) {
-        if let Ok(mut last_update) = self.state.last_speed_update.try_write() {
-            let elapsed = last_update.elapsed();
-            if elapsed >= std::time::Duration::from_millis(500) {
-                let secs = elapsed.as_secs_f64();
-                if secs > 0.0 {
-                    let upload = self.state.realtime_upload.swap(0, Ordering::Relaxed);
-                    let download = self.state.realtime_download.swap(0, Ordering::Relaxed);
-                    self.state
-                        .upload_speed
-                        .store((upload as f64 / secs) as u64, Ordering::Relaxed);
-                    self.state
-                        .download_speed
-                        .store((download as f64 / secs) as u64, Ordering::Relaxed);
-                }
-                *last_update = Instant::now();
+        if self.state.clock_start.elapsed().as_millis()
+            < u128::from(self.state.next_sample_ms.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        if let Some(mut sample) = self.state.speed_sample.try_lock() {
+            let now = Instant::now();
+            if now.duration_since(sample.time) >= SPEED_SAMPLE_INTERVAL {
+                self.sample_speed(&mut sample, now);
             }
         }
     }
 
     /// Force update speed calculation (called periodically from FFI)
     pub fn update_speed(&self) {
-        if let Ok(mut last_update) = self.state.last_speed_update.write() {
-            let elapsed = last_update.elapsed();
-            let secs = elapsed.as_secs_f64();
-            if secs > 0.0 {
-                let upload = self.state.realtime_upload.swap(0, Ordering::Relaxed);
-                let download = self.state.realtime_download.swap(0, Ordering::Relaxed);
-                self.state
-                    .upload_speed
-                    .store((upload as f64 / secs) as u64, Ordering::Relaxed);
-                self.state
-                    .download_speed
-                    .store((download as f64 / secs) as u64, Ordering::Relaxed);
-            }
-            *last_update = Instant::now();
+        let mut sample = self.state.speed_sample.lock();
+        self.sample_speed(&mut sample, Instant::now());
+    }
+
+    fn sample_speed(&self, sample: &mut SpeedSample, now: Instant) {
+        let elapsed = now.duration_since(sample.time);
+        if elapsed.is_zero() {
+            return;
         }
+        // Read cumulative route counters. Transferring a byte only needs to
+        // increment one shared counter, and sampling never clears that total.
+        let upload = self.total_upload();
+        let download = self.total_download();
+        let seconds = elapsed.as_secs_f64();
+        self.state.upload_speed.store(
+            (upload.wrapping_sub(sample.upload) as f64 / seconds) as u64,
+            Ordering::Relaxed,
+        );
+        self.state.download_speed.store(
+            (download.wrapping_sub(sample.download) as f64 / seconds) as u64,
+            Ordering::Relaxed,
+        );
+        *sample = SpeedSample {
+            time: now,
+            upload,
+            download,
+        };
+        self.schedule_sample(now);
+    }
+
+    fn schedule_sample(&self, now: Instant) {
+        let elapsed = now.duration_since(self.state.clock_start).as_millis();
+        let next = u64::try_from(elapsed)
+            .unwrap_or(u64::MAX)
+            .saturating_add(SPEED_SAMPLE_INTERVAL_MS);
+        self.state.next_sample_ms.store(next, Ordering::Relaxed);
     }
 
     /// Get current upload speed in bytes/sec
@@ -334,12 +340,18 @@ impl ConnectionTracker {
 
     /// Get total upload bytes
     pub fn total_upload(&self) -> u64 {
-        self.state.total_upload.load(Ordering::Relaxed)
+        self.state
+            .direct_upload
+            .load(Ordering::Relaxed)
+            .wrapping_add(self.state.proxy_upload.load(Ordering::Relaxed))
     }
 
     /// Get total download bytes
     pub fn total_download(&self) -> u64 {
-        self.state.total_download.load(Ordering::Relaxed)
+        self.state
+            .direct_download
+            .load(Ordering::Relaxed)
+            .wrapping_add(self.state.proxy_download.load(Ordering::Relaxed))
     }
 
     /// Payload bytes at the actual leaf outbound, including closed flows.
@@ -383,21 +395,21 @@ impl ConnectionTracker {
     pub fn reset(&self) {
         self.close_all();
         self.state.connections.clear();
+        let mut sample = self.state.speed_sample.lock();
         self.state.total_connections.store(0, Ordering::Relaxed);
-        self.state.total_upload.store(0, Ordering::Relaxed);
-        self.state.total_download.store(0, Ordering::Relaxed);
         self.state.direct_upload.store(0, Ordering::Relaxed);
         self.state.direct_download.store(0, Ordering::Relaxed);
         self.state.proxy_upload.store(0, Ordering::Relaxed);
         self.state.proxy_download.store(0, Ordering::Relaxed);
-        self.state.realtime_upload.store(0, Ordering::Relaxed);
-        self.state.realtime_download.store(0, Ordering::Relaxed);
         self.state.upload_speed.store(0, Ordering::Relaxed);
         self.state.download_speed.store(0, Ordering::Relaxed);
-
-        if let Ok(mut last_update) = self.state.last_speed_update.write() {
-            *last_update = Instant::now();
-        }
+        let now = Instant::now();
+        *sample = SpeedSample {
+            time: now,
+            upload: 0,
+            download: 0,
+        };
+        self.schedule_sample(now);
     }
 }
 
@@ -493,6 +505,36 @@ pub(super) fn assert_udp_counters<T: Eq + std::fmt::Debug>(expected: T, read: im
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_windows_use_both_route_counters_and_restart_after_reset() {
+        let tracker = ConnectionTracker::new();
+        let sample_one_second = |tracker: &ConnectionTracker, record: fn(&ConnectionTracker)| {
+            let mut sample = tracker.state.speed_sample.lock();
+            record(tracker);
+            let end = sample.time + Duration::from_secs(1);
+            tracker.sample_speed(&mut sample, end);
+        };
+        sample_one_second(&tracker, |tracker| {
+            tracker.add_direct_upload(32);
+            tracker.add_global_upload(64);
+            tracker.add_direct_download(128);
+            tracker.add_global_download(256);
+        });
+        assert_eq!(
+            (tracker.upload_speed(), tracker.download_speed()),
+            (96, 384)
+        );
+
+        sample_one_second(&tracker, |tracker| tracker.add_global_download(75));
+        assert_eq!((tracker.upload_speed(), tracker.download_speed()), (0, 75));
+        assert_eq!(tracker.route_totals(), (32, 128, 64, 331));
+
+        tracker.reset();
+        sample_one_second(&tracker, |tracker| tracker.add_direct_upload(8));
+        assert_eq!((tracker.upload_speed(), tracker.download_speed()), (8, 0));
+        assert_eq!(tracker.route_totals(), (8, 0, 0, 0));
+    }
 
     #[test]
     fn detached_rows_release_the_table_and_do_not_fall_back_to_the_singleton() {

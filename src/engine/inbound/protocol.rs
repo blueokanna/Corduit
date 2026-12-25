@@ -336,6 +336,7 @@ impl Server {
             Some(
                 wire::Framing::Trojan
                 | wire::Framing::Snell
+                | wire::Framing::SnellV6
                 | wire::Framing::Uot
                 | wire::Framing::PacketAddr
                 | wire::Framing::Xudp { .. },

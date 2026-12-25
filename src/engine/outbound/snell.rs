@@ -1,4 +1,4 @@
-//! Snell v3-v5 client, including TCP, UDP and optional HTTP or TLS obfuscation.
+//! Snell v3–v6 client for TCP and UDP.
 
 mod udp;
 
@@ -16,7 +16,7 @@ use crate::protocol::obfs::{HttpObfsStream, TlsObfsStream};
 use crate::protocol::salts::SaltHistory;
 use crate::protocol::snell::{
     COMMAND_CONNECT, COMMAND_CONNECT_V2, COMMAND_PING, COMMAND_UDP, MAX_PAYLOAD_LEN,
-    REQUEST_VERSION, SnellStream,
+    REQUEST_VERSION, SnellStream, V6Codec,
 };
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
@@ -29,6 +29,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct SnellOutbound {
     tag: String,
     settings: SnellConfig,
+    v6: Option<V6Codec>,
     salts: Arc<SaltHistory>,
     sessions: Option<UdpSessions<udp::Session>>,
 }
@@ -43,6 +44,9 @@ impl SnellOutbound {
 
         Ok(Self {
             tag: config.tag,
+            v6: settings
+                .v6_mode
+                .map(|mode| V6Codec::new(mode, settings.psk.as_bytes())),
             settings,
             salts: Arc::default(),
             sessions: udp.then(UdpSessions::new),
@@ -85,6 +89,14 @@ impl SnellOutbound {
                     .map_err(|e| Error::config(format!("Snell obfs: {e}")))?,
             ),
         };
+        if let Some(codec) = &self.v6 {
+            return Ok(SnellStream::new_v6(
+                inner,
+                self.settings.psk.as_bytes(),
+                self.salts.clone(),
+                codec.clone(),
+            ));
+        }
         Ok(SnellStream::new(
             inner,
             self.settings.psk.as_bytes(),
@@ -111,7 +123,7 @@ impl SnellOutbound {
         end: Instant,
     ) -> Result<BoxStream> {
         let mut stream = self.transport(transport, end)?;
-        stream.write_all(request)?;
+        stream.write_request(request)?;
         stream.flush()?;
         stream.expect_connect_reply()?;
         left(end)?;
@@ -156,7 +168,7 @@ impl OutboundProxy for SnellOutbound {
     fn connect(&self) -> Result<()> {
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut stream = self.transport(self.dial(CONNECT_TIMEOUT)?, deadline)?;
-        stream.write_all(&encode_request(
+        stream.write_request(&encode_request(
             COMMAND_PING,
             &self.settings.client_id,
             None,
@@ -218,6 +230,19 @@ impl OutboundProxy for SnellOutbound {
 #[test]
 #[ignore = "set CORDUIT_SING_BOX to the release pinned in scripts/check_sing_box.py"]
 fn sing_box_snell_tcp_and_udp() {
+    snell_interop(5, "", &[4, 5]);
+}
+
+#[test]
+#[ignore = "requires a sing-box release with Snell v6 such as 1.14.11"]
+fn sing_box_snell_v6_tcp_and_udp() {
+    for mode in ["default", "unshaped", "unsafe-raw"] {
+        snell_interop(6, &format!(r#", "mode":"{mode}""#), &[6]);
+    }
+}
+
+#[cfg(test)]
+fn snell_interop(server_version: u8, mode: &str, client_versions: &[u8]) {
     use super::{test_peer, uot::interop};
     use std::io::Read;
     use std::net::{TcpListener, UdpSocket};
@@ -231,7 +256,7 @@ fn sing_box_snell_tcp_and_udp() {
         .unwrap()
         .port();
     let inbound = format!(
-        r#""type":"snell","version":5,"psk":"loopback-test","listen":"127.0.0.1","listen_port":{port}"#
+        r#""type":"snell","version":{server_version},"psk":"loopback-test","listen":"127.0.0.1","listen_port":{port}{mode}"#
     );
     let target = tcp.local_addr().unwrap();
     let settings = test_peer::addressed_settings(
@@ -241,9 +266,9 @@ fn sing_box_snell_tcp_and_udp() {
         udp6.local_addr().unwrap().port(),
     );
     let (_peer, _dir) = test_peer::temporary(settings);
-    for version in [4, 5] {
-        eprintln!("Snell v{version} to sing-box v5 listener");
-        let config = nextjson::from_str(&format!(r#"{{"type":"snell","tag":"peer","version":{version},"psk":"loopback-test","server":"127.0.0.1","port":{port}}}"#)).unwrap();
+    for &version in client_versions {
+        eprintln!("Snell v{version} to sing-box v{server_version} listener {mode}");
+        let config = nextjson::from_str(&format!(r#"{{"type":"snell","tag":"peer","version":{version},"psk":"loopback-test","server":"127.0.0.1","port":{port}{mode}}}"#)).unwrap();
         let out = SnellOutbound::new(config).unwrap();
         let mut stream = out
             .dial_entry(
@@ -266,6 +291,7 @@ fn sing_box_snell_tcp_and_udp() {
                 Err(e) => panic!("Snell TCP origin failed: {e}"),
             }
         };
+        origin.set_nonblocking(false).unwrap();
         origin.set_read_timeout(Some(wait)).unwrap();
         let mut buf = [0; 4];
         origin.read_exact(&mut buf).unwrap();
@@ -273,6 +299,18 @@ fn sing_box_snell_tcp_and_udp() {
         origin.write_all(b"pong").unwrap();
         stream.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"pong");
+        if version == 6 {
+            let sent: Vec<_> = (0..33_013).map(|i| (i % 251) as u8).collect();
+            let mut received = vec![0; sent.len()];
+            stream.write_all(&sent).unwrap();
+            origin.read_exact(&mut received).unwrap();
+            assert_eq!(received, sent);
+            stream.finish_write().unwrap();
+            assert_eq!(origin.read(&mut [0]).unwrap(), 0);
+            origin.write_all(&sent).unwrap();
+            stream.read_exact(&mut received).unwrap();
+            assert_eq!(received, sent);
+        }
         for socket in [&udp, &udp6] {
             interop::check_associations(&out, socket);
             interop::check_remote_name(&out, socket);
@@ -392,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn versions_three_through_five_are_supported() {
+    fn versions_three_through_six_are_supported() {
         assert_eq!(build(&psk()).unwrap().version, 4, "default");
         assert_eq!(
             build(&[
@@ -414,9 +452,8 @@ mod tests {
                 nextjson::Value::Number(nextjson::Number::from(6)),
             ),
         ])
-        .unwrap_err()
-        .to_string();
-        assert!(six.contains("shaped"), "{six}");
+        .unwrap();
+        assert_eq!(six.v6_mode, Some(crate::protocol::snell_v6::Mode::Default));
 
         let three = build(&[
             ("psk", string("x")),

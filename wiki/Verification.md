@@ -70,11 +70,19 @@ VMess runs with plain UDP, PacketAddr and XUDP on IPv4 and IPv6. Plain UDP and X
 
 Domain tests cover AnyTLS with UoT v1/v2 and Snell v4/v5 clients. The Snell server uses sing-box's v5 listener. Only the peer maps `v4.test` and `v6.test` to loopback. It keeps the IP in replies with `udp_disable_domain_unmapping`. The test checks the IP, port, mapping and two responses to each submission. The AnyTLS test also retires an idle TLS session on a simulated network change.
 
+With `CORDUIT_SING_BOX` pointing at sing-box 1.14.11, run `cargo test --locked --all-features --lib sing_box_snell_v6 -- --ignored` for TCP and UDP interoperability in both directions in all three v6 modes. `reference_server_shadowtls_legacy` checks v1 with TLS 1.2 and v2 with TLS 1.2 and 1.3, including session tickets, a multi-record echo and a TCP half-close. [Snell tests](../src/engine/outbound/snell.rs) · [ShadowTLS test](../src/engine/outbound/shadowtls/legacy.rs)
+
+The AmneziaWG fixture pins the official Go device at `v3.1.20261221`. Build it with `go -C tests/fixtures/amneziawg build -trimpath -o ../../../target/amneziawg-peer.exe .`, set `CORDUIT_AMNEZIAWG_PEER` to that executable, and run `cargo test --locked --lib amneziawg_interop_with_official_device -- --ignored`. The two settings exercise fixed and ranged headers, PSK authentication, TCP and repeated UDP replies. [Fixture](../tests/fixtures/amneziawg/main.go) · [Test](../src/engine/outbound/ip_stack/wireguard_tests.rs)
+
+For embedded builds, `snell-core` provides the v6 shaping profile, `shadowtls-core` provides v2 record headers and handshake HMAC, and `wireguard-core` includes AmneziaWG datagram framing. The three features were checked together on `thumbv6m-none-eabi` with Rust 1.95.0 and default features disabled.
+
 The [Hysteria2 test](../src/engine/outbound/quic_interop.rs) changes the process-wide network generation while a UDP exchange is pending. It checks that late replies from the old mapping are discarded and that the next submission can receive replies. Run the peer tests serially. This test simulates the host notification and does not switch physical interfaces.
 
-Run `cargo test --locked --all-features --lib sstp` to exercise the PPP state machine and the [local TLS peer](../src/engine/outbound/sstp.rs). Tests cover cancellation, a 502 followed by PAP rejection on another address, invalid LCP and IPCP replies, unsupported compression, and an echo request arriving with the final IPCP acknowledgement.
+Run `cargo test --locked --all-features --lib sstp` to exercise the PPP state machine and the local TLS peer. Tests cover cancellation, endpoint failover, authentication refusal, IPCP, and IPv6CP identifier collisions and acknowledgements. The dual-stack test verifies SSTP binding before network negotiation, a coalesced echo request, IPv4 UDP, IPv6 UDP with both source scopes, and an IPv6 TCP exchange. [Tests](../src/engine/outbound/sstp.rs)
 
 For an independent SSTP check, configure an IPv4 UDP echo service and an HTTP endpoint reachable through PPP. Set `CORDUIT_SSTP_PORT` and `CORDUIT_SSTP_CA_CERT` (PEM file path). Supply `CORDUIT_SSTP_USER` and `CORDUIT_SSTP_PASS` through the test environment. Use `CORDUIT_SSTP_SERVER`, `CORDUIT_SSTP_SNI`, `CORDUIT_SSTP_UDP_TARGET` and `CORDUIT_SSTP_HTTP_URL` to override the endpoints below. Run once per authentication method with a matching server configuration.
+
+For IPv6, set `CORDUIT_SSTP_IPV6_ADDRESS` to the static address routed through the PPP link or `link-local`. Set `CORDUIT_SSTP_UDP_TARGET` and `CORDUIT_SSTP_HTTP_URL` to reachable IPv6 endpoints on that link. Use brackets around IPv6 literals in both values.
 
 ```sh
 CORDUIT_SSTP_AUTH=pap cargo test --locked --all-features --lib sstp_interop_with_external_server -- --ignored
@@ -123,7 +131,13 @@ Run `cargo test --locked --all-features --lib -- socks5_udp_across mesh_tests se
 
 The SSH test connects to `127.0.0.1` and pins the server's Ed25519 host key. Set `CORDUIT_SSH_TEST_PORT`, `CORDUIT_SSH_TEST_USER`, `CORDUIT_SSH_TEST_HOST_KEY` and exactly one of `CORDUIT_SSH_TEST_PASSWORD` or `CORDUIT_SSH_TEST_PRIVATE_KEY`. Permit `direct-tcpip` to the loopback origin and run `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::ssh::tests::sshd_loopback`. The origin waits for EOF before returning all 3,145,741 bytes. OpenSSH 10.2p1 passed both authentication methods in the Alpine guest. Linux CI runs the public key case in its own network namespace. [Test](../src/engine/outbound/ssh/tests.rs) · [Runner](../scripts/check_native_peers.sh)
 
+The Linux UDP case uses `PermitTunnel point-to-point` and a preconfigured `tun75`. OpenSSH 10.2p1 passed full-MTU IPv6 UDP, multiple replies in both address families, and transfers across SSH flow-control windows and a 256 KiB rekey limit. The test uses the same host pin and authentication settings as the TCP case. [Runner](../scripts/check_native_peers.sh)
+
 For Mieru v3, set `CORDUIT_MIERU_PORT`, `CORDUIT_MIERU_USER` and `CORDUIT_MIERU_PASSWORD` for a TCP listener on `127.0.0.1`. Set `allowLoopbackIP` for the test user and run `cargo test --locked --all-features --test transport_interop -- --ignored --exact mieru_v3_loopback`. The published `mita` v3.41.0 Linux amd64 binary passed in a guest with a loopback-only network. It carried TCP CONNECT, an HTTP CONNECT second hop, stable UDP mappings, two-client replies and one-shot UDP exchanges over its TCP transport. [Test](../tests/transport_interop.rs) · [Mieru release](https://github.com/enfein/mieru/releases/tag/v3.41.0)
+
+### Sudoku SOCKS5 bridge
+
+In a disposable Linux network namespace with loopback up, set `CORDUIT_SUDOKU` to the official v0.5.2-2 program and run `cargo test --locked --all-features --test transport_interop -- --ignored --exact sudoku_official_socks5_bridge`. The test starts the official client and server with ephemeral credentials and forces global proxy routing. It checks a 33,013-byte TCP transfer in both directions with half-close, IPv4 and IPv6 UDP, stable mappings, client isolation, multiple replies and upstream failure. [Test](../tests/transport_interop.rs) · [Sudoku release](https://github.com/SUDOKU-ASCII/sudoku/releases/tag/v0.5.2-2)
 
 ### OpenVPN control protection
 
@@ -266,9 +280,9 @@ The [runner](../scripts/fuzz_profiles.py) requires matching LLVM counter and PC 
 
 ## Compatibility and device acceptance
 
-Corduit supports Snell v3–v5, standard WireGuard and ShadowTLS v3. Concord advertises Snell v6, AmneziaWG options and ShadowTLS v1–v3. Corduit accepts `URL-REGEX` and `USER-AGENT` on visible HTTP requests. Named `SCRIPT` rules use `wasm-scripts` and require porting JavaScript predicates to Wasm. The SOCKS5 and Shadowsocks fixtures cover traffic forwarding. Check profile compatibility separately. [Concord v0.1.1+3 feature list](https://github.com/concord-net/concord/tree/v0.1.1%2B3) · [Corduit rules](Rules.md)
+Corduit supports Snell v3–v6, WireGuard with AmneziaWG 1.x and 2.x datagram settings, and ShadowTLS v1–v3. Corduit accepts `URL-REGEX` and `USER-AGENT` on visible HTTP requests. Named `SCRIPT` rules use `wasm-scripts` and require porting JavaScript predicates to Wasm. The SOCKS5 and Shadowsocks fixtures cover traffic forwarding. Check profile compatibility separately. [Concord v0.1.1+3 feature list](https://github.com/concord-net/concord/tree/v0.1.1%2B3) · [Corduit rules](Rules.md)
 
-Mieru uses TCP for the outer transport, SSH forwards TCP, and SSTP negotiates IPv4 through IPCP. General IP fragment reassembly remains open. Live `rule-set:` and `geosite:` selectors support both DNS upstream selection and Fake-IP exclusion. [Transports](Transports.md) · [DNS configuration](Configuration.md)
+Mieru uses TCP for the outer transport. SSH supports TCP forwarding and optional UDP over an OpenSSH point-to-point tunnel. SSTP supports IPCP and optional IPv6CP. SolidTCP reassembles inbound IPv4 and IPv6 at the TUN ingress, before transport validation and DNS interception. Each stack holds up to 64 reassembly keys for 60 seconds from their first fragment. Overlap discards the datagram and reserves its key until expiry. Live `rule-set:` and `geosite:` selectors support both DNS upstream selection and Fake-IP exclusion. [Reassembly](../src/netstack/solidtcp/fragment.rs) · [Transports](Transports.md) · [DNS configuration](Configuration.md)
 
 All five isolated tailnet cases passed on Windows. They check TCP half-close, UDP source identity, multiple replies and revocation of existing flows. Real enrollment and ACL checks need an authorized tailnet. In the Windows acceptance environment, Tailscale reported `NoState` and `adb devices -l` listed no attached device. Apple Packet Tunnel execution and per-app routing still need a signed build on eligible hardware. [Tailnet fixtures](../src/engine/outbound/tailscale/tests/mesh_tests.rs) · [Packet Tunnel](Apple-Packet-Tunnel.md)
 

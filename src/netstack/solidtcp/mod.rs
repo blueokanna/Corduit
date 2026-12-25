@@ -51,6 +51,8 @@ pub mod device;
 pub mod dns;
 pub mod error;
 #[cfg(feature = "std")]
+mod fragment;
+#[cfg(feature = "std")]
 pub mod nat;
 #[cfg(not(feature = "std"))]
 #[path = "nat_core.rs"]

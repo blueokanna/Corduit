@@ -2,6 +2,8 @@
 //! The driver is the sole reader of the outer UDP socket. The inner IP
 //! interface owns TCP state, checksums, peer selection and UDP demultiplexing.
 
+mod outer;
+
 use super::ip_stack::{self as stack, IpLink};
 
 use super::{OutboundProxy, TargetAddr, UdpReplySink};
@@ -11,16 +13,17 @@ use crate::common::socket::{resolve_host, udp_bind_for};
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
 use crate::engine::config::chain_options::compatible_peer;
-use crate::engine::config::vpn_options::wireguard::Options;
 #[cfg(test)]
 pub(super) use crate::engine::config::vpn_options::wireguard::decode_base64_key;
+use crate::engine::config::vpn_options::wireguard::{Amnezia, Options};
 use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
+use crate::protocol::wireguard::amnezia::Kind;
 use crate::protocol::wireguard::{
-    HandshakeFlight, MSG_TYPE_HANDSHAKE_RESP, MSG_TYPE_TRANSPORT, REKEY_TIMEOUT, WireGuardTunnel,
-    WireguardSession,
+    HandshakeFlight, REKEY_TIMEOUT, WireGuardTunnel, WireguardSession,
 };
 use courierust::courierust_net::outbound::generation;
+use outer::Outer;
 use parking_lot::Mutex;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -151,6 +154,7 @@ impl WireguardOutbound {
                     ));
                     let worker = link.clone();
                     let mtu = self.options.mtu;
+                    let amnezia = self.options.amnezia.clone();
                     std::thread::Builder::new()
                         .name("corduit-wireguard".into())
                         .spawn(move || {
@@ -161,7 +165,7 @@ impl WireguardOutbound {
                                 }
                             }
                             let guard = Guard(worker);
-                            if let Err(err) = guard.0.drive(socket, tunnel, mtu) {
+                            if let Err(err) = guard.0.drive(socket, tunnel, mtu, amnezia) {
                                 tracing::debug!(%err,"WireGuard driver stopped");
                             }
                         })?;
@@ -195,6 +199,7 @@ impl WireguardOutbound {
             self.options.preshared_key,
             peer,
         );
+        let mut outer = Outer::new(socket, self.options.amnezia.clone(), tunnel.public_key);
         let mut next = Instant::now();
         let mut flight = HandshakeFlight::default();
         let mut response = vec![0u8; 65536];
@@ -204,34 +209,39 @@ impl WireguardOutbound {
             }
             let left = remaining(deadline)?;
             if left < read_slice {
-                socket.set_read_timeout(Some(left))?;
+                outer.socket.set_read_timeout(Some(left))?;
             }
             if Instant::now() >= next {
-                socket.send(&flight.begin(&mut tunnel).map_err(protocol)?)?;
+                let packet = flight
+                    .begin(&mut tunnel, outer.initiation_type()?)
+                    .map_err(protocol)?;
+                outer.send_initiation(&packet, deadline)?;
                 next = Instant::now() + REKEY;
             }
-            match socket.recv(&mut response) {
-                Ok(64) => {
+            match outer.recv(&mut response) {
+                Ok(Some((Kind::Cookie, packet))) => {
                     if !cancel.is_cancelled()
                         && network == generation()
                         && Instant::now() < deadline
                         && let Some(retry) = flight
-                            .retry(&mut tunnel, &response[..64])
+                            .retry(&mut tunnel, packet, outer.initiation_type()?)
                             .map_err(protocol)?
                     {
-                        socket.send(&retry)?;
+                        outer.send_initiation(&retry, deadline)?;
                     }
                 }
-                Ok(92)
-                    if response[..4] == [MSG_TYPE_HANDSHAKE_RESP, 0, 0, 0]
-                        && tunnel.process_handshake_response(&response[..92]).is_ok() =>
+                Ok(Some((Kind::Response, packet)))
+                    if tunnel.process_handshake_response(packet).is_ok() =>
                 {
                     if cancel.is_cancelled() || network != generation() {
                         return Err(Error::network("WireGuard handshake cancelled"));
                     }
-                    socket.send(&tunnel.create_keepalive().map_err(protocol)?)?;
-                    socket.set_read_timeout(Some(POLL))?;
-                    return Ok((socket, tunnel));
+                    outer.send(
+                        Kind::Transport,
+                        &tunnel.create_keepalive().map_err(protocol)?,
+                    )?;
+                    outer.socket.set_read_timeout(Some(POLL))?;
+                    return Ok((outer.socket, tunnel));
                 }
                 Ok(_) => (),
                 Err(e) if transient(&e) => (),
@@ -277,7 +287,9 @@ impl Link {
         socket: UdpSocket,
         mut tunnel: WireGuardTunnel,
         mtu: usize,
+        amnezia: Option<Arc<Amnezia>>,
     ) -> Result<()> {
+        let mut outer = Outer::new(socket, amnezia, tunnel.public_key);
         // Receive complete outer datagrams. On Windows truncation is an I/O
         // error and must not tear down unrelated flows sharing this tunnel.
         let mut buf = vec![0u8; 65536];
@@ -321,7 +333,10 @@ impl Link {
             };
             let polled = Instant::now();
             if tunnel.needs_rekey() && Instant::now() >= next_handshake && self.active() {
-                socket.send(&flight.begin(&mut tunnel).map_err(protocol)?)?;
+                let packet = flight
+                    .begin(&mut tunnel, outer.initiation_type()?)
+                    .map_err(protocol)?;
+                outer.send_initiation(&packet, Instant::now() + REKEY)?;
                 next_handshake = Instant::now() + REKEY;
             }
             for packet in &mut packets {
@@ -332,7 +347,7 @@ impl Link {
                     return Err(Error::protocol("WireGuard IP packet exceeds MTU"));
                 }
                 tunnel.encrypt_packet_in_place(packet).map_err(protocol)?;
-                socket.send(packet)?;
+                outer.send(Kind::Transport, packet)?;
             }
             for reply in deliveries {
                 if !self.active() {
@@ -346,25 +361,22 @@ impl Link {
             if !self.active()
                 || !self
                     .wake
-                    .readable(&socket, delay.saturating_sub(polled.elapsed()))?
+                    .readable(&outer.socket, delay.saturating_sub(polled.elapsed()))?
             {
                 continue;
             }
             for index in 0..batch {
-                if !self.active() || (index != 0 && !queued(&socket)?) {
+                if !self.active() || (index != 0 && !queued(&outer.socket)?) {
                     break;
                 }
-                match socket.recv(&mut buf) {
-                    Ok(n)
-                        if (32..=mtu + 32).contains(&n)
-                            && buf[..4] == [MSG_TYPE_TRANSPORT, 0, 0, 0] =>
-                    {
-                        let decoded = match tunnel.decrypt_packet(&buf[..n]) {
+                match outer.recv(&mut buf) {
+                    Ok(Some((Kind::Transport, record))) if record.len() <= mtu + 32 => {
+                        let decoded = match tunnel.decrypt_packet(record) {
                             Err(crate::protocol::wireguard::WireGuardError::InvalidPacket) => {
                                 let Some(old) = &previous else {
                                     continue;
                                 };
-                                old.decrypt_packet(&buf[..n])
+                                old.decrypt_packet(record)
                             }
                             result => result,
                         };
@@ -375,26 +387,27 @@ impl Link {
                             incoming.push(packet);
                         }
                     }
-                    Ok(64) => {
-                        if let Some(retry) =
-                            flight.retry(&mut tunnel, &buf[..64]).map_err(protocol)?
+                    Ok(Some((Kind::Cookie, packet))) => {
+                        if let Some(retry) = flight
+                            .retry(&mut tunnel, packet, outer.initiation_type()?)
+                            .map_err(protocol)?
                             && self.active()
                         {
-                            socket.send(&retry)?;
+                            outer.send_initiation(&retry, Instant::now() + REKEY)?;
                         }
                     }
-                    Ok(92)
-                        if buf[..4] == [MSG_TYPE_HANDSHAKE_RESP, 0, 0, 0]
-                            && tunnel.handshake_state.is_some() =>
-                    {
+                    Ok(Some((Kind::Response, packet))) if tunnel.handshake_state.is_some() => {
                         let old = tunnel.session.clone();
-                        if tunnel.process_handshake_response(&buf[..92]).is_ok()
+                        if tunnel.process_handshake_response(packet).is_ok()
                             && self.active()
                             && let Some(current) = tunnel.session.as_ref()
                         {
                             previous = old;
                             *self.session.lock() = Arc::downgrade(current);
-                            socket.send(&tunnel.create_keepalive().map_err(protocol)?)?;
+                            outer.send(
+                                Kind::Transport,
+                                &tunnel.create_keepalive().map_err(protocol)?,
+                            )?;
                         }
                     }
                     Ok(_) => (),

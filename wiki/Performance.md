@@ -2,6 +2,83 @@
 
 下列测试分别测量规则集加载、MMDB 共享读取、MASQUE HTTP/3 数据报往返延迟、WireGuard UDP 往返延迟与 TCP 吞吐量、SOCKS5 直连转发、用户态 TCP/IP 协议栈和 TUN DNS 处理。比较结果时应使用相同的驱动、负载、计时区间与进程边界。
 
+## 八路 TCP 下载的计时口径
+
+八路下载在 16 个收发线程完成准备后，由同一个起点开始计时，以最后一路校验完毕为结束。每路校验 32 MiB，总计 256 MiB。启用 `--trace-stages` 可以查看各路完成时间。早期记录的八路吞吐包含启动收发线程的时间，跨批比较时请用同一驱动重跑两份代理。[基准源码](../benches/relay.rs) · [对照脚本](../scripts/compare-relay.ps1)
+
+### 与 `a853642` 的配对复测
+
+两个代理在同一台 Windows x64 主机上交替先后顺序，共用同步起跑的驱动。每个负载各完成八轮。表中差值是先按轮相减，再取中位数。[64 次原始测量和程序摘要](../benches/relay/windows-x64-2026-12-25-synchronized-relay-ab.txt)
+
+| 指标 | `a853642` | 本次构建 | 逐轮差值中位数 |
+| --- | ---: | ---: | ---: |
+| TCP 上传（MiB/s） | 1,300.25 | 1,159.10 | −100.40 |
+| TCP 单路下载（MiB/s） | 1,332.10 | 1,424.70 | −8.80 |
+| TCP 全双工（MiB/s） | 1,578.05 | 1,293.80 | −226.55 |
+| TCP 八路下载（MiB/s） | 5,637.20 | 6,456.75 | +1,548.50 |
+| TCP 代理 CPU（ms/GiB） | 668.40 | 712.80 | +18.80 |
+| UDP 吞吐（请求/秒） | 39,975.25 | 39,634.80 | −368.05 |
+| UDP 代理 CPU（ms/轮） | 125.00 | 148.50 | +8.50 |
+| 原生规则建连回显 P50（µs） | 416.45 | 408.30 | −5.50 |
+| 原生规则建连回显 P99（µs） | 666.50 | 668.60 | +2.10 |
+
+八路下载有六轮更快，吞吐中位数提高 14.54%，配对差范围为 −1,995.30 至 +3,582.90 MiB/s。全双工有六轮更慢，TCP 代理 CPU 有六轮更高。UDP 吞吐和脚本、原生规则的 P99 配对差均跨零。短时回环测量适用于这组负载和主机。
+
+### 当前构建的四内核对照
+
+沿用上述构建和驱动，在 Windows IPv4 回环完成四轮均衡对照。每款内核在各顺位出现一次，共校验 20 GiB 数据。表中为四轮中位数。[16 次测量、复测命令和程序摘要](../benches/relay/windows-x64-2026-12-25-four-tcp-retained.txt)
+
+| 指标 | Corduit | Concord 0.1.1+3 | mihomo 1.19.36 | sing-box 1.14.11 |
+| --- | ---: | ---: | ---: | ---: |
+| 上传（MiB/s） | 1,356.05 | 1,301.90 | 1,263.90 | 236.20 |
+| 单路下载（MiB/s） | 1,189.65 | 982.65 | 1,038.20 | 203.00 |
+| 全双工（MiB/s） | 1,516.60 | 1,233.00 | 1,772.20 | 356.35 |
+| 八路下载（MiB/s） | 7,260.20 | 6,151.20 | 6,012.90 | 2,451.85 |
+| 已建隧道 RTT P99（µs） | 103.20 | 98.75 | 104.60 | 119.75 |
+| 代理 CPU（ms/GiB） | 694.00 | 906.00 | 1,000.00 | 568.80 |
+| 128 条空闲隧道私有提交量（MiB） | 2.73 | 6.12 | 64.42 | 60.82 |
+
+Corduit 的单路和八路下载四轮均快于三个对端。八路下载对 Concord 的逐轮差值中位数为 +1,348.75 MiB/s，范围为 +827.30 至 +1,477.60 MiB/s。全双工四轮均慢于 mihomo，RTT P99 有三轮高于 Concord，代理 CPU 有三轮高于 sing-box。用 `python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-25-four-tcp-retained.txt --four-tcp --rounds 4` 核对顺位和负载并重算表格。
+
+### Windows 套接字交接候选
+
+在 Windows x64 的 IPv4 回环上，用 Rust 1.100.1 和默认特性构建 Corduit。此候选包含套接字模式设置、保活和 TUN 桥接查询的调整。四款代理共用同一驱动，每款在各顺位运行两次，共 32 次测量，校验 40 GiB。表中为八轮中位数。[原始测量和程序摘要](../benches/relay/windows-x64-2026-12-25-four-tcp-synchronized.txt)
+
+| 指标 | Corduit | Concord 0.1.1+3 | mihomo 1.19.36 | sing-box 1.14.11 |
+| --- | ---: | ---: | ---: | ---: |
+| 上传（MiB/s） | 738.30 | 1,557.35 | 1,248.75 | 275.10 |
+| 单路下载（MiB/s） | 629.25 | 844.45 | 943.20 | 231.90 |
+| 全双工（MiB/s） | 1,529.55 | 1,521.20 | 1,687.20 | 251.40 |
+| 八路下载（MiB/s） | 5,965.70 | 6,566.60 | 6,263.90 | 3,345.80 |
+| 已建隧道 RTT P99（µs） | 112.75 | 108.10 | 110.65 | 120.65 |
+| 代理 CPU（ms/GiB） | 581.20 | 775.20 | 881.20 | 525.20 |
+| 128 条空闲隧道私有提交量（MiB） | 2.71 | 6.09 | 64.21 | 60.74 |
+
+Corduit 的八路下载与 Concord、mihomo 各胜四轮。相比 Concord，吞吐中位数低 9.15%，逐轮差值中位数为 −238.15 MiB/s，范围为 −5,539.80 至 +1,498.20 MiB/s。单路上传八轮均慢于 Concord。代理 CPU 八轮均低于 Concord 和 mihomo，四轮低于 sing-box。空闲私有提交量八轮均为四款中最低。这组结果涵盖回环 SOCKS5 DIRECT。[校验脚本](../scripts/summarize_relay.py)
+
+与 `a853642` 另做八轮配对时，候选的单路下载中位数从 892.90 降至 583.15 MiB/s，UDP 代理 CPU 从 133 升至 164 ms/轮。同期 TCP 代理 CPU 从 618.80 降至 538.00 ms/GiB。这组对照同时覆盖多处改动，无法把差异归因于某个套接字选项。套接字交接和桥接查询调整已撤回。[配对记录](../benches/relay/windows-x64-2026-12-25-tcp-handoff-ab.jsonl)
+
+单独运行的八轮原生规则诊断里，基线最慢的两条请求分别耗时 16.15 和 19.79 ms，其中回显阶段占 15.64 和 19.44 ms。该阶段从 CONNECT 应答后开始，覆盖到目标服务和客户端之间的单字节往返。这两次尖峰出现在代理完成建连应答之后。[分段记录](../benches/relay/windows-x64-2026-12-25-native-connection-stages.jsonl)
+
+### CONNECT 回显分段复测
+
+新版 `--trace-stages` 记录每轮端到端 P99 和最大值对应的同一条请求。回显阶段细分为目标套接字准备、目标读取首字节、目标应用处理和响应返回。目标套接字在 CONNECT 应答前准备完毕时，准备耗时记为零。目标与客户端在同一驱动进程内计时，`-Record` 单独采集正式延迟结果。[驱动源码](../benches/relay/rules.rs)
+
+在 Windows x64 上，改动前的工作树和协议更新构建共用同一驱动，按轮交替先后顺序。两份代理各校验 2,048 次计时回显。记录中五条超过 15 ms 的连接，其目标套接字在 CONNECT 应答前均已准备好。从应答完成到目标读到单字节请求耗时 14.65 至 25.03 ms，目标开始写回复到客户端收到数据耗时 75.10 至 113.20 µs。前一段包含客户端发送、代理转发和目标线程调度。带分段计时的 P99 中位数分别为 888.20 和 912.20 µs。[原始记录](../benches/relay/windows-x64-2026-12-25-native-echo-breakdown.jsonl)
+
+另一次八轮配对测试评估了 TCP worker 内缓冲区复用。全双工中位数从 1,449.40 降至 1,181.90 MiB/s，八路下载从 4,580.15 降至 2,654.30 MiB/s，TCP 代理 CPU 从 543.60 升至 568.80 ms/GiB。该候选已撤回。[配对记录](../benches/relay/windows-x64-2026-12-25-tcp-buffer-reuse-ab.jsonl)
+
+将 SOCKS5 成功应答移交给 DIRECT worker 的候选，原生规则端到端 P99 八轮均升高，中位数从 809.20 µs 变为 16.12 ms。同期全双工中位数从 1,066.85 升至 1,252.30 MiB/s，代理 CPU 从 618.80 升至 668.80 ms/GiB。独立分段复测在该候选中观察到最高 25.48 ms 的 CONNECT 应答等待，对应的回显仅占 225.50 µs。这一调度改动已撤回。[配对记录](../benches/relay/windows-x64-2026-12-25-worker-connect-reply-ab.jsonl) · [分段记录](../benches/relay/windows-x64-2026-12-25-worker-connect-reply-trace.jsonl)
+
+首次回显分段复测中的协议更新构建另做四轮 Windows IPv4 回环对照。Corduit、Concord 0.1.1+3、mihomo 1.19.36、sing-box 1.14.11 共校验 20 GiB TCP 数据，每款内核在四种顺位各运行一次。[原始记录与程序摘要](../benches/relay/windows-x64-2026-12-25-four-tcp-echo-diagnostic-build.txt)
+
+| 四轮中位数 | Corduit | Concord | mihomo | sing-box |
+| --- | ---: | ---: | ---: | ---: |
+| 全双工（MiB/s） | 1,349.50 | 1,417.60 | 1,632.65 | 227.50 |
+| 八路下载（MiB/s） | 4,933.20 | 6,379.05 | 6,117.10 | 3,104.90 |
+| TCP 代理 CPU（ms/GiB） | 625.20 | 812.40 | 844.00 | 550.00 |
+| 128 条空闲隧道私有提交量（MiB） | 2.70 | 6.02 | 65.69 | 60.83 |
+
 ## 内联域名路由
 
 2026-12-25 在 Windows 11 x64 10.0.26300、Intel Core i7-11850H 上，用 Rust 1.100.1 和 Cargo 默认特性分别编译 `d720763` 与本轮审计后的代码。两份构建均运行 `cargo bench --locked --bench rule_provider -- --inline-domains` 对应的驱动，每组 8 个独立进程，按 `ABBAABBA` 顺序重复两次。合成规则交替使用精确域名与域名后缀，每次都验证第一条命中规则和 `DIRECT` 出站。[基准源码](../benches/rule_provider.rs)
@@ -304,6 +381,47 @@ python scripts/summarize_relay.py target\policies.txt --require-routes
 ```sh
 cargo test --release --locked --all-features --lib -- reference_server_masque_http3_datagrams measure_masque_http3_datagrams --ignored --nocapture --test-threads=1
 ```
+
+## V2Ray SOCKS5 DIRECT 回环对照
+
+Windows 11 x64 IPv4 回环上，Corduit 与官方 V2Ray v5.53.0 的 SOCKS5/Freedom 出站分别进行四轮 TCP 和四轮 UDP 配对测量。每轮交替先启动的代理，复用同一个驱动校验流量，并按代理进程统计 CPU 和内存。每次 TCP 测量校验 1.25 GiB。每次 UDP 测量由 8 个客户端向两个目标发送 4,096 次请求，共校验 8,192 次回包。[程序摘要与逐轮记录](../benches/relay/windows-x64-2026-12-25-v2ray-paired.txt) · [V2Ray 发行版](https://github.com/v2fly/v2ray-core/releases/tag/v5.53.0)
+
+| 指标 | Corduit 中位数 | V2Ray 中位数 | 逐轮配对差范围（Corduit 减 V2Ray） |
+| --- | ---: | ---: | ---: |
+| TCP 上传（MiB/s） | 976.05 | 202.05 | +469.10 至 +1,065.40 |
+| TCP 下载（MiB/s） | 953.60 | 196.25 | +428.30 至 +948.90 |
+| TCP 全双工（MiB/s） | 1,041.40 | 491.90 | +504.60 至 +850.50 |
+| TCP 八路下载（MiB/s） | 6,783.45 | 3,514.20 | +2,361.00 至 +3,748.70 |
+| 已建立 TCP 的回显 RTT P99（µs） | 131.25 | 177.25 | −73.10 至 +11.90 |
+| TCP 代理 CPU（ms/GiB） | 737.20 | 1,337.20 | −675.20 至 −424.80 |
+| TCP 128 条空闲连接的私有提交量（MiB） | 2.75 | 69.55 | −67.23 至 −66.52 |
+| UDP 请求（次/秒） | 30,271.55 | 24,369.95 | +5,582.70 至 +7,802.60 |
+| UDP 批次 P99（µs） | 380.40 | 482.85 | −246.30 至 −84.50 |
+| UDP 代理 CPU（ms/轮） | 180.00 | 398.50 | −328.00 至 −62.00 |
+
+另做八轮原生路由规则的 CONNECT 对照。每次预热 32 条连接，再校验 256 次建连及单字节回显，以及一次对 `127.0.0.2` 的拒绝。端到端 P50 中位数为 414.20 和 473.80 µs，P99 中位数为 580.85 和 676.25 µs，代理 CPU 为每轮 78.00 和 140.50 ms，数值依次为 Corduit 与 V2Ray。P99 的逐轮配对差为 −385.10 至 +5.10 µs。另四轮带分段计时的最大样本均低于 2 ms。这次测量没有重现之前高于 15 ms 的回显尖峰。[CONNECT 正式与分段记录](../benches/relay/windows-x64-2026-12-25-v2ray-paired.txt)
+
+复测时把 Windows x64 发行包放入 `-Assets` 指定的目录，使用 `-V2RayVersion 5.53.0 -Rounds 4`，再追加 `-Socks5Udp` 重跑 UDP。使用 `-RouteRules -Rounds 8` 采集 CONNECT 样本，另加 `-TraceStages` 可诊断各阶段。脚本核验 ZIP 的 SHA-256 和代理监听地址。[对照脚本](../scripts/compare-relay.ps1)
+
+### 五内核 TCP 对照
+
+同一 Windows x64 主机和驱动运行 Corduit、Concord 0.1.1+3、mihomo 1.19.36、sing-box 1.14.11 与 V2Ray 5.53.0。十轮合计校验 62.5 GiB。各内核在每个顺位出现两次，每种相邻顺序也出现两次。下表为十轮中位数。[复测命令、程序摘要与逐轮数据](../benches/relay/windows-x64-2026-12-25-five-tcp.txt)
+
+| 指标 | Corduit | Concord | mihomo | sing-box | V2Ray |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 上传（MiB/s） | 1,355.95 | 1,484.35 | 1,385.00 | 169.10 | 241.05 |
+| 下载（MiB/s） | 1,105.85 | 923.40 | 889.05 | 137.95 | 248.45 |
+| 全双工（MiB/s） | 1,252.50 | 1,535.90 | 1,781.00 | 175.60 | 461.35 |
+| 八路下载（MiB/s） | 4,066.05 | 6,205.35 | 6,045.55 | 2,760.45 | 3,965.75 |
+| 已建立 TCP 的回显 RTT P99（µs） | 92.95 | 104.70 | 107.55 | 107.70 | 112.15 |
+| 代理 CPU（ms/GiB） | 587.60 | 787.20 | 887.20 | 506.40 | 1,168.80 |
+| 128 条空闲连接的私有提交量（MiB） | 2.72 | 6.11 | 64.60 | 60.66 | 69.01 |
+
+Corduit 的 P99 中位数最低，十轮均低于 V2Ray。mihomo 的全双工吞吐中位数最高，sing-box 的 CPU 时间中位数最低。用 `-AllTcpPeers -V2RayVersion 5.53.0` 运行五内核对照，再用 `python scripts/summarize_relay.py <log> --five-tcp` 核对轮次顺序和工作负载。[对照脚本](../scripts/compare-relay.ps1) · [汇总工具](../scripts/summarize_relay.py)
+
+## Surge 同机对照
+
+在已激活 Surge 的 macOS 主机上使用同一架构的 Corduit Release 构建和 `relay` 驱动。Surge 配置 `socks5-listen = 127.0.0.1:6153`，等价直连规则使用 `FINAL,DIRECT`。TCP 和 UDP 分别运行驱动默认负载和 `--socks5-udp`，Corduit 使用驱动启动的代理。测量 Surge 时，设置 `CORDUIT_BENCH_PROXY=127.0.0.1:6153`，将 `CORDUIT_BENCH_PID` 指向该监听器的实际代理进程。CONNECT 对照用 `--route-rules`，两端均仅允许 `127.0.0.1/32` 并拒绝其他目标。Corduit 可用驱动的 `--serve <port> native` 启动相同规则。记录 macOS、Surge 及 Corduit 版本和逐轮顺序，TCP 与 UDP 均记录代理进程 CPU 用量。[驱动](../benches/relay.rs) · [Surge SOCKS5 与 UDP ASSOCIATE](https://manual.nssurge.com/policies/udp.html)
 
 ## WireGuard UDP 加密回环
 

@@ -1,4 +1,4 @@
-//! ShadowTLS v3 outbound.
+//! ShadowTLS outbound and Shadowsocks transport.
 //!
 //! ShadowTLS does not encrypt anything. It makes a proxy connection *look* like
 //! a TLS session to a real site, and it does that by having the client complete
@@ -44,20 +44,7 @@
 //! `src/server.rs`: `verified_extract_sni`, `copy_by_frame_with_modification` for
 //! what a frame's payload actually holds.
 //!
-//! # Deliberate refusals, each with its reason
-//!
-//! * **v1 and v2.** They sign the handshake with a different construction (a
-//!   hash of the whole stream, not a session-id MAC) and v2's framing differs.
-//!   `version: 2` is refused by name instead of being spoken with v3's rules.
-//! * **The decoy alert.** The reference sends a 31-byte fake alert record when a
-//!   teardown happens after a handshake that was not TLS 1.3, so a prober sees a
-//!   browser giving up. Our TLS client is 1.3-only, so a successful handshake
-//!   always announced 1.3 and that branch is unreachable; it is not written
-//!   rather than written and never run.
-//! * **A plain-HTTP latency probe.** ShadowTLS's peer is a plain-TLS
-//!   pass-through for the handshake and the *inner* proxy's protocol afterwards,
-//!   so a raw `GET /` has nothing to answer it. The probe reports that instead
-//!   of timing out.
+//! Versions 1 and 2 have separate handshakes and use the legacy transport module.
 //!
 //! # One deviation from the reference, stated
 //!
@@ -68,6 +55,8 @@
 //! record — readable only by its forked rustls, which unwraps that nesting. The
 //! bytes on the wire are identical either way; only the two lines that present
 //! them differ, and a conformant TLS stack needs the record, not the nesting.
+
+mod legacy;
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -83,8 +72,8 @@ use crate::crypto::hash::{Sha1, Sha256};
 use crate::crypto::mac::Hmac;
 use crate::crypto::util::ct_eq;
 use crate::engine::config::OutboundConfig;
-pub use crate::engine::config::shadowtls_options::ShadowTlsConfig;
 use crate::engine::config::shadowtls_options::ShadowTlsOptions;
+pub use crate::engine::config::shadowtls_options::{ShadowTlsConfig, ShadowTlsVersion};
 use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr};
@@ -233,7 +222,11 @@ impl ClientHelloHook for SessionIdSigner {
         }
 
         let mut session_id = [0u8; SESSION_ID_LEN];
-        fill_random(&mut session_id[..SESSION_ID_LEN - MAC_LEN]);
+        if !fill_random(&mut session_id[..SESSION_ID_LEN - MAC_LEN]) {
+            return Err(crate::protocol::tls13::Tls13Error::InvalidConfig(
+                "ShadowTLS session identifier entropy unavailable".into(),
+            ));
+        }
 
         let mut mac = Hmac::<Sha1>::new(&self.password);
         mac.update(&draft.raw[..offset]);
@@ -326,7 +319,8 @@ impl RecordReader {
 
             let mut chunk = [0u8; 16 * 1024];
             match self.sock.read(&mut chunk) {
-                Ok(0) => return Ok(None),
+                Ok(0) if self.pending.is_empty() => return Ok(None),
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                 Ok(n) => self.pending.extend_from_slice(&chunk[..n]),
                 // A read timeout is how the relay stays cancellable; the bytes
                 // of an unfinished record stay here for the next call.
@@ -414,7 +408,9 @@ impl HandshakeReader {
             None => return Ok(()),
         };
 
-        let payload = &record[FRAME_HEADER..];
+        let payload = record.get(FRAME_HEADER..).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidData, "short ShadowTLS handshake record")
+        })?;
         let stragglers = state
             .stragglers
             .as_mut()
@@ -693,6 +689,7 @@ impl core::fmt::Debug for ShadowTlsOutbound {
             .field("sni", &self.settings.sni)
             .field("fingerprint", &self.settings.fingerprint)
             .field("insecure", &self.settings.insecure)
+            .field("version", &self.settings.version)
             .field("password", &"<redacted>")
             .finish()
     }
@@ -726,7 +723,7 @@ impl ShadowTlsOutbound {
 
     /// Dial the server and run the camouflage handshake, leaving the socket in
     /// the frame phase.
-    fn open(&self, timeout: Duration) -> Result<ShadowTlsStream> {
+    fn open(&self, timeout: Duration) -> Result<BoxStream> {
         let sock = connect_host(&self.settings.server, self.settings.port, timeout)
             .map_err(|e| Error::network_io("Failed to connect to ShadowTLS server", e))?;
         sock.set_read_timeout(Some(timeout))
@@ -734,17 +731,34 @@ impl ShadowTlsOutbound {
         sock.set_write_timeout(Some(timeout))
             .map_err(|e| Error::network(format!("set write timeout: {e}")))?;
 
-        let mut pick = [0u8; 1];
-        fill_random(&mut pick);
-        let sni = self.settings.sni[usize::from(pick[0]) % self.settings.sni.len()].clone();
+        let sni = match self.settings.sni.as_slice() {
+            [name] => name,
+            names => {
+                let pick = getrandom::u32().map_err(|_| {
+                    Error::network("ShadowTLS handshake hostname entropy unavailable")
+                })?;
+                &names[pick as usize % names.len()]
+            }
+        };
 
-        handshake(
+        if self.settings.version == ShadowTlsVersion::V3 {
+            return Ok(Box::new(handshake(
+                sock,
+                self.password.clone(),
+                sni.clone(),
+                self.settings.alpn.clone(),
+                self.fingerprint.clone(),
+                self.settings.insecure,
+            )?));
+        }
+        legacy::open(
             sock,
-            self.password.clone(),
             sni,
-            self.settings.alpn.clone(),
-            self.fingerprint.clone(),
-            self.settings.insecure,
+            &self.settings.alpn,
+            !self.settings.insecure,
+            self.settings.version,
+            &self.password,
+            crate::common::roots::system_root_store().clone(),
         )
     }
 }
@@ -801,7 +815,7 @@ pub(crate) fn handshake(
     Ok(ShadowTlsStream::new(sock, writer, pending, state))
 }
 
-/// Open a ShadowTLS v3 session as a boxed stream, for the Shadowsocks
+/// Open a ShadowTLS session as a boxed stream, for the Shadowsocks
 /// `shadow-tls` plugin.
 ///
 /// The fingerprint is the browser default the plugin spelling has no field
@@ -812,6 +826,7 @@ pub(crate) fn open_client_stream(
     password: &str,
     sni: &str,
     timeout: Duration,
+    version: ShadowTlsVersion,
 ) -> Result<BoxStream> {
     let sock = connect_host(server, port, timeout)
         .map_err(|e| Error::network_io("Failed to connect to ShadowTLS server", e))?;
@@ -820,6 +835,17 @@ pub(crate) fn open_client_stream(
     sock.set_write_timeout(Some(timeout))
         .map_err(|e| Error::network(format!("set write timeout: {e}")))?;
 
+    if version != ShadowTlsVersion::V3 {
+        return legacy::open(
+            sock,
+            sni.trim(),
+            &[],
+            true,
+            version,
+            password.as_bytes(),
+            crate::common::roots::system_root_store().clone(),
+        );
+    }
     let fingerprint = Fingerprint::parse("chrome")
         .map_err(|e| Error::config(format!("ShadowTLS default fingerprint: {e}")))?;
     let stream = handshake(
@@ -890,7 +916,13 @@ impl OutboundProxy for ShadowTlsOutbound {
             "ShadowTLS: tunnelling to {target} via {}:{}",
             self.settings.server, self.settings.port
         );
-        relay_streams!(inbound, stream, connection)
+        let tracker = connection
+            .as_ref()
+            .map_or_else(crate::engine::connection_tracker::global_tracker, |conn| {
+                conn.tracker()
+            });
+        let cancel = crate::engine::connection_tracker::cancellation_for(connection.as_ref());
+        super::relay_bidirectional_with_connection(inbound, stream, tracker, connection, cancel)
     }
 }
 
@@ -1274,7 +1306,7 @@ mod tests {
 
     /// The config surface: what is required, what is refused, and why.
     #[test]
-    fn the_config_refuses_what_it_cannot_speak() {
+    fn validates_version_password_fingerprint_and_tls_options() {
         let build = |options: &[(&str, nextjson::Value)]| {
             let mut map = std::collections::HashMap::new();
             for (k, v) in options {
@@ -1302,16 +1334,27 @@ mod tests {
                 .to_string()
                 .contains("password")
         );
-        assert!(
+        assert_eq!(
             build(&[
                 ("password", string("x")),
                 ("sni", string("www.bing.com")),
                 ("version", string("2"))
             ])
-            .unwrap_err()
-            .to_string()
-            .contains("Version 3 only")
+            .unwrap()
+            .shadowtls_config()
+            .version,
+            ShadowTlsVersion::V2
         );
+        let sni = ("sni", string("example.org"));
+        assert_eq!(
+            build(&[sni.clone(), ("version", 1u64.into())])
+                .unwrap()
+                .shadowtls_config()
+                .version,
+            ShadowTlsVersion::V1
+        );
+        assert!(build(&[sni.clone(), ("version", 2u64.into())]).is_err());
+        assert!(build(&[sni, ("version", 4u64.into())]).is_err());
         assert!(
             build(&[
                 ("password", string("x")),
@@ -1335,6 +1378,8 @@ mod tests {
             assert!(build(&fields).is_err());
             fields.pop();
             fields[2].1 = nextjson::Value::from(2u64);
+            assert_eq!(build(&fields).unwrap().shadowtls_config().insecure, flag);
+            fields.push(("fingerprint", string("chrome")));
             assert!(build(&fields).is_err());
         }
 

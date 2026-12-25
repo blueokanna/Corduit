@@ -23,6 +23,7 @@ METRICS = {
 }
 ENGINES = ('corduit', 'concord')
 TCP_ENGINES = (*ENGINES, 'mihomo', 'sing-box')
+TCP_ENGINES_WITH_V2RAY = (*TCP_ENGINES, 'v2ray')
 ROTATION = (0, 1, 3, 2)
 CASES = [(engine, policy) for engine in ENGINES for policy in ('native', 'script')]
 UDP_ORDER = ('baseline corduit concord', 'corduit concord baseline', 'concord baseline corduit',
@@ -143,7 +144,33 @@ def parse_four_tcp(lines, rounds):
     """Read the four-engine output of compare-relay.ps1 in complete cycles."""
     if rounds <= 0 or rounds % 4:
         raise ValueError('four-way TCP comparisons require a multiple of four rounds')
-    series = {name: [] for name in TCP_ENGINES}
+    return parse_balanced_tcp(lines, rounds, TCP_ENGINES)
+
+
+def parse_five_tcp(lines, rounds):
+    """Read the five-engine output, including the reverse order block."""
+    if rounds <= 0 or rounds % 10:
+        raise ValueError('five-way TCP comparisons require a multiple of ten rounds')
+    headers = {
+        'corduit': r'Corduit server and shared client driver',
+        'concord': r'Concord v\S+',
+        'mihomo': r'mihomo v\S+',
+        'sing-box': r'sing-box v\S+',
+        'v2ray': r'V2Ray v\S+',
+    }
+    digests = set()
+    for engine, header in headers.items():
+        matches = [match[1].lower() for line in lines
+                   if (match := re.fullmatch(header + r' SHA-256: ([0-9a-fA-F]{64})', line))]
+        if len(matches) != 1 or matches[0] in digests:
+            raise ValueError(f'missing or repeated executable digest for {engine}')
+        digests.add(matches[0])
+    return parse_balanced_tcp(lines, rounds, TCP_ENGINES_WITH_V2RAY)
+
+
+def parse_balanced_tcp(lines, rounds, engines):
+    series = {name: [] for name in engines}
+    width = len(engines)
     count = 0
     for index, line in enumerate(lines, 1):
         # The archive includes the command and input file hashes. Some peers
@@ -152,27 +179,34 @@ def parse_four_tcp(lines, rounds):
             continue
         if line == '[INFO] started' or re.fullmatch(r'time="[^"]+" level=info msg="[^"]*"', line):
             continue
+        if width == 5 and not line.startswith('round='):
+            # The runner emits release digests and peer startup banners between trials.
+            continue
         fields = line.split()
         row = dict(field.split('=', 1) for field in fields)
-        round_index, position = divmod(count, 4)
-        engine = TCP_ENGINES[(round_index + ROTATION[position]) % 4]
+        round_index, position = divmod(count, width)
+        rotation = ROTATION
+        if width == 5:
+            rotation = (0, 1, 4, 2, 3) if round_index % 10 < 5 else (3, 2, 4, 1, 0)
+        engine = engines[(round_index + rotation[position]) % width]
         if (len(row) != len(fields) or row.pop('name', None) != engine
                 or row.pop('round', None) != str(round_index + 1)):
             raise ValueError(f'unexpected TCP engine or round at line {index}')
         series[engine].append(check_samples(row, 'tcp', index))
         count += 1
-    if count != 4 * rounds:
-        raise ValueError(f'expected {rounds} complete four-engine TCP rounds')
+    if count != width * rounds:
+        raise ValueError(f'expected {rounds} complete TCP rounds for {width} engines')
     return series
 
 
-def report_four_tcp(series):
-    print('| Metric | Corduit | Concord | mihomo | sing-box | Corduit wins vs Concord / mihomo / sing-box |')
-    print('|---|---:|---:|---:|---:|---:|')
+def report_tcp(series):
+    names = [dict(corduit='Corduit', concord='Concord', v2ray='V2Ray').get(name, name) for name in series]
+    print('| Metric | ' + ' | '.join(names) + ' | Corduit wins vs ' + ' / '.join(names[1:]) + ' |')
+    print('|---|' + '---:|' * (len(names) + 1))
     for key in METRICS['tcp']:
         scale = 2**20 if key.endswith(('_private', '_rss')) else 1
         label = key + ('_MiB' if scale > 1 else '')
-        values = [[trial[key] / scale for trial in series[name]] for name in TCP_ENGINES]
+        values = [[trial[key] / scale for trial in rows] for rows in series.values()]
         medians = ' | '.join(f'{median(column):,.2f}' for column in values)
         better = operator.gt if key.endswith('_MiB_s') else operator.lt
         wins = [sum(map(better, values[0], peer)) for peer in values[1:]]
@@ -222,13 +256,17 @@ if __name__ == '__main__':
                       help='verify three-way UDP rounds against a previous build and Concord')
     mode.add_argument('--four-tcp', action='store_true',
                       help='verify balanced TCP rounds against Concord, mihomo and sing-box')
+    mode.add_argument('--five-tcp', action='store_true',
+                      help='verify balanced TCP rounds including V2Ray')
     args = parser.parse_args()
     if args.rounds is None:
-        args.rounds = 12 if args.udp_baseline else 8
+        args.rounds = 12 if args.udp_baseline else (10 if args.five_tcp else 8)
     try:
         lines = args.log.read_text(encoding='utf-8-sig').splitlines()
-        if args.four_tcp:
-            report_four_tcp(parse_four_tcp(lines, args.rounds))
+        if args.five_tcp:
+            report_tcp(parse_five_tcp(lines, args.rounds))
+        elif args.four_tcp:
+            report_tcp(parse_four_tcp(lines, args.rounds))
         else:
             report(parse(lines, args.rounds, args.require_routes, args.udp_baseline), args.udp_baseline)
     except (OSError, ValueError, KeyError) as error:

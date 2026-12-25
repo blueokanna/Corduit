@@ -17,6 +17,7 @@ ip link set lo up
 # keep the fixture on the same file system as the installed configuration.
 work=$(mktemp -d /etc/openvpn/corduit-peers.XXXXXX)
 peer_pid=
+tunnel_device=
 stop_peer() {
     if [ -n "$peer_pid" ]; then
         kill "$peer_pid" 2>/dev/null || true
@@ -26,6 +27,9 @@ stop_peer() {
 }
 cleanup() {
     stop_peer
+    if [ -n "$tunnel_device" ]; then
+        ip tuntap del dev "$tunnel_device" mode tun 2>/dev/null || true
+    fi
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -67,7 +71,9 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
 AllowTcpForwarding local
+PermitTunnel point-to-point
 PermitTTY no
+RekeyLimit 256K
 EOF
 if [ "${CORDUIT_TEST_SSH_PAM:-no}" = yes ]; then
     printf 'UsePAM yes\n' >>sshd_config
@@ -80,6 +86,17 @@ CORDUIT_SSH_TEST_USER="$ssh_user" CORDUIT_SSH_TEST_PORT=32103 \
     CORDUIT_SSH_TEST_HOST_KEY="$(cat ssh-host.pub)" \
     CORDUIT_SSH_TEST_PRIVATE_KEY="$(cat ssh-client)" \
     run_case engine::outbound::ssh::tests::sshd_loopback || { cat sshd.log >&2; exit 1; }
+ip tuntap add dev tun75 mode tun user "$ssh_user"
+tunnel_device=tun75
+ip addr add 10.75.0.1 peer 10.75.0.2 dev tun75
+ip -6 addr add fd75::1/64 dev tun75 nodad
+ip link set tun75 mtu 1400 up
+CORDUIT_SSH_TEST_USER="$ssh_user" CORDUIT_SSH_TEST_PORT=32103 \
+    CORDUIT_SSH_TEST_HOST_KEY="$(cat ssh-host.pub)" \
+    CORDUIT_SSH_TEST_PRIVATE_KEY="$(cat ssh-client)" \
+    run_case engine::outbound::ssh::tests::sshd_udp_loopback || { cat sshd.log >&2; exit 1; }
+ip tuntap del dev tun75 mode tun
+tunnel_device=
 stop_peer
 
 openvpn --version >openvpn.version

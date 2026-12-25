@@ -1,7 +1,26 @@
-//! ShadowTLS v3 configuration and certificate verification policy.
+//! ShadowTLS configuration and certificate verification policy.
 use super::OutboundConfig;
 use crate::engine::error::{Error, Result};
 use crate::protocol::tls13::fingerprint::Fingerprint;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShadowTlsVersion {
+    V1,
+    V2,
+    #[default]
+    V3,
+}
+
+impl ShadowTlsVersion {
+    pub(in crate::engine) fn parse(version: &str) -> Result<Self> {
+        match version.trim() {
+            "1" => Ok(Self::V1),
+            "2" => Ok(Self::V2),
+            "3" => Ok(Self::V3),
+            _ => Err(Error::config("ShadowTLS version must be 1, 2 or 3")),
+        }
+    }
+}
 
 fn option_text<'a>(config: &'a OutboundConfig, keys: &[&str]) -> Result<Option<&'a str>> {
     let mut values = keys.iter().filter_map(|key| config.options.get(*key));
@@ -57,6 +76,7 @@ pub struct ShadowTlsConfig {
     pub fingerprint: String,
     pub alpn: Vec<String>,
     pub insecure: bool,
+    pub version: ShadowTlsVersion,
 }
 
 pub(in crate::engine) struct ShadowTlsOptions<'a> {
@@ -68,27 +88,30 @@ pub(in crate::engine) struct ShadowTlsOptions<'a> {
 impl<'a> ShadowTlsOptions<'a> {
     pub(in crate::engine) fn parse(config: &'a OutboundConfig) -> Result<Self> {
         let (server, port) = config.server_endpoint(&config.tag)?;
-
+        let version = match config.options.get("version") {
+            None => ShadowTlsVersion::default(),
+            Some(value) => match value.as_str() {
+                Some(version) => ShadowTlsVersion::parse(version)?,
+                None => match value.as_u64() {
+                    Some(1) => ShadowTlsVersion::V1,
+                    Some(2) => ShadowTlsVersion::V2,
+                    Some(3) => ShadowTlsVersion::V3,
+                    _ => return Err(Error::config("ShadowTLS version must be 1, 2 or 3")),
+                },
+            },
+        };
         let password = config
             .options
             .get("password")
             .and_then(nextjson::Value::as_str)
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| Error::config("ShadowTLS requires a `password`"))?;
-
-        if let Some(version) = config.options.get("version")
-            && version.as_u64() != Some(3)
-            && version.as_str().map(str::trim) != Some("3")
-        {
-            return Err(Error::config(
-                "Unsupported ShadowTLS version. Version 3 only.",
-            ));
+            .unwrap_or_default();
+        if version != ShadowTlsVersion::V1 && password.is_empty() {
+            return Err(Error::config("ShadowTLS v2 and v3 require a password"));
         }
         let names = option_text(config, &["sni", "server-name", "tls-host"])?
             .ok_or_else(|| Error::config("ShadowTLS requires an sni hostname"))?;
         let mut sni = Vec::new();
         for name in names.split([';', ',']).map(str::trim) {
-            // The runtime selects the handshake name with one random byte.
             if sni.len() > usize::from(u8::MAX) {
                 return Err(Error::config("ShadowTLS supports up to 256 sni names"));
             }
@@ -98,10 +121,20 @@ impl<'a> ShadowTlsOptions<'a> {
             );
         }
 
-        let fingerprint_name =
-            option_text(config, &["fingerprint", "client-fingerprint"])?.unwrap_or("chrome");
+        let default_fingerprint = if version == ShadowTlsVersion::V3 {
+            "chrome"
+        } else {
+            "off"
+        };
+        let fingerprint_name = option_text(config, &["fingerprint", "client-fingerprint"])?
+            .unwrap_or(default_fingerprint);
         let fingerprint = Fingerprint::parse(fingerprint_name)
             .map_err(|_| Error::config("Invalid ShadowTLS fingerprint"))?;
+        if version != ShadowTlsVersion::V3 && !matches!(fingerprint, Fingerprint::Off) {
+            return Err(Error::config(
+                "ShadowTLS v1 and v2 use the native TLS ClientHello (fingerprint: off)",
+            ));
+        }
 
         let mut alpn = Vec::new();
         if let Some(list) = option_text(config, &["alpn"])? {
@@ -126,6 +159,7 @@ impl<'a> ShadowTlsOptions<'a> {
                 fingerprint: fingerprint_name.to_owned(),
                 alpn,
                 insecure,
+                version,
             },
             password,
             fingerprint,

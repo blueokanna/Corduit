@@ -14,13 +14,17 @@ const POLL: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(90);
 
 fn packet(target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+    encode_packet(target, data, MAX_PAYLOAD_LEN)
+}
+
+fn encode_packet(target: &TargetAddr, data: &[u8], limit: usize) -> Result<Vec<u8>> {
     crate::engine::outbound::udp_sessions::validate(target, data.len())?;
     let header = match target {
         TargetAddr::Domain(host, _) => 4 + host.len(),
         TargetAddr::Ip(addr) if addr.ip().to_canonical().is_ipv4() => 9,
         TargetAddr::Ip(_) => 21,
     };
-    if data.len() > MAX_PAYLOAD_LEN - header {
+    if data.len() > limit - header {
         return Err(Error::protocol(
             "Snell UDP datagram too large for one record",
         ));
@@ -139,7 +143,8 @@ impl SnellOutbound {
         // emits a client hello and only the reader consumes the server hello.
         let mut reader = self.transport(tcp.try_clone()?, deadline)?;
         let mut writer = self.transport(tcp, deadline)?;
-        writer.write_all(&encode_request(
+        writer.use_datagram_records();
+        writer.write_request(&encode_request(
             COMMAND_UDP,
             &self.settings.client_id,
             None,
@@ -160,7 +165,7 @@ impl SnellOutbound {
             .sessions
             .as_ref()
             .ok_or_else(|| Error::config("Snell UDP disabled"))?;
-        let packet = packet(target, data)?;
+        let packet = self.encode_udp_packet(target, data)?;
         let session = sessions.get_or_open(sink, target, "corduit-snell-udp", |sink| {
             let (reader, writer) = self.udp_tunnel(TIMEOUT)?;
             writer.set_write_timeout(Some(TIMEOUT))?;
@@ -184,7 +189,7 @@ impl SnellOutbound {
         if self.sessions.is_none() {
             return Err(Error::config("Snell UDP disabled"));
         }
-        let packet = packet(target, data)?;
+        let packet = self.encode_udp_packet(target, data)?;
         let (mut reader, mut writer) = self.udp_tunnel(TIMEOUT)?;
         writer.write_all(&packet)?;
         if self.settings.version == 3 {
@@ -194,6 +199,14 @@ impl SnellOutbound {
             if let Some((_, data)) = next_packet(&mut reader, target)? {
                 return Ok(data.to_vec());
             }
+        }
+    }
+
+    fn encode_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+        if self.v6.is_some() {
+            encode_packet(target, data, crate::protocol::snell_v6::MAX_PAYLOAD)
+        } else {
+            packet(target, data)
         }
     }
 }

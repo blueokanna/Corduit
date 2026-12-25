@@ -62,6 +62,39 @@ fn mandatory_pin_and_exclusive_credentials() {
     assert!(SshOutbound::new(both).is_err());
 }
 
+#[cfg(feature = "ip-tunnel")]
+#[test]
+fn ssh_udp_profile_requires_provisioned_addresses_and_valid_mtu() {
+    use crate::engine::config::{Config, UdpDelivery};
+
+    let blob = key_blob(&Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap());
+    let host_key = pin(&blob);
+    let import = |options| {
+        Config::import_yaml(&format!(
+            "proxies: [{{name: tunnel, type: ssh, server: 127.0.0.1, port: 22, \
+             username: tester, password: test, host-key: '{host_key}', {options}}}]"
+        ))
+    };
+    let profile = import("udp: true, udp-tunnel-ipv4: 10.75.0.2, udp-tunnel-unit: 75").unwrap();
+    assert_eq!(
+        profile.config.endpoint_capabilities().next().unwrap().udp,
+        UdpDelivery::Association
+    );
+    assert!(
+        SshOutbound::new(profile.config.outbounds.into_iter().next().unwrap())
+            .unwrap()
+            .supports_udp()
+    );
+    for options in [
+        "udp: true",
+        "udp: false, udp-tunnel-ipv4: 10.75.0.2",
+        "udp: true, udp-tunnel-ipv4: 127.0.0.1",
+        "udp: true, udp-tunnel-ipv6: 'fd75::2', udp-tunnel-mtu: 1279",
+    ] {
+        assert!(import(options).is_err(), "{options}");
+    }
+}
+
 #[test]
 fn encrypted_packet_resumes_after_timeout_and_rejects_tampering() {
     let cipher = || Cipher::new(&[0x77; 16], &[0x15; 12]).unwrap();
@@ -141,11 +174,7 @@ fn stalled_identification_obeys_probe_deadline_and_cancellation() {
     }
 }
 
-/// Run against an existing loopback SSH server permitting local forwarding.
-/// Set CORDUIT_SSH_TEST_{PORT,USER,HOST_KEY} plus PASSWORD or PRIVATE_KEY.
-#[test]
-#[ignore = "requires an explicitly configured loopback SSH server"]
-fn sshd_loopback() {
+fn external_sshd_config() -> OutboundConfig {
     let env = |name: &str| std::env::var(format!("CORDUIT_SSH_TEST_{name}")).unwrap();
     let mut cfg = config(env("PORT").parse().unwrap(), &env("HOST_KEY"));
     cfg.options
@@ -157,7 +186,14 @@ fn sshd_loopback() {
                 .insert(key.into(), nextjson::Value::String(value));
         }
     }
-    let proxy = SshOutbound::new(cfg).unwrap();
+    cfg
+}
+
+/// Set CORDUIT_SSH_TEST_{PORT,USER,HOST_KEY} plus PASSWORD or PRIVATE_KEY.
+#[test]
+#[ignore = "requires an explicitly configured loopback SSH server"]
+fn sshd_loopback() {
+    let proxy = SshOutbound::new(external_sshd_config()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = TargetAddr::Ip(listener.local_addr().unwrap());
     let mut tunnel = proxy.dial_tcp(&CancellationToken::new(), &target).unwrap();
@@ -181,4 +217,58 @@ fn sshd_loopback() {
     assert_eq!(reply.len(), data.len());
     assert!(reply == data);
     worker.join().unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "ip-tunnel"))]
+#[test]
+#[ignore = "requires PermitTunnel and a provisioned loopback OpenSSH peer"]
+fn sshd_udp_loopback() {
+    use crate::engine::outbound::UdpReplySink;
+    use std::net::UdpSocket;
+
+    let mut cfg = external_sshd_config();
+    cfg.options.insert("udp".into(), true.into());
+    cfg.options
+        .insert("udp-tunnel-unit".into(), nextjson::Value::from(75u64));
+    cfg.options
+        .insert("udp-tunnel-ipv4".into(), "10.75.0.2".into());
+    cfg.options
+        .insert("udp-tunnel-ipv6".into(), "fd75::2".into());
+    let proxy = SshOutbound::new(cfg).unwrap();
+    assert!(proxy.supports_udp());
+    proxy.connect().unwrap();
+    for origin in ["10.75.0.1:0", "[fd75::1]:0"] {
+        let socket = UdpSocket::bind(origin).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let target = TargetAddr::Ip(socket.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let mut received = [0; 1500];
+            // More than one SSH window in each direction, with packet sizes
+            // checking that the two replies preserve datagram boundaries.
+            for _ in 0..553 {
+                let (n, source) = socket.recv_from(&mut received).unwrap();
+                socket.send_to(&received[..n], source).unwrap();
+                socket.send_to(b"second", source).unwrap();
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = UdpReplySink::new(move |address, bytes| {
+            let _ = tx.send((address.clone(), bytes.to_vec()));
+        });
+        for i in 0..553u16 {
+            let mut payload = vec![i as u8; 1352];
+            payload[..2].copy_from_slice(&i.to_be_bytes());
+            proxy.udp_submit(&target, &payload, &sink).unwrap();
+            let one = rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|error| panic!("{origin} packet {i}: {error}"));
+            let two = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(one, (target.clone(), payload));
+            assert_eq!(two, (target.clone(), b"second".to_vec()));
+        }
+        worker.join().unwrap();
+    }
+    proxy.disconnect().unwrap();
 }

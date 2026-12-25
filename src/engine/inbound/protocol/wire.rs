@@ -23,6 +23,7 @@ pub(super) enum Framing {
     LengthPrefixed,
     PacketAddr,
     Snell,
+    SnellV6,
     Uot,
     Xudp { id: u16, initial_data: bool },
 }
@@ -353,6 +354,7 @@ impl Framing {
             Self::LengthPrefixed => Decoder::LengthPrefixed(target),
             Self::PacketAddr => Decoder::PacketAddr,
             Self::Snell => Decoder::Snell(vec![0; crate::protocol::snell::MAX_PAYLOAD_LEN]),
+            Self::SnellV6 => Decoder::Snell(vec![0; crate::protocol::snell_v6::MAX_PAYLOAD]),
             Self::Uot => Decoder::Uot,
             Self::Xudp { id, initial_data } => Decoder::Xudp {
                 first: initial_data.then_some(id),
@@ -368,7 +370,9 @@ impl Framing {
         let len = u16::try_from(data.len()).ok()?;
         let mut frame = Vec::with_capacity(data.len() + 32);
         match self {
-            Self::Snell => return super::snell::reply(source, data, frame),
+            Self::Snell | Self::SnellV6 => {
+                return super::snell::reply(source, data, frame, matches!(self, Self::SnellV6));
+            }
             Self::Trojan => crate::protocol::address::AddressRef::from(source)
                 .write_to_vec(&mut frame)
                 .ok()?,

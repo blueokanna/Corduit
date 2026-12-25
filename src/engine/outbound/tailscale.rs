@@ -1188,7 +1188,7 @@ impl DataDriver {
                 chosen
             };
             peer.attempts = peer.attempts.wrapping_add(1);
-            let Ok(message) = peer.flight.begin(&mut peer.tunnel) else {
+            let Ok(message) = peer.flight.begin(&mut peer.tunnel, 1) else {
                 return;
             };
             peer.handshake_via_derp = peer.use_derp;
@@ -1613,7 +1613,7 @@ impl DataDriver {
         };
         let retry = self.peers.get_mut(&key).and_then(|peer| {
             peer.flight
-                .retry(&mut peer.tunnel, data)
+                .retry(&mut peer.tunnel, data, 1)
                 .ok()
                 .flatten()
                 .map(|retry| (retry, peer.handshake_via_derp, peer.handshake_target))

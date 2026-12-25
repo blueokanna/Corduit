@@ -355,6 +355,121 @@ fn mieru_v3_loopback() {
     proxy.disconnect().unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires CORDUIT_SUDOKU and a disposable Linux network namespace"]
+fn sudoku_official_socks5_bridge() {
+    let executable = std::fs::canonicalize(std::env::var_os("CORDUIT_SUDOKU").unwrap()).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let keys = Command::new(&executable).arg("-keygen").output().unwrap();
+    assert!(keys.status.success(), "Sudoku key generation failed");
+    let key_output = [keys.stdout, keys.stderr].concat();
+    let key_output = std::str::from_utf8(&key_output).unwrap();
+    let key = |label| {
+        let value = key_output
+            .lines()
+            .find_map(|line| line.split_once(label))
+            .map(|(_, key)| key.trim())
+            .expect("expected Sudoku key output");
+        assert!(!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        value
+    };
+    let public = key("Master Public Key:");
+    let private = key("Available Private Key:");
+    let (server_port, server_reservation) = reserve_tcp_udp();
+    let (client_port, client_reservation) = reserve_tcp_udp();
+    let launch = |file, config: String, port| {
+        std::fs::write(work.path().join(file), config).unwrap();
+        let mut peer = test_peer::Peer(
+            Command::new(&executable)
+                .args(["-c", file])
+                .current_dir(work.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + WAIT;
+        loop {
+            assert!(
+                peer.0.try_wait().unwrap().is_none(),
+                "Sudoku exited starting {file}"
+            );
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return peer;
+            }
+            assert!(Instant::now() < until, "Sudoku did not start {file}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let common = r#""transport":"tcp","aead":"chacha20-poly1305","ascii":"prefer_entropy",
+        "padding_min":5,"padding_max":15,"multiplex":"off",
+        "httpmask":{"disable":true}"#;
+    drop(server_reservation);
+    let server = launch(
+        "server.json",
+        format!(
+            r#"{{"mode":"server","local_port":{server_port},"key":"{public}",
+        "suspicious_action":"silent",{common}}}"#
+        ),
+        server_port,
+    );
+    drop(client_reservation);
+    let _client = launch(
+        "client.json",
+        format!(
+            r#"{{"mode":"client","local_port":{client_port},"key":"{private}",
+        "server_address":"127.0.0.1:{server_port}","rule_urls":["global"],{common}}}"#
+        ),
+        client_port,
+    );
+    let profile = Config::import_yaml(&format!(
+        "proxies: [{{name: sudoku, type: socks5, server: 127.0.0.1, port: {client_port}, udp: true}}]\n\
+         rules: ['MATCH,sudoku']"
+    )).unwrap();
+    let engine = Corduit::from_profile(profile).unwrap();
+    let proxy = engine
+        .proxy_manager()
+        .outbound_manager()
+        .get_proxy("sudoku")
+        .unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    check_tcp(&*proxy, &http, false);
+    let target = TargetAddr::Ip(http.local_addr().unwrap());
+    let cancel = corduit::common::CancellationToken::new();
+    let mut stream = proxy
+        .tcp_dialer()
+        .unwrap()
+        .dial_tcp(&cancel, &target)
+        .unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.set_write_timeout(Some(WAIT)).unwrap();
+    let (mut origin, _) = http.accept().unwrap();
+    origin.set_read_timeout(Some(WAIT)).unwrap();
+    origin.set_write_timeout(Some(WAIT)).unwrap();
+    let payload: Vec<_> = (0..33_013).map(|i| (i % 251) as u8).collect();
+    let mut received = vec![0; payload.len()];
+    stream.write_all(&payload).unwrap();
+    stream.finish_write().unwrap();
+    origin.read_exact(&mut received).unwrap();
+    assert!(received == payload);
+    assert_eq!(origin.read(&mut [0]).unwrap(), 0);
+    origin.write_all(&received).unwrap();
+    origin.shutdown(std::net::Shutdown::Write).unwrap();
+    received.clear();
+    stream.read_to_end(&mut received).unwrap();
+    assert!(received == payload);
+    for addr in ["127.0.0.1:0", "[::1]:0"] {
+        let udp = UdpSocket::bind(addr).unwrap();
+        check_udp(&*proxy, &udp, TargetAddr::Ip(udp.local_addr().unwrap()));
+        check_isolated_datagrams(&*proxy, udp);
+    }
+    drop(server);
+    assert!(probe_tcp(&*proxy, &http, false, Duration::from_secs(1)).is_err());
+    proxy.disconnect().unwrap();
+}
+
 fn check_clash_client(binary: &str, args: &[&str], uot: Option<u8>) {
     eprintln!("Testing {binary}, UoT version {uot:?}");
     let http = TcpListener::bind("127.0.0.1:0").unwrap();

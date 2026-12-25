@@ -686,7 +686,7 @@ pub(in crate::engine::outbound) mod tests {
 
     #[cfg(feature = "sstp")]
     #[test]
-    fn sstp_is_an_ipv4_only_entry_and_never_resolves_the_next_proxy() {
+    fn sstp_entry_requires_a_literal_in_a_configured_family() {
         let mut nodes: Vec<OutboundConfig> = nextjson::from_str(r#"[
             {"type":"sstp","tag":"vpn","server":"vpn.invalid","port":443,"username":"u","password":"p"},
             {"type":"http","tag":"exit","server":"10.2.0.2","port":1080},
@@ -701,6 +701,19 @@ pub(in crate::engine::outbound) mod tests {
             nodes[1].server = Some(host.into());
             assert!(validate_chains(&nodes).is_err(), "{host}");
         }
+        nodes[0]
+            .options
+            .insert("ipv6-address".into(), "link-local".into());
+        nodes[1].server = Some("fe80::1".into());
+        validate_chains(&nodes).unwrap();
+        nodes[1].server = Some("2001:db8::1".into());
+        assert!(validate_chains(&nodes).is_err());
+        nodes[0]
+            .options
+            .insert("ipv6-address".into(), "2001:db8::2".into());
+        validate_chains(&nodes).unwrap();
+        nodes[1].server = Some("exit.invalid".into());
+        assert!(validate_chains(&nodes).is_err());
         nodes[1].server = Some("10.2.0.2".into());
         nodes[2].options.insert(
             "outbounds".into(),

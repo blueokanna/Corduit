@@ -33,6 +33,17 @@ fn socket(addr: SocketAddr) -> TcpStream {
 }
 
 fn client(addr: SocketAddr, version: u8) -> SnellStream {
+    if version == 6 {
+        return SnellStream::new_v6(
+            Box::new(socket(addr)),
+            PASSWORD.as_bytes(),
+            Arc::default(),
+            crate::protocol::snell::V6Codec::new(
+                crate::protocol::snell_v6::Mode::Default,
+                PASSWORD.as_bytes(),
+            ),
+        );
+    }
     SnellStream::new(
         Box::new(socket(addr)),
         PASSWORD.as_bytes(),
@@ -43,7 +54,7 @@ fn client(addr: SocketAddr, version: u8) -> SnellStream {
 
 #[test]
 fn snell_versions_route_authenticated_tcp_and_multiple_udp_destinations() {
-    for version in 3..=5 {
+    for version in 3..=6 {
         let addr = local();
         let engine = Corduit::from_profile(profile(addr, version, true)).unwrap();
         engine.start().unwrap();
@@ -84,6 +95,7 @@ fn snell_versions_route_authenticated_tcp_and_multiple_udp_destinations() {
         drop((remote, stream));
 
         let mut udp = client(addr, version);
+        udp.use_datagram_records();
         let header: &[u8] = if version == 3 {
             &[1, 6, 0]
         } else {
@@ -311,11 +323,13 @@ fn snell_strict_import_checks_credentials_and_listener_options() {
         ))
     };
     assert!(import(r#""psk":"test""#).is_ok());
+    assert!(import(r#""psk":"test","version":6,"mode":"unshaped""#).is_ok());
     assert!(import(r#""psk":"""#).is_err());
     assert!(import(r#""password":"test""#).is_err());
     for option in [
         r#""version":2"#,
-        r#""version":6"#,
+        r#""version":7"#,
+        r#""version":6,"mode":"unknown""#,
         r#""version":"4"#,
         r#""version":3,"client-id":"device""#,
         r#""client-id":false"#,

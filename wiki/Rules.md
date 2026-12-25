@@ -500,7 +500,7 @@ payload         域集 / 地址集
 
 | 组类型 | 每次选谁 | 关键选项 |
 |---|---|---|
-| `relay` | 按列表顺序逐跳完成 TCP 握手，测速覆盖整条链 | 2 至 8 个不同的静态节点。任意跳可用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v5、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022。其他首跳及地址约束见[链式代理配置](Configuration.md#策略组) |
+| `relay` | 按列表顺序逐跳完成 TCP 握手，测速覆盖整条链 | 2 至 8 个不同的静态节点。任意跳可用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v6、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022。其他首跳及地址约束见[链式代理配置](Configuration.md#策略组) |
 | `selector` | 用户手选的那个（没有则第一个成员）；健康状态只上报不干预 | — |
 | `url-test` | 实测延迟最低的可用成员，带 **tolerance 防抖** | `url`（默认 `http://www.gstatic.com/generate_204`）、`interval`（秒）、`timeout`（毫秒）、`tolerance`（毫秒，默认 **50**） |
 | `fallback` | 按配置顺序第一个可用成员 | `url`、`interval`、`timeout` |

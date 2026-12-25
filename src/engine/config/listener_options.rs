@@ -111,26 +111,35 @@ pub(crate) struct SnellOptions<'a> {
     pub auth: SharedSecret<'a>,
     pub version: u8,
     pub client_id: Option<&'a [u8]>,
+    pub v6_mode: Option<crate::protocol::snell_v6::Mode>,
 }
 
 impl<'a> SnellOptions<'a> {
     fn parse(config: &'a InboundConfig) -> Result<Self> {
         let options = &config.options;
-        if options
-            .keys()
-            .any(|s| !matches!(s.as_str(), "psk" | "version" | "client-id" | "user" | "udp"))
-        {
+        if options.keys().any(|s| {
+            !matches!(
+                s.as_str(),
+                "psk" | "version" | "client-id" | "user" | "udp" | "mode" | "userkey" | "user-key"
+            )
+        }) {
             return Err(Error::config("Unsupported Snell inbound option"));
         }
         let auth = SharedSecret::parse(config, "psk")?;
         let version = options
             .get("version")
             .map_or(Some(4), Value::as_u64)
-            .filter(|v| (3..=5).contains(v))
-            .ok_or_else(|| Error::config("Snell version must be 3, 4 or 5"))?
+            .filter(|v| (3..=6).contains(v))
+            .ok_or_else(|| Error::config("Snell version must be 3 through 6"))?
             as u8;
+        let v6_mode = super::snell_options::mode(version, options.get("mode"))?;
+        if version < 6 && (options.contains_key("userkey") || options.contains_key("user-key")) {
+            return Err(Error::config("Snell user keys require version 6"));
+        }
         let client_id = options
             .get("client-id")
+            .or_else(|| options.get("userkey"))
+            .or_else(|| options.get("user-key"))
             .map(|value| {
                 value
                     .as_str()
@@ -143,6 +152,7 @@ impl<'a> SnellOptions<'a> {
             auth,
             version,
             client_id,
+            v6_mode,
         })
     }
 }

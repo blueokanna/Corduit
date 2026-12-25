@@ -1,10 +1,12 @@
 //! PPP client state machine for SSTP: LCP, PAP / CHAP-MS-CHAPv2 /
-//! EAP-MS-CHAPv2, and IPCP address assignment.
+//! EAP-MS-CHAPv2, IPCP and optional IPv6CP.
+
+mod ipv6cp;
 
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::protocol::error::{ProtocolError, Result};
 use crate::protocol::mschap;
@@ -310,6 +312,7 @@ pub struct PppClient {
     offer_magic: bool,
     last_lcp_request: Option<PppFrame>,
     last_ipcp_request: Option<PppFrame>,
+    ipv6cp: Option<ipv6cp::Ipv6cp>,
 }
 
 impl PppClient {
@@ -381,6 +384,7 @@ impl PppClient {
             offer_magic: true,
             last_lcp_request: None,
             last_ipcp_request: None,
+            ipv6cp: None,
         };
         let initial = vec![client.lcp_request()];
         (client, initial)
@@ -420,11 +424,39 @@ impl PppClient {
         {
             frames.push(frame.clone());
         }
+        if let Some(frame) = self
+            .ipv6cp
+            .as_ref()
+            .and_then(ipv6cp::Ipv6cp::pending_request)
+        {
+            frames.push(frame.clone());
+        }
         frames
     }
 
     pub fn assigned_ip(&self) -> Option<Ipv4Addr> {
         self.assigned_ip
+    }
+
+    /// Enable required IPv6CP before network-layer negotiation. The caller
+    /// supplies a nonzero initial identifier, stable per link or from entropy.
+    pub fn enable_ipv6cp(&mut self, identifier: u64) -> Result<()> {
+        if self.auth_done || self.ipv6cp.is_some() || identifier == 0 || self.mru < ipv6cp::MIN_MRU
+        {
+            return Err(ProtocolError::Protocol(
+                "invalid IPv6CP configuration".into(),
+            ));
+        }
+        self.ipv6cp = Some(ipv6cp::Ipv6cp::new(identifier));
+        Ok(())
+    }
+
+    /// Local IPv6 link-local address from the negotiated interface identifier.
+    pub fn ipv6_link_local(&self) -> Option<Ipv6Addr> {
+        if self.failed {
+            return None;
+        }
+        self.ipv6cp.as_ref().and_then(ipv6cp::Ipv6cp::link_local)
     }
 
     /// Set the initial IPCP offer before authentication. A peer may NAK it
@@ -477,9 +509,6 @@ impl PppClient {
 
     fn ipcp_request(&mut self) -> PppFrame {
         let mut options = vec![(ipcp_option::IP_ADDRESS, self.requested_ip.octets().to_vec())];
-        // Request the DNS options only while the server accepts them. A
-        // server that has no DNS configuration rejects them; retrying with
-        // them would just loop.
         if self.offer_dns1 {
             options.push((ipcp_option::PRIMARY_DNS, self.req_dns1.octets().to_vec()));
         }
@@ -532,13 +561,20 @@ impl PppClient {
     fn complete_auth(&mut self, hlak: Option<[u8; 32]>, out: &mut PppOutput) {
         self.auth_done = true;
         self.hlak = Some(hlak.unwrap_or([0u8; 32]));
+        if self.ipv6cp.is_some() && self.transmit_mru().min(self.receive_mru()) < ipv6cp::MIN_MRU {
+            self.fail(out);
+            return;
+        }
         if !self.ipcp_started {
             self.ipcp_started = true;
             out.frames.push(self.ipcp_request());
+            if let Some(ipv6cp) = &mut self.ipv6cp {
+                out.frames.push(ipv6cp.request());
+            }
         }
     }
 
-    fn begin_ipcp_if_ready(&mut self, out: &mut PppOutput) {
+    fn advance_negotiation(&mut self, out: &mut PppOutput) {
         if self.failed {
             return;
         }
@@ -549,6 +585,7 @@ impl PppClient {
             && self.ipcp_started
             && self.ipcp_our_acked
             && self.ipcp_peer_acked
+            && (self.ipv6cp.is_none() || self.ipv6_link_local().is_some())
             && !self.established
         {
             let ip = self.requested_ip;
@@ -600,14 +637,19 @@ impl PppClient {
             protocol::IPCP if self.auth_done && self.ipcp_started => {
                 self.on_ipcp(&frame.payload, &mut out)?
             }
-            protocol::IPV4 => {
-                if self.established {
-                    out.data.push(frame.payload.clone());
+            protocol::IPV6CP if self.auth_done && self.ipv6cp.is_some() => {
+                let mru = self.transmit_mru();
+                if let Some(ipv6cp) = &mut self.ipv6cp
+                    && !ipv6cp.on_frame(&frame.payload, mru, &mut out.frames)?
+                {
+                    self.failed = true;
                 }
             }
+            protocol::IPV4 if self.established => out.data.push(frame.payload.clone()),
+            protocol::IPV6 if self.established && self.ipv6_link_local().is_some() => {
+                out.data.push(frame.payload.clone());
+            }
             protocol::CCP | protocol::IPV6CP if self.auth_done => {
-                // Only IPCP is implemented. Never ACK a compression method
-                // or IPv6CP and then silently lose the negotiated traffic.
                 let mut data = frame.protocol.to_be_bytes().to_vec();
                 let limit = usize::from(self.transmit_mru()).min(super::MAX_PACKET_LEN - 8);
                 data.extend_from_slice(
@@ -633,7 +675,7 @@ impl PppClient {
             self.established = false;
             return Ok(out);
         }
-        self.begin_ipcp_if_ready(&mut out);
+        self.advance_negotiation(&mut out);
         out.established = self.established;
         out.hlak = self.hlak;
         out.assigned_ip = self.assigned_ip;
@@ -771,6 +813,11 @@ impl PppClient {
                     .encode(),
                 ));
                 self.failed = true;
+            }
+            code::PROTOCOL_REJECT if self.auth_done && self.ipv6cp.is_some() => {
+                if matches!(packet.data.as_slice(), [0x80, 0x57, ..] | [0x00, 0x57, ..]) {
+                    self.failed = true;
+                }
             }
             _ => {}
         }

@@ -70,11 +70,19 @@ VMess 在 IPv4 和 IPv6 上分别验证普通 UDP、PacketAddr 和 XUDP。普通
 
 AnyTLS 的 UoT v1/v2 和 Snell v4/v5 出站均验证域名回包，其中 Snell 使用 sing-box v5 监听器。仅对端将 `v4.test` 和 `v6.test` 映射到回环地址，并开启 `udp_disable_domain_unmapping` 保留回包源 IP。测试核对源 IP、端口、映射复用和每次提交的两份回复。AnyTLS 用例还检查网络变化通知能否使空闲 TLS 会话失效。
 
+将 `CORDUIT_SING_BOX` 指向 sing-box 1.14.11，运行 `cargo test --locked --all-features --lib sing_box_snell_v6 -- --ignored`，可复测三个 v6 模式的双向 TCP 与 UDP 互通。`reference_server_shadowtls_legacy` 覆盖 v1 的 TLS 1.2、v2 的 TLS 1.2 和 1.3、会话票据、跨记录回显和半关闭。[Snell 测试](../src/engine/outbound/snell.rs) · [ShadowTLS 测试](../src/engine/outbound/shadowtls/legacy.rs)
+
+AmneziaWG 对端使用官方 Go 实现 `v3.1.20261221`。执行 `go -C tests/fixtures/amneziawg build -trimpath -o ../../../target/amneziawg-peer.exe .`，将 `CORDUIT_AMNEZIAWG_PEER` 指向生成的程序，再运行 `cargo test --locked --lib amneziawg_interop_with_official_device -- --ignored`。两组配置覆盖固定及区间报头、PSK 认证、TCP 和 UDP 多回复。[对端](../tests/fixtures/amneziawg/main.go) · [测试](../src/engine/outbound/ip_stack/wireguard_tests.rs)
+
+`snell-core` 提供 v6 记录整形，`shadowtls-core` 提供 v2 记录头和握手 HMAC，`wireguard-core` 包含 AmneziaWG 数据报封装。三个特性已用 Rust 1.95.0 在禁用默认特性的 `thumbv6m-none-eabi` 构建中一起检查。
+
 [Hysteria2 测试](../src/engine/outbound/quic_interop.rs)在 UDP 请求等待应答期间改变进程级网络代次，检查旧映射的迟到回复是否被丢弃，以及下一次提交能否收到新回复。请串行运行互通测试。该用例模拟宿主发出网络变化通知，未切换物理网卡。
 
-执行 `cargo test --locked --all-features --lib sstp`，验证 PPP 状态机和[本地 TLS 对端](../src/engine/outbound/sstp.rs)。用例覆盖握手取消、首地址返回 502 后另一地址拒绝 PAP、错误的 LCP 与 IPCP 应答、不支持的压缩选项，以及最终 IPCP 确认与回显请求合并到达。
+执行 `cargo test --locked --all-features --lib sstp`，验证 PPP 状态机与本地 TLS 对端。用例覆盖取消、端点重试、认证拒绝、IPCP 和 IPv6CP 接口标识冲突与确认。双栈用例核对 SSTP 绑定顺序、合并到达的回显请求、IPv4 UDP、两种源地址范围的 IPv6 UDP，以及 IPv6 TCP 收发。[测试](../src/engine/outbound/sstp.rs)
 
 使用独立 SSTP 服务端时，先准备可通过 PPP 访问的 IPv4 UDP 回显服务和 HTTP 服务。设置 `CORDUIT_SSTP_PORT` 与 `CORDUIT_SSTP_CA_CERT`（PEM 文件路径），通过测试环境提供 `CORDUIT_SSTP_USER` 和 `CORDUIT_SSTP_PASS`。可用 `CORDUIT_SSTP_SERVER`、`CORDUIT_SSTP_SNI`、`CORDUIT_SSTP_UDP_TARGET` 和 `CORDUIT_SSTP_HTTP_URL` 覆盖下文的地址。每次执行前将服务端切换到对应认证方式。
+
+检查 IPv6 时，设置 `CORDUIT_SSTP_IPV6_ADDRESS` 为服务端已为该 PPP 链路配置路由的静态地址，或填写 `link-local`。将 `CORDUIT_SSTP_UDP_TARGET` 和 `CORDUIT_SSTP_HTTP_URL` 指向隧道内可达的 IPv6 服务。两个值中的 IPv6 地址均使用方括号。
 
 ```sh
 CORDUIT_SSTP_AUTH=pap cargo test --locked --all-features --lib sstp_interop_with_external_server -- --ignored
@@ -123,7 +131,13 @@ DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映�
 
 SSH 测试连接 `127.0.0.1`，固定服务端的 Ed25519 主机公钥。设置 `CORDUIT_SSH_TEST_PORT`、`CORDUIT_SSH_TEST_USER`、`CORDUIT_SSH_TEST_HOST_KEY`，再从 `CORDUIT_SSH_TEST_PASSWORD` 和 `CORDUIT_SSH_TEST_PRIVATE_KEY` 中选择一项。服务端需允许 `direct-tcpip` 访问回环目标。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::ssh::tests::sshd_loopback`。目标端等到 EOF 后回传全部 3,145,741 字节。Alpine 虚拟机中的 OpenSSH 10.2p1 已通过两种认证测试。Linux CI 在独立网络命名空间运行公钥用例。[测试](../src/engine/outbound/ssh/tests.rs) · [验收脚本](../scripts/check_native_peers.sh)
 
+Linux UDP 用例使用 `PermitTunnel point-to-point` 和预配置的 `tun75`。OpenSSH 10.2p1 通过了达到内层 MTU 的 IPv6 数据报、双地址族多回复、跨 SSH 流控窗口及 256 KiB 阈值换钥传输。用例沿用 TCP 测试的主机公钥固定与认证配置。[验收脚本](../scripts/check_native_peers.sh)
+
 Mieru v3 测试读取 `CORDUIT_MIERU_PORT`、`CORDUIT_MIERU_USER` 和 `CORDUIT_MIERU_PASSWORD`。对端在 `127.0.0.1` 上监听 TCP，并为测试用户启用 `allowLoopbackIP`。执行 `cargo test --locked --all-features --test transport_interop -- --ignored --exact mieru_v3_loopback`。官方 `mita` v3.41.0 Linux amd64 发行版已在仅开放回环网络的虚拟机中通过，覆盖 TCP CONNECT、HTTP CONNECT 第二跳、UDP 映射复用、双客户端回包和单次交换，外层均为 TCP。[测试](../tests/transport_interop.rs) · [Mieru 发行版](https://github.com/enfein/mieru/releases/tag/v3.41.0)
+
+### 数独客户端桥接
+
+在仅启用回环的 Linux 网络命名空间中，将 `CORDUIT_SUDOKU` 指向官方 v0.5.2-2 程序，执行 `cargo test --locked --all-features --test transport_interop -- --ignored --exact sudoku_official_socks5_bridge`。用例使用临时密钥启动官方客户端与服务端，强制流量经过数独隧道，并校验 33,013 字节的 TCP 双向传输与半关闭、IPv4/IPv6 UDP、映射复用、关联隔离、多回复和上游断开。[测试](../tests/transport_interop.rs) · [数独发行版](https://github.com/SUDOKU-ASCII/sudoku/releases/tag/v0.5.2-2)
 
 ### OpenVPN 控制通道保护
 
@@ -266,9 +280,9 @@ Windows x64 复测使用 `b9678d5` 的测试目标和种子 `20261226`，每次�
 
 ## 兼容范围与设备验收
 
-Corduit 支持 Snell v3–v5、标准 WireGuard 和 ShadowTLS v3。Concord 公布的支持范围还包括 Snell v6、AmneziaWG 选项和 ShadowTLS v1、v2。Corduit 支持对可见的 HTTP 请求使用 `URL-REGEX` 和 `USER-AGENT`。命名 `SCRIPT` 规则引用 `wasm-scripts`，原有 JavaScript 条件需要移植到 Wasm。SOCKS5 和 Shadowsocks 回环用例验证流量转发，配置兼容性需单独核对。[Concord v0.1.1+3 功能列表](https://github.com/concord-net/concord/tree/v0.1.1%2B3) · [Corduit 规则](Rules.md)
+Corduit 支持 Snell v3–v6、带 AmneziaWG 1.x 和 2.x 报文选项的 WireGuard，以及 ShadowTLS v1–v3。Corduit 支持对可见的 HTTP 请求使用 `URL-REGEX` 和 `USER-AGENT`。命名 `SCRIPT` 规则引用 `wasm-scripts`，原有 JavaScript 条件需要移植到 Wasm。SOCKS5 和 Shadowsocks 回环用例验证流量转发，配置兼容性需单独核对。[Concord v0.1.1+3 功能列表](https://github.com/concord-net/concord/tree/v0.1.1%2B3) · [Corduit 规则](Rules.md)
 
-Mieru 使用 TCP 作为外层传输，SSH 转发 TCP，SSTP 通过 IPCP 协商 IPv4。通用 IP 分片重组仍待实现。`rule-set:` 和 `geosite:` 已支持实时选择 DNS 上游和排除 Fake-IP。[传输协议](Transports.zh-CN.md) · [DNS 配置](Configuration.md)
+Mieru 使用 TCP 作为外层传输。SSH 支持 TCP 转发和可选的 OpenSSH 点对点 UDP 隧道。SSTP 支持 IPCP 和可选的 IPv6CP。SolidTCP 在 TUN 入口重组 IPv4 和 IPv6 报文，之后再校验传输层并分发 DNS。每个协议栈同时保留最多 64 组分片，每组从首个收到的分片起保留 60 秒。存在重叠的报文整组丢弃，其标识保留到超时。`rule-set:` 和 `geosite:` 已支持实时选择 DNS 上游和排除 Fake-IP。[重组实现](../src/netstack/solidtcp/fragment.rs) · [传输协议](Transports.zh-CN.md) · [DNS 配置](Configuration.md)
 
 五项隔离 tailnet 用例均在 Windows 上通过，覆盖 TCP 半关闭、UDP 来源身份、多回包和撤销现有流量的权限。真实入网及 ACL 验证需要获授权的 tailnet。Windows 验收环境中，Tailscale 返回 `NoState`，`adb devices -l` 未列出设备。Apple Packet Tunnel 的实际运行及按应用分流仍需在符合条件的设备上使用签名构建验证。[Tailnet 用例](../src/engine/outbound/tailscale/tests/mesh_tests.rs) · [Packet Tunnel](Apple-Packet-Tunnel.zh-CN.md)
 

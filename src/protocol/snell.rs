@@ -1,11 +1,13 @@
 //! Snell v3 uses an authenticated two-byte length. Versions 4 and 5 use a
-//! seven-byte header and interleave padding with the sealed payload.
+//! seven-byte header and interleave padding with the sealed payload. Version 6
+//! adds profile-shaped records and distinct unshaped and raw record modes.
 use crate::common::error::{Error, Result};
 use crate::common::stream::{BoxStream, SyncStream};
 use crate::crypto::aead::{AeadInPlace, Aes128Gcm};
 use crate::crypto::kdf::{Argon2idParams, argon2id};
 use crate::crypto::util::zeroize;
 use crate::protocol::salts::SaltHistory;
+use crate::protocol::snell_v6::{Chunks, MAX_PAYLOAD as V6_MAX_PAYLOAD, Mode, Profile};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::sync::Arc;
@@ -82,11 +84,17 @@ impl Direction {
     fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let start = out.len();
         out.extend_from_slice(plaintext);
-        let mut tag = [0; AEAD_TAG_LEN];
+        out.resize(out.len() + AEAD_TAG_LEN, 0);
+        self.seal_with_aad(&[], &mut out[start..])
+    }
+
+    fn seal_with_aad(&mut self, aad: &[u8], record: &mut [u8]) -> Result<()> {
+        let (body, tag) = record
+            .split_last_chunk_mut::<AEAD_TAG_LEN>()
+            .expect("tag space");
         self.cipher
-            .encrypt_in_place_detached(&self.nonce, &[], &mut out[start..], &mut tag)
+            .encrypt_in_place_detached(&self.nonce, aad, body, tag)
             .map_err(|e| Error::protocol(format!("Snell seal failed: {e}")))?;
-        out.extend_from_slice(&tag);
         self.advance();
         Ok(())
     }
@@ -98,11 +106,15 @@ impl Direction {
     /// because the connection is torn down either way and a half-advanced
     /// counter would make the diagnosis harder.
     fn open<'a>(&mut self, ciphertext: &'a mut [u8]) -> Result<&'a [u8]> {
+        self.open_with_aad(&[], ciphertext)
+    }
+
+    fn open_with_aad<'a>(&mut self, aad: &[u8], ciphertext: &'a mut [u8]) -> Result<&'a [u8]> {
         let (body, tag) = ciphertext
             .split_last_chunk_mut::<AEAD_TAG_LEN>()
             .ok_or_else(|| Error::protocol("Truncated Snell record"))?;
         self.cipher
-            .decrypt_in_place_detached(&self.nonce, &[], body, tag)
+            .decrypt_in_place_detached(&self.nonce, aad, body, tag)
             .map_err(|_| Error::protocol("Snell record failed authentication"))?;
         self.advance();
         Ok(body)
@@ -202,7 +214,7 @@ fn padding_len(first: bool) -> Result<usize> {
 enum ReadStage {
     Salt,
     Header,
-    Body { padding: usize },
+    Body { padding: usize, len: usize },
     End,
 }
 
@@ -212,6 +224,52 @@ enum TunnelReply {
     SendOnReady,
     Awaiting,
     Failed,
+}
+
+#[derive(Clone)]
+pub(crate) enum V6Codec {
+    Shaped(Arc<Profile>),
+    Unshaped,
+    Raw,
+}
+
+impl V6Codec {
+    pub(crate) fn new(mode: Mode, psk: &[u8]) -> Self {
+        match mode {
+            Mode::Default => Self::Shaped(Arc::new(Profile::new(psk))),
+            Mode::Unshaped => Self::Unshaped,
+            Mode::UnsafeRaw => Self::Raw,
+        }
+    }
+
+    fn profile(&self) -> Option<&Profile> {
+        match self {
+            Self::Shaped(profile) => Some(profile),
+            Self::Unshaped | Self::Raw => None,
+        }
+    }
+
+    fn salt_len(&self) -> usize {
+        match self {
+            Self::Shaped(profile) => profile.salt_size(),
+            Self::Unshaped => SALT_LEN,
+            Self::Raw => 0,
+        }
+    }
+
+    fn raw(&self) -> bool {
+        matches!(self, Self::Raw)
+    }
+}
+
+struct V6State {
+    codec: V6Codec,
+    read_seq: u32,
+    write_seq: u32,
+    chunks: Chunks,
+    output: Vec<u8>,
+    datagrams: bool,
+    write_closed: bool,
 }
 
 /// A Snell session as a duplex stream: records in, records out.
@@ -227,6 +285,7 @@ pub(crate) struct SnellStream {
     reply: TunnelReply,
     psk: Vec<u8>,
     version: u8,
+    v6: Option<Box<V6State>>,
     stage: ReadStage,
     wire: Vec<u8>,
     filled: usize,
@@ -246,12 +305,52 @@ impl SnellStream {
             reply: TunnelReply::None,
             psk: psk.to_vec(),
             version,
+            v6: None,
             stage: ReadStage::Salt,
             wire: vec![0; SALT_LEN],
             filled: 0,
             partial_since: None,
             plaintext: 0..0,
         }
+    }
+
+    pub(crate) fn new_v6(
+        inner: BoxStream,
+        psk: &[u8],
+        salts: Arc<SaltHistory>,
+        codec: V6Codec,
+    ) -> Self {
+        let mut stream = Self::new(inner, psk, 6, salts);
+        if codec.raw() {
+            stream.stage = ReadStage::Header;
+        } else {
+            stream.wire.resize(codec.salt_len(), 0);
+        }
+        stream.v6 = Some(Box::new(V6State {
+            codec,
+            read_seq: 0,
+            write_seq: 0,
+            chunks: Chunks::default(),
+            output: Vec::new(),
+            datagrams: false,
+            write_closed: false,
+        }));
+        stream
+    }
+
+    pub(crate) fn use_datagram_records(&mut self) {
+        if let Some(v6) = &mut self.v6 {
+            v6.datagrams = true;
+        }
+    }
+
+    pub(crate) fn write_request(&mut self, request: &[u8]) -> Result<()> {
+        if self.v6.is_some() {
+            self.write_v6_record(request, true)?;
+        } else {
+            self.write_all(request)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn version(&self) -> u8 {
@@ -304,7 +403,16 @@ impl SnellStream {
     // A relay poll can expire partway through any field. Keep both the bytes
     // and the stage so a retry never opens the same header with the next nonce.
     fn read_record(&mut self) -> Result<bool> {
-        let header_len = if self.version == 3 {
+        let header_len = if let Some(v6) = &self.v6 {
+            if v6.codec.raw() {
+                HEADER_PLAIN_LEN
+            } else {
+                HEADER_CIPHER_LEN
+                    + v6.codec
+                        .profile()
+                        .map_or(0, |profile| profile.prefix_len(v6.read_seq))
+            }
+        } else if self.version == 3 {
             2 + AEAD_TAG_LEN
         } else {
             HEADER_CIPHER_LEN
@@ -338,36 +446,58 @@ impl SnellStream {
             self.filled = 0;
             match std::mem::replace(&mut self.stage, ReadStage::End) {
                 ReadStage::Salt => {
-                    self.read = Some(Direction::new(derive_key(&self.psk, &self.wire)?));
-                    self.pending_salt =
-                        Some(self.wire.as_slice().try_into().expect("fixed salt length"));
+                    let salt = match self.v6.as_ref().and_then(|v6| v6.codec.profile()) {
+                        Some(profile) => profile
+                            .extract_salt(&self.wire)
+                            .expect("profile salt length"),
+                        None => self.wire.as_slice().try_into().expect("fixed salt length"),
+                    };
+                    self.read = Some(Direction::new(derive_key(&self.psk, &salt)?));
+                    self.pending_salt = Some(salt);
                 }
                 ReadStage::Header => {
-                    let plain = self
-                        .read
-                        .as_mut()
-                        .expect("salt read")
-                        .open(&mut self.wire)?;
-                    let (padding, len) = if self.version == 3 {
+                    let (padding, len) = if let Some(v6) = &self.v6 {
+                        v6.open_header(&mut self.wire, self.read.as_mut())?
+                    } else if self.version == 3 {
+                        let plain = self
+                            .read
+                            .as_mut()
+                            .expect("salt read")
+                            .open(&mut self.wire)?;
                         let length = u16::from_be_bytes([plain[0], plain[1]]);
                         if usize::from(length) > MAX_PAYLOAD_LEN {
                             return Err(Error::protocol("Oversized Snell v3 record"));
                         }
                         (0, usize::from(length))
                     } else {
-                        decode_header(plain)?
+                        decode_header(
+                            self.read
+                                .as_mut()
+                                .expect("salt read")
+                                .open(&mut self.wire)?,
+                        )?
                     };
+                    if len == 0 && padding == 0 {
+                        return Ok(false);
+                    }
+                    let tag = len != 0 && self.v6.as_ref().is_none_or(|v6| !v6.codec.raw());
+                    self.stage = ReadStage::Body { padding, len };
+                    self.wire
+                        .resize(padding + len + usize::from(tag) * AEAD_TAG_LEN, 0);
+                    continue;
+                }
+                ReadStage::Body { padding, len } => {
                     if len == 0 {
                         return Ok(false);
                     }
-                    self.stage = ReadStage::Body { padding };
-                    self.wire.resize(padding + len + AEAD_TAG_LEN, 0);
-                    continue;
-                }
-                ReadStage::Body { padding } => {
                     let (pad, sealed) = self.wire.split_at_mut(padding);
-                    swap_even(pad, sealed);
-                    let len = self.read.as_mut().expect("salt read").open(sealed)?.len();
+                    match &mut self.v6 {
+                        Some(v6) => v6.open_body(pad, sealed, self.read.as_mut())?,
+                        None => {
+                            swap_even(pad, sealed);
+                            self.read.as_mut().expect("salt read").open(sealed)?;
+                        }
+                    }
                     if let Some(salt) = self.pending_salt.take() {
                         self.salts.remember(&salt)?;
                     }
@@ -385,6 +515,9 @@ impl SnellStream {
 
     /// Seal `buf` into one record and write it.
     fn write_record(&mut self, buf: &[u8]) -> Result<usize> {
+        if self.v6.is_some() {
+            return self.write_v6_record(buf, false);
+        }
         let take = buf.len().min(MAX_PAYLOAD_LEN);
         let first = self.write.is_none();
 
@@ -422,6 +555,126 @@ impl SnellStream {
 
         self.inner.write_all(&out)?;
         Ok(take)
+    }
+
+    fn write_v6_record(&mut self, payload: &[u8], whole: bool) -> Result<usize> {
+        let state = self.v6.as_mut().expect("Snell v6 state");
+        if state.write_closed {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
+        let profile = state.codec.profile();
+        let first = self.write.is_none() && !state.codec.raw();
+        let take = if let Some(profile) = profile {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let limit = state.chunks.payload_limit(profile, state.write_seq, now);
+            if whole || state.datagrams {
+                payload.len()
+            } else {
+                payload.len().min(limit)
+            }
+        } else if whole || state.datagrams {
+            payload.len()
+        } else {
+            payload.len().min(V6_MAX_PAYLOAD)
+        };
+        let len = u16::try_from(take).map_err(|_| Error::protocol("Oversized Snell v6 record"))?;
+        let out = &mut state.output;
+        out.clear();
+        if first {
+            let mut salt = [0; SALT_LEN];
+            getrandom::fill(&mut salt).map_err(|e| Error::network(format!("Snell salt: {e}")))?;
+            self.salts.remember(&salt)?;
+            self.write = Some(Direction::new(derive_key(&self.psk, &salt)?));
+            if let Some(profile) = profile {
+                out.resize(profile.salt_size(), 0);
+                assert!(profile.write_salt(&salt, out));
+            } else {
+                out.extend_from_slice(&salt);
+            }
+        }
+        let salt_end = out.len();
+        let prefix = profile.map_or(0, |profile| profile.prefix_len(state.write_seq));
+        let padding = profile.map_or(0, |profile| {
+            profile.padding_len(state.write_seq, len, first)
+        });
+        out.resize(salt_end + prefix, 0);
+        if let Some(profile) = profile {
+            profile.fill_padding(state.write_seq, &mut out[salt_end..]);
+        }
+        let header = out.len();
+        out.extend_from_slice(&encode_header(padding, take));
+        if let Some(direction) = &mut self.write {
+            out.resize(out.len() + AEAD_TAG_LEN, 0);
+            let (prefix, encrypted) = out[salt_end..].split_at_mut(prefix);
+            direction.seal_with_aad(prefix, encrypted)?;
+        }
+        let pad = out.len();
+        debug_assert!(pad > header);
+        out.resize(pad + padding, 0);
+        if let Some(profile) = profile {
+            profile.fill_padding(state.write_seq, &mut out[pad..]);
+        }
+        out.extend_from_slice(&payload[..take]);
+        if let Some(direction) = &mut self.write
+            && take != 0
+        {
+            out.resize(out.len() + AEAD_TAG_LEN, 0);
+            let (padding, encrypted) = out[pad..].split_at_mut(padding);
+            direction.seal_with_aad(padding, encrypted)?;
+            if let Some(profile) = profile {
+                profile.mix_payload(state.write_seq, padding, encrypted);
+            }
+        }
+        state.write_seq = state.write_seq.wrapping_add(1);
+        self.inner.write_all(out)?;
+        Ok(take)
+    }
+}
+
+impl V6State {
+    fn open_header(
+        &self,
+        wire: &mut [u8],
+        direction: Option<&mut Direction>,
+    ) -> Result<(usize, usize)> {
+        let profile = self.codec.profile();
+        let prefix = profile.map_or(0, |profile| profile.prefix_len(self.read_seq));
+        let (aad, header) = wire.split_at_mut(prefix);
+        let plain = if let Some(direction) = direction {
+            direction.open_with_aad(aad, header)?
+        } else {
+            header
+        };
+        if plain[0] != HEADER_VERSION || (profile.is_none() && plain[1..3] != [0, 0]) {
+            return Err(Error::protocol("Invalid Snell v6 record header"));
+        }
+        let padding = usize::from(u16::from_be_bytes([plain[3], plain[4]]));
+        if profile.is_none() && padding != 0 {
+            return Err(Error::protocol("Unexpected Snell v6 record padding"));
+        }
+        Ok((
+            padding,
+            usize::from(u16::from_be_bytes([plain[5], plain[6]])),
+        ))
+    }
+
+    fn open_body(
+        &mut self,
+        padding: &mut [u8],
+        wire: &mut [u8],
+        direction: Option<&mut Direction>,
+    ) -> Result<()> {
+        if let Some(profile) = self.codec.profile() {
+            profile.mix_payload(self.read_seq, padding, wire);
+        }
+        if let Some(direction) = direction {
+            direction.open_with_aad(padding, wire)?;
+        }
+        self.read_seq = self.read_seq.wrapping_add(1);
+        Ok(())
     }
 }
 
@@ -514,6 +767,16 @@ impl SyncStream for SnellStream {
         } else {
             Ok(())
         }
+    }
+
+    fn finish_write(&mut self) -> std::io::Result<()> {
+        if self.v6.as_ref().is_some_and(|state| !state.write_closed) {
+            let result = self.write_v6_record(&[], true);
+            self.v6.as_mut().expect("Snell v6 state").write_closed = true;
+            result.map_err(as_io)?;
+            self.flush()?;
+        }
+        Ok(())
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {

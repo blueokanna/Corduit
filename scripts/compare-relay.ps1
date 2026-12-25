@@ -12,7 +12,9 @@ param(
     [switch]$TraceStages,
     [switch]$Record,
     [ValidateSet('1.19.35', '1.19.36')][string]$MihomoVersion = '1.19.35',
-    [ValidateSet('1.14.10', '1.14.11')][string]$SingBoxVersion = '1.14.10'
+    [ValidateSet('1.14.10', '1.14.11')][string]$SingBoxVersion = '1.14.10',
+    [ValidateSet('5.53.0')][string]$V2RayVersion,
+    [switch]$AllTcpPeers
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +27,13 @@ if (($RouteRules -or $Record) -and ($Socks5Udp -or $ConcordOnly)) {
 if ($UdpBaseline -and (!$Socks5Udp -or $ConcordOnly)) {
     throw 'Use -UdpBaseline with -Socks5Udp to compare two Corduit builds and Concord.'
 }
+if ($V2RayVersion -and ($UdpBaseline -or $ConcordOnly -or $Record)) {
+    throw 'Use -V2RayVersion with the default TCP workload, -Socks5Udp, or -RouteRules.'
+}
+if ($AllTcpPeers -and (!$V2RayVersion -or $Socks5Udp -or $RouteRules)) {
+    throw 'Use -AllTcpPeers with -V2RayVersion and the default TCP workload.'
+}
+if ($AllTcpPeers -and !$PSBoundParameters.ContainsKey('Rounds')) { $Rounds = 10 }
 if ($UdpBaseline -and !$PSBoundParameters.ContainsKey('Rounds')) { $Rounds = 12 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -69,6 +78,7 @@ function Invoke-RelayTrial($Name, $Round, $Policy = '') {
         'concord' { 'run -c bench.yaml -d .' }
         'mihomo' { '-d . -f bench.yaml' }
         'sing-box' { 'run -c bench.json' }
+        'v2ray' { 'run -c bench.json' }
     }
     if ($RouteRules -and $Name -eq 'corduit') {
         $arguments += " $Policy"
@@ -107,6 +117,26 @@ $routing
   "inbounds": [{"type":"socks","listen":"127.0.0.1","listen_port":$port}],
   "outbounds": [{"type":"direct","tag":"direct"}],
   "route": {"final":"direct"}
+}
+"@ | Set-Content -LiteralPath (Join-Path $dir 'bench.json') -Encoding ascii
+    } elseif ($Name -eq 'v2ray') {
+        $extraOutbound = ''
+        $routing = ''
+        if ($RouteRules) {
+            $extraOutbound = ',{"protocol":"blackhole","tag":"reject"}'
+            $routing = @"
+  ,"routing": {"domainStrategy":"AsIs","rules":[
+    {"type":"field","ip":["127.0.0.1/32"],"outboundTag":"direct"},
+    {"type":"field","network":"tcp,udp","outboundTag":"reject"}
+  ]}
+"@
+        }
+        @"
+{
+  "log": {"loglevel":"warning"},
+  "inbounds": [{"protocol":"socks","listen":"127.0.0.1","port":$port,
+                  "settings":{"auth":"noauth","udp":true,"ip":"127.0.0.1"}}],
+  "outbounds": [{"protocol":"freedom","tag":"direct"}$extraOutbound]$routing
 }
 "@ | Set-Content -LiteralPath (Join-Path $dir 'bench.json') -Encoding ascii
     }
@@ -183,6 +213,21 @@ try {
         $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
     Set-Acl -LiteralPath $root -AclObject $acl
     Copy-Item -LiteralPath $Driver -Destination (Join-Path $root 'corduit.exe')
+    if ($V2RayVersion) {
+        Expand-ReleaseExe 'v2ray-windows-64.zip' `
+            '46ee170d031ea3be79cc583e61e6335a612e4c87925deed2a7179b0a5fb79f60' `
+            'v2ray.exe' (Join-Path $root 'v2ray.exe')
+        "Corduit server and shared client driver SHA-256: $((Get-FileHash (Join-Path $root 'corduit.exe')).Hash.ToLowerInvariant())"
+        "V2Ray v$V2RayVersion SHA-256: $((Get-FileHash (Join-Path $root 'v2ray.exe')).Hash.ToLowerInvariant())"
+        if (!$AllTcpPeers) {
+            $pair = 'corduit','v2ray'
+            for ($round = 1; $round -le $Rounds; $round++) {
+                Invoke-RelayTrial $pair[($round - 1) % 2] $round 'native'
+                Invoke-RelayTrial $pair[$round % 2] $round 'native'
+            }
+            return
+        }
+    }
     $concordDigest = @{
         '0.1.0+3' = '6ddccdbb94b4fb5de537ea2f649142a4fca306826711729fd099ef42cbb94d42'
         '0.1.1+3' = 'f1f4bdc92fa0b06cf4cd639998fe8493a400c2288c431529c981d642d58d674b'
@@ -268,11 +313,20 @@ try {
     Assert-ReleaseHash (Join-Path $root 'mihomo.exe') $mihomo[1]
     Assert-ReleaseHash (Join-Path $root 'sing-box.exe') $singBox[1]
 
-    # Each engine occupies each position and follows each other engine once per block.
     $engines = 'corduit','concord','mihomo','sing-box'
+    if ($AllTcpPeers) {
+        "Concord v$ConcordVersion SHA-256: $concordDigest"
+        "mihomo v$MihomoVersion SHA-256: $($mihomo[1])"
+        "sing-box v$SingBoxVersion SHA-256: $($singBox[1])"
+        $engines += 'v2ray'
+    }
     for ($round = 1; $round -le $Rounds; $round++) {
-        foreach ($offset in 0,1,3,2) {
-            Invoke-RelayTrial $engines[($round - 1 + $offset) % 4] $round
+        # For five engines, reversing the second block balances immediate predecessors.
+        $offsets = if (!$AllTcpPeers) { 0,1,3,2 }
+            elseif (($round - 1) % 10 -lt 5) { 0,1,4,2,3 }
+            else { 3,2,4,1,0 }
+        foreach ($offset in $offsets) {
+            Invoke-RelayTrial $engines[($round - 1 + $offset) % $engines.Count] $round
         }
     }
 } finally {

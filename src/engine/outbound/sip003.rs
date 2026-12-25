@@ -100,9 +100,13 @@ impl Plugin {
                 }
             }
             #[cfg(feature = "shadowtls")]
-            Plugin::ShadowTls { host, password } => {
-                super::shadowtls::open_client_stream(server, port, password, host, timeout)
-            }
+            Plugin::ShadowTls {
+                host,
+                password,
+                version,
+            } => super::shadowtls::open_client_stream(
+                server, port, password, host, timeout, *version,
+            ),
         }
     }
 }
@@ -398,7 +402,8 @@ mod tests {
 
     #[cfg(feature = "shadowtls")]
     #[test]
-    fn shadow_tls_requires_its_host_password_and_version_three() {
+    fn shadow_tls_checks_its_host_password_and_version() {
+        use super::super::shadowtls::ShadowTlsVersion;
         let ok = options(&[
             ("plugin", string("shadow-tls")),
             (
@@ -415,6 +420,7 @@ mod tests {
             Plugin::ShadowTls {
                 host: "www.bing.com".to_string(),
                 password: "s3cret".to_string(),
+                version: ShadowTlsVersion::V3,
             }
         );
 
@@ -432,11 +438,13 @@ mod tests {
                 ]),
             ),
         ]);
-        let err = Plugin::parse(&v2, "node.example").unwrap_err().to_string();
-        assert!(
-            err.contains("version 3 only") || err.contains("Version 3 only"),
-            "{err}"
-        );
+        assert!(matches!(
+            Plugin::parse(&v2, "node.example"),
+            Ok(Plugin::ShadowTls {
+                version: ShadowTlsVersion::V2,
+                ..
+            })
+        ));
     }
 
     #[test]

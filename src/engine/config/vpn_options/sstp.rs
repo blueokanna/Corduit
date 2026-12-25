@@ -1,9 +1,10 @@
 use super::{CA_NAMES, option};
-use crate::engine::config::chain_options::valid_ipv4;
+use crate::engine::config::chain_options::{connect_ip_unicast, valid_ipv4};
 use crate::engine::config::{OutboundConfig, validate_node_options};
 use crate::engine::error::{Error, Result};
+use crate::engine::target::TargetAddr;
 use crate::protocol::sstp::{self, ppp::PppAuth};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub(in crate::engine) struct Options {
     pub server: String,
@@ -14,7 +15,60 @@ pub(in crate::engine) struct Options {
     pub auth: PppAuth,
     pub roots: Vec<Vec<u8>>,
     pub local_address: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Mode>,
     pub mtu: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::engine) enum Ipv6Mode {
+    LinkLocal,
+    Static(Ipv6Addr),
+}
+
+impl Ipv6Mode {
+    pub(in crate::engine::config) fn parse(config: &OutboundConfig) -> Result<Option<Self>> {
+        config
+            .options
+            .get("ipv6-address")
+            .map(|value| {
+                let value = value.as_str().unwrap_or_default();
+                if value == "link-local" {
+                    return Ok(Self::LinkLocal);
+                }
+                value
+                    .parse::<Ipv6Addr>()
+                    .ok()
+                    .filter(|ip| connect_ip_unicast((*ip).into()))
+                    .map(Self::Static)
+                    .ok_or_else(|| {
+                        Error::config(
+                            "SSTP ipv6-address requires a unicast IPv6 address or 'link-local'",
+                        )
+                    })
+            })
+            .transpose()
+    }
+}
+
+pub(in crate::engine) fn accepts_address(ipv6: Option<Ipv6Mode>, address: SocketAddr) -> bool {
+    if address.port() == 0 {
+        return false;
+    }
+    match address {
+        SocketAddr::V4(addr) => valid_ipv4(*addr.ip()),
+        SocketAddr::V6(addr) => {
+            addr.scope_id() == 0
+                && ipv6.is_some_and(|mode| {
+                    addr.ip().is_unicast_link_local()
+                        || matches!(mode, Ipv6Mode::Static(_))
+                            && connect_ip_unicast((*addr.ip()).into())
+                })
+        }
+    }
+}
+
+pub(in crate::engine) fn accepts_hop(ipv6: Option<Ipv6Mode>, target: &TargetAddr) -> bool {
+    matches!(target, TargetAddr::Ip(addr) if accepts_address(ipv6, *addr))
 }
 
 fn read_roots(value: &str) -> Result<Vec<Vec<u8>>> {
@@ -126,9 +180,13 @@ impl Options {
             .get("mtu")
             .and_then(nextjson::Value::as_u64)
             .unwrap_or(1400);
+        let ipv6 = Ipv6Mode::parse(config)?;
         // The 12-bit SSTP length includes both the SSTP and PPP headers.
         if !(576..=(sstp::MAX_PACKET_LEN - 8) as u64).contains(&mtu) {
             return Err(Error::config("Invalid SSTP MTU"));
+        }
+        if ipv6.is_some() && mtu < 1280 {
+            return Err(Error::config("SSTP IPv6 requires an MTU of at least 1280"));
         }
         Ok(Self {
             server,
@@ -139,6 +197,7 @@ impl Options {
             auth,
             roots,
             local_address,
+            ipv6,
             mtu: mtu as usize,
         })
     }

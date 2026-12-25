@@ -97,6 +97,135 @@ fn test_wireguard_outbound_missing_private_key() {
 }
 
 #[test]
+fn amneziawg_signature_junk_and_handshake_are_separate_datagrams() {
+    let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+    target.set_read_timeout(Some(SETUP)).unwrap();
+    let mut cfg = config(
+        "10.0.0.2",
+        target.local_addr().unwrap(),
+        generate_keypair().unwrap().1,
+    );
+    cfg.options.insert("amnezia-wg-option".into(), nextjson::from_str(
+        r#"{"s1":12,"h1":"101-110","jc":2,"jmin":13,"jmax":13,"i1":"<b 0x507265><rc 12><rd 3>","i4":"<b 0x5678>"}"#,
+    ).unwrap());
+    let proxy = WireguardOutbound::new(cfg.clone()).unwrap();
+    let cancel = CancellationToken::new();
+    thread::scope(|scope| {
+        let setup = scope.spawn(|| proxy.connected(Instant::now() + SETUP, &cancel));
+        let mut packet = [0; 256];
+        assert_eq!(target.recv_from(&mut packet).unwrap().0, 18);
+        assert_eq!(&packet[..3], b"Pre");
+        assert!(packet[3..15].iter().all(u8::is_ascii_alphabetic));
+        assert!(packet[15..18].iter().all(u8::is_ascii_digit));
+        assert_eq!(target.recv_from(&mut packet).unwrap().0, 2);
+        assert_eq!(&packet[..2], b"Vx");
+        for _ in 0..2 {
+            assert_eq!(target.recv_from(&mut packet).unwrap().0, 13);
+        }
+        assert_eq!(target.recv_from(&mut packet).unwrap().0, 160);
+        assert!((101..=110).contains(&u32::from_le_bytes(packet[12..16].try_into().unwrap())));
+        cancel.cancel();
+        assert!(setup.join().unwrap().is_err());
+    });
+    for invalid in [
+        r#"{"h1":"1-3"}"#,
+        r#"{"s4":65500}"#,
+        r#"{"i1":"<r 65508>"}"#,
+        r#"{"jmin":30,"jmax":1}"#,
+    ] {
+        cfg.options.insert(
+            "amnezia-wg-option".into(),
+            nextjson::from_str(invalid).unwrap(),
+        );
+        assert!(WireguardOutbound::new(cfg.clone()).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires the Go peer in tests/fixtures/amneziawg"]
+fn amneziawg_interop_with_official_device() {
+    use crate::crypto::codec::hex_encode;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+
+    let exe = std::fs::canonicalize(std::env::var_os("CORDUIT_AMNEZIAWG_PEER").unwrap()).unwrap();
+    let wait = Duration::from_secs(5);
+    for (wire, options) in [
+        (
+            "s1=14\ns2=27\nh1=101\nh2=102\nh3=103\nh4=104",
+            r#"{"S1":14,"S2":27,"H1":101,"H2":102,"H3":103,"H4":104,"Jc":2,"Jmin":30,"Jmax":120}"#,
+        ),
+        (
+            "s1=21\ns2=19\ns3=17\ns4=13\nh1=201-210\nh2=301-310\nh3=401-410\nh4=501-510",
+            r#"{"s1":21,"s2":19,"s3":17,"s4":13,"h1":"201-210","h2":"301-310","h3":"401-410","h4":"501-510","jc":3,"jmin":51,"jmax":59,"i1":"<b 0x5170><t><r 8><rc 12><rd 4>"}"#,
+        ),
+    ] {
+        let (client_key, client_public) = generate_keypair().unwrap();
+        let (server_key, server_public) = generate_keypair().unwrap();
+        let mut psk = [0u8; 32];
+        getrandom::fill(&mut psk).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("peer.conf");
+        std::fs::write(&file, format!(
+            "private_key={}\n{wire}\npublic_key={}\npreshared_key={}\nallowed_ip=198.18.0.1/32\n",
+            hex_encode(&server_key), hex_encode(&client_public), hex_encode(&psk),
+        )).unwrap();
+        let mut peer = crate::engine::outbound::test_peer::Peer(
+            Command::new(&exe)
+                .arg(file)
+                .env("GOMAXPROCS", "2")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = peer.0.stdout.take().unwrap();
+        let (ready, port) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(stdout).read_line(&mut line).unwrap();
+            let _ = ready.send(line.trim().parse::<u16>());
+        });
+        let port = port.recv_timeout(wait).unwrap().unwrap();
+        let mut cfg = config("198.18.0.1", ([127, 0, 0, 1], port).into(), server_public);
+        cfg.options
+            .insert("private-key".into(), encode(&client_key).into());
+        cfg.options
+            .insert("preshared-key".into(), encode(&psk).into());
+        cfg.options.insert(
+            "amnezia-wg-option".into(),
+            nextjson::from_str(options).unwrap(),
+        );
+        let out = WireguardOutbound::new(cfg).unwrap();
+        let tcp = TargetAddr::Ip("198.18.0.2:8080".parse().unwrap());
+        let mut stream = out.open_hop(&tcp, Instant::now() + wait, None).unwrap();
+        stream.set_read_timeout(Some(wait)).unwrap();
+        stream.set_write_timeout(Some(wait)).unwrap();
+        let payload: Vec<_> = (0..33_013).map(|i| (i % 251) as u8).collect();
+        stream.write_all(&payload).unwrap();
+        let mut reply = vec![0; payload.len()];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, payload);
+        let udp = TargetAddr::Ip("198.18.0.2:8081".parse().unwrap());
+        let (send, receive) = mpsc::channel();
+        let sink = UdpReplySink::new(move |source, bytes| {
+            send.send((source.clone(), bytes.to_vec())).unwrap()
+        });
+        for bytes in [b"first".as_slice(), b"second", &[]] {
+            out.udp_submit(&udp, bytes, &sink).unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    receive.recv_timeout(wait).unwrap(),
+                    (udp.clone(), bytes.to_vec())
+                );
+            }
+        }
+        out.disconnect().unwrap();
+        drop(peer);
+    }
+}
+
+#[test]
 fn test_wireguard_outbound_server_addr() {
     let mut cfg = config(
         "10.0.0.2",
@@ -229,7 +358,7 @@ fn rekey_delivers_late_packets_once_and_keeps_the_association() {
         .unwrap();
     let addr = SocketAddr::new(local, *link.stack.lock().ports.iter().next().unwrap());
     thread::scope(|scope| {
-        let worker = scope.spawn(|| link.drive(client, tunnel, 1420));
+        let worker = scope.spawn(|| link.drive(client, tunnel, 1420, None));
         struct Stop<'a>(&'a Link);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {

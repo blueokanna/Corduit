@@ -211,25 +211,89 @@ fn round_trip_us(mut client: &TcpStream, mut server: &TcpStream) -> [f64; 3] {
     [50, 95, 99].map(|p| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6)
 }
 
-fn transfer(mut from: &TcpStream, mut to: &TcpStream, marker: u8, chunks: usize) -> f64 {
+fn transfer(from: &TcpStream, to: &TcpStream, marker: u8, chunks: usize) -> f64 {
     let started = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut data = vec![0; CHUNK];
-            for index in 0..chunks {
-                data.fill(index as u8 ^ marker);
-                from.write_all(&data).unwrap();
-            }
+            send_chunks(from, &mut data, marker, chunks);
         });
         let mut data = vec![0; CHUNK];
         let mut expected = vec![0; CHUNK];
-        for index in 0..chunks {
-            to.read_exact(&mut data).unwrap();
-            expected.fill(index as u8 ^ marker);
-            assert!(data == expected, "corrupt payload in chunk {index}");
-        }
+        check_chunks(to, &mut data, &mut expected, marker, chunks);
     });
     (CHUNK * chunks) as f64 / 1048576.0 / started.elapsed().as_secs_f64()
+}
+
+fn send_chunks(mut to: &TcpStream, data: &mut [u8], marker: u8, chunks: usize) {
+    for index in 0..chunks {
+        data.fill(index as u8 ^ marker);
+        to.write_all(data).unwrap();
+    }
+}
+
+fn check_chunks(
+    mut from: &TcpStream,
+    data: &mut [u8],
+    expected: &mut [u8],
+    marker: u8,
+    chunks: usize,
+) {
+    for index in 0..chunks {
+        from.read_exact(data).unwrap();
+        expected.fill(index as u8 ^ marker);
+        assert!(data == expected, "corrupt payload in chunk {index}");
+    }
+}
+
+fn parallel_download(connections: &[(TcpStream, TcpStream); PARALLEL]) -> [Duration; PARALLEL] {
+    use std::sync::{OnceLock, mpsc};
+
+    // Publishing None on unwind releases already spawned threads if setup fails.
+    struct StartGuard<'a>(&'a OnceLock<Option<Instant>>);
+    impl Drop for StartGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.set(None);
+        }
+    }
+
+    let start = OnceLock::new();
+    let (ready, setup) = mpsc::channel();
+    let mut finished = [Duration::ZERO; PARALLEL];
+    std::thread::scope(|scope| {
+        let _guard = StartGuard(&start);
+        for (i, ((client, server), end)) in connections.iter().zip(&mut finished).enumerate() {
+            let marker = i as u8;
+            let chunks = CHUNKS / PARALLEL;
+            let mut outgoing = vec![0; CHUNK];
+            let mut incoming = vec![0; CHUNK];
+            let mut expected = vec![0; CHUNK];
+            let start = &start;
+            let send_ready = ready.clone();
+            scope.spawn(move || {
+                send_ready.send(()).unwrap();
+                if start.wait().is_some() {
+                    send_chunks(server, &mut outgoing, marker, chunks);
+                }
+            });
+            let receive_ready = ready.clone();
+            scope.spawn(move || {
+                receive_ready.send(()).unwrap();
+                if let Some(started) = start.wait() {
+                    check_chunks(client, &mut incoming, &mut expected, marker, chunks);
+                    *end = started.elapsed();
+                }
+            });
+        }
+        drop(ready);
+        for _ in 0..2 * PARALLEL {
+            setup
+                .recv_timeout(IO_TIMEOUT)
+                .expect("download worker startup");
+        }
+        start.set(Some(Instant::now())).unwrap();
+    });
+    finished
 }
 
 mod relay {
@@ -327,19 +391,9 @@ fn main() {
         transfer(server, client, 255, CHUNKS);
     });
     let duplex = (2 * CHUNK * CHUNKS) as f64 / 1048576.0 / start.elapsed().as_secs_f64();
-    let mut finished = [Duration::ZERO; PARALLEL];
-    let start = Instant::now();
-    std::thread::scope(|scope| {
-        for (i, ((client, server), end)) in connections.iter().zip(&mut finished).enumerate() {
-            scope.spawn(move || {
-                transfer(server, client, i as u8, CHUNKS / PARALLEL);
-                if trace {
-                    *end = start.elapsed();
-                }
-            });
-        }
-    });
-    let parallel = (CHUNK * CHUNKS) as f64 / 1048576.0 / start.elapsed().as_secs_f64();
+    let finished = parallel_download(connections.first_chunk().unwrap());
+    let elapsed = finished.iter().max().unwrap().as_secs_f64();
+    let parallel = (CHUNK * CHUNKS) as f64 / 1048576.0 / elapsed;
     let loaded = sample(pid);
     let cpu_ms = loaded
         .cpu_ms

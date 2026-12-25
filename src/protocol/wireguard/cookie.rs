@@ -25,8 +25,12 @@ impl HandshakeFlight {
     pub(crate) fn begin(
         &mut self,
         tunnel: &mut WireGuardTunnel,
+        wire_type: u32,
     ) -> Result<Vec<u8>, WireGuardError> {
         let mut init = tunnel.initiate_handshake()?;
+        if wire_type != 1 {
+            super::amnezia::set_initiation_type(&mut init, wire_type, &tunnel.peer_public_key)?;
+        }
         self.pending = Some((
             u32::from_le_bytes(init[4..8].try_into().unwrap()),
             init[116..132].try_into().unwrap(),
@@ -48,6 +52,7 @@ impl HandshakeFlight {
         &mut self,
         tunnel: &mut WireGuardTunnel,
         packet: &[u8],
+        wire_type: u32,
     ) -> Result<Option<Vec<u8>>, WireGuardError> {
         let Some((index, aad)) = self.pending else {
             return Ok(None);
@@ -72,7 +77,7 @@ impl HandshakeFlight {
                 .map_err(|_| WireGuardError::InvalidPacket)?,
             Instant::now(),
         ));
-        let retry = self.begin(tunnel)?;
+        let retry = self.begin(tunnel, wire_type)?;
         self.pending = None;
         Ok(Some(retry))
     }
@@ -107,7 +112,7 @@ mod tests {
             "127.0.0.1:51820".parse().unwrap(),
         );
         let mut flight = HandshakeFlight::default();
-        let init = flight.begin(&mut client).unwrap();
+        let init = flight.begin(&mut client, 1).unwrap();
         let nonce = [0x51; 24];
         let cookie = [0x39; 16];
         let (c, iv) = cipher(&public, &nonce);
@@ -115,11 +120,11 @@ mod tests {
         let mut response = [&[3, 0, 0, 0][..], &init[4..8], &nonce, &sealed].concat();
         for i in [0, 4, 8, 32, 63] {
             response[i] ^= 1;
-            assert!(flight.retry(&mut client, &response).unwrap().is_none());
+            assert!(flight.retry(&mut client, &response, 1).unwrap().is_none());
             response[i] ^= 1;
         }
-        let retry = flight.retry(&mut client, &response).unwrap().unwrap();
-        assert!(flight.retry(&mut client, &response).unwrap().is_none());
+        let retry = flight.retry(&mut client, &response, 1).unwrap().unwrap();
+        assert!(flight.retry(&mut client, &response, 1).unwrap().is_none());
         assert_ne!(init[8..40], retry[8..40]);
         assert_eq!(retry[132..], mac(&cookie, &retry[..132]).unwrap());
         let mut peer = HandshakeState::new_responder(private, public, None).unwrap();
@@ -129,6 +134,6 @@ mod tests {
             .process_handshake_response(&peer.create_response().unwrap().0.to_bytes())
             .unwrap();
         flight.cookie.as_mut().unwrap().1 -= Duration::from_secs(116);
-        assert_eq!(flight.begin(&mut client).unwrap()[132..], [0; 16]);
+        assert_eq!(flight.begin(&mut client, 1).unwrap()[132..], [0; 16]);
     }
 }

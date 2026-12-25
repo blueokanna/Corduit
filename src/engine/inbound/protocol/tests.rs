@@ -319,7 +319,7 @@ impl Fixture {
     }
 
     fn start(kind: InboundType, udp: bool, vision: bool) -> Self {
-        Self::configured(kind, udp, vision, "aes-128-gcm", PASSWORD)
+        Self::configured(kind, udp, vision, "aes-128-gcm", PASSWORD, None)
     }
 
     fn configured(
@@ -328,6 +328,7 @@ impl Fixture {
         vision: bool,
         method: &str,
         password: &str,
+        snell_mode: Option<&str>,
     ) -> Self {
         let cfg: Config = nextjson::from_str(r#"{
             "outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"reject","tag":"DENY"}],
@@ -358,12 +359,18 @@ impl Fixture {
         }
         if kind == InboundType::Snell {
             inbound.options = [
-                ("version".into(), 4u64.into()),
+                (
+                    "version".into(),
+                    if snell_mode.is_some() { 6u64 } else { 4u64 }.into(),
+                ),
                 ("psk".into(), PASSWORD.into()),
                 ("user".into(), "alice".into()),
                 ("udp".into(), udp.into()),
             ]
             .into();
+            if let Some(mode) = snell_mode {
+                inbound.options.insert("mode".into(), mode.into());
+            }
         } else if kind == InboundType::Shadowsocks {
             inbound.options = [
                 ("cipher".into(), method.into()),
@@ -1226,9 +1233,25 @@ fn sing_box_tcp_and_multi_reply_udp() {
     }
 }
 
+#[test]
+#[ignore = "requires a sing-box release with Snell v6 such as 1.14.11"]
+fn sing_box_snell_v6_ingress_tcp_and_udp() {
+    for mode in ["default", "unshaped", "unsafe-raw"] {
+        check_client(InboundType::Snell, mode, "aes-128-gcm", PASSWORD);
+    }
+}
+
 fn check_client(kind: InboundType, encoding: &str, method: &str, password: &str) {
     eprintln!("sing-box client {kind:?} encoding={encoding} method={method}");
-    let fixture = Fixture::configured(kind, true, encoding == "vision", method, password);
+    let snell_mode = (kind == InboundType::Snell && encoding != "4").then_some(encoding);
+    let fixture = Fixture::configured(
+        kind,
+        true,
+        encoding == "vision",
+        method,
+        password,
+        snell_mode,
+    );
     let (origin, dest, udp) = loopback_pair();
     origin.set_nonblocking(true).unwrap();
     udp.set_read_timeout(Some(WAIT)).unwrap();
@@ -1238,7 +1261,15 @@ fn check_client(kind: InboundType, encoding: &str, method: &str, password: &str)
         .tempdir_in(".")
         .unwrap();
     let settings = match kind {
-        InboundType::Snell => format!(r#""type":"snell","version":4,"psk":"{PASSWORD}""#),
+        InboundType::Snell => {
+            if let Some(mode) = snell_mode {
+                format!(
+                    r#""type":"snell","version":6,"psk":"{PASSWORD}","mode":"{mode}","reuse":false"#
+                )
+            } else {
+                format!(r#""type":"snell","version":4,"psk":"{PASSWORD}""#)
+            }
+        }
         InboundType::Trojan => format!(r#""type":"trojan","password":"{PASSWORD}""#),
         InboundType::Vless if encoding == "vision" => {
             format!(

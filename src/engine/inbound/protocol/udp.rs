@@ -57,7 +57,7 @@ impl Channel {
         let sink = UdpReplySink::with_source_preference(
             tracked.tracker(),
             match framing {
-                wire::Framing::Snell => ReplyAddress::RequireIp,
+                wire::Framing::Snell | wire::Framing::SnellV6 => ReplyAddress::RequireIp,
                 wire::Framing::Uot | wire::Framing::Xudp { .. } | wire::Framing::Trojan => {
                     ReplyAddress::PreferIp
                 }

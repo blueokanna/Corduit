@@ -172,7 +172,17 @@ impl OutboundConfig {
             ),
             Hysteria | GostRelay => Some(1),
             Hysteria2 | Ikev2 | Ssh => Some(2),
-            ShadowTls | Mieru => Some(3),
+            ShadowTls => Some(
+                self.options
+                    .get("version")
+                    .and_then(|value| {
+                        value
+                            .as_u64()
+                            .or_else(|| value.as_str()?.trim().parse().ok())
+                    })
+                    .unwrap_or(3),
+            ),
+            Mieru => Some(3),
             Snell => Some(
                 self.options
                     .get("version")
@@ -208,6 +218,11 @@ impl OutboundConfig {
                 Unsupported
             }
             Naive | AnyTls if uot => Association,
+            Ssh if cfg!(feature = "ip-tunnel")
+                && self.options.get("udp").and_then(|v| v.as_bool()) == Some(true) =>
+            {
+                Association
+            }
             Direct | Socks5 | Vless | Shadowsocks | Wireguard | Masque | ConnectIp | Ikev2
             | Sstp | Tailscale | Easytier | OpenVpn | Trojan | Tuic | Hysteria | Snell
             | ShadowsocksR | Mieru | GostRelay | ShadowQuic | Vmess => Association,
