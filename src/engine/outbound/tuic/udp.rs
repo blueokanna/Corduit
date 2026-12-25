@@ -5,6 +5,7 @@ use super::{
     parse_udp_packet, validate_udp,
 };
 use crate::engine::outbound::quic_relay::{Associations, remaining};
+use crate::protocol::quic::ReceivedDatagram;
 use bytes::{Buf, BufMut};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -78,7 +79,7 @@ pub(super) struct Reader(Vec<Incoming>);
 impl Reader {
     // A stalled stream must not prevent replies on another stream. Limit both
     // the number and lifetime of partially received packets, and require FIN.
-    fn poll(&mut self, conn: &ClientConnection) -> Result<Option<Vec<u8>>> {
+    fn poll(&mut self, conn: &ClientConnection) -> Result<Option<ReceivedDatagram>> {
         while self.0.len() < MAX_PENDING {
             let Some(stream) = conn
                 .try_accept_uni()
@@ -106,7 +107,7 @@ impl Reader {
                         index += 1;
                         break;
                     }
-                    Ok(Some(0)) => return Ok(Some(self.0.swap_remove(index).buffer)),
+                    Ok(Some(0)) => return Ok(Some(self.0.swap_remove(index).buffer.into())),
                     Ok(Some(n)) if pending.buffer.len() + n <= MAX_STREAM => {
                         pending.buffer.extend_from_slice(&scratch[..n])
                     }
@@ -204,7 +205,7 @@ impl UdpRelay for TuicConnection {
         Ok(())
     }
 
-    fn poll(&self, reader: &mut Reader) -> Result<Option<Vec<u8>>> {
+    fn poll(&self, reader: &mut Reader) -> Result<Option<ReceivedDatagram>> {
         match self.udp_relay_mode {
             UdpRelayMode::Native => self
                 .connection

@@ -8,7 +8,7 @@ use crate::engine::outbound::TargetAddr;
 use crate::engine::outbound::quic_relay::{
     Associations, Packet, UdpRelay, remaining, validate_udp,
 };
-use crate::protocol::quic::{QuicRecvStream, QuicSendStream};
+use crate::protocol::quic::{QuicRecvStream, QuicSendStream, ReceivedDatagram};
 use bytes::{Buf, BufMut};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
@@ -144,7 +144,7 @@ impl UdpRelay for HysteriaConnection {
         })
     }
 
-    fn poll(&self, _: &mut ()) -> Result<Option<Vec<u8>>> {
+    fn poll(&self, _: &mut ()) -> Result<Option<ReceivedDatagram>> {
         self.conn
             .try_datagram()
             .map_err(|e| Error::network(format!("Hysteria UDP receive: {e}")))

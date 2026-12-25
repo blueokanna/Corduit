@@ -30,6 +30,7 @@ use courierust::courierust_quic::protection::{PacketKey, verify_retry_integrity}
 use courierust::courierust_tls::crypto::rng::{self, ChaChaRng};
 
 use super::config::{ClientConfig, CongestionControl};
+use super::datagram::ReceivedDatagram;
 use super::error::{QuicError, Result};
 use super::obfs::PacketObfs;
 use super::tls13::{Tls13Client, TransportParameters};
@@ -480,7 +481,7 @@ pub(crate) struct ConnState {
     /// Outbound datagrams waiting to be sent.
     datagram_tx: VecDeque<Vec<u8>>,
     max_datagram_frame_size: usize,
-    pub(crate) datagram_rx: VecDeque<Vec<u8>>,
+    datagram_rx: VecDeque<ReceivedDatagram>,
     pub(crate) datagram_notify: Arc<Notify>,
     pub(crate) streams_notify: Arc<Notify>,
     pub(crate) handshake_complete: bool,
@@ -959,7 +960,9 @@ impl QuicConn {
             st.phase
                 .open(&mut st.spaces[space.index()], pn, header, body, pto)?
         };
-        let Some(plain) = plain else { return Ok(()) };
+        let Some(mut plain) = plain else {
+            return Ok(());
+        };
         if let Some(range) = scid {
             let source = &header[range];
             if space == PnSpace::Initial && st.spaces[0].ack_queue.is_empty() {
@@ -971,6 +974,15 @@ impl QuicConn {
         }
         st.last_recv = Instant::now();
         let mut ack_eliciting = !long && st.phase.ack_required();
+        // A successful take consumes the entire plaintext. The normal loop
+        // still validates mixed packets, invalid lengths and oversized frames.
+        if space == PnSpace::Application
+            && let Some(packet) =
+                ReceivedDatagram::take_single(&mut plain, st.max_datagram_frame_size)
+        {
+            st.enqueue_datagram(packet);
+            ack_eliciting = true;
+        }
         let mut pos = 0usize;
         while pos < plain.len() {
             let (frame, used) =
@@ -1146,12 +1158,7 @@ impl QuicConn {
                 Ok(())
             }
             Frame::Datagram { data, .. } => {
-                if st.datagram_rx.len() >= MAX_DATAGRAM_QUEUE {
-                    st.datagram_rx.pop_front();
-                }
-                st.datagram_rx.push_back(data);
-                st.datagram_notify.notify_waiters();
-                st.streams_notify.notify_waiters();
+                st.enqueue_datagram(data.into());
                 Ok(())
             }
             Frame::NewConnectionId { .. }
@@ -2224,7 +2231,7 @@ impl QuicConn {
         Ok(())
     }
 
-    pub(crate) fn pop_datagram(&self, st: &mut ConnState) -> Option<Vec<u8>> {
+    pub(crate) fn pop_datagram(&self, st: &mut ConnState) -> Option<ReceivedDatagram> {
         st.datagram_rx.pop_front()
     }
 
@@ -2250,6 +2257,15 @@ impl QuicConn {
 }
 
 impl ConnState {
+    fn enqueue_datagram(&mut self, packet: ReceivedDatagram) {
+        if self.datagram_rx.len() >= MAX_DATAGRAM_QUEUE {
+            self.datagram_rx.pop_front();
+        }
+        self.datagram_rx.push_back(packet);
+        self.datagram_notify.notify_waiters();
+        self.streams_notify.notify_waiters();
+    }
+
     fn next_wait(&self, now: Instant, burst: usize) -> Duration {
         if burst >= MAX_BURST {
             return Duration::ZERO;
@@ -2516,7 +2532,7 @@ mod tests {
         assert!(!burst.is_empty());
         {
             let mut st = conn.lock();
-            st.datagram_rx.push_back(vec![1]);
+            st.datagram_rx.push_back(vec![1].into());
             st.datagram_tx.push_back(vec![2]);
         }
         // Simulate an old binding without changing the network for other tests.
@@ -2648,7 +2664,10 @@ mod tests {
         for bytes in [&fresh, &fresh, &late, &early, &late] {
             conn.process_inbound(&mut st, &mut bytes.clone()).unwrap();
         }
-        assert_eq!(st.datagram_rx, [vec![1], vec![3], vec![2]]);
+        for expected in [1, 3, 2] {
+            assert_eq!(st.datagram_rx.pop_front().unwrap().into_vec(0), [expected]);
+        }
+        assert!(st.datagram_rx.is_empty());
         assert!(st.phase.ack_required());
         let mut replies = conn.build_outbound(&mut st);
         assert_eq!(replies.len(), 1);
@@ -2932,7 +2951,9 @@ mod tests {
         let mut full = packet(1, 4, &frame);
         assert_eq!(full.len() as u64, tp.max_udp_payload_size);
         conn.process_inbound(&mut st, &mut full).unwrap();
-        assert_eq!(st.datagram_rx.pop_front().unwrap(), &frame[1..]);
+        assert_eq!(&*st.datagram_rx.pop_front().unwrap(), &frame[1..]);
+        assert!(st.spaces[app].ack_pending);
+        assert!(st.datagram_notify.notified() && st.streams_notify.notified());
 
         // The same payload fits with a two-byte LEN. A four-byte encoding
         // exceeds the frame limit even though the whole packet still fits.
@@ -2941,7 +2962,7 @@ mod tests {
         frame[1..3].copy_from_slice(&(0x4000 | size as u16).to_be_bytes());
         conn.process_inbound(&mut st, &mut packet(2, 1, &frame))
             .unwrap();
-        assert_eq!(st.datagram_rx.pop_front().unwrap(), &frame[3..]);
+        assert_eq!(&*st.datagram_rx.pop_front().unwrap(), &frame[3..]);
         frame.splice(1..3, (0x8000_0000 | size as u32).to_be_bytes());
         let mut oversized = packet(3, 1, &frame);
         assert!(oversized.len() as u64 <= tp.max_udp_payload_size);
@@ -2951,6 +2972,42 @@ mod tests {
         ));
         assert!(st.datagram_rx.is_empty());
         assert_eq!(st.spaces[app].largest_recv_pn, 2);
+    }
+
+    #[test]
+    fn mixed_and_single_datagrams_share_order_eviction_and_acknowledgement() {
+        use courierust::courierust_quic::protection::TLS_AES_128_GCM_SHA256;
+
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        let key = PacketKey::from_secret(TLS_AES_128_GCM_SHA256, &[1; 32]).unwrap();
+        let app = PnSpace::Application.index();
+        st.spaces[app].key = Some(key.clone());
+        let mut receive = |pn: u64, frame: &[u8]| {
+            let mut header = packet::encode_short(&st.scid, pn, 4, false).unwrap();
+            let body = key.seal(pn, &header, frame).unwrap();
+            header.extend_from_slice(&body);
+            key.protect_header(&mut header, 1 + st.scid.len(), false)
+                .unwrap();
+            conn.process_inbound(&mut st, &mut header)
+        };
+        for pn in 0..MAX_DATAGRAM_QUEUE as u64 {
+            receive(pn, &[0x30, pn as u8]).unwrap();
+        }
+        let next = MAX_DATAGRAM_QUEUE as u64;
+        receive(next, &[0x31, 1, 0xaa, 1, 0x30, 0xbb]).unwrap();
+        receive(next + 1, &[0x31, 0]).unwrap();
+        receive(next + 1, &[0x30, 0xcc]).unwrap(); // duplicate packet number
+        assert!(receive(next + 2, &[0x31, 2, 1]).is_err());
+        assert_eq!(st.spaces[app].largest_recv_pn, next + 1);
+        assert_eq!(st.datagram_rx.len(), MAX_DATAGRAM_QUEUE);
+        for i in 3..MAX_DATAGRAM_QUEUE {
+            assert_eq!(&*conn.pop_datagram(&mut st).unwrap(), &[i as u8]);
+        }
+        assert_eq!(&*conn.pop_datagram(&mut st).unwrap(), &[0xaa]);
+        assert_eq!(&*conn.pop_datagram(&mut st).unwrap(), &[0xbb]);
+        assert!(conn.pop_datagram(&mut st).unwrap().is_empty());
+        assert!(conn.pop_datagram(&mut st).is_none());
     }
 
     #[test]

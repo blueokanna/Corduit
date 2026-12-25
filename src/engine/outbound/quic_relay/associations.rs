@@ -3,7 +3,7 @@ use super::{Fragments, remaining};
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::udp_sessions::{SessionSink, matches_source};
 use crate::engine::outbound::{TargetAddr, UdpReplySink};
-use crate::protocol::quic::{QuicRecvStream, QuicSendStream};
+use crate::protocol::quic::{QuicRecvStream, QuicSendStream, ReceivedDatagram};
 use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -216,7 +216,7 @@ pub(in crate::engine::outbound) trait UdpRelay:
     fn dissociate(&self, _id: u32, _end: Instant) {}
     fn send_udp_until(&self, id: u32, target: &TargetAddr, data: &[u8], end: Instant)
     -> Result<()>;
-    fn poll(&self, reader: &mut Self::Reader) -> Result<Option<Vec<u8>>>;
+    fn poll(&self, reader: &mut Self::Reader) -> Result<Option<ReceivedDatagram>>;
     fn parse<'a>(&self, frame: &'a [u8]) -> Result<Packet<'a>>;
 
     fn check_alive(&self) -> Result<()> {
@@ -387,7 +387,7 @@ fn closed_connections_reject_registration_and_queued_one_shot_answers() {
             self.closed.store(true, Ordering::Release);
             Ok(())
         }
-        fn poll(&self, _: &mut ()) -> Result<Option<Vec<u8>>> {
+        fn poll(&self, _: &mut ()) -> Result<Option<ReceivedDatagram>> {
             Ok(None)
         }
         fn parse<'a>(&self, _: &'a [u8]) -> Result<Packet<'a>> {

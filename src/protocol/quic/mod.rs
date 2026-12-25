@@ -36,6 +36,7 @@
 
 mod client;
 mod config;
+mod datagram;
 mod error;
 mod obfs;
 mod stream;
@@ -44,6 +45,7 @@ mod transport;
 
 pub use client::{ClientConnection, QuicClient};
 pub use config::{ClientConfig, CongestionControl};
+pub(crate) use datagram::ReceivedDatagram;
 pub use error::{QuicError, Result};
 pub use obfs::{PacketObfs, Salamander, XPlus};
 pub use stream::{QuicRecvStream, QuicSendStream, QuicStreamPair};

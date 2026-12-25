@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::config::ClientConfig;
+use super::datagram::ReceivedDatagram;
 use super::error::{QuicError, Result};
 use super::stream::{QuicRecvStream, QuicSendStream};
 use super::transport::QuicConn;
@@ -168,7 +169,7 @@ impl ClientConnection {
             .map(|id| QuicRecvStream::new(self.conn.clone(), id)))
     }
 
-    pub(crate) fn try_datagram(&self) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn try_datagram(&self) -> Result<Option<ReceivedDatagram>> {
         let mut st = self.conn.lock();
         if let Some(error) = &st.closed {
             return Err(error.clone());
@@ -341,7 +342,8 @@ impl ClientConnection {
                     return Err(e.clone());
                 }
                 if let Some(d) = self.conn.pop_datagram(&mut st) {
-                    return Ok(d);
+                    drop(st);
+                    return Ok(d.into_vec(0));
                 }
             }
             self.conn

@@ -49,7 +49,7 @@ use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::protocol::quic::{
     ClientConfig as QuicClientConfig, ClientConnection, PacketObfs, QuicRecvStream, QuicSendStream,
-    QuicStreamPair, Salamander,
+    QuicStreamPair, ReceivedDatagram, Salamander,
 };
 use bytes::Buf;
 use std::io::{self, Read};
@@ -227,7 +227,7 @@ impl UdpRelay for Hysteria2Connection {
         Ok((self.associations.allocate_id(u32::MAX)?, None))
     }
 
-    fn poll(&self, _: &mut ()) -> Result<Option<Vec<u8>>> {
+    fn poll(&self, _: &mut ()) -> Result<Option<ReceivedDatagram>> {
         self.connection
             .try_datagram()
             .map_err(|e| Error::network(format!("Hysteria2 UDP receive: {e}")))

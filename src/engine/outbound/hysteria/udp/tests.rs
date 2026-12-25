@@ -100,10 +100,10 @@ impl UdpRelay for Loopback {
             Ok(())
         })
     }
-    fn poll(&self, _: &mut ()) -> Result<Option<Vec<u8>>> {
+    fn poll(&self, _: &mut ()) -> Result<Option<ReceivedDatagram>> {
         let mut buf = [0; 1200];
         match self.socket.recv(&mut buf) {
-            Ok(n) => Ok(Some(buf[..n].to_vec())),
+            Ok(n) => Ok(Some(buf[..n].to_vec().into())),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e.into()),
         }

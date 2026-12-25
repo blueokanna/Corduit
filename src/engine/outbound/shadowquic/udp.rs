@@ -6,7 +6,7 @@ use super::{
 };
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::udp_sessions::SessionSink;
-use crate::protocol::quic::{QuicRecvStream, QuicSendStream};
+use crate::protocol::quic::{QuicRecvStream, QuicSendStream, ReceivedDatagram};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak, mpsc};
@@ -145,7 +145,7 @@ struct Table {
     entries: HashMap<u16, Association>,
     routes: HashMap<u16, u16>,
     retired: HashMap<u16, Instant>,
-    pending: VecDeque<(Instant, Vec<u8>)>,
+    pending: VecDeque<(Instant, ReceivedDatagram)>,
     next: u16,
     running: bool,
 }
@@ -155,7 +155,7 @@ struct Delivery {
     sink: Arc<UdpReplySink>,
     target: TargetAddr,
     // Keep the decoded DATAGRAM allocation, including the two-byte server ID.
-    packet: Vec<u8>,
+    packet: ReceivedDatagram,
 }
 
 impl Table {
@@ -201,7 +201,7 @@ impl Table {
         }
     }
 
-    fn receive(&mut self, at: Instant, mut packet: Vec<u8>) -> Option<Delivery> {
+    fn receive(&mut self, at: Instant, packet: ReceivedDatagram) -> Option<Delivery> {
         if at.elapsed() >= REORDER_WINDOW {
             return None;
         }
@@ -235,8 +235,7 @@ impl Table {
                 packet,
             }),
             Recipient::One(tx, _) => {
-                packet.drain(..2);
-                let _ = tx.try_send(packet);
+                let _ = tx.try_send(packet.into_vec(2));
                 self.remove(client);
                 None
             }
@@ -408,7 +407,7 @@ mod tests {
                     healthy.clone()
                 },
                 target: target.clone(),
-                packet,
+                packet: packet.into(),
             });
         }
         let mut retired = Vec::new();
