@@ -38,7 +38,8 @@ use super::h3;
 #[cfg(test)]
 use super::quic_relay::Fragments;
 use super::quic_relay::{
-    Associations, ControlReader, Packet, UdpRelay, remaining, skip_field, validate_udp,
+    Associations, ControlReader, Packet, UdpRelay, format_address, remaining, skip_field,
+    validate_udp,
 };
 use super::quic_session::{QuicSession, SessionCache};
 use crate::common::CancellationToken;
@@ -64,6 +65,8 @@ const HY2_TCP_REQUEST_ID: u64 = 0x401;
 const H3_FRAME_HEADERS: u64 = 0x01;
 /// Max UDP relay payload per QUIC datagram
 const MAX_DATAGRAM_PAYLOAD: usize = 1100;
+/// A validated UDP name has at most 255 bytes, followed by a colon and port.
+const UDP_ADDRESS: usize = 255 + ":65535".len();
 /// Cap for auth / TCP response strings.
 const MAX_RESPONSE_STRING: usize = 4096;
 
@@ -246,14 +249,14 @@ impl UdpRelay for Hysteria2Connection {
     ) -> Result<()> {
         remaining(end)?;
 
-        let addr = encode_address(target);
-        let header_len = 4 + 2 + 1 + 1 + varint_len(addr.len() as u64) + addr.len();
-        let max_chunk = MAX_DATAGRAM_PAYLOAD.saturating_sub(header_len);
+        let mut storage = [0; UDP_ADDRESS];
+        let addr = format_address(&mut storage, target)?;
+        let max_chunk = MAX_DATAGRAM_PAYLOAD.saturating_sub(udp_header_len(addr));
         if max_chunk == 0 || data.len() > 65535 {
             return Err(Error::protocol("Hysteria2 UDP payload or target too large"));
         }
         if data.len() <= max_chunk {
-            let msg = write_udp_message(session_id, 0, 0, 1, &addr, data);
+            let msg = write_udp_message(session_id, 0, 0, 1, addr, data);
             self.connection
                 .send_datagram(msg)
                 .map_err(|e| Error::network(format!("Failed to send UDP datagram: {e}")))?;
@@ -281,7 +284,7 @@ impl UdpRelay for Hysteria2Connection {
                 packet_id,
                 i as u8,
                 frag_count as u8,
-                &addr,
+                addr,
                 chunk,
             );
             self.connection
@@ -413,22 +416,26 @@ fn parse_address(s: &str) -> Result<TargetAddr> {
     }
 }
 
+fn udp_header_len(addr: &[u8]) -> usize {
+    4 + 2 + 1 + 1 + varint_len(addr.len() as u64) + addr.len()
+}
+
 /// Encode one UDP relay message (Hysteria 2 spec).
 fn write_udp_message(
     session_id: u32,
     packet_id: u16,
     frag_id: u8,
     frag_count: u8,
-    addr: &str,
+    addr: &[u8],
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut full = Vec::with_capacity(addr.len() + payload.len() + 16);
+    let mut full = Vec::with_capacity(udp_header_len(addr) + payload.len());
     full.extend_from_slice(&session_id.to_be_bytes());
     full.extend_from_slice(&packet_id.to_be_bytes());
     full.push(frag_id);
     full.push(frag_count);
     write_varint(&mut full, addr.len() as u64);
-    full.extend_from_slice(addr.as_bytes());
+    full.extend_from_slice(addr);
     full.extend_from_slice(payload);
     full
 }
@@ -840,7 +847,9 @@ mod tests {
     fn test_udp_message_roundtrip() {
         let target = TargetAddr::Domain("example.com".to_string(), 443);
         let payload = b"hello hysteria2 udp";
-        let msg = write_udp_message(0xdeadbeef, 0x1234, 2, 5, &encode_address(&target), payload);
+        let mut storage = [0; UDP_ADDRESS];
+        let addr = format_address(&mut storage, &target).unwrap();
+        let msg = write_udp_message(0xdeadbeef, 0x1234, 2, 5, addr, payload);
 
         let packet = parse_udp_message(&msg).unwrap();
         assert_eq!(packet.assoc_id, 0xdeadbeef);
@@ -853,6 +862,38 @@ mod tests {
             packet.payload,
             &msg[msg.len() - payload.len()..]
         ));
+    }
+
+    #[test]
+    fn udp_address_fits_the_validated_limit_and_preserves_fragment_capacity() {
+        let mut storage = [0; UDP_ADDRESS];
+        for target in [
+            TargetAddr::Ip("192.0.2.1:53".parse().unwrap()),
+            TargetAddr::Ip(
+                "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
+                    .parse()
+                    .unwrap(),
+            ),
+            TargetAddr::Domain("a".repeat(61), 1), // 63 address bytes
+            TargetAddr::Domain("a".repeat(62), 1), // 64 address bytes
+            TargetAddr::Domain("界".repeat(85), 65535),
+        ] {
+            validate_udp(&target, &[]).unwrap();
+            let reference = encode_address(&target);
+            let addr = format_address(&mut storage, &target).unwrap();
+            assert_eq!(addr, reference.as_bytes());
+            let width = if addr.len() < 64 { 1 } else { 2 };
+            let size = MAX_DATAGRAM_PAYLOAD - 8 - width - addr.len();
+            let payload = vec![0x5a; size];
+            let frame = write_udp_message(42, 12, 1, 2, addr, &payload);
+            assert_eq!(frame.len(), MAX_DATAGRAM_PAYLOAD);
+            assert_eq!(frame.capacity(), frame.len());
+            let decoded = parse_udp_message(&frame).unwrap();
+            assert_eq!(decoded.target, Some(target));
+            assert_eq!(decoded.payload, payload);
+        }
+        let oversized = TargetAddr::Domain("x".repeat(256), 65535);
+        assert!(format_address(&mut storage, oversized).is_err());
     }
 
     #[test]

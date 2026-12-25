@@ -23,7 +23,7 @@
 //!   then raw bytes both ways on the same stream
 //!
 //! UDP (one long-lived bi-stream per session, QUIC datagrams for the data)
-//!   session stream: [u8 udp = 1][u16 host_len = 0][u16 port = 0]
+//!   session stream: [u8 udp = 1][u16 host_len][host][u16 port]
 //!                   <- [u8 ok][u32 udp_session_id][u16 msg_len][msg]
 //!   datagram:       [u32 session_id][u16 host_len][host][u16 port]
 //!                   [u16 msg_id][u8 frag_id][u8 frag_count]
@@ -346,11 +346,12 @@ impl HysteriaConnection {
             .open_bi_until(Some(end))
             .map_err(|e| Error::network(format!("Failed to open a TCP stream: {e}")))?;
 
-        let host = target.host();
+        let mut ip = [0; IP_TEXT];
+        let host = host_bytes(target, &mut ip)?;
         if host.is_empty() || host.len() > 255 || target.port() == 0 {
             return Err(Error::protocol("Invalid Hysteria TCP destination"));
         }
-        let request = encode_client_request(false, &host, target.port());
+        let request = encode_client_request(false, host, target.port());
         send.send_control(&request, end)
             .map_err(|e| Error::network(format!("Failed to send the TCP request: {e}")))?;
 
@@ -396,9 +397,17 @@ pub(crate) fn encode_client_hello(send_bps: u64, recv_bps: u64, auth: &[u8]) -> 
     out
 }
 
+const IP_TEXT: usize = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".len();
+
+fn host_bytes<'a>(target: &'a TargetAddr, ip: &'a mut [u8; IP_TEXT]) -> Result<&'a [u8]> {
+    match target {
+        TargetAddr::Domain(host, _) => Ok(host.as_bytes()),
+        TargetAddr::Ip(addr) => super::quic_relay::format_address(ip, addr.ip()),
+    }
+}
+
 /// `[u8 udp][u16 host_len][host][u16 port]`
-pub(crate) fn encode_client_request(udp: bool, host: &str, port: u16) -> Vec<u8> {
-    let host = host.as_bytes();
+fn encode_client_request(udp: bool, host: &[u8], port: u16) -> Vec<u8> {
     let host = &host[..host.len().min(usize::from(u16::MAX))];
     let mut out = Vec::with_capacity(5 + host.len());
     out.push(u8::from(udp));
@@ -558,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_tcp_request_carries_the_target_verbatim() {
-        let request = encode_client_request(false, "example.com", 443);
+        let request = encode_client_request(false, b"example.com", 443);
         assert_eq!(request[0], 0, "udp = false");
         assert_eq!(&request[1..3], &11u16.to_be_bytes());
         assert_eq!(&request[3..14], b"example.com");
@@ -567,16 +576,33 @@ mod tests {
 
         // An address literal goes out as text, exactly as the reference client
         // writes it: the host field has no type tag.
-        let literal = encode_client_request(false, "1.2.3.4", 53);
+        let literal = encode_client_request(false, b"1.2.3.4", 53);
         assert_eq!(&literal[3..10], b"1.2.3.4");
         assert_eq!(&literal[10..12], &53u16.to_be_bytes());
     }
 
     #[test]
-    fn a_udp_session_request_has_no_target() {
-        // The session stream only establishes the association; the address
-        // travels in the datagrams.
-        assert_eq!(encode_client_request(true, "", 0), vec![1, 0, 0, 0, 0]);
+    fn udp_session_requests_encode_the_initial_target_and_allow_an_empty_host() {
+        assert_eq!(encode_client_request(true, b"", 0), vec![1, 0, 0, 0, 0]);
+        let mut storage = [0; IP_TEXT];
+        let name = "x".repeat(255);
+        let original = name.as_ptr();
+        let domain = TargetAddr::Domain(name, 65535);
+        let bytes = host_bytes(&domain, &mut storage).unwrap();
+        assert_eq!(bytes.as_ptr(), original);
+        let request = encode_client_request(true, bytes, domain.port());
+        assert_eq!(&request[..3], &[1, 0, 255]);
+        assert_eq!(&request[3..258], &[b'x'; 255]);
+        assert_eq!(&request[258..], &[255, 255]);
+
+        for ip in [
+            "192.0.2.1",
+            "::ffff:192.0.2.1",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            let addr = TargetAddr::Ip(SocketAddr::new(ip.parse().unwrap(), 53));
+            assert_eq!(host_bytes(&addr, &mut storage).unwrap(), ip.as_bytes());
+        }
     }
 
     #[test]

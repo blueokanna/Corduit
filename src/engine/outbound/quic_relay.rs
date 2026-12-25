@@ -8,6 +8,17 @@ mod fragments;
 pub(super) use associations::{Associations, Packet, UdpRelay, validate_udp};
 pub(super) use fragments::Fragments;
 
+/// Hysteria v1 writes an IP literal, v2 writes a host and port. Format once
+/// per message so fragments can reuse the same bytes without a String.
+#[cfg(any(feature = "hysteria", feature = "hysteria2"))]
+pub(super) fn format_address(buf: &mut [u8], value: impl std::fmt::Display) -> Result<&[u8]> {
+    use std::io::Write;
+    let mut tail = &mut *buf;
+    write!(tail, "{value}").map_err(|_| Error::protocol("Hysteria address too long"))?;
+    let remaining = tail.len();
+    Ok(&buf[..buf.len() - remaining])
+}
+
 pub(super) fn dial(
     protocol: &str,
     server: &str,

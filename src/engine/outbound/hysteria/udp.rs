@@ -1,7 +1,7 @@
 //! Hysteria v1.3.5, core/cs/protocol.go. Every fragment repeats the source or destination.
 use super::{
-    CONTROL_READ_TIMEOUT, ControlReader, HysteriaConnection, encode_client_request,
-    read_server_response,
+    CONTROL_READ_TIMEOUT, ControlReader, HysteriaConnection, IP_TEXT, encode_client_request,
+    host_bytes, read_server_response,
 };
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::TargetAddr;
@@ -24,7 +24,8 @@ fn encode(
     mut emit: impl FnMut(Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     validate_udp(target, data)?;
-    let host = target.host();
+    let mut ip = [0; IP_TEXT];
+    let host = host_bytes(target, &mut ip)?;
     let header = FIXED_HEADER + host.len();
     let capacity = DATAGRAM - header;
     let count = data.len().div_ceil(capacity).max(1);
@@ -35,7 +36,7 @@ fn encode(
         let mut frame = Vec::with_capacity(header + part.len());
         frame.put_u32(id);
         frame.put_u16(host.len() as u16);
-        frame.extend_from_slice(host.as_bytes());
+        frame.extend_from_slice(host);
         frame.put_u16(target.port());
         frame.put_u16(message);
         frame.put_u8(index as u8);
@@ -113,7 +114,8 @@ impl UdpRelay for HysteriaConnection {
             .open_bi_until(Some(end))
             .map_err(|e| Error::network(format!("Hysteria UDP session stream: {e}")))?;
         // Some servers route the association before reading the first datagram.
-        let request = encode_client_request(true, &target.host(), target.port());
+        let mut ip = [0; IP_TEXT];
+        let request = encode_client_request(true, host_bytes(target, &mut ip)?, target.port());
         send.send_control(&request, end)
             .map_err(|e| Error::network(format!("Hysteria UDP request: {e}")))?;
         let id = read_server_response(
