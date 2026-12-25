@@ -465,11 +465,21 @@ fn read_replies<R: UdpRelay>(owner: Weak<R>) {
                 if let Ok(packet) = relay.parse(&frame)
                     && relay.is_alive()
                 {
+                    let id = packet.assoc_id;
                     let delivery = sessions.table.lock().receive(packet);
                     if let Some((sink, target, data)) = delivery
                         && relay.is_alive()
+                        && !sink.deliver_shared(&target, &data)
                     {
-                        sink.deliver(&target, &data);
+                        // The callback ran without the table lock. A concurrent
+                        // sender may already have retired this association.
+                        let mut table = sessions.table.lock();
+                        if let Some(entry) = table.entries.get_mut(&id)
+                            && matches!(entry.recipient, Recipient::Many(key, _) if key == Arc::as_ptr(&sink) as usize)
+                        {
+                            entry.closed = true;
+                            sweep = Instant::now();
+                        }
                     }
                 }
             }

@@ -209,6 +209,35 @@ fn loopback_separates_sinks_and_rejects_duplicate_or_retired_session_ids() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
+fn loopback_callback_panic_retires_only_the_failed_association() {
+    let (relay, peer) = loopback();
+    let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+    let (tx, rx) = mpsc::channel();
+    let failures = tx.clone();
+    let failed = UdpReplySink::new(move |_, _| {
+        failures.send(false).unwrap();
+        panic!("test callback");
+    });
+    let healthy = UdpReplySink::new(move |_, bytes| tx.send(bytes == b"ok").unwrap());
+    let submit = |sink| {
+        relay
+            .submit(&target, b"query", sink, Instant::now() + BUDGET)
+            .unwrap();
+        read_id(&peer)
+    };
+    let bad = submit(&failed);
+    let good = submit(&healthy);
+    peer.send(&frames(bad, &target, b"fail")[0]).unwrap();
+    assert!(!rx.recv_timeout(BUDGET).unwrap());
+    peer.send(&frames(bad, &target, b"stale")[0]).unwrap();
+    peer.send(&frames(good, &target, b"ok")[0]).unwrap();
+    assert!(rx.recv_timeout(BUDGET).unwrap());
+    assert_eq!(submit(&healthy), good);
+    assert_ne!(submit(&failed), bad);
+}
+
+#[test]
 fn concurrent_exchanges_accept_out_of_order_replies_while_a_sink_is_live() {
     let (relay, peer) = loopback();
     let target = TargetAddr::Ip("192.0.2.1:53".parse().unwrap());

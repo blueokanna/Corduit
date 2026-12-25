@@ -150,7 +150,13 @@ struct Table {
     running: bool,
 }
 
-type Delivery = (Arc<UdpReplySink>, TargetAddr, Vec<u8>);
+struct Delivery {
+    client: u16,
+    sink: Arc<UdpReplySink>,
+    target: TargetAddr,
+    // Keep the decoded DATAGRAM allocation, including the two-byte server ID.
+    packet: Vec<u8>,
+}
 
 impl Table {
     fn remove(&mut self, client: u16) {
@@ -195,11 +201,11 @@ impl Table {
         }
     }
 
-    fn receive(&mut self, at: Instant, packet: Vec<u8>) -> Option<Delivery> {
+    fn receive(&mut self, at: Instant, mut packet: Vec<u8>) -> Option<Delivery> {
         if at.elapsed() >= REORDER_WINDOW {
             return None;
         }
-        let (id, data) = packet.split_first_chunk::<2>()?;
+        let id = packet.first_chunk::<2>()?;
         let server = u16::from_be_bytes(*id);
         let Some(&client) = self.routes.get(&server) else {
             // DATAGRAM and STREAM frames can arrive in either order.
@@ -222,11 +228,15 @@ impl Table {
         }
         entry.last = Instant::now();
         match &entry.recipient {
-            Recipient::Stream(_, sink) => {
-                Some((sink.upgrade()?, entry.target.clone(), data.to_vec()))
-            }
+            Recipient::Stream(_, sink) => Some(Delivery {
+                client,
+                sink: sink.upgrade()?,
+                target: entry.target.clone(),
+                packet,
+            }),
             Recipient::One(tx, _) => {
-                let _ = tx.try_send(data.to_vec());
+                packet.drain(..2);
+                let _ = tx.try_send(packet);
                 self.remove(client);
                 None
             }
@@ -319,10 +329,19 @@ impl Session {
     }
 }
 
+fn dispatch(deliveries: &mut VecDeque<Delivery>, mut retire: impl FnMut(u16)) {
+    while let Some(reply) = deliveries.pop_front() {
+        if !reply.sink.deliver_shared(&reply.target, &reply.packet[2..]) {
+            deliveries.retain(|pending| pending.client != reply.client);
+            retire(reply.client);
+        }
+    }
+}
+
 fn read_replies(owner: Weak<Session>) {
+    let mut deliveries = VecDeque::new();
     while let Some(session) = owner.upgrade() {
         let ready = session.connection.input_ready();
-        let mut deliveries = Vec::new();
         {
             let mut table = session.udp.table.lock();
             table.poll();
@@ -336,7 +355,7 @@ fn read_replies(owner: Weak<Session>) {
                 if let Some((at, packet)) = table.pending.pop_front()
                     && let Some(reply) = table.receive(at, packet)
                 {
-                    deliveries.push(reply);
+                    deliveries.push_back(reply);
                 }
             }
             for _ in 0..MAX_PENDING {
@@ -344,14 +363,16 @@ fn read_replies(owner: Weak<Session>) {
                     break;
                 };
                 if let Some(reply) = table.receive(Instant::now(), packet) {
-                    deliveries.push(reply);
+                    deliveries.push_back(reply);
                 }
             }
         }
         drop(session);
-        for (sink, target, data) in deliveries {
-            sink.deliver(&target, &data);
-        }
+        dispatch(&mut deliveries, |id| {
+            if let Some(session) = owner.upgrade() {
+                session.udp.table.lock().remove(id);
+            }
+        });
         ready.wait(POLL);
     }
 }
@@ -359,6 +380,43 @@ fn read_replies(owner: Weak<Session>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn dispatch_borrows_the_datagram_and_skips_a_failed_clients_pending_replies() {
+        let target = TargetAddr::Ip("[::1]:53".parse().unwrap());
+        let failed = UdpReplySink::new(|_, _| panic!("test callback"));
+        let (tx, rx) = mpsc::channel();
+        let healthy = UdpReplySink::new(move |_, data| {
+            tx.send((data.as_ptr() as usize, data.to_vec())).unwrap();
+        });
+        let mut batch = VecDeque::new();
+        let mut expected = Vec::new();
+        for client in [1, 2, 1, 2] {
+            let mut packet = vec![0x12, 0x34];
+            if client == 2 {
+                if expected.is_empty() {
+                    packet.extend_from_slice(b"reply");
+                }
+                expected.push((packet[2..].as_ptr() as usize, packet[2..].to_vec()));
+            }
+            batch.push_back(Delivery {
+                client,
+                sink: if client == 1 {
+                    failed.clone()
+                } else {
+                    healthy.clone()
+                },
+                target: target.clone(),
+                packet,
+            });
+        }
+        let mut retired = Vec::new();
+        dispatch(&mut batch, |id| retired.push(id));
+        assert!(batch.is_empty());
+        assert_eq!(retired, [1]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), expected);
+    }
 
     #[test]
     fn datagram_bind_and_peer_are_distinct() {

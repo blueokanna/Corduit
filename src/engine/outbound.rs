@@ -350,6 +350,17 @@ impl UdpReplySink {
         (self.deliver)(target, payload);
     }
 
+    /// Shared readers must retire a failed callback without losing their other clients.
+    #[cfg(feature = "quic")]
+    #[must_use]
+    fn deliver_shared(&self, target: &TargetAddr, payload: &[u8]) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.deliver(target, payload)
+        }))
+        .map_err(|_| tracing::error!("UDP reply callback panicked, retiring association"))
+        .is_ok()
+    }
+
     pub fn deliver_direct(&self, target: &TargetAddr, payload: &[u8]) {
         if self.needs_ip_reply(target) {
             return;
