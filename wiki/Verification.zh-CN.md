@@ -149,11 +149,17 @@ Linux 6.12.123 虚拟机运行调试版转发程序，覆盖 DIRECT、原生规�
 
 [QUIC](../src/protocol/quic/transport.rs) 在接收缓冲区原地解除头保护，复用解码后的 ACK 区间。使用两字节包号时，发送端只为头保护复制密文开头的 18 字节。支持分散写入的平台一次提交受保护的包头和原密文。Salamander 和 XPlus 原地处理这两段数据。载荷认证、加密和流重组仍需要存储空间。
 
+1-RTT 包中只有[一个 DATAGRAM 帧](../src/protocol/quic/datagram.rs)时，容量为 64 的接收队列保留通过认证的明文缓冲区，用切片交付载荷。混合包仍走通用解码器。公开的 `Vec<u8>` 接口在释放连接锁后原地移除前缀。
+
+[受保护报文基准](../benches/relay/quic_protected.rs)在 Windows x64 上用 Rust 1.97.0 对照 `eaed7cc` 和 `1c7e152`。每项预热 32 次，正式测量 4,096 个不同包号的报文。计数从解除头保护开始，包含解密、帧处理、ACK 记录和出队。1,024 字节载荷、两字节长度字段的单帧平均分配次数从 6.16 降至 5.16，请求字节从 2,773.98 降至 1,749.98。五种非空单帧均减少一次分配，节省的字节数等于载荷长度。空帧和前后带 PING 的两种混合包没有变化。该测量不含套接字读写和代理分发。[原始计数](../benches/relay/windows-x64-2026-12-25-quic-protected.txt) · `python scripts/compare_quic_datagrams.py --protected --record new-run.txt`
+
 TUIC v4/v5 和 Hysteria v1/v2 的 [UDP 接收线程](../src/engine/outbound/quic_relay/associations.rs)直接借用已解码帧中的完整回包，释放关联表锁后再调用同步回调。经通道交付的单次请求仍需要独立的载荷存储。[分片重组](../src/engine/outbound/quic_relay/fragments.rs)只保存通过校验且仍需等待其他分片的数据，补齐最后一个缺口的分片直接写入结果。测试核对切片地址，并让 255 个分片依次作为最后到达的分片，逐字节检查 65,535 字节的重组缓冲区。交付时仍按目标地址执行更小的 UDP 载荷上限。
 
 [ShadowQUIC](../src/engine/outbound/shadowquic/udp.rs) 保留已解码的原始报文，回调直接借用两字节服务端 ID 后的载荷。单次请求原地移除 ID，再把缓冲区交给通道。启用 panic 栈展开时，TUIC、Hysteria 和 ShadowQUIC 的共享接收线程会在回调 panic 后关闭受影响的关联。测试检查另一个客户端仍能收到回包。回调同步执行，应及时返回。
 
-[分配基准](../benches/relay/quic_datagrams.rs)在 Windows x64 上用 Rust 1.97.0 测试构建对照 `b5ea29b` 和 `8210140`。每项预热 32 次，再逐字节校验 4,096 个 IPv4 数据报。下表列出每个数据报的平均堆分配请求，包含重新分配。
+Hysteria v1 直接借用域名，在栈上格式化 IP。v2 发送 UDP 时用 261 字节的栈缓冲区格式化一次目标地址，同一报文的分片共用该地址。[编码基准](../benches/relay/hysteria_addresses.rs)在 Windows x64 上用 Rust 1.97.0 对照 `1c7e152` 和 `f130576`。两个协议版本各用 IPv4、IPv6、`example.com` 和 255 字节域名编码 800 字节载荷。每项预热 32 次，正式逐字节校验 4,096 个报文。八项均从 2 至 4 次堆分配降为 1 次，申请大小等于编码后的报文长度。其中 v2 的 IPv6 用例从 4 次降至 1 次，请求字节从 889 降至 826。测量不含 QUIC 加密与发送。[原始计数](../benches/relay/windows-x64-2026-12-25-hysteria-addresses.txt) · `python scripts/compare_quic_datagrams.py --addresses --record new-run.txt`
+
+[代理分配基准](../benches/relay/quic_datagrams.rs)在 Windows x64 上用 Rust 1.97.0 测试构建对照 `b5ea29b` 和 `8210140`。每项预热 32 次，再逐字节校验 4,096 个 IPv4 数据报。下表列出每个数据报的平均堆分配请求，包含重新分配。
 
 | 操作 | 分配次数，前 → 后 | 请求字节数，前 → 后 |
 | --- | ---: | ---: |
@@ -216,6 +222,8 @@ Corduit 单路 TCP 下载八轮均较快，中位数为 1,358.15 对 1,126.50 Mi
 [四内核 TCP 复测](../benches/relay/windows-x64-2026-12-25-four-tcp.txt)沿用 `b0fa3a8` 驱动，在 Windows IPv4 回环完成 32 次测量，校验 40 GiB。Corduit 代理 CPU 八轮均低于 Concord `v0.1.1+3`，中位数分别为 694.00 和 874.80 ms/GiB。八路下载各赢四轮，Corduit 中位数低 10.85%。mihomo 的全双工吞吐八轮均高于 Corduit，sing-box 的代理 CPU 中位数最低。用 `python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-25-four-tcp.txt --four-tcp` 核对顺位并复算[中位数和胜场](Performance.md#四内核八轮-tcp-复测)。
 
 [新一批 32 次测量](../benches/relay/windows-x64-2026-12-25-four-tcp-c306efd.txt)使用 Corduit `c306efd`、同版 Concord、mihomo `v1.19.36` 和 sing-box `1.14.11`。相对 Concord，代理 CPU 中位数低 23.81%，上传吞吐低 24.02%，RTT P99 高 6.06%。八路下载中位数高 19.78%，第八轮降到 1,395.60 MiB/s。两批测量的上传和八路下载结果方向相反。该 TCP 负载不经过 QUIC。[十项指标和复测命令](Performance.md#c306efd-与新版对端的-tcp-对照)
+
+[配对复测](Performance.md#c306efd-与-concord-的配对复测)沿用相同的两个程序，交替运行八轮。八路下载中位数比 Concord 低 5.74%，TCP 代理 CPU 每轮都较低。UDP 每秒完成 30,908.30 对 29,961.40 次请求，每轮代理 CPU 为 187.50 对 320.50 ms。脚本规则下的 P50 为 473.80 对 1,161.65 µs，包含整个 SOCKS5 建连和回显过程。[原始测量](../benches/relay/windows-x64-2026-12-25-paired-c306efd.txt)
 
 ### 资源回归
 

@@ -45,6 +45,32 @@
 
 另起 6 轮固定驱动复测。基线驱动通过 `CORDUIT_BENCH_PROXY` 和 `CORDUIT_BENCH_PID` 先后连接两个版本的独立代理进程，轮流调整先后顺序。代理 CPU 时间的中位数从 600.00 降至 562.40 ms/GiB，单路下载吞吐的中位数从 1,300.90 降至 815.30 MiB/s。这组 CPU 时间与前 12 轮的变化方向相反，两组的单路下载中位数均下降。配对差波动较大，当前样本不足以确定下载吞吐变化的原因。[驱动的外部代理入口](../benches/relay.rs)
 
+### c306efd 与 Concord 的配对复测
+
+2026-12-25 在同一台 Windows x64 主机上，沿用[四内核对照](#c306efd-与新版对端的-tcp-对照)中的 Corduit `c306efd` 和 Concord `v0.1.1+3` 两个程序，交替运行八轮。[64 次原始测量](../benches/relay/windows-x64-2026-12-25-paired-c306efd.txt)共校验 20 GiB TCP、65,536 份 UDP 请求、131,072 份回复、8,192 次路由回显和 32 次拒绝。表中列出各自的中位数和同轮胜场。
+
+| IPv4 回环指标 | Corduit | Concord | Corduit 胜场 |
+| --- | ---: | ---: | ---: |
+| TCP 上传（MiB/s） | 1,137.60 | 1,304.95 | 3/8 |
+| TCP 下载（MiB/s） | 875.40 | 695.55 | 6/8 |
+| TCP 全双工（MiB/s） | 1,290.20 | 1,235.65 | 6/8 |
+| TCP 八路下载（MiB/s） | 5,686.20 | 6,032.75 | 2/8 |
+| TCP RTT P99（µs） | 124.35 | 125.15 | 4/8 |
+| TCP 代理 CPU（ms/GiB） | 662.40 | 875.20 | 8/8 |
+| UDP 请求（次/秒） | 30,908.30 | 29,961.40 | 6/8 |
+| UDP 批次 P99（µs） | 343.10 | 366.70 | 8/8 |
+| UDP 代理 CPU（ms/轮） | 187.50 | 320.50 | 8/8 |
+| 原生建连回显 P50（µs） | 475.65 | 482.60 | 5/8 |
+| 脚本建连回显 P50（µs） | 473.80 | 1,161.65 | 8/8 |
+| 脚本建连回显 P99（µs） | 746.40 | 1,485.20 | 8/8 |
+
+两批程序的 SHA-256 相同，八路下载从四内核对照的高 19.78% 变为本批低 5.74%。两批上传均较慢，TCP 代理 CPU 和空闲私有提交量则在全部 16 轮中较低。UDP 吞吐中位数高 3.16%，代理 CPU 低 41.50%。脚本与原生规则的同轮 P50 差值中位数分别为 4.50 和 670.55 µs。计时覆盖完整 SOCKS5 建连和回显，无法单独衡量 Wasm 和 QuickJS 的执行时间。此处均为回环直连，未经过 QUIC。
+
+```powershell
+.\scripts\compare-relay.ps1 -Driver $relayExe -Assets $releaseDirectory -ConcordVersion 0.1.1+3 -Record -RouteRules -Rounds 8
+python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-25-paired-c306efd.txt --rounds 8 --require-routes
+```
+
 ### 转发缓冲区调整后的回环对照
 
 2026-12-25，Windows 11 x64，Intel Core i7-11850H，Rust 1.100.1 默认特性。`b0fa3a8` 与 Concord `v0.1.1+3` 共用同一客户端驱动，分别启动独立代理进程。八轮共校验 20 GiB TCP 数据、65,536 份 UDP 请求、131,072 份回复、8,192 次路由回显和 32 次拒绝。所有样本均保留。[64 次原始测量与命令](../benches/relay/windows-x64-2026-12-25-owned.txt) · [负载定义](#http-规则和动态-dns-构建与-concord-对照)

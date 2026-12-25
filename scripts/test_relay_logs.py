@@ -26,10 +26,11 @@ def driver(name):
 
 class RelayLogs(unittest.TestCase):
     def test_published_workloads(self):
-        for name, routes in [('concord-paired', False), ('policies', True), ('network', True), ('owned', True)]:
+        for name, routes in [('concord-paired', False), ('policies', True), ('network', True),
+                             ('owned', True), ('paired-c306efd', True)]:
             lines = log(name)
             rows = parse(lines, 8, require_routes=routes)
-            releases = {'v0.1.1+3'} if name in ('network', 'owned') else {'v0.1.0+3', 'v0.1.1+3'}
+            releases = {'v0.1.0+3', 'v0.1.1+3'} if name in ('concord-paired', 'policies') else {'v0.1.1+3'}
             self.assertEqual(set(rows), releases)
             for version in releases:
                 header = next(line for line in log('policies') if line.startswith(f'Concord {version} SHA-256:'))
@@ -43,6 +44,9 @@ class RelayLogs(unittest.TestCase):
         original = log('four-tcp')
         self.assertEqual(original[1].split()[0], driver('owned'))
         current = log('four-tcp-c306efd')
+        self.assertEqual(current[1].split()[0], driver('paired-c306efd'))
+        self.assertEqual(sha256(log_path('paired-c306efd').read_bytes()).hexdigest(),
+                         '6313510bde3e15444000142cfc95fb1ba6d2b6cd158810d2196f1fd9d151d1b7')
         self.assertNotEqual(current[1].split()[0], original[1].split()[0])
         self.assertEqual(current[2], original[2])
         self.assertIn('-MihomoVersion 1.19.36 -SingBoxVersion 1.14.11', current[0])
@@ -107,6 +111,44 @@ class RelayLogs(unittest.TestCase):
                              (4, 'dispatch-v4-1024 4096 0 1024'), (4, 'dispatch-v4-1024 4096 1 0')]:
             with self.subTest(index=index, value=value), self.assertRaises(ValueError):
                 compare_quic_datagrams.parse([*lines[:index], value, *lines[index + 1:]])
+
+    def test_protected_datagram_allocations(self):
+        lines = log('quic-protected')
+        self.assertEqual(sha256(log_path('quic-protected').read_bytes()).hexdigest(),
+                         '96c41522af73f3f6a18bf737d76a67f033d96b1bb73f46430f672e4f1751cff2')
+        workload = compare_quic_datagrams.PROTECTED
+        results = compare_quic_datagrams.parse(lines, workload)
+        savings = {'implicit': 1024, 'short': 63, 'explicit': 1024, 'wide': 1024, 'full': 1168}
+        for case, ((calls, size), (after_calls, after_size)) in results.items():
+            with self.subTest(case=case):
+                self.assertGreater(after_calls, 0)
+                self.assertEqual(calls - after_calls, int(case in savings))
+                self.assertEqual(size - after_size, savings.get(case, 0))
+        for invalid in [log('quic-datagrams'), lines[:-1], [*lines[:4], lines[5], *lines[5:]],
+                        [*lines[:3], lines[12], *lines[4:]]]:
+            with self.assertRaises(ValueError):
+                compare_quic_datagrams.parse(invalid, workload)
+        with self.assertRaises(ValueError):
+            compare_quic_datagrams.parse(lines)
+
+    def test_hysteria_address_allocations(self):
+        workload = compare_quic_datagrams.ADDRESSES
+        lines = log('hysteria-addresses')
+        self.assertEqual(sha256(log_path('hysteria-addresses').read_bytes()).hexdigest(),
+                         '5c72986d003361088737fae78000139c563430baeb208b925d4bc638128184d5')
+        results = compare_quic_datagrams.parse(lines, workload)
+        for label, host, port in [('ipv4', '127.0.0.1', 53), ('ipv6', '2001:db8::1', 443),
+                                  ('name', 'example.com', 443), ('long', 'a' * 255, 65535)]:
+            address = f'[{host}]:{port}' if label == 'ipv6' else f'{host}:{port}'
+            for protocol, header in [('h1', 14 + len(host)), ('h2', 8 + (1 if len(address) < 64 else 2) + len(address))]:
+                with self.subTest(protocol=protocol, label=label):
+                    before, after = results[f'{protocol}-{label}']
+                    self.assertGreater(before[0], after[0])
+                    self.assertGreater(before[1], after[1])
+                    self.assertEqual(after, (1, header + 800))
+        for invalid in [log('quic-protected'), lines[:-1], [*lines[:4], lines[5], *lines[5:]]]:
+            with self.assertRaises(ValueError):
+                compare_quic_datagrams.parse(invalid, workload)
 
     def test_quic_receive_pairs(self):
         lines = log('quic-receive')
