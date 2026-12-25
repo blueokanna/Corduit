@@ -312,7 +312,7 @@ Rust 宿主可调用 `OutboundConfig::icon_metadata()` 读取完整设置。DTO 
 | SOCKS5 | `socks5` / `socks` | `username`, `password`, `udp` |
 | AnyTLS | `anytls` | TCP 上的 TLS，要求 `password`。`idle-session-check-interval` 和 `idle-session-timeout` 以秒计，默认为 30 和 60。`min-idle-session` 取 0 至 32，默认 0。`udp-over-tcp-version` 可选 1 或 2，默认 2。设置 `udp: false` 或 `udp-over-tcp: false` 时须省略版本。 |
 | GOST Relay | `gost-relay` / `gost` | 版本 1。`username` 与 `password` 成对提供。`tls` 默认关闭，使用凭据时请启用 TLS。`sni` 仅适用于 TLS。`nodelay: true` 等待首个应答。 |
-| Mieru | `mieru` | v3，必填 `username`、`password`。`protocol` 只允许 `tcp`，可在该连接上传送 UDP 数据报。 |
+| Mieru | `mieru` | v3，必填 `username`、`password`。`protocol: tcp` 承载 TCP 流和 UDP 关联，`udp: false` 关闭 UDP 关联。`low-entropy-mode` 可选 32、40、48、56，默认 0。启用后可设置 `low-entropy-rotation`，正值向右迭代旋转，负值向左，范围 −15 至 15，默认 0。[传输与互通](Transports.zh-CN.md#mieru) |
 | SSH | `ssh` | 必填 `username` 和 `host-key`。主机公钥接受 OpenSSH `SHA256:` 指纹或 `ssh-ed25519` 公钥。`password` 与内联未加密 OpenSSH Ed25519 `private-key` 二选一。TCP 使用 `direct-tcpip`，UDP 可通过 `udp: true` 启用 OpenSSH 点对点隧道。[UDP 配置](Transports.zh-CN.md#ssh-udp) |
 | ShadowQUIC | `shadowquic` | 需 `quic` 特性。必填 `username`、`password` 及域名形式的 `sni` 或 `server-name`。`udp` 默认开启。 |
 | OpenVPN | `openvpn` | 需 `ip-tunnel` 特性。支持 IPv4 或双栈 TUN、AES-GCM。`proto` 可选 `tcp` 或 `udp`，默认 TCP。`mtu` 为 576 至 1500，默认 1400。服务端分配 IPv6 时至少需要 1280。可使用成对的 `username` 和 `password`、成对的 `client-cert` 和 `client-key`，或同时使用两组凭据。客户端证书需要 TLS 1.3。`ca-cert` 替换系统信任根。必须验证服务器证书。按服务端设置选填 `tls-auth` 或 `tls-crypt`，两者互斥。仅 `tls-auth` 接受 `auth` 和 `key-direction`。[控制通道配置](Transports.zh-CN.md#openvpn-控制通道) |

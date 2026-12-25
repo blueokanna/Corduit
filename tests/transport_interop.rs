@@ -332,10 +332,18 @@ fn mieru_v3_loopback() {
     let credential = |name: &str| nextjson::to_string(&std::env::var(name).unwrap()).unwrap();
     let username = credential("CORDUIT_MIERU_USER");
     let password = credential("CORDUIT_MIERU_PASSWORD");
+    let low_entropy =
+        std::env::var("CORDUIT_MIERU_LOW_ENTROPY")
+            .ok()
+            .map_or_else(String::new, |mode| {
+                let mode: u8 = mode.parse().unwrap();
+                assert!(matches!(mode, 32 | 40 | 48 | 56));
+                format!(r#", "low-entropy-mode":{mode}, "low-entropy-rotation":-7"#)
+            });
     let profile = Config::import_json(&format!(
         r#"{{"proxies":[
             {{"name":"peer","type":"mieru","server":"127.0.0.1","port":{port},
-              "username":{username},"password":{password}}},
+              "username":{username},"password":{password}{low_entropy}}},
             {{"name":"exit","type":"http","server":"127.0.0.1","port":{tcp_port}}}],
             "proxy-groups":[{{"name":"chain","type":"relay","proxies":["peer","exit"]}}],
             "rules":["MATCH,peer"]}}"#
@@ -347,6 +355,31 @@ fn mieru_v3_loopback() {
     let proxy = manager.get_proxy("peer").unwrap();
     check_tcp(&*proxy, &http, false);
     check_tcp(&*manager.get_proxy("chain").unwrap(), &http, true);
+    // Cross the largest possible low-entropy record boundary and check data
+    // after a partial second record in both directions.
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut tunnel = proxy
+        .tcp_dialer()
+        .unwrap()
+        .dial_tcp(
+            &corduit::common::CancellationToken::new(),
+            &TargetAddr::Ip(origin.local_addr().unwrap()),
+        )
+        .unwrap();
+    tunnel.set_read_timeout(Some(WAIT)).unwrap();
+    tunnel.set_write_timeout(Some(WAIT)).unwrap();
+    let (mut peer, _) = origin.accept().unwrap();
+    peer.set_read_timeout(Some(WAIT)).unwrap();
+    peer.set_write_timeout(Some(WAIT)).unwrap();
+    let payload: Vec<_> = (0..33_013).map(|i| (i % 251) as u8).collect();
+    tunnel.write_all(&payload).unwrap();
+    let mut echo = vec![0; payload.len()];
+    peer.read_exact(&mut echo).unwrap();
+    assert!(echo == payload);
+    peer.write_all(&echo).unwrap();
+    tunnel.read_exact(&mut echo).unwrap();
+    assert!(echo == payload);
+    drop(tunnel);
     for addr in ["127.0.0.1:0", "[::1]:0"] {
         let udp = UdpSocket::bind(addr).unwrap();
         check_udp(&*proxy, &udp, TargetAddr::Ip(udp.local_addr().unwrap()));

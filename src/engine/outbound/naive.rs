@@ -97,6 +97,8 @@ pub(super) struct H2Tunnel {
     stream_id: u32,
     /// Socket bytes that are not yet a whole frame.
     incoming: bytes::BytesMut,
+    /// Reused by the serialized HTTP/2 writer.
+    outgoing: BytesMut,
     /// Decoded `DATA` the caller has not taken yet.
     ready: Vec<u8>,
     ready_pos: usize,
@@ -117,6 +119,7 @@ pub(super) struct H2Tunnel {
     require_capsules: bool,
     header_ends_stream: bool,
     local_closed: bool,
+    write_failed: bool,
     handshake_end: Option<Instant>,
     read_timeout: std::cell::Cell<Option<Duration>>,
     write_timeout: std::cell::Cell<Option<Duration>>,
@@ -135,6 +138,7 @@ impl H2Tunnel {
             decoder: Some(Decoder::new(4096, MAX_HEADER_BYTES)),
             stream_id: 1,
             incoming: bytes::BytesMut::new(),
+            outgoing: BytesMut::new(),
             ready: Vec::new(),
             ready_pos: 0,
             header_block: None,
@@ -148,6 +152,7 @@ impl H2Tunnel {
             require_capsules: false,
             header_ends_stream: false,
             local_closed: false,
+            write_failed: false,
             handshake_end: None,
             read_timeout: std::cell::Cell::new(None),
             write_timeout: std::cell::Cell::new(None),
@@ -321,8 +326,7 @@ impl H2Tunnel {
     }
 
     fn accepted(&self) -> bool {
-        self.status == Some(200)
-            || (self.require_capsules && matches!(self.status, Some(201..=299)))
+        matches!(self.status, Some(200..=299))
     }
 
     fn arm_handshake(&self) -> std::io::Result<()> {
@@ -342,9 +346,22 @@ impl H2Tunnel {
     /// Write one frame.
     fn send(&mut self, frame: &Frame) -> std::io::Result<()> {
         self.arm_handshake()?;
-        let mut buf = BytesMut::with_capacity(64);
-        frame.encode(&mut buf);
-        self.io.write_all(buf.as_slice())
+        self.outgoing.clear();
+        frame.encode(&mut self.outgoing);
+        self.write_frames()
+    }
+
+    fn write_frames(&mut self) -> std::io::Result<()> {
+        if self.write_failed {
+            return Err(std::io::Error::from(ErrorKind::BrokenPipe));
+        }
+        self.io
+            .write_all(self.outgoing.as_slice())
+            .inspect_err(|_| {
+                // write_all may have emitted part of a frame before returning.
+                self.write_failed = true;
+                let _ = self.io.shutdown(Shutdown::Both);
+            })
     }
 
     /// Preserve incomplete frames across relay poll intervals. A stream of
@@ -690,15 +707,16 @@ impl H2Tunnel {
         self.arm_handshake()?;
         // Return both credits in a single transport write. Separate writes
         // would each incur TLS framing and socket I/O.
-        let mut updates = BytesMut::with_capacity(2 * (frame::FRAME_HEADER_LEN + 4));
+        self.outgoing.clear();
+        self.outgoing.reserve(2 * (frame::FRAME_HEADER_LEN + 4));
         for stream_id in [0, self.stream_id] {
             Frame::WindowUpdate {
                 stream_id,
                 increment,
             }
-            .encode(&mut updates);
+            .encode(&mut self.outgoing);
         }
-        self.io.write_all(updates.as_slice())?;
+        self.write_frames()?;
         self.uncredited = 0;
         Ok(())
     }
@@ -722,7 +740,7 @@ impl H2Tunnel {
             deadline = deadline.min(blocked);
         }
         loop {
-            if self.local_closed || self.reset.is_some() {
+            if self.local_closed || self.write_failed || self.reset.is_some() {
                 return Err(std::io::Error::new(
                     ErrorKind::BrokenPipe,
                     "HTTP/2 stream is no longer writable",
@@ -733,17 +751,14 @@ impl H2Tunnel {
                 // The record encoder can consume only part of the current
                 // window. Fill in the 24-bit DATA length after it has written
                 // directly into the same buffer as the HTTP/2 header.
-                let mut out = BytesMut::with_capacity(
-                    frame::FRAME_HEADER_LEN + self.padding.capacity(buf.len(), room),
-                );
-                frame::encode_header(0, frame::kind::DATA, 0, self.stream_id, &mut out);
-                let consumed = self.padding.encode(buf, room, &mut out)?;
-                let wire = (out.len() - frame::FRAME_HEADER_LEN) as u32;
-                out[..3].copy_from_slice(&wire.to_be_bytes()[1..]);
-                if let Err(error) = self.io.write_all(out.as_slice()) {
-                    self.local_closed = true;
-                    return Err(error);
-                }
+                self.outgoing.clear();
+                self.outgoing
+                    .reserve(frame::FRAME_HEADER_LEN + self.padding.capacity(buf.len(), room));
+                frame::encode_header(0, frame::kind::DATA, 0, self.stream_id, &mut self.outgoing);
+                let consumed = self.padding.encode(buf, room, &mut self.outgoing)?;
+                let wire = (self.outgoing.len() - frame::FRAME_HEADER_LEN) as u32;
+                self.outgoing[..3].copy_from_slice(&wire.to_be_bytes()[1..]);
+                self.write_frames()?;
                 self.stream_window -= i64::from(wire);
                 self.conn_window -= i64::from(wire);
                 if consumed == 0 {
@@ -988,6 +1003,9 @@ impl Read for H2Tunnel {
             .get()
             .and_then(|d| Instant::now().checked_add(d));
         loop {
+            if self.write_failed {
+                return Err(std::io::Error::from(ErrorKind::BrokenPipe));
+            }
             if self.ready_pos < self.ready.len() {
                 let take = (self.ready.len() - self.ready_pos).min(buf.len());
                 buf[..take].copy_from_slice(&self.ready[self.ready_pos..self.ready_pos + take]);
@@ -1001,7 +1019,13 @@ impl Read for H2Tunnel {
                 // letting `ready` grow.
                 self.uncredited = self.uncredited.saturating_add(take as u32);
                 if self.uncredited >= CREDIT_THRESHOLD {
-                    self.credit()?;
+                    // Return the bytes already copied even if the peer closes
+                    // during WINDOW_UPDATE. Report the failure on the next I/O.
+                    if let Err(error) = self.credit()
+                        && !self.write_failed
+                    {
+                        return Err(error);
+                    }
                 }
                 return Ok(take);
             }
@@ -2095,6 +2119,37 @@ mod tests {
         );
         assert!(
             matches!(&frames[4], Frame::Data { stream_id: 1, data, end_stream: true, .. } if data.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_successful_connect_accepts_the_full_2xx_range() {
+        for status in [200, 201, 204, 299] {
+            let (client, _peer) = socket_pair();
+            let mut tunnel = H2Tunnel::bare(Box::new(client));
+            tunnel.status = Some(status);
+            tunnel.handle(data_frame(tunnel.stream_id, 8)).unwrap();
+            assert_eq!(tunnel.read(&mut [0; 8]).unwrap(), 8);
+        }
+    }
+
+    #[test]
+    fn a_failed_window_update_returns_bytes_copied_before_closing() {
+        let (client, _peer) = socket_pair();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut tunnel = H2Tunnel::bare(Box::new(client));
+        tunnel.status = Some(200);
+        tunnel.ready.resize(CREDIT_THRESHOLD as usize, 17);
+        let mut data = vec![0; CREDIT_THRESHOLD as usize];
+        assert_eq!(tunnel.read(&mut data).unwrap(), data.len());
+        assert!(data.iter().all(|&byte| byte == 17));
+        assert_eq!(
+            tunnel.write(b"one more").unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            tunnel.read(&mut [0]).unwrap_err().kind(),
+            ErrorKind::BrokenPipe
         );
     }
 

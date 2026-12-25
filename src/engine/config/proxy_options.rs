@@ -320,6 +320,7 @@ pub(crate) struct MieruOptions<'a> {
     pub username: &'a str,
     pub password: &'a str,
     pub udp: bool,
+    pub low_entropy: Option<(crate::protocol::mieru::LowEntropyMode, u8)>,
 }
 
 impl<'a> MieruOptions<'a> {
@@ -327,18 +328,63 @@ impl<'a> MieruOptions<'a> {
         for key in config.options.keys() {
             if !matches!(
                 key.as_str(),
-                "username" | "password" | "protocol" | "udp" | "icon"
+                "username"
+                    | "password"
+                    | "protocol"
+                    | "udp"
+                    | "icon"
+                    | "low-entropy-mode"
+                    | "low-entropy-rotation"
             ) {
                 return Err(Error::config(format!("Unsupported Mieru option '{key}'")));
             }
         }
-        if let Some(protocol) = config.options.get("protocol")
-            && !protocol
-                .as_str()
-                .is_some_and(|p| p.eq_ignore_ascii_case("tcp"))
-        {
-            return Err(Error::config("Mieru requires TCP transport"));
+        if let Some(protocol) = config.options.get("protocol") {
+            match protocol.as_str() {
+                Some(p) if p.eq_ignore_ascii_case("tcp") => (),
+                Some(p) if p.eq_ignore_ascii_case("udp") => {
+                    return Err(Error::config(
+                        "Mieru v3 outer UDP is unavailable because its record format reuses AEAD nonces",
+                    ));
+                }
+                _ => return Err(Error::config("Mieru protocol must be tcp")),
+            }
         }
+        use crate::protocol::mieru::LowEntropyMode;
+        let mode = match config.options.get("low-entropy-mode") {
+            None => None,
+            Some(value) => match value.as_u64() {
+                Some(0) => None,
+                Some(32) => Some(LowEntropyMode::Bits32),
+                Some(40) => Some(LowEntropyMode::Bits40),
+                Some(48) => Some(LowEntropyMode::Bits48),
+                Some(56) => Some(LowEntropyMode::Bits56),
+                _ => {
+                    return Err(Error::config(
+                        "Mieru low-entropy-mode must be 0, 32, 40, 48, or 56",
+                    ));
+                }
+            },
+        };
+        let rotation = match config.options.get("low-entropy-rotation") {
+            None => 0,
+            Some(value) => {
+                let rotation = value
+                    .as_i64()
+                    .filter(|r| (-15..=15).contains(r))
+                    .ok_or_else(|| Error::config("Mieru low-entropy-rotation must be -15..=15"))?;
+                if mode.is_none() {
+                    return Err(Error::config(
+                        "Mieru low-entropy-rotation requires an enabled mode",
+                    ));
+                }
+                if rotation < 0 {
+                    ((-rotation) as u8) << 4
+                } else {
+                    rotation as u8
+                }
+            }
+        };
         let required = |key: &str| {
             config
                 .options
@@ -354,6 +400,7 @@ impl<'a> MieruOptions<'a> {
             username: required("username")?,
             password: required("password")?,
             udp: flag(config, "udp", true)?,
+            low_entropy: mode.map(|mode| (mode, rotation)),
         })
     }
 }

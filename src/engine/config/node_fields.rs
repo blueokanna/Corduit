@@ -145,7 +145,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
         Ssh => {
             "username password private-key host-key udp udp-tunnel-ipv4 udp-tunnel-ipv6 udp-tunnel-unit udp-tunnel-mtu"
         }
-        Mieru => "username password protocol udp",
+        Mieru => "username password protocol udp low-entropy-mode low-entropy-rotation",
         ShadowQuic => "username password sni server-name udp",
         Shadowsocks => {
             "cipher method password udp plugin plugin-opts udp-over-tcp udp-over-tcp-version"
@@ -331,6 +331,8 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             }
             "udp" => v.is_bool(),
             "udp-tunnel-unit" | "udp-tunnel-mtu" => v.as_u64().is_some(),
+            "low-entropy-mode" => matches!(v.as_u64(), Some(0 | 32 | 40 | 48 | 56)),
+            "low-entropy-rotation" => v.as_i64().is_some_and(|n| (-15..=15).contains(&n)),
             "reuse" | "disable-mtu-discovery" | "reduce-rtt" | "zero-rtt-handshake" => {
                 v.as_bool() == Some(false)
             }

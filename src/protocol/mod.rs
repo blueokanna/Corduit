@@ -87,6 +87,8 @@ pub mod address;
 #[cfg(all(feature = "std", feature = "tls"))]
 pub mod cert;
 pub mod error;
+#[cfg(any(feature = "std", feature = "mieru-core"))]
+pub mod mieru;
 pub mod mschap;
 #[cfg(feature = "std")]
 pub mod obfs;

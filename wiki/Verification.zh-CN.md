@@ -135,6 +135,8 @@ Linux UDP 用例使用 `PermitTunnel point-to-point` 和预配置的 `tun75`。O
 
 Mieru v3 测试读取 `CORDUIT_MIERU_PORT`、`CORDUIT_MIERU_USER` 和 `CORDUIT_MIERU_PASSWORD`。对端在 `127.0.0.1` 上监听 TCP，并为测试用户启用 `allowLoopbackIP`。执行 `cargo test --locked --all-features --test transport_interop -- --ignored --exact mieru_v3_loopback`。官方 `mita` v3.41.0 Linux amd64 发行版已在仅开放回环网络的虚拟机中通过，覆盖 TCP CONNECT、HTTP CONNECT 第二跳、UDP 映射复用、双客户端回包和单次交换，外层均为 TCP。[测试](../tests/transport_interop.rs) · [Mieru 发行版](https://github.com/enfein/mieru/releases/tag/v3.41.0)
 
+设置 `CORDUIT_MIERU_LOW_ENTROPY` 为 32、40、48 或 56，在 `mita` 配置 `trafficPattern.lowEntropy`，即可复测低熵记录。常规模式及客户端/服务端 32/56、40/48、48/40、56/32 四种组合均已通过。每组核对了 33,013 字节的双向 TCP 传输和内层 UDP 关联。[官方流量配置](https://github.com/enfein/mieru/blob/v3.41.0/docs/traffic-pattern.md#low-entropy-pattern)
+
 ### 数独客户端桥接
 
 在仅启用回环的 Linux 网络命名空间中，将 `CORDUIT_SUDOKU` 指向官方 v0.5.2-2 程序，执行 `cargo test --locked --all-features --test transport_interop -- --ignored --exact sudoku_official_socks5_bridge`。用例使用临时密钥启动官方客户端与服务端，强制流量经过数独隧道，并校验 33,013 字节的 TCP 双向传输与半关闭、IPv4/IPv6 UDP、映射复用、关联隔离、多回复和上游断开。[测试](../tests/transport_interop.rs) · [数独发行版](https://github.com/SUDOKU-ASCII/sudoku/releases/tag/v0.5.2-2)

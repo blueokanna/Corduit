@@ -38,6 +38,7 @@
 //! | `solidtcp-core` | no | checked SolidTCP wire codecs and portable TCP buffering |
 //! | `ikev2-core` | no | no_std IKEv2/ESP codecs and cryptographic helpers |
 //! | `sstp-core` | no | no_std SSTP framing, control messages and PPP codecs |
+//! | `mieru-core` | no | no_std Mieru v3 TCP key derivation and low-entropy framing |
 //! | `wireguard-core` | no | no_std WireGuard Noise handshake and authenticated transport |
 //! | `tailscale-core` | no | no_std Tailscale key, Disco, netmap and ts2021 Noise primitives |
 //! | `easytier-core` | no | no_std EasyTier framing, protobuf messages and packet crypto |

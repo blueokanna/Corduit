@@ -9,6 +9,7 @@ use crate::common::{CancellationToken, socket};
 use crate::engine::config::OutboundConfig;
 use crate::engine::error::{Error, Result};
 use crate::protocol::Address;
+use crate::protocol::mieru::LowEntropyMode;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
@@ -26,6 +27,7 @@ pub struct MieruOutbound {
     server: String,
     port: u16,
     credentials: wire::Credentials,
+    low_entropy: Option<(LowEntropyMode, u8)>,
     udp: Option<udp::Client>,
 }
 
@@ -36,6 +38,7 @@ impl MieruOutbound {
             server: options.server.to_owned(),
             port: options.port,
             credentials: wire::Credentials::new(options.username, options.password),
+            low_entropy: options.low_entropy,
             udp: options.udp.then(udp::Client::new),
             tag: config.tag,
         })
@@ -64,6 +67,7 @@ impl MieruOutbound {
             },
             &self.credentials,
             request,
+            self.low_entropy,
         )?;
         let mut tunnel = Tunnel {
             socket,

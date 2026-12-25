@@ -21,7 +21,7 @@ Manual selectors follow the user's choice. Automatic groups filter for UDP befor
 | Trojan | A reusable TLS stream carries destination, length, CRLF and payload for each datagram. The reader retains partial frames across polls. |
 | NaiveProxy | HTTP/2 CONNECT. UDP requires explicit UoT on a compatible peer. |
 | AnyTLS | Authenticated TLS sessions can be reused on the same network. Network changes invalidate old sessions. UDP defaults to UoT v2, with per-packet addressing when a domain reply needs an IP. Set `udp-over-tcp-version: 1` for legacy framing. Omit the version when disabling UDP. |
-| Mieru | v3 with `username` and `password`. The outer transport is TCP for both TCP streams and UDP associations. |
+| Mieru | v3 with `username` and `password`. TCP carries both TCP streams and UDP associations. Supports [low-entropy records](#mieru). |
 | GOST Relay | `gost-relay` speaks Relay v1. Each UDP stream has one destination. Use `tls: true` to protect credentials. Corduit's `nodelay: true` waits for peer status during the dial and requires a server configured to send status immediately. The default permits status to arrive with the first reply, after the client may have written data. |
 | TUIC | Enable `tuic`. Use `version: 4` and `token`, or `version: 5` and `uuid` plus `password`. The credentials select the version when omitted. `udp-relay-mode` accepts `native` for datagrams or `quic` for streams. NewReno only, no 0-RTT. |
 | Hysteria | Enable `hysteria` for v1 TCP and UDP. Specify bandwidth in positive integer Mbps. FakeTCP and WeChat transports are unsupported. Both versions support multiple replies and fragment reassembly. |
@@ -140,6 +140,12 @@ mesh-inbound:
 `port` is the port on the node's tailnet address. `target` is a numeric loopback endpoint on the host. Use 1–64 unique protocol/port pairs with nonzero ports. Static WireGuard peer mode cannot publish services. Prefer HTTPS control. HTTP control requires a pinned control key.
 
 The supervisor waits for profile activation before joining. A successful engine start does not prove enrollment. Check the control map, peer identity, packet filter and local service. Both the authenticated peer and the active ACL must permit the flow. Each address family admits at most 128 sessions. Policy changes can close established flows. Fragmented IP traffic and IPv6 extension headers are excluded. Android device-wide capture still requires the host's VPN authorization.
+
+## Mieru
+
+`protocol: tcp` uses Mieru v3 encrypted records. `low-entropy-mode` selects 32, 40, 48, or 56 data bits per 64-bit chunk for outgoing records and defaults to 0. `low-entropy-rotation` takes −15 through 15, with negative values rotating left. The receiver reads the mode and rotation from each authenticated header. The `mieru-core` feature exposes TCP key derivation and low-entropy framing without `std`.
+
+Mieru's outer UDP has its own reliable transport. The v3.41.0 UDP encryption format reuses AEAD nonces, so Corduit rejects `protocol: udp` during configuration validation. `udp: true` enables UDP associations over the TCP transport. [Upstream wire format](https://github.com/enfein/mieru/blob/v3.41.0/docs/protocol.md)
 
 ## SSH UDP
 

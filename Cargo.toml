@@ -94,6 +94,7 @@ reality = ["tls13", "reality-core"]
 shadowtls = ["tls13", "shadowtls-core"]
 shadowtls-core = []
 snell-core = []
+mieru-core = []
 
 [dependencies]
 
