@@ -40,17 +40,24 @@ class RelayLogs(unittest.TestCase):
                 self.assertEqual(len(group.get('route', [])), 32 if routes else 0)
 
     def test_four_engine_tcp(self):
-        lines = log('four-tcp')
-        digest = sha256(log_path('four-tcp').read_bytes()).hexdigest()
-        self.assertEqual(digest, '879e4f4d9e4ea540e4cab5ad51e1c17014d2a392c717200d53bc87e4ee72d6b9')
-        self.assertEqual(lines[1].split()[0], driver('owned'))
+        original = log('four-tcp')
+        self.assertEqual(original[1].split()[0], driver('owned'))
+        current = log('four-tcp-c306efd')
+        self.assertNotEqual(current[1].split()[0], original[1].split()[0])
+        self.assertEqual(current[2], original[2])
+        self.assertIn('-MihomoVersion 1.19.36 -SingBoxVersion 1.14.11', current[0])
         runner = Path(__file__).with_name('compare-relay.ps1').read_text(encoding='utf-8')
-        for line in lines[2:5]:
-            self.assertIn(line.split()[0], runner)
-        series = parse_four_tcp(lines, 8)
-        self.assertEqual([len(samples) for samples in series.values()], [8] * 4)
-        rows = [line for line in lines if line.startswith('round=')]
-        self.assertEqual(parse_four_tcp(rows, 8), series)
+        for name, lines, digest in [
+            ('four-tcp', original, '879e4f4d9e4ea540e4cab5ad51e1c17014d2a392c717200d53bc87e4ee72d6b9'),
+            ('four-tcp-c306efd', current, 'aee46d731fcae44afdc49c67fe1d90376043b5c159282a9724abfd74d8e9b395'),
+        ]:
+            self.assertEqual(sha256(log_path(name).read_bytes()).hexdigest(), digest)
+            for line in lines[2:5]:
+                self.assertIn(line.split()[0], runner)
+            series = parse_four_tcp(lines, 8)
+            self.assertEqual([len(samples) for samples in series.values()], [8] * 4)
+            self.assertEqual(parse_four_tcp([s for s in lines if s.startswith('round=')], 8), series)
+        rows = [line for line in current if line.startswith('round=')]
         for invalid in [rows[:-1], rows + rows[-1:], [rows[1], rows[0], *rows[2:]],
                         [*rows, 'time="today" level=error msg="startup failed"']]:
             with self.assertRaises(ValueError):

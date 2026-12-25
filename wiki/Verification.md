@@ -215,6 +215,8 @@ On `f13b8e2`, all 64 alternating TCP and UDP trials against Concord `v0.1.0+3` a
 
 The [four-engine TCP retest](../benches/relay/windows-x64-2026-12-25-four-tcp.txt) reused the `b0fa3a8` driver for 32 trials and 40 GiB on Windows IPv4 loopback. Corduit used less proxy CPU than Concord `v0.1.1+3` in all eight rounds (694.00 versus 874.80 ms/GiB by median). Eight-stream download was 10.85% lower by median, with four wins each. Mihomo exceeded Corduit’s full-duplex throughput in every round and sing-box had the lowest median proxy CPU. Run `python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-25-four-tcp.txt --four-tcp` to check rotation and recompute the [medians and win counts](Performance.md#四内核八轮-tcp-复测).
 
+The [next 32 trials](../benches/relay/windows-x64-2026-12-25-four-tcp-c306efd.txt) used Corduit `c306efd`, the same Concord release, mihomo `v1.19.36` and sing-box `1.14.11`. Against Concord, median proxy CPU was 23.81% lower, upload throughput was 24.02% lower and RTT P99 was 6.06% higher. Eight-stream download was 19.78% faster by median but fell to 1,395.60 MiB/s in round eight. Both upload and eight-stream download changed direction between batches. The TCP workload bypasses QUIC. [All ten metrics and reproduction commands](Performance.md#c306efd-与新版对端的-tcp-对照)
+
 ### Resource regressions
 
 The timer regression cancels 10,000 pending jobs while one earlier deadline stays armed. The queue must retain exactly one job and one deadline index entry. A separate check cancels a repeating timer after its callback has rearmed and verifies that it releases captured state. [Timer tests](../src/common/timer.rs)
