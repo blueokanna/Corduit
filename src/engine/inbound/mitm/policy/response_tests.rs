@@ -11,7 +11,10 @@ const XIANYU: &str =
     "https://raw.githubusercontent.com/Hey-sayiwanna/Surge-Modules/main/Xianyu/XianyuPure.v8.js";
 
 fn guest() -> Vec<u8> {
-    std::fs::read("scripts/response-filter/target/wasm32-unknown-unknown/release/corduit_response_filter.wasm").unwrap()
+    let path = std::env::var_os("CORDUIT_RESPONSE_WASM").unwrap_or_else(|| {
+        "scripts/response-filter/target/wasm32-unknown-unknown/release/corduit_response_filter.wasm".into()
+    });
+    std::fs::read(path).unwrap()
 }
 
 #[test]

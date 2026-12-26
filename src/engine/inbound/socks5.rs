@@ -355,7 +355,15 @@ fn handle_connect(
         .as_ref()
         .is_some_and(|b| domain.is_some() || b.observed.is_some());
     let mapped_name = domain.or_else(|| bridge.as_ref().and_then(|b| b.observed.as_deref()));
-    let selection = router.tcp_sniffer(ip, mapped_name, mapped, target_port);
+    let original_dst = flow.map(|flow| flow.dst.ip());
+    let selection = router.tcp_sniffer(
+        source.ip(),
+        original_dst,
+        ip,
+        mapped_name,
+        mapped,
+        target_port,
+    );
     let inspect = selection.tcp();
     #[cfg(feature = "tls-mitm")]
     let tun_inspection = access
@@ -454,6 +462,8 @@ fn handle_connect(
     // A reload can revoke observation while the socket is waiting for bytes.
     let current = if selection.tcp() {
         router.tcp_sniffer(
+            source.ip(),
+            original_dst,
             ip,
             domain.or_else(|| bridge.as_ref().and_then(|b| b.observed.as_deref())),
             mapped,
@@ -890,12 +900,13 @@ fn run_udp_relay(
         });
         // Classify in arrival order before the pool can process jobs concurrently.
         if let Some((buf, target, header_len)) = ordinary {
-            let protocol = protocols.inspect(
+            let protocol = protocols.inspect_from(
                 &router,
                 &target,
                 &target,
                 &buf[header_len..],
-                inbound.flow.is_some() && matches!(target, TargetAddr::Domain(..)),
+                src_addr.ip(),
+                inbound.flow,
             );
             pool.submit(target, QueuedPayload::Received(buf, header_len), protocol);
         } else {
@@ -903,12 +914,13 @@ fn run_udp_relay(
                 let Some((target, start)) = decode(&frame[..end]) else {
                     continue;
                 };
-                let protocol = protocols.inspect(
+                let protocol = protocols.inspect_from(
                     &router,
                     &target,
                     &target,
                     &frame[start..end],
-                    matches!(target, TargetAddr::Domain(..)),
+                    src_addr.ip(),
+                    inbound.flow,
                 );
                 pool.submit(target, QueuedPayload::Bridged(frame, start..end), protocol);
             }
@@ -1844,6 +1856,22 @@ rules:
             (
                 http,
                 None,
+                Some(
+                    "{enable: true, override-destination: true, skip-dst-address: ['203.0.113.0/24']}",
+                ),
+                false,
+            ),
+            (
+                http,
+                Some("dns.example"),
+                Some(
+                    "{enable: true, force-dns-mapping: true, override-destination: true, skip-src-address: ['10.0.0.2']}",
+                ),
+                false,
+            ),
+            (
+                http,
+                None,
                 Some("{enable: true, sniff: {TLS: {ports: [8080], override-destination: true}}}"),
                 false,
             ),
@@ -2138,7 +2166,14 @@ rules:
         let mut job = |ip: &str| {
             let target = TargetAddr::Ip(ip.parse().unwrap());
             let packet = include_bytes!("../../../tests/rfc9001-client-initial.bin");
-            let protocol = flows.inspect(&router, &target, &target, packet, false);
+            let protocol = flows.inspect_from(
+                &router,
+                &target,
+                &target,
+                packet,
+                Ipv4Addr::LOCALHOST.into(),
+                None,
+            );
             assert!(protocol.ordered());
             UdpRelayJob {
                 target,

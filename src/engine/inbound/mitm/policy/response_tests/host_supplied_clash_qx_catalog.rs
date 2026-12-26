@@ -57,6 +57,12 @@ const WECHAT: &str =
     "https://raw.githubusercontent.com/zZPiglet/Task/master/asset/UnblockURLinWeChat.js";
 const WEIXIN110: &str =
     "https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/weixin110.js";
+const ZHIHU: &str = "https://raw.githubusercontent.com/id77/QuantumultX/master/Script/zhihu.js";
+const ZHIHU_PAGE: &str = concat!(
+    r#"<html><head><meta name="apple-itunes-app" content="app-id=42">"#,
+    r#"<style nonce="style_123">a{color:red}</style><script nonce="s">let t='apple-itunes-app'</script>"#,
+    r#"</head><body><main class="Question-main">回答</main></body></html>"#
+);
 const CONFIRM: &str = "/cgi-bin/mmspamsupport-bin/newredirectconfirmcgi";
 const PAGE: &str = r#"<html><head><script>var cgiData = {"type":"gray","url":"https://links.example/p?a=1&amp;b=2"};</script></head><body>notice</body></html>"#;
 
@@ -313,7 +319,12 @@ fn html_decision(
                 let (decision, None) = script_output(out, true, Some(spec), false, true)? else {
                     return Err(ScriptError::Output);
                 };
-                assert!(usage.linear_memory_bytes < 2 << 20, "{usage:?}");
+                let memory_limit = if body.len() > 64 << 10 {
+                    3 << 20
+                } else {
+                    2 << 20
+                };
+                assert!(usage.linear_memory_bytes < memory_limit, "{usage:?}");
                 eprintln!("HTML {id} {} bytes {usage:?}", body.len());
                 Ok(decision)
             },
@@ -329,11 +340,130 @@ pub(super) fn check_disabled_html(program: &JsonTransform) {
         (WECHAT, "weixin110.qq.com", CONFIRM, PAGE),
         (WEIXIN110, "security.wechat.com", CONFIRM, PAGE),
         (DOUBAN, "m.douban.com", "/movie/subject/42", movie),
+        (ZHIHU, "www.zhihu.com", "/question/42", ZHIHU_PAGE),
     ] {
         let decision = html_decision(program, id, host, path, page);
         assert!(
             matches!(decision, Decision::Forward { body: None, path: None, changes } if changes.is_empty())
         );
+    }
+}
+
+#[test]
+#[ignore = "build scripts/response-filter with html for wasm32-unknown-unknown"]
+fn compiled_response_guest_zhihu_large_article_and_recovery() {
+    let program = JsonTransform::compile(&guest()).unwrap();
+    let run = |body| html_decision(&program, ZHIHU, "www.zhihu.com", "/question/42", body);
+    let Decision::Forward {
+        body: Some(clean), ..
+    } = run(ZHIHU_PAGE)
+    else {
+        panic!("missing style");
+    };
+    let clean = String::from_utf8(clean).unwrap();
+    assert!(clean.contains("corduit-zhihu"));
+    let padding = "x".repeat((256 << 10) - ZHIHU_PAGE.len() + "回答".len());
+    let large = ZHIHU_PAGE.replace("回答", &padding);
+    let Decision::Forward {
+        body: Some(data), ..
+    } = run(&large)
+    else {
+        panic!("large article left unmodified");
+    };
+    assert_eq!(data, clean.replace("回答", &padding).as_bytes());
+    let full = ZHIHU_PAGE.replace(
+        "回答",
+        &"a".repeat(BODY_LIMIT - ZHIHU_PAGE.len() + "回答".len()),
+    );
+    assert_eq!(full.len(), BODY_LIMIT);
+    assert!(matches!(run(&full), Decision::Forward { body: None, .. }));
+    assert!(
+        matches!(run(ZHIHU_PAGE), Decision::Forward { body: Some(v), .. } if v == clean.as_bytes())
+    );
+}
+
+#[test]
+#[ignore = "build response-filter and set CORDUIT_CLASH_CORPUS to the pinned catalog"]
+fn zhihu() {
+    const WWW: &str = "www.zhihu.com";
+    const POST: &str = "zhuanlan.zhihu.com";
+    let plan = archived("qx-313");
+    assert_eq!(plan.manifest().scripts, [ZHIHU]);
+    assert!(!plan.permits("www.zhihu.com.example", 443));
+    let scripts = install(plan, &[WWW, POST]);
+    let run = |host: &str, path: &str, mime: &'static str, status, page: &str| {
+        let mut session = ResponseSession::default();
+        let mut ex = exchange(&scripts, host, path, &mut session);
+        let mut request = HeaderMap::new();
+        request.insert(
+            HeaderName::from_static("user-agent"),
+            HeaderValue::from_static("Browser"),
+        );
+        assert!(ex.process(&mut request, None, None).is_none());
+        let agent = request.get("user-agent").unwrap().as_bytes();
+        if host == WWW {
+            assert!(agent.starts_with(b"Mozilla/5.0 (") && agent.ends_with(b"(Baidu; P1 9.0.0)"));
+        } else {
+            assert_eq!(agent, b"Browser");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static(mime),
+        );
+        let mut data = page.as_bytes().to_vec();
+        assert!(
+            ex.process(&mut headers, Some(status), Some(&mut data))
+                .is_none()
+        );
+        String::from_utf8(data).unwrap()
+    };
+    for (host, path) in [
+        (WWW, "/question/12"),
+        (WWW, "/question/12/answer/34?source=a"),
+        (POST, "/p/42"),
+    ] {
+        let out = run(
+            host,
+            path,
+            "text/html; charset=utf-8",
+            StatusCode::OK,
+            ZHIHU_PAGE,
+        );
+        assert!(out.contains(r#"<style id="corduit-zhihu" nonce="style_123">"#));
+        assert!(out.contains(".MobileModal-wrapper{display:none!important}"));
+        assert!(!out.contains("<meta name="));
+        assert!(out.contains(r#"<script nonce="s">let t='apple-itunes-app'</script>"#));
+        assert_eq!(
+            out.split_once("</head>").unwrap().1,
+            ZHIHU_PAGE.split_once("</head>").unwrap().1
+        );
+        assert_eq!(run(host, path, "text/html", StatusCode::OK, &out), out);
+        for (mime, status) in [
+            ("application/json", StatusCode::OK),
+            ("text/html", StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(run(host, path, mime, status, ZHIHU_PAGE), ZHIHU_PAGE);
+        }
+    }
+    for (host, path) in [
+        (WWW, "/question/12/edit"),
+        (WWW, "/p/42"),
+        (POST, "/question/12"),
+    ] {
+        assert_eq!(
+            run(host, path, "text/html", StatusCode::OK, ZHIHU_PAGE),
+            ZHIHU_PAGE
+        );
+    }
+    for (host, path) in [
+        (WWW, "/api/v4/questions/12/related-readings"),
+        (POST, "/api/articles/42/recommendation"),
+    ] {
+        let reply = exchange(&scripts, host, path, &mut ResponseSession::default())
+            .process(&mut HeaderMap::new(), None, None)
+            .unwrap();
+        assert_eq!(reply.code, StatusCode::OK);
     }
 }
 
@@ -620,6 +750,169 @@ fn compiled_response_guest_rail_analyzes_only_the_reviewed_post() {
     ] {
         assert_eq!(run(bad).code, StatusCode::BAD_GATEWAY);
     }
+}
+
+#[test]
+#[ignore = "build response-filter and set CORDUIT_CLASH_CORPUS to the pinned catalog"]
+fn articles() {
+    for (module, id, host, path, raw, clean, error) in [
+        (
+            "qx-97",
+            "https://raw.githubusercontent.com/NobyDa/Script/master/QuantumultX/File/Wechat.js",
+            "mp.weixin.qq.com",
+            "/mp/getappmsgad?__biz=private",
+            r#"{"appid":"top","advertisement_info":[{"id":1}],"base_resp":{"ret":0,"appid":"nested"}}"#,
+            r#"{"advertisement_info":[],"base_resp":{"ret":0,"appid":"nested"},"advertisement_num":0}"#,
+            r#"{"advertisement_num":2,"base_resp":{"ret":-1}}"#,
+        ),
+        (
+            "qx-151",
+            "https://raw.githubusercontent.com/irenemsIrenes/profiles/master/Quantumult/X/js/people-news.js",
+            "app.peopleapp.com",
+            "/Api/805/HomeApi/getContentList?page=1",
+            r#"{"data":[{"view_type":"advert_banner"},{"view_type":"article","id":1.200},{"view_type":"adv\u0065rt"}]}"#,
+            r#"{"data":[{"view_type":"article","id":1.200}]}"#,
+            r#"{"data":[{"view_type":"advert"}],"success":false}"#,
+        ),
+    ] {
+        let plan = archived(module);
+        assert_eq!(plan.manifest().scripts, [id]);
+        let scripts = install(plan, &[host]);
+        check(&scripts, host, path, raw, clean);
+        let other = format!("{}Extra", path.split_once('?').unwrap().0);
+        for (target, body) in [(path, error), (other.as_str(), raw)] {
+            assert_eq!(
+                response(
+                    &scripts,
+                    host,
+                    target,
+                    &mut ResponseSession::default(),
+                    body
+                ),
+                body
+            );
+        }
+        assert!(scripts.snapshot("mobile", host, 80).is_none());
+    }
+}
+
+#[test]
+#[ignore = "build response-filter and set CORDUIT_CLASH_CORPUS to the pinned catalog"]
+fn cherish() {
+    const MAIN: &str =
+        "https://raw.githubusercontent.com/zmqcherish/proxy-script/main/weibo_main.js";
+    const LAUNCH: &str =
+        "https://raw.githubusercontent.com/zmqcherish/proxy-script/main/weibo_launch.js";
+    let plan = archived("qx-98");
+    assert_eq!(plan.manifest().scripts, [MAIN, LAUNCH]);
+    let plan = plan.with_wasm_alias(LAUNCH, MAIN).unwrap();
+    let hosts = [
+        "api.weibo.cn",
+        "mapi.weibo.com",
+        "sdkapp.uve.weibo.com",
+        "wbapp.uve.weibo.com",
+        "new.vip.weibo.cn",
+    ]
+    .map(str::to_owned);
+    let scripts = MitmScripts::default();
+    scripts
+        .install_module(
+            "mobile",
+            &hosts,
+            443,
+            plan,
+            &HashMap::from([(MAIN.to_owned(), guest())]),
+            true,
+        )
+        .unwrap();
+    for (host, path, raw, clean) in [
+        (
+            0,
+            "/2/statuses/friends/timeline?count=10",
+            r#"{"ad":1,"headers":[1],"statuses":[{"promotion":{"type":"ad"}},{"category":"group","id":9.20}]}"#,
+            r#"{"headers":[1],"statuses":[{"category":"group","id":9.20}]}"#,
+        ),
+        (
+            1,
+            "/2/messageflow",
+            r#"{"messages":[{"msg_card":{"ad_tag":1}},{"id":2}]}"#,
+            r#"{"messages":[{"id":2}]}"#,
+        ),
+        (
+            0,
+            "/2/comments/build_comments",
+            r#"{"datas":[{"adType":"热推"},{"adType":"相关内容"}]}"#,
+            r#"{"datas":[{"adType":"相关内容"}]}"#,
+        ),
+        (
+            0,
+            "/2/page?containerid=foo",
+            r#"{"cards":[{"card_group":[{"itemid":"t:51"},{"card_type":118},{"id":1}]}]}"#,
+            r#"{"cards":[{"card_group":[{"id":1}]}]}"#,
+        ),
+        (
+            1,
+            "/2/searchall",
+            r#"{"items":[{"category":"feed","data":{"mblogtypename":"广告"}},{"category":"card"}]}"#,
+            r#"{"items":[{"category":"card"}]}"#,
+        ),
+        (
+            0,
+            "/2/statuses/extend",
+            r#"{"reward_info":{},"head_cards":[2]}"#,
+            r#"{"reward_info":{},"head_cards":null}"#,
+        ),
+        (
+            0,
+            "/2/profile/me",
+            r#"{"items":[{"itemId":"100505_-_adphoto"},{"itemId":"unknown"}]}"#,
+            r#"{"items":[{"itemId":"unknown"}]}"#,
+        ),
+        (
+            2,
+            "/interface/sdk/sdkad.php",
+            r#"{"ads":[{}],"background_delay_display_time":1,"show_push_splash_ad":true}OK"#,
+            r#"{"ads":[],"background_delay_display_time":86400000,"show_push_splash_ad":false}OK"#,
+        ),
+        (
+            3,
+            "/wbapplua/wbpullad.lua",
+            r#"{"cached_ad":{"ads":[1],"other":1},"ads":[1]}"#,
+            r#"{"cached_ad":{"ads":[],"other":1},"ads":[1]}"#,
+        ),
+    ] {
+        check(&scripts, &hosts[host], path, raw, clean);
+    }
+    for (host, path, raw) in [
+        (0, "/2/!/client/light_skin", r#"{"data":{"canUse":0}}"#),
+        (
+            4,
+            "/littleskin/preview",
+            r#"{"data":{"skin_info":{"status":0}}}"#,
+        ),
+        (
+            0,
+            "/2/page",
+            r#"{"cards":[{"card_group":[{"itemid":"t:51"}]}]}"#,
+        ),
+        (2, "/interface/sdk/sdkad.php", r#"{"ads":[{}]}OKOK"#),
+    ] {
+        assert_eq!(
+            response(
+                &scripts,
+                &hosts[host],
+                path,
+                &mut ResponseSession::default(),
+                raw
+            ),
+            raw
+        );
+    }
+    assert!(
+        scripts
+            .snapshot("mobile", "other.uve.weibo.com", 443)
+            .is_none()
+    );
 }
 
 fn weibo_plan() -> HttpModule {

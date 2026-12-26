@@ -14,6 +14,16 @@ const MAX_WAITING: usize = 128;
 const MAX_DIALERS: usize = 16;
 const IDLE: Duration = Duration::from_secs(3);
 
+#[derive(Debug)]
+pub(super) enum RecoveryError {
+    Closed,
+    Timeout,
+    NoHostname,
+    Excluded,
+    Drop,
+    Rejected,
+}
+
 pub(super) struct Job {
     pub conn: Arc<RwLock<TcpConnection>>,
     pub domain: Option<String>,
@@ -124,28 +134,36 @@ impl Jobs {
                     }
                     connection.key
                 };
+                let deadline = started + PROXY_HANDSHAKE_TIMEOUT;
                 let domain = if recover {
-                    let Some(name) = proxy.recover_fake_ip_name(&conn, started + sniff::TIMEOUT)
-                    else {
-                        if proxy.reset_tcp_flow(&conn)
-                            && let Some(suppressed) = miss_log.admit()
-                        {
-                            tracing::warn!(address = %key.dst.ip(), suppressed, "Could not recover a hostname for stale fake-IP TCP flow");
+                    // Queue delay must not consume the whole client-prefix budget.
+                    let probe_deadline = deadline.min(Instant::now() + sniff::TIMEOUT);
+                    match proxy.recover_fake_ip_name(&conn, probe_deadline) {
+                        Ok(name) => Some(name),
+                        Err(RecoveryError::Drop) => {
+                            if proxy.tcp_manager.silent_discard(key, &conn) {
+                                proxy.stats.record_dropped();
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
-                    };
-                    Some(name)
+                        Err(reason) => {
+                            if proxy.reset_tcp_flow(&conn)
+                                && matches!(
+                                    reason,
+                                    RecoveryError::Timeout | RecoveryError::NoHostname
+                                )
+                                && let Some(suppressed) = miss_log.admit()
+                            {
+                                tracing::warn!(address = %key.dst, ?reason, suppressed, "No active Fake-IP lease and no usable TCP hostname");
+                            }
+                            return Ok(());
+                        }
+                    }
                 } else {
                     domain
                 };
-                let stream = proxy.establish_proxy_connection(
-                    key,
-                    domain,
-                    observed,
-                    dscp,
-                    &conn,
-                    started + PROXY_HANDSHAKE_TIMEOUT,
-                )?;
+                let stream = proxy
+                    .establish_proxy_connection(key, domain, observed, dscp, &conn, deadline)?;
                 pool.insert(&proxy, Arc::clone(&conn), stream, slot)
             }));
             match outcome {

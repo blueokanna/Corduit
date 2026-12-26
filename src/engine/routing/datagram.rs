@@ -305,14 +305,27 @@ impl<K: Eq + Hash + Clone> DatagramProtocols<K> {
         Self(LruCache::new(NonZeroUsize::new(128).unwrap()))
     }
 
-    pub(crate) fn inspect(
+    pub(crate) fn inspect_from(
         &mut self,
         router: &super::Router,
         key: &K,
         target: &TargetAddr,
         packet: &[u8],
-        mapped: bool,
+        peer: std::net::IpAddr,
+        flow: Option<crate::flow::tun_bridge::Flow>,
     ) -> Datagram {
+        let policy = router.rules.read().sniffer.clone();
+        if let Some(policy) = &policy {
+            let source = flow.map_or(peer, |f| f.src.ip());
+            let destination = flow.map(|f| f.dst.ip()).or_else(|| match target {
+                TargetAddr::Ip(addr) => Some(addr.ip()),
+                TargetAddr::Domain(..) => None,
+            });
+            if policy.excludes(source, destination) {
+                self.0.pop(key);
+                return Datagram::default();
+            }
+        }
         let protocol = self.observe(key, packet);
         let mut basic = Datagram {
             protocol,
@@ -321,7 +334,7 @@ impl<K: Eq + Hash + Clone> DatagramProtocols<K> {
         if protocol != Some(ObservedProtocol::Quic) {
             return basic;
         }
-        let Some(policy) = router.rules.read().sniffer.clone() else {
+        let Some(policy) = policy else {
             return basic;
         };
         let domain = match target {
@@ -343,6 +356,7 @@ impl<K: Eq + Hash + Clone> DatagramProtocols<K> {
                     .observations(&router.rule_provider_manager)
                     .datagrams()
         };
+        let mapped = flow.is_some() && domain.is_some();
         let Some(replace) = policy
             .select(target.port(), domain, mapped, automatic || auto_udp)
             .quic
@@ -432,6 +446,35 @@ fn quic_long(packet: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const PEER: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    #[test]
+    fn sniffer_address_exclusions_use_original_tun_endpoints_before_quic_buffering() {
+        use crate::engine::{Config, routing::Router};
+        use crate::flow::tun_bridge::Flow;
+        let profile = Config::import_yaml("sniffer: {enable: true, force-dns-mapping: true, override-destination: true, skip-src-address: ['10.0.0.0/24'], skip-dst-address: ['198.18.0.9']}\nrules: ['MATCH,DIRECT']").unwrap();
+        let router =
+            Router::new_with_providers(Arc::new(parking_lot::RwLock::new(profile.config)), vec![])
+                .unwrap();
+        let packet = include_bytes!("../../../tests/rfc9369-client-initial.bin");
+        let target = TargetAddr::Domain("mapped.example".into(), 443);
+        let mut flows = DatagramProtocols::new();
+        for (src, dst, excluded) in [
+            ("10.0.0.2:53000", "198.18.0.3:443", true),
+            ("10.0.1.2:53000", "198.18.0.9:443", true),
+            ("10.0.1.2:53000", "198.18.0.3:443", false),
+        ] {
+            let flow = Flow {
+                src: src.parse().unwrap(),
+                dst: dst.parse().unwrap(),
+                dscp: 0,
+            };
+            let result = flows.inspect_from(&router, &0, &target, packet, PEER, Some(flow));
+            assert_eq!(result.replaces(), !excluded);
+            assert_eq!(result.hint(), (!excluded).then_some("example.com"));
+            assert_eq!(flows.0.is_empty(), excluded);
+        }
+    }
 
     #[test]
     fn sniffer_quic_destination_and_replies_are_flow_scoped_and_revocable() {
@@ -472,7 +515,7 @@ mod tests {
         let sink = UdpReplySink::new(move |source, bytes| {
             tx.send((source.clone(), bytes.to_vec())).unwrap()
         });
-        let seen = flows.inspect(&router, &1, &original, packet, false);
+        let seen = flows.inspect_from(&router, &1, &original, packet, PEER, None);
         assert!(seen.replaces());
         seen.submit(&Echo, &original, packet, &sink, |_| {})
             .unwrap();
@@ -480,11 +523,11 @@ mod tests {
         let mut short = [0x40; 25];
         assert!(
             !flows
-                .inspect(&router, &1, &original, &short, false)
+                .inspect_from(&router, &1, &original, &short, PEER, None)
                 .replaces()
         );
         short[1..9].copy_from_slice(initial::header(packet).unwrap().dcid);
-        let next = flows.inspect(&router, &1, &original, &short, false);
+        let next = flows.inspect_from(&router, &1, &original, &short, PEER, None);
         assert!(next.replaces());
         let old_reply = seen
             .name
@@ -498,17 +541,18 @@ mod tests {
             .clone();
         assert!(
             !flows
-                .inspect(&router, &2, &original, &short, false)
+                .inspect_from(&router, &2, &original, &short, PEER, None)
                 .replaces()
         );
         assert!(
             !flows
-                .inspect(
+                .inspect_from(
                     &router,
                     &3,
                     &TargetAddr::Ip("127.0.0.1:443".parse().unwrap()),
                     packet,
-                    false
+                    PEER,
+                    None
                 )
                 .replaces()
         );
@@ -516,12 +560,12 @@ mod tests {
         corrupt[1100] ^= 1;
         assert!(
             !flows
-                .inspect(&router, &1, &original, &corrupt, false)
+                .inspect_from(&router, &1, &original, &corrupt, PEER, None)
                 .replaces()
         );
         assert!(
             flows
-                .inspect(&router, &1, &original, &short, false)
+                .inspect_from(&router, &1, &original, &short, PEER, None)
                 .hint()
                 .is_none()
         );
@@ -531,7 +575,7 @@ mod tests {
             next.submit(&Echo, &original, &short, &sink, |_| {})
                 .is_err()
         );
-        let next = flows.inspect(&router, &1, &original, packet, false);
+        let next = flows.inspect_from(&router, &1, &original, packet, PEER, None);
         assert!(next.replaces());
         config.write().general.sniffer.as_mut().unwrap().enable = Some(false);
         router.reload().unwrap();
@@ -541,7 +585,7 @@ mod tests {
         );
         assert!(
             flows
-                .inspect(&router, &1, &original, packet, false)
+                .inspect_from(&router, &1, &original, packet, PEER, None)
                 .protocol
                 .is_none()
         );
@@ -595,7 +639,8 @@ mod tests {
         for v2 in [false, true] {
             for server in [&[][..], &[3; 4], &[4; 16]] {
                 let mut flows = DatagramProtocols::new();
-                let mut inspect = |p: &[u8]| flows.inspect(&router, &0, &target, p, false);
+                let mut inspect =
+                    |p: &[u8]| flows.inspect_from(&router, &0, &target, p, PEER, None);
                 let first = fragment(v2, 1, 2, 0, 0, &hello[..26]);
                 let second = fragment(v2, 1, 2, 1, 26, &hello[26..]);
                 assert!(inspect(&first).deferred());
@@ -656,7 +701,7 @@ mod tests {
             for hello in [&skipped, &unnamed] {
                 let mut flows = DatagramProtocols::new();
                 let mut inspect =
-                    |packet: &[u8]| flows.inspect(&router, &0, &target, packet, false);
+                    |packet: &[u8]| flows.inspect_from(&router, &0, &target, packet, PEER, None);
                 let head = fragment(v2, 1, 2, 0, 0, &hello[..30]);
                 let tail = fragment(v2, 1, 2, 1, 30, &hello[30..]);
                 assert!(inspect(&head).deferred());
@@ -689,7 +734,7 @@ mod tests {
         let hello = crate::flow::sniff::tests::client_hello(b"edge.example");
         let head = fragment(false, 7, 8, 0, 0, &hello[..28]);
         let tail = fragment(false, 7, 8, 1, 28, &hello[28..]);
-        let mut inspect = |p: &[u8]| flows.inspect(&router, &0, &target, p, false);
+        let mut inspect = |p: &[u8]| flows.inspect_from(&router, &0, &target, p, PEER, None);
         for p in [
             &head,
             &fragment(false, 7, 9, 1, 28, &hello[28..]),

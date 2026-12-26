@@ -346,10 +346,14 @@ pub struct DnsConfig {
     #[njson(default = "default_fake_ip_range", alias = "fake_ip_range")]
     pub fake_ip_range: String,
 
-    /// Suffixes that must never receive a fake address, because the client
-    /// needs the real one to reach them.
+    /// Domain selectors interpreted according to `fake_ip_filter_mode`.
     #[njson(default, alias = "fake_ip_filter")]
     pub fake_ip_filter: Vec<String>,
+    #[njson(default, alias = "fake_ip_filter_mode")]
+    pub fake_ip_filter_mode: FakeIpFilterMode,
+    /// Whole-host globs which bypass synthesis even under a whitelist.
+    #[njson(default, alias = "always_real_ip")]
+    pub always_real_ip: Vec<String>,
 
     /// TTL handed to the client for a fake address, in seconds.
     ///
@@ -530,6 +534,8 @@ impl Default for DnsConfig {
             fallback_filter: FallbackFilterConfig::default(),
             fake_ip_range: default_fake_ip_range(),
             fake_ip_filter: Vec::new(),
+            fake_ip_filter_mode: FakeIpFilterMode::default(),
+            always_real_ip: Vec::new(),
             fake_ip_ttl: default_fake_ip_ttl(),
             hosts: std::collections::HashMap::new(),
             aliases: HashMap::new(),
@@ -796,6 +802,19 @@ pub enum DnsMode {
 impl_config_enum!(DnsMode {
     Normal => "normal" | "redir-host" | "redir_host" | "redir",
     FakeIp => "fake-ip" | "fakeip" | "fake_ip",
+});
+
+/// Whether matching DNS names bypass or opt into synthetic answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FakeIpFilterMode {
+    #[default]
+    Blacklist,
+    Whitelist,
+}
+
+impl_config_enum!(FakeIpFilterMode {
+    Blacklist => "blacklist",
+    Whitelist => "whitelist",
 });
 
 /// Inbound protocol types

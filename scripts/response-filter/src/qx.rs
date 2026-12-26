@@ -2,6 +2,7 @@
 //! the full document, including trailing business codes, before committing.
 mod amap;
 mod applet;
+mod articles;
 mod bundle;
 mod caiyun;
 mod chelaile;
@@ -17,6 +18,8 @@ mod tests;
 mod wechat;
 mod weibo;
 mod ximalaya;
+#[cfg(feature = "html")]
+mod zhihu;
 use super::document::editor::Editor;
 use super::document::{Deletions, Entries, first, member};
 use super::{DecodeConfig, Decoder, Field, NsonDeserialize, Response, Value, truthy};
@@ -37,6 +40,9 @@ pub(super) const WECHAT: &str =
     "https://raw.githubusercontent.com/zZPiglet/Task/master/asset/UnblockURLinWeChat.js";
 pub(super) const WEIXIN110: &str =
     "https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/weixin110.js";
+pub(super) const WECHAT_ARTICLE: &str =
+    "https://raw.githubusercontent.com/NobyDa/Script/master/QuantumultX/File/Wechat.js";
+pub(super) const PEOPLE_NEWS: &str = "https://raw.githubusercontent.com/irenemsIrenes/profiles/master/Quantumult/X/js/people-news.js";
 pub(super) use bundle::rail_request;
 
 pub(super) const BUS: &str =
@@ -49,6 +55,8 @@ pub(super) const CHELAILE: &str =
     "https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/chelaile.js";
 pub(super) const DOUBAN: &str =
     "https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/douban.js";
+pub(super) const ZHIHU: &str =
+    "https://raw.githubusercontent.com/id77/QuantumultX/master/Script/zhihu.js";
 pub(super) const KEEP: &str =
     "https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/keepStyle.js";
 pub(super) const REDDIT: &str =
@@ -59,6 +67,10 @@ pub(super) const XIMALAYA: &str =
     "https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/ximalaya_json.js";
 pub(super) const WEIBO: &str =
     "https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/weibo_json.js";
+pub(super) const WEIBO_MAIN: &str =
+    "https://raw.githubusercontent.com/zmqcherish/proxy-script/main/weibo_main.js";
+pub(super) const WEIBO_LAUNCH: &str =
+    "https://raw.githubusercontent.com/zmqcherish/proxy-script/main/weibo_launch.js";
 pub(super) const WEIBO_INFO: &str =
     "https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/weibo_search_info.json";
 pub(super) const WEIBO_TOPIC: &str = "https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/weibo_search_topic.json";
@@ -352,10 +364,16 @@ pub(super) fn response(
         #[cfg(feature = "html")]
         DOUBAN if host == "m.douban.com" => return douban::response(path, input, body),
         #[cfg(feature = "html")]
+        ZHIHU => return zhihu::response(host, path, input, body),
+        #[cfg(feature = "html")]
         WECHAT | WEIXIN110 if matches!(host, "weixin110.qq.com" | "security.wechat.com") => {
             return wechat::response(script, path, input, body);
         }
         BUS | APPLET => return applet::response(script, host, path, body),
+        WECHAT_ARTICLE if host == "mp.weixin.qq.com" && path == "/mp/getappmsgad" => {
+            return articles::wechat(body);
+        }
+        PEOPLE_NEWS if host == "app.peopleapp.com" => return articles::people(path, body),
         CAIYUN => return caiyun::response(host, path, input, body),
         CHELAILE => return chelaile::response(host, path, body),
         REDDIT if host == "gql-fed.reddit.com" && path == "/" => {
@@ -364,7 +382,7 @@ pub(super) fn response(
         KEEP if host == "api.gotokeep.com" => return keep::response(path, input, body),
         SMZDM => return smzdm::response(host, path, body),
         XIMALAYA => return ximalaya::response(host, path, body),
-        WEIBO | WEIBO_INFO | WEIBO_TOPIC => {
+        WEIBO | WEIBO_INFO | WEIBO_TOPIC | WEIBO_MAIN | WEIBO_LAUNCH => {
             return weibo::response(script, host, path, input, body);
         }
         _ => (),

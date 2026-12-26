@@ -1,7 +1,9 @@
 //! Compile subscription port and domain selectors once, alongside the rules.
 use crate::common::domain::{host_glob, host_matches, is_local_hostname};
 use crate::engine::error::{Error, Result};
+use ipnet::IpNet;
 use nextjson::{NsonDeserialize, NsonSerialize};
+use std::net::IpAddr;
 
 #[derive(Debug, Clone, Default, NsonSerialize, NsonDeserialize)]
 #[njson(rename_all = "kebab-case", deny_unknown_fields)]
@@ -16,6 +18,10 @@ pub struct SnifferSettings {
     pub parse_pure_ip: Option<bool>,
     #[njson(default, alias = "skip_domain")]
     pub skip_domain: Vec<String>,
+    #[njson(default, alias = "skip_src_address")]
+    pub skip_src_address: Vec<String>,
+    #[njson(default, alias = "skip_dst_address")]
+    pub skip_dst_address: Vec<String>,
     #[njson(default, alias = "force_domain")]
     pub force_domain: Vec<String>,
     pub sniff: Option<SniffProtocols>,
@@ -93,6 +99,27 @@ pub(crate) struct Policy {
     pure: bool,
     skip: Vec<String>,
     force: Vec<String>,
+    sources: Vec<IpNet>,
+    destinations: Vec<IpNet>,
+}
+
+fn networks(entries: &[String], field: &str) -> Result<Vec<IpNet>> {
+    if entries.len() > 256 {
+        return Err(Error::config(format!(
+            "too many entries in sniffer.{field}"
+        )));
+    }
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let raw = entry.trim();
+            raw.parse::<IpNet>()
+                .or_else(|_| raw.parse::<IpAddr>().map(IpNet::from))
+                .map(|net| net.trunc())
+                .map_err(|_| Error::config(format!("sniffer.{field}[{i}] requires an IP or CIDR")))
+        })
+        .collect()
 }
 
 fn patterns(names: &[String]) -> Result<Vec<String>> {
@@ -140,6 +167,8 @@ impl SnifferSettings {
             pure: self.parse_pure_ip.unwrap_or(true),
             skip: patterns(&self.skip_domain)?,
             force: patterns(&self.force_domain)?,
+            sources: networks(&self.skip_src_address, "skip-src-address")?,
+            destinations: networks(&self.skip_dst_address, "skip-dst-address")?,
         })
     }
 }
@@ -166,6 +195,31 @@ impl Selection {
 }
 
 impl Policy {
+    pub(crate) fn allows_recovery(&self, port: u16, observed: Option<(&str, bool)>) -> bool {
+        let enabled = self.select(port, None, true, true);
+        match observed {
+            None => enabled.tcp(),
+            Some((name, tls)) => {
+                !self.skip(name)
+                    && if tls {
+                        enabled.tls.is_some()
+                    } else {
+                        enabled.http.is_some()
+                    }
+            }
+        }
+    }
+
+    pub fn excludes(&self, source: IpAddr, destination: Option<IpAddr>) -> bool {
+        let matches = |nets: &[IpNet], ip: IpAddr| {
+            let canonical = ip.to_canonical();
+            nets.iter()
+                .any(|net| net.contains(&canonical) || (canonical != ip && net.contains(&ip)))
+        };
+        matches(&self.sources, source)
+            || destination.is_some_and(|ip| matches(&self.destinations, ip))
+    }
+
     pub fn skip(&self, host: &str) -> bool {
         is_local_hostname(host)
             || (!self.skip.is_empty() && {

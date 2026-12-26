@@ -298,6 +298,8 @@ pub(super) fn relay_connect(
 ) -> std::result::Result<(), String> {
     let destination = host.parse::<IpAddr>().ok();
     let selection = router.tcp_sniffer(
+        peer.ip(),
+        None,
         destination,
         destination.is_none().then_some(host.as_str()),
         false,
@@ -339,7 +341,7 @@ pub(super) fn relay_connect(
             .map_err(|e| e.to_string());
     }
     let current = if selection.tcp() {
-        router.tcp_sniffer(destination, request.domain, false, port)
+        router.tcp_sniffer(peer.ip(), None, destination, request.domain, false, port)
     } else {
         selection
     };

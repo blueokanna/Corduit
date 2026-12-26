@@ -34,6 +34,16 @@ fn explicit_proxy_dns_and_empty_answers_never_fall_back_to_a_direct_query() {
     })
     .unwrap();
     engine.bind_policy(Arc::new(|_, host| Some(host == "block.test")));
+    assert!(
+        engine
+            .requires_empty_answer(&Name::from_ascii("block.test").unwrap())
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .requires_empty_answer(&Name::from_ascii("open.test").unwrap())
+            .unwrap()
+    );
     assert!(engine.client_resolver().is_none());
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();

@@ -57,6 +57,7 @@ jobs:
           python3 scripts/test_relay_logs.py
           python3 scripts/test_fuzz_profiles.py
           python3 scripts/test_response_replays.py
+          python3 scripts/test_android_responses.py
 
       - name: Report Rust file sizes against the first parent
         if: runner.os == 'Linux'

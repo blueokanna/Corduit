@@ -180,7 +180,7 @@ fn qx_catalog_filters_keep_predicates_and_exclude_incompatible_modifiers() {
 
 #[test]
 fn qx_catalog_domain_globs_preserve_labels_and_suffix_boundaries() {
-    let text = "DOMAIN-SUFFIX,cas.*.criteo.com,reject\nhost-suffix,util-*.example.org,reject\nhost,img?.test,REJECT";
+    let text = "DOMAIN-SUFFIX,cas.*.criteo.com,reject\nhost-suffix,util-*.example.org,reject\nhost,img?.test.,REJECT\nhost,exact.test.,reject\nhost-wildcard,*.explicit.test,REJECT";
     let (copy, _) = ProfileEdits::parse_qx_filter(text, None, None)
         .unwrap()
         .apply(Config::import_yaml(BASE).unwrap())
@@ -190,12 +190,18 @@ fn qx_catalog_domain_globs_preserve_labels_and_suffix_boundaries() {
     for (domain, target) in [
         ("cas.a.criteo.com", "REJECT"),
         ("cdn.CAS.a.criteo.com", "REJECT"),
+        ("cdn.CAS.a.criteo.com.", "REJECT"),
         ("notcas.a.criteo.com", "DIRECT"),
         ("cas.a.b.criteo.com", "DIRECT"),
         ("cas.a.criteo.com.evil.test", "DIRECT"),
         ("cdn.util-12.example.org", "REJECT"),
         ("util-12.a.example.org", "DIRECT"),
         ("img1.test", "REJECT"),
+        ("img1.test.", "REJECT"),
+        ("exact.test", "REJECT"),
+        ("exact.test.", "REJECT"),
+        ("a.b.explicit.test", "REJECT"),
+        ("a.b.explicit.test.evil", "DIRECT"),
         ("cdn.img1.test", "DIRECT"),
         ("img12.test", "DIRECT"),
     ] {
@@ -205,7 +211,16 @@ fn qx_catalog_domain_globs_preserve_labels_and_suffix_boundaries() {
         });
         assert_eq!(result.outbound, target, "{domain}");
     }
-    for pattern in ["*", "*..test", "(x|y)*.test", "x[0-9]*.test", "x*.test/abc"] {
+    for pattern in [
+        "*",
+        ".",
+        "*..test",
+        "a.test..",
+        "*.test..",
+        "(x|y)*.test",
+        "x[0-9]*.test",
+        "x*.test/abc",
+    ] {
         let input = format!("host-suffix,{pattern},direct");
         assert!(ProfileEdits::parse_qx_filter(&input, None, Some("REJECT")).is_err());
     }

@@ -245,6 +245,18 @@ pub(crate) fn split_ffi_profile(
     input: &str,
 ) -> Result<(Value, Vec<ProxyProviderConfig>, Vec<RuleProviderConfig>)> {
     let mut root = object(codec::json(input)?, "$")?;
+    if let Some(dns) = root.get_mut("dns").and_then(Value::as_object_mut) {
+        for key in [
+            "enhanced-mode",
+            "fake-ip-range",
+            "fake-ip-filter",
+            "fake-ip-filter-mode",
+            "always-real-ip",
+            "fake-ip-ttl",
+        ] {
+            rename(dns, key, &key.replace('-', "_"), "dns")?;
+        }
+    }
     if let Some(value) = root.remove("general") {
         let mut fields = object(value, "general")?;
         settings::normalize_tun(&mut root, &mut fields)?;

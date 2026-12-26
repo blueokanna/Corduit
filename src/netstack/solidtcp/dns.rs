@@ -7,11 +7,12 @@ use self::wire::Request;
 use crate::common::domain::{HOST_GLOB, filter_glob, host_matches};
 use crate::common::lru::LruCache;
 use crate::dns::engine_resolver::{
-    AddressAnswer, NegativeDnsAnswer, negative_dns_answer, resolver,
+    AddressAnswer, EngineResolver, NegativeDnsAnswer, negative_dns_answer, resolver,
 };
 use crate::dns::pattern::{
     LOCAL_HOSTNAME_SUFFIXES, any_suffix_matches, normalize_suffix, suffix_matches,
 };
+use crate::engine::config::FakeIpFilterMode;
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
 use crate::tun_config::REJECT_ADDRESS;
 pub(super) use crate::tun_config::{DEFAULT_DNS_PORT, Transport};
@@ -19,7 +20,7 @@ pub use crate::tun_config::{
     DnsInterception, FakeIpConfig, PreMatcher, PreRejection, validate_interception,
 };
 use alloc::borrow::Cow;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use parking_lot::{Mutex, RwLock};
 use recurse_x::hosts::HostsTable;
 use recurse_x::pattern::DomainPattern;
@@ -67,6 +68,7 @@ pub struct FakeIpPool {
 struct Lease {
     domain: Arc<str>,
     expires: Instant,
+    advertised_until: Instant,
 }
 
 struct Leases {
@@ -75,6 +77,8 @@ struct Leases {
     next: u32,
     unused: u32,
     recycled: VecDeque<Ipv4Addr>,
+    // Reset forgets names immediately, but clients may still cache the address.
+    held: BTreeSet<(Instant, Ipv4Addr)>,
 }
 
 impl Leases {
@@ -93,6 +97,7 @@ impl Leases {
             next,
             unused,
             recycled: VecDeque::new(),
+            held: BTreeSet::new(),
         }
     }
 
@@ -112,12 +117,32 @@ impl Leases {
         true
     }
 
-    fn allocate(&mut self, config: &FakeIpConfig, domain: &str, now: Instant) -> Result<Ipv4Addr> {
+    fn clear(&mut self, now: Instant) {
+        self.names.clear();
+        while let Some((ip, lease)) = self.addresses.pop_lru() {
+            if lease.advertised_until > now {
+                self.held.insert((lease.advertised_until, ip));
+            } else {
+                self.recycled.push_back(ip);
+            }
+        }
+    }
+
+    fn allocate(
+        &mut self,
+        config: &FakeIpConfig,
+        domain: &str,
+        now: Instant,
+        advertised: Duration,
+    ) -> Result<Ipv4Addr> {
         let expires = now.checked_add(config.ttl).ok_or_else(|| {
             SolidTcpError::DnsError("Fake-IP lease lifetime exceeds the system clock range".into())
         })?;
+        let advertised_until = now + advertised.min(config.ttl);
         if let Some(&ip) = self.names.get(domain) {
-            self.addresses.get_mut(&ip).unwrap().expires = expires;
+            let lease = self.addresses.get_mut(&ip).unwrap();
+            lease.expires = expires;
+            lease.advertised_until = lease.advertised_until.max(advertised_until);
             return Ok(ip);
         }
         let ip = if self.unused > 0 {
@@ -136,6 +161,11 @@ impl Leases {
             self.unused -= 1;
             Ipv4Addr::from(addr)
         } else {
+            if self.recycled.is_empty() && self.held.first().is_some_and(|(until, _)| *until <= now)
+            {
+                let (_, ip) = self.held.pop_first().unwrap();
+                self.recycled.push_back(ip);
+            }
             if self.recycled.is_empty() {
                 self.expire_one(now);
             }
@@ -145,7 +175,14 @@ impl Leases {
         };
         let domain: Arc<str> = Arc::from(domain);
         self.names.insert(Arc::clone(&domain), ip);
-        self.addresses.put(ip, Lease { domain, expires });
+        self.addresses.put(
+            ip,
+            Lease {
+                domain,
+                expires,
+                advertised_until,
+            },
+        );
         Ok(ip)
     }
 }
@@ -156,13 +193,36 @@ impl FakeIpPool {
     }
 
     pub fn with_config(config: FakeIpConfig) -> Self {
+        Self::with_offset(config, 0)
+    }
+
+    /// Avoid systematically assigning the first cached addresses of a previous
+    /// TUN session to unrelated names on startup. This is not persistence.
+    pub(super) fn for_tun(config: FakeIpConfig) -> Result<Self> {
+        let mut bytes = [0; 4];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| SolidTcpError::DnsError("could not initialize Fake-IP cursor".into()))?;
+        Ok(Self::with_offset(config, u32::from_ne_bytes(bytes)))
+    }
+
+    fn with_offset(config: FakeIpConfig, offset: u32) -> Self {
+        let count = config.pool_size.saturating_sub(FIRST_FAKE_IP_OFFSET);
+        let next = FIRST_FAKE_IP_OFFSET + offset % count.max(1);
         Self {
-            leases: RwLock::new(Leases::new(&config, FIRST_FAKE_IP_OFFSET)),
+            leases: RwLock::new(Leases::new(&config, next)),
             config,
         }
     }
 
     pub fn allocate(&self, domain: &str) -> Result<Ipv4Addr> {
+        self.allocate_for(domain, Duration::ZERO)
+    }
+
+    fn allocate_for(&self, domain: &str, advertised: Duration) -> Result<Ipv4Addr> {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        if domain.is_empty() || domain.ends_with('.') {
+            return Err(SolidTcpError::DnsError("invalid Fake-IP name".into()));
+        }
         let domain = if domain
             .bytes()
             .any(|b| b.is_ascii_uppercase() || !b.is_ascii())
@@ -172,7 +232,7 @@ impl FakeIpPool {
             Cow::Borrowed(domain)
         };
         let mut leases = self.leases.write();
-        leases.allocate(&self.config, &domain, Instant::now())
+        leases.allocate(&self.config, &domain, Instant::now(), advertised)
     }
 
     pub fn lookup(&self, ip: Ipv4Addr) -> Option<String> {
@@ -218,10 +278,7 @@ impl FakeIpPool {
 
     pub fn clear(&self) {
         let mut leases = self.leases.write();
-        let empty = Leases::new(&self.config, leases.next);
-        let old = std::mem::replace(&mut *leases, empty);
-        drop(leases);
-        drop(old);
+        leases.clear(Instant::now());
     }
 }
 
@@ -311,6 +368,8 @@ pub struct ClientDnsSettings {
     pub fake_ip: FakeIpConfig,
     /// `fake-ip-filter` suffixes, label patterns and explicit whole-host globs.
     pub filter: Vec<String>,
+    pub filter_mode: FakeIpFilterMode,
+    pub always_real_ip: Vec<String>,
     /// `hosts`: name to addresses, keys lower-cased.
     pub hosts: Vec<(String, Vec<IpAddr>)>,
     /// Alias owners require actual resolution even when the default is Fake-IP.
@@ -331,6 +390,8 @@ impl Default for ClientDnsSettings {
             interception: DnsInterception::default(),
             fake_ip: FakeIpConfig::default(),
             filter: Vec::new(),
+            filter_mode: FakeIpFilterMode::default(),
+            always_real_ip: Vec::new(),
             hosts: Vec::new(),
             aliases: Default::default(),
             ipv6: false,
@@ -394,6 +455,8 @@ impl ClientDnsSettings {
             interception: DnsInterception::default(),
             fake_ip: FakeIpConfig::from_cidr(fake_ip_range)?,
             filter: normalized,
+            filter_mode: FakeIpFilterMode::default(),
+            always_real_ip: Vec::new(),
             hosts: static_hosts,
             aliases: Default::default(),
             ipv6: false,
@@ -446,6 +509,8 @@ struct AnswerPolicy {
     mode: ClientDnsMode,
     interception: DnsInterception,
     filter: Vec<String>,
+    filter_mode: FakeIpFilterMode,
+    always_real_ip: Vec<String>,
     patterns: Vec<DomainPattern>,
     host_globs: Vec<String>,
     rule_filter: Option<crate::tun_config::FakeIpMatcher>,
@@ -499,6 +564,12 @@ impl AnswerPolicy {
             },
             interception: settings.interception,
             filter,
+            filter_mode: settings.filter_mode,
+            always_real_ip: settings
+                .always_real_ip
+                .iter()
+                .map(|p| crate::common::domain::host_key(p))
+                .collect(),
             patterns,
             host_globs,
             rule_filter: None,
@@ -517,12 +588,18 @@ impl AnswerPolicy {
         if any_suffix_matches(domain, LOCAL_HOSTNAME_SUFFIXES) || suffix_matches(domain, "arpa") {
             return true;
         }
-        if self.patterns.iter().any(|pattern| pattern.matches(name))
-            || self.rule_filter.as_ref().is_some_and(|rule| rule(domain))
-        {
+        if Self::matches_globs(&self.always_real_ip, domain) {
             return true;
         }
-        if !self.host_globs.is_empty() && domain.is_ascii() {
+        let matched = self.matches_filter(domain, name);
+        match self.filter_mode {
+            FakeIpFilterMode::Blacklist => matched,
+            FakeIpFilterMode::Whitelist => !matched,
+        }
+    }
+
+    fn matches_globs(patterns: &[String], domain: &str) -> bool {
+        if !patterns.is_empty() && domain.is_ascii() {
             let host = domain.strip_suffix('.').unwrap_or(domain);
             let lower;
             let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -531,13 +608,17 @@ impl AnswerPolicy {
             } else {
                 host
             };
-            if self
-                .host_globs
-                .iter()
-                .any(|pattern| host_matches(pattern, host))
-            {
-                return true;
-            }
+            return patterns.iter().any(|pattern| host_matches(pattern, host));
+        }
+        false
+    }
+
+    fn matches_filter(&self, domain: &str, name: &recurse_x::Name) -> bool {
+        if self.patterns.iter().any(|pattern| pattern.matches(name))
+            || self.rule_filter.as_ref().is_some_and(|rule| rule(domain))
+            || Self::matches_globs(&self.host_globs, domain)
+        {
+            return true;
         }
         if self.filter.is_empty() {
             return false;
@@ -773,19 +854,43 @@ impl DnsHandler {
         } else if want_v6 {
             request.answer(Rcode::NOERROR, &[], 0)?
         } else {
-            let ip = self.fake_ip_pool.allocate(&query.domain)?;
-            return Ok(DnsVerdict::Answer {
-                bytes: request.answer(
-                    Rcode::NOERROR,
-                    &[IpAddr::V4(ip)],
-                    self.policy.fake_ip_ttl,
-                )?,
-                faked_domain: Some(request.query.domain),
-            });
+            return self.synthetic_answer(request, resolver().as_deref());
         };
         Ok(DnsVerdict::Answer {
             bytes,
             faked_domain: None,
+        })
+    }
+
+    fn synthetic_answer(
+        &self,
+        request: Request,
+        engine: Option<&EngineResolver>,
+    ) -> Result<DnsVerdict> {
+        let empty = |rcode| {
+            Ok(DnsVerdict::Answer {
+                bytes: request.answer(rcode, &[], 0)?,
+                faked_domain: None,
+            })
+        };
+        // A policy reload may introduce an empty-answer rule without changing
+        // the TUN filter. An unavailable rule source cannot authorize synthesis.
+        if let Some(engine) = engine {
+            match engine.requires_empty_answer(request.name()) {
+                Ok(false) => (),
+                Ok(true) => return empty(Rcode::NOERROR),
+                Err(_) => return empty(Rcode::SERVFAIL),
+            }
+        }
+        let ttl = Duration::from_secs(self.policy.fake_ip_ttl.into());
+        let ip = match self.fake_ip_pool.allocate_for(&request.query.domain, ttl) {
+            Ok(ip) => ip,
+            Err(SolidTcpError::FakeIpPoolExhausted) => return empty(Rcode::SERVFAIL),
+            Err(error) => return Err(error),
+        };
+        Ok(DnsVerdict::Answer {
+            bytes: request.answer(Rcode::NOERROR, &[IpAddr::V4(ip)], self.policy.fake_ip_ttl)?,
+            faked_domain: Some(request.query.domain),
         })
     }
 
@@ -1064,6 +1169,77 @@ mod tests {
     }
 
     #[test]
+    fn fake_ip_cursor_wraps_without_duplicating_or_leasing_reserved_addresses() {
+        for offset in [0, 240, 241, 252, u32::MAX] {
+            let pool = FakeIpPool::with_offset(
+                FakeIpConfig {
+                    pool_size: 256,
+                    ..Default::default()
+                },
+                offset,
+            );
+            let mut seen = BTreeSet::new();
+            for i in 0..252 {
+                let address = pool.allocate(&format!("{i}.example")).unwrap();
+                assert!(pool.is_allocatable(address) && seen.insert(address));
+            }
+            assert!(matches!(
+                pool.allocate("full.test"),
+                Err(SolidTcpError::FakeIpPoolExhausted)
+            ));
+        }
+    }
+
+    #[test]
+    fn reset_protects_advertised_addresses_until_dns_ttl_and_exhaustion_answers_servfail() {
+        let mut settings = fake_ip_mode();
+        settings.fake_ip.pool_size = FIRST_FAKE_IP_OFFSET + 1;
+        let (handler, pool) = handler(settings);
+        let query = |host| handler.handle_query(&query_bytes(42, host, 1)).unwrap();
+        assert!(matches!(
+            query("a.test"),
+            DnsVerdict::Answer {
+                faked_domain: Some(_),
+                ..
+            }
+        ));
+        let address = pool.allocate("A.test.").unwrap();
+        assert_eq!(pool.lookup(address).as_deref(), Some("a.test"));
+        pool.clear();
+        pool.clear();
+        assert_eq!(pool.lookup(address), None);
+        let DnsVerdict::Answer {
+            bytes,
+            faked_domain,
+        } = query("b.test")
+        else {
+            panic!()
+        };
+        assert!(faked_domain.is_none());
+        assert_eq!(&bytes[..2], &42u16.to_be_bytes());
+        assert_eq!(bytes[3] & 15, 2);
+        assert_eq!(&bytes[6..8], &[0, 0]);
+        let mut leases = pool.leases.write();
+        let until = leases.held.first().unwrap().0;
+        assert!(
+            leases
+                .allocate(
+                    &pool.config,
+                    "b.test",
+                    until - Duration::from_nanos(1),
+                    Duration::ZERO
+                )
+                .is_err()
+        );
+        assert_eq!(
+            leases
+                .allocate(&pool.config, "b.test", until, Duration::ZERO)
+                .unwrap(),
+            address
+        );
+    }
+
+    #[test]
     fn renewing_a_lease_recycles_only_the_expired_address() {
         let config = FakeIpConfig {
             pool_size: 5,
@@ -1072,17 +1248,26 @@ mod tests {
         };
         let mut leases = Leases::new(&config, FIRST_FAKE_IP_OFFSET);
         let now = Instant::now();
-        let a = leases.allocate(&config, "a.test", now).unwrap();
-        let b = leases.allocate(&config, "b.test", now).unwrap();
+        let a = leases
+            .allocate(&config, "a.test", now, Duration::ZERO)
+            .unwrap();
+        let b = leases
+            .allocate(&config, "b.test", now, Duration::ZERO)
+            .unwrap();
         assert_eq!(
             leases
-                .allocate(&config, "a.test", now + Duration::from_secs(5))
+                .allocate(
+                    &config,
+                    "a.test",
+                    now + Duration::from_secs(5),
+                    Duration::ZERO
+                )
                 .unwrap(),
             a
         );
         assert_eq!(
             leases
-                .allocate(&config, "c.test", now + config.ttl)
+                .allocate(&config, "c.test", now + config.ttl, Duration::ZERO)
                 .unwrap(),
             b
         );
@@ -1204,6 +1389,67 @@ mod tests {
 
     fn filtered(policy: &AnswerPolicy, host: &str) -> bool {
         policy.is_filtered(host, &recurse_x::Name::from_ascii(host).unwrap())
+    }
+
+    #[test]
+    fn fake_ip_honors_empty_answers_before_leasing_an_address() {
+        use crate::dns::engine_resolver::EngineDnsSettings;
+        let engine = EngineResolver::from_settings(EngineDnsSettings {
+            nameservers: vec!["192.0.2.1".into()],
+            policy: [("rule-set:block".into(), vec!["rcode://success".into()])].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let (handler, pool) = handler(fake_ip_mode());
+        let ask = |host| {
+            let wire = query_bytes(45, host, 1);
+            let request = Request::parse_for(&wire, Transport::Udp).unwrap();
+            let DnsVerdict::Answer {
+                bytes,
+                faked_domain,
+            } = handler.synthetic_answer(request, Some(&engine)).unwrap()
+            else {
+                panic!()
+            };
+            let reply = Message::parse(&bytes).unwrap();
+            (reply.flags.rcode, reply.answers.len(), faked_domain)
+        };
+        assert_eq!(ask("block.test"), (Rcode::SERVFAIL, 0, None));
+        engine.bind_policy(Arc::new(|_, name| Some(name == "block.test")));
+        assert_eq!(ask("block.test"), (Rcode::NOERROR, 0, None));
+        assert_eq!(pool.size(), 0);
+        assert_eq!(
+            ask("open.test"),
+            (Rcode::NOERROR, 1, Some("open.test".into()))
+        );
+        assert_eq!(pool.size(), 1);
+    }
+
+    #[test]
+    fn fake_ip_whitelist_keeps_local_names_real_and_inverts_only_configured_selectors() {
+        let mut policy = AnswerPolicy::from_settings(ClientDnsSettings {
+            filter_mode: FakeIpFilterMode::Whitelist,
+            always_real_ip: vec!["PRIVATE.edge.example".into()],
+            filter: vec![
+                "+.edge.example".into(),
+                "host-glob:api?.example".into(),
+                "+.lan".into(),
+            ],
+            ..fake_ip_mode()
+        });
+        policy.rule_filter = Some(Box::new(|name| name == "dynamic.example"));
+        for name in ["foo.edge.example", "api3.example", "dynamic.example"] {
+            assert!(!filtered(&policy, name));
+        }
+        for name in [
+            "private.edge.example",
+            "printer.lan",
+            "localhost",
+            "unrelated.example",
+            "api12.example",
+        ] {
+            assert!(filtered(&policy, name));
+        }
     }
 
     #[test]

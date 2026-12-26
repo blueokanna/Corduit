@@ -1,10 +1,11 @@
 //! age X25519 and hybrid identities, and OpenSSH Ed25519 keys for agessh.
 //! Secret exports are unencrypted. Keep them out of logs and profiles.
 mod mlkem;
+mod ssh;
 use super::{
     dh,
     hash::{Sha3, Sha3_256},
-    util::zeroize,
+    util::{ct_eq, zeroize},
 };
 use alloc::{string::String, vec::Vec};
 
@@ -17,6 +18,35 @@ pub enum Algorithm {
     MlKem768X25519,
     /// OpenSSH key, usable through age's SSH support.
     Ed25519,
+}
+
+impl Algorithm {
+    /// Parse an algorithm name using the same spelling rules as the local API.
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("MLKEY768-X25519") {
+            return Some(Self::MlKem768X25519);
+        }
+        [Self::X25519, Self::MlKem768X25519, Self::Ed25519]
+            .into_iter()
+            .find(|kind| name.eq_ignore_ascii_case(kind.as_str()))
+    }
+
+    /// Canonical name returned to hosts.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X25519 => "X25519",
+            Self::MlKem768X25519 => "MLKEM768-X25519",
+            Self::Ed25519 => "ED25519",
+        }
+    }
+}
+
+struct Secret<T: AsMut<[u8]>>(T);
+
+impl<T: AsMut<[u8]>> Drop for Secret<T> {
+    fn drop(&mut self) {
+        zeroize(self.0.as_mut());
+    }
 }
 
 /// A key pair with an unencrypted private identity. No Debug or Clone.
@@ -47,10 +77,9 @@ impl KeyPair {
         algorithm: Algorithm,
         entropy: impl FnOnce(&mut [u8; 32]) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let mut seed = [0; 32];
-        let result = entropy(&mut seed).map(|()| Self::from_seed(algorithm, &seed));
-        zeroize(&mut seed);
-        result
+        let mut seed = Secret([0; 32]);
+        entropy(&mut seed.0)?;
+        Ok(Self::from_seed(algorithm, &seed.0))
     }
 
     /// Derive an identity from 32 uniformly random bytes. Never use passwords
@@ -74,7 +103,21 @@ impl KeyPair {
                     identity: bech32("AGE-SECRET-KEY-PQ-", seed),
                 }
             }
-            Algorithm::Ed25519 => openssh(seed),
+            Algorithm::Ed25519 => openssh(seed, &dh::ed25519_public(seed)),
+        }
+    }
+
+    /// Recover a recipient from one native identity or unencrypted OpenSSH
+    /// Ed25519 private key. SSH comments are discarded on re-export.
+    pub fn parse_identity(identity: &str) -> Option<Self> {
+        if identity.starts_with(ssh::BEGIN) {
+            ssh::parse(identity)
+        } else {
+            let line = identity
+                .strip_suffix("\r\n")
+                .or_else(|| identity.strip_suffix('\n'))
+                .unwrap_or(identity);
+            Self::parse_native(line)
         }
     }
 
@@ -91,25 +134,31 @@ impl KeyPair {
         if raw.len() != 58 || !raw.is_ascii() {
             return None;
         }
-        let mut seed = [0; 32];
+        let mut seed = Secret([0; 32]);
         let mut bits = 0u16;
         let mut n = 0;
         for (i, c) in raw.bytes().take(52).enumerate() {
-            let Some(v) = ALPHABET.iter().position(|b| b.to_ascii_uppercase() == c) else {
-                zeroize(&mut seed);
+            let mut v = 0u16;
+            let mut found = false;
+            for (index, symbol) in ALPHABET.iter().enumerate() {
+                let matches = symbol.to_ascii_uppercase() == c;
+                found |= matches;
+                v |= (index as u16) & u16::from(matches).wrapping_neg();
+            }
+            if !found {
                 return None;
-            };
-            bits = (bits << 5) | v as u16;
+            }
+            bits = (bits << 5) | v;
             n += 5;
             if n >= 8 {
                 n -= 8;
-                seed[i * 5 / 8] = (bits >> n) as u8;
+                seed.0[i * 5 / 8] = (bits >> n) as u8;
             }
         }
-        let pair = Self::from_seed(algorithm, &seed);
-        zeroize(&mut seed);
-        // Re-encoding checks case, zero padding and the entire checksum.
-        (pair.identity == identity).then_some(pair)
+        // Reject corrupt input before performing a hybrid public-key derivation.
+        let hrp = &identity[..identity.len() - 59];
+        let encoded = Secret(bech32(hrp, &seed.0).into_bytes());
+        ct_eq(&encoded.0, identity.as_bytes()).then(|| Self::from_seed(algorithm, &seed.0))
     }
 }
 
@@ -183,15 +232,14 @@ fn ssh_base64(bytes: &[u8], out: &mut String, wrap: bool) {
     }
 }
 
-fn openssh(seed: &[u8; 32]) -> KeyPair {
+fn openssh(seed: &[u8; 32], pk: &[u8; 32]) -> KeyPair {
     fn field(out: &mut Vec<u8>, bytes: &[u8]) {
         out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
         out.extend_from_slice(bytes);
     }
-    let pk = dh::ed25519_public(seed);
     let mut blob = Vec::with_capacity(51);
     field(&mut blob, b"ssh-ed25519");
-    field(&mut blob, &pk);
+    field(&mut blob, pk);
     let mut recipient = String::from("ssh-ed25519 ");
     ssh_base64(&blob, &mut recipient, false);
     let mut raw = Vec::with_capacity(234);
@@ -209,14 +257,17 @@ fn openssh(seed: &[u8; 32]) -> KeyPair {
     raw.extend_from_slice(&blob);
     raw.extend_from_slice(&64u32.to_be_bytes());
     raw.extend_from_slice(seed);
-    raw.extend_from_slice(&pk);
+    raw.extend_from_slice(pk);
     field(&mut raw, b"");
     raw.extend_from_slice(&[1, 2, 3, 4, 5]);
     let mut identity = String::with_capacity(400);
-    identity.push_str("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    identity.push_str(ssh::BEGIN);
+    identity.push('\n');
     ssh_base64(&raw, &mut identity, true);
     zeroize(&mut raw);
-    identity.push_str("\n-----END OPENSSH PRIVATE KEY-----\n");
+    identity.push('\n');
+    identity.push_str(ssh::END);
+    identity.push('\n');
     KeyPair {
         recipient,
         identity,
@@ -231,14 +282,32 @@ mod tests {
     #[ignore = "build tests/age_peer and set CORDUIT_AGE_PEER"]
     fn age_keys_with_go_peer() {
         use std::{
-            io::Write,
+            io::{Read, Write},
             process::{Command, Stdio},
         };
         let mut peer = Command::new(std::env::var_os("CORDUIT_AGE_PEER").unwrap())
+            .arg("--exchange")
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut pipe = peer.stdin.take().unwrap();
+        let mut output = peer.stdout.take().unwrap();
+        let mut field = || {
+            let mut length = [0; 4];
+            output.read_exact(&mut length).unwrap();
+            let length = u32::from_be_bytes(length) as usize;
+            assert!((1..=4096).contains(&length));
+            let mut bytes = Secret(vec![0; length]);
+            output.read_exact(&mut bytes.0).unwrap();
+            bytes
+        };
+        for _ in 0..10 {
+            let recipient = field();
+            let identity = field();
+            let key = KeyPair::parse_identity(core::str::from_utf8(&identity.0).unwrap()).unwrap();
+            assert_eq!(key.recipient().as_bytes(), recipient.0);
+        }
         for _ in 0..16 {
             for (id, kind) in [
                 Algorithm::X25519,

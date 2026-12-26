@@ -369,7 +369,7 @@ impl SolidStack {
             .saturating_sub(60)
             .clamp(1, usize::from(u16::MAX));
         config.tcp.mss = config.tcp.mss.min(mtu_mss as u16);
-        let fake_ip_pool = Arc::new(FakeIpPool::with_config(config.dns.fake_ip.clone()));
+        let fake_ip_pool = Arc::new(FakeIpPool::for_tun(config.dns.fake_ip.clone())?);
         let dns_handler = Arc::new(DnsHandler::from_owned(
             Arc::clone(&fake_ip_pool),
             std::mem::take(&mut config.dns),
@@ -689,20 +689,22 @@ impl SolidStack {
             fake_ip.is_some()
         );
 
-        let recover_fake_ip = domain.is_none()
+        let recover_fake_ip = fake_ip.is_some_and(|ip| self.fake_ip_pool.is_allocatable(ip))
+            && domain.is_none()
             && self.dns_handler.mode() == ClientDnsMode::FakeIp
             && self
                 .dns_handler
                 .pre_matcher()
-                .is_none_or(|m| m.allows_recovery(dst_addr.port(), None))
-            && fake_ip.is_some_and(|ip| self.fake_ip_pool.is_allocatable(ip));
+                .is_none_or(|m| m.allows_recovery_flow(src_addr.ip(), dst_addr, None));
         if let (Some(ip), None, false) = (fake_ip, &domain, recover_fake_ip) {
-            if let Some(suppressed) = self.fake_ip_miss_log.admit() {
+            if !self.fake_ip_pool.is_allocatable(ip) {
+                debug!(address = %dst_addr, "Resetting TCP to a reserved TUN address outside DNS interception");
+            } else if let Some(suppressed) = self.fake_ip_miss_log.admit() {
                 warn!(
-                    address = %ip,
+                    address = %dst_addr,
+                    mode = ?self.dns_handler.mode(),
                     suppressed,
-                    "fake-IP address has no domain mapping; resetting connection \
-                     (client holds a stale DNS answer and should re-resolve)"
+                    "No active Fake-IP lease and TCP hostname recovery is disabled for this flow"
                 );
             }
             self.send_tcp_packet(
@@ -1480,7 +1482,8 @@ impl StackProxy {
         &self,
         conn: &RwLock<TcpConnection>,
         deadline: Instant,
-    ) -> Option<String> {
+    ) -> std::result::Result<String, tcp_open::RecoveryError> {
+        use tcp_open::RecoveryError;
         // TCP processing already wakes the reader when new in-order bytes arrive.
         // The shared relay replaces this registration after CONNECT succeeds.
         conn.write().register_reader();
@@ -1489,7 +1492,7 @@ impl StackProxy {
             let (updated, fin) = {
                 let mut connection = conn.write();
                 if connection.is_closed() {
-                    return None;
+                    return Err(RecoveryError::Closed);
                 }
                 let (pending, fin) = connection.pending_client_data();
                 let end = pending.len().min(sniff::MAX_PREFIX);
@@ -1500,29 +1503,36 @@ impl StackProxy {
                 (updated, fin)
             };
             if updated && let Probe::Done(name) = sniff::probe(&prefix) {
-                let name = name?;
-                let port = conn.read().key.dst.port();
-                if let Some(m) = self.dns_handler.pre_matcher()
-                    && !m.allows_recovery(port, Some((&name, prefix[0] == 22)))
-                {
-                    return None;
+                let name = name.ok_or(RecoveryError::NoHostname)?;
+                let key = conn.read().key;
+                let port = key.dst.port();
+                if let Some(m) = self.dns_handler.pre_matcher() {
+                    if !m.allows_recovery_flow(
+                        key.src.ip(),
+                        key.dst,
+                        Some((&name, prefix[0] == 22)),
+                    ) {
+                        return Err(RecoveryError::Excluded);
+                    }
+                    match m.reject_syn(key.src, Some(&name), None, port) {
+                        Some(PreRejection::Drop) => return Err(RecoveryError::Drop),
+                        Some(_) => return Err(RecoveryError::Rejected),
+                        None => (),
+                    }
                 }
                 let mut connection = conn.write();
-                if connection.is_closed()
-                    || Instant::now() >= deadline
-                    || !self.running.load(Ordering::Relaxed)
-                {
-                    return None;
+                if connection.is_closed() || !self.running.load(Ordering::Relaxed) {
+                    return Err(RecoveryError::Closed);
                 }
                 connection.domain = Some(name.clone());
-                return Some(name);
+                return Ok(name);
             }
             if fin {
-                return None;
+                return Err(RecoveryError::NoHostname);
             }
             std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
         }
-        None
+        Err(RecoveryError::Timeout)
     }
 
     fn reset_tcp_flow(&self, conn: &Arc<RwLock<TcpConnection>>) -> bool {
@@ -3201,6 +3211,110 @@ mod tests {
             stack.stop();
             proxy.join().unwrap();
         }
+    }
+
+    fn stale_tcp_with_rules() -> (
+        crate::engine::Corduit,
+        SolidStack,
+        TcpListener,
+        mpsc::Receiver<BytesMut>,
+    ) {
+        use crate::engine::{Config, Corduit, routing::proxy_mode};
+        let config = Config::import_yaml(
+            r#"
+sniffer: {enable: true, sniff: {HTTP: {ports: [8443]}}}
+rules: ['DOMAIN,blocked.example,REJECT-DROP,pre-matching', 'MATCH,DIRECT']"#,
+        )
+        .unwrap()
+        .config;
+        let engine = Corduit::new(config).unwrap();
+        let router = engine.proxy_manager().router();
+        router.set_runtime_proxy_mode(proxy_mode::RULE);
+        let settings = ClientDnsSettings {
+            pre_match: Some(Arc::downgrade(&router) as _),
+            ..Default::default()
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut stack = StackBuilder::new()
+            .proxy_addr(listener.local_addr().unwrap())
+            .client_dns(settings)
+            .build();
+        let (tx, replies) = mpsc::channel();
+        stack.set_tun_tx(tx);
+        stack.start();
+        (engine, stack, listener, replies)
+    }
+
+    #[test]
+    fn stale_fake_tcp_respects_address_exclusions_reloaded_after_syn() {
+        let (mut engine, stack, listener, replies) = stale_tcp_with_rules();
+        let ip = Ipv4Addr::new(198, 18, 0, 29);
+        let ack = fake_ip_test_syn(&stack, &replies, ip);
+        let updated = crate::engine::Config::import_yaml(
+            r#"
+sniffer: {enable: true, skip-dst-address: ['198.18.0.29'], sniff: {HTTP: {ports: [8443]}}}
+rules: ['MATCH,DIRECT']"#,
+        )
+        .unwrap();
+        engine.reload_profile(updated).unwrap();
+        fake_ip_test_payload(
+            &stack,
+            ip,
+            0,
+            ack,
+            b"GET / HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+        );
+        loop {
+            let packet = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+            let TransportInfo::Tcp(tcp) = parse_packet(&packet).unwrap().transport else {
+                panic!()
+            };
+            if tcp.flags.rst {
+                assert_eq!(tcp.seq, ack);
+                break;
+            }
+        }
+        assert_eq!(stack.connection_count(), 0);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        stack.stop();
+    }
+
+    #[test]
+    fn stale_fake_tcp_rechecks_recovered_names_against_pre_matching_rules() {
+        let (_engine, stack, listener, replies) = stale_tcp_with_rules();
+        let ip = Ipv4Addr::new(198, 18, 0, 29);
+        let ack = fake_ip_test_syn(&stack, &replies, ip);
+        fake_ip_test_payload(
+            &stack,
+            ip,
+            0,
+            ack,
+            b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n",
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stack.stats().snapshot().packets_dropped == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "recovered domain did not trigger a silent drop"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(stack.connection_count(), 0);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for packet in replies.try_iter() {
+            let TransportInfo::Tcp(tcp) = parse_packet(&packet).unwrap().transport else {
+                panic!()
+            };
+            assert!(!tcp.flags.rst);
+        }
+        stack.stop();
     }
 
     #[test]

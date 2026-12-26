@@ -103,6 +103,8 @@ sniffer:
   force-dns-mapping: false
   parse-pure-ip: true
   skip-domain: ['+.private.example']
+  skip-src-address: ['192.0.2.0/24', '2001:db8:1::/48']
+  skip-dst-address: ['203.0.113.8']
   sniff:
     HTTP: {ports: [80, '8080-8880'], override-destination: false}
     TLS:  {ports: [443, 8443], override-destination: false}
@@ -112,6 +114,8 @@ sniffer:
 省略整个配置时，内核按规则需要观察 TCP 和数据报协议。显式配置 `sniffer` 后，`strategy` 可选 `auto`、`on`、`off`，也可单独使用布尔值 `enable`。两者均省略时启用。省略 `sniff` 时使用表中三个协议和端口，显式列出协议时只处理所列协议。端口范围为 1–65535，每个协议最多 256 个区间。
 
 `override-destination` 默认为 `false`，协议级设置优先。原始域名优先，`force-domain` 命中或 `force-dns-mapping` 作用于已映射连接时，允许按对应协议设置改写目标。`skip-domain` 优先。关闭 `parse-pure-ip` 可跳过没有映射的纯 IP 目标。改写仍受原目标拒绝规则、局域网保护和监听器授权约束。
+
+`skip-src-address` 和 `skip-dst-address` 各接受最多 256 个 IPv4、IPv6 地址或 CIDR。地址排除优先于强制嗅探，也适用于过期 Fake-IP 的 TCP 域名恢复。TUN 使用原始流量的源和目的地址，包含客户端实际访问的合成地址。代理请求只给出域名时，内核不会为匹配目的网段额外查询 DNS。这些设置控制路由嗅探，HTTP 模块和 TLS 检查有独立的授权范围。
 
 TCP 最多等候 150 毫秒，读取至多 16 KiB 的 HTTP 请求头或 TLS ClientHello。QUIC v1/v2 使用通过校验的 Initial 数据重组 ClientHello，每个未完成握手暂存至多 3 秒、24 个数据报、32 KiB，全进程最多 256 个。缺少可用 SNI 时不会据此改写目标。协议嗅探无需安装根证书。
 
@@ -165,7 +169,9 @@ Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.
 | `fallback_filter.domain` | string[] | `[]` | 这些域名总是走 `fallback` |
 | `enhanced_mode` | string | `normal` | `normal` / `fake-ip`。`fake-ip` 是 **netstack（TUN）** 的职责：只有它能反查合成地址；`dns.listen` 始终回真实地址 |
 | `fake_ip_range` | string | `198.18.0.1/16` | fake-IP 池（必须 IPv4，/16–/24） |
-| `fake_ip_filter` | string[] | `[]` | 返回真实地址的域名，支持域名模式及规则集引用，见 [Fake-IP 过滤](#fake-ip-过滤) |
+| `fake_ip_filter` | string[] | `[]` | 域名模式及规则集引用，见 [Fake-IP 过滤](#fake-ip-过滤) |
+| `fake_ip_filter_mode` | string | `blacklist` | `blacklist` 让命中项走真实解析，`whitelist` 只给命中项分配合成地址 |
+| `always_real_ip` | string[] | `[]` | 两种模式都优先走真实解析的整名模式，支持 `*` 与 `?` |
 | `fake_ip_ttl` | u32 | `10` | 交给客户端的 fake 地址 TTL（秒），实际值不会超过 TUN Fake-IP 租约寿命 |
 | `hosts` | map | `{}` | 静态映射先于缓存和上游。值可为单个 IP 或最多 128 个逗号分隔的 IP，导入时也接受 IP 数组。支持双栈，按首次出现顺序去重。精确域名优先于通配模式，禁止单独的 `*` |
 | `use_hosts` | bool | `true` | 是否启用 `hosts` |
@@ -230,9 +236,9 @@ dns:
 
 ### Fake-IP 过滤
 
-在 TUN 中启用 Fake-IP 后，命中下列任意一项的域名走真实 DNS。裸域名按后缀匹配。`time.*.test` 中的星号匹配一级，`*.stun.*.*` 匹配任意前缀，`*` 匹配全部。
+TUN 默认使用 `fake-ip-filter-mode: blacklist`，命中任意一项的域名走真实 DNS。设置为 `whitelist` 后只有命中的域名才有资格获得 Fake-IP，空白名单会让所有域名走真实解析。静态 hosts、别名、本地域名和反向查询仍优先处理。裸域名按后缀匹配。`time.*.test` 中的星号匹配一级，`*.stun.*.*` 匹配任意前缀，`*` 匹配全部。Clash 导入可将 `rule-set:one,two` 或 `geosite:cn,private` 展开为独立选择器。宿主 JSON 支持 `fake-ip-*` 和 `fake_ip_*`，同一字段只能声明一次。
 
-`host-glob:` 采用整名匹配。`host-glob:time.example.org` 只匹配该域名，`host-glob:*-update.example.org` 也匹配 `a.b-update.example.org`。`?` 只匹配一个非点字符。最多配置 128 项整名模式，每项最多 16 个通配符。模块的 `always-real-ip` 正向追加列表使用这种写法。保留地址 `198.18.0.244` 不分配给普通 Fake-IP 租约，详见[提前拒绝规则](Rules.md)。
+`host-glob:` 采用整名匹配。`host-glob:time.example.org` 只匹配该域名，`host-glob:*-update.example.org` 也匹配 `a.b-update.example.org`。`?` 只匹配一个非点字符。整名模式合计最多 128 项，每项最多 16 个通配符。导入模块的 `always-real-ip` 追加列表时，默认模式将其写入 `fake-ip-filter` 的 `host-glob:` 项。白名单模式将它单独写入 `dns.always-real-ip`，保证真实解析优先。命中 `rcode://success` 的域名不会分配合成地址。保留地址 `198.18.0.244` 不分配给普通 Fake-IP 租约，详见[提前拒绝规则](Rules.md)。
 
 ```yaml
 dns:

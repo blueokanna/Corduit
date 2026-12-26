@@ -8,12 +8,15 @@ Record the engine revision, enabled features, client lockfile and target triple 
 
 Run these commands from the Corduit root. The tests use local listeners and temporary directories. Tests requiring external binaries or elevated privileges have separate entry points.
 
+On Windows or Linux, `python scripts/ci_local.py --list` lists the local CI checks. Run `python scripts/ci_local.py --filter module_layers` for the dependency-boundary check, or omit the filter to run all listed checks serially. The runner prints the path to the full log. [Local CI runner](../scripts/ci_local.py)
+
 `python3 scripts/source_sizes.py` compares Rust sources under `src/` with `HEAD`, including new files. The Linux CI summary uses the first parent of the tested commit. A moved file appears as new. Counts include tests and comments. Use the dependency test below to check which modules a change connects.
 
 ```sh
 cargo test --locked --no-default-features --test module_layers
 cargo test --locked --no-default-features --features std --lib engine::config::validator
 cargo test --locked --all-features --lib engine::config::
+cargo test --locked --all-features --lib engine::wasm_vm::tests
 cargo test --locked --no-default-features --features quic --lib outbound::quic_session::
 cargo test --locked --all-features --test connection_dns
 cargo test --locked --all-features --test udp_network_generation --test dns_socket_factory
@@ -189,6 +192,17 @@ Run `cargo test --locked --all-features --test profile_edits` for offline import
 
 Set `CORDUIT_CLASH_PAGE` to the saved ClashModule page for `full_static_catalog`. The pinned snapshot has 508 modules, 304 rewrites and 17 rule resources after URL deduplication. Live catalogs can change independently of the engine.
 
+Set `CORDUIT_CLASH_CORPUS` to a JSON array of `[URL, ID, text]` triples and run `cargo test --locked --all-features --test profile_edits host_supplied_clash_qx_forced_filter_policies -- --ignored`. With explicit `force-policy=REJECT`, the 17 filters yielded 100,052 rules, including 41 suffix rules with implicit wildcards. ArcadiaPlus `test/qx_corpus_test.dart` checked 13 refreshable providers and four one-time copies against the same snapshot and local 0.5.0 engine. These counts cover only the rule resources.
+
+From the ArcadiaPlus root, run `dart compile exe scripts/benchmark_qx.dart -o qx-preview.exe` and `./qx-preview.exe <path-to-catalog-corpus.json>`. The script verifies corpus SHA-256 `ab6d93ca956019de26847be0d9616ba880e00bcb6fa8b6a8999a8e0fc6cc824d`. On Windows x64 with an i7-11850H and Dart 3.14.4 AOT, the run order was current, previous, previous, current. Each run used three independent child processes with three warmups and 20 samples each. Each cell reports the median of six per-process measurements for that version.
+
+| `QxFilter.preview` on 17 preloaded filters | P50 | P95 | Peak process RSS |
+| --- | ---: | ---: | ---: |
+| Previous | 368.24 ms | 423.51 ms | 75.69 MiB |
+| Current | 89.80 ms | 100.65 ms | 74.89 MiB |
+
+Timing excludes download, file caching and engine loading. RSS includes the runtime, inputs and JSON decoding. Mobile power use and proxy throughput were outside the measurement.
+
 Build the [response filters](Profile-Workflows.md#response-filters), then run `cargo test --locked --all-features --lib compiled_response_guest_ -- --ignored --nocapture` to compare the two text interfaces and test the 1 MiB body limit and the independent 10 million fuel budget. `cargo test --locked --all-features --test http_inspection response_guest_binding_ -- --ignored` checks local binding permissions.
 
 Set `CORDUIT_SURGE_SNAPSHOT` for the archived Amap, Xiaohongshu, Xianyu v8 and Xiaocan v13 modules. Run `python scripts/prepare_loon_corpus.py target/loon --fetch` to retrieve five Loon plugins and the Surge declarations for Xianyu v9 and Xiaocan v14. The [script](../scripts/prepare_loon_corpus.py) pins commits and SHA-256 digests. Omit `--fetch` for offline verification. Set `CORDUIT_LOON_DIR` to the absolute path of `target/loon` and run `cargo test --locked --all-features --lib -- --ignored --test-threads=1 archived_loon_ archived_surge_modules_run_compiled_http_guests archived_xianyu_ archived_xiaocan_`. The tests install the archived declarations and process local requests and responses without using production accounts or executing remote scripts.
@@ -197,31 +211,34 @@ Set `CORDUIT_CLASH_CORPUS` to the pinned catalog and run `cargo test --locked --
 
 Run `cargo test --locked --all-features --lib --test http_inspection -- --include-ignored --test-threads=1 host_supplied_clash_tieba_ host_supplied_clash_qx_ host_supplied_clash_amdc_ qx_amdc_ qx_binary_opt_in_ binary_response_abi_`. The `sg-437` and `qx-284` replays check preservation of unknown Protobuf fields, malformed lengths and duplicate or rewritten queries. The QX tests also cover Bing (`qx-269`), Cainiao (`qx-271`) and the AMDC declaration shared by `qx-266`, `qx-271`, `qx-275` and `qx-283`. An HTTP origin on loopback checks binary replacement and preservation of validators on errors and partial responses. These fixtures exercise selected responses without production accounts.
 
-Run `python scripts/verify_response_sources.py target/references --fetch` to retrieve the 36 [pinned source files](../scripts/verify_response_sources.py) as text. Omit `--fetch` to check the Git blob IDs and SHA-256 digests offline. The verifier compares the bundled [Bilibili character pairs](../scripts/response-filter/src/qx/subtitle-pairs.txt) against the first occurrence of each character in the pinned source. `--write-subtitle-pairs` regenerates the table. The set also includes both WeChat declarations, historical editions of Amap and Coolapk and the last Xiaohongshu version before the URL changed. The runtime consumes only host-supplied WASM.
+Run `python scripts/verify_response_sources.py target/references --fetch` to retrieve the 41 [pinned source files](../scripts/verify_response_sources.py) as text. Omit `--fetch` to check the Git blob IDs and SHA-256 digests offline. The verifier compares the bundled [Bilibili character pairs](../scripts/response-filter/src/qx/subtitle-pairs.txt) against the first occurrence of each character in the pinned source. `--write-subtitle-pairs` regenerates the table. The references include WeChat article placements (`qx-97`), both zmqcherish Weibo scripts (`qx-98`), People's Daily (`qx-151`), Zhihu (`qx-313`) and historical versions of Amap, Coolapk and Xiaohongshu. The runtime consumes only host-supplied WASM.
 
 `cargo test --locked --manifest-path scripts/response-filter/Cargo.toml` checks both text interfaces for the WeChat applets (`qx-267`), Caiyun (`qx-270`), Chelaile (`qx-272`), Keep (`qx-276`), Reddit (`qx-281`), SMZDM (`qx-282`) and Ximalaya (`qx-288`). Cases include escaped Unicode, duplicate keys, late errors, numeric precision, array positions, object enumeration order, intermediate output growth and the 1 MiB limit. The `host_supplied_clash_qx_` tests above use the archived declarations and compiled WASM.
 
 Run `python -X utf8 scripts/check_response_replays.py target` with the pinned page and corpus. The [report](../scripts/check_response_replays.py) checks archive digests, builds the guest, verifies exact test names and matches each observed action to a strict manifest. Local replays covered 32 of 454 distinct HTTP script identifiers, 36 of 555 document/identifier pairs and 24 of 439 documents containing HTTP scripts. Of these pairs, 34 changed response bodies and two returned authorized 302 responses (`qx-0` and `qx-294`). A document counts once when any operation succeeds. `qx-0` contributes nine of its ten identifiers. Its separate 12306 request rule and the two fixed `qx-286` search templates are excluded. Run `python scripts/test_response_replays.py` to check rejection of missing, duplicate, misclassified or misattributed evidence.
 
-The release guest measured 1,176,407 bytes (SHA-256 `2ac7550a399299d067a4b5d83d652dbec867cb49aa8156ffa02948435c0611d3`). The `--no-default-features` build measured 865,951 bytes (SHA-256 `d970c7ab3896e662d8050f1c5ad72006eb8daaa01a38fcfc8d32431e0ba9d309`). Set `CORDUIT_RESPONSE_NO_HTML` to this second WASM file and run `cargo test --locked --all-features --lib response_filter_without_html_preserves_html_pages -- --ignored` to check that Douban and both WeChat scripts forward the original page. A separate `wasm_aliases` test binds all ten `qx-0` identifiers to one program. Both text interfaces returned the same 40 Xiaohongshu records. Fuel measures interpreter work. Linear memory excludes host allocations and network traffic.
+The release guest measured 1,222,838 bytes (SHA-256 `6d5157c5cc2e62d9335180ee7fec45c2e046eb7a3698902499d06fe6ffddb3bf`). The `--no-default-features` build measured 906,498 bytes (SHA-256 `7f5cd7f69fb5ab8df524914b95330c7a792ca8a638fe073d0e8188739c2da675`). Set `CORDUIT_RESPONSE_NO_HTML` to this second WASM file and run `cargo test --locked --all-features --lib response_filter_without_html_preserves_html_pages -- --ignored` to check that Zhihu, Douban and both WeChat confirmation scripts forward the original page. A separate `wasm_aliases` test binds all ten `qx-0` identifiers to one program. Both text interfaces returned the same 40 Xiaohongshu records. Fuel measures interpreter work. Linear memory excludes host allocations and network traffic.
 
 | Input | Interface | Fuel | Linear memory in bytes |
 | --- | --- | ---: | ---: |
-| 80 mixed records | JSON | 2,277,003 | 1,376,256 |
-| 80 mixed records | `transform_http_text_v1` | 790,116 | 1,310,720 |
-| 1 MiB with one long field | Text | 9,012,036 | 2,359,296 |
-| 60,000 identical records, 960,012 bytes | Text | 2,358,137 | 2,228,224 |
-| 30,000 identical pairs, 720,012 bytes | Text | 3,903,709 | 2,293,760 |
-| 30,000 pairs with distinct numeric IDs, 937,792 bytes | Text | 5,641,450 | 2,883,584 |
-| 30,000 quoted decimal IDs and ranks, 817,808 bytes | Text | 3,320,127 | 2,097,152 |
-| 30,000 IDs with a fixed prefix, 847,808 bytes | Text | 3,321,545 | 2,097,152 |
-| 30,000 IDs with a fixed suffix, 847,808 bytes | Text | 3,321,500 | 2,097,152 |
-| GDT, 1,048,571 bytes expanded to 1 MiB | Text | 9,019,462 | 2,359,296 |
-| Tieba Protobuf, 1 MiB with opaque fields | Binary | 113,520 | 2,359,296 |
-| Caiyun feed, 1 MiB | Text | 9,022,643 | 2,359,296 |
-| WeChat applet, 1,048,568 bytes of mostly Chinese text | Text | 2,951,714 | 2,359,296 |
+| 80 mixed records | JSON | 2,277,392 | 1,376,256 |
+| 80 mixed records | `transform_http_text_v1` | 790,498 | 1,310,720 |
+| 1 MiB with one long field | Text | 9,012,418 | 2,359,296 |
+| 60,000 identical records, 960,012 bytes | Text | 2,358,519 | 2,228,224 |
+| 30,000 identical pairs, 720,012 bytes | Text | 3,904,091 | 2,293,760 |
+| 30,000 pairs with distinct numeric IDs, 937,792 bytes | Text | 5,641,832 | 2,883,584 |
+| 30,000 quoted decimal IDs and ranks, 817,808 bytes | Text | 3,320,509 | 2,097,152 |
+| 30,000 IDs with a fixed prefix, 847,808 bytes | Text | 3,321,927 | 2,097,152 |
+| 30,000 IDs with a fixed suffix, 847,808 bytes | Text | 3,321,882 | 2,097,152 |
+| GDT, 1,048,571 bytes expanded to 1 MiB | Text | 9,019,635 | 2,359,296 |
+| Tieba Protobuf, 1 MiB with opaque fields | Binary | 113,692 | 2,359,296 |
+| Caiyun feed, 1 MiB | Text | 9,026,133 | 2,359,296 |
+| WeChat applet, 1,048,568 bytes of mostly Chinese text | Text | 2,951,890 | 2,359,296 |
+| WeChat confirmation, 65,536 bytes (`qx-0`) | Text | 4,334,839 | 1,507,328 |
+| WeChat confirmation, 65,536 bytes (`qx-294`) | Text | 4,335,077 | 1,507,328 |
+| Bilibili CC, 2,048 distinct cues, 170,763 bytes | Text | 7,555,024 | 1,638,400 |
 
-The 1 MiB nested search and follow feeds used 9,018,233 and 9,018,754 fuel respectively. The ID tests compare the complete output across decimal width changes. A separate 847,808-byte feed with alternating ID suffixes and a dense 1 MiB Protobuf sample exhausted the 10 million fuel budget. In each case the next independent invocation succeeded. GDT input of 1,048,572 bytes remained unchanged because the replacement would exceed the body limit.
+The 1 MiB nested search and follow feeds used 9,018,615 and 9,019,136 fuel respectively. The ID and subtitle tests compare the complete output across decimal width changes. A separate 847,808-byte feed with alternating ID suffixes, a dense 1 MiB Protobuf sample and an 8,192-cue subtitle sample each exhausted the 10 million fuel budget. The next independent invocation succeeded in each case. GDT input of 1,048,572 bytes remained unchanged because the replacement would exceed the body limit. Both WeChat filters forwarded the 65,537-byte page unchanged and returned the expected redirect on the next small page.
 
 The five pinned repository archives supplied 827 of the 829 URLs. The two extra `hongguo-lite` resources were unavailable. With `MATCH,DIRECT` as the base profile, `DIRECT` for lists without an action and no parameter overrides, 797 documents passed strict import and 30 failed. The accepted set comprised 484 modules, 299 rewrites and 14 rule lists. Of those, 455 declared scripts or external files and 342 had neither dependency. The importer preserved 102,130 routes and compiled 7,577 HTTP actions. The task manifests contained 16 generic scripts, 9 cron jobs, 1 event and 15 panels. These counts cover import and manifest reconstruction. They do not measure JavaScript compatibility or live service behavior.
 

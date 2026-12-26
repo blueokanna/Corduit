@@ -69,6 +69,10 @@ Quantumult X 多资源合集可通过 `profile_catalog` 离线预览。将 `quan
 
 目录先列出 `filter_remote` 规则，再列出 `rewrite_remote` 重写，两组各自保留原顺序，去重前合计最多 1,024 项。可选的 `, tag=` 用作显示名称，最长 1,024 个 UTF-8 字节，省略时显示主机名。同一地址的类型或名称冲突、嵌套安装链接、不支持的选项或无效条目均会导致整批拒绝。只对外层链接进行一次百分号解码，保留内层地址的 `+` 和转义序列。
 
+`HOST`、`DOMAIN` 及其后缀规则中的 `*` 和 `?` 只在一个 DNS 标签内匹配。`DOMAIN-SUFFIX,cas.*.example.org,REJECT` 可匹配 `cdn.cas.a.example.org.`，不会匹配 `cas.a.b.example.org`。允许一个表示 DNS 根的尾点。显式 `HOST-WILDCARD` 和 `DOMAIN-WILDCARD` 按完整主机名匹配，可跨标签。
+
+ArcadiaPlus 将可用单一策略表示的 `classical` 条件保存为 `qx-filter`。每个提供器只能对应一条策略一致的顶层 `RULE-SET`。多策略、设备限制、负更新间隔、`USER-AGENT` 和 `GEOIP` 需要确认后按原序复制。刷新前复核动作、修饰符和本地策略。条件文件未保留原动作，校验版本失效后须重新获取原文。参见[固定语料回放](Verification.zh-CN.md#模块导入与-http-动作)。
+
 `REJECT-DROP` 和 `REJECT-NO-DROP` 都使用 `REJECT` 出站，`reject_drop` 分别为 `true` 和 `false`。省略该字段时启用自动反馈限制。静默拒绝不发送应用层响应，显式反馈可绕过每个目标的频率限制。TUN 仍会限制 SYN 重置和 ICMP 错误的发送频率。`REJECT-TINYGIF` 是单独的 URL 动作，仅适用于可见的 HTTP 请求。
 
 使用 `module: true` 时，[Surge 的 `skip-proxy`](https://manual.nssurge.com/profile/general.md) 增量列表会写入 `report.system_proxy`。把其中的 `prepend`、`append` 数组连同宿主原有的 `base` 列表传给 `profile_system_proxy`。首项命中生效，前导 `-` 表示仍交给系统代理处理。合并后最多 256 项，支持主机模式、IP、CIDR 和 `<ip-address>`、`<ipv4-address>`、`<ipv6-address>`、`<simple-hostname>`。查询时传入原始域名或 IP，省略端口，内核不会解析域名。Rust 宿主可通过 `SystemProxyEdits::compile` 编译后重复调用 `SystemProxyExceptions::bypass`。
@@ -422,6 +426,10 @@ Rust 宿主通过 `engine.proxy_manager().inbound_manager().mitm_scripts()` 取�
 | `qx-0` | `https://github.com/ddgksf2013/Scripts/raw/master/jd_json.js` | 在 `api.m.jd.com/client.action` 根据 `functionId=hotWords` 或 `functionId=hotSearchTerms` 分别清空热词与标签、热门搜索建议。 |
 | `qx-0` | `https://github.com/ddgksf2013/Scripts/raw/master/shunfeng_json.js` | 在 `ccsp-egmas.sf-express.com` 的顺丰 `queryInfoFlow` 响应中仅保留 `adverId` 为 2833 的条目。 |
 | `qx-0` | `https://github.com/ddgksf2013/Scripts/raw/master/stay.js` | 在无查询串的 `api.shenyin.name/stay-fork/browse/featured` 移除 Stay 精选列表中的 `promoted` 条目。 |
+| `qx-97` | `https://raw.githubusercontent.com/NobyDa/Script/master/QuantumultX/File/Wechat.js` | 在 `mp.weixin.qq.com/mp/getappmsgad` 清零 `advertisement_num`，清空 `advertisement_info`，删除顶层 `appid`。要求至少存在一个广告字段，保留微信错误响应。 |
+| `qx-98` | `https://raw.githubusercontent.com/zmqcherish/proxy-script/main/weibo_main.js` | 按 v0515.1 默认设置，在 `api.weibo.cn` 和 `mapi.weibo.com` 处理部分 `/2/` 时间线、卡片、搜索频道、消息、评论、个人页、详情菜单、提醒、签到与直播入口。保留皮肤权限和打赏字段，未接入持久化偏好。 |
+| `qx-98` | `https://raw.githubusercontent.com/zmqcherish/proxy-script/main/weibo_launch.js` | 在 `sdkapp.uve.weibo.com` 和 `wbapp.uve.weibo.com` 清空 Lua 的 `cached_ad.ads` 或 PHP 的 `ads`。PHP 响应中将非零后台延时设为 86,400,000，关闭已启用的开屏标志，并保留或补齐一个 `OK` 结束标记。 |
+| `qx-151` | `https://raw.githubusercontent.com/irenemsIrenes/profiles/master/Quantumult/X/js/people-news.js` | 在 `app.peopleapp.com/Api/<数字>/HomeApi/getContentList` 过滤 `data` 中 `view_type` 以 `advert` 开头的条目，区分大小写。 |
 | `qx-236` | `https://github.com/ddgksf2013/Scripts/raw/master/amap.js` | 在明确绑定的 `amap.com` 子域名处理开屏时间、首页卡片、消息、个人页卡片和搜索热词。 |
 | `qx-266` | `https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/amap.js` | 在归档限定的五个主机上额外处理通知、推广资源、附近推荐和部分配置。明文 AMDC 规则单独绑定。 |
 | `qx-267` | `https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/zhangshanggongjiao.js` | 在掌上公交 `wx.mygolbs.com/WxBusServer/ApiData.do` 中，将键名以 `Ad` 或 `Ad_ab` 结尾且值为数字 `1` 的标志置零。 |
@@ -441,6 +449,7 @@ Rust 宿主通过 `engine.proxy_manager().inbound_manager().mitm_scripts()` 取�
 | `qx-290` | `https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/bilibili_cc.js` | 在 `aisubtitle.hdslb.com` 和 `i0.hdslb.com` 的 `/bfs/subtitle/` 下，仅对 `.json` 文件中 `body[].content` 的字幕执行繁转简。 |
 | `qx-294` | `https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/weixin110.js` | 经 `response_redirect` 显式授权后，对指定微信确认页返回本地 302。 |
 | `qx-296` | `https://raw.githubusercontent.com/ddgksf2013/Scripts/refs/heads/master/douban.js` | 处理 `m.douban.com` 下 `home_guide`、`movie`、`tv`、`book`、`group`、`music` 六类移动网页。搜片链接需显式设置 `search=1`。 |
+| `qx-313` | `https://raw.githubusercontent.com/id77/QuantumultX/master/Script/zhihu.js` | 在 `www.zhihu.com/question/<id>`、其 `/answer/<id>` 回答页及 `zhuanlan.zhihu.com/p/<id>` 专栏页移除 iOS 应用横幅并添加本地阅读样式。标识仅接受十进制数字。 |
 
 `sg-` 和 `qx-` 编号对应固定版本的 ClashModule 目录。宿主先匹配声明中的完整 URL 条件，包括 `?positions=iOS_tab`，随后调用过滤器。过滤器不发送原脚本的日志和系统通知。对于已获正文授权的模块脚本，2xx 文本响应的元数据在系统时钟可用时包含整数 `unix_seconds`。每次调用只采样一次，WASM 无需导入时钟函数。
 
@@ -507,6 +516,8 @@ hostname = ad.12306.cn
 Reddit 保留 GraphQL 错误、账户角色、会员状态及内容警告。若要将独立广告操作的成功响应替换为 `{}`，在 `bind` 的 `apollo_ad_operations` 对象中指定准确的 `script` URL 和 `names` 数组，或调用 `HttpModule::with_apollo_ad_operations()`。原脚本的子串判断也会命中 `Threads` 等操作，宿主应逐项审核。每次绑定允许 1 至 32 个互异的 GraphQL 操作名，每个最多 128 字节 ASCII，包含任意大小写的 `ads`。唯一的 `X-Apollo-Operation-Name` 必须在请求改写前后区分大小写地匹配同一项。仅在授权 `allow_body: true` 时向指定的 HTTPS 文本响应脚本传递 `apollo_ad_operation: true`，不传递请求头原文。未授权时仍执行常规信息流过滤。
 
 豆瓣仅处理 HTTP 200 的 `text/html` 页面，要求显式包含完整的 `html`、`head` 和 `body` 标签。若指定字符集，则必须为 UTF-8。过滤器插入本地 CSS，将图片、脚本及内联框架中指向 `at3.doubanio.com` 的带引号 `src` 替换为 `data:,`，保留内联 JavaScript 和注释。默认保留原有观影入口。启用 `search=1` 后，可将唯一的 `div.sub-vendor` 替换为指向 `soupian.icu` 的链接。点击时会向该站点发送经过 URL 编码的 `sub-title` 文本。过滤器不添加外部图片。构建时传入 `--no-default-features` 可移除 `html` 特性及其分词器。
+
+知乎过滤器依赖 `html`，仅处理 GET 请求的 HTTP 200 UTF-8 HTML 响应。`body` 起始标签须位于前 64 KiB，文末须显式关闭 `body` 和 `html`。页头须包含唯一的 `apple-itunes-app` 元数据，或通过 `og:site_name` 标明“知乎”。过滤器移除应用横幅，添加控制应用提示、文本行数和滚动的 CSS，保留正文、脚本与内容安全策略。新增样式仅可沿用已有 `style` 元素中一致的 nonce。浏览器仍可能阻止内联样式。过滤器不执行延迟 DOM 操作。关闭 `html` 后保留响应原文。归档中的 User-Agent 改写与推荐接口本地响应独立生效。
 
 下列两个配置片段分别用于 Reddit 和豆瓣的独立 `bind` 调用，均需指定 `allow_body: true` 和对应的 WASM。
 

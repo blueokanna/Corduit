@@ -212,9 +212,14 @@ impl<P: Protocol> Worker<P> {
             return;
         }
         let key = (client, target.clone());
-        let protocol = self
-            .protocols
-            .inspect(&self.session.router, &key, &target, payload, false);
+        let protocol = self.protocols.inspect_from(
+            &self.session.router,
+            &key,
+            &target,
+            payload,
+            self.session.peer.ip(),
+            None,
+        );
         if protocol.deferred() {
             return;
         }

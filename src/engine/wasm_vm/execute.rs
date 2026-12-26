@@ -13,6 +13,18 @@ fn reserve<T: Copy>(len: usize, initial: T) -> Option<Vec<T>> {
     Some(v)
 }
 
+fn reserve_growth<T>(buffer: &mut Vec<T>, new: usize, limit: usize) -> bool {
+    if new <= buffer.capacity() {
+        return true;
+    }
+    let old = buffer.len();
+    // Avoid copying the entire allocation on every small grow. If spare
+    // capacity is unavailable, try allocating just what the guest requested.
+    let capacity = old.saturating_mul(2).min(limit).max(new);
+    buffer.try_reserve_exact(capacity - old).is_ok()
+        || (capacity > new && buffer.try_reserve_exact(new - old).is_ok())
+}
+
 // Active segments are copied and immediately dropped. Passive segments borrow
 // immutable module storage until this particular instance drops them.
 fn initialize<'a, T: Copy>(
@@ -185,12 +197,8 @@ impl<'a, H> Instance<'a, H> {
             .store
             .fuel
             .checked_sub((new - self.memory.len()) as u64 / 64)?;
-        if new > self.store.bytes
-            || self
-                .memory
-                .try_reserve_exact(new - self.memory.len())
-                .is_err()
-        {
+        let limit = max.saturating_mul(PAGE).min(self.store.bytes);
+        if new > limit || !reserve_growth(&mut self.memory, new, limit) {
             return (!self.store.bounded).then_some(u32::MAX as u64);
         }
         self.store.fuel = fuel;
@@ -209,15 +217,8 @@ impl<'a, H> Instance<'a, H> {
         if new > self.store.elements {
             return None;
         }
-        if new > self.table.capacity() {
-            // Repeated single-slot grows should not copy the entire table.
-            let limit = max.min(self.store.elements);
-            let capacity = old.saturating_mul(2).min(limit).max(new);
-            if self.table.try_reserve_exact(capacity - old).is_err()
-                && self.table.try_reserve_exact(count).is_err()
-            {
-                return (!self.store.bounded).then_some(u32::MAX.into());
-            }
+        if !reserve_growth(&mut self.table, new, max.min(self.store.elements)) {
+            return (!self.store.bounded).then_some(u32::MAX.into());
         }
         self.store.fuel = fuel;
         self.table.resize(new, value);

@@ -9,6 +9,7 @@ pub(super) fn is_local(method: &str) -> bool {
         method,
         "profile_catalog"
             | "generate_age_key"
+            | "age_recipient"
             | "profile_module_arguments"
             | "profile_copy"
             | "profile_system_proxy"
@@ -21,26 +22,26 @@ pub(super) fn is_local(method: &str) -> bool {
 pub(super) fn generate_age_key(args: Args<'_>) -> HandlerResult {
     use crate::crypto::age::{Algorithm, KeyPair};
     fields(&args, &["algorithm"])?;
-    let (kind, label) = match optional(&args, "algorithm")?
-        .ok_or("missing algorithm")?
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "X25519" => (Algorithm::X25519, "X25519"),
-        "MLKEM768-X25519" | "MLKEY768-X25519" => (Algorithm::MlKem768X25519, "MLKEM768-X25519"),
-        "ED25519" => (Algorithm::Ed25519, "ED25519"),
-        _ => return Err("unsupported age algorithm".into()),
-    };
+    let kind = Algorithm::parse(optional(&args, "algorithm")?.ok_or("missing algorithm")?)
+        .ok_or("unsupported age algorithm")?;
     let pair = KeyPair::generate_with(kind, |seed| getrandom::fill(seed))
         .map_err(|_| "system entropy unavailable")?;
     let mut response = Map::new();
-    response.insert("algorithm".into(), Value::String(label.into()));
+    response.insert("algorithm".into(), Value::String(kind.as_str().into()));
     response.insert("recipient".into(), Value::String(pair.recipient().into()));
     response.insert(
         "identity".into(),
         Value::String(pair.expose_identity().into()),
     );
     Ok(Value::Object(response))
+}
+
+pub(super) fn age_recipient(args: Args<'_>) -> HandlerResult {
+    fields(&args, &["identity"])?;
+    let identity = optional(&args, "identity")?.ok_or("missing identity")?;
+    let pair = crate::crypto::age::KeyPair::parse_identity(identity)
+        .ok_or("invalid or unsupported age identity")?;
+    Ok(Value::String(pair.recipient().into()))
 }
 
 pub(super) fn presets() -> HandlerResult {

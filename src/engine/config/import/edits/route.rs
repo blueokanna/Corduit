@@ -75,11 +75,17 @@ pub(super) fn qx_domain(rule: &mut RuleConfig, path: &str) -> Result<()> {
         RuleType::DomainSuffix => true,
         _ => return Ok(()),
     };
+    let bad = || invalid(path, "invalid Quantumult X domain");
+    if rule.payload.ends_with('.') {
+        rule.payload.pop();
+        if rule.payload.is_empty() || rule.payload.ends_with('.') {
+            return Err(bad());
+        }
+    }
     let name = &rule.payload;
     if !name.contains(['*', '?']) {
         return Ok(());
     }
-    let bad = || invalid(path, "invalid wildcard in Quantumult X domain");
     if name.len() > 253 || !name.bytes().any(|c| c.is_ascii_alphanumeric()) {
         return Err(bad());
     }
@@ -107,7 +113,9 @@ pub(super) fn qx_domain(rule: &mut RuleConfig, path: &str) -> Result<()> {
             star = byte == b'*';
         }
     }
-    pattern.push('$');
+    // Inline regexes see the original hostname. A DNS root dot is optional,
+    // just as it is for literal DOMAIN and DOMAIN-SUFFIX predicates.
+    pattern.push_str("[.]?$");
     rule.rule_type = RuleType::DomainRegex;
     rule.payload = pattern;
     Ok(())

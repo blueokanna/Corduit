@@ -698,21 +698,24 @@ impl MatchContext<'_> {
 }
 
 impl crate::tun_config::PreMatcher for Router {
-    fn allows_recovery(&self, port: u16, observed: Option<(&str, bool)>) -> bool {
-        self.rules.read().sniffer.as_ref().is_none_or(|settings| {
-            let enabled = settings.select(port, None, true, true);
-            match observed {
-                None => enabled.tcp(),
-                Some((name, tls)) => {
-                    !settings.skip(name)
-                        && if tls {
-                            enabled.tls.is_some()
-                        } else {
-                            enabled.http.is_some()
-                        }
-                }
-            }
+    fn allows_recovery_flow(
+        &self,
+        source: IpAddr,
+        destination: std::net::SocketAddr,
+        observed: Option<(&str, bool)>,
+    ) -> bool {
+        self.rules.read().sniffer.as_ref().is_none_or(|policy| {
+            !policy.excludes(source, Some(destination.ip()))
+                && policy.allows_recovery(destination.port(), observed)
         })
+    }
+
+    fn allows_recovery(&self, port: u16, observed: Option<(&str, bool)>) -> bool {
+        self.rules
+            .read()
+            .sniffer
+            .as_ref()
+            .is_none_or(|policy| policy.allows_recovery(port, observed))
     }
     fn reserves_reject_address(&self) -> bool {
         self.rules.read().reserves_reject_address
@@ -1103,6 +1106,8 @@ impl Router {
 
     pub(crate) fn tcp_sniffer(
         &self,
+        source: IpAddr,
+        original_dst: Option<IpAddr>,
         ip: Option<IpAddr>,
         domain: Option<&str>,
         mapped: bool,
@@ -1118,6 +1123,9 @@ impl Router {
             |ip| self.should_sniff(ip),
         );
         match self.rules.read().sniffer.as_ref() {
+            Some(policy) if policy.excludes(source, original_dst.or(ip)) => {
+                SniffSelection::default()
+            }
             Some(policy) => policy.select(port, domain, mapped, automatic),
             None if automatic => SniffSelection {
                 http: Some(false),

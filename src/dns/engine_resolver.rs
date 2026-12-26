@@ -1025,6 +1025,13 @@ impl EngineResolver {
         self.plan.aliases.contains(name)
     }
 
+    pub(crate) fn requires_empty_answer(&self, name: &Name) -> io::Result<bool> {
+        if self.dispatch.empty_answers.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.dispatch.is_empty_answer(self.select(name)?))
+    }
+
     fn alias_target(&self, name: Name, role: DnsRole) -> io::Result<(Name, Option<Arc<Plan>>)> {
         if !self.plan.aliases.contains(&name) {
             return Ok((name, None));

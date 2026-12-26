@@ -3,11 +3,16 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/binary"
-	"filippo.io/age"
-	"filippo.io/age/agessh"
+	"encoding/pem"
 	"io"
 	"os"
+
+	"filippo.io/age"
+	"filippo.io/age/agessh"
+	"golang.org/x/crypto/ssh"
 )
 
 func check(err error) {
@@ -26,7 +31,39 @@ func field() []byte {
 	check(err)
 	return b
 }
+func sendField(b []byte) {
+	check(binary.Write(os.Stdout, binary.BigEndian, uint32(len(b))))
+	_, err := os.Stdout.Write(b)
+	check(err)
+}
+
+// Exercise the reverse direction too, including SSH's random check words,
+// varied padding and a nonempty comment. Only emit secrets to the test pipe.
+func sendKeys() {
+	x, err := age.GenerateX25519Identity()
+	check(err)
+	sendField([]byte(x.Recipient().String()))
+	sendField([]byte(x.String()))
+	pq, err := age.GenerateHybridIdentity()
+	check(err)
+	sendField([]byte(pq.Recipient().String()))
+	sendField([]byte(pq.String()))
+	for i := 0; i < 8; i++ {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		check(err)
+		key, err := ssh.NewPublicKey(pub)
+		check(err)
+		block, err := ssh.MarshalPrivateKey(priv, string(bytes.Repeat([]byte{'a'}, i)))
+		check(err)
+		sendField(bytes.TrimSpace(ssh.MarshalAuthorizedKey(key)))
+		sendField(pem.EncodeToMemory(block))
+	}
+}
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--exchange" {
+		sendKeys()
+	}
 	for {
 		var kind [1]byte
 		if _, err := io.ReadFull(os.Stdin, kind[:]); err == io.EOF {

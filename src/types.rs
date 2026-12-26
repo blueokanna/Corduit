@@ -56,6 +56,7 @@ pub struct DnsConfig {
     pub listen: String,
     pub nameservers: Vec<String>,
     pub fallback: Vec<String>,
+    #[njson(alias = "enhanced-mode")]
     pub enhanced_mode: String,
     #[njson(default)]
     #[njson(with = "crate::common::json_map")]
@@ -92,14 +93,17 @@ pub struct DnsConfig {
     pub fallback_filter: Option<DnsFallbackFilterDto>,
     /// Fake-IP pool in CIDR form. `None` keeps the engine default rather than
     /// replacing it with an empty string.
-    #[njson(default)]
+    #[njson(default, alias = "fake-ip-range")]
     pub fake_ip_range: Option<String>,
-    /// Suffixes that must never receive a fake address.
-    #[njson(default)]
+    #[njson(default, alias = "fake-ip-filter")]
     pub fake_ip_filter: Vec<String>,
+    #[njson(default, alias = "fake-ip-filter-mode")]
+    pub fake_ip_filter_mode: crate::engine::config::FakeIpFilterMode,
+    #[njson(default, alias = "always-real-ip")]
+    pub always_real_ip: Vec<String>,
     /// TTL handed to the client for a fake address. `None` keeps the engine
     /// default rather than replacing it with zero.
-    #[njson(default)]
+    #[njson(default, alias = "fake-ip-ttl")]
     pub fake_ip_ttl: Option<u32>,
     /// Static host entries.
     #[njson(default)]
@@ -461,6 +465,10 @@ pub struct DnsConfigDto {
     #[njson(default)]
     pub fake_ip_filter: Vec<String>,
     #[njson(default)]
+    pub fake_ip_filter_mode: crate::engine::config::FakeIpFilterMode,
+    #[njson(default)]
+    pub always_real_ip: Vec<String>,
+    #[njson(default)]
     pub fake_ip_ttl: u32,
     /// Number of static host entries in effect. The entries themselves are not
     /// exported: a UI only needs the count, and a hosts file can be large.
@@ -687,6 +695,8 @@ impl Default for DnsConfigDto {
             fallback_filter: DnsFallbackFilterDto::default(),
             fake_ip_range: "198.18.0.1/16".to_string(),
             fake_ip_filter: Vec::new(),
+            fake_ip_filter_mode: Default::default(),
+            always_real_ip: Vec::new(),
             fake_ip_ttl: 10,
             host_count: 0,
             alias_count: 0,
@@ -814,6 +824,8 @@ impl DnsConfigDto {
             },
             fake_ip_range: config.fake_ip_range.clone(),
             fake_ip_filter: config.fake_ip_filter.clone(),
+            fake_ip_filter_mode: config.fake_ip_filter_mode,
+            always_real_ip: config.always_real_ip.clone(),
             fake_ip_ttl: config.fake_ip_ttl,
             host_count: config.hosts.len(),
             alias_count: config.aliases.len(),

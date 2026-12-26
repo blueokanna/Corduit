@@ -778,15 +778,24 @@ impl Mappings {
             }
         }
         if !self.real_ip.is_empty() {
+            let whitelist =
+                dns.fake_ip_filter_mode == crate::engine::config::FakeIpFilterMode::Whitelist;
             let mut seen: std::collections::HashSet<_> = dns
                 .fake_ip_filter
                 .iter()
+                .filter(|_| !whitelist)
                 .filter_map(|s| s.trim().strip_prefix(HOST_GLOB))
+                .chain(dns.always_real_ip.iter().map(String::as_str))
                 .map(host_key)
                 .collect();
             for entry in self.real_ip {
-                if seen.insert(entry[HOST_GLOB.len()..].to_owned()) {
-                    dns.fake_ip_filter.push(entry);
+                let pattern = &entry[HOST_GLOB.len()..];
+                if seen.insert(pattern.to_owned()) {
+                    if whitelist {
+                        dns.always_real_ip.push(pattern.to_owned());
+                    } else {
+                        dns.fake_ip_filter.push(entry);
+                    }
                     report.real_ip_hosts += 1;
                 }
             }

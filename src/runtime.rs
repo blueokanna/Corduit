@@ -538,6 +538,8 @@ fn client_dns_settings(config: &Config) -> Result<crate::netstack::solidtcp::Cli
     let aliases = crate::dns::Aliases::compile(&dns.aliases)
         .map_err(|reason| CorduitError::Config(reason.into()))?;
     settings.aliases.extend(aliases.sources().cloned());
+    settings.filter_mode = dns.fake_ip_filter_mode;
+    settings.always_real_ip.clone_from(&dns.always_real_ip);
     let tun = &config.general.tun;
     settings
         .with_ipv6(config.general.ipv6 && dns.ipv6)
@@ -1289,6 +1291,8 @@ fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
     dns.encrypted_dns_follow_outbound_mode = ffi_config.dns.encrypted_dns_follow_outbound_mode;
     dns.concurrent_encrypted_dns = ffi_config.dns.concurrent_encrypted_dns;
     dns.fake_ip_filter = ffi_config.dns.fake_ip_filter;
+    dns.fake_ip_filter_mode = ffi_config.dns.fake_ip_filter_mode;
+    dns.always_real_ip = ffi_config.dns.always_real_ip;
     dns.hosts = ffi_config.dns.hosts;
     dns.aliases = ffi_config.dns.aliases;
     if let Some(filter) = ffi_config.dns.fallback_filter {
@@ -1512,6 +1516,8 @@ fn validate_tun_reload(current: &Config, new: &Config) -> Result<()> {
         || current.dns.enhanced_mode != new.dns.enhanced_mode
         || current.dns.fake_ip_range != new.dns.fake_ip_range
         || current.dns.fake_ip_filter != new.dns.fake_ip_filter
+        || current.dns.fake_ip_filter_mode != new.dns.fake_ip_filter_mode
+        || current.dns.always_real_ip != new.dns.always_real_ip
         || current.dns.fake_ip_ttl != new.dns.fake_ip_ttl
         || current.dns.use_hosts != new.dns.use_hosts
         || current.dns.hosts != new.dns.hosts
@@ -3138,6 +3144,25 @@ mod config_conversion_tests {
         }"#;
         let (config, _) = parse_ffi_profile(raw).unwrap();
         assert!(config.dns.ipv6);
+        let aliases = raw.replace(
+            r#""enhanced_mode":"fake_ip""#,
+            r#""enhanced-mode":"fake-ip","fake-ip-ttl":23,"fake-ip-filter":["edge.test"],
+                "fake-ip-filter-mode":"whitelist","always-real-ip":["private.edge.test"],
+                "fake-ip-range":"198.19.0.0/16""#,
+        );
+        let parsed = parse_ffi_profile(&aliases).unwrap().0;
+        let dto = DnsConfigDto::from_dns_config(&parsed.dns);
+        assert_eq!(dto.fake_ip_filter_mode.as_str(), "whitelist");
+        assert_eq!(dto.fake_ip_filter, ["edge.test"]);
+        assert_eq!(dto.always_real_ip, ["private.edge.test"]);
+        assert_eq!(dto.fake_ip_range, "198.19.0.0/16");
+        assert_eq!(dto.fake_ip_ttl, 23);
+        assert!(
+            parse_ffi_profile(
+                &aliases.replace("\"fake-ip-ttl\"", "\"fake_ip_ttl\":8,\"fake-ip-ttl\"")
+            )
+            .is_err()
+        );
         let routed = raw.replace(r#""nameservers":[]"#, r#""nameservers":["https://192.0.2.53/dns-query","https://192.0.2.54/dns-query"],"concurrent-encrypted-dns":true,"encrypted_dns_follow_outbound_mode":true,"use-local-host-item-for-proxy":true"#);
         let (routed, _) = parse_ffi_profile(&routed).unwrap();
         assert!(routed.dns.use_local_host_item_for_proxy);
@@ -3327,6 +3352,12 @@ mod config_conversion_tests {
         assert!(validate_tun_reload(&profile, &changed).is_err());
         changed.general.tun = profile.general.tun.clone();
         changed.dns.fake_ip_ttl += 1;
+        assert!(validate_tun_reload(&profile, &changed).is_err());
+        changed = profile.clone();
+        changed.dns.fake_ip_filter_mode = crate::engine::config::FakeIpFilterMode::Whitelist;
+        assert!(validate_tun_reload(&profile, &changed).is_err());
+        changed = profile.clone();
+        changed.dns.always_real_ip.push("*.internal.test".into());
         assert!(validate_tun_reload(&profile, &changed).is_err());
         changed = profile.clone();
         changed.inbounds[0].port += 1;

@@ -1,6 +1,6 @@
 # 方法参考（Methods Reference）
 
-FFI、HTTP 和 WebSocket 使用相同的方法名和命名参数。以 `_vpn_fd` 结尾的方法、`set_protect_socket_callback_enabled`、`notify_network_change`、`generate_age_key` 和[配置副本方法](Profile-Workflows.zh-CN.md#模块规则与本地副本)仅允许进程内 FFI 调用。表中 `data` 表示成功时的返回值。无参数时可省略 `params`。调用失败时，响应包含 `code` 和 `error`。
+FFI、HTTP 和 WebSocket 使用相同的方法名和命名参数。以 `_vpn_fd` 结尾的方法、`set_protect_socket_callback_enabled`、`notify_network_change`、`generate_age_key`、`age_recipient` 和[配置副本方法](Profile-Workflows.zh-CN.md#模块规则与本地副本)仅允许进程内 FFI 调用。表中 `data` 表示成功时的返回值。无参数时可省略 `params`。调用失败时，响应包含 `code` 和 `error`。
 
 ## Age 密钥
 
@@ -12,7 +12,13 @@ FFI、HTTP 和 WebSocket 使用相同的方法名和命名参数。以 `_vpn_fd`
 | `MLKEM768-X25519` | `age1pq1…` | `AGE-SECRET-KEY-PQ-1…` |
 | `ED25519` | `ssh-ed25519 …` | OpenSSH 私钥，可供 age 的 SSH 适配器使用 |
 
-兼容输入 `MLKEY768-X25519`，输出统一为 `MLKEM768-X25519`。私钥不得写入日志、订阅或错误报告。宿主应及时释放 FFI 响应并清理可写副本，剪贴板和不可变字符串可能保留副本。Rust 的 `crypto::age::KeyPair::generate_with` 要求安全随机源完整填充 32 字节，`parse_native` 只解析前两种原生身份。接口范围为密钥生成和导出，文件加解密由 age 客户端完成。
+算法名忽略 ASCII 大小写。兼容输入 `MLKEY768-X25519`，输出统一为 `MLKEM768-X25519`。
+
+`age_recipient` 只接受一个字符串参数 `identity`，成功时直接返回公开收件人字符串。可传入单行原生身份或一份未加密的 OpenSSH Ed25519 私钥。原生身份校验大小写、填充位和校验和。OpenSSH 输入上限为 16 KiB，必须只包含一把密钥。内核从种子重新推导公钥，核对文件内的每份公钥副本。多把密钥拼接、加密 PEM 和不完整输入都会返回错误。
+
+Rust 的 `crypto::age::KeyPair::generate_with` 要求安全随机源完整填充 32 字节。`parse_identity` 支持表中三种格式，`parse_native` 仅接受规范的原生身份。重新导出 OpenSSH 私钥时会移除注释。`no_std` 构建需要 `alloc`。文件加解密由 age 客户端完成。
+
+不要把私钥放进日志、订阅或错误报告。宿主应及时释放 FFI 响应并清理自己持有的请求和响应缓冲区。剪贴板和不可变字符串可能保留副本。
 
 ## 生命周期
 

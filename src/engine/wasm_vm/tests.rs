@@ -264,6 +264,32 @@ fn store_charges_startup_growth_and_bulk_operations() {
 }
 
 #[test]
+fn incremental_memory_growth_reuses_capacity_within_the_store_limit() {
+    let mut module = Module::decode(&binary(&[32, 0, 64, 0])).unwrap();
+    module.memory.as_mut().unwrap().max = 16;
+    let mut store = limited();
+    store.set_limits(7 * PAGE, 3, 50_000);
+    let linker = Linker::new();
+    let mut guest = Instance::new(&module, &linker, store).unwrap();
+    guest.memory[0] = 0x5a;
+    let mut capacity_changes = 0;
+    for pages in 1..7 {
+        let old_capacity = guest.memory.capacity();
+        let fuel = guest.fuel();
+        assert_eq!(guest.call("f", &[1]), Some(pages as u64));
+        assert_eq!(guest.memory.len(), (pages + 1) * PAGE);
+        assert!(guest.memory.capacity() <= 7 * PAGE);
+        capacity_changes += usize::from(guest.memory.capacity() != old_capacity);
+        assert_eq!(guest.memory[0], 0x5a);
+        assert!(guest.memory[pages * PAGE..].iter().all(|&byte| byte == 0));
+        assert!(fuel - guest.fuel() >= PAGE as u64 / 64);
+    }
+    assert!(capacity_changes <= 3);
+    assert_eq!(guest.call("f", &[1]), None);
+    assert_eq!(guest.memory.len(), 7 * PAGE);
+}
+
+#[test]
 fn scalar_corner_cases_follow_wasm_traps_saturation_and_signed_zero() {
     use numeric::apply;
     assert_eq!(apply(0x6d, 0x80000000, 0xffffffff), None);

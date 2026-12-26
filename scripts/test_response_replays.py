@@ -50,6 +50,32 @@ class ReplayReport(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse(lines)
 
+    def test_device_replays_verify_actions_without_claiming_strict_imports(self):
+        lines = self.lines[:self.lines.index("---- strict_clash_catalog_imports stdout ----")]
+        lines.remove("test strict_clash_catalog_imports ... ok")
+        changed, redirected = replays.action_evidence("\n".join(lines), self.pairs, replays.REPLAY_TESTS)
+        self.assertEqual(changed, self.pairs)
+        self.assertEqual({key for key, _ in redirected}, {"qx-0", "qx-294"})
+        with self.assertRaises(ValueError):
+            self.parse(lines)
+        with self.assertRaises(ValueError):
+            replays.action_evidence("\n".join(lines[:-1]), self.pairs, replays.REPLAY_TESTS)
+
+    def test_unreplayed_pairs_include_known_urls_in_other_documents(self):
+        lines = self.lines.copy()
+        unknown = "https://example.org/unreplayed.js"
+        known = replays.script_url("qx-294", "qx-weixin110")
+        lines.insert(-2, f"HTTP manifest sg-42 {json.dumps([known, unknown])}")
+        count = len({url for _, url in self.pairs}) + 1
+        docs = len({key for key, _ in self.pairs}) + 1
+        lines[-2] = (f"HTTP scripts: {count} distinct identifiers, {len(self.pairs) + 3} "
+                     f"module/identifier pairs across {docs} documents")
+        report = self.parse(lines)
+        self.assertEqual(report["unreplayed_http"], {"identifiers": 1, "pairs": 3, "documents": 1})
+        self.assertEqual(report["unreplayed_documents_by_identifier"],
+                         {unknown: ["qx-0", "sg-42"], known: ["sg-42"]})
+        self.assertEqual(report["unreplayed_identifiers_in_partial_documents"], {"qx-0": [unknown]})
+
     def test_actions_must_match_the_approved_operation(self):
         for before, after in [("Changed", "Redirected"), ("Redirected", "Changed")]:
             lines = self.lines.copy()

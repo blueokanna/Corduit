@@ -166,11 +166,16 @@ fn follow_order(doc: &mut Editor<'_>) -> Option<()> {
     Some(())
 }
 
-fn null_if_set(doc: &mut Editor<'_>) -> Option<()> {
-    let start = doc.pos();
-    if doc.truthy()? {
-        doc.write(start..doc.pos(), Cow::Borrowed(b"null"))?;
-    }
+pub(super) fn mine(doc: &mut Editor<'_>, remove_icon: bool) -> Option<()> {
+    doc.object(&["header", "items"], |doc, key| match key {
+        "header" if doc.token()? == b'{' => doc.retain_fields(|doc, key| match key {
+            "vipIcon" if remove_icon => Some(!doc.truthy()?),
+            "vipView" => super::replace_if_set(doc, b"null").map(|_| true),
+            _ => doc.skip().map(|_| true),
+        }),
+        "items" if doc.token()? == b'[' => follow_order(doc),
+        _ => doc.skip(),
+    })?;
     Some(())
 }
 
@@ -191,15 +196,7 @@ pub(super) fn home(doc: &mut Editor<'_>) -> Option<()> {
         match id.as_deref() {
             Some("profileme_mine") => {
                 doc.json.restore(mark);
-                doc.object(&["header", "items"], |doc, key| match key {
-                    "header" if doc.token()? == b'{' => doc.retain_fields(|doc, key| match key {
-                        "vipIcon" => Some(!doc.truthy()?),
-                        "vipView" => null_if_set(doc).map(|_| true),
-                        _ => doc.skip().map(|_| true),
-                    }),
-                    "items" if doc.token()? == b'[' => follow_order(doc),
-                    _ => doc.skip(),
-                })?;
+                mine(doc, true)?;
             }
             Some("100505_-_top8") => (),
             Some("100505_-_newcreator") if grid => (),
@@ -229,7 +226,7 @@ pub(super) fn home(doc: &mut Editor<'_>) -> Option<()> {
     known.then_some(())
 }
 
-fn trend(doc: &mut Editor<'_>) -> Option<bool> {
+pub(super) fn trend(doc: &mut Editor<'_>) -> Option<bool> {
     let mut remove = false;
     doc.object(&["titles", "extra_struct"], |doc, key| {
         if doc.token()? != b'{' {
@@ -260,7 +257,7 @@ fn trend(doc: &mut Editor<'_>) -> Option<bool> {
     Some(!remove)
 }
 
-fn menus(doc: &mut Editor<'_>) -> Option<()> {
+pub(super) fn menus(doc: &mut Editor<'_>) -> Option<()> {
     // Preserve unrecognized actions and all wire numbers when moving Copy URL
     // to the front. The reference prepends each copy action in turn.
     let start = doc.pos();
@@ -313,7 +310,9 @@ fn menus(doc: &mut Editor<'_>) -> Option<()> {
 pub(super) fn extend(doc: &mut Editor<'_>, key: &str, payload: &mut bool) -> Option<bool> {
     let keep = match key {
         "trend" if doc.token()? == b'{' => trend(doc)?,
-        "follow_data" | "reward_info" | "page_alerts" => null_if_set(doc).map(|_| true)?,
+        "follow_data" | "reward_info" | "page_alerts" => {
+            super::replace_if_set(doc, b"null").map(|_| true)?
+        }
         "head_cards" => !doc.truthy()?,
         "custom_action_list" if doc.token()? == b'[' => menus(doc).map(|_| true)?,
         _ => return doc.skip().map(|_| true),

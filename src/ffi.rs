@@ -161,11 +161,11 @@ pub unsafe extern "C" fn corduit_binary_free(resp: FfiBinaryResponse) {
     }
 }
 
-/// Clear the temporary private identity after either encoder finishes, including
-/// on an encoding error or unwind. The caller owns the encoded response.
-struct EncodedSource(nextjson::Value);
+/// Clear temporary private identities on both sides of the FFI call, including
+/// errors and unwinds. The caller owns the input and encoded response.
+struct FfiValue(nextjson::Value);
 
-impl Drop for EncodedSource {
+impl Drop for FfiValue {
     fn drop(&mut self) {
         if let Some(nextjson::Value::String(identity)) = self.0.get_mut("identity") {
             identity.zeroize();
@@ -236,7 +236,8 @@ pub unsafe extern "C" fn corduit_call(
                 .0
         };
 
-        let response = EncodedSource(dispatch_trusted(method, &value)?);
+        let request = FfiValue(value);
+        let response = FfiValue(dispatch_trusted(method, &request.0)?);
         nextjson::to_string(&response.0).map_err(|e| format!("response encode failed: {e}"))
     }));
 
@@ -287,7 +288,8 @@ pub unsafe extern "C" fn corduit_call_binary(
                 .0
         };
 
-        let response = EncodedSource(dispatch_trusted(method, &value)?);
+        let request = FfiValue(value);
+        let response = FfiValue(dispatch_trusted(method, &request.0)?);
         rustbinary::serialize(&response.0).map_err(|e| format!("response encode failed: {e}"))
     }));
 
@@ -305,6 +307,32 @@ mod tests {
     use super::*;
     use std::ffi::CStr;
 
+    fn local_call(method: &CStr, args: &nextjson::Value, binary: bool) -> FfiValue {
+        use zeroize::Zeroizing;
+        let value = unsafe {
+            if binary {
+                let bytes = Zeroizing::new(rustbinary::serialize(args).unwrap());
+                let response = corduit_call_binary(method.as_ptr(), bytes.as_ptr(), bytes.len());
+                assert_eq!(response.code, 0);
+                let result = rustbinary::deserialize(std::slice::from_raw_parts(
+                    response.data,
+                    response.len,
+                ));
+                corduit_binary_free(response);
+                result.unwrap()
+            } else {
+                let mut input = Zeroizing::new(nextjson::to_string(args).unwrap());
+                input.push('\0');
+                let response = corduit_call(method.as_ptr(), input.as_ptr().cast());
+                assert_eq!(response.code, 0);
+                let result = nextjson::from_str(CStr::from_ptr(response.data).to_str().unwrap());
+                corduit_string_free(response.data);
+                result.unwrap()
+            }
+        };
+        FfiValue(value)
+    }
+
     #[test]
     fn age_key_generation_is_local_and_checked_on_both_transports() {
         let method = c"generate_age_key";
@@ -316,44 +344,17 @@ mod tests {
         ] {
             let args = nextjson::json!({"algorithm":input});
             assert!(crate::rpc::dispatch("generate_age_key", &args).is_err());
-            let json = CString::new(nextjson::to_string(&args).unwrap()).unwrap();
-            let bin = rustbinary::serialize(&args).unwrap();
             let mut recipients = Vec::new();
             for binary in [false, true] {
-                let value: nextjson::Value = unsafe {
-                    if binary {
-                        let response =
-                            corduit_call_binary(method.as_ptr(), bin.as_ptr(), bin.len());
-                        assert_eq!(response.code, 0);
-                        let value = rustbinary::deserialize(std::slice::from_raw_parts(
-                            response.data,
-                            response.len,
-                        ))
-                        .unwrap();
-                        corduit_binary_free(response);
-                        value
-                    } else {
-                        let response = corduit_call(method.as_ptr(), json.as_ptr());
-                        assert_eq!(response.code, 0);
-                        let value =
-                            nextjson::from_str(CStr::from_ptr(response.data).to_str().unwrap())
-                                .unwrap();
-                        corduit_string_free(response.data);
-                        value
-                    }
-                };
+                let response = local_call(method, &args, binary);
+                let value = &response.0;
                 assert_eq!(value.get("algorithm").unwrap().as_str(), Some(expected));
                 let recipient = value.get("recipient").unwrap().as_str().unwrap();
                 let identity = value.get("identity").unwrap().as_str().unwrap();
-                if expected == "ED25519" {
-                    assert!(
-                        recipient.starts_with("ssh-ed25519 ")
-                            && identity.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
-                    );
-                } else {
-                    let pair = crate::crypto::age::KeyPair::parse_native(identity).unwrap();
-                    assert_eq!(pair.recipient(), recipient);
-                }
+                let input = FfiValue(nextjson::json!({"identity":identity}));
+                assert!(crate::rpc::dispatch("age_recipient", &input.0).is_err());
+                let recovered = local_call(c"age_recipient", &input.0, binary);
+                assert_eq!(recovered.0.as_str(), Some(recipient));
                 recipients.push(recipient.to_owned());
             }
             assert_ne!(recipients[0], recipients[1]);
@@ -368,6 +369,9 @@ mod tests {
             let value: nextjson::Value = nextjson::from_str(text).unwrap();
             assert!(dispatch_trusted("generate_age_key", &value).is_err());
         }
+        let invalid = nextjson::json!({"identity":"not-a-valid-secret"});
+        let error = dispatch_trusted("age_recipient", &invalid).unwrap_err();
+        assert!(!error.contains("not-a-valid-secret"));
     }
 
     #[test]

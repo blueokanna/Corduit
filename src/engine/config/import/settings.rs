@@ -17,14 +17,33 @@ pub(super) fn normalize_tun(root: &mut Map, general: &mut Map) -> Result<()> {
         return Err(invalid("sniffer", "also present in general"));
     }
     if let Some(value) = general.get_mut("sniffer").filter(|v| !v.is_null()) {
+        let options = value
+            .as_object_mut()
+            .ok_or_else(|| invalid("sniffer", "expected an object"))?;
+        for key in [
+            "force-dns-mapping",
+            "override-destination",
+            "parse-pure-ip",
+            "force-domain",
+            "skip-domain",
+            "skip-src-address",
+            "skip-dst-address",
+        ] {
+            rename(options, &key.replace('-', "_"), key, "sniffer")?;
+        }
         if let Some(protocols) = value.get_mut("sniff").and_then(Value::as_object_mut) {
             for key in ["HTTP", "TLS", "QUIC"] {
                 rename(protocols, &key.to_ascii_lowercase(), key, "sniffer.sniff")?;
-                if let Some(ports) = protocols
-                    .get_mut(key)
-                    .and_then(|p| p.get_mut("ports"))
-                    .and_then(Value::as_array_mut)
-                {
+                let Some(options) = protocols.get_mut(key).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                rename(
+                    options,
+                    "override_destination",
+                    "override-destination",
+                    &format!("sniffer.sniff.{key}"),
+                )?;
+                if let Some(ports) = options.get_mut("ports").and_then(Value::as_array_mut) {
                     for port in ports {
                         if let Some(number) = port.as_u64() {
                             *port = Value::String(number.to_string());
@@ -234,6 +253,8 @@ pub(super) fn dns(root: &mut Map, clash: bool) -> Result<(DnsConfig, bool)> {
         "nameserver-policy",
         "fake-ip-range",
         "fake-ip-filter",
+        "fake-ip-filter-mode",
+        "always-real-ip",
         "fake-ip-ttl",
         "use-hosts",
         "use-local-host-item-for-proxy",
@@ -341,6 +362,39 @@ pub(super) fn clash_dns_routes(
                 return Err(invalid("dns", "duplicate rule-set policy"));
             }
         }
+    }
+    // Clash permits several domain providers or GeoSite categories in one selector.
+    let mut filters = Vec::with_capacity(dns.fake_ip_filter.len());
+    for entry in std::mem::take(&mut dns.fake_ip_filter) {
+        let Some((kind @ ("rule-set" | "geosite"), list)) = entry.trim().split_once(':') else {
+            filters.push(entry);
+            continue;
+        };
+        if !list.contains(',') || (kind == "rule-set" && names.contains(list.trim())) {
+            filters.push(entry);
+            continue;
+        }
+        for (index, name) in list.split(',').map(str::trim).enumerate() {
+            if name.is_empty() || filters.len() >= 65_536 {
+                return Err(invalid(
+                    "dns.fake-ip-filter",
+                    "empty or excessive selectors",
+                ));
+            }
+            filters.push(
+                if index > 0 && (name.starts_with("rule-set:") || name.starts_with("geosite:")) {
+                    name.to_owned()
+                } else {
+                    format!("{kind}:{name}")
+                },
+            );
+        }
+    }
+    dns.fake_ip_filter = filters;
+    // Empty-answer policies must never opt a name into a whitelist. The TUN
+    // responder checks the selected resolver policy before synthesizing an A.
+    if dns.fake_ip_filter_mode == FakeIpFilterMode::Whitelist {
+        return Ok(());
     }
     for (key, servers) in &dns.nameserver_policy {
         if servers.as_slice() == ["rcode://success"] {

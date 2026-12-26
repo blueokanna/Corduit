@@ -264,7 +264,10 @@ fn filter(input: &Value, body: &[u8]) -> Option<Response> {
             script @ (qx::AMAP
             | qx::WECHAT
             | qx::WEIXIN110
+            | qx::WECHAT_ARTICLE
+            | qx::PEOPLE_NEWS
             | qx::DOUBAN
+            | qx::ZHIHU
             | qx::AMAP_LEGACY
             | qx::CAIXIN
             | qx::FLY
@@ -275,6 +278,8 @@ fn filter(input: &Value, body: &[u8]) -> Option<Response> {
             | qx::COOLAPK
             | qx::REDBOOK
             | qx::WEIBO
+            | qx::WEIBO_MAIN
+            | qx::WEIBO_LAUNCH
             | qx::WEIBO_INFO
             | qx::WEIBO_TOPIC
             | qx::CAINIAO

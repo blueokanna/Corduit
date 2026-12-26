@@ -157,11 +157,14 @@ fn http_name(
         return Probe::Done(None);
     }
     *protocol = Some(ObservedProtocol::Http);
-    // Only origin-form targets have an unambiguous Host-derived URL. The
-    // observed URL is never used for dialing or as a substitute for TLS data.
-    if let Some(observation) = observation
-        && !request.target.as_str().contains(['#', '\\'])
-    {
+    // A Host header on a proxy request may describe a different authority.
+    // The same origin-form check must protect stale Fake-IP recovery, which
+    // does not allocate a URL, and the ordinary socket observer.
+    let target = request.target.as_str();
+    if !target.starts_with('/') || target.contains(['#', '\\']) || prefix.starts_with(b"CONNECT ") {
+        return Probe::Done(None);
+    }
+    if let Some(observation) = observation {
         observation.url = crate::common::http::routing_url(
             false,
             name.as_deref().unwrap_or(host),
@@ -415,6 +418,9 @@ pub(crate) mod tests {
             b"GET / HTTP/1.1\r\nHost: 0x7f000001\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: a.example:70000\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: a.example/path\r\n\r\n",
+            b"GET http://other.test/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
+            b"CONNECT other.test:443 HTTP/1.1\r\nHost: a.example\r\n\r\n",
+            b"GET /a#b HTTP/1.1\r\nHost: a.example\r\n\r\n",
             b"SSH-2.0-client\r\nHost: a.example\r\n\r\n",
         ] {
             assert_eq!(probe(request), Probe::Done(None), "{request:?}");

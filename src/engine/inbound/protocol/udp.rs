@@ -216,7 +216,14 @@ fn submit(
                         continue;
                     }
                 }
-                protocol = protocols.inspect(&session.router, &key, &target, &payload, false);
+                protocol = protocols.inspect_from(
+                    &session.router,
+                    &key,
+                    &target,
+                    &payload,
+                    session.peer.ip(),
+                    None,
+                );
                 targets.insert(key, (channel.clone(), Instant::now()));
                 if protocol.deferred() {
                     continue;

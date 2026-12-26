@@ -110,11 +110,11 @@ Use `nameserver-policy` for client queries and `proxy-server-nameserver-policy` 
 
 TCP DNS, DoT and DoH can follow outbound rules or use an explicit proxy group. DoQ and DoH3 also require the `quic` feature and a UDP-capable outbound. Surge modules opt in with `encrypted-dns-follow-outbound-mode = true`. Configure `proxy-server-nameserver` separately for proxy hostnames. A failed proxy exchange never triggers a direct retry. [Endpoint syntax and cache limits](wiki/Profile-Workflows.md#import-and-activation)
 
-When TUN uses Fake-IP, `fake-ip-filter` accepts domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. Matches use the current rule data and receive real DNS answers. [Fake-IP filter configuration](wiki/Configuration.md#fake-ip-过滤)
+When TUN uses Fake-IP, `fake-ip-filter` accepts domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. Each query uses current rule data. Matches receive real answers by default. In `whitelist` mode, only matching names qualify for synthetic addresses. [Fake-IP filter configuration](wiki/Configuration.md#fake-ip-过滤)
 
-Hosts can call `notify_network_change` in the engine process after a physical handover. Corduit retires old DNS answers and keeps valid Fake-IP leases. [Sniffer settings](wiki/Configuration.md#sniffer) control HTTP Host, TLS SNI and QUIC v1/v2 Initial inspection by port. Destination replacement defaults to off.
+Hosts can call `notify_network_change` in the engine process after a physical handover. Corduit retires old DNS answers and keeps valid Fake-IP leases. [Sniffer settings](wiki/Configuration.md#sniffer) control HTTP Host, TLS SNI and QUIC v1/v2 Initial inspection by port, with source and destination network exclusions. Destination replacement defaults to off.
 
-The in-process `generate_age_key` method creates X25519, MLKEM768-X25519 and OpenSSH Ed25519 identities. The [key generation API](wiki/Methods-Reference.md#age-密钥) returns unencrypted private material. The `no_std` API requires a caller-supplied secure random source.
+The in-process `generate_age_key` method creates X25519, MLKEM768-X25519 and OpenSSH Ed25519 identities and returns unencrypted private material. `age_recipient` validates an identity and returns its public recipient. Key generation under `no_std + alloc` requires a caller-supplied secure random source. [Age key API](wiki/Methods-Reference.md#age-密钥)
 
 ### Profile tools
 

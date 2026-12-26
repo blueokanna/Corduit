@@ -1,5 +1,6 @@
 """Build and run Corduit's loopback-only mobile regressions with the Android NDK."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -40,22 +41,29 @@ TESTS = [
 ]
 
 
-def build(ndk: Path) -> Path:
+def android_env(ndk: Path) -> dict:
     host = {'Windows': 'windows', 'Linux': 'linux', 'Darwin': 'darwin'}[platform.system()]
     tools = ndk.resolve() / 'toolchains' / 'llvm' / 'prebuilt' / (host + '-x86_64') / 'bin'
     suffix = '.exe' if host == 'windows' else ''
     clang = str(tools / ('clang' + suffix))
     if not Path(clang).is_file():
         raise SystemExit('No NDK clang in ' + str(tools))
-    env = dict(os.environ, CC_aarch64_linux_android=clang,
-               AR_aarch64_linux_android=str(tools / ('llvm-ar' + suffix)),
-               CFLAGS_aarch64_linux_android='--target=aarch64-linux-android24',
-               CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=clang,
-               CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=(
-                   '-Clink-arg=--target=aarch64-linux-android24 -Clink-arg=-Wl,-z,max-page-size=16384'),
-               CARGO_PROFILE_TEST_DEBUG='0', CARGO_INCREMENTAL='0', CARGO_BUILD_JOBS='1')
+    return dict(os.environ, CC_aarch64_linux_android=clang,
+                AR_aarch64_linux_android=str(tools / ('llvm-ar' + suffix)),
+                CFLAGS_aarch64_linux_android='--target=aarch64-linux-android24',
+                CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=clang,
+                CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=(
+                    '-Clink-arg=--target=aarch64-linux-android24 -Clink-arg=-Wl,-z,max-page-size=16384'),
+                CARGO_PROFILE_TEST_DEBUG='0', CARGO_INCREMENTAL='0', CARGO_BUILD_JOBS='1')
+
+
+def build(ndk: Path, *, features='std', release=False) -> Path:
+    env = android_env(ndk)
+    flags = ['--all-features'] if features == 'all' else ['--no-default-features', '--features', features]
+    if release:
+        flags.append('--release')
     result = subprocess.run(['cargo', 'test', '--locked', '--target', TARGET, '--lib',
-                             '--no-default-features', '--features', 'std', '--no-run',
+                             *flags, '--no-run',
                              '--message-format=json-render-diagnostics'],
                             cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE)
     for line in result.stdout.splitlines():
@@ -65,17 +73,28 @@ def build(ndk: Path) -> Path:
     raise SystemExit('Missing Android test executable')
 
 
-def run(binary: Path, serial: str) -> None:
+@contextmanager
+def device_directory(serial: str):
     adb = ['adb', '-s', serial]
     shell = [*adb, 'shell']
-    if subprocess.check_output([*shell, 'getprop', 'ro.product.cpu.abi']).strip() != b'arm64-v8a':
+    if subprocess.check_output([*shell, 'getprop', 'ro.product.cpu.abi'], timeout=30).strip() != b'arm64-v8a':
         raise SystemExit('Expected an arm64-v8a Android device')
     tmp = subprocess.check_output([*shell, 'mktemp', '-d', '/data/local/tmp/corduit.XXXXXXXX'],
-                                  text=True).strip()
+                                  text=True, timeout=30).strip()
     if not re.fullmatch(r'/data/local/tmp/corduit\.[a-zA-Z0-9]{8}', tmp):
         raise SystemExit('Unexpected device temporary directory')
-    remote = tmp + '/tests'
     try:
+        yield adb, tmp
+    finally:
+        # Only the private directory returned by mktemp is eligible for cleanup.
+        subprocess.run([*shell, 'rm', '-rf', tmp], check=True, timeout=30)
+        subprocess.run([*shell, 'test', '!', '-e', tmp], check=True, timeout=30)
+
+
+def run(binary: Path, serial: str) -> None:
+    with device_directory(serial) as (adb, tmp):
+        shell = [*adb, 'shell']
+        remote = tmp + '/tests'
         subprocess.run([*adb, 'push', str(binary), remote], check=True)
         subprocess.run([*shell, 'chmod', '700', remote], check=True)
         runner = [*shell, 'TMPDIR=' + tmp, 'RUST_MIN_STACK=8388608', remote]
@@ -102,9 +121,6 @@ def run(binary: Path, serial: str) -> None:
         for name in TESTS:
             if not any(name in test for test in tests):
                 raise SystemExit('Missing Android coverage for ' + name)
-    finally:
-        subprocess.run([*shell, 'rm', '-f', remote], check=True)
-        subprocess.run([*shell, 'rmdir', tmp], check=True)
 
 
 if __name__ == '__main__':

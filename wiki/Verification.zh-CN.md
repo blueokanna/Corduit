@@ -8,10 +8,13 @@
 
 在 Corduit 根目录执行以下命令。测试使用本地监听和临时目录。依赖外部二进制或系统权限的项目单独运行。
 
+在 Windows 或 Linux 上运行 `python scripts/ci_local.py --list` 可列出本地 CI 检查。用 `python scripts/ci_local.py --filter module_layers` 单独检查模块依赖边界，省略筛选则串行执行当前平台列出的项目。运行结束会显示完整日志的路径。[本地 CI 工具](../scripts/ci_local.py)
+
 ```sh
 cargo test --locked --no-default-features --test module_layers
 cargo test --locked --no-default-features --features std --lib engine::config::validator
 cargo test --locked --all-features --lib engine::config::
+cargo test --locked --all-features --lib engine::wasm_vm::tests
 cargo test --locked --no-default-features --features quic --lib outbound::quic_session::
 cargo test --locked --all-features --test connection_dns
 cargo test --locked --all-features --test udp_network_generation --test dns_socket_factory
@@ -189,6 +192,17 @@ DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映�
 
 将 `CORDUIT_CLASH_PAGE` 指向保存的 ClashModule 页面可运行 `full_static_catalog`。固定快照按 URL 去重后有 508 个模块、304 项重写和 17 项规则资源，在线目录会随站点更新而变化。
 
+将 `CORDUIT_CLASH_CORPUS` 指向由 `[URL, 编号, 正文]` 组成的 JSON 数组，执行 `cargo test --locked --all-features --test profile_edits host_supplied_clash_qx_forced_filter_policies -- --ignored`。显式指定 `force-policy=REJECT` 后，17 份规则共 100,052 条，含 41 条带隐式通配符的后缀规则。ArcadiaPlus 的 `test/qx_corpus_test.dart` 用同一语料和本地 0.5.0 内核校验了 13 份可刷新的规则集和 4 份一次性副本。此结果只覆盖规则资源。
+
+在 ArcadiaPlus 根目录执行 `dart compile exe scripts/benchmark_qx.dart -o qx-preview.exe`，再运行 `./qx-preview.exe <catalog-corpus.json 路径>`。脚本核对语料 SHA-256 `ab6d93ca956019de26847be0d9616ba880e00bcb6fa8b6a8999a8e0fc6cc824d`。Windows x64、i7-11850H、Dart 3.14.4 AOT 上按新版、旧版、旧版、新版顺序运行。每轮启动三个独立子进程，每进程预热 3 次、采样 20 次。下表取每版六个进程各项指标的中位数。
+
+| 预载 17 份正文的 `QxFilter.preview` | P50 | P95 | 进程峰值 RSS |
+| --- | ---: | ---: | ---: |
+| 旧版 | 368.24 ms | 423.51 ms | 75.69 MiB |
+| 新版 | 89.80 ms | 100.65 ms | 74.89 MiB |
+
+计时排除下载、文件缓存和内核加载。RSS 包含运行时、输入及 JSON 解码。测试未测量移动端功耗或代理吞吐量。
+
 构建[响应过滤器](Profile-Workflows.zh-CN.md#响应过滤器)后，执行 `cargo test --locked --all-features --lib compiled_response_guest_ -- --ignored --nocapture`，对比两种文本接口，分别验证 1 MiB 正文上限和 1,000 万 fuel 的执行预算。`cargo test --locked --all-features --test http_inspection response_guest_binding_ -- --ignored` 验证本地绑定授权。
 
 通过 `CORDUIT_SURGE_SNAPSHOT` 提供高德、小红书、闲鱼 v8 和小蚕 v13 的 Surge 归档。执行 `python scripts/prepare_loon_corpus.py target/loon --fetch` 获取五份 Loon 插件及闲鱼 v9、小蚕 v14 两份 Surge 声明。[校验脚本](../scripts/prepare_loon_corpus.py)固定提交和 SHA-256 摘要，去掉 `--fetch` 可离线核验。将 `CORDUIT_LOON_DIR` 指向 `target/loon` 的绝对路径，运行 `cargo test --locked --all-features --lib -- --ignored --test-threads=1 archived_loon_ archived_surge_modules_run_compiled_http_guests archived_xianyu_ archived_xiaocan_`。测试按归档声明安装规则并处理本地请求和响应，不使用真实账户或执行远程脚本。
@@ -207,21 +221,24 @@ DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映�
 
 | 输入 | 接口 | fuel | 线性内存（字节） |
 | --- | --- | ---: | ---: |
-| 80 条混合记录 | JSON | 2,277,003 | 1,376,256 |
-| 80 条混合记录 | `transform_http_text_v1` | 790,116 | 1,310,720 |
-| 1 MiB 长字段 | 文本 | 9,012,036 | 2,359,296 |
-| 60,000 条相同记录，960,012 字节 | 文本 | 2,358,137 | 2,228,224 |
-| 30,000 对重复记录，720,012 字节 | 文本 | 3,903,709 | 2,293,760 |
-| 30,000 对不同数字 ID 的记录，937,792 字节 | 文本 | 5,641,450 | 2,883,584 |
-| 30,000 条字符串数字 ID 和排名，817,808 字节 | 文本 | 3,320,127 | 2,097,152 |
-| 30,000 条固定前缀 ID，847,808 字节 | 文本 | 3,321,545 | 2,097,152 |
-| 30,000 条固定后缀 ID，847,808 字节 | 文本 | 3,321,500 | 2,097,152 |
-| 优量汇，1,048,571 字节扩展到 1 MiB | 文本 | 9,019,462 | 2,359,296 |
-| 贴吧 Protobuf，含不透明字段的 1 MiB 正文 | 二进制 | 113,520 | 2,359,296 |
-| 彩云天气信息流，1 MiB | 文本 | 9,022,643 | 2,359,296 |
-| 微信小程序，含连续中文的 1,048,568 字节正文 | 文本 | 2,951,714 | 2,359,296 |
+| 80 条混合记录 | JSON | 2,277,376 | 1,376,256 |
+| 80 条混合记录 | `transform_http_text_v1` | 790,482 | 1,310,720 |
+| 1 MiB 长字段 | 文本 | 9,012,402 | 2,359,296 |
+| 60,000 条相同记录，960,012 字节 | 文本 | 2,358,503 | 2,228,224 |
+| 30,000 对重复记录，720,012 字节 | 文本 | 3,904,075 | 2,293,760 |
+| 30,000 对不同数字 ID 的记录，937,792 字节 | 文本 | 5,641,816 | 2,883,584 |
+| 30,000 条字符串数字 ID 和排名，817,808 字节 | 文本 | 3,320,493 | 2,097,152 |
+| 30,000 条固定前缀 ID，847,808 字节 | 文本 | 3,321,911 | 2,097,152 |
+| 30,000 条固定后缀 ID，847,808 字节 | 文本 | 3,321,866 | 2,097,152 |
+| 优量汇，1,048,571 字节扩展到 1 MiB | 文本 | 9,019,619 | 2,359,296 |
+| 贴吧 Protobuf，含不透明字段的 1 MiB 正文 | 二进制 | 113,676 | 2,359,296 |
+| 彩云天气信息流，1 MiB | 文本 | 9,026,115 | 2,359,296 |
+| 微信小程序，含连续中文的 1,048,568 字节正文 | 文本 | 2,951,872 | 2,359,296 |
+| 微信确认页，65,536 字节（`qx-0`） | 文本 | 4,334,821 | 1,507,328 |
+| 微信确认页，65,536 字节（`qx-294`） | 文本 | 4,335,059 | 1,507,328 |
+| 哔哩哔哩 CC，2,048 条不同字幕，170,763 字节 | 文本 | 7,555,006 | 1,638,400 |
 
-1 MiB 嵌套搜索页和关注页分别消耗 9,018,233 和 9,018,754 fuel。ID 用例逐字节核对完整输出，覆盖十进制位数变化。另一个交替使用两种 ID 后缀的 847,808 字节样本和 1 MiB 高密度 Protobuf 样本均耗尽 1,000 万 fuel，每次超限后的独立调用均成功。优量汇输入为 1,048,572 字节时，替换结果会超出上限，因此保留原文。
+1 MiB 嵌套搜索页和关注页分别消耗 9,018,599 和 9,019,120 fuel。ID 与字幕用例逐字节核对完整输出，覆盖十进制位数变化。另一个交替使用两种 ID 后缀的 847,808 字节样本、1 MiB 高密度 Protobuf 样本和 8,192 条字幕样本均耗尽 1,000 万 fuel，每次超限后的独立调用均成功。优量汇输入为 1,048,572 字节时，替换结果会超出上限，因此保留原文。两个微信过滤器均保留了 65,537 字节页面的原文，随后的小页面均返回预期跳转。
 
 五份固定版本的仓库归档提供了 829 个地址中的 827 份正文，另外两项 `hongguo-lite` 资源未能取得。以 `MATCH,DIRECT` 为基础配置，未指定动作的列表使用 `DIRECT`，不覆盖模块参数，共 797 份通过严格导入、30 份失败。通过项包括 484 个模块、299 项重写、14 项规则，其中 455 份声明了脚本或外部文件，342 份没有这两类依赖。共导入 102,130 条路由，编译 7,577 项 HTTP 动作。任务清单包含 16 个通用脚本、9 个定时任务、1 个事件和 15 个面板。统计范围为导入及清单重建，不能据此推断 JavaScript 兼容性或线上服务行为。
 

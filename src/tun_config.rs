@@ -73,6 +73,16 @@ pub enum PreRejection {
 /// Implementations must use local information only. A synthetic destination
 /// has no known IP address and DNS questions have no connection ports.
 pub trait PreMatcher: Send + Sync {
+    /// Check the original TUN tuple and the observed name against one policy.
+    fn allows_recovery_flow(
+        &self,
+        _source: IpAddr,
+        destination: SocketAddr,
+        observed: Option<(&str, bool)>,
+    ) -> bool {
+        self.allows_recovery(destination.port(), observed)
+    }
+
     /// Check before buffering, then recheck the recovered name and protocol.
     fn allows_recovery(&self, _port: u16, _observed: Option<(&str, bool)>) -> bool {
         true

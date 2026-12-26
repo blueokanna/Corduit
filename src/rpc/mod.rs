@@ -182,6 +182,7 @@ fn dispatch_with_context(
     let args = Args(args);
     match method {
         "generate_age_key" => profiles::generate_age_key(args),
+        "age_recipient" => profiles::age_recipient(args),
         "profile_catalog" => profiles::catalog(args),
         "profile_module_arguments" => profiles::module_arguments(args),
         "profile_copy" => profiles::copy(args),
@@ -481,6 +482,7 @@ pub const CORDUIT_API_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// no access to the VPN descriptor and socket-protection methods.
 pub const CORDUIT_METHODS: &[&str] = &[
     "generate_age_key",
+    "age_recipient",
     "profile_catalog",
     "profile_module_arguments",
     "profile_copy",

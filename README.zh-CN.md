@@ -110,11 +110,11 @@ rules: ["MATCH,DIRECT"]
 
 TCP DNS、DoT 和 DoH 可跟随出站规则或显式指定策略组。DoQ 和 DoH3 还需启用 `quic` 特性并使用支持 UDP 的出站。Surge 模块通过 `encrypted-dns-follow-outbound-mode = true` 启用自动选路。代理节点域名可通过独立的 `proxy-server-nameserver` 解析。代理失败时不回退直连。[端点写法与缓存限制](wiki/Profile-Workflows.zh-CN.md#导入与启用)
 
-TUN 使用 Fake-IP 时，`fake-ip-filter` 支持域名模式、`rule-set:<域名规则提供器>` 和 `geosite:<类别>`。每次查询使用当前规则数据，命中时返回真实 DNS 应答。[Fake-IP 过滤配置](wiki/Configuration.md#fake-ip-过滤)
+TUN 使用 Fake-IP 时，`fake-ip-filter` 支持域名模式、`rule-set:<域名规则提供器>` 和 `geosite:<类别>`。每次查询使用当前规则数据。默认命中时走真实解析，`whitelist` 模式只对命中项分配合成地址。[Fake-IP 过滤配置](wiki/Configuration.md#fake-ip-过滤)
 
-物理网络切换后，宿主可在内核进程调用 `notify_network_change`。内核淘汰旧网络的 DNS 应答，保留有效 Fake-IP 租约。[嗅探设置](wiki/Configuration.md#sniffer)可按端口读取 HTTP Host、TLS SNI 及 QUIC v1/v2 Initial 中的域名。默认关闭目标覆盖。
+物理网络切换后，宿主可在内核进程调用 `notify_network_change`。内核淘汰旧网络的 DNS 应答，保留有效 Fake-IP 租约。[嗅探设置](wiki/Configuration.md#sniffer)可按端口读取 HTTP Host、TLS SNI 及 QUIC v1/v2 Initial 中的域名，也可按源地址或目的网段排除流量。默认关闭目标覆盖。
 
-进程内方法 `generate_age_key` 支持 X25519、MLKEM768-X25519 和 OpenSSH Ed25519。[密钥生成接口](wiki/Methods-Reference.md#age-密钥)返回未加密私钥。`no_std` 调用方需提供安全随机源。
+进程内方法 `generate_age_key` 支持 X25519、MLKEM768-X25519 和 OpenSSH Ed25519，返回未加密私钥。`age_recipient` 校验私钥并返回公开收件人。`no_std + alloc` 调用方生成密钥时需提供安全随机源。[Age 密钥接口](wiki/Methods-Reference.md#age-密钥)
 
 ### 配置工具
 

@@ -1,6 +1,7 @@
-//! Selected qx-286 operations from weibo_json V2.0.142 and the two
-//! International search declarations. No account or skin entitlement edits.
+//! qx-98 and qx-286 have overlapping paths with different payloads and defaults.
+//! Dispatch by the archived script first. No account or skin entitlement edits.
 mod cards;
+mod cherish;
 mod profile;
 use super::{Editor, Field, Response, Value, WEIBO, WEIBO_INFO, WEIBO_TOPIC, versioned};
 use crate::document::Patch;
@@ -10,6 +11,7 @@ const TOPIC: &str = r#"{"data":[],"info":"","retcode":0,"ext":{"search_hot_simpl
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
+    Cherish(cherish::Route),
     Timeline,
     Video,
     Comments,
@@ -38,6 +40,9 @@ enum Page {
 }
 
 fn select(script: &str, host: &str, path: &str, input: &Value) -> Option<Page> {
+    if matches!(script, super::WEIBO_MAIN | super::WEIBO_LAUNCH) {
+        return cherish::select(script, host, path, input);
+    }
     if path == "/portal.php" && matches!(host, "weibointl.api.weibo.cn" | "weibointl.api.weibo.com")
     {
         if !input.field("has_query").as_bool()? || input.field("query_key").as_str()? != "a" {
@@ -115,6 +120,14 @@ fn equals(doc: &mut Editor<'_>, values: &[&str]) -> Option<bool> {
     } else {
         doc.skip().map(|_| false)
     }
+}
+
+fn replace_if_set(doc: &mut Editor<'_>, value: &'static [u8]) -> Option<()> {
+    let start = doc.pos();
+    if doc.truthy()? {
+        doc.write(start..doc.pos(), std::borrow::Cow::Borrowed(value))?;
+    }
+    Some(())
 }
 
 fn nested(doc: &mut Editor<'_>, path: &[&str], value: &str) -> Option<bool> {
@@ -348,7 +361,7 @@ pub(super) fn response(
     body: &[u8],
 ) -> Option<Response> {
     let page = select(script, host, path, input)?;
-    let mut doc = if page == Page::Php {
+    let mut doc = if matches!(page, Page::Php | Page::Cherish(cherish::Route::Php)) {
         Editor::terminated(body, b"OK")?
     } else {
         Editor::new(body)
@@ -375,6 +388,7 @@ pub(super) fn response(
             (_, "code") => {
                 return matches!(doc.raw()?, b"0" | b"200" | b"\"0\"" | b"\"200\"").then_some(true);
             }
+            (Page::Cherish(route), _) => return route.edit(doc, key, &mut payload),
             (Page::Timeline, "ad" | "advertises" | "trends" | "headers") => {
                 return Some(!doc.truthy()?);
             }

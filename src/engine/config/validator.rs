@@ -287,7 +287,14 @@ impl ConfigValidator {
         crate::tun_config::FakeIpConfig::from_cidr(&dns.fake_ip_range)
             .map_err(|error| Error::config(format!("dns.{error}")))?;
 
-        let mut globs = 0;
+        if dns.always_real_ip.len() > crate::common::domain::MAX_HOST_GLOBS {
+            return Err(Error::config("too many dns.always-real-ip patterns"));
+        }
+        for pattern in &dns.always_real_ip {
+            crate::common::domain::dns_glob(pattern)
+                .map_err(|error| Error::config(format!("dns.always-real-ip: {error}")))?;
+        }
+        let mut globs = dns.always_real_ip.len();
         for entry in &dns.fake_ip_filter {
             if crate::common::domain::filter_glob(entry, &mut globs)
                 .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?

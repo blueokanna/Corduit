@@ -32,12 +32,93 @@ fn sniffer_ports_and_overrides_survive_import() {
         "{sniff: {HTTP: {overide-destination: true}}}",
         "{sniff: {http: {}, HTTP: {}}}",
         "{skip-domain: [bad..host]}",
+        "{skip-src-address: ['192.0.2.0/33']}",
+        "{skip-dst-address: [bad.example]}",
+        "{skip_src_address: [], skip-src-address: []}",
+        "{sniff: {TLS: {override-destination: true, override_destination: false}}}",
     ] {
         assert!(
             Config::import_yaml(&format!("sniffer: {bad}\nrules: ['MATCH,DIRECT']")).is_err(),
             "{bad}"
         );
     }
+}
+
+#[test]
+fn sniffer_exclusions_round_trip_and_match_ipv4_mapped_sources() {
+    let profile = Config::import_yaml("sniffer: {skip_src_address: ['192.0.2.0/24'], skip-dst-address: ['2001:db8::1']}\nrules: ['MATCH,DIRECT']").unwrap();
+    let exported = profile.to_yaml().unwrap();
+    let policy = Config::import_yaml(&exported)
+        .unwrap()
+        .config
+        .general
+        .sniffer
+        .unwrap()
+        .compile()
+        .unwrap();
+    let remote = "203.0.113.9".parse().unwrap();
+    assert!(policy.excludes("::ffff:192.0.2.42".parse().unwrap(), None));
+    assert!(policy.excludes(remote, Some("2001:db8::1".parse().unwrap())));
+    assert!(!policy.excludes(remote, Some("2001:db8::2".parse().unwrap())));
+}
+
+#[test]
+fn fake_ip_filter_expands_clash_selectors_and_preserves_mode() {
+    let raw = r#"{"dns":{"fake-ip-filter-mode":"whitelist","fake-ip-filter":["rule-set:one,two","geosite:cn,private"]},
+        "rule-providers":{"one":{"type":"file","behavior":"domain","path":"one.txt"},
+            "two":{"type":"file","behavior":"domain","path":"two.txt"}},"rules":["MATCH,DIRECT"]}"#;
+    let imported = Config::import_json(raw).unwrap();
+    let dns = Config::import_yaml(&imported.to_yaml().unwrap())
+        .unwrap()
+        .config
+        .dns;
+    assert_eq!(dns.fake_ip_filter_mode, FakeIpFilterMode::Whitelist);
+    assert_eq!(
+        dns.fake_ip_filter,
+        [
+            "rule-set:one",
+            "rule-set:two",
+            "geosite:cn",
+            "geosite:private"
+        ]
+    );
+    for bad in [
+        raw.replace("one,two", "one,"),
+        raw.replace("whitelist", "typo"),
+        raw.replace("one,two", "one,missing"),
+    ] {
+        assert!(Config::import_json(&bad).is_err());
+    }
+}
+
+#[test]
+fn fake_ip_whitelist_does_not_invert_module_or_empty_answer_exclusions() {
+    let base = Config::import_yaml(
+        r#"
+dns:
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: whitelist
+  fake-ip-filter: ['*']
+  nameserver-policy: {'rule-set:block': 'rcode://success'}
+rule-providers:
+  block: {type: file, behavior: domain, path: block.txt}
+rules: ['MATCH,DIRECT']"#,
+    )
+    .unwrap();
+    let (edits, _) = ProfileEdits::parse_module(
+        "[General]\nalways-real-ip = %APPEND% *.real.example",
+        &Default::default(),
+    )
+    .unwrap();
+    let (copy, report) = edits.apply(base).unwrap();
+    assert_eq!(report.real_ip_hosts, 1);
+    let dns = Config::import_yaml(&copy.to_yaml().unwrap())
+        .unwrap()
+        .config
+        .dns;
+    assert_eq!(dns.fake_ip_filter, ["*"]);
+    assert_eq!(dns.always_real_ip, ["*.real.example"]);
+    assert_eq!(dns.nameserver_policy["rule-set:block"], ["rcode://success"]);
 }
 
 #[test]

@@ -26,7 +26,9 @@ const WORKER_IDLE: Duration = Duration::from_secs(3);
 
 fn missing_lease(stack: &SolidStack, key: NatKey) -> Result<()> {
     stack.stats.record_dropped();
-    if let Some(suppressed) = stack.fake_ip_miss_log.admit() {
+    if matches!(key.dst.ip(), std::net::IpAddr::V4(ip) if !stack.fake_ip_pool.is_allocatable(ip)) {
+        tracing::debug!(address = %key.dst, "Dropping UDP to a reserved TUN address outside DNS interception");
+    } else if let Some(suppressed) = stack.fake_ip_miss_log.admit() {
         tracing::warn!(address=%key.dst,suppressed,"Dropping UDP without a matching fake-IP lease or live association");
     }
     Ok(())

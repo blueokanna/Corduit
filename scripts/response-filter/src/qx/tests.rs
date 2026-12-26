@@ -2,6 +2,8 @@ use super::*;
 use crate::tests::run_text;
 use nextjson::json;
 
+mod archived_feeds;
+
 const FITNESS: &str = "api.gotokeep.com";
 const AUDIO: &str = "mobile.ximalaya.com";
 
@@ -165,6 +167,12 @@ fn disabled_html_preserves_known_pages_without_accepting_unknown_script_ids() {
             "m.douban.com",
             "/movie/subject/123",
             "<html><head></head><body>abc</body></html>",
+        ),
+        (
+            ZHIHU,
+            "www.zhihu.com",
+            "/question/42",
+            r#"<html><head><meta name="apple-itunes-app"></head><body>abc</body></html>"#,
         ),
     ] {
         let mut doc = json!({"script_path":id,"host":host,"path":path,"phase":"response","method":"GET","port":443,"status":200,"has_query":true,"content_type":"text/html","response_redirect":true});
@@ -1375,7 +1383,7 @@ fn check_query(
                 .unwrap()
                 .strip_suffix("YGKJ**")
                 .unwrap()
-        } else if id == WEIBO && path == "/interface/sdk/sdkad.php" {
+        } else if matches!(id, WEIBO | WEIBO_LAUNCH) && path == "/interface/sdk/sdkad.php" {
             text.strip_suffix("OK").unwrap()
         } else {
             text
