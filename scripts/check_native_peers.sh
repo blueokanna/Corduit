@@ -45,14 +45,28 @@ wait_for_peer() {
     return 1
 }
 
-run_case() {
-    if ! timeout 45 "$binary" --ignored --exact "$1" --color=never --nocapture >result 2>&1; then
-        cat result >&2
-        return 1
-    fi
+run_case() (
+    test_name=$1
+    peer_log=$2
+    deadline=45s
+    status=0
+    printf '\nRunning %s\n' "$test_name"
+    timeout "$deadline" "$binary" --ignored --exact "$test_name" --color=never --nocapture >result 2>&1 || status=$?
     cat result
-    grep -q '^test result: ok\. 1 passed;' result
-}
+    if [ "$status" -eq 0 ] && grep -q '^test result: ok\. 1 passed;' result; then
+        exit 0
+    fi
+    case "$status" in
+        0)
+            printf '%s did not report exactly one passing test\n' "$test_name" >&2
+            status=1
+            ;;
+        124) printf '%s exceeded its %s deadline\n' "$test_name" "$deadline" >&2 ;;
+        *) printf '%s exited with status %s\n' "$test_name" "$status" >&2 ;;
+    esac
+    cat "$peer_log" >&2
+    exit "$status"
+)
 
 chmod 0711 "$work"
 cd "$work"
@@ -85,7 +99,7 @@ unset CORDUIT_SSH_TEST_PASSWORD
 CORDUIT_SSH_TEST_USER="$ssh_user" CORDUIT_SSH_TEST_PORT=32103 \
     CORDUIT_SSH_TEST_HOST_KEY="$(cat ssh-host.pub)" \
     CORDUIT_SSH_TEST_PRIVATE_KEY="$(cat ssh-client)" \
-    run_case engine::outbound::ssh::tests::sshd_loopback || { cat sshd.log >&2; exit 1; }
+    run_case engine::outbound::ssh::tests::sshd_loopback sshd.log
 ip tuntap add dev tun75 mode tun user "$ssh_user"
 tunnel_device=tun75
 ip addr add 10.75.0.1 peer 10.75.0.2 dev tun75
@@ -94,7 +108,7 @@ ip link set tun75 mtu 1400 up
 CORDUIT_SSH_TEST_USER="$ssh_user" CORDUIT_SSH_TEST_PORT=32103 \
     CORDUIT_SSH_TEST_HOST_KEY="$(cat ssh-host.pub)" \
     CORDUIT_SSH_TEST_PRIVATE_KEY="$(cat ssh-client)" \
-    run_case engine::outbound::ssh::tests::sshd_udp_loopback || { cat sshd.log >&2; exit 1; }
+    run_case engine::outbound::ssh::tests::sshd_udp_loopback sshd.log
 ip tuntap del dev tun75 mode tun
 tunnel_device=
 stop_peer
@@ -162,6 +176,6 @@ for spec in tcp:client-p256 udp:client-p256 udp:client-p384 tcp:password; do
     peer_pid=$!
     wait_for_peer 'Initialization Sequence Completed' openvpn.log
     CORDUIT_OPENVPN_PROTO="$proto" \
-        run_case engine::outbound::openvpn::tests::openvpn_26_external_peer || { cat openvpn.log >&2; exit 1; }
+        run_case engine::outbound::openvpn::tests::openvpn_26_external_peer openvpn.log
     stop_peer
 done

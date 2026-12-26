@@ -166,6 +166,8 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 CI checks pinned Concord, GOST, mihomo and sing-box releases on loopback. The QUIC matrix covers IPv4 and IPv6 TCP and UDP over Hysteria, Hysteria2 and TUIC v5. Windows also runs standalone TUIC v4/v5, Hysteria2 and ShadowQUIC servers. Coverage-guided fuzzing exercises profiles, WebAssembly and packets, with longer runs each week. [Integration tests](wiki/Verification.md)
 
+On Ubuntu 24.04, CI uses OpenSSH and OpenVPN 2.6 to verify TCP forwarding and dual-stack tunnel traffic in an isolated Linux network namespace. [Reproduce the Linux peer checks](wiki/Verification.md#linux-native-peer-suite)
+
 Keep listeners on loopback unless remote access is intentional. Protect controller tokens, CA keys, subscription URLs and provider caches. [TLS inspection](wiki/Profile-Workflows.md#authorized-tls-inspection) requires authorized clients, a dedicated signing CA and independent origin verification. CONNECT and explicitly linked TUN flows can use HTTP/1.1 or buffered HTTP/2. HTTP/3, protocol upgrades and bidirectional streaming RPCs are outside the inspection path.
 
 The [SOCKS5 loopback tests](wiki/Verification.md#socks5-loopback-measurements) compare Corduit 0.4.9 with Concord v0.1.1+3 and v0.1.0+3 on Windows. They measure TCP throughput, UDP batches of sixteen replies and connection latency with native and scripted rules. The driver samples proxy CPU and memory separately. See the [performance record](wiki/Performance.md) for build hashes and test conditions. TUN, mobile networks, encrypted outbounds and DNS require separate measurements.

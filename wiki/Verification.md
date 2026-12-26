@@ -319,6 +319,21 @@ The Linux runner starts OpenVPN 2.6 in the same isolated namespace. OpenVPN 2.6.
 
 To use a separate server, set `CORDUIT_OPENVPN_SERVER`, `CORDUIT_OPENVPN_PORT`, `CORDUIT_OPENVPN_UDP_ECHO` and `CORDUIT_OPENVPN_HTTP_URL`. Supply profile fields as uppercase environment variables with the same prefix and convert hyphens to underscores, as in `CORDUIT_OPENVPN_TLS_CRYPT`. Run `cargo test --locked --features ip-tunnel --lib openvpn_26_external_peer -- --ignored`. [Profile fields](Transports.md#openvpn-control-channel)
 
+### Linux native peer suite
+
+Run the suite as a non-root user with `sudo` on an Ubuntu 24.04 test host with `/dev/net/tun` available. The script provisions temporary keys and a point-to-point TUN inside a new network namespace. It runs two OpenSSH cases and four OpenVPN 2.6 cases, with a 45-second deadline for each Rust test. A failing case reports its test name, exit status or timeout, and the corresponding server log. [CI workflow](../.github/workflows/ci.yml) · [Runner](../scripts/check_native_peers.sh)
+
+```bash
+set -euo pipefail
+sudo apt-get update
+sudo apt-get install --no-install-recommends openssh-server openvpn openssl iproute2 jq
+sudo install -d -m 0755 /run/sshd
+binary=$(cargo test --locked --all-features --lib --no-run --message-format=json |
+    jq -ser 'map(select(.reason == "compiler-artifact" and .target.name == "corduit" and .executable != null)) | select(length == 1) | .[0].executable')
+sudo env CORDUIT_TEST_SSH_PAM=yes unshare --net -- \
+    sh scripts/check_native_peers.sh "$binary" "$(id -un)"
+```
+
 ### Where the relay avoids copies
 
 On Linux, [plain TCP](../src/common/stream/tcp.rs) becomes eligible for [splice](../src/common/stream/tcp/splice.rs) after 256 KiB in one direction and a complete write of at least 16 KiB. Prefix inspection must finish first. Each polling loop can hold one empty pipe, with 32 pipes per process. A short write moves only the remaining bytes into the bounded pending buffer. If the kernel or the caller's signal mask prevents this path, regular socket I/O continues. This avoids moving eligible bytes through user space. The kernel may still copy pages.

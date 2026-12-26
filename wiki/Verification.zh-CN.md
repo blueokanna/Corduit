@@ -319,6 +319,21 @@ Linux 验收脚本在同一隔离网络命名空间启动 OpenVPN 2.6。OpenVPN 
 
 使用其他独立服务端时，设置 `CORDUIT_OPENVPN_SERVER`、`CORDUIT_OPENVPN_PORT`、`CORDUIT_OPENVPN_UDP_ECHO` 和 `CORDUIT_OPENVPN_HTTP_URL`。其余节点字段采用相同前缀，字段名转为大写，连字符换成下划线，例如 `CORDUIT_OPENVPN_TLS_CRYPT`。执行 `cargo test --locked --features ip-tunnel --lib openvpn_26_external_peer -- --ignored`。[节点配置](Transports.zh-CN.md#openvpn-控制通道)
 
+### Linux 原生对端验收
+
+在具备 `/dev/net/tun` 的 Ubuntu 24.04 测试主机上，以具有 `sudo` 权限的普通用户执行以下命令。脚本使用临时密钥，在新建的网络命名空间内配置点对点 TUN，依次运行两项 OpenSSH 用例和四项 OpenVPN 2.6 用例。每个 Rust 测试的时限为 45 秒，失败时输出用例名称、退出码或超时信息，以及对应的服务端日志。[CI 工作流](../.github/workflows/ci.yml) · [验收脚本](../scripts/check_native_peers.sh)
+
+```bash
+set -euo pipefail
+sudo apt-get update
+sudo apt-get install --no-install-recommends openssh-server openvpn openssl iproute2 jq
+sudo install -d -m 0755 /run/sshd
+binary=$(cargo test --locked --all-features --lib --no-run --message-format=json |
+    jq -ser 'map(select(.reason == "compiler-artifact" and .target.name == "corduit" and .executable != null)) | select(length == 1) | .[0].executable')
+sudo env CORDUIT_TEST_SSH_PAM=yes unshare --net -- \
+    sh scripts/check_native_peers.sh "$binary" "$(id -un)"
+```
+
 ### 转发路径的复制边界
 
 Linux [明文 TCP](../src/common/stream/tcp.rs) 单向累计转发达到 256 KiB、最近一次完整写入至少 16 KiB，且前缀检查完成后，才尝试使用 [splice](../src/common/stream/tcp/splice.rs)。每个轮询循环最多缓存一条空管道，全进程上限为 32 条。短写时只有未发送的尾部进入有界缓冲区。内核不支持或调用方的信号掩码不允许时，继续使用普通套接字读写。符合条件的数据无需经过用户态，内核内部仍可能复制页面。

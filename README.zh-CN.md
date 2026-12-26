@@ -166,6 +166,8 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 CI 使用固定版本的 Concord、GOST、mihomo 和 sing-box 进行回环互通测试。QUIC 矩阵覆盖 Hysteria、Hysteria2 和 TUIC v5 上的 IPv4、IPv6 TCP 和 UDP。Windows 还运行 TUIC v4/v5、Hysteria2 和 ShadowQUIC 独立服务端。配置、WebAssembly 和报文使用覆盖率引导模糊测试，每周增加测试轮次。[集成验收](wiki/Verification.zh-CN.md)
 
+Ubuntu 24.04 作业在隔离的 Linux 网络命名空间内启动 OpenSSH 和 OpenVPN 2.6，验证 TCP 转发及双栈隧道流量。[Linux 对端验收复现步骤](wiki/Verification.zh-CN.md#linux-原生对端验收)
+
 只需本机访问时，监听地址应限制在回环接口。控制令牌、CA 私钥、订阅地址和提供器缓存均需限制访问。[TLS 检查](wiki/Profile-Workflows.zh-CN.md#授权范围内的-tls-检查)要求客户端授权、独立签发 CA 和上游证书校验。CONNECT 和显式关联的 TUN 流量可使用 HTTP/1.1 或按完整消息处理的 HTTP/2。检查范围不含 HTTP/3、协议升级和双向流式 RPC。
 
 [SOCKS5 回环测试](wiki/Verification.zh-CN.md#socks5-回环测量)在 Windows 上对比 Corduit 0.4.9 与 Concord v0.1.1+3、v0.1.0+3，测量 TCP 吞吐、每批 16 份 UDP 应答的校验耗时，以及原生规则和脚本规则的建连延迟。驱动单独采样代理进程的 CPU 和内存，构建摘要与测试条件见[性能记录](wiki/Performance.md)。TUN、移动网络、加密出站和 DNS 需要分别测量。
