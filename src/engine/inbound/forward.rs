@@ -22,6 +22,7 @@
 //! `WouldBlock`/`TimedOut` mean "idle" and the loops below retry until the
 //! overall deadline instead of treating a transient timeout as fatal.
 
+use crate::common::stream::{SharedStream, StreamHandle, SyncStream};
 use crate::engine::error::{Error, Result};
 use courierust::courierust_body::Body;
 use courierust::courierust_http::{
@@ -801,10 +802,8 @@ fn read_until_eof(read: &mut impl BufRead, body: &mut impl Write, limit: usize) 
 // Synchronous in-memory duplex
 // ---------------------------------------------------------------------------
 
-/// Idle wait bound for [`MemDuplex`] reads/writes. Mirrors a socket read
-/// timeout: a read that finds no data waits at most this long before
-/// reporting `WouldBlock`, releasing the caller's stream lock so the relay
-/// loop can proceed with the opposite direction.
+/// Let synchronous HTTP readers recheck their request deadline. Shared relay
+/// readers are woken directly by data, half-close or cancellation.
 const DUPLEX_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 /// Bound for a blocking write when the peer never drains (socket write
 /// timeout semantics).
@@ -834,14 +833,11 @@ struct DuplexInner {
 }
 
 /// One end of a synchronous bounded in-memory duplex pipe.
-///
-/// This is the synchronous replacement for `tokio::io::duplex` used by the
-/// HTTP proxy path: the server end is handed to the outbound relay (which
-/// runs on its own threads and locks it per operation), the client end is
-/// used by the calling thread to send the request and read the response.
-/// Reads and writes block on a condition variable with socket-style
-/// timeouts so neither direction can starve the other's stream lock.
-pub(crate) struct MemDuplex {
+/// The relay can drop the original stream after obtaining a shared handle.
+/// Keep the endpoint open until its last handle is dropped.
+pub(crate) struct MemDuplex(Arc<DuplexEnd>);
+
+struct DuplexEnd {
     inner: Arc<DuplexInner>,
     is_a: bool,
 }
@@ -854,16 +850,16 @@ pub(crate) fn mem_duplex(capacity: usize) -> (MemDuplex, MemDuplex) {
         cond: Condvar::new(),
         capacity: capacity.max(1),
     });
-    (
-        MemDuplex {
+    let end = |is_a| {
+        MemDuplex(Arc::new(DuplexEnd {
             inner: inner.clone(),
-            is_a: true,
-        },
-        MemDuplex { inner, is_a: false },
-    )
+            is_a,
+        }))
+    };
+    (end(true), end(false))
 }
 
-impl MemDuplex {
+impl DuplexEnd {
     fn my_read_buf<'a>(&self, state: &'a mut DuplexState) -> &'a mut VecDeque<u8> {
         if self.is_a {
             &mut state.b_to_a
@@ -911,21 +907,29 @@ impl MemDuplex {
             state.a_both
         }
     }
-}
 
-impl Read for MemDuplex {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read_into(&self, buf: &mut [u8], timeout: Option<std::time::Duration>) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
         let inner = &self.inner;
         let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut state, _) = inner
-            .cond
-            .wait_timeout_while(state, DUPLEX_IDLE_TIMEOUT, |s| {
-                !self.my_both(s) && !self.peer_write_closed(s) && self.my_read_buf(s).is_empty()
-            })
-            .unwrap_or_else(|e| e.into_inner());
+        let idle = |s: &mut DuplexState| {
+            !self.my_both(s) && !self.peer_write_closed(s) && self.my_read_buf(s).is_empty()
+        };
+        let mut state = match timeout {
+            Some(limit) => {
+                inner
+                    .cond
+                    .wait_timeout_while(state, limit, idle)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+            None => inner
+                .cond
+                .wait_while(state, idle)
+                .unwrap_or_else(|e| e.into_inner()),
+        };
         {
             let mine = self.my_read_buf(&mut state);
             if !mine.is_empty() {
@@ -950,8 +954,12 @@ impl Read for MemDuplex {
     }
 }
 
-impl Write for MemDuplex {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+impl StreamHandle for DuplexEnd {
+    fn read_shared(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_into(buf, None)
+    }
+
+    fn write_shared(&self, buf: &[u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -984,13 +992,7 @@ impl Write for MemDuplex {
         ))
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl crate::common::stream::SyncStream for MemDuplex {
-    fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+    fn shutdown_shared(&self, how: std::net::Shutdown) -> io::Result<()> {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_a {
             match how {
@@ -1014,10 +1016,36 @@ impl crate::common::stream::SyncStream for MemDuplex {
     }
 }
 
-impl Drop for MemDuplex {
+impl Drop for DuplexEnd {
     fn drop(&mut self) {
         // Failed dials and REJECT can drop a stream before relay startup.
-        let _ = crate::common::stream::SyncStream::shutdown(self, std::net::Shutdown::Both);
+        let _ = self.shutdown_shared(std::net::Shutdown::Both);
+    }
+}
+
+impl Read for MemDuplex {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_into(buf, Some(DUPLEX_IDLE_TIMEOUT))
+    }
+}
+
+impl Write for MemDuplex {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write_shared(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SyncStream for MemDuplex {
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        self.0.shutdown_shared(how)
+    }
+
+    fn shared_handle(&self) -> Option<SharedStream> {
+        Some(SharedStream::from_arc(self.0.clone()))
     }
 }
 
@@ -1153,6 +1181,67 @@ mod tests {
         assert!(read_until_eof(&mut oversized, &mut body, 4).is_err());
         assert_eq!(body, b"abcd");
         assert_eq!(oversized, b"e");
+    }
+
+    #[test]
+    fn shared_duplex_keeps_both_directions_live_until_the_last_handle_closes() {
+        use std::net::Shutdown;
+        use std::time::Duration;
+
+        let (mut app, relay) = mem_duplex(4);
+        let handle = relay.shared_handle().unwrap();
+        drop(relay);
+        let reader = handle.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut upload = [0; 4];
+            tx.send(reader.read(&mut upload).map(|n| (n, upload)))
+                .unwrap();
+            assert_eq!(reader.read(&mut upload).unwrap(), 0);
+        });
+        assert_eq!(handle.write(b"reply").unwrap(), 4);
+        handle.shutdown(Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        app.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"repl");
+        app.write_all(b"ping").unwrap();
+        drop(app);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            (4, *b"ping")
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn shared_duplex_shutdown_releases_waiting_reads_and_full_writes() {
+        use std::net::Shutdown;
+        use std::time::Duration;
+
+        let (_app, relay) = mem_duplex(1);
+        let handle = relay.shared_handle().unwrap();
+        assert_eq!(handle.write(b"x").unwrap(), 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let workers = [true, false].map(|read| {
+            let stream = handle.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let result = if read {
+                    stream.read(&mut [0])
+                } else {
+                    stream.write(b"y")
+                };
+                tx.send(result.unwrap_err().kind()).unwrap();
+            })
+        });
+        handle.shutdown(Shutdown::Both).unwrap();
+        for worker in workers {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                io::ErrorKind::BrokenPipe
+            );
+            worker.join().unwrap();
+        }
     }
 
     #[test]

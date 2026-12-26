@@ -1,6 +1,6 @@
 //! A clonable `TcpStream` handle for streams that must own their socket.
 //!
-//! The engine's relay contract ([`SyncStream`](crate::common::stream::SyncStream))
+//! The engine's relay contract ([`SyncStream`])
 //! requires `Read`, `Write` **and** `shutdown`. The in-repo TLS 1.3 stream
 //! needs two owned handles on one socket (reader + writer) plus a way to shut
 //! the socket down from `&self`, which neither `TcpStream` (not `Clone`) nor

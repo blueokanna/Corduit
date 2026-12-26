@@ -380,6 +380,9 @@ func main() {
 	} {
 		req, err := http.NewRequest("POST", "https://"+host+"/digest", bytes.NewReader(frame))
 		must(err)
+		// Go 1.26 can replay a rewindable POST after a peer PROTOCOL_ERROR.
+		// Each malformed upload must observe the first reset on the wire.
+		req.GetBody = nil
 		req.Trailer = example.trailer
 		if example.alsoHeader {
 			req.Header.Set("Content-Digest", digest)

@@ -38,6 +38,15 @@ impl ResponseSession {
         program: Option<&Arc<Binding>>,
         headers: &HeaderMap,
     ) -> Option<&mut Self> {
+        self.prepare_at(program, headers, Instant::now())
+    }
+
+    fn prepare_at(
+        &mut self,
+        program: Option<&Arc<Binding>>,
+        headers: &HeaderMap,
+        now: Instant,
+    ) -> Option<&mut Self> {
         self.pending.clear();
         let Some(binding) = program
             .filter(|b| matches!(b.as_ref(), Binding::Module(plan, _) if plan.response_state))
@@ -64,7 +73,8 @@ impl ResponseSession {
             self.credentials = credentials;
             self.revision = Arc::downgrade(binding);
         } else {
-            self.scripts.retain(|_, v| v.saved.elapsed() < LIFETIME);
+            self.scripts
+                .retain(|_, v| now.duration_since(v.saved) < LIFETIME);
         }
         Some(self)
     }
@@ -190,10 +200,14 @@ mod tests {
                 .is_null()
         );
         session.store(0, "x".repeat(MAX_STATE), total);
-        session.scripts.get_mut(&0).unwrap().saved -= LIFETIME;
+        let expires = session.scripts[&0].saved + LIFETIME;
+        session
+            .prepare_at(Some(&current), &headers, expires - Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(total.load(Ordering::Relaxed), MAX_STATE);
         assert!(
             session
-                .prepare(Some(&current), &headers)
+                .prepare_at(Some(&current), &headers, expires)
                 .unwrap()
                 .input(0)
                 .is_null()

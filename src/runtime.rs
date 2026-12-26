@@ -835,18 +835,19 @@ pub(crate) fn stop_engine_locked() -> Result<()> {
     }
     #[cfg(target_os = "android")]
     if tun_attached() {
-        stop_android_vpn_inner()?;
+        detach_android_vpn()?;
     }
 
-    let tracker = crate::engine::connection_tracker::global_tracker();
-    tracker.reset();
-    tracing::info!("Connection tracker reset");
-
-    let was_running = with_instance_or(false, |corduit| {
+    // Close listener-owned client sockets before cancelling tracked origins.
+    // Otherwise an in-flight HTTP exchange can send a synthetic 502 on stop.
+    let stopped = with_instance_or(false, |corduit| {
         corduit.stop().map_err(CorduitError::from)?;
         Ok(true)
-    })?;
-    if !was_running {
+    });
+    // Always release remaining relays, even if a service failed to stop.
+    crate::engine::connection_tracker::global_tracker().reset();
+    tracing::info!("Connection tracker reset");
+    if !stopped? {
         tracing::warn!("Corduit was not initialized, nothing to stop");
         return Ok(());
     }
@@ -2962,17 +2963,21 @@ fn stop_android_packet_path() {
     handles::clear_android_vpn_processor();
 }
 
+#[cfg(target_os = "android")]
+fn detach_android_vpn() -> Result<()> {
+    if unix_tun::RUNTIME.lock().device.is_some() {
+        unix_tun::stop(false)?;
+    }
+    stop_android_packet_path();
+    crate::netstack::clear_android_vpn_fd();
+    tracing::info!("VPN fd cleared");
+    Ok(())
+}
+
 fn stop_android_vpn_inner() -> Result<bool> {
     #[cfg(target_os = "android")]
     {
-        if unix_tun::RUNTIME.lock().device.is_some() {
-            unix_tun::stop(false)?;
-        }
-        stop_android_packet_path();
-
-        crate::netstack::clear_android_vpn_fd();
-        tracing::info!("VPN fd cleared");
-
+        detach_android_vpn()?;
         let tracker = crate::engine::connection_tracker::global_tracker();
         tracker.reset();
         tracing::info!("Connection tracker reset");

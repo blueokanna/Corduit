@@ -344,9 +344,10 @@ mod tests {
                     }
                     Err(e) => panic!("{e}"),
                 };
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                socket.set_nonblocking(false).unwrap();
+                let timeout = Some(Duration::from_secs(2));
+                socket.set_read_timeout(timeout).unwrap();
+                socket.set_write_timeout(timeout).unwrap();
                 let mut reader = BufReader::new(&socket);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
