@@ -3,6 +3,14 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+/// Whether matching DNS names bypass or opt into synthetic answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FakeIpFilterMode {
+    #[default]
+    Blacklist,
+    Whitelist,
+}
+
 /// Fake-IP configuration
 #[derive(Debug, Clone)]
 pub struct FakeIpConfig {

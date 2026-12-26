@@ -219,12 +219,12 @@ fn quic_reassembly(data: &[u8]) {
             .take(limit)
             .take_while(|&&seen| seen)
             .count();
-        assert_eq!(queue.read(&mut dst[..limit]), want);
+        assert_eq!(queue.read(&mut dst[..], limit), want);
         assert_eq!(&dst[..want], &bytes[read..read + want]);
         read += want;
     }
     assert!(queue.insert(base + read as u64, base, bytes.to_vec()));
-    assert_eq!(queue.read(&mut dst), N - read);
+    assert_eq!(queue.read(&mut dst[..], usize::MAX), N - read);
     assert_eq!(&dst[..N - read], &bytes[read..]);
     assert!(queue.is_empty());
 }

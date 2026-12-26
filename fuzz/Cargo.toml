@@ -5,6 +5,8 @@ publish = false
 edition = "2024"
 
 [dependencies]
+# The packet harness includes the QUIC receive queue, which writes to BufMut.
+bytes = "1"
 corduit = { path = "..", default-features = false, features = ["std", "sstp-core"] }
 
 [[bin]]

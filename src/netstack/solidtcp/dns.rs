@@ -12,13 +12,12 @@ use crate::dns::engine_resolver::{
 use crate::dns::pattern::{
     LOCAL_HOSTNAME_SUFFIXES, any_suffix_matches, normalize_suffix, suffix_matches,
 };
-use crate::engine::config::FakeIpFilterMode;
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
-use crate::tun_config::REJECT_ADDRESS;
 pub(super) use crate::tun_config::{DEFAULT_DNS_PORT, Transport};
 pub use crate::tun_config::{
     DnsInterception, FakeIpConfig, PreMatcher, PreRejection, validate_interception,
 };
+use crate::tun_config::{FakeIpFilterMode, REJECT_ADDRESS};
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use parking_lot::{Mutex, RwLock};
@@ -1037,6 +1036,15 @@ fn with_system_fallback(
 
 /// One system-resolver lookup, restricted to the requested family.
 fn system_lookup(domain: &str, want_v6: bool) -> std::result::Result<Vec<IpAddr>, String> {
+    // Match EngineResolver's literal handling. Some AF_INET implementations
+    // unwrap IPv4-mapped IPv6 literals, silently changing the requested family.
+    if let Ok(ip) = domain.parse::<IpAddr>() {
+        return Ok(if ip.is_ipv6() == want_v6 {
+            vec![ip]
+        } else {
+            Vec::new()
+        });
+    }
     let mut wanted = if want_v6 {
         crate::common::socket::resolve_system_ips(domain)
     } else {
@@ -1368,7 +1376,7 @@ mod tests {
     #[test]
     fn normal_mode_never_allocates_a_fake_address() {
         let (handler, pool) = handler(normal_mode());
-        // A dotted IPv6 literal avoids external DNS and has no A answer.
+        // An IPv4-mapped IPv6 literal is still an IPv6 address.
         let verdict = handler
             .handle_query(&query_bytes(0x0001, "::ffff:192.0.2.1", 1))
             .expect("query");
@@ -1379,12 +1387,21 @@ mod tests {
                 faked_domain,
             } => {
                 assert!(faked_domain.is_none());
-                // No allocation happened, so no answer can name a pool address.
+                assert_eq!(Message::parse(&bytes).unwrap().flags.rcode, Rcode::NOERROR);
                 assert_eq!(u16::from_be_bytes([bytes[6], bytes[7]]), 0);
             }
             DnsVerdict::Forward | DnsVerdict::Drop => panic!("expected an A response"),
         }
         assert_eq!(pool.size(), 0);
+    }
+
+    #[test]
+    fn system_fallback_preserves_literal_address_families() {
+        for text in ["192.0.2.1", "2001:db8::1", "::ffff:192.0.2.1"] {
+            let ip = text.parse::<IpAddr>().unwrap();
+            assert_eq!(system_lookup(text, ip.is_ipv6()).unwrap(), [ip]);
+            assert!(system_lookup(text, !ip.is_ipv6()).unwrap().is_empty());
+        }
     }
 
     fn filtered(policy: &AnswerPolicy, host: &str) -> bool {

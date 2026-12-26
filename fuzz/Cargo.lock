@@ -107,6 +107,7 @@ dependencies = [
 name = "corduit-profile-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "corduit",
 ]
 

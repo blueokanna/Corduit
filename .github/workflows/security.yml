@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+      - name: Test dependency policy boundaries
+        run: python3 scripts/test_dependency_policy.py
       - name: Check dependency and repository policy
         run: python3 scripts/check_dependency_policy.py
 
@@ -30,8 +32,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install the pinned RustSec scanner
         run: cargo +1.97.0 install cargo-audit --version 0.23.0 --locked
-      - name: Audit the engine, policy and fuzzing lockfiles
+      - name: Audit the engine, WASM guests and fuzzing lockfiles
         run: |
           cargo +1.97.0 audit --file Cargo.lock --deny warnings
           cargo +1.97.0 audit --file scripts/profile-policy/Cargo.lock --deny warnings
+          cargo +1.97.0 audit --file scripts/response-filter/Cargo.lock --deny warnings
+          cargo +1.97.0 audit --file scripts/traffic-panel/Cargo.lock --deny warnings
           cargo +1.97.0 audit --file fuzz/Cargo.lock --deny warnings

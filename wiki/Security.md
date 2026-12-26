@@ -10,7 +10,7 @@ Corduit 同时做**依赖图审计**与**源码级加固**。
 - `ImportedConfig` 的调试输出仅包含计数。YAML 与 `.rbin` 导出均含明文凭据和订阅地址，应按敏感配置保管。离线校验不访问上游或本地数据库，资源可用性需在部署环境中验证。
 - 节点订阅最多 16 MiB，规则文本最多 32 MiB。规则文件、下载响应与解压载荷分别受 64 MiB 上限约束。下载完成后先构造节点或编译规则，成功后才替换缓存。
 - Linux、macOS 和 BSD 使用 `fastun` 创建和配置 TUN。Android 使用系统 VPN 描述符。[Apple Packet Tunnel](Apple-Packet-Tunnel.md) 通过公开的 `NEPacketTunnelFlow` 接口传递原始 IP 包，配置凭据通过共享 Keychain 的持久引用读取。
-- RustSec 工作流分别检查根目录和 `scripts/profile-policy` 的 `Cargo.lock`，并启用 `--deny warnings`。结果取决于扫描时的公告库，不能排除未披露问题或应用逻辑缺陷。
+- RustSec 工作流检查内核、`fuzz` 和三个 WASM 工程（`profile-policy`、`response-filter`、`traffic-panel`）的 `Cargo.lock`，并启用 `--deny warnings`。结果取决于扫描时的公告库，不能排除未披露问题或应用逻辑缺陷。
 - [WASM 与 WebDAV](Profile-Workflows.zh-CN.md) 的信任边界不同。配置转换模块能读取节点凭据和完整规则。仅为受控代码提供 `apply_trusted` 的宿主导入。WebDAV 备份包含明文配置，覆盖时须使用同一资源的强 ETag。
 
 ## DNS 信任边界

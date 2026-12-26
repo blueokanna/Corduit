@@ -40,6 +40,7 @@ mod tun;
 pub use sniffer::{SniffProtocol, SniffProtocols, SnifferSettings};
 pub mod validator;
 mod wire;
+pub use crate::tun_config::FakeIpFilterMode;
 pub use tun::TunSettings;
 
 pub(super) use import::provider_candidates;
@@ -803,14 +804,6 @@ impl_config_enum!(DnsMode {
     Normal => "normal" | "redir-host" | "redir_host" | "redir",
     FakeIp => "fake-ip" | "fakeip" | "fake_ip",
 });
-
-/// Whether matching DNS names bypass or opt into synthetic answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FakeIpFilterMode {
-    #[default]
-    Blacklist,
-    Whitelist,
-}
 
 impl_config_enum!(FakeIpFilterMode {
     Blacklist => "blacklist",
