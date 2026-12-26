@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `8.8.8.8`, `8.8.8.8:53`, `8.8.8.8@53` | UDP |
 //! | `udp://8.8.8.8`, `tcp://8.8.8.8:53` | UDP / TCP |
+//! | `system://physical` | UDP to the current physical network's DNS servers |
 //! | `tls://dns.google`, `tls://8.8.8.8:853#dns.google` | DoT |
 //! | `https://dns.google/dns-query` | DoH |
 //! | `h3://dns.google/dns-query` | DoH3 |
@@ -27,6 +28,8 @@ use recurse_x::upstream::{Endpoint, Proto};
 /// The transport an upstream string names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UpstreamProtocol {
+    /// Host-supplied physical DNS addresses, expanded when building a resolver.
+    Physical,
     /// Plain DNS over UDP.
     Udp,
     /// Plain DNS over TCP (length-prefixed).
@@ -47,6 +50,7 @@ impl UpstreamProtocol {
     /// The scheme as it is written in a profile.
     pub fn scheme(self) -> &'static str {
         match self {
+            Self::Physical => "system",
             UpstreamProtocol::Udp => "udp",
             UpstreamProtocol::Tcp => "tcp",
             UpstreamProtocol::Tls => "tls",
@@ -60,7 +64,7 @@ impl UpstreamProtocol {
     /// The port used when the string names none.
     pub fn default_port(self) -> u16 {
         match self {
-            UpstreamProtocol::Udp | UpstreamProtocol::Tcp => 53,
+            Self::Physical | Self::Udp | Self::Tcp => 53,
             UpstreamProtocol::Tls | UpstreamProtocol::Quic => 853,
             UpstreamProtocol::Https | UpstreamProtocol::Http3 | UpstreamProtocol::Masque => 443,
         }
@@ -69,7 +73,7 @@ impl UpstreamProtocol {
     /// Whether the transport is encrypted, and therefore needs an identity to
     /// verify the peer against.
     pub fn is_encrypted(self) -> bool {
-        !matches!(self, UpstreamProtocol::Udp | UpstreamProtocol::Tcp)
+        !matches!(self, Self::Physical | Self::Udp | Self::Tcp)
     }
 
     /// Whether the scheme carries a URI path.
@@ -108,6 +112,8 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    pub const PHYSICAL: &'static str = "system://physical";
+
     /// Parse one upstream string.
     ///
     /// The address is *not* required to be an IP literal here — resolving that
@@ -115,6 +121,15 @@ impl Upstream {
     /// address from. Use [`Upstream::needs_bootstrap`] to find out.
     pub fn parse(s: &str) -> recurse_x::Result<Self> {
         let s = s.trim();
+        if s == Self::PHYSICAL {
+            return Ok(Self {
+                protocol: UpstreamProtocol::Physical,
+                host: String::new(),
+                port: 53,
+                path: None,
+                tls_name: None,
+            });
+        }
         if s.is_empty() {
             return Err(Error::config("empty upstream string"));
         }
@@ -165,6 +180,9 @@ impl Upstream {
 
     pub(super) fn forwarder(&self, address: IpAddr) -> recurse_x::Result<Forwarder> {
         let proto = match self.protocol {
+            UpstreamProtocol::Physical => {
+                return Err(Error::config("expected a physical DNS snapshot"));
+            }
             UpstreamProtocol::Udp => Proto::Udp,
             UpstreamProtocol::Tcp => Proto::Tcp,
             UpstreamProtocol::Tls => Proto::Tls,
@@ -268,7 +286,7 @@ impl Upstream {
     /// `default-nameserver` exists to break it, and the system resolver is the
     /// documented last resort when the profile names none.
     pub fn needs_bootstrap(&self) -> bool {
-        !self.is_literal()
+        self.protocol != UpstreamProtocol::Physical && !self.is_literal()
     }
 
     /// Render the string RecurseX's config parser accepts, with the host
@@ -277,6 +295,9 @@ impl Upstream {
     /// Supply the bootstrap result for a hostname or `None` to retain the
     /// configured host. The resulting string may contain credentials.
     pub fn render(&self, address: Option<IpAddr>) -> String {
+        if self.protocol == UpstreamProtocol::Physical {
+            return Self::PHYSICAL.to_owned();
+        }
         match address {
             Some(ip) => self.render_host(&bracket(ip)),
             None => self.render_host(&bracket_or_host(&self.host)),
@@ -339,7 +360,7 @@ impl fmt::Debug for Upstream {
 impl fmt::Display for Upstream {
     /// Full configuration text. DoH paths may carry credentials.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.render_host(&bracket_or_host(&self.host)))
+        f.write_str(&self.render(None))
     }
 }
 

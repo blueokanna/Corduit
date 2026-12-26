@@ -7,7 +7,7 @@ use crate::common::stream::BoxStream;
 use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{ReplyAddress, TargetAddr, UdpReplySink};
-use crate::engine::routing::Network;
+use crate::engine::routing::{DatagramProtocols, Network};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -23,7 +23,7 @@ const QUEUE: usize = 32;
 const MAX_TARGETS: usize = 64;
 
 struct Datagram {
-    id: u16,
+    sequence: u64,
     channel: Weak<()>,
     sink: Weak<UdpReplySink>,
     target: TargetAddr,
@@ -37,6 +37,7 @@ struct Reply {
 }
 
 struct Channel {
+    sequence: u64,
     lifetime: Arc<()>,
     sink: Arc<UdpReplySink>,
 }
@@ -44,6 +45,7 @@ struct Channel {
 impl Channel {
     fn new(
         id: u16,
+        sequence: u64,
         framing: wire::Framing,
         tracked: &TrackedConnection,
         tx: mpsc::SyncSender<Reply>,
@@ -79,7 +81,11 @@ impl Channel {
                 }
             },
         );
-        Self { lifetime, sink }
+        Self {
+            sequence,
+            lifetime,
+            sink,
+        }
     }
 }
 
@@ -107,6 +113,7 @@ pub(super) fn relay(
     } = binding;
     let mut decoder = framing.decoder(target);
     let mut channels = HashMap::new();
+    let mut sequence = 0_u64;
     let wake = Arc::new(Wake::new()?);
     let mut client = Client {
         stream,
@@ -144,8 +151,12 @@ pub(super) fn relay(
         };
         client.active = Instant::now();
         let channel = channels.entry(id).or_insert_with(|| {
+            // Reopening a wire ID after END must not inherit a pending
+            // ClientHello or the previous channel's destination.
+            sequence = sequence.wrapping_add(1);
             Channel::new(
                 id,
+                sequence,
                 framing,
                 &client.tracked,
                 tx.clone(),
@@ -153,7 +164,7 @@ pub(super) fn relay(
             )
         });
         let packet = Datagram {
-            id,
+            sequence: channel.sequence,
             channel: Arc::downgrade(&channel.lifetime),
             sink: Arc::downgrade(&channel.sink),
             target,
@@ -173,9 +184,10 @@ fn submit(
     fixed: Option<String>,
 ) {
     let cancel = tracked.cancellation_token();
-    let mut targets = HashMap::<(u16, TargetAddr), (Weak<()>, Instant)>::new();
+    let mut targets = HashMap::<(u64, TargetAddr), (Weak<()>, Instant)>::new();
+    let mut protocols = DatagramProtocols::new();
     for Datagram {
-        id,
+        sequence,
         channel,
         sink,
         target,
@@ -191,10 +203,11 @@ fn submit(
         let Some(sink) = sink.upgrade() else {
             continue;
         };
+        let mut protocol = Default::default();
         let tag = match &fixed {
-            Some(tag) => tag.clone(),
-            None => {
-                let key = (id, target.clone());
+            Some(tag) if !session.router.inspects_datagrams() => tag.clone(),
+            _ => {
+                let key = (sequence, target.clone());
                 if targets.len() >= MAX_TARGETS && !targets.contains_key(&key) {
                     targets.retain(|_, (owner, active)| {
                         owner.strong_count() != 0 && active.elapsed() < IDLE
@@ -203,9 +216,18 @@ fn submit(
                         continue;
                     }
                 }
+                protocol = protocols.inspect(&session.router, &key, &target, &payload, false);
                 targets.insert(key, (channel.clone(), Instant::now()));
+                if protocol.deferred() {
+                    continue;
+                }
                 session
-                    .route_for_delivery(&target, Network::Udp, sink.needs_ip_reply(&target))
+                    .route_for_delivery(
+                        &target,
+                        Network::Udp,
+                        sink.needs_ip_reply(&target),
+                        &protocol,
+                    )
                     .outbound
             }
         };
@@ -213,9 +235,10 @@ fn submit(
             && proxy.supports_udp()
             && !cancel.is_cancelled()
             && channel.strong_count() != 0
-            && proxy.udp_submit(&target, &payload, &sink).is_ok()
         {
-            tracked.add_upload(payload.len() as u64);
+            let _ = protocol.submit(proxy.as_ref(), &target, &payload, &sink, |len| {
+                tracked.add_upload(len as u64)
+            });
         }
     }
 }

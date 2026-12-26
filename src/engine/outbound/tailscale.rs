@@ -70,7 +70,7 @@ pub struct TailscaleOutbound {
 }
 
 enum Mode {
-    Static(WireguardOutbound),
+    Static(Box<WireguardOutbound>),
     Control(Arc<ControlOutbound>),
 }
 
@@ -85,7 +85,7 @@ impl TailscaleOutbound {
             TailscaleOptions::Static(adapted) => {
                 let inner = WireguardOutbound::new(adapted)?;
                 let server = inner.server_addr();
-                (Mode::Static(inner), server)
+                (Mode::Static(Box::new(inner)), server)
             }
             TailscaleOptions::Control(options) => {
                 let control = ControlOutbound::new(config.tag.clone(), *options)?;

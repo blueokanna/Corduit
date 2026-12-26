@@ -88,8 +88,7 @@ impl SnellOptions {
         }
 
         let version = config.options.get("version").map_or(Ok(4), |value| {
-            value
-                .as_u64()
+            crate::common::json_map::exact_u64(value)
                 .ok_or_else(|| Error::config("Snell version must be an integer"))
         })?;
         if !(3..=6).contains(&version) {

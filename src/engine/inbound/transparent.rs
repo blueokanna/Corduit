@@ -191,6 +191,10 @@ fn serve_connection(
         .ok_or_else(|| Error::config(format!("Outbound '{outbound_tag}' not found")))?;
 
     tracing::info!("Transparent TCP {peer} -> {original} via {outbound_tag}");
+    if decision.reject_drop && outbound.is_reject() {
+        super::forward::silent_drop(&stream, &slot);
+        return Ok(());
+    }
     let tracker = outbound_manager.connection_tracker();
     let tracked = tracker.track(TrackedConnection::new_with_ip(
         inbound_tag.to_string(),

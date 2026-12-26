@@ -52,6 +52,10 @@ fn replacement_cycles_stop_tcp_probes_and_endpoint_queries() {
         pool.registry.write().insert("next".into(), pool.clone());
         assert_eq!(pool.server_addr(), None);
         assert!(!pool.supports_http_probe());
+        assert!(
+            pool.dial_selected_tcp(&CancellationToken::new(), &target())
+                .is_err()
+        );
         let (_client, inbound) = pair();
         for error in [
             pool.test_http_latency("http://test.invalid/", Duration::from_secs(1))
@@ -170,6 +174,33 @@ fn register(
 }
 fn refused(_: &CancellationToken) -> Result<BoxStream> {
     Err(io::Error::from(io::ErrorKind::ConnectionRefused).into())
+}
+
+#[test]
+fn engine_tunnel_dial_follows_nested_group_selections_without_bypass() {
+    let parent = group(r#""type":"selector""#, r#""A","auto""#);
+    let child = group(r#""type":"url-test""#, r#""B","C""#);
+    let calls = Default::default();
+    register(&parent, &calls, "A", refused);
+    register(&child, &calls, "B", refused);
+    register(&child, &calls, "C", refused);
+    child.record_success("C", Some(Duration::from_millis(10)));
+    parent
+        .registry
+        .write()
+        .insert("auto".into(), Arc::new(child));
+    for selected in ["auto", "A"] {
+        parent
+            .selections
+            .write()
+            .insert("pool".into(), selected.into());
+        assert!(
+            parent
+                .dial_selected_tcp(&CancellationToken::new(), &target())
+                .is_err()
+        );
+    }
+    assert_eq!(*calls.lock(), ["C", "A"]);
 }
 
 #[test]

@@ -40,6 +40,7 @@
 //! TLS handshake *inside* the tunnel. The inner TLS connector checks the
 //! target certificate independently of the proxy's TLS settings.
 
+use crate::common::shared_socket::SharedTcpStream;
 use crate::common::stream::{BoxStream, PrefixedStream};
 use crate::engine::config::OutboundConfig;
 use crate::engine::error::{Error, Result};
@@ -66,6 +67,7 @@ struct HttpTls {
 
 /// HTTP outbound proxy (HTTP `CONNECT` tunnel), plain or TLS-wrapped.
 pub struct HttpOutbound {
+    uot: Option<super::uot::Client>,
     config: OutboundConfig,
     server: String,
     port: u16,
@@ -78,6 +80,7 @@ impl HttpOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
         use crate::engine::config::proxy_options::{HttpOptions, HttpTlsOptions};
         let HttpOptions {
+            uot,
             server,
             port,
             username,
@@ -114,6 +117,7 @@ impl HttpOutbound {
         };
 
         Ok(Self {
+            uot: uot.map(super::uot::Client::new),
             config,
             server,
             port,
@@ -129,16 +133,17 @@ impl HttpOutbound {
     }
 
     /// Wrap a dialled socket in the proxy hop's TLS layer.
-    pub(super) fn wrap_tls(&self, stream: TcpStream) -> Result<BoxStream> {
+    fn wrap_tls(&self, stream: SharedTcpStream) -> Result<BoxStream> {
         let Some(tls) = &self.tls else {
             return Ok(Box::new(stream) as BoxStream);
         };
         let transport = if tls.advanced.is_empty() {
             tls.connector
-                .connect(stream, &tls.sni)
+                .connect_shared(stream.socket(), &tls.sni, &[])
+                .map(|(io, _)| io)
                 .map_err(crate::engine::tls::handshake_error)
         } else {
-            crate::engine::tls::connect_advanced_tls(
+            crate::engine::tls::connect_advanced_tls_shared(
                 stream,
                 &tls.sni,
                 &tls.alpn,
@@ -179,6 +184,7 @@ impl HttpOutbound {
 
         stream
             .write_all(request.as_bytes())
+            .and_then(|()| stream.flush())
             .map_err(|e| Error::network_io("Failed to send CONNECT request", e))?;
 
         read_head(stream, deadline, |status, _| {
@@ -192,24 +198,39 @@ impl HttpOutbound {
         })
     }
 
+    pub(super) fn uot_version(&self) -> Option<crate::engine::config::proxy_options::UotVersion> {
+        self.uot.as_ref().and_then(super::uot::Client::version)
+    }
+
+    fn udp_client(&self) -> Result<&super::uot::Client> {
+        self.uot
+            .as_ref()
+            .ok_or_else(|| Error::protocol("HTTP CONNECT UDP-over-TCP is disabled"))
+    }
+
+    fn open_uot(&self, magic: &TargetAddr, end: Instant) -> Result<BoxStream> {
+        self.open_tunnel(magic, crate::common::stream::handshake::left(end)?)
+    }
+
     /// Establish a tunnel and return a stream positioned at the first
     /// tunnelled byte.
     fn open_tunnel(&self, target: &TargetAddr, timeout: Duration) -> Result<BoxStream> {
-        self.open_with_cancel(target, timeout, None)
+        self.open_with_cancel(target, timeout, &crate::common::CancellationToken::new())
     }
 
     fn open_with_cancel(
         &self,
         target: &TargetAddr,
         timeout: Duration,
-        cancel: Option<&crate::common::CancellationToken>,
+        cancel: &crate::common::CancellationToken,
     ) -> Result<BoxStream> {
-        use crate::common::stream::handshake::{cancel_handshake, left};
+        use crate::common::stream::handshake::{interrupt_owned, left};
+        super::tcp::check_cancelled(cancel)?;
         let deadline = Instant::now() + timeout;
         let tcp = self.connect_proxy(left(deadline)?)?;
-        let _guard = cancel
-            .map(|token| cancel_handshake(&tcp, token))
-            .transpose()?;
+        let guard = interrupt_owned(tcp, deadline, cancel)?;
+        super::tcp::check_cancelled(cancel)?;
+        let tcp = guard.socket.as_ref().clone();
         tcp.set_read_timeout(Some(left(deadline)?))?;
         tcp.set_write_timeout(Some(left(deadline)?))?;
 
@@ -220,7 +241,10 @@ impl HttpOutbound {
             target
         );
 
-        let stream = super::tcp::SocketHandshake::handshake_socket(self, tcp, target, deadline)?;
+        let stream = super::tcp::SocketHandshake::handshake_socket(self, tcp, target, deadline);
+        super::tcp::check_cancelled(cancel)?;
+        left(deadline)?;
+        let stream = stream?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
         tracing::debug!("HTTP proxy: tunnel established to {target}");
@@ -253,7 +277,7 @@ impl HttpOutbound {
 impl super::tcp::SocketHandshake for HttpOutbound {
     fn handshake_socket(
         &self,
-        socket: TcpStream,
+        socket: SharedTcpStream,
         target: &TargetAddr,
         end: Instant,
     ) -> Result<BoxStream> {
@@ -325,18 +349,44 @@ impl OutboundProxy for HttpOutbound {
     }
 
     fn connect(&self) -> Result<()> {
-        // Dial the hop, and when TLS is configured complete the handshake.
-        // That is the part of the path this outbound owns; whether the proxy
-        // can reach a *destination* is what `test_http_latency` measures.
-        let tcp = self.connect_proxy(HANDSHAKE_TIMEOUT)?;
-        let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-        let _ = tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
-        let _stream = self.wrap_tls(tcp)?;
+        use crate::common::stream::handshake::{interrupt_owned, left};
+        let end = Instant::now() + HANDSHAKE_TIMEOUT;
+        let tcp = self.connect_proxy(left(end)?)?;
+        if self.tls.is_some() {
+            let guard = interrupt_owned(tcp, end, &crate::common::CancellationToken::new())?;
+            guard.socket.set_read_timeout(Some(left(end)?))?;
+            guard.socket.set_write_timeout(Some(left(end)?))?;
+            self.wrap_tls(guard.socket.as_ref().clone())?;
+            left(end)?;
+        }
         Ok(())
     }
 
     fn disconnect(&self) -> Result<()> {
+        if let Some(uot) = &self.uot {
+            uot.disconnect();
+        }
         Ok(())
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.uot.is_some()
+    }
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
+    }
+    fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+        self.udp_client()?
+            .exchange(target, data, |magic, end| self.open_uot(magic, end))
+    }
+    fn udp_submit(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &std::sync::Arc<super::UdpReplySink>,
+    ) -> Result<()> {
+        self.udp_client()?
+            .submit(target, data, sink, |magic, end| self.open_uot(magic, end))
     }
 
     fn tag(&self) -> &str {
@@ -367,7 +417,7 @@ impl super::TcpDialer for HttpOutbound {
         target: &TargetAddr,
     ) -> Result<BoxStream> {
         super::tcp::check_cancelled(cancel)?;
-        self.open_with_cancel(target, HANDSHAKE_TIMEOUT, Some(cancel))
+        self.open_with_cancel(target, HANDSHAKE_TIMEOUT, cancel)
     }
 }
 
@@ -782,6 +832,96 @@ mod tests {
             )
             .unwrap();
         assert!(elapsed < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cancellation_interrupts_plain_connect_and_the_proxy_tls_handshake() {
+        use crate::common::CancellationToken;
+        use crate::engine::outbound::{TcpDialer, test_peer};
+        for tls in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy = HttpOutbound::new(local(
+                listener.local_addr().unwrap().port(),
+                &[("tls", tls.into())],
+            ))
+            .unwrap();
+            let cancel = CancellationToken::new();
+            let token = cancel.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = proxy.dial_tcp(&token, &TargetAddr::Domain("target.test".into(), 443));
+                tx.send(result.err().unwrap().to_string()).unwrap();
+            });
+            let mut peer = test_peer::accept(&listener, Duration::from_secs(5));
+            let expected: &[u8] = if tls {
+                b"\x16\x03"
+            } else {
+                b"CONNECT target.test:443 HTTP/1.1\r\nHost: target.test:443\r\nProxy-Connection: keep-alive\r\n\r\n"
+            };
+            let mut wire = vec![0; expected.len()];
+            peer.read_exact(&mut wire).unwrap();
+            assert_eq!(wire, expected);
+            cancel.cancel();
+            let error = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(error.contains("cancelled"), "tls={tls}: {error}");
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn https_handshake_cancellation_expires_before_the_established_tunnel() {
+        use crate::common::CancellationToken;
+        use crate::engine::outbound::{TcpDialer, test_peer, test_tls};
+        use courierust::courierust_io::{BufReader, Write as CourierWrite};
+        for complete in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut proxy = HttpOutbound::new(local(
+                listener.local_addr().unwrap().port(),
+                &[("tls", true.into()), ("sni", string("localhost"))],
+            ))
+            .unwrap();
+            proxy
+                .tls
+                .as_mut()
+                .unwrap()
+                .connector
+                .trust_fixture(test_tls::CERT);
+            let cancel = CancellationToken::new();
+            let token = cancel.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = proxy.dial_tcp(&token, &TargetAddr::Domain("target.test".into(), 443));
+                assert!(tx.send(result).is_ok());
+            });
+            let socket = test_peer::accept(&listener, Duration::from_secs(5));
+            let acceptor = test_tls::acceptor(b"http/1.1");
+            let mut tls = acceptor.accept(&socket, &socket).unwrap();
+            let mut reader = BufReader::new(&mut tls, 4096);
+            assert_eq!(
+                reader.read_until(b'\n', 1024).unwrap(),
+                b"CONNECT target.test:443 HTTP/1.1\r\n"
+            );
+            while reader.read_until(b'\n', 1024).unwrap() != b"\r\n" {}
+            if complete {
+                tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                tls.flush().unwrap();
+                let mut tunnel = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+                assert_eq!(cancel.pending_hooks(), 0);
+                cancel.cancel();
+                tunnel
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                tls.write_all(b"pong").unwrap();
+                tls.flush().unwrap();
+                let mut reply = [0; 4];
+                tunnel.read_exact(&mut reply).unwrap();
+                assert_eq!(&reply, b"pong");
+            } else {
+                cancel.cancel();
+                assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_err());
+            }
+            worker.join().unwrap();
+        }
     }
 
     #[test]

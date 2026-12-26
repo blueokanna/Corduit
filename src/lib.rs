@@ -39,6 +39,8 @@
 //! | `ikev2-core` | no | no_std IKEv2/ESP codecs and cryptographic helpers |
 //! | `sstp-core` | no | no_std SSTP framing, control messages and PPP codecs |
 //! | `mieru-core` | no | no_std Mieru v3 TCP key derivation and low-entropy framing |
+//! | `naive-core` | no | no_std NaiveProxy padding negotiation and incremental framing |
+//! | `sudoku-core` | no | no_std Sudoku puzzle tables, fixed-buffer classic and packed codecs |
 //! | `wireguard-core` | no | no_std WireGuard Noise handshake and authenticated transport |
 //! | `tailscale-core` | no | no_std Tailscale key, Disco, netmap and ts2021 Noise primitives |
 //! | `easytier-core` | no | no_std EasyTier framing, protobuf messages and packet crypto |
@@ -126,6 +128,8 @@ pub mod netstack;
 mod platform;
 #[cfg(feature = "std")]
 mod rule_index;
+#[cfg(feature = "std")]
+mod signal;
 #[cfg(feature = "std")]
 mod tun_config;
 

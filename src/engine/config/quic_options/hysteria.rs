@@ -93,7 +93,7 @@ impl HysteriaConfig {
                 .get(key)
                 .or_else(|| options.get(alias))
                 .map(|v| {
-                    v.as_u64()
+                    crate::common::json_map::exact_u64(v)
                         .filter(|n| (1..=u64::from(u32::MAX)).contains(n))
                         .ok_or_else(|| {
                             Error::config("Hysteria requires positive integer rates in Mbps")

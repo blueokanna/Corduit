@@ -1,7 +1,7 @@
 //! NaiveProxy outbound.
 //!
-//! One TCP stream per HTTP/2 CONNECT over verified TLS. The only ALPN offer
-//! is `h2`. Optional Basic credentials are sent after the TLS handshake.
+//! One tunnel per HTTP/2 or HTTP/3 CONNECT over verified TLS. Optional Basic
+//! credentials are sent after the TLS handshake.
 //! RFC 9113 §8.3.1 limits the request pseudo-headers to `:method` and `:authority`.
 //!
 //! As in `NaiveProxyDelegate::ParsePaddingHeaders`, the explicit padding type
@@ -10,11 +10,21 @@
 //! account for the entire DATA payload. MASQUE shares this HTTP/2 transport
 //! and uses its own Capsule framing.
 
+#[cfg(feature = "quic")]
+mod http3;
+mod input;
 #[cfg(test)]
 mod interop;
-mod padding;
+use crate::protocol::naive as padding;
 
-use crate::common::stream::handshake::left;
+impl From<padding::FramingError> for std::io::Error {
+    fn from(error: padding::FramingError) -> Self {
+        protocol_error(error.to_string())
+    }
+}
+
+use crate::common::shared_socket::SharedTcpStream;
+use crate::common::stream::handshake::{interrupt_owned, left};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
@@ -31,7 +41,6 @@ use tracing::debug;
 use crate::common::socket::connect_host;
 use crate::common::stream::{BoxStream, SyncStream, is_benign_shutdown_error};
 use crate::engine::config::{OutboundConfig, proxy_options::NaiveOptions};
-use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::engine::tls::{ClientConfig, TlsConnector};
@@ -70,6 +79,11 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 // The tunnel
 // ---------------------------------------------------------------------------
 
+enum Data<'a> {
+    Buffered(std::ops::Range<usize>),
+    Decoded(&'a [u8]),
+}
+
 /// A single-stream HTTP/2 `CONNECT` tunnel.
 ///
 /// This is deliberately *not* the engine's h2 session codec: that one treats a
@@ -96,7 +110,10 @@ pub(super) struct H2Tunnel {
     decoder: Option<Decoder>,
     stream_id: u32,
     /// Socket bytes that are not yet a whole frame.
-    incoming: bytes::BytesMut,
+    incoming: input::Input,
+    /// Unconsumed bytes of a validated DATA frame, still in `incoming`.
+    /// A writer must drain this range before it can refill the input buffer.
+    pending: std::ops::Range<usize>,
     /// Reused by the serialized HTTP/2 writer.
     outgoing: BytesMut,
     /// Decoded `DATA` the caller has not taken yet.
@@ -119,7 +136,8 @@ pub(super) struct H2Tunnel {
     require_capsules: bool,
     header_ends_stream: bool,
     local_closed: bool,
-    write_failed: bool,
+    /// A partial transport write or a framing violation ends both directions.
+    failed: bool,
     handshake_end: Option<Instant>,
     read_timeout: std::cell::Cell<Option<Duration>>,
     write_timeout: std::cell::Cell<Option<Duration>>,
@@ -137,7 +155,8 @@ impl H2Tunnel {
             io,
             decoder: Some(Decoder::new(4096, MAX_HEADER_BYTES)),
             stream_id: 1,
-            incoming: bytes::BytesMut::new(),
+            incoming: input::Input::default(),
+            pending: 0..0,
             outgoing: BytesMut::new(),
             ready: Vec::new(),
             ready_pos: 0,
@@ -152,7 +171,7 @@ impl H2Tunnel {
             require_capsules: false,
             header_ends_stream: false,
             local_closed: false,
-            write_failed: false,
+            failed: false,
             handshake_end: None,
             read_timeout: std::cell::Cell::new(None),
             write_timeout: std::cell::Cell::new(None),
@@ -351,22 +370,29 @@ impl H2Tunnel {
         self.write_frames()
     }
 
+    fn fail(&mut self) {
+        if !self.failed {
+            self.failed = true;
+            let _ = self.io.shutdown(Shutdown::Both);
+        }
+    }
+
     fn write_frames(&mut self) -> std::io::Result<()> {
-        if self.write_failed {
+        if self.failed {
             return Err(std::io::Error::from(ErrorKind::BrokenPipe));
         }
+        // write_all may have emitted part of a frame before returning.
         self.io
             .write_all(self.outgoing.as_slice())
-            .inspect_err(|_| {
-                // write_all may have emitted part of a frame before returning.
-                self.write_failed = true;
-                let _ = self.io.shutdown(Shutdown::Both);
-            })
+            .inspect_err(|_| self.fail())
     }
 
     /// Preserve incomplete frames across relay poll intervals. A stream of
     /// control frames cannot reset the deadline or starve the writer.
-    fn next_frame(&mut self, end: Option<Instant>) -> std::io::Result<Frame> {
+    fn next_packet(
+        &mut self,
+        end: Option<Instant>,
+    ) -> std::io::Result<(frame::FrameHeader, std::ops::Range<usize>)> {
         loop {
             let left = end
                 .map(|deadline| {
@@ -382,52 +408,83 @@ impl H2Tunnel {
                         })
                 })
                 .transpose()?;
-            if self.incoming.len() >= frame::FRAME_HEADER_LEN {
-                let mut header = [0u8; frame::FRAME_HEADER_LEN];
-                header.copy_from_slice(&self.incoming[..frame::FRAME_HEADER_LEN]);
-                let header = frame::decode_header(&header);
-                if header.len as usize > MAX_FRAME_SIZE {
-                    return Err(protocol_error(format!(
-                        "a {}-byte frame is past the {MAX_FRAME_SIZE}-byte limit this client \
-                         advertised",
-                        header.len
-                    )));
-                }
-                let total = frame::FRAME_HEADER_LEN + header.len as usize;
-                if self.incoming.len() < total {
-                    // A partial frame stays buffered: the next read resumes it.
-                } else {
-                    let packet = self.incoming.split_to(total);
-                    return Frame::parse(
-                        header,
-                        &packet[frame::FRAME_HEADER_LEN..],
-                        MAX_FRAME_SIZE as u32,
-                    )
-                    .map_err(|e| protocol_error(format!("malformed frame: {e}")));
-                }
+            if let Some(packet) = self.incoming.packet()? {
+                return Ok(packet);
             }
             self.io.set_read_timeout(left)?;
-            let mut chunk = [0u8; 16 * 1024];
-            match self.io.read(&mut chunk) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "HTTP/2 transport closed without END_STREAM",
-                    ));
-                }
-                Ok(n) => self.incoming.extend_from_slice(&chunk[..n]),
-                Err(e) if is_would_block(&e) => return Err(e),
-                Err(e) => return Err(e),
-            }
+            self.incoming.refill(&mut self.io)?;
         }
     }
 
-    /// Read and act on frames until one arrives that the caller can use.
+    fn parse_frame(header: frame::FrameHeader, payload: &[u8]) -> std::io::Result<Frame> {
+        Frame::parse(header, payload, MAX_FRAME_SIZE as u32)
+            .map_err(|e| protocol_error(format!("malformed frame: {e}")))
+    }
+
+    fn next_frame(&mut self, end: Option<Instant>) -> std::io::Result<Frame> {
+        let (header, packet) = self.next_packet(end)?;
+        Self::parse_frame(header, self.incoming.payload(packet))
+    }
+
+    /// Control processing, including a writer waiting for more window credit.
     fn pump(&mut self, end: Option<Instant>) -> std::io::Result<()> {
-        // Return to the caller after each frame. A server may be waiting for
-        // our first DATA immediately after returning the CONNECT verdict.
-        let frame = self.next_frame(end)?;
-        self.handle(frame)
+        // Preserve a short read's suffix before the writer advances the input.
+        if !self.pending.is_empty() {
+            debug_assert!(self.ready.is_empty());
+            let data = self.incoming.payload(std::mem::take(&mut self.pending));
+            self.uncredited += self.padding.receive(data, &mut self.ready, false)? as u32;
+            if !self.peer_closed && self.uncredited >= CREDIT_THRESHOLD {
+                self.credit()?;
+            }
+        }
+        self.pump_into(end, &mut []).map(drop)
+    }
+
+    fn pump_into(&mut self, end: Option<Instant>, dst: &mut [u8]) -> std::io::Result<usize> {
+        self.read_packet(end, dst).inspect_err(|error| {
+            // A malformed frame may already have advanced the input cursor.
+            // Do not allow a retry to accept data after the protocol error.
+            if error.kind() == ErrorKind::InvalidData
+                || error.kind() == ErrorKind::UnexpectedEof && !self.peer_closed
+            {
+                self.fail();
+            }
+        })
+    }
+
+    fn read_packet(&mut self, end: Option<Instant>, dst: &mut [u8]) -> std::io::Result<usize> {
+        debug_assert!(self.pending.is_empty());
+        let (header, packet) = self.next_packet(end)?;
+        if header.kind == frame::kind::DATA {
+            let wire_len = packet.len();
+            let packet = self.incoming.data_range(packet, header.flags)?;
+            let padding = wire_len - packet.len();
+            let fin = header.flags & frame::flag::END_STREAM != 0;
+            if !packet.is_empty() && !dst.is_empty() && self.ready.is_empty() {
+                self.validate_data(header.stream_id, wire_len)?;
+                if fin {
+                    // Validate the entire suffix even for a one-byte user read.
+                    self.padding
+                        .validate_fin(self.incoming.payload(packet.clone()))?;
+                }
+                self.uncredited += padding as u32;
+                self.peer_closed = fin;
+                self.pending = packet;
+                return self.read_pending(dst);
+            }
+            self.handle_data(header.stream_id, Data::Buffered(packet), fin, padding)?;
+        } else {
+            self.handle(Self::parse_frame(header, self.incoming.payload(packet))?)?;
+        }
+        Ok(0)
+    }
+
+    fn read_pending(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        let data = self.incoming.payload(self.pending.clone());
+        let (consumed, written) = self.padding.receive_into(data, dst);
+        self.pending.start += consumed;
+        self.uncredited += (consumed - written) as u32;
+        self.consumed(written)
     }
 
     /// Dispatch one frame.
@@ -545,43 +602,23 @@ impl H2Tunnel {
                 data,
                 end_stream,
                 padding,
-            } => {
-                if stream_id != self.stream_id {
-                    // This client opens one stream; DATA elsewhere is a
-                    // connection error rather than something to discard.
-                    return Err(protocol_error("DATA on a stream this client never opened"));
-                }
-                if !self.accepted() || self.peer_closed {
-                    return Err(protocol_error("DATA before a successful CONNECT"));
-                }
-                let buffered = self.ready.len() - self.ready_pos;
-                if buffered + self.uncredited as usize + data.len() + padding > MAX_READY_BYTES {
-                    return Err(protocol_error("DATA in flight past the window granted"));
-                }
-                if self.ready_pos > 0 && self.ready.len() + data.len() > MAX_READY_BYTES {
-                    self.ready.copy_within(self.ready_pos.., 0);
-                    self.ready.truncate(buffered);
-                    self.ready_pos = 0;
-                }
-                let overhead = self.padding.receive(&data, &mut self.ready, end_stream)?;
-                // Padding never reaches the caller, so its credit goes back
-                // immediately; the payload's credit goes back in `read`, as
-                // the caller consumes it.
-                self.uncredited += (padding + overhead) as u32;
-                if self.uncredited >= CREDIT_THRESHOLD {
-                    self.credit()?;
-                }
-                if end_stream {
-                    self.peer_closed = true;
-                }
-                Ok(())
-            }
+            } => self.handle_data(stream_id, Data::Decoded(&data), end_stream, padding),
             Frame::RstStream {
                 stream_id,
                 error_code,
             } => {
                 if stream_id != self.stream_id {
                     return Err(protocol_error("RST_STREAM on an idle stream"));
+                }
+                // RFC 9113 §8.1 permits stopping the upload after a complete
+                // response. Preserve unread DATA and the clean read EOF.
+                if self.peer_closed
+                    && self.accepted()
+                    && self.reset.is_none()
+                    && error_code == ErrorCode::NoError
+                {
+                    self.local_closed = true;
+                    return Ok(());
                 }
                 self.reset = Some(error_code);
                 self.peer_closed = true;
@@ -692,7 +729,7 @@ impl H2Tunnel {
             ));
         }
         if !self.require_capsules && self.accepted() {
-            self.padding = padding::Padding::negotiate(padding, legacy_padding)?;
+            self.padding = negotiated_padding(padding, legacy_padding)?;
         }
         self.peer_closed = self.header_ends_stream;
         Ok(())
@@ -721,6 +758,66 @@ impl H2Tunnel {
         Ok(())
     }
 
+    fn validate_data(&self, stream_id: u32, wire_len: usize) -> std::io::Result<()> {
+        if self.header_block.is_some() {
+            return Err(protocol_error("interleaved HTTP/2 header block"));
+        }
+        if stream_id != self.stream_id || stream_id == 0 {
+            return Err(protocol_error("DATA on a stream this client never opened"));
+        }
+        if !self.accepted() || self.peer_closed {
+            return Err(protocol_error("DATA before a successful CONNECT"));
+        }
+        let buffered = self.ready.len() - self.ready_pos + self.pending.len();
+        if buffered + self.uncredited as usize + wire_len > MAX_READY_BYTES {
+            return Err(protocol_error("DATA in flight past the window granted"));
+        }
+        Ok(())
+    }
+
+    fn handle_data(
+        &mut self,
+        stream_id: u32,
+        data: Data<'_>,
+        end_stream: bool,
+        padding: usize,
+    ) -> std::io::Result<()> {
+        let data = match data {
+            Data::Buffered(range) => self.incoming.payload(range),
+            Data::Decoded(bytes) => bytes,
+        };
+        self.validate_data(stream_id, data.len() + padding)?;
+        if self.ready_pos > 0 && self.ready.len() + data.len() > MAX_READY_BYTES {
+            let buffered = self.ready.len() - self.ready_pos;
+            self.ready.copy_within(self.ready_pos.., 0);
+            self.ready.truncate(buffered);
+            self.ready_pos = 0;
+        }
+        let overhead = self.padding.receive(data, &mut self.ready, end_stream)?;
+        // Credit padding on arrival and payload as the caller consumes it.
+        self.uncredited += (padding + overhead) as u32;
+        self.peer_closed = end_stream;
+        if !end_stream && self.uncredited >= CREDIT_THRESHOLD {
+            self.credit()?;
+        }
+        Ok(())
+    }
+
+    fn consumed(&mut self, size: usize) -> std::io::Result<usize> {
+        // One stream per connection. No new DATA can arrive after its FIN.
+        self.uncredited += size as u32;
+        if !self.peer_closed
+            && self.uncredited >= CREDIT_THRESHOLD
+            && let Err(error) = self.credit()
+            && !self.failed
+        {
+            return Err(error);
+        }
+        // A failed write is latched. Report it on the next I/O after returning
+        // the bytes already copied into this read's destination.
+        Ok(size)
+    }
+
     /// Maximum wire payload allowed by both windows and the peer's frame size.
     fn room(&self) -> usize {
         let window = self.stream_window.min(self.conn_window).max(0) as usize;
@@ -740,7 +837,7 @@ impl H2Tunnel {
             deadline = deadline.min(blocked);
         }
         loop {
-            if self.local_closed || self.write_failed || self.reset.is_some() {
+            if self.local_closed || self.failed || self.reset.is_some() {
                 return Err(std::io::Error::new(
                     ErrorKind::BrokenPipe,
                     "HTTP/2 stream is no longer writable",
@@ -779,7 +876,7 @@ impl H2Tunnel {
             // and observe cancellation even when the peer gives us no credit.
             let poll = (Instant::now() + crate::common::stream::RELAY_READ_POLL).min(deadline);
             match self.pump(Some(poll)) {
-                Ok(()) if self.room() > 0 => continue,
+                Ok(()) if self.room() > 0 || self.local_closed => continue,
                 Ok(()) => {}
                 Err(e) if is_would_block(&e) => {}
                 Err(e) => return Err(e),
@@ -805,12 +902,29 @@ fn is_would_block(error: &std::io::Error) -> bool {
 // Outbound
 // ---------------------------------------------------------------------------
 
+fn negotiated_padding(reply: Option<&str>, legacy: bool) -> std::io::Result<padding::Padding> {
+    let mut lengths = [0; padding::RECORDS];
+    if reply.map_or(legacy, |v| v.trim() == "1") {
+        getrandom::fill(&mut lengths)
+            .map_err(|_| std::io::Error::other("NaiveProxy padding unavailable"))?;
+    }
+    Ok(padding::Padding::negotiate(reply, legacy, lengths)?)
+}
+
+enum Transport {
+    H2(TlsConnector),
+    #[cfg(feature = "quic")]
+    H3(http3::Endpoint),
+}
+
 pub struct NaiveOutbound {
     tag: String,
     server: String,
     port: u16,
     authorization: Option<HeaderValue>,
-    tls: TlsConnector,
+    pins: Vec<[u8; 32]>,
+    headers: HeaderList,
+    transport: Transport,
     uot: Option<super::uot::Client>,
 }
 
@@ -831,10 +945,13 @@ impl NaiveOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
         crate::engine::config::validate_node_options(&config, &config.tag)?;
         let NaiveOptions {
+            quic,
             server,
             port,
             sni,
             credentials,
+            pins,
+            mut headers,
             uot,
         } = NaiveOptions::parse(&config)?;
         let uot = uot.map(super::uot::Client::new);
@@ -850,25 +967,56 @@ impl NaiveOutbound {
                 )
             }
         };
-        let tls = TlsConnector::new(ClientConfig {
-            server_name: sni.map(str::to_owned),
-            alpn: vec!["h2".into()],
-            skip_cert_verify: false,
-            enable_sni: true,
-        })
-        .map_err(|e| Error::Tls {
-            message: format!("NaiveProxy TLS connector: {e}"),
-            source: None,
-        })?;
+        if !headers
+            .iter()
+            .any(|field| field.name.as_str() == "user-agent")
+        {
+            headers.push(HeaderField::new(
+                HeaderName::from_static("user-agent"),
+                HeaderValue::from_static(USER_AGENT),
+            ));
+        }
+        let transport = if quic {
+            #[cfg(feature = "quic")]
+            {
+                Transport::H3(http3::Endpoint::new(sni.unwrap_or(server)))
+            }
+            #[cfg(not(feature = "quic"))]
+            return Err(Error::config("NaiveProxy HTTP/3 requires feature quic"));
+        } else {
+            Transport::H2(
+                TlsConnector::new(ClientConfig {
+                    server_name: sni.map(str::to_owned),
+                    alpn: vec!["h2".into()],
+                    skip_cert_verify: false,
+                    enable_sni: true,
+                })
+                .map_err(|e| Error::Tls {
+                    message: format!("NaiveProxy TLS connector: {e}"),
+                    source: None,
+                })?,
+            )
+        };
 
         Ok(Self {
             server: server.to_owned(),
             tag: config.tag,
             port,
             authorization,
-            tls,
+            pins,
+            headers,
+            transport,
             uot,
         })
+    }
+
+    #[cfg(test)]
+    fn trust_fixture(&mut self, root: &'static [u8]) {
+        match &mut self.transport {
+            Transport::H2(tls) => tls.trust_fixture(root),
+            #[cfg(feature = "quic")]
+            Transport::H3(endpoint) => endpoint.fixture_root = Some(root),
+        }
     }
 
     /// The proxy's host and port, for introspection and tests.
@@ -887,10 +1035,18 @@ impl NaiveOutbound {
     }
 
     /// Wrap a dialled socket in the hop's TLS layer, offering `h2`.
-    fn wrap_tls(&self, stream: TcpStream) -> Result<BoxStream> {
-        let transport = self
-            .tls
-            .connect(stream, &self.server)
+    fn wrap_tls(&self, stream: SharedTcpStream) -> Result<BoxStream> {
+        let tls = match &self.transport {
+            Transport::H2(tls) => tls,
+            #[cfg(feature = "quic")]
+            Transport::H3(_) => {
+                return Err(Error::config(
+                    "NaiveProxy HTTP/3 requires a QUIC connection",
+                ));
+            }
+        };
+        let (transport, _) = tls
+            .connect_checked(stream.socket(), &self.server, &[], &self.pins)
             .map_err(crate::engine::tls::handshake_error)?;
         if transport.negotiated_protocol().as_deref() != Some(b"h2") {
             return Err(Error::protocol("NaiveProxy requires negotiated h2 ALPN"));
@@ -899,14 +1055,16 @@ impl NaiveOutbound {
     }
 
     /// Open the transport and put the `CONNECT` on the wire.
-    fn open_tunnel(&self, target: &TargetAddr, timeout: Duration) -> Result<H2Tunnel> {
-        let deadline = Instant::now() + timeout;
-        let tcp = self.dial_tcp(timeout)?;
-        self.establish(tcp, target, deadline)
+    fn open_tunnel(&self, target: &TargetAddr, timeout: Duration) -> Result<BoxStream> {
+        self.open_until(target, Instant::now() + timeout)
     }
 
-    fn open_uot(&self, magic: &TargetAddr, end: Instant) -> Result<BoxStream> {
-        self.tunnel_over(self.dial_tcp(left(end)?)?, magic, end)
+    fn open_until(&self, target: &TargetAddr, end: Instant) -> Result<BoxStream> {
+        match &self.transport {
+            Transport::H2(_) => self.open_h2(target, end, &crate::common::CancellationToken::new()),
+            #[cfg(feature = "quic")]
+            Transport::H3(endpoint) => endpoint.open(self, target, end, None),
+        }
     }
 
     fn udp_client(&self) -> Result<&super::uot::Client> {
@@ -915,28 +1073,27 @@ impl NaiveOutbound {
             .ok_or_else(|| Error::config("NaiveProxy UDP requires udp-over-tcp"))
     }
 
-    pub(super) fn tunnel_over(
+    fn open_h2(
         &self,
-        tcp: TcpStream,
         target: &TargetAddr,
         deadline: Instant,
+        cancel: &crate::common::CancellationToken,
     ) -> Result<BoxStream> {
-        Ok(Box::new(self.establish(tcp, target, deadline)?))
+        let guard = interrupt_owned(self.dial_tcp(left(deadline)?)?, deadline, cancel)?;
+        super::tcp::check_cancelled(cancel)?;
+        let tunnel = self.establish(guard.socket.as_ref().clone(), target, deadline);
+        super::tcp::check_cancelled(cancel)?;
+        left(deadline)?;
+        Ok(Box::new(tunnel?))
     }
 
     fn establish(
         &self,
-        tcp: TcpStream,
+        tcp: SharedTcpStream,
         target: &TargetAddr,
         deadline: Instant,
     ) -> Result<H2Tunnel> {
-        let remaining = || {
-            deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| Error::network("NaiveProxy connection timed out"))
-        };
-        let timeout = remaining()?;
+        let timeout = left(deadline)?;
         tcp.set_read_timeout(Some(timeout))
             .map_err(|e| Error::network(format!("set read timeout: {e}")))?;
         tcp.set_write_timeout(Some(timeout))
@@ -944,7 +1101,16 @@ impl NaiveOutbound {
 
         let transport = self.wrap_tls(tcp)?;
         let authority = super::http::http_authority(target)?;
-        let mut fields: HeaderList = Vec::with_capacity(6);
+        H2Tunnel::connect(
+            transport,
+            &authority,
+            &self.connect_fields(&authority)?,
+            deadline,
+        )
+    }
+
+    fn connect_fields(&self, authority: &str) -> Result<HeaderList> {
+        let mut fields: HeaderList = Vec::with_capacity(5 + self.headers.len());
         // Pseudo-headers first. For `CONNECT` exactly these two: RFC 9113 §8.3.1
         // makes `:scheme` and `:path` a stream error on a `CONNECT`, and the
         // codec enforces that on the way out. A pseudo-name goes through
@@ -962,10 +1128,7 @@ impl NaiveOutbound {
                 ))
             })?,
         ));
-        fields.push(HeaderField::new(
-            HeaderName::from_static("user-agent"),
-            HeaderValue::from_bytes(USER_AGENT.as_bytes()).expect("static user agent"),
-        ));
+        fields.extend_from_slice(&self.headers);
         if let Some(authorization) = &self.authorization {
             fields.push(HeaderField::new_never_indexed(
                 HeaderName::from_static("proxy-authorization"),
@@ -989,7 +1152,7 @@ impl NaiveOutbound {
             HeaderValue::from_static("1, 0"),
         ));
 
-        H2Tunnel::connect(transport, &authority, &fields, deadline)
+        Ok(fields)
     }
 }
 
@@ -1003,8 +1166,15 @@ impl Read for H2Tunnel {
             .get()
             .and_then(|d| Instant::now().checked_add(d));
         loop {
-            if self.write_failed {
+            if self.failed {
                 return Err(std::io::Error::from(ErrorKind::BrokenPipe));
+            }
+            if !self.pending.is_empty() {
+                let n = self.read_pending(buf)?;
+                if n != 0 {
+                    return Ok(n);
+                }
+                continue;
             }
             if self.ready_pos < self.ready.len() {
                 let take = (self.ready.len() - self.ready_pos).min(buf.len());
@@ -1014,20 +1184,7 @@ impl Read for H2Tunnel {
                     self.ready.clear();
                     self.ready_pos = 0;
                 }
-                // Credit follows consumption, not arrival: that is what makes
-                // a stalled caller apply backpressure to the peer instead of
-                // letting `ready` grow.
-                self.uncredited = self.uncredited.saturating_add(take as u32);
-                if self.uncredited >= CREDIT_THRESHOLD {
-                    // Return the bytes already copied even if the peer closes
-                    // during WINDOW_UPDATE. Report the failure on the next I/O.
-                    if let Err(error) = self.credit()
-                        && !self.write_failed
-                    {
-                        return Err(error);
-                    }
-                }
-                return Ok(take);
+                return self.consumed(take);
             }
             self.ready.clear();
             self.ready_pos = 0;
@@ -1040,7 +1197,10 @@ impl Read for H2Tunnel {
             // Read and act on frames until one of them carries body bytes.
             // A frame that carries none (a settings exchange, a ping) leaves
             // the loop to poll again.
-            self.pump(end)?;
+            let n = self.pump_into(end, buf)?;
+            if n != 0 {
+                return Ok(n);
+            }
         }
     }
 }
@@ -1054,6 +1214,9 @@ impl Write for H2Tunnel {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if self.failed {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
         self.io.flush()
     }
 }
@@ -1065,6 +1228,9 @@ impl SyncStream for H2Tunnel {
     }
 
     fn finish_write(&mut self) -> std::io::Result<()> {
+        if self.failed {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
         if !self.local_closed && self.reset.is_none() {
             self.padding.finish_write()?;
             self.local_closed = true;
@@ -1110,29 +1276,63 @@ impl SyncStream for H2Tunnel {
 impl super::tcp::SocketHandshake for NaiveOutbound {
     fn handshake_socket(
         &self,
-        socket: TcpStream,
+        socket: SharedTcpStream,
         target: &TargetAddr,
         end: Instant,
     ) -> Result<BoxStream> {
-        self.tunnel_over(socket, target, end)
+        Ok(Box::new(self.establish(socket, target, end)?))
+    }
+}
+
+impl super::RelayEntry for NaiveOutbound {
+    fn dial_entry(
+        &self,
+        cancel: &crate::common::CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        super::tcp::check_cancelled(cancel)?;
+        match &self.transport {
+            #[cfg(feature = "quic")]
+            Transport::H3(endpoint) => endpoint.open(self, target, end, Some(cancel)),
+            Transport::H2(_) => self.open_h2(target, end, cancel),
+        }
     }
 }
 
 impl OutboundProxy for NaiveOutbound {
+    fn tcp_dialer(&self) -> Option<&dyn super::TcpDialer> {
+        Some(self)
+    }
+
     fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        #[cfg(feature = "quic")]
+        if matches!(self.transport, Transport::H3(_)) {
+            return Some(super::TcpHop::Entry(self));
+        }
         Some(super::TcpHop::Naive(self))
     }
 
     fn connect(&self) -> Result<()> {
+        #[cfg(feature = "quic")]
+        if let Transport::H3(endpoint) = &self.transport {
+            return endpoint
+                .connect(self, Instant::now() + HANDSHAKE_TIMEOUT, None)
+                .map(drop);
+        }
         // The hop's TLS handshake is what this probe can establish: whether the
         // credentials are accepted only shows up on a `CONNECT`, which needs a
         // destination.
-        let tcp = self.dial_tcp(HANDSHAKE_TIMEOUT)?;
-        tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))
-            .map_err(|e| Error::network(format!("set read timeout: {e}")))?;
-        tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))
-            .map_err(|e| Error::network(format!("set write timeout: {e}")))?;
-        self.wrap_tls(tcp)?;
+        let end = Instant::now() + HANDSHAKE_TIMEOUT;
+        let guard = interrupt_owned(
+            self.dial_tcp(left(end)?)?,
+            end,
+            &crate::common::CancellationToken::new(),
+        )?;
+        guard.socket.set_read_timeout(Some(left(end)?))?;
+        guard.socket.set_write_timeout(Some(left(end)?))?;
+        self.wrap_tls(guard.socket.as_ref().clone())?;
+        left(end)?;
         Ok(())
     }
 
@@ -1161,12 +1361,12 @@ impl OutboundProxy for NaiveOutbound {
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
         self.udp_client()?
-            .exchange(target, data, |magic, end| self.open_uot(magic, end))
+            .exchange(target, data, |magic, end| self.open_until(magic, end))
     }
 
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
         self.udp_client()?
-            .submit(target, data, sink, |magic, end| self.open_uot(magic, end))
+            .submit(target, data, sink, |magic, end| self.open_until(magic, end))
     }
 
     fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
@@ -1174,25 +1374,7 @@ impl OutboundProxy for NaiveOutbound {
             crate::common::http_probe::HttpProbe::new(test_url, timeout.min(HANDSHAKE_TIMEOUT))?;
         let target = TargetAddr::from(&probe);
         let stream = self.open_tunnel(&target, probe.remaining()?)?;
-        probe.finish_stream(probe.bound_stream(Box::new(stream)))
-    }
-
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
-    }
-
-    fn relay_tcp_with_connection(
-        &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<Arc<TrackedConnection>>,
-    ) -> Result<()> {
-        let stream = self.open_tunnel(&target, HANDSHAKE_TIMEOUT)?;
-        debug!(
-            "NaiveProxy: tunnelling to {target} via {}:{}",
-            self.server, self.port
-        );
-        relay_streams!(inbound, stream, connection)
+        probe.finish_stream(probe.bound_stream(stream))
     }
 }
 
@@ -1203,6 +1385,9 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    pub(super) const EC_PIN: &str = "pK3VvQ9VQrKyQDqf/93GtV166XsYtcRbkNk9WYkyFRw=";
+    pub(super) const OTHER_PIN: &str = "WuWokEW3B1lEZcAZHeo62RD8SBCz889rKtq66+TfE58=";
+
     /// What the test server saw in the `CONNECT` request.
     #[derive(Debug)]
     struct SeenRequest {
@@ -1212,6 +1397,7 @@ mod tests {
         has_padding: bool,
         padding_request: Option<String>,
         user_agent: Option<String>,
+        extra: Option<String>,
         has_path_or_scheme: bool,
     }
 
@@ -1290,6 +1476,7 @@ mod tests {
                 has_padding: false,
                 padding_request: None,
                 user_agent: None,
+                extra: None,
                 has_path_or_scheme: false,
             };
             let mut stream_id: Option<u32> = None;
@@ -1330,7 +1517,8 @@ mod tests {
                                 "proxy-authorization" => seen.authorization = Some(value),
                                 "padding" => seen.has_padding = !value.is_empty(),
                                 "padding-type-request" => seen.padding_request = Some(value),
-                                "user-agent" => seen.user_agent = Some(value),
+                                "user-agent" => assert!(seen.user_agent.replace(value).is_none()),
+                                "x-extra" => assert!(seen.extra.replace(value).is_none()),
                                 _ => {}
                             }
                         }
@@ -1432,7 +1620,7 @@ mod tests {
         (addr, rx)
     }
 
-    fn config(addr: std::net::SocketAddr) -> OutboundConfig {
+    pub(super) fn config(addr: std::net::SocketAddr) -> OutboundConfig {
         let mut options = std::collections::HashMap::new();
         options.insert(
             "username".to_string(),
@@ -1454,27 +1642,155 @@ mod tests {
 
     fn trusted(addr: std::net::SocketAddr) -> NaiveOutbound {
         let mut outbound = NaiveOutbound::new(config(addr)).unwrap();
-        outbound.tls.trust_fixture(super::super::test_tls::CERT);
+        outbound.trust_fixture(super::super::test_tls::CERT);
         outbound
+    }
+
+    #[test]
+    fn cancelling_tls_and_pending_connect_interrupts_the_registered_socket() {
+        use crate::common::CancellationToken;
+        use crate::engine::outbound::{RelayEntry, test_peer, test_tls};
+        for wait_for_h2 in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let outbound = trusted(listener.local_addr().unwrap());
+            let token = CancellationToken::new();
+            let signal = token.clone();
+            let (tx, rx) = mpsc::channel();
+            let client = thread::spawn(move || {
+                let result = outbound.dial_entry(
+                    &token,
+                    &TargetAddr::Domain("example.test".into(), 443),
+                    Instant::now() + Duration::from_secs(10),
+                );
+                tx.send(result.err().unwrap().to_string()).unwrap();
+            });
+            let mut socket = test_peer::accept(&listener, Duration::from_secs(5));
+            // Keep the peer open until the dialer returns so EOF cannot mask
+            // a missing interrupt. In the second case TLS is already verified.
+            let mut session = None;
+            if wait_for_h2 {
+                let acceptor = test_tls::acceptor(b"h2");
+                let mut tls = acceptor.accept(&socket, &socket).unwrap();
+                let mut reader = courierust::courierust_io::BufReader::new(&mut tls, 4096);
+                assert_eq!(
+                    reader.read_exact(frame::CLIENT_PREFACE.len()).unwrap(),
+                    frame::CLIENT_PREFACE
+                );
+                for expected in [4, 1] {
+                    let mut bytes = [0; 9];
+                    reader.read_exact_into(&mut bytes).unwrap();
+                    assert_eq!(bytes[3], expected);
+                    reader
+                        .read_exact(frame::decode_header(&bytes).len as usize)
+                        .unwrap();
+                }
+                session = Some(tls);
+            } else {
+                socket.read_exact(&mut [0; 1]).unwrap();
+            }
+            signal.cancel();
+            let error = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(error.contains("cancelled"), "h2={wait_for_h2}: {error}");
+            drop(session);
+            client.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn naive_share_link_sends_reviewed_headers_on_verified_connect() {
+        let (addr, seen) = spawn_server("200");
+        let link = format!(
+            "naive+https://u:p@{addr}?sni=localhost&certificate-public-key-sha256={EC_PIN}&extra-headers=X-Extra%3A%20token%2Bvalue%0D%0AUser-Agent%3A%20Agent%2F1#edge"
+        );
+        let mut profile = crate::engine::Config::import_portable_text(&link).unwrap();
+        let mut outbound = NaiveOutbound::new(profile.config.outbounds.remove(0)).unwrap();
+        assert!(!format!("{outbound:?}").contains("token"));
+        outbound.trust_fixture(super::super::test_tls::CERT);
+        let mut tunnel = outbound
+            .open_tunnel(
+                &TargetAddr::Domain("example.org".into(), 443),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let request = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(request.authority.as_deref(), Some("example.org:443"));
+        assert_eq!(request.authorization.as_deref(), Some("Basic dTpw"));
+        assert_eq!(request.padding_request.as_deref(), Some("1, 0"));
+        assert_eq!(request.extra.as_deref(), Some("token+value"));
+        assert_eq!(request.user_agent.as_deref(), Some("Agent/1"));
+        tunnel.finish_write().unwrap();
+        assert_eq!(tunnel.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn naive_headers_cannot_override_transport_or_authentication() {
+        let parse = |headers: &str| {
+            crate::engine::Config::import_yaml(&format!(
+                "proxies: [{{name: edge, type: naive, server: example.org, port: 443, extra_headers: {{{headers}}}}}]"
+            ))
+        };
+        assert!(parse("X-Request: 'test'").is_ok());
+        for invalid in [
+            "Padding: 'wrong'",
+            "padding-type-request: '1'",
+            "Content-Length: '50'",
+            "Transfer-Encoding: 'chunked'",
+            "TE: 'trailers'",
+            "Proxy-Authorization: 'bad'",
+            "Host: 'other'",
+            "':authority': 'other'",
+            "X: a, x: b",
+            "X: 1",
+            "X: \"a\\nb\"",
+            "'x a': b",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        assert!(parse(&format!("X: '{}'", "a".repeat(8192))).is_err());
     }
 
     #[test]
     #[ignore = "set CORDUIT_SING_BOX to a sing-box binary with the Naive inbound"]
     fn reference_server_naive_h2() {
-        const WAIT: Duration = Duration::from_secs(10);
-        let dir = tempfile::tempdir().unwrap();
-        super::super::test_tls::write_fixture(dir.path());
+        reference_naive(false);
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    #[ignore = "set CORDUIT_SING_BOX to a sing-box binary with the Naive HTTP/3 inbound"]
+    fn reference_server_naive_h3() {
+        reference_naive(true);
+    }
+
+    pub(super) fn reference_peer(
+        dir: &std::path::Path,
+        quic: bool,
+    ) -> (super::super::test_peer::Peer, TcpListener, SocketAddr) {
+        super::super::test_tls::write_fixture(dir);
         let echo = TcpListener::bind("127.0.0.1:0").unwrap();
         echo.set_nonblocking(true).unwrap();
         let port = echo.local_addr().unwrap().port();
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let (addr, network) = if quic {
+            (
+                std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap(),
+                "udp",
+            )
+        } else {
+            (
+                TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap(),
+                "tcp",
+            )
+        };
         let settings = format!(
             r#"{{
           "log":{{"level":"info","output":"peer.log"}},
-          "inbounds":[{{"type":"naive","listen":"127.0.0.1","listen_port":{},"network":"tcp",
+          "inbounds":[{{"type":"naive","listen":"127.0.0.1","listen_port":{},"network":"{network}",
             "users":[{{"username":"u","password":"p"}}],
             "tls":{{"enabled":true,"certificate_path":"cert.pem","key_path":"key.pem"}}}}],
           "outbounds":[{{"type":"direct","tag":"echo"}}],
@@ -1483,41 +1799,110 @@ mod tests {
         }}"#,
             addr.port()
         );
-        let _peer = super::super::test_peer::launch(dir.path(), settings);
+        (super::super::test_peer::launch(dir, settings), echo, addr)
+    }
+
+    pub(super) fn reference_client(
+        addr: SocketAddr,
+        quic: bool,
+        trust: bool,
+        pin: &str,
+    ) -> NaiveOutbound {
+        let scheme = if quic { "quic" } else { "https" };
+        let link = format!(
+            "naive+{scheme}://u:p@{addr}?sni=localhost&certificate-public-key-sha256={pin}#loopback"
+        );
+        let node = crate::engine::Config::import_portable_text(&link)
+            .unwrap()
+            .config
+            .outbounds
+            .remove(0);
+        let mut proxy = NaiveOutbound::new(node).unwrap();
+        if trust {
+            proxy.trust_fixture(super::super::test_tls::CERT);
+        }
+        proxy
+    }
+
+    fn reference_naive(quic: bool) {
+        const WAIT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let (_peer, echo, addr) = reference_peer(dir.path(), quic);
+        let _diagnostics = super::super::test_peer::Diagnostics(dir.path());
+        let port = echo.local_addr().unwrap().port();
         let target = TargetAddr::Ip(([192, 0, 2, 7], port).into());
-        let untrusted = NaiveOutbound::new(config(addr)).unwrap();
+        let pinned_client = |trust, pin: &str| reference_client(addr, quic, trust, pin);
+        let client = |trust| pinned_client(trust, EC_PIN);
+        let untrusted = client(false);
         assert!(matches!(
             untrusted.open_tunnel(&target, WAIT),
             Err(Error::Tls { .. })
         ));
-        let mut wrong = trusted(addr);
+        let mismatched = pinned_client(true, OTHER_PIN);
+        let error = mismatched.open_tunnel(&target, WAIT).err().unwrap();
+        assert!(
+            matches!(error, Error::Tls { .. }) && error.to_string().contains("public key mismatch"),
+            "{error}"
+        );
+        assert_eq!(echo.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        let mut wrong = client(true);
         wrong.authorization = Some(HeaderValue::from_static("Basic dTpiYWQ="));
         let error = wrong.open_tunnel(&target, WAIT).err().unwrap().to_string();
         assert!(error.contains("refused with status 407"), "{error}");
         assert_eq!(echo.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
-        let mut tunnel = trusted(addr).open_tunnel(&target, WAIT).unwrap();
+        let mut shared = client(true);
+        // Accept a staged key rotation when only the second key matches.
+        shared.pins.insert(0, mismatched.pins[0]);
+        let mut tunnel = shared.open_tunnel(&target, WAIT).unwrap();
         tunnel.set_read_timeout(Some(WAIT)).unwrap();
         tunnel.set_write_timeout(Some(WAIT)).unwrap();
         tunnel.write_all(b"start").unwrap();
-        let deadline = Instant::now() + WAIT;
-        let mut socket = loop {
-            match echo.accept() {
-                Ok((socket, _)) => break socket,
-                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                other => panic!("missing loopback connection: {other:?}"),
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket.set_read_timeout(Some(WAIT)).unwrap();
-        socket.set_write_timeout(Some(WAIT)).unwrap();
+        let accept = move || super::super::test_peer::accept(&echo, WAIT);
+        let mut socket = accept();
         let mut start = [0; 5];
         socket.read_exact(&mut start).unwrap();
         assert_eq!(&start, b"start");
+        // Reuse the same outbound after the initial exchange (including any
+        // TLS tickets), then open two connections concurrently. Each must
+        // authenticate the peer and carry only its own response.
+        thread::scope(|scope| {
+            let roundtrip = |id: u8| {
+                let mut stream = shared.open_tunnel(&target, WAIT).unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                stream.write_all(&[id]).unwrap();
+                let mut reply = [0];
+                stream.read_exact(&mut reply).unwrap();
+                assert_eq!(reply, [id + 1]);
+            };
+            let first = scope.spawn(move || roundtrip(1));
+            let second = scope.spawn(move || roundtrip(2));
+            let mut seen = [false; 2];
+            for _ in 0..2 {
+                let mut stream = accept();
+                let mut request = [0];
+                stream.read_exact(&mut request).unwrap();
+                seen[usize::from(request[0] - 1)] = true;
+                stream.write_all(&[request[0] + 1]).unwrap();
+            }
+            first.join().unwrap();
+            second.join().unwrap();
+            assert_eq!(seen, [true, true]);
+        });
+        // An idle poll must leave the established tunnel usable. Socket timeouts
+        // can surface as WouldBlock on Unix, while QUIC reports TimedOut.
+        tunnel
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let idle = tunnel.read(&mut [0]).unwrap_err();
+        if quic {
+            assert_eq!(idle.kind(), ErrorKind::TimedOut);
+        } else {
+            assert!(is_would_block(&idle), "{idle}");
+        }
+        tunnel.set_read_timeout(Some(WAIT)).unwrap();
         // Alternating deliveries force separate peer writes on both sides of
-        // the eighth record. The last two span multiple HTTP/2 windows.
+        // the eighth record. Large writes cross multiple DATA frames.
         for n in [1, 2, 3, 4, 17, 1024, 8192, 11, 256, 131072, 131073] {
             let data: Vec<_> = (0..n).map(|i| (i ^ n) as u8).collect();
             let mut received = vec![0; n];
@@ -1530,12 +1915,88 @@ mod tests {
             assert_eq!(received, data);
         }
         tunnel.finish_write().unwrap();
+        {
+            use crate::common::CancellationToken;
+            use crate::engine::outbound::{ProxyRegistry, Socks4Outbound, chain};
+            tunnel.finish_write().unwrap();
+            assert_eq!(
+                tunnel.write(b"late").unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+            let exit = Socks4Outbound::new(OutboundConfig {
+                tag: "exit".into(),
+                outbound_type: crate::engine::config::OutboundType::Socks4,
+                server: Some("192.0.2.7".into()),
+                port: Some(port),
+                options: Default::default(),
+            })
+            .unwrap();
+            let registry = ProxyRegistry::default();
+            registry
+                .write()
+                .insert("entry".into(), Arc::new(client(true)));
+            registry.write().insert("exit".into(), Arc::new(exit));
+            let worker = thread::spawn(move || {
+                let mut socket = accept();
+                let mut hello = [0; b"\x04\x01\x01\xbb\0\0\0\x01\0target.invalid\0".len()];
+                socket.read_exact(&mut hello).unwrap();
+                assert_eq!(&hello, b"\x04\x01\x01\xbb\0\0\0\x01\0target.invalid\0");
+                socket.write_all(b"\0\x5a\0\0\0\0\0\0welcome").unwrap();
+                socket
+            });
+            let cancel = CancellationToken::new();
+            let mut relay = chain::open_cancellable(
+                &registry,
+                &["entry".into(), "exit".into()],
+                &TargetAddr::Domain("target.invalid".into(), 443),
+                WAIT,
+                Some(cancel.clone()),
+            )
+            .unwrap();
+            let mut exit_peer = worker.join().unwrap();
+            relay.set_read_timeout(Some(WAIT)).unwrap();
+            let mut greeting = [0; 7];
+            relay.read_exact(&mut greeting).unwrap();
+            assert_eq!(&greeting, b"welcome");
+            relay.write_all(b"through").unwrap();
+            let mut through = [0; 7];
+            exit_peer.read_exact(&mut through).unwrap();
+            assert_eq!(&through, b"through");
+            if quic {
+                let blocked = thread::spawn(move || relay.read(&mut [0]));
+                let start = Instant::now();
+                cancel.cancel();
+                assert!(!matches!(blocked.join().unwrap(), Ok(1..)));
+                assert!(start.elapsed() < Duration::from_secs(2));
+            } else {
+                assert_eq!(cancel.pending_hooks(), 0);
+                relay.finish_write().unwrap();
+            }
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            socket.write_all(b"tail").unwrap();
+            let mut tail = [0; 4];
+            tunnel.read_exact(&mut tail).unwrap();
+            assert_eq!(&tail, b"tail");
+        }
     }
 
     #[test]
     fn untrusted_peer_receives_no_http_request() {
+        check_no_http(false, EC_PIN, "localhost");
+        check_no_http(true, OTHER_PIN, "localhost");
+        check_no_http(true, EC_PIN, "another.test");
+    }
+
+    fn check_no_http(trust: bool, pin: &str, name: &str) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let outbound = NaiveOutbound::new(config(listener.local_addr().unwrap())).unwrap();
+        let mut node = config(listener.local_addr().unwrap());
+        node.options
+            .insert("certificate-public-key-sha256".into(), pin.into());
+        node.options.insert("sni".into(), name.into());
+        let mut outbound = NaiveOutbound::new(node).unwrap();
+        if trust {
+            outbound.trust_fixture(super::super::test_tls::CERT);
+        }
         let peer = thread::spawn(move || {
             let socket = listener.accept().unwrap().0;
             socket
@@ -1645,7 +2106,7 @@ mod tests {
             cfg.options
                 .insert("udp-over-tcp-version".into(), version.into());
             let mut outbound = NaiveOutbound::new(cfg).unwrap();
-            outbound.tls.trust_fixture(super::super::test_tls::CERT);
+            outbound.trust_fixture(super::super::test_tls::CERT);
             assert!(outbound.supports_udp());
             assert_eq!(
                 outbound.relay_udp_packet(&target, b"ping").unwrap(),
@@ -1792,9 +2253,13 @@ mod tests {
 
     #[test]
     fn verified_h2_entry_connects_to_a_socks4a_exit_and_requires_alpn() {
+        use crate::common::CancellationToken;
         use crate::engine::outbound::{ProxyRegistry, Socks4Outbound, chain, test_tls};
         use courierust::courierust_io::{BufReader, Write as CourierWrite};
-        for h2 in [false, true] {
+        for (h2, stall_exit) in [(false, false), (true, false), (true, true)] {
+            let token = CancellationToken::new();
+            let signal = token.clone();
+            let (finished, wait) = mpsc::channel();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let entry = trusted(listener.local_addr().unwrap());
             let exit = Socks4Outbound::new(OutboundConfig {
@@ -1875,6 +2340,13 @@ mod tests {
                     data.as_slice(),
                     b"\x04\x01\x01\xbb\0\0\0\x01id\0target.invalid\0"
                 );
+                if stall_exit {
+                    // The first hop is established. Keep TLS open while the
+                    // second handshake is waiting for its SOCKS4a verdict.
+                    signal.cancel();
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    return;
+                }
                 let mut reply = BytesMut::new();
                 Frame::Data {
                     stream_id: 1,
@@ -1886,13 +2358,17 @@ mod tests {
                 tls.write_all(reply.as_slice()).unwrap();
                 tls.flush().unwrap();
             });
-            let result = chain::open(
+            let result = chain::open_cancellable(
                 &registry,
                 &["naive".into(), "exit".into()],
                 &TargetAddr::Domain("target.invalid".into(), 443),
                 Duration::from_secs(5),
+                Some(token),
             );
-            if h2 {
+            if stall_exit {
+                finished.send(()).unwrap();
+                assert!(result.is_err());
+            } else if h2 {
                 let mut tunnel = result.unwrap();
                 tunnel
                     .set_read_timeout(Some(Duration::from_secs(3)))
@@ -2234,6 +2710,132 @@ mod tests {
     }
 
     #[test]
+    fn padded_data_decodes_directly_and_credits_both_framing_layers() {
+        let (client, _peer) = socket_pair();
+        let mut tunnel = H2Tunnel::bare(Box::new(client));
+        tunnel.status = Some(200);
+        tunnel.padding = negotiated_padding(Some("1"), false).unwrap();
+        let mut dst = [0xf1; 64];
+        let mut total = 0;
+        // Each Naive record spans two HTTP/2 DATA frames. The pad length
+        // includes neither the length byte nor the inner record padding.
+        for i in 0..padding::RECORDS as u8 {
+            for (payload, expected) in [
+                (&[2, 0, 2, 0, 0][..], &[][..]),
+                (&[1, 2, i, i + 1, 0, 0, 0][..], &[i, i + 1][..]),
+            ] {
+                let header = [
+                    0,
+                    0,
+                    payload.len() as u8,
+                    0,
+                    frame::flag::PADDED,
+                    0,
+                    0,
+                    0,
+                    1,
+                ];
+                tunnel.incoming.extend_from_slice(&header);
+                tunnel.incoming.extend_from_slice(payload);
+                total += payload.len();
+                dst.fill(0xf1);
+                let n = tunnel.pump_into(None, &mut dst).unwrap();
+                assert_eq!(&dst[..n], expected);
+                assert!(dst[n..].iter().all(|&b| b == 0xf1));
+                assert_eq!(tunnel.uncredited as usize, total);
+                assert_eq!(tunnel.ready.capacity(), 0);
+            }
+        }
+        tunnel
+            .incoming
+            .extend_from_slice(b"\x00\x00\x05\x00\x09\x00\x00\x00\x01\x00tail");
+        assert_eq!(tunnel.read(&mut dst).unwrap(), 4);
+        assert_eq!(&dst[..4], b"tail");
+        assert_eq!(tunnel.uncredited as usize, total + 5);
+        assert_eq!(tunnel.read(&mut dst).unwrap(), 0);
+        assert_eq!(tunnel.ready.capacity(), 0);
+    }
+
+    #[test]
+    fn final_padded_frame_is_checked_before_the_first_short_read() {
+        // The last DATA frame completes one record and carries two more.
+        // Split the header, body and padding across every frame boundary.
+        let wire = b"\x00\x03\x02abc..\x00\x00\x01.\x00\x02\x00yz";
+        for split in 0..=wire.len() {
+            let (client, _peer) = socket_pair();
+            let mut tunnel = H2Tunnel::bare(Box::new(client));
+            tunnel.status = Some(200);
+            tunnel.padding = negotiated_padding(None, true).unwrap();
+            for (payload, flags) in [(&wire[..split], 8), (&wire[split..], 9)] {
+                tunnel.incoming.extend_from_slice(&[
+                    0,
+                    0,
+                    payload.len() as u8 + 2,
+                    0,
+                    flags,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                ]);
+                tunnel.incoming.extend_from_slice(payload);
+                tunnel.incoming.extend_from_slice(&[0]);
+            }
+            for &expected in b"abcyz" {
+                let mut dst = [0];
+                assert_eq!(tunnel.read(&mut dst).unwrap(), 1);
+                assert_eq!(dst[0], expected);
+                assert_eq!(tunnel.ready.capacity(), 0);
+            }
+            assert_eq!(tunnel.read(&mut [0]).unwrap(), 0);
+            assert_eq!(tunnel.uncredited as usize, wire.len() + 4);
+            assert_eq!(tunnel.ready.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn invalid_padding_or_truncated_final_data_never_reaches_the_reader() {
+        for (payload, framed, owed) in [
+            (&[][..], false, 0),
+            (&[2, 1][..], false, 0),
+            (&[0, 0, 2, 1, b'a', b'b'][..], true, 0),
+            (&[0, 0, 2, 0, b'a', b'b', 0][..], true, 0),
+            (&[2, b'a', 0, 0][..], false, 65532),
+        ] {
+            let (client, _peer) = socket_pair();
+            let mut tunnel = H2Tunnel::bare(Box::new(client));
+            tunnel.status = Some(200);
+            tunnel.uncredited = owed;
+            tunnel.padding = negotiated_padding(None, framed).unwrap();
+            tunnel
+                .incoming
+                .extend_from_slice(&[0, 0, payload.len() as u8, 0, 9, 0, 0, 0, 1]);
+            tunnel.incoming.extend_from_slice(payload);
+            // A caller retry must never see a later frame after a violation.
+            tunnel
+                .incoming
+                .extend_from_slice(b"\x00\x00\x04\x00\x01\x00\x00\x00\x01\x00\x01\x00z");
+            let mut dst = [0xf1; 32];
+            assert_eq!(
+                tunnel.read(&mut dst[..1]).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(
+                tunnel.read(&mut dst).unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+            assert_eq!(
+                tunnel.write(b"late").unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+            assert_eq!(dst, [0xf1; 32]);
+            assert_eq!(tunnel.ready.capacity(), 0);
+            assert_eq!(tunnel.uncredited, owed);
+        }
+    }
+
+    #[test]
     fn wire_padding_returns_credit_without_exposing_bytes_to_the_reader() {
         let (client, mut server) = socket_pair();
         let mut tunnel = H2Tunnel::bare(Box::new(client));
@@ -2328,6 +2930,230 @@ mod tests {
         cancel.cancel();
         wait.recv_timeout(Duration::from_secs(2)).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn direct_reads_preserve_credit_order_and_validate_before_copying() {
+        let (client, mut peer) = socket_pair();
+        let mut tunnel = H2Tunnel::bare(Box::new(client));
+        tunnel.status = Some(200);
+        let mut wire = BytesMut::new();
+        for _ in 0..2 {
+            data_frame(1, MAX_DATA).encode(&mut wire);
+        }
+        tunnel.incoming.extend_from_slice(&wire);
+        let mut block = vec![0; MAX_DATA];
+        tunnel.read_exact(&mut block).unwrap();
+        assert!(block.iter().all(|&v| v == 0x5a));
+        assert_eq!(tunnel.uncredited as usize, MAX_DATA);
+        tunnel.read_exact(&mut block).unwrap();
+        assert_eq!(tunnel.ready.capacity(), 0);
+        assert_eq!(tunnel.uncredited, 0);
+        let mut updates = [0; 26];
+        peer.read_exact(&mut updates).unwrap();
+        for (i, frame) in updates.as_chunks::<13>().0.iter().enumerate() {
+            assert_eq!(frame[3], frame::kind::WINDOW_UPDATE);
+            assert_eq!(frame[8], i as u8);
+            assert_eq!(frame[9..], CREDIT_THRESHOLD.to_be_bytes());
+        }
+        for (id, blocked, credit) in [
+            (0, false, 0),
+            (3, false, 0),
+            (1, true, 0),
+            (1, false, 65530),
+        ] {
+            let (client, _peer) = socket_pair();
+            let mut tunnel = H2Tunnel::bare(Box::new(client));
+            tunnel.status = Some(200);
+            tunnel.header_block = blocked.then(Vec::new);
+            tunnel.uncredited = credit;
+            wire.clear();
+            data_frame(id, 8).encode(&mut wire);
+            tunnel.incoming.extend_from_slice(&wire);
+            let mut dst = [0; 8];
+            assert_eq!(
+                tunnel.read(&mut dst).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(dst, [0; 8]);
+        }
+    }
+
+    #[test]
+    fn short_reads_hold_the_frame_until_consumed_and_account_for_pending_credit() {
+        let (client, mut peer) = socket_pair();
+        let mut tunnel = H2Tunnel::bare(Box::new(client));
+        tunnel.status = Some(200);
+        let mut wire = BytesMut::new();
+        for n in 0..3 {
+            Frame::Data {
+                stream_id: 1,
+                data: Bytes::from(vec![n; MAX_DATA]),
+                end_stream: n == 2,
+                padding: 0,
+            }
+            .encode(&mut wire);
+        }
+        tunnel.incoming.extend_from_slice(&wire);
+        let mut dst = [0; 257];
+        for n in 0..3 {
+            let mut remaining = MAX_DATA;
+            while remaining != 0 {
+                let read = tunnel.read(&mut dst).unwrap();
+                assert_eq!(read, remaining.min(dst.len()));
+                assert!(dst[..read].iter().all(|&b| b == n));
+                remaining -= read;
+                assert_eq!(tunnel.pending.len(), remaining);
+                assert_eq!(tunnel.ready.capacity(), 0);
+                assert_eq!(tunnel.read(&mut []).unwrap(), 0);
+                assert_eq!(
+                    tunnel.uncredited as usize,
+                    ((n as usize + 1) * MAX_DATA - remaining) % CREDIT_THRESHOLD as usize
+                );
+            }
+        }
+        assert_eq!(tunnel.read(&mut dst).unwrap(), 0);
+        let mut credit = [0; 26];
+        peer.read_exact(&mut credit).unwrap();
+        for (i, frame) in credit.as_chunks::<13>().0.iter().enumerate() {
+            assert_eq!(frame[8], i as u8);
+            assert_eq!(frame[9..], CREDIT_THRESHOLD.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn blocked_writer_saves_partial_records_before_reading_the_next_frame() {
+        let (client, mut peer) = socket_pair();
+        let mut tunnel = H2Tunnel::bare(Box::new(client));
+        tunnel.status = Some(200);
+        tunnel.stream_window = 0;
+        tunnel.padding = negotiated_padding(Some("1"), false).unwrap();
+        // Outer Pad Length and two padding octets. The second Naive header
+        // straddles a transport refill triggered by the writer.
+        let body = b"\x02\x00\x04\x02abcd..\x00!!";
+        tunnel
+            .incoming
+            .extend_from_slice(&[0, 0, body.len() as u8, 0, 8, 0, 0, 0, 1]);
+        tunnel.incoming.extend_from_slice(body);
+        let mut first = [0];
+        tunnel.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"a");
+        assert_eq!(tunnel.ready.capacity(), 0);
+        assert_eq!(tunnel.uncredited, 7);
+        assert_eq!(tunnel.pending.len(), 6);
+        let mut wire = BytesMut::new();
+        Frame::Data {
+            stream_id: 1,
+            data: Bytes::from(&b"\x03\x01efg."[..]),
+            end_stream: true,
+            padding: 0,
+        }
+        .encode(&mut wire);
+        Frame::WindowUpdate {
+            stream_id: 1,
+            increment: 4,
+        }
+        .encode(&mut wire);
+        peer.write_all(&wire).unwrap();
+        tunnel.write_all(b"x").unwrap();
+        assert!(tunnel.pending.is_empty());
+        assert_eq!(tunnel.ready, b"bcdefg");
+        assert_eq!(tunnel.uncredited, 13);
+        let mut tail = Vec::new();
+        tunnel.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"bcdefg");
+        assert_eq!(tunnel.uncredited, 19);
+    }
+
+    #[test]
+    fn completed_connect_reset_keeps_queued_data_and_stops_upload() {
+        for (fin, code, clean) in [
+            (true, ErrorCode::NoError, true),
+            (false, ErrorCode::NoError, false),
+            (true, ErrorCode::Cancel, false),
+        ] {
+            let (client, _peer) = socket_pair();
+            let mut tunnel = H2Tunnel::bare(Box::new(client));
+            tunnel.status = Some(200);
+            tunnel.stream_window = 0;
+            let mut wire = BytesMut::new();
+            Frame::Data {
+                stream_id: 1,
+                data: Bytes::from(&b"tail"[..]),
+                end_stream: fin,
+                padding: 0,
+            }
+            .encode(&mut wire);
+            Frame::RstStream {
+                stream_id: 1,
+                error_code: code,
+            }
+            .encode(&mut wire);
+            tunnel.incoming.extend_from_slice(&wire);
+            assert_eq!(
+                tunnel.write(b"upload").unwrap_err().kind(),
+                ErrorKind::Interrupted
+            );
+            let err = tunnel.write(b"upload").unwrap_err();
+            assert_eq!(
+                err.kind(),
+                if clean {
+                    ErrorKind::BrokenPipe
+                } else {
+                    ErrorKind::ConnectionReset
+                }
+            );
+            let mut tail = [0; 4];
+            tunnel.read_exact(&mut tail).unwrap();
+            assert_eq!(&tail, b"tail");
+            let eof = tunnel.read(&mut [0]);
+            if clean {
+                assert_eq!(eof.unwrap(), 0);
+                tunnel.finish_write().unwrap();
+            } else {
+                assert_eq!(eof.unwrap_err().kind(), ErrorKind::ConnectionReset);
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_data_enforces_stream_order_and_exact_frame_boundaries() {
+        for (id, interleaved, truncated) in [
+            (0, false, false),
+            (3, false, false),
+            (1, true, false),
+            (1, false, true),
+            (1, false, false),
+        ] {
+            let (client, mut server) = socket_pair();
+            let mut tunnel = H2Tunnel::bare(Box::new(client));
+            tunnel.status = Some(200);
+            tunnel.header_block = interleaved.then(Vec::new);
+            let mut wire = BytesMut::new();
+            data_frame(id, 32).encode(&mut wire);
+            let bytes = wire.as_slice();
+            tunnel.incoming.extend_from_slice(&bytes[..7]);
+            server
+                .write_all(&bytes[7..bytes.len() - usize::from(truncated)])
+                .unwrap();
+            server.shutdown(Shutdown::Write).unwrap();
+            let result = tunnel.pump(Some(Instant::now() + Duration::from_secs(1)));
+            if truncated {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            } else if id != 1 || interleaved {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+            } else {
+                result.unwrap();
+                assert_eq!(tunnel.ready, [0x5a; 32]);
+                assert_eq!(tunnel.uncredited, 0);
+                let mut dst = [0; 3];
+                tunnel.read_exact(&mut dst).unwrap();
+                assert_eq!(dst, [0x5a; 3]);
+                assert_eq!(tunnel.uncredited, 3);
+                continue;
+            }
+            assert!(tunnel.ready.is_empty());
+        }
     }
 
     /// `DATA` is credited as the caller consumes it, so bytes that arrive

@@ -1,5 +1,7 @@
 //! ShadowTLS configuration and certificate verification policy.
 use super::OutboundConfig;
+use super::proxy_options::{UotVersion, flag};
+use super::shadowsocks_options::Credentials;
 use crate::engine::error::{Error, Result};
 use crate::protocol::tls13::fingerprint::Fingerprint;
 
@@ -83,6 +85,8 @@ pub(in crate::engine) struct ShadowTlsOptions<'a> {
     pub settings: ShadowTlsConfig,
     pub password: &'a str,
     pub fingerprint: Fingerprint,
+    pub inner: Option<Credentials<'a>>,
+    pub uot: Option<UotVersion>,
 }
 
 impl<'a> ShadowTlsOptions<'a> {
@@ -92,7 +96,7 @@ impl<'a> ShadowTlsOptions<'a> {
             None => ShadowTlsVersion::default(),
             Some(value) => match value.as_str() {
                 Some(version) => ShadowTlsVersion::parse(version)?,
-                None => match value.as_u64() {
+                None => match crate::common::json_map::exact_u64(value) {
                     Some(1) => ShadowTlsVersion::V1,
                     Some(2) => ShadowTlsVersion::V2,
                     Some(3) => ShadowTlsVersion::V3,
@@ -151,7 +155,41 @@ impl<'a> ShadowTlsOptions<'a> {
         }
 
         let insecure = insecure(config)?;
+        let inner = config
+            .options
+            .get("ss-opts")
+            .map(|value| {
+                let fields = value
+                    .as_object()
+                    .ok_or_else(|| Error::config("ShadowTLS requires an ss-opts object"))?;
+                if fields.len() != 2 {
+                    return Err(Error::config(
+                        "ShadowTLS ss-opts requires only cipher and password",
+                    ));
+                }
+                let cipher = fields
+                    .get("cipher")
+                    .or_else(|| fields.get("method"))
+                    .and_then(nextjson::Value::as_str)
+                    .ok_or_else(|| Error::config("Missing ShadowTLS inner cipher"))?;
+                let password = fields
+                    .get("password")
+                    .and_then(nextjson::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::config("Missing ShadowTLS inner password"))?;
+                Credentials::parse(cipher, password)
+            })
+            .transpose()?;
+        let udp = flag(config, "udp", false)?;
+        let uot = UotVersion::parse(config, udp)?;
+        if (udp && uot.is_none()) || (uot.is_some() && inner.is_none()) {
+            return Err(Error::config(
+                "ShadowTLS UDP requires ss-opts and UDP over TCP",
+            ));
+        }
         Ok(Self {
+            inner,
+            uot,
             settings: ShadowTlsConfig {
                 server: server.to_owned(),
                 port,

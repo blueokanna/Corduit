@@ -48,7 +48,6 @@ impl TxPacket {
             .map_err(std::io::Error::other)
     }
 
-    #[cfg(test)]
     pub(super) fn wire(&self) -> Vec<u8> {
         [self.header.as_slice(), &self.sealed].concat()
     }

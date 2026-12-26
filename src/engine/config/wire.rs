@@ -43,6 +43,39 @@ impl InboundConfig {
 impl OutboundConfig {
     pub(crate) const RESERVED_FIELDS: [&'static str; 4] = ["type", "tag", "server", "port"];
 
+    // A transport-bearing name is only valid on a complete node. Treating it
+    // as a plain OutboundType alias would lose the choice on serialization.
+    const NAIVE_QUIC: &'static str = "naive+quic";
+
+    pub(super) fn node_kind(name: &str) -> Option<OutboundType> {
+        match name {
+            Self::NAIVE_QUIC => Some(OutboundType::Naive),
+            _ => OutboundType::parse(name),
+        }
+    }
+
+    pub(crate) fn decode_type(
+        name: &str,
+        options: &mut std::collections::HashMap<String, Value>,
+    ) -> nextjson::Result<OutboundType> {
+        let kind = Self::node_kind(name).ok_or_else(|| {
+            nextjson::Error::custom(format!("invalid OutboundType value: {name}"))
+        })?;
+        if name == Self::NAIVE_QUIC {
+            if options
+                .get("quic")
+                .is_some_and(|v| v.as_bool() != Some(true))
+                || options
+                    .get("alpn")
+                    .is_some_and(|v| super::proxy_options::NaiveOptions::quic_alpn(v) != Some(true))
+            {
+                return Err(nextjson::Error::custom("naive+quic requires HTTP/3"));
+            }
+            options.insert("quic".into(), Value::Bool(true));
+        }
+        Ok(kind)
+    }
+
     pub(super) fn validate_options(&self) -> nextjson::Result<()> {
         if Self::RESERVED_FIELDS
             .iter()
@@ -101,12 +134,17 @@ impl TryFrom<CheckedValue> for OutboundConfig {
 
     fn try_from(value: CheckedValue) -> nextjson::Result<Self> {
         let mut fields = value.into_object()?;
+        let name: String = required(&mut fields, "type")?;
+        let tag = required(&mut fields, "tag")?;
+        let server = nextjson::from_value(fields.remove("server").unwrap_or(Value::Null))?;
+        let port = nextjson::from_value(fields.remove("port").unwrap_or(Value::Null))?;
+        let mut options = fields.into_iter().collect();
         Ok(Self {
-            outbound_type: required(&mut fields, "type")?,
-            tag: required(&mut fields, "tag")?,
-            server: nextjson::from_value(fields.remove("server").unwrap_or(Value::Null))?,
-            port: nextjson::from_value(fields.remove("port").unwrap_or(Value::Null))?,
-            options: fields.into_iter().collect(),
+            outbound_type: Self::decode_type(&name, &mut options)?,
+            tag,
+            server,
+            port,
+            options,
         })
     }
 }

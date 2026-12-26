@@ -107,7 +107,7 @@ impl Hysteria2Config {
             options
                 .get(name)
                 .map(|v| {
-                    v.as_u64()
+                    crate::common::json_map::exact_u64(v)
                         .and_then(|n| u32::try_from(n).ok())
                         .ok_or_else(|| Error::config(format!("Invalid Hysteria2 {name} Mbps")))
                 })

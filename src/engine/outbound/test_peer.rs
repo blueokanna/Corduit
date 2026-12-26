@@ -6,6 +6,47 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct Peer(pub(super) Child);
 
+pub(super) fn accept(listener: &std::net::TcpListener, timeout: Duration) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let end = Instant::now() + timeout;
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept on {:?}: {e}", listener.local_addr()),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(timeout)).unwrap();
+    socket.set_write_timeout(Some(timeout)).unwrap();
+    socket
+}
+
+/// Keep peer diagnostics for an assertion failure even with a temporary directory.
+pub(crate) struct Diagnostics<'a>(pub &'a Path);
+
+impl Drop for Diagnostics<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Ok(log) = std::fs::read_to_string(self.0.join("peer.log"))
+        {
+            eprintln!(
+                "{}",
+                log.lines()
+                    .rev()
+                    .take(20)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+    }
+}
+
 impl Drop for Peer {
     fn drop(&mut self) {
         let _ = self.0.kill();

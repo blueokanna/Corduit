@@ -1,6 +1,6 @@
-//! RecurseX's Server accepts a single fixed Resolver. Only live policies need
-//! this adapter to select a resolver for each UDP datagram or TCP frame.
-use super::{DnsServer, MAX_TCP_CONNECTIONS, allowed_client_networks, bind_pair};
+//! Select the current network's resolver for each UDP datagram or TCP frame,
+//! including queries on TCP connections established before a handover.
+use super::{MAX_TCP_CONNECTIONS, allowed_client_networks, bind_pair};
 use crate::common::listener::ConnectionListener;
 use crate::dns::engine_resolver::{ClientPolicy, EngineResolver};
 use recurse_x::{Message, Rcode};
@@ -11,11 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub(crate) enum ManagedServer {
-    Static(DnsServer),
-    Live(LiveServer),
-}
-
 impl ManagedServer {
     pub(crate) fn start(
         engine: &EngineResolver,
@@ -23,26 +18,16 @@ impl ManagedServer {
         lan: bool,
     ) -> io::Result<Self> {
         let unavailable = || io::Error::other("DNS upstream unavailable");
-        if !engine.has_live_policy() {
-            let resolver = engine.client_resolver().ok_or_else(unavailable)?;
-            return DnsServer::start_managed(resolver, listen, lan).map(Self::Static);
-        }
         let policy = engine.client_policy().ok_or_else(unavailable)?;
-        LiveServer::start(policy, listen, lan).map(Self::Live)
+        Self::bind(policy, listen, lan)
     }
 
     pub(crate) fn addr(&self) -> Option<SocketAddr> {
-        match self {
-            Self::Static(server) => server.bound().first().copied(),
-            Self::Live(server) => Some(server.tcp.addr()),
-        }
+        Some(self.tcp.addr())
     }
 
     pub(crate) fn stop(self) {
-        match self {
-            Self::Static(server) => server.stop(),
-            Self::Live(server) => drop(server),
-        }
+        drop(self);
     }
 }
 
@@ -68,13 +53,7 @@ impl Handler {
             request.flags.rd = packet.get(2).is_some_and(|b| b & 1 != 0);
             return request.error_response(Rcode::FORMERR).to_bytes().ok();
         };
-        let server = self
-            .policy
-            .primary
-            .config()
-            .engine
-            .edns_udp_size
-            .clamp(512, UDP_CAPACITY as u16);
+        let server = self.policy.udp_size.clamp(512, UDP_CAPACITY as u16);
         let encode = |mut reply: Message| {
             if let Some(opt) = &mut reply.edns {
                 opt.udp_payload_size = server;
@@ -165,14 +144,14 @@ fn transient(e: &io::Error) -> bool {
     )
 }
 
-pub(crate) struct LiveServer {
+pub(crate) struct ManagedServer {
     handler: Arc<Handler>,
     tcp: ConnectionListener,
     workers: Vec<JoinHandle<()>>,
 }
 
-impl LiveServer {
-    fn start(policy: ClientPolicy, listen: SocketAddr, lan: bool) -> io::Result<Self> {
+impl ManagedServer {
+    fn bind(policy: ClientPolicy, listen: SocketAddr, lan: bool) -> io::Result<Self> {
         let (udp, tcp) = bind_pair(listen, |listen| {
             let udp = UdpSocket::bind(listen)?;
             let tcp = TcpListener::bind(udp.local_addr()?)?;
@@ -202,18 +181,15 @@ impl LiveServer {
                     .spawn(move || handler.udp(&socket))?,
             );
         }
-        server
-            .workers
-            .push(server.handler.policy.primary.spawn_maintenance());
+        server.handler.policy.start_maintenance();
         Ok(server)
     }
 }
 
-impl Drop for LiveServer {
+impl Drop for ManagedServer {
     fn drop(&mut self) {
         self.handler.stopped.store(true, Ordering::Release);
         self.tcp.stop();
-        self.handler.policy.primary.shutdown();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -237,7 +213,7 @@ fn live_listener_limits_udp_by_edns_and_keeps_the_full_tcp_answer() {
     })
     .unwrap();
     engine.bind_policy(Arc::new(|_, _| Some(true)));
-    let server = LiveServer::start(
+    let server = ManagedServer::bind(
         engine.client_policy().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
         false,

@@ -26,9 +26,11 @@ flowchart TD
     D --> G
     G --> I["rule_index · 二进制索引"]
     E --> I
-    P --> C["common · 拨号、取消与中继"]
+    P --> C["common · 拨号与中继"]
     D --> C
     C --> H["platform · 宿主套接字保护"]
+    H --> S["signal · 取消与网络切换通知"]
+    C --> S
     N --> H
 ```
 
@@ -120,7 +122,7 @@ TUIC 和两个版本的 Hysteria 共用[QUIC 关联表](../src/engine/outbound/q
 
 [NaiveProxy](../src/engine/outbound/naive.rs) 与 [MASQUE](../src/engine/outbound/masque.rs) 共用 HTTP/2 帧处理、流控和关闭逻辑。NaiveProxy 使用普通 CONNECT 承载 TCP。MASQUE 的扩展 CONNECT 需先确认对端 SETTINGS，数据由 Capsule 边界分隔。MASQUE 也可由 TLS 协商 HTTP/1.1，再执行 Upgrade。
 
-[MASQUE HTTP/3](../src/engine/outbound/masque/http3.rs) 和 Hysteria 2 共用[控制流初始化与静态 QPACK 编解码](../src/engine/outbound/h3.rs)。MASQUE 在同一个读取线程中处理控制流、请求流与 QUIC DATAGRAM，等待输入前释放隧道锁。解码后的字段区按每个字段名称、值及 32 字节开销累计，限制为 64 KiB。认证字段设置禁止索引标志。
+[NaiveProxy HTTP/3](../src/engine/outbound/naive/http3.rs) 与 [MASQUE HTTP/3](../src/engine/outbound/masque/http3.rs) 共用[会话和控制流处理](../src/engine/outbound/h3/session.rs)，并与 Hysteria 2 共用[静态 QPACK 编解码](../src/engine/outbound/h3.rs)。发送 CONNECT 请求头后即可读取响应，避免请求方向的 `STOP_SENDING` 遮蔽服务端返回的错误状态。NaiveProxy 使用 DATA 帧承载有序流。MASQUE 在同一个读取线程中处理控制流、请求流与 QUIC DATAGRAM，等待输入前释放隧道锁。解码后的字段区按每个字段名称、值及 32 字节开销累计，限制为 64 KiB。认证字段设置禁止索引标志。
 
 [QUIC 驱动](../src/protocol/quic/transport.rs)和 WireGuard 复用[本地唤醒机制](../src/common/driver_wake.rs)。QUIC 在持有连接锁时处理发送队列并登记下一次等待，释放锁后发送报文。握手、空闲、保活、探测超时和限速补充决定等待上限。达到 32 个报文的发送批次后先检查网络输入，再继续处理队列。回环不可用时，QUIC 保留 10 ms 接收超时。
 
@@ -289,9 +291,8 @@ sequenceDiagram
 `protocol/{address,error}` 零 OS 依赖；线程化网络层（engine、DNS 服务器、
 netstack、RPC、传输）由 `std` feature 门控。
 
-可选 feature：`quic`（仓库内自研 QUIC v1 传输）、`tuic`、`hysteria`、`hysteria2`（三者隐含 `quic`）、
-`tls13`（数据驱动 ClientHello）、`reality`、`shadowtls`（后两者隐含 `tls13`）——默认全部关闭，
-默认构建里不包含这些代码。
+默认构建启用 `reality`，同时引入 `tls13`（数据驱动 ClientHello）。精简构建若需导入 REALITY 节点，请显式启用 `reality`。
+`shadowtls` 按需启用，也会引入 `tls13`。`tuic`、`hysteria`、`hysteria2` 均按需启用，并引入 `quic`（仓库内自研 QUIC v1 传输）。
 
 ## 安全边界
 

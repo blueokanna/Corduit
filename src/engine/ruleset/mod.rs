@@ -22,10 +22,14 @@
 pub mod mrs;
 pub(super) mod source;
 pub mod srs;
+mod traffic;
 pub use crate::common::zstd;
+pub use crate::flow::ObservedProtocol;
 pub use crate::rule_index::{
     MAX_RULE_SET_ENTRIES, MAX_RULE_SET_REGEXES, REGEX_SIZE_LIMIT, reader, succinct,
 };
+pub(super) use traffic::Traffic;
+pub use traffic::TrafficCondition;
 
 use crate::engine::error::{Error, Result};
 use regex::{Regex, RegexBuilder};
@@ -238,6 +242,15 @@ pub struct RuleSetInput<'a> {
 }
 
 impl RuleSetInput<'_> {
+    pub(super) fn traffic(&self, protocol: Option<ObservedProtocol>) -> Traffic<'_> {
+        Traffic {
+            domain: self.domain,
+            ip: self.dst_ip,
+            network: self.network,
+            protocol,
+        }
+    }
+
     /// Addresses an `ip_cidr` condition may compare against.
     fn dst_candidates(&self) -> impl Iterator<Item = IpAddr> + '_ {
         self.dst_ip.into_iter().chain(self.resolved.iter().copied())
@@ -265,6 +278,8 @@ pub enum ProcessGlob {
 /// One rule from a rule set, in the form matching uses.
 #[derive(Debug, Default, Clone)]
 pub struct HeadlessRule {
+    /// Original destination type or protocol in a classical rule set.
+    pub traffic: Option<TrafficCondition>,
     /// Transports the rule applies to; empty means either.
     pub network: Vec<Transport>,
     /// The domain condition, in whichever encoding its source file used.
@@ -306,16 +321,99 @@ pub struct HeadlessRule {
 }
 
 impl HeadlessRule {
+    pub(super) fn supports_pre_matching(&self) -> bool {
+        self.traffic.is_none()
+            && self.network.is_empty()
+            && self.domain_regexes.is_empty()
+            && self.process_names.is_empty()
+            && self.process_paths.is_empty()
+            && self.process_name_regexes.is_empty()
+            && self.process_path_regexes.is_empty()
+            && self.process_glob.is_none()
+            && self.logical.as_ref().is_none_or(|(_, children)| {
+                !children.is_empty() && children.iter().all(Self::supports_pre_matching)
+            })
+    }
+
+    /// Missing DNS/SYN metadata is unknown, even under negation. A known
+    /// false AND operand or true OR operand can still decide the expression.
+    pub(super) fn pre_matches(&self, input: &RuleSetInput<'_>) -> Option<bool> {
+        let matched = if let Some((mode, children)) = &self.logical {
+            let all = matches!(mode, LogicalMode::And);
+            let mut value = Some(all);
+            for child in children {
+                match child.pre_matches(input) {
+                    Some(hit) if hit != all => return Some(hit != self.invert),
+                    None => value = None,
+                    _ => (),
+                }
+            }
+            value
+        } else {
+            let mut value = Some(true);
+            let has_name = self.domains.is_some() || !self.domain_keywords.is_empty();
+            if (has_name || self.ip_cidr.is_some())
+                && !(input.domain.is_some() && self.name_matches(input.domain))
+                && !input
+                    .dst_ip
+                    .is_some_and(|ip| self.ip_cidr.as_ref().is_some_and(|s| s.contains(ip)))
+            {
+                if (has_name && input.domain.is_none())
+                    || (self.ip_cidr.is_some() && input.dst_ip.is_none())
+                {
+                    value = None;
+                } else {
+                    return Some(self.invert);
+                }
+            }
+            if let Some(nets) = &self.src_ip_cidr {
+                match input.src_ip {
+                    Some(ip) if !nets.contains(ip) => return Some(self.invert),
+                    None => value = None,
+                    _ => (),
+                }
+            }
+            for (ranges, port) in [
+                (&self.ports, input.dst_port),
+                (&self.src_ports, input.src_port),
+            ] {
+                if !ranges.is_empty() {
+                    match port {
+                        Some(p) if !port_in(ranges, p) => return Some(self.invert),
+                        None => value = None,
+                        _ => (),
+                    }
+                }
+            }
+            value
+        };
+        matched.map(|hit| hit != self.invert)
+    }
+
     /// Whether this rule describes `input`.
     pub fn matches(&self, input: &RuleSetInput<'_>) -> bool {
-        let matched = match &self.logical {
-            Some((mode, children)) => match mode {
-                LogicalMode::And => children.iter().all(|child| child.matches(input)),
-                LogicalMode::Or => children.iter().any(|child| child.matches(input)),
-            },
-            None => self.conditions_match(input),
-        };
-        matched != self.invert
+        self.evaluate(input, input.traffic(None)) == Some(true)
+    }
+
+    /// Keep unknown evidence through nested NOT and across a RULE-SET boundary.
+    pub(super) fn evaluate(&self, input: &RuleSetInput<'_>, traffic: Traffic<'_>) -> Option<bool> {
+        if let Some((mode, children)) = &self.logical {
+            let all = matches!(mode, LogicalMode::And);
+            let mut value = Some(all);
+            for child in children {
+                match child.evaluate(input, traffic) {
+                    Some(hit) if hit != all => return Some(hit != self.invert),
+                    None => value = None,
+                    _ => (),
+                }
+            }
+            return value.map(|hit| hit != self.invert);
+        }
+        if !self.conditions_match(input) {
+            return Some(self.invert);
+        }
+        let matched = self.traffic.map_or(Some(true), |c| c.evaluate(traffic))?;
+        Some(matched != self.invert)
     }
 
     /// Whether every condition group this rule carries matches.
@@ -410,12 +508,21 @@ impl HeadlessRule {
     }
 
     fn destination_matches(&self, input: &RuleSetInput<'_>) -> bool {
+        self.name_matches(input.domain)
+            || self.ip_cidr.as_ref().is_some_and(|networks| {
+                input
+                    .dst_candidates()
+                    .any(|address| networks.contains(address))
+            })
+    }
+
+    fn name_matches(&self, name: Option<&str>) -> bool {
         let matched_domain_set = self.domains.as_ref().is_some_and(|domains| match domains {
-            DomainCondition::Glob(_) => domains.matches(input.domain.unwrap_or_default()),
-            _ => input.domain.is_some_and(|domain| domains.matches(domain)),
+            DomainCondition::Glob(_) => domains.matches(name.unwrap_or_default()),
+            _ => name.is_some_and(|domain| domains.matches(domain)),
         });
         matched_domain_set
-            || input.domain.is_some_and(|domain| {
+            || name.is_some_and(|domain| {
                 let domain = domain.trim_end_matches('.');
                 self.domain_keywords
                     .iter()
@@ -424,11 +531,6 @@ impl HeadlessRule {
                         .domain_regexes
                         .iter()
                         .any(|regex| regex.is_match(domain))
-            })
-            || self.ip_cidr.as_ref().is_some_and(|networks| {
-                input
-                    .dst_candidates()
-                    .any(|address| networks.contains(address))
             })
     }
 
@@ -477,6 +579,7 @@ impl HeadlessRule {
             + self.process_path_regexes.len()
             + usize::from(self.process_glob.is_some())
             + usize::from(!self.network.is_empty())
+            + usize::from(self.traffic.is_some())
     }
 }
 

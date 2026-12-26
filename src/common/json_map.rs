@@ -5,6 +5,16 @@ use nextjson::{
 };
 use std::collections::HashMap;
 
+// The 64-bit accessors on dynamic nextjson values truncate fractions. Match
+// the integer checks in the typed decoder, including for RustBinary floats.
+pub(crate) fn exact_u64(value: &Value) -> Option<u64> {
+    u64::try_from(value.as_number()?.as_u128()?).ok()
+}
+
+pub(crate) fn exact_i64(value: &Value) -> Option<i64> {
+    i64::try_from(value.as_number()?.as_i128()?).ok()
+}
+
 pub(crate) struct MapRef<'a, V>(pub &'a HashMap<String, V>);
 
 impl<V: NsonSerialize> NsonSchema for MapRef<'_, V> {

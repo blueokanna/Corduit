@@ -7,6 +7,7 @@
 //! `Arc<TcpStream>` (no `std::io::Read`/`Write`) provides on its own. This
 //! wrapper supplies exactly that.
 
+use crate::common::stream::{SharedStream, StreamHandle, SyncStream};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
@@ -24,9 +25,9 @@ impl SharedTcpStream {
         Self(Arc::new(stream))
     }
 
-    #[cfg(all(feature = "tls13", any(unix, windows)))]
-    pub(crate) fn poll_source(&self) -> crate::common::stream::PollSource {
-        crate::common::stream::PollSource(self.0.clone())
+    /// Keep TLS I/O on the socket watched by the handshake cancellation hook.
+    pub(crate) fn socket(&self) -> Arc<TcpStream> {
+        Arc::clone(&self.0)
     }
 
     /// Set `TCP_NODELAY`.
@@ -50,6 +51,10 @@ impl SharedTcpStream {
     pub fn shutdown(&self, how: Shutdown) -> std::io::Result<()> {
         self.0.shutdown(how)
     }
+
+    pub(crate) fn interrupt(&self) {
+        let _ = self.0.shutdown_shared(Shutdown::Both);
+    }
 }
 
 impl Read for SharedTcpStream {
@@ -65,6 +70,37 @@ impl Write for SharedTcpStream {
 
     fn flush(&mut self) -> std::io::Result<()> {
         (&*self.0).flush()
+    }
+}
+
+impl SyncStream for SharedTcpStream {
+    #[cfg(any(unix, windows))]
+    fn poll_source(&self) -> Option<crate::common::stream::PollSource> {
+        Some(crate::common::stream::PollSource(self.0.clone()))
+    }
+
+    fn shared_handle(&self) -> Option<SharedStream> {
+        Some(SharedStream::from_arc(self.0.clone()))
+    }
+
+    fn shutdown(&self, how: Shutdown) -> std::io::Result<()> {
+        SyncStream::shutdown(&*self.0, how)
+    }
+
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.0.peer_addr().ok()
+    }
+
+    fn enable_tcp_keepalive(&self) {
+        self.0.enable_tcp_keepalive();
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_write_timeout(timeout)
     }
 }
 

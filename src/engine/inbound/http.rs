@@ -1,15 +1,15 @@
 //! HTTP proxy inbound on courierust's server engine.
 //!
 //! This module owns the **single** HTTP proxy implementation of the
-//! workspace: [`HttpProxyHandler`] is a [`Handler`], so both listeners in the
+//! workspace. Both listeners use [`HttpProxyHandler`] in the
 //! engine — [`HttpInbound`] (the `http` inbound) and
 //! [`MixedInbound`](super::mixed::MixedInbound) (the `mixed` inbound, which
 //! owns its accept loop to sniff SOCKS5) — run exactly the same request path
 //! through [`serve_proxy_connection`]:
 //!
 //! * a plain proxy request (absolute-form URI, or origin-form with `Host`)
-//!   reaches [`Handler::handle`] through courierust's HTTP/1.1 (and h2c)
-//!   engine and is forwarded with correct re-framing ([`super::forward`]);
+//!   reaches the connection handler through courierust's HTTP/1.1 server
+//!   or its HTTP/2 codec and is re-framed by [`super::forward`];
 //! * a `CONNECT` request is answered `200` and the connection is relayed
 //!   through the matched outbound.
 //!
@@ -23,11 +23,9 @@
 //! (`host:port`). courierust's request-line parser accepts origin-form,
 //! asterisk-form and absolute-form only, and answers `400` to anything else,
 //! so the engine never reaches a handler for a `CONNECT` request. The
-//! listener therefore peeks the first bytes of every connection without
-//! consuming them: a `CONNECT` prologue is served by the bounded path below
-//! (head parsed with courierust's own H/1 codec, then a raw relay), and
-//! everything else is handed to [`serve_connection`] with the peeked bytes
-//! untouched.
+//! listener therefore peeks the first bytes without consuming them. A
+//! `CONNECT` uses the bounded path below, the HTTP/2 preface selects the
+//! stream driver and HTTP/1.x goes to [`serve_connection`].
 //!
 //! Inbound authentication is enforced on every request **and** every
 //! `CONNECT` tunnel (CWE-306) before anything is proxied.
@@ -37,7 +35,7 @@ use crate::common::stream::SyncStream;
 use crate::engine::config::InboundConfig;
 use crate::engine::connection_tracker::{ConnectionHandle, ConnectionTracker, TrackedConnection};
 use crate::engine::error::{Error, Result};
-use crate::engine::inbound::auth::InboundAuth;
+use crate::engine::inbound::ProxyAccess;
 use crate::engine::inbound::forward::{self, origin_form, split_authority_path};
 use crate::engine::inbound::{InboundListener, bind_tcp_listener, sniff};
 use crate::engine::outbound::{OutboundManager, OutboundProxy, TargetAddr};
@@ -48,12 +46,14 @@ use courierust::courierust_http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
 };
 use courierust::courierust_io::{BufReader, SliceReader};
-use courierust::courierust_server::{ConnectionInfo, Handler, ServerConfig, serve_connection};
+use courierust::courierust_server::{ServerConfig, TunnelPlan, TunnelReply, serve_connection};
 use parking_lot::Mutex;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub(super) mod h2;
 
 /// Cap for a single request head (status line + header list).
 pub(crate) const PROXY_MAX_HEAD: usize = 64 * 1024;
@@ -73,7 +73,9 @@ pub(crate) fn proxy_server_config() -> ServerConfig {
         read_timeout: Some(PROXY_READ_TIMEOUT),
         max_header_list: PROXY_MAX_HEAD,
         max_body: PROXY_MAX_BODY,
-        http2: true,
+        // The synchronous response callback cannot withhold a single h2c
+        // reply. Dispatch prior knowledge and Upgrade through h2::serve.
+        http2: false,
         tls: None,
         handshake_timeout: None,
         idle_timeout: Some(Duration::from_secs(120)),
@@ -89,50 +91,131 @@ pub(crate) fn proxy_server_config() -> ServerConfig {
 /// server's business.
 pub(crate) fn serve_proxy_connection(
     Accepted { stream, slot, peer }: Accepted,
-    handler: &HttpProxyHandler,
+    handler: &Arc<HttpProxyHandler>,
     config: &ServerConfig,
 ) -> std::result::Result<(), String> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(PROXY_PROLOGUE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(PROXY_PROLOGUE_TIMEOUT));
 
-    match peek_connect_head(&stream)? {
-        Some(head_len) => {
+    match peek_prologue(&stream)? {
+        Prologue::Connect(head_len) => {
             let _ = stream.set_read_timeout(Some(PROXY_READ_TIMEOUT));
             let _ = stream.set_write_timeout(Some(PROXY_READ_TIMEOUT));
             serve_connect(stream, slot, handler, head_len, peer)
         }
-        None => serve_connection(stream, handler, config).map_err(|e| e.to_string()),
+        Prologue::H2 => {
+            h2::serve(&Arc::new(stream), handler, peer, &slot, None).map_err(|e| e.to_string())
+        }
+        Prologue::Http => {
+            let handle = HttpConnection {
+                socket: Arc::new(stream.try_clone().map_err(|e| e.to_string())?),
+                proxy: handler.clone(),
+                slot: Arc::new(slot),
+                peer,
+            };
+            serve_connection(stream, &handle, config).map_err(|e| e.to_string())
+        }
     }
+}
+
+struct HttpConnection {
+    socket: Arc<TcpStream>,
+    proxy: Arc<HttpProxyHandler>,
+    slot: Arc<Slot>,
+    peer: SocketAddr,
+}
+
+impl courierust::courierust_server::Handler for HttpConnection {
+    fn handle(&self, req: Request<Body>) -> Response<Body> {
+        self.proxy
+            .handle_request(req, self.peer, PROXY_MAX_BODY)
+            .unwrap_or_else(|| {
+                forward::silent_drop(&self.socket, &self.slot);
+                // The HTTP/1 transport has already been shut down.
+                Response::with_status(StatusCode::FORBIDDEN)
+            })
+    }
+
+    fn tunnel(&self, req: &Request<Body>) -> TunnelReply {
+        match h2::upgrade(self, req) {
+            TunnelReply::Pass if req.method == Method::HEAD => (),
+            reply => return reply,
+        }
+        let Some(request) = buffered_request(req) else {
+            return TunnelReply::Refuse(error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid HEAD body",
+            ));
+        };
+        let mut response = self.handle(request);
+        if !matches!(response.body, Body::Empty)
+            || matches!(response.status.as_u16(), 204 | 205 | 304)
+        {
+            return TunnelReply::Refuse(response);
+        }
+        // courierust 1.1.3 replaces an empty HTTP/1 response's Content-Length
+        // with zero. Send the origin's HEAD metadata through its head-only
+        // writer and close this connection. Never allocate the advertised size.
+        response.headers.insert(
+            HeaderName::from_static("connection"),
+            HeaderValue::from_static("close"),
+        );
+        TunnelReply::Accept(TunnelPlan {
+            status: response.status,
+            headers: response.headers,
+            service: Arc::new(|_| {}),
+        })
+    }
+}
+
+// Handler::tunnel borrows the request. Share the existing body allocation.
+fn buffered_request(req: &Request<Body>) -> Option<Request<Body>> {
+    Some(Request {
+        method: req.method.clone(),
+        uri: req.uri.clone(),
+        headers: req.headers.clone(),
+        version: req.version,
+        body: match &req.body {
+            Body::Empty => Body::Empty,
+            Body::Bytes(bytes) => Body::Bytes(bytes.clone()),
+            _ => return None,
+        },
+    })
 }
 
 /// The `CONNECT` method with its separating space — the shortest prologue
 /// that identifies one.
 const CONNECT_PREFIX: &[u8] = b"CONNECT ";
 
-/// Peek the connection's head without consuming a byte.
-///
-/// Returns the head length (through the blank line) when the request is a
-/// `CONNECT`, or `None` as soon as the prologue proves it is something else
-/// — the server engine then reads the same bytes from the start, including
-/// anything the client pipelined behind them.
-fn peek_connect_head(stream: &TcpStream) -> std::result::Result<Option<usize>, String> {
+#[derive(Debug)]
+enum Prologue {
+    Connect(usize),
+    H2,
+    Http,
+}
+
+/// Eight bytes distinguish both special cases. The h2 driver consumes and
+/// validates the entire preface even when it arrives in fragments.
+fn peek_prologue(stream: &TcpStream) -> std::result::Result<Prologue, String> {
     let mut probe = vec![0u8; 2048];
     let deadline = Instant::now() + PROXY_PROLOGUE_TIMEOUT;
     let mut backoff = Duration::from_millis(2);
     loop {
         let available = match stream.peek(&mut probe) {
-            Ok(0) => return Ok(None), // the peer closed before saying anything
+            Ok(0) => return Ok(Prologue::Http),
             Ok(n) => n,
             Err(e) => return Err(format!("failed to peek the request head: {e}")),
         };
         let prefix = &probe[..available];
         if prefix.starts_with(CONNECT_PREFIX) {
             if let Some(end) = find_subsequence(prefix, b"\r\n\r\n") {
-                return Ok(Some(end + 4));
+                return Ok(Prologue::Connect(end + 4));
             }
+        } else if prefix.starts_with(b"PRI * HT") {
+            return Ok(Prologue::H2);
         } else if available >= CONNECT_PREFIX.len() {
-            return Ok(None);
+            return Ok(Prologue::Http);
         }
         if available == PROXY_MAX_HEAD {
             return Err("CONNECT request head exceeds the configured limit".to_string());
@@ -166,7 +249,7 @@ fn serve_connect(
     stream
         .read_exact(&mut head)
         .map_err(|e| format!("failed to read the CONNECT head: {e}"))?;
-    let (authority, headers) = match parse_connect_head(&head) {
+    let (destination, headers) = match parse_connect_head(&head) {
         Ok(parsed) => parsed,
         Err(e) => {
             tracing::warn!("Malformed CONNECT request: {e}");
@@ -174,7 +257,7 @@ fn serve_connect(
         }
     };
 
-    let Ok(user) = handler.auth.authenticate_http(&headers) else {
+    let Ok(user) = handler.access.auth.authenticate_http(&headers) else {
         tracing::info!("Rejecting unauthenticated CONNECT request");
         return write_head(
             &mut stream,
@@ -185,34 +268,92 @@ fn serve_connect(
             ],
         );
     };
-    let Some((host, port)) = parse_authority(authority) else {
-        tracing::warn!("Invalid CONNECT target: {authority}");
-        return write_text(
-            &mut stream,
-            StatusCode::BAD_REQUEST,
-            "Invalid CONNECT request",
-        );
-    };
-
     drop(head);
+    relay_connect(
+        Accepted { stream, slot, peer },
+        &handler.router,
+        &handler.outbound_manager,
+        handler.inbound(user.as_deref()),
+        destination,
+        headers,
+        #[cfg(feature = "tls-mitm")]
+        handler.access.cleartext.as_ref(),
+    )
+}
+
+/// Relay only after the listener has checked the request framing, credentials
+/// and destination. An inspection exclusion still goes through normal routing.
+pub(super) fn relay_connect(
+    Accepted {
+        mut stream,
+        slot,
+        peer,
+    }: Accepted,
+    router: &Router,
+    manager: &OutboundManager,
+    inbound: InboundContext<'_>,
+    (host, port): (String, u16),
+    headers: HeaderMap,
+    #[cfg(feature = "tls-mitm")] cleartext: Option<&super::mitm::Cleartext>,
+) -> std::result::Result<(), String> {
     let destination = host.parse::<IpAddr>().ok();
-    let inspect = destination.is_some_and(|ip| handler.router.should_sniff(ip));
-    let hint = if inspect {
+    let selection = router.tcp_sniffer(
+        destination,
+        destination.is_none().then_some(host.as_str()),
+        false,
+        port,
+    );
+    let inspect = selection.tcp();
+    #[cfg(feature = "tls-mitm")]
+    let policy = cleartext.and_then(|scope| scope.origin(&host, port).map(|name| (scope, name)));
+    #[cfg(feature = "tls-mitm")]
+    let inspect = inspect || policy.is_some();
+    let mut observation = if inspect {
         write_head(&mut stream, StatusCode::OK, &[])?;
-        sniff::peek_name(&stream)
+        sniff::peek(&stream).unwrap_or_default()
     } else {
-        None
+        Default::default()
     };
-    let outbound_tag = handler
-        .router
-        .route_http(
-            &handler.route_request(&host, destination, port, Some(peer), user.as_deref()),
-            hint.as_deref(),
-            forward::http_context("CONNECT", None, &headers),
-        )
-        .outbound;
+    let request = RouteRequest {
+        domain: destination.is_none().then_some(host.as_str()),
+        dst_ip: destination,
+        dst_port: Some(port),
+        src_ip: Some(peer.ip().to_canonical()),
+        src_port: Some(peer.port()),
+        inbound,
+        ..RouteRequest::default()
+    };
+    #[cfg(feature = "tls-mitm")]
+    if let Some((scope, name)) = policy
+        && observation.http_head.is_some()
+    {
+        return scope
+            .tunnel(
+                Accepted { stream, slot, peer },
+                name,
+                request,
+                router,
+                manager,
+                None,
+            )
+            .map_err(|e| e.to_string());
+    }
+    let current = if selection.tcp() {
+        router.tcp_sniffer(destination, request.domain, false, port)
+    } else {
+        selection
+    };
+    let replacement = router.apply_sniffer(selection.intersect(current), &mut observation);
+    let decision = router.route_sniffed(
+        &request,
+        &observation,
+        Some(forward::http_context("CONNECT", None, &headers)),
+        replacement.as_deref(),
+        manager,
+    );
+    let outbound_tag = decision.outbound;
     drop(headers);
-    let Some(outbound) = handler.outbound_manager.get_proxy(&outbound_tag) else {
+    let Some(outbound) = manager.get_proxy(&outbound_tag) else {
         tracing::error!("Outbound '{outbound_tag}' not found");
         if inspect {
             return Ok(());
@@ -225,11 +366,19 @@ fn serve_connect(
     };
 
     if outbound.is_reject() {
+        if decision.reject_drop {
+            forward::silent_drop(&stream, &slot);
+            return Ok(());
+        }
+        if inspect && decision.reject_tinygif {
+            return forward::tunnel_tiny_gif(&mut stream, &observation).map_err(|e| e.to_string());
+        }
         if inspect {
             return Ok(());
         }
         return write_text(&mut stream, StatusCode::FORBIDDEN, "Rejected by policy");
     }
+    let host = replacement.unwrap_or(host);
     tracing::info!("CONNECT {host}:{port} -> {outbound_tag}");
     if !inspect {
         write_head(&mut stream, StatusCode::OK, &[])?;
@@ -240,9 +389,9 @@ fn serve_connect(
         outbound_tag,
         host,
         port,
-        tag: &handler.tag,
+        tag: inbound.name.unwrap_or_default(),
     }
-    .relay(stream, slot, handler.outbound_manager.connection_tracker());
+    .relay(stream, slot, manager.connection_tracker());
     Ok(())
 }
 
@@ -254,7 +403,7 @@ fn serve_connect(
 /// and absolute-form targets only — the reason this fast path exists at all.
 /// Everything after the request line (the header block) is courierust's
 /// parser.
-fn parse_connect_head(head: &[u8]) -> std::result::Result<(&str, HeaderMap), String> {
+fn parse_connect_head(head: &[u8]) -> std::result::Result<((String, u16), HeaderMap), String> {
     let line_end = head
         .iter()
         .position(|&b| b == b'\n')
@@ -280,10 +429,35 @@ fn parse_connect_head(head: &[u8]) -> std::result::Result<(&str, HeaderMap), Str
 
     let mut reader = BufReader::new(SliceReader::new(&head[line_end + 1..]), head.len());
     let headers = h1::read_headers(&mut reader).map_err(|e| format!("malformed headers: {e}"))?;
-    if forward::ambiguous_headers(&headers) {
+    if forward::ambiguous_headers(&headers)
+        || headers.contains_key("content-length")
+        || headers.contains_key("transfer-encoding")
+    {
         return Err("ambiguous CONNECT headers".into());
     }
-    Ok((authority, headers))
+    let (host, port) = parse_authority(authority).ok_or("invalid CONNECT authority")?;
+    // HTTP/1.0 may omit Host. When present, it must identify the same
+    // endpoint, including the port. Compare IPv6 addresses by value.
+    if let Some(value) = headers.get("host") {
+        let (name, requested) = value
+            .to_str()
+            .ok()
+            .and_then(|s| forward::authority(s, Some(443)))
+            .ok_or("invalid CONNECT Host")?;
+        let same = if host.contains(':') {
+            host.parse::<std::net::Ipv6Addr>().ok() == name.parse::<std::net::Ipv6Addr>().ok()
+        } else {
+            host.strip_suffix('.')
+                .unwrap_or(&host)
+                .eq_ignore_ascii_case(name.strip_suffix('.').unwrap_or(name))
+        };
+        if !same || requested != port {
+            return Err("CONNECT Host does not match target".into());
+        }
+    } else if version == Version::HTTP_11 {
+        return Err("missing CONNECT Host".into());
+    }
+    Ok(((host, port), headers))
 }
 
 /// Trim trailing CR/LF and optional whitespace from a line.
@@ -405,7 +579,7 @@ pub(crate) struct HttpProxyHandler {
     tag: String,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
-    auth: Arc<InboundAuth>,
+    access: Arc<ProxyAccess>,
     /// Port this inbound listens on, for `in-port` rules and the connection
     /// list. Captured at bind time, so a config that asked for port 0 reports
     /// the port the OS actually gave it.
@@ -418,14 +592,14 @@ impl HttpProxyHandler {
         tag: String,
         router: Arc<Router>,
         outbound_manager: Arc<OutboundManager>,
-        auth: Arc<InboundAuth>,
+        access: Arc<ProxyAccess>,
         listen_port: u16,
     ) -> Self {
         Self {
             tag,
             router,
             outbound_manager,
-            auth,
+            access,
             listen_port,
         }
     }
@@ -437,6 +611,15 @@ impl HttpProxyHandler {
 
     pub(crate) fn tag(&self) -> &str {
         &self.tag
+    }
+
+    fn inbound<'a>(&'a self, user: Option<&'a str>) -> InboundContext<'a> {
+        InboundContext {
+            name: Some(&self.tag),
+            inbound_type: Some("HTTP"),
+            user,
+            port: Some(self.listen_port),
+        }
     }
 
     fn route_request<'a>(
@@ -453,12 +636,7 @@ impl HttpProxyHandler {
             dst_port: Some(port),
             src_ip: peer.map(|peer| peer.ip().to_canonical()),
             src_port: peer.map(|peer| peer.port()),
-            inbound: InboundContext {
-                name: Some(&self.tag),
-                inbound_type: Some("HTTP"),
-                user,
-                port: Some(self.listen_port),
-            },
+            inbound: self.inbound(user),
             ..RouteRequest::default()
         }
     }
@@ -469,25 +647,47 @@ impl HttpProxyHandler {
         req: Request<Body>,
         peer: Option<SocketAddr>,
         user: Option<&str>,
-    ) -> Result<Response<Body>> {
+        response_budget: usize,
+    ) -> Result<Option<Response<Body>>> {
         let Some((host, port)) = parse_http_target(&req) else {
-            return Ok(error_response(
+            return Ok(Some(error_response(
                 StatusCode::BAD_REQUEST,
                 "Invalid request target",
-            ));
+            )));
         };
 
+        let method = req.method.clone();
+        #[cfg(feature = "tls-mitm")]
+        let mut req = req;
         let destination = host.parse::<IpAddr>().ok();
         let path = origin_form(req.uri.as_str());
-        let url = forward::routing_url(false, &host, port, &path);
-        let outbound_tag = self
-            .router
-            .route_http(
-                &self.route_request(&host, destination, port, peer, user),
-                None,
-                forward::http_context(req.method.as_str(), url.as_deref(), &req.headers),
-            )
-            .outbound;
+        #[cfg(feature = "tls-mitm")]
+        let origin = self
+            .access
+            .cleartext
+            .as_ref()
+            .and_then(|scope| scope.origin(&host, port).map(|name| (scope, name)));
+        #[cfg(feature = "tls-mitm")]
+        let mut policy = origin
+            .as_ref()
+            .and_then(|(scope, name)| scope.buffered(name, port, &method, &path, &req.headers));
+        #[cfg(feature = "tls-mitm")]
+        if let Some(policy) = &mut policy
+            && let Some(reply) = policy.request(&mut req.headers, &mut req.body)?
+        {
+            return Ok(Some(reply));
+        }
+        #[cfg(feature = "tls-mitm")]
+        let path = policy.as_ref().map_or(path.as_ref(), |p| p.path());
+        #[cfg(not(feature = "tls-mitm"))]
+        let path = path.as_ref();
+        let url = forward::routing_url(false, &host, port, path);
+        let decision = self.router.route_http(
+            &self.route_request(&host, destination, port, peer, user),
+            None,
+            forward::http_context(req.method.as_str(), url.as_deref(), &req.headers),
+        );
+        let outbound_tag = decision.outbound;
         tracing::debug!(%host, port, %outbound_tag, "HTTP route");
 
         let outbound = self
@@ -496,13 +696,27 @@ impl HttpProxyHandler {
             .ok_or_else(|| Error::config(format!("Outbound '{outbound_tag}' not found")))?;
 
         if outbound.is_reject() {
-            return Ok(error_response(
+            if decision.reject_drop {
+                return Ok(None);
+            }
+            if decision.reject_tinygif {
+                return Ok(Some(forward::tiny_gif(req.method == Method::HEAD)));
+            }
+            return Ok(Some(error_response(
                 StatusCode::BAD_GATEWAY,
                 "Rejected by policy",
-            ));
+            )));
         }
-        let method = req.method.clone();
         let is_head = method == Method::HEAD;
+        let body = req.body.as_bytes().unwrap_or_default();
+        let head =
+            forward::build_request_head(&method, path, &req.headers, &host, port, body.len());
+        if head.len() > PROXY_MAX_HEAD {
+            return Ok(Some(error_response(
+                StatusCode::BAD_REQUEST,
+                "Forwarded HTTP request head exceeds limit",
+            )));
+        }
 
         let target = match destination {
             Some(address) => TargetAddr::new_ip((address, port).into()),
@@ -536,49 +750,51 @@ impl HttpProxyHandler {
                 }
             })
             .map_err(|e| Error::network(format!("Failed to spawn relay thread: {e}")))?;
-        let body = req.body.as_bytes().unwrap_or_default();
-
-        forward::send_request(
-            &mut client_side,
-            &method,
-            &path,
-            &req.headers,
-            &host,
-            port,
-            body,
-        )?;
+        forward::send_request(&mut client_side, &head, body)?;
+        drop(head);
+        drop(req);
 
         client_side
             .shutdown(Shutdown::Write)
             .map_err(|e| Error::network(format!("Failed to shutdown write: {e}")))?;
 
-        forward::read_http_response(&mut client_side, is_head)
+        #[cfg(feature = "tls-mitm")]
+        let limit = |length| {
+            policy.as_ref().map_or(response_budget, |p| {
+                p.response_limit(response_budget, length)
+            })
+        };
+        #[cfg(not(feature = "tls-mitm"))]
+        let limit = |_| response_budget;
+        let response = forward::read_http_response(&mut client_side, is_head, limit)?;
+        #[cfg(feature = "tls-mitm")]
+        if let Some(policy) = &mut policy {
+            return policy.response(response).map(Some);
+        }
+        Ok(Some(response))
     }
 
-    fn handle_request(&self, req: Request<Body>, peer: Option<SocketAddr>) -> Response<Body> {
-        let Ok(user) = self.auth.authenticate_http(&req.headers) else {
+    fn handle_request(
+        &self,
+        req: Request<Body>,
+        peer: SocketAddr,
+        response_budget: usize,
+    ) -> Option<Response<Body>> {
+        let Ok(user) = self.access.auth.authenticate_http(&req.headers) else {
             tracing::info!("Rejecting unauthenticated HTTP request");
-            return proxy_auth_required();
+            return Some(proxy_auth_required());
         };
 
-        match self.forward(req, peer, user.as_deref()) {
+        match self.forward(req, Some(peer), user.as_deref(), response_budget) {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::error!("HTTP proxy error: {}", e);
-                error_response(StatusCode::BAD_GATEWAY, &format!("Proxy error: {e}"))
+                Some(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Proxy error: {e}"),
+                ))
             }
         }
-    }
-}
-
-impl Handler for HttpProxyHandler {
-    fn handle(&self, req: Request<Body>) -> Response<Body> {
-        self.handle_request(req, None)
-    }
-
-    fn handle_connected(&self, info: &ConnectionInfo, req: Request<Body>) -> Response<Body> {
-        let peer = (info.peer.port() != 0 && !info.peer.ip().is_unspecified()).then_some(info.peer);
-        self.handle_request(req, peer)
     }
 }
 
@@ -587,7 +803,7 @@ pub struct HttpInbound {
     config: InboundConfig,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
-    auth: Arc<InboundAuth>,
+    access: Arc<ProxyAccess>,
     ready: Arc<parking_lot::RwLock<bool>>,
     server: Mutex<Option<ConnectionListener>>,
 }
@@ -612,14 +828,14 @@ impl HttpInbound {
         config: InboundConfig,
         router: Arc<Router>,
         outbound_manager: Arc<OutboundManager>,
-        auth: Arc<InboundAuth>,
+        access: Arc<ProxyAccess>,
         ready: Arc<parking_lot::RwLock<bool>>,
     ) -> Self {
         Self {
             config,
             router,
             outbound_manager,
-            auth,
+            access,
             ready,
             server: Mutex::new(None),
         }
@@ -637,7 +853,7 @@ impl HttpInbound {
             self.config.tag.clone(),
             Arc::clone(&self.router),
             Arc::clone(&self.outbound_manager),
-            Arc::clone(&self.auth),
+            Arc::clone(&self.access),
             addr.port(),
         ));
         let server_config = Arc::new(proxy_server_config());
@@ -756,7 +972,7 @@ mod tests {
             client
         });
         let started = Instant::now();
-        assert!(peek_connect_head(&server).unwrap_err().contains("limit"));
+        assert!(peek_prologue(&server).unwrap_err().contains("limit"));
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(worker.join().unwrap());
     }
@@ -851,7 +1067,7 @@ mod tests {
     fn parses_a_connect_head_with_the_codec() {
         let head = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic x\r\n\r\n";
         let (authority, headers) = parse_connect_head(head).expect("head parses");
-        assert_eq!(authority, "example.com:443");
+        assert_eq!(authority, ("example.com".into(), 443));
         assert_eq!(
             headers.get("host").and_then(|v| v.to_str().ok()),
             Some("example.com:443")
@@ -863,7 +1079,15 @@ mod tests {
     fn refuses_malformed_connect_heads() {
         assert!(parse_connect_head(b"GET / HTTP/1.1\r\n\r\n").is_err());
         assert!(parse_connect_head(b"CONNECT a:1 HTTP/1.1 extra\r\n\r\n").is_err());
-        assert!(parse_connect_head(b"CONNECT a:1 HTTP/1.1\r\n\r\n").is_ok());
+        assert!(parse_connect_head(b"CONNECT a:1 HTTP/1.1\r\n\r\n").is_err());
+        assert!(parse_connect_head(b"CONNECT a:1 HTTP/1.0\r\n\r\n").is_ok());
+        assert!(parse_connect_head(b"CONNECT a:443 HTTP/1.1\r\nHost: A.\r\n\r\n").is_ok());
+        assert!(
+            parse_connect_head(b"CONNECT [::1]:80 HTTP/1.1\r\nHost: [0::1]:80\r\n\r\n").is_ok()
+        );
+        assert!(
+            parse_connect_head(b"CONNECT [::1]:80 HTTP/1.1\r\nHost: [::2]:80\r\n\r\n").is_err()
+        );
         assert!(parse_connect_head(b"CONNECT a:1 HTTP/1.1\r\n").is_err());
         assert!(parse_connect_head(b"CONNECT \x00a HTTP/1.1\r\n\r\n").is_err());
         for name in ["Host", "User-Agent", "Proxy-Authorization"] {

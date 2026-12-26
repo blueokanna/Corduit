@@ -23,13 +23,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
-struct Legacy {
+pub(super) struct Legacy {
     password: Arc<str>,
     cipher: CipherSpec,
     salts: Arc<SaltHistory>,
 }
 
-enum Method {
+pub(super) enum Method {
     Aead2017(Legacy),
     Aead2022(Arc<sip022::Keys>),
 }
@@ -115,7 +115,9 @@ impl OutboundProxy for ShadowsocksOutbound {
         let probe = crate::common::http_probe::HttpProbe::new(test_url, timeout)?;
         let target = TargetAddr::from(&probe);
         let transport = self.connect_transport(probe.remaining()?)?;
-        let stream = self.handshake_stream(probe.bound_stream(transport), &target, None)?;
+        let stream = self
+            .method
+            .handshake_stream(probe.bound_stream(transport), &target, None)?;
         probe.finish_stream(Box::new(stream))
     }
 
@@ -133,7 +135,9 @@ impl super::TcpDialer for ShadowsocksOutbound {
         super::tcp::check_cancelled(cancel)?;
         let transport = self.connect_transport(Duration::from_secs(30))?;
         super::tcp::check_cancelled(cancel)?;
-        Ok(Box::new(self.handshake_stream(transport, target, None)?))
+        Ok(Box::new(
+            self.method.handshake_stream(transport, target, None)?,
+        ))
     }
 }
 
@@ -153,7 +157,7 @@ impl super::StreamHandshake for ShadowsocksOutbound {
                 "Shadowsocks stream cannot bypass a transport plugin",
             ));
         }
-        Ok(Box::new(self.handshake_stream(
+        Ok(Box::new(self.method.handshake_stream(
             transport,
             target,
             Some(end),
@@ -175,7 +179,32 @@ impl ShadowsocksOutbound {
 
     fn open_uot(&self, magic: &TargetAddr, end: Instant) -> Result<BoxStream> {
         let transport = self.connect_transport(left(end)?)?;
-        let stream = self.handshake_stream(transport, magic, Some(end))?;
+        self.method.open_over(transport, magic, end)
+    }
+}
+
+impl From<Credentials<'_>> for Method {
+    fn from(credentials: Credentials<'_>) -> Self {
+        match credentials {
+            Credentials::Aead2017(cipher, password) => Self::Aead2017(Legacy {
+                cipher,
+                password: password.into(),
+                salts: Arc::default(),
+            }),
+            Credentials::Aead2022(keys) => Self::Aead2022(keys),
+        }
+    }
+}
+
+impl Method {
+    /// Run just the address and stream handshake on the supplied transport.
+    pub(super) fn open_over(
+        &self,
+        transport: BoxStream,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        let stream = self.handshake_stream(transport, target, Some(end))?;
         stream.handshake_end.set(None);
         Ok(Box::new(stream))
     }
@@ -186,8 +215,8 @@ impl ShadowsocksOutbound {
         target: &TargetAddr,
         deadline: Option<Instant>,
     ) -> Result<ShadowsocksStream> {
-        let address = self.build_address_header(target)?;
-        let legacy = match &self.method {
+        let address = build_ss_address_header(target)?;
+        let legacy = match self {
             Method::Aead2022(keys) => return keys.connect(transport, &address, deadline),
             Method::Aead2017(legacy) => legacy,
         };
@@ -216,7 +245,9 @@ impl ShadowsocksOutbound {
         stream.handshake_end.set(deadline);
         Ok(stream)
     }
+}
 
+impl ShadowsocksOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
         let opts = ShadowsocksOptions::parse(&config)?;
         if !opts.udp && !config.options.contains_key("udp") {
@@ -229,14 +260,7 @@ impl ShadowsocksOutbound {
             relay_compatible: ShadowsocksOptions::allows_relay_options(&config),
             server: opts.server.to_owned(),
             port: opts.port,
-            method: match opts.credentials {
-                Credentials::Aead2017(cipher, password) => Method::Aead2017(Legacy {
-                    cipher,
-                    password: password.into(),
-                    salts: Arc::default(),
-                }),
-                Credentials::Aead2022(keys) => Method::Aead2022(keys),
-            },
+            method: opts.credentials.into(),
             udp_enabled: opts.udp,
             uot: opts.uot.map(super::uot::Client::new),
             plugin: opts.plugin,
@@ -246,6 +270,7 @@ impl ShadowsocksOutbound {
     }
 
     /// Build SOCKS5-style address header for Shadowsocks
+    #[cfg(test)]
     fn build_address_header(&self, target: &TargetAddr) -> Result<Vec<u8>> {
         build_ss_address_header(target)
     }

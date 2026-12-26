@@ -30,6 +30,8 @@ pub struct CorduitConfig {
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct GeneralConfig {
     #[njson(default)]
+    pub sniffer: Option<crate::engine::config::SnifferSettings>,
+    #[njson(default)]
     pub tun: crate::engine::config::TunSettings,
     pub socks_port: Option<u16>,
     pub mixed_port: Option<u16>,
@@ -48,6 +50,8 @@ pub struct GeneralConfig {
 /// DNS configuration for FFI
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct DnsConfig {
+    #[njson(default)]
+    pub ipv6: Option<bool>,
     pub enable: bool,
     pub listen: String,
     pub nameservers: Vec<String>,
@@ -77,6 +81,12 @@ pub struct DnsConfig {
     pub direct_nameserver: Vec<String>,
     #[njson(default, alias = "direct-nameserver-follow-policy")]
     pub direct_nameserver_follow_policy: bool,
+    #[njson(default, alias = "use-local-host-item-for-proxy")]
+    pub use_local_host_item_for_proxy: bool,
+    #[njson(default, alias = "encrypted-dns-follow-outbound-mode")]
+    pub encrypted_dns_follow_outbound_mode: bool,
+    #[njson(default, alias = "concurrent-encrypted-dns")]
+    pub concurrent_encrypted_dns: bool,
     /// When an answer is suspect enough to re-resolve through `fallback`.
     #[njson(default)]
     pub fallback_filter: Option<DnsFallbackFilterDto>,
@@ -95,6 +105,8 @@ pub struct DnsConfig {
     #[njson(default)]
     #[njson(with = "crate::common::json_map")]
     pub hosts: std::collections::HashMap<String, String>,
+    #[njson(default, with = "crate::common::json_map")]
+    pub aliases: std::collections::HashMap<String, String>,
     /// Whether `hosts` is consulted. `None` keeps the engine default.
     #[njson(default)]
     pub use_hosts: Option<bool>,
@@ -163,6 +175,14 @@ pub struct RuleConfig {
     /// `no-resolve` modifier, carried through to the engine unchanged.
     #[njson(default)]
     pub no_resolve: bool,
+    #[njson(default)]
+    pub extended_matching: bool,
+    #[njson(default)]
+    pub pre_matching: bool,
+    #[njson(default)]
+    pub reject_tinygif: bool,
+    #[njson(default)]
+    pub reject_drop: Option<bool>,
     /// Child rules for `and` / `or` / `not`, carried through as untyped values
     /// so nesting depth is not fixed by this DTO.
     #[njson(
@@ -409,6 +429,14 @@ pub struct RuleDto {
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct DnsConfigDto {
     pub enable: bool,
+    #[njson(default = "dns_ipv6_default")]
+    pub ipv6: bool,
+    #[njson(default)]
+    pub use_local_host_item_for_proxy: bool,
+    #[njson(default)]
+    pub encrypted_dns_follow_outbound_mode: bool,
+    #[njson(default)]
+    pub concurrent_encrypted_dns: bool,
     pub listen: String,
     pub enhanced_mode: String,
     pub nameservers: Vec<String>,
@@ -438,6 +466,8 @@ pub struct DnsConfigDto {
     /// exported: a UI only needs the count, and a hosts file can be large.
     #[njson(default)]
     pub host_count: usize,
+    #[njson(default)]
+    pub alias_count: usize,
     #[njson(default)]
     pub proxy_server_host_count: usize,
     #[njson(default)]
@@ -632,10 +662,18 @@ impl DnsConfigDto {
     }
 }
 
+fn dns_ipv6_default() -> bool {
+    true
+}
+
 impl Default for DnsConfigDto {
     fn default() -> Self {
         Self {
             enable: false,
+            ipv6: dns_ipv6_default(),
+            use_local_host_item_for_proxy: false,
+            encrypted_dns_follow_outbound_mode: false,
+            concurrent_encrypted_dns: false,
             listen: "127.0.0.1:53".to_string(),
             enhanced_mode: "redir-host".to_string(),
             nameservers: vec!["8.8.8.8".to_string(), "1.1.1.1".to_string()],
@@ -651,6 +689,7 @@ impl Default for DnsConfigDto {
             fake_ip_filter: Vec::new(),
             fake_ip_ttl: 10,
             host_count: 0,
+            alias_count: 0,
             proxy_server_host_count: 0,
             use_hosts: true,
             cache_size: 4096,
@@ -753,6 +792,10 @@ impl DnsConfigDto {
     pub fn from_dns_config(config: &crate::engine::DnsConfig) -> Self {
         Self {
             enable: config.enable,
+            ipv6: config.ipv6,
+            use_local_host_item_for_proxy: config.use_local_host_item_for_proxy,
+            encrypted_dns_follow_outbound_mode: config.encrypted_dns_follow_outbound_mode,
+            concurrent_encrypted_dns: config.concurrent_encrypted_dns,
             listen: config.listen.clone(),
             enhanced_mode: config.enhanced_mode.as_str().to_string(),
             nameservers: config.nameservers.clone(),
@@ -773,6 +816,7 @@ impl DnsConfigDto {
             fake_ip_filter: config.fake_ip_filter.clone(),
             fake_ip_ttl: config.fake_ip_ttl,
             host_count: config.hosts.len(),
+            alias_count: config.aliases.len(),
             proxy_server_host_count: config.proxy_server_hosts.len(),
             use_hosts: config.use_hosts,
             cache_size: config.cache_size,

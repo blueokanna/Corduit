@@ -93,6 +93,28 @@ NextJson 原生解码 JSON、TOML 和 YAML。JSON 与 YAML 均按转义还原后
 | `external_ui` | string? | — | 当前构建不提供静态面板文件，严格导入拒绝此设置 |
 | `secret` | string? | — | 控制器密钥 |
 
+## sniffer
+
+Clash 使用顶层 `sniffer`。原生配置和宿主 JSON 使用 `general.sniffer`。同一项只能声明一次。以下配置允许按端口观察协议，保留原连接目标。
+
+```yaml
+sniffer:
+  strategy: on
+  force-dns-mapping: false
+  parse-pure-ip: true
+  skip-domain: ['+.private.example']
+  sniff:
+    HTTP: {ports: [80, '8080-8880'], override-destination: false}
+    TLS:  {ports: [443, 8443], override-destination: false}
+    QUIC: {ports: [443, 8443], override-destination: false}
+```
+
+省略整个配置时，内核按规则需要观察 TCP 和数据报协议。显式配置 `sniffer` 后，`strategy` 可选 `auto`、`on`、`off`，也可单独使用布尔值 `enable`。两者均省略时启用。省略 `sniff` 时使用表中三个协议和端口，显式列出协议时只处理所列协议。端口范围为 1–65535，每个协议最多 256 个区间。
+
+`override-destination` 默认为 `false`，协议级设置优先。原始域名优先，`force-domain` 命中或 `force-dns-mapping` 作用于已映射连接时，允许按对应协议设置改写目标。`skip-domain` 优先。关闭 `parse-pure-ip` 可跳过没有映射的纯 IP 目标。改写仍受原目标拒绝规则、局域网保护和监听器授权约束。
+
+TCP 最多等候 150 毫秒，读取至多 16 KiB 的 HTTP 请求头或 TLS ClientHello。QUIC v1/v2 使用通过校验的 Initial 数据重组 ClientHello，每个未完成握手暂存至多 3 秒、24 个数据报、32 KiB，全进程最多 256 个。缺少可用 SNI 时不会据此改写目标。协议嗅探无需安装根证书。
+
 ## tun
 
 Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.tun`，两者同时出现会使导入失败。字段接受连字符或下划线写法，同一字段只能出现一次。[完整桌面配置](../README.zh-CN.md#桌面流量接管与-dns)采用规则模式和双栈出口。
@@ -122,10 +144,15 @@ Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `enable` | bool | `false` | 启动面向客户端的 DNS 监听器（UDP + TCP 同一地址） |
+| `ipv6` | bool | `true` | 关闭时仅查询 A，AAAA 请求返回空应答。上游及显式连接仍可使用 IPv6 地址。TUN 还受 `general.ipv6` 约束 |
+| `concurrent_encrypted_dns` | bool | `false` | 对最多 16 个加密主上游并发查询。未启用跟随出站模式时要求 `DIRECT` 是直连出站。与回退列表、显式代理组及本地 DNSSEC 校验互斥 |
 | `listen` | string | `127.0.0.1:53` | 监听地址；`enable` 为真时解析失败就算配置错误 |
 | `nameservers` | string[] | `8.8.8.8, 1.1.1.1` | 主上游。写法见下 |
+| `ipv6` | bool | `true` | 关闭后地址解析只查询 A，AAAA 问题返回空答案。仍允许 IPv6 上游传输和显式 IPv6 连接 |
+| `concurrent_encrypted_dns` | bool | `false` | 并发查询默认加密组，最多 16 个端点。未启用出站选路时需要真实的 `DIRECT` 出站 |
+| `encrypted_dns_follow_outbound_mode` | bool | `false` | 让 TCP DNS、DoT、DoH、DoQ 和 DoH3 跟随实例出站模式。另接受 `encrypted-dns-follow-outbound-mode` |
 | `fallback` | string[] | `[]` | 配置回退上游后，符合过滤条件的主上游应答才会触发复查 |
-| `default_nameserver` | string[] | `[]` | 解析上游主机名，需要 IP 字面量。未设置时优先使用 `nameservers` 或 `fallback` 中的 IP。仍无可用地址时，桌面 TUN 接管期间使用物理 DNS 快照，未接管时使用系统解析器 |
+| `default_nameserver` | string[] | `[]` | 解析上游主机名，需要 IP 字面量。未设置时优先使用直连 `nameservers` 或 `fallback` 中的 IP。普通直连上游可继续使用物理 DNS 快照或系统解析器，跟随出站模式的端点禁止此回退 |
 | `nameserver_policy` | map | `{}` | 裸域名精确匹配。`+.example.com`、`*.example.com` 和 `.example.com` 匹配域名及子域。优先匹配更具体的规则 |
 | `proxy_server_nameserver` | string[] | `[]` | 只解析代理服务器主机名 |
 | `proxy_server_nameserver_policy` | map | `{}` | 节点专用分域策略。仅设置策略且未命中时使用普通解析器 |
@@ -140,8 +167,9 @@ Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.
 | `fake_ip_range` | string | `198.18.0.1/16` | fake-IP 池（必须 IPv4，/16–/24） |
 | `fake_ip_filter` | string[] | `[]` | 返回真实地址的域名，支持域名模式及规则集引用，见 [Fake-IP 过滤](#fake-ip-过滤) |
 | `fake_ip_ttl` | u32 | `10` | 交给客户端的 fake 地址 TTL（秒），实际值不会超过 TUN Fake-IP 租约寿命 |
-| `hosts` | map | `{}` | 静态映射先于缓存和上游。值须为 IP 地址，键支持精确域名和通配模式，禁止单独的 `*`。精确映射优先于通配映射 |
+| `hosts` | map | `{}` | 静态映射先于缓存和上游。值可为单个 IP 或最多 128 个逗号分隔的 IP，导入时也接受 IP 数组。支持双栈，按首次出现顺序去重。精确域名优先于通配模式，禁止单独的 `*` |
 | `use_hosts` | bool | `true` | 是否启用 `hosts` |
+| `aliases` | map | `{}` | 精确域名到域名的本地 DNS 别名，要求启用 `use_hosts`。最多 256 项、8 跳，不接受循环、IP、通配符或 `localhost` |
 | `dnssec` | bool | `false` | 使用 RecurseX 在本地验证 DNSSEC 签名链 |
 | `dnssec-trust-anchors` | DS[] | RecurseX 默认值 | 可选的自定义信任锚。指定时必须启用 DNSSEC |
 | `persist` | object | 关闭 | 指定缓存目录、保存周期与快照读取上限，见[持久化缓存](#持久化缓存) |
@@ -154,6 +182,15 @@ Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.
 表中最后五项缓存与预算参数也接受连字符写法，例如 `query-budget-ms`。同一字段的两种写法不能并存。引导解析单独使用 3 秒预算，路由和拨号也可能更早超时。TUN 转发的真实上游地址取剩余 TTL、配置上限与 60 秒三者中的最小值，复用过期应答时返回 0。静态映射使用 RecurseX 默认的 60 秒 TTL，Fake-IP 按 `fake_ip_ttl` 和租约寿命中较短的一项应答。
 
 ### 节点和直连分流
+
+TCP DNS、DoT、DoH、DoQ 和 DoH3 支持两种互斥的选路方式。DoQ 和 DoH3 需要 `quic` 特性和支持 UDP 的出站。每条 QUIC 连接固定使用同一节点和 UDP 关联。
+
+- **显式策略组**。Clash 使用 `https://1.1.1.1/dns-query#出口`，原生配置使用 `https://1.1.1.1/dns-query#proxy=出口`。主上游最多 16 个端点，须使用 IP 字面量、指定同一已声明的组，并配置独立的 `proxy-server-nameserver`。按配置顺序重试。
+- **跟随出站模式**。设置 `dns.encrypted-dns-follow-outbound-mode: true` 后，主上游及分域上游跟随实例的直连、全局或规则模式。规则匹配解析器的原始域名、实际 IP、端口和[协议](Rules.md)。普通 UDP DNS 保持直连。域名端点优先使用静态映射，其次使用 `default-nameserver` 或直连主组的 UDP 地址。缺少引导地址或发生代理节点解析递归时，相关连接失败，内核不会自动改走系统解析或直连。多端点并发查询取首个通过协议校验的应答。
+
+离线校验会拒绝缺少静态映射和独立引导地址的自动选路域名端点。同组的其他代理上游 IP 和节点专用的 `proxy-server-nameserver` 都不能作为引导地址。并发查询优先采用 `NOERROR` 或 `NXDOMAIN`，先到的 `SERVFAIL`、`REFUSED` 不会中断其他查询。清理内存缓存会同时更换拨号使用的引导解析器，独立监听器保留自己的缓存。
+
+两种方式均禁止同组明文与加密上游混用、额外的 `fallback` 和本地 DNSSEC 验证。每个解析器同时最多执行 32 次代理交换，`query_budget_ms` 包含上游引导、拨号和重试。详见[代理缓存与端点限制](Profile-Workflows.zh-CN.md#导入与启用)。
 
 以下 Clash 配置分别指定普通查询、代理节点和直连目标的上游。文档地址需替换为实际可达的解析器。
 
@@ -171,11 +208,19 @@ dns:
   direct-nameserver-follow-policy: true
 ```
 
-同名域名可得到不同地址。路由判断使用普通解析器，实际拨号按角色选择。交由远端代理解析的域名保留原值。选定上游后，超时或否定应答不会引发跨组或系统重试。各角色独立缓存，持久化文件也分开保存。
+同名域名可得到不同地址。路由判断使用普通解析器，实际拨号按角色选择。默认向远端代理传递原域名。选定上游后，超时或否定应答不会引发跨组或系统重试。各角色独立缓存，持久化文件也分开保存。
 
-两个策略表都接受逗号分隔的选择器，共享同一组上游。域名的大小写、末尾根点和等价后缀写法不影响判重。重复选择器会使导入失败。普通默认上游写在 `nameserver`。
+`dns.use-local-host-item-for-proxy` 默认关闭。启用时要求 `use-hosts` 为真。命中静态 `hosts` 的请求在代理握手或 UDP 封装时使用映射地址，保留原始端口。代理链只改写最终目标，保留中间节点名与 UoT 控制域名。`proxy-server-hosts` 只用于解析节点。多地址映射随机选择一个 IP。持续 UDP 收发时，每个回包接收端最多保留 256 个原始目标的选择。即使多个域名指向同一个 IP 和端口，回包仍按原始目标分派。此过程不发起网络查询。
 
-`nameserver-policy` 和 `proxy-server-nameserver-policy` 都支持 `rule-set:internal` 和 `geosite:private`。前者须引用 `behavior: domain` 的规则提供器，后者可通过 `geosite-providers` 映射到同类提供器。每张表最多 64 个动态选择器。静态域名模式优先，其次是规则集，最后是 GeoSite，同类按名称升序匹配。
+两个策略表都接受逗号分隔的选择器，共享同一组上游。域名的大小写、末尾根点和等价后缀写法不影响判重。静态 `hosts` 和 `proxy-server-hosts` 也分别判重，同一张表内不能同时使用 `+.example.org`、`*.example.org` 或 `.example.org` 表示同一后缀。普通默认上游写在 `nameserver`。
+
+导入模块的 `[Host]` 时，精确域名与前导 `*.` 均可映射至固定 IP 或 `server:` 指定的解析器。每个静态条目最多 128 个地址，按出现顺序去重。每个模块最多 256 项解析策略、128 组上游，每组最多 16 个端点。支持 UDP 字面 IP、`tcp://`、`tls://`、`https://`、`h3://` 和 `quic://`，后两种分别使用 DoH3 和 DoQ。解析器名称在同一模块中有精确 IP 映射时，导入器展开地址并保留校验名称。增强模式的 `system` 和 `syslib` 需要宿主通过 [profile_copy](Profile-Workflows.zh-CN.md) 提供 `system_dns` 快照。`force-syslib` 暂不支持。
+
+简单策略中的 `*.example.org` 会转为 `*.*.example.org`，只匹配子域。含复杂通配符、需要保留宽泛策略优先级或超过 128 条策略的批次使用 `host-glob:序号:模式`，例如 `host-glob:3:stun?.example.org`。每张策略表最多 256 个此类选择器。序号为 1 至 65535 的整数，序号和模式各自唯一，按序号升序取首个匹配项。`*` 可跨越点号，`?` 匹配一个非点字符。同组上游共享内存缓存。
+
+连续导入时，新批次的有序选择器从已有最大序号之后追加。已有普通通配策略优先于后续批次。若新静态映射会覆盖已有普通域名策略或有序策略，整次合并失败。静态地址仍优先于实时规则集和 GeoSite。
+
+`nameserver-policy` 和 `proxy-server-nameserver-policy` 都支持 `rule-set:internal` 和 `geosite:private`。前者须引用 `behavior: domain` 的规则提供器，后者可通过 `geosite-providers` 映射到同类提供器。每张表最多 64 个动态选择器。普通域名模式优先，其次是带序号的 `host-glob:`、规则集和 GeoSite。规则集和 GeoSite 在各自类别内按名称升序匹配。
 
 一次解析的 A 和 AAAA 共用选定的上游组。提供器刷新后，下一次查询使用新规则。动态组分别使用内存缓存，不写入磁盘快照。普通解析、TUN 和独立 UDP/TCP 监听都支持动态策略。首次下载规则集前，若下载主机需要本地解析，请为它配置静态 `hosts` 或域名策略。规则源尚未就绪时，不会绕过策略去查询默认服务器。
 
@@ -186,6 +231,8 @@ dns:
 ### Fake-IP 过滤
 
 在 TUN 中启用 Fake-IP 后，命中下列任意一项的域名走真实 DNS。裸域名按后缀匹配。`time.*.test` 中的星号匹配一级，`*.stun.*.*` 匹配任意前缀，`*` 匹配全部。
+
+`host-glob:` 采用整名匹配。`host-glob:time.example.org` 只匹配该域名，`host-glob:*-update.example.org` 也匹配 `a.b-update.example.org`。`?` 只匹配一个非点字符。最多配置 128 项整名模式，每项最多 16 个通配符。模块的 `always-real-ip` 正向追加列表使用这种写法。保留地址 `198.18.0.244` 不分配给普通 Fake-IP 租约，详见[提前拒绝规则](Rules.md)。
 
 ```yaml
 dns:
@@ -246,6 +293,12 @@ frame-limit = 33554432
 
 引擎、监听器和独立回退解析器按角色及 DNS 策略隔离快照。引导解析、物理 DNS 和订阅预加载不写入该目录。恢复按原到期时间计算剩余 TTL，不继承已验证标记。`persist_dns_cache` 同步保存活动引擎缓存，未初始化时返回 0。监听器由自己的维护线程保存。更换策略后，旧文件可在引擎停机时清理。
 
+同一进程内，每份快照同一时间只允许一个写入者。独立监听器停止后，仍存活的解析器副本会继续占用该文件。其他实例使用内存缓存。切网后，进程只恢复本次切网以来已完成写入的快照。进程重启后无法从文件判断物理网络是否相同。需要跨进程隔离时，请为每个网络使用独立目录或关闭持久化。
+
+物理网络变化后，宿主在持有套接字的进程内调用 `notify_network_change`。引擎及托管监听器按需重建解析器，丢弃旧网络的迟到应答。监听端口、客户端限流和有效的 Fake-IP 租约保持不变。
+
+`system://physical` 使用当前物理网络的明文 UDP DNS。移动宿主首次启动和切网时传入 `{"system_dns":["192.0.2.53","2001:db8::53"]}`，断网或无法确定物理网络时传入 `{"system_dns":[]}`。地址必须来自隧道外的接口，禁止传入 VPN 或本地监听地址。分域组必须单独使用该选择器，缺少地址时返回 `SERVFAIL`。默认组可另含字面 IP 的 UDP 上游，此时禁止配置 `fallback`。含动态物理 DNS 的配置不能启用 `persist`。
+
 ## inbounds（入站）
 
 ```json
@@ -297,7 +350,7 @@ Rust 宿主可调用 `OutboundConfig::icon_metadata()` 读取完整设置。DTO 
 | Shadowsocks | `shadowsocks` / `ss` | `password`、`cipher`（2017 AEAD 或 [2022](Transports.zh-CN.md#shadowsocks-2022)）、`udp`、`udp-over-tcp`、`udp-over-tcp-version`。SIP003 使用 `plugin` 与 `plugin-opts`，支持 `obfs`、`simple-obfs`、`obfs-local`、`v2ray-plugin` 和 `shadow-tls`。 |
 | ShadowsocksR | `shadowsocksr` / `ssr` | `password`, `cipher`（SSR 方法名，如 `aes-256-cfb`、`chacha20-ietf`、`rc4-md5`）, `protocol`（`origin` / `auth_sha1_v4` / `auth_aes128_md5` / `auth_aes128_sha1`）, `obfs`（`plain` / `http_simple` / `http_post` / `tls1.2_ticket_auth`）, `obfs-host`（伪装域名；逗号分隔时每次连接随机取一个，末位是数字的域名会被丢弃——SNI 里出现 IP 本身就是特征；含空白/控制字节或超长的值在解析时直接报错）, `protocol-param`（`uid:key`） |
 | ShadowTLS（需 `shadowtls` 特性） | `shadowtls` / `shadow-tls` | `version` 为 1、2 或 3，默认 3。v2、v3 要求 `password`。`sni` 必填，多个主机名用 `;` 或 `,` 分隔。另支持 `alpn`、`insecure`、`skip-cert-verify`。v3 的 `fingerprint` 可选 `chrome`、`randomized`、`off`，默认 `chrome`。v1、v2 使用 `off`。 |
-| NaiveProxy | `naive` / `naiveproxy` / `naive-proxy` / `naive+https` | HTTP/2 CONNECT，强制校验证书。可选 `username`（别名 `user`）与 `password` 必须成对提供，`sni` 与 `server-name` 互斥。显式指定时仅接受 `alpn: [h2]` 和 `tls: true`。UDP 需对端支持 `udp-over-tcp`，默认关闭。 |
+| NaiveProxy | `naive` / `naiveproxy` / `naive-proxy` / `naive+https` / `naive+quic` | 默认 HTTP/2 CONNECT，`quic: true` 或 `alpn: [h3]` 选择 HTTP/3，需 `quic` 特性。`type: naive+quic` 固定使用 HTTP/3，导出为 `type: naive` 和 `quic: true`。只允许单个 ALPN，显式选项需一致。强制校验证书。可选 `username`（别名 `user`）与 `password` 必须成对提供，`sni` 与 `server-name` 互斥。UDP 需对端支持 `udp-over-tcp`，默认关闭。 |
 | MASQUE | `masque` / `connect-udp` | `server`、`port`，可选 `sni`、`alpn` 和成对的 `username`、`password`。校验代理证书，支持 HTTP/3、HTTP/2 扩展 CONNECT 和 HTTP/1.1 Upgrade。仅适用于 UDP 路由 |
 | MASQUE IP | `connect-ip` | `sni`、成对的 `username` 和 `password`、`alpn`。只接受 HTTP/2 和 HTTP/1.1。需启用 `ip-tunnel`，可转发 TCP 和 UDP、经隧道探测 HTTP 延迟或作为 TCP 链首跳 |
 | Snell | `snell` | `psk`、`version`（3 至 6，默认 4）、`udp`、`client-id`。v3–v5 支持 `obfs`、`obfs-host`、`obfs-uri`。v6 支持 `mode` 和 `user-key`。每条 TCP 隧道使用独立连接。 |
@@ -316,7 +369,8 @@ Rust 宿主可调用 `OutboundConfig::icon_metadata()` 读取完整设置。DTO 
 | SSH | `ssh` | 必填 `username` 和 `host-key`。主机公钥接受 OpenSSH `SHA256:` 指纹或 `ssh-ed25519` 公钥。`password` 与内联未加密 OpenSSH Ed25519 `private-key` 二选一。TCP 使用 `direct-tcpip`，UDP 可通过 `udp: true` 启用 OpenSSH 点对点隧道。[UDP 配置](Transports.zh-CN.md#ssh-udp) |
 | ShadowQUIC | `shadowquic` | 需 `quic` 特性。必填 `username`、`password` 及域名形式的 `sni` 或 `server-name`。`udp` 默认开启。 |
 | OpenVPN | `openvpn` | 需 `ip-tunnel` 特性。支持 IPv4 或双栈 TUN、AES-GCM。`proto` 可选 `tcp` 或 `udp`，默认 TCP。`mtu` 为 576 至 1500，默认 1400。服务端分配 IPv6 时至少需要 1280。可使用成对的 `username` 和 `password`、成对的 `client-cert` 和 `client-key`，或同时使用两组凭据。客户端证书需要 TLS 1.3。`ca-cert` 替换系统信任根。必须验证服务器证书。按服务端设置选填 `tls-auth` 或 `tls-crypt`，两者互斥。仅 `tls-auth` 接受 `auth` 和 `key-direction`。[控制通道配置](Transports.zh-CN.md#openvpn-控制通道) |
-| SOCKS4 / SOCKS4a | `socks4` / `socks4a` / `socks4-a` | `version` 可选 `4` 或 `4a`，默认 `4a`。`user-id` 也接受 `username`。默认由远端解析域名，`version: 4` 由本机解析。两者均拒绝 IPv6 目标 |
+| 数独 | `sudoku` | 原生 KIP 客户端。需要 `key`，支持两种 AEAD、自定义布局和 TCP 隧道内的 UDP。[参数与限制](Transports.zh-CN.md#数独) |
+| SOCKS4 / SOCKS4a | `socks4` / `socks4a` / `socks4-a` | `version` 可选 `4` 或 `4a`，默认 `4a`。`user-id` 也接受 `username`。默认由远端解析域名，`version: 4` 由本机解析。两者的 TCP 目标均不支持 IPv6。仅 4a 可显式启用 UoT。 |
 | HTTP / HTTPS | `http` | `username`、`password`、`tls`、`sni`、`skip-cert-verify`、`alpn`、`fingerprint`（需 `tls13`）。HTTPS 使用 `tls: true` 或 `security: tls`。该出站使用 HTTP/1.1 CONNECT，ALPN 应保留 `http/1.1` |
 | 选择组 | `selector` / `select` | `outbounds: [tag,...]`，可选 `use: [provider]` |
 | 测速组 | `url-test` / `urltest` | `outbounds`, `url`, `interval` |
@@ -331,7 +385,9 @@ Rust 宿主可调用 `OutboundConfig::icon_metadata()` 读取完整设置。DTO 
 
 > ShadowTLS v1 完成 TLS 1.2 握手后转发原始 TCP 流。v2 支持 TLS 1.2 和 1.3，并在首个客户端记录携带服务端握手字节的 HMAC-SHA1 截断值。v3 使用 TLS 1.3，两个方向独立维护滚动 HMAC-SHA1。默认校验证书。
 
-> **NaiveProxy** 仅支持经验证的 TLS 和 HTTP/2。每个 CONNECT 隧道承载一条 TCP 流，伪头仅含 `:method` 和 `:authority`（RFC 9113 §8.3.1）。客户端发送 `padding` 和 `padding-type-request: 1, 0`。服务端用 `padding-type-reply` 选择类型 1 或 0，重复或未知类型会使握手失败。旧版服务端省略该字段时，响应中有 `padding` 就使用类型 1，否则使用类型 0。类型 1 在收发两个方向分别处理前 8 条记录，随后直接传输 TCP 数据。记录可以跨 HTTP/2 DATA 帧，流量控制计入记录头和填充字节。
+> **NaiveProxy** 支持 `naive+https://` 和 `naive+quic://` 分享链接，分别选择 HTTP/2 和 HTTP/3。每个普通 CONNECT 的伪头仅含 `:method` 和 `:authority`。客户端发送 `padding` 和 `padding-type-request: 1, 0`。服务端用 `padding-type-reply` 选择类型 1 或 0，重复或未知类型会使握手失败。旧版服务端省略该字段时，响应中有 `padding` 就使用类型 1，否则使用类型 0。类型 1 在收发两个方向分别处理前 8 条记录。记录可以跨 DATA 帧。`extra-headers` 最多 32 项，计入每项 32 字节开销后不超过 8 KiB。认证、分帧和填充字段禁止覆盖。
+
+> **ShadowTLS** 单独使用时承载 TCP。配置 `ss-opts` 可以在隧道内运行 Shadowsocks，其中只填写 `cipher`（或 `method`）与 `password`。此时可设置 `udp: true` 或 `udp-over-tcp: true` 启用 UoT，版本可选 1 或 2，对端需支持相同的内层协议。
 >
 **MASQUE 出站** 默认协商 HTTP/2 或 HTTP/1.1。显式选择 `alpn: [h2]` 或 `alpn: [http/1.1]` 后只允许该协议，协商失败即终止。只有 CONNECT-UDP 支持 `alpn: [h3]`，需要 `quic` 特性。代理地址为 IP 时需用 `sni` 指定证书对应的 DNS 名称。`udp` 可省略或设为 `true`。上文的 RecurseX DNS 上游仍使用 HTTP/1.1。
 
@@ -351,7 +407,7 @@ CONNECT-UDP 双方启用 `SETTINGS_H3_DATAGRAM` 且 QUIC 对端声明最大数�
 >
 > Snell 默认选择 v4。v6 两端的 `mode` 须一致。`default` 使用由 PSK 派生的记录整形，`unshaped` 使用加密记录，`unsafe-raw` 承载明文。`user-key` 是 v6 的 `client-id` 别名，最长 255 字节。
 >
-> Shadowsocks SIP003 支持 `obfs` 的 `http` 和 `tls` 模式、`v2ray-plugin` 的 `websocket` 模式，以及要求 `shadowtls` 特性的 `shadow-tls` v1–v3。配置插件后原生 UDP 关闭。Shadowsocks 和 NaiveProxy 可通过 `udp-over-tcp: true` 将数据报封装到 TCP 流。`udp-over-tcp-version` 可选 1 或 2，默认 2。两端必须使用相同版本。该选项与 `udp: false` 互斥。
+> Shadowsocks SIP003 支持 `obfs` 的 `http` 和 `tls` 模式、`v2ray-plugin` 的 `websocket` 模式，以及要求 `shadowtls` 特性的 `shadow-tls` v1–v3。配置插件后原生 UDP 关闭。HTTP CONNECT、SOCKS4a、SOCKS5、Shadowsocks 和 NaiveProxy 可通过 `udp-over-tcp: true` 将数据报封装到 TCP 流。`udp-over-tcp-version` 可选 1 或 2，默认 2。两端必须使用相同版本。该选项与 `udp: false` 互斥。
 >
 > 同样地，`fingerprint` 需要 `tls13` feature，`security: reality` 需要 `reality` feature（隐含 `tls13`）。REALITY 只实现客户端：session id 按参考格式密封（version/时间/short-id + AES-256-GCM，AAD 为 session-id 清零后的 ClientHello），服务端认证用临时证书证明（证书签名字段 = HMAC-SHA512）；`mldsa65-verify` 未实现，配置里出现会直接报错，收到真证书（回落/MITM）是硬错误。不宣告证书压缩（RFC 8879）与 ALPS。
 >
@@ -367,7 +423,9 @@ Hysteria 2 的上传限制采用令牌桶，突发容量为 20 毫秒的发送�
 
 WireGuard 出站仅连接已配置的对端；节点发现、控制面和组网分别由独立的 `tailscale` 与 `easytier` 出站提供。
 
-每个出站配置一个对端和一个隧道内地址，地址可以带前缀长度。`ip`、`ipv6`、`localAddress` 与 `local-address` 互斥。`privateKey`、`publicKey` 或 `peer-public-key`、`presharedKey` 或 `pre-shared-key` 分别是对应密钥的别名。密钥由 32 字节经 Base64 编码。拒绝重复别名、`reserved` 和 `udp: false`。域名目标使用内核解析策略，选择与隧道内地址同族的单播地址。外层对端可独立使用 IPv4 或 IPv6。
+每个出站配置一个对端。单栈可用 `local-address` 或 `localAddress`，也可用 `ip` 指定 IPv4、`ipv6` 指定 IPv6。双栈同时填写 `ip` 和 `ipv6`，MTU 至少为 1,280。地址可带前缀长度。`privateKey`、`publicKey` 或 `peer-public-key`、`presharedKey` 或 `pre-shared-key` 分别是对应密钥的别名。密钥由 32 字节经 Base64 编码。拒绝重复别名和 `udp: false`。`reserved` 可填写三个字节组成的数组或对应的 Base64 字符串，与 `amnezia-wg-option` 互斥。
+
+域名目标默认使用内核解析策略。设置 `remote-dns-resolve: true` 时需同时填写 `dns`，提供 1 至 8 个隧道内可达的 DNS 服务器 IP。查询使用隧道内的 UDP 53，遇到截断响应在同一隧道内改用 TCP 53。失败时不会回退到系统 DNS。此模式允许下一跳使用域名。外层对端可独立使用 IPv4 或 IPv6。
 
 同一出站共享一个外层 UDP 套接字，内层最多 256 个 TCP 和 UDP 会话，包含尚未释放的关闭中连接。TCP 由进程内协议栈处理握手、重传、流量控制和半关闭。异步 UDP 按调用方与目标复用，闲置 60 秒或调用方释放后回收。单次 UDP 载荷上限为内层 MTU 减去 IPv4 的 28 字节或 IPv6 的 48 字节。网络切换会使旧会话失效。HTTP 测速要求目标返回成功或重定向状态，HTTPS 还需完成证书校验。
 
@@ -377,20 +435,26 @@ WireGuard 出站仅连接已配置的对端；节点发现、控制面和组网�
 
 出站在首次握手及换钥期间处理 Cookie 质询。每轮定时握手最多立即重试一次，缓存的 Cookie 在 115 秒后失效。换钥成功后，旧会话在原有效期内接收迟到报文，两个会话分别检查重放。Cookie、错误回复、换钥及过期行为由本地测试验证，未对独立对端施加高负载。
 
-#### IKEv2、SSTP、Tailscale 与 EasyTier
+#### IKEv2、AnyConnect、GlobalProtect、SSTP、Tailscale 与 EasyTier
 
 默认 feature 集启用 `ikev2`、`sstp`、`tailscale`、`easytier` 与 `tls-mitm`；关闭对应 feature 时，配置校验会明确拒绝该出站/入站，而不是回退直连。
 
 | 出站 | 类型写法 | 选项与行为 |
 |---|---|---|
 | IKEv2 | `ikev2` / `ike` / `ipsec` | `server`/`port`（默认 500，NAT-T 为 4500，自动探测 NAT-T 与 4 字节 Non-ESP 标记，`nat-t` 可强制开启或关闭探测）、`auth`/`auth-method`（`psk`、`cert`、`eap`）、`psk`/`preshared-key`、`username`/`password`、`client-cert`/`client-key`、`ca-cert`（校验服务端/响应者证书）、`server-id`、`local-id`、`local-address`、`mtu`、`nat-t`、`request-internal-ip`。支持 IKE_SA_INIT 的 INVALID_KE/Cookie 重试、IKE_AUTH（PSK/证书/EAP-MSCHAPv2，EAP 含 Identity/Challenge/Response/Success 全流程）、CP 内层地址分配；证书认证实现 RFC 7427 SHA-2 数字签名（RSA、ECDSA P-256/P-384、Ed25519）及传统 ECDSA 9/10，CERTREQ 发送信任锚 SPKI 的 SHA-1；建连后应答 INFORMATIONAL/DPD、发起 DPD 探测、处理对端发起的 CREATE_CHILD_SA IKE SA 换钥（`SKEYSEED = prf(SK_d_old, g^ir_new | Ni | Nr)`、新旧 SA 角色切换与消息计数器重置、旧 SA 上的 DELETE 应答）和 CHILD_SA 换钥（含旧 SA 过渡期）与 DELETE。未协商 NAT-T 时 IKE 使用 UDP 500，ESP 使用原始 IP 协议 50 套接字并在接收时校验外层 IPv4/IPv6 头（需要 `CAP_NET_RAW` 或管理员权限；不可用时明确失败关闭，不回退错误封装）。ESP 支持 AES-GCM-16、ChaCha20-Poly1305 与 AES-CBC+HMAC-SHA2，IKE DH 支持 X25519 与 MODP-2048。NAT-T 下每 15 秒发送 RFC 3948 0xFF 保活 |
+| AnyConnect | `anyconnect` / `cstp` | `ip-tunnel` 提供 CSTP v1。必填 `server`、`port`、`cookie`（宿主登录后取得的 `webvpn` 原始值）。可选 `sni` 或 `server-name`、内联 PEM `ca-cert` 和 `mtu`。强制校验证书，使用网关分配的地址与隧道内 DNS。[会话与功能边界](Transports.zh-CN.md#anyconnect-cstp) |
+| GlobalProtect | `globalprotect` / `gpst` / `global-protect` / `globalconnect` | `ip-tunnel` 提供 GPST。必填 `server`、`port`、`username`、`authcookie`。可选 `portal`、`domain`、`computer`、`sni` 或 `server-name`、内联 PEM `ca-cert` 和 `mtu`。网关认证由宿主完成。[网关协商与路由限制](Transports.zh-CN.md#globalprotect-gpst) |
 | SSTP | `sstp` | `server`/`port`、`username`/`password`、`auth`（`mschapv2` 默认、`pap`、`eap`）、`ca-cert`、`sni`、`local-address`、`ipv6-address`、`mtu`。使用校验证书的 TLS 和 `SSTP_DUPLEX_POST`。认证后完成 SSTP 绑定，再协商 IPCP 和可选的 IPv6CP。[双栈配置](Transports.zh-CN.md#sstp) |
 | Tailscale | `tailscale` / `ts` | 控制面模式：`auth-key`/`preauth-key`、`control-url`（官方默认 `https://controlplane.tailscale.com`，Headscale 填其 HTTP/HTTPS 地址）、`hostname`、`state-file`（持久化 machine/node/disco 密钥）、`machine-key`/`node-key`、`control-key`/`server-public-key`、`ca-cert`、`mtu`、`advertise-exit-node`。静态 WireGuard 模式：`peer-public-key`（或 `static-peer`）、`private-key`、`preshared-key`、`local-address` 与 `server`/`port`（或 `endpoint`）。控制面支持 ts2021 Noise IK、`/key` 获取服务端公钥、HTTP/2 注册和流式 `/machine/map`（zstd 帧）、已解析的节点/AllowedIPs/Endpoint/DERP 拓扑；数据面使用 WireGuard，UDP 直连失败时回退到 DERP 中继（支持 `ca-cert` 与 `CertName: "sha256-raw:<hex>"` 固定）。后台主动维持 home DERP 连接以接收对端发起的中继流量，DERP 握手等待服务端 ServerInfo 完成 ClientInfo 验证，并按 IPv4→IPv6 顺序尝试节点端点 |
 | EasyTier | `easytier` / `et` | `server`/`port`（或 `peer`/`static-peer` 的 `tcp://host:port`）、`network-name`、`network-secret`、`local-address`/`ip`/`ipv4`/`ipv6`、`peer-id`、`hostname`、`mtu`（默认 1380，上限 1900）、`secure-mode`/`secureMode`（需 `network-secret`）。使用 TCP 4 字节小端长度帧 + 16 字节 PeerManagerHeader；普通模式以 `HandShake` 校验 magic、网络名和 SipHash-1-3 摘要，默认 AES-128-GCM 载荷加密与 `ENCRYPTED` 标记；安全模式执行 `Noise_XX_25519_ChaChaPoly_SHA256`（prologue `easytier-peerconn-noise`、消息 1/2/3 protobuf、HMAC-SHA256 网络密钥证明、root-key 会话），流量按对端 ID 方向与纪元从 root key 经 HKDF-SHA256 派生密钥（支持 AES-128-GCM、AES-256-GCM、ChaCha20 非对称算法协商），使用 `epoch||seq` 12 字节随机数尾部与 256 位重放窗口（并按包数/时间轮换纪元）。通过 `OspfRouteRpc` 同步 `RoutePeerInfo` 与连接关系（RPC 分片自动合并），Data 报文按目标 IP 映射到节点 ID 并经种子/静态节点转发 |
 
 **TLS MITM 入站**仅用于获得授权的调试。类型为 `mitm` 或 `tls-mitm`。使用 `ca-cert` 和 `ca-key` 提供内联 PEM，或用 `ca-cert-file` 和 `ca-key-file` 指定文件。文件必须同时存在或同时缺失。首次生成采用排他创建。省略证书和密钥时使用临时 CA。签发 CA 不会自动加入上游信任库。私有上游根需单独指定 `upstream-ca-cert`。
 
-`allowed-hosts` 接受 1 至 1,024 个精确域名或 IP 地址。非回环监听必须同时配置此列表和 `general.authentication`。客户端先发送 `CONNECT host:port`，再建立 TLS。签发证书使用 CONNECT 主机名，TLS 提供的 SNI、内层 `Host` 和绝对请求目标必须与隧道一致。ALPN 仅支持 `http/1.1`。上游使用经过证书校验的 TLS。消息体采用流式转发，每条上限 4 GiB。分块编码会重新生成块长度，丢弃扩展和尾部字段。协议升级不受支持。详见[运行与信任边界](Profile-Workflows.zh-CN.md)。
+`allowed-hosts` 接受 1 至 1,024 个精确域名或 IP 地址。非回环监听必须同时配置此列表和 `general.authentication`。客户端先发送 `CONNECT host:port`，再建立 TLS。签发证书使用 CONNECT 主机名，TLS 提供的 SNI、内层 `Host` 或 `:authority` 和绝对请求目标必须与隧道一致。HTTP/1.1 流式转发每条消息体上限 4 GiB，分块编码会重新生成块长度，丢弃扩展和尾部字段。
+
+检查监听器默认仅提供 `http/1.1`。Surge `[MITM]` 的 `h2 = true` 为已绑定的 HTTPS 目标启用 HTTP/2。未声明 `h2` 的模块可由宿主在绑定时设置 `allow_h2: true`。两端独立协商 ALPN，HTTP/2 按完整消息处理。`allow_state` 与 HTTP/2 不能同时启用。
+
+本进程 TUN 使用的 `socks5` 或 `mixed` 入站可通过 `tun-mitm` 指向同一配置中的 `mitm` 标签。模块还须声明 `tcp-connection = true` 并在该检查监听器上绑定精确主机及端口。两个监听器的主机限制同时生效。普通 SOCKS 客户端不会获得此权限。详见[授权范围内的 TLS 检查](Profile-Workflows.zh-CN.md#授权范围内的-tls-检查)。
 
 **真实对端互通测试**：以下测试均为 `#[ignore]`，需加 `-- --ignored` 运行：
 - `ikev2_psk_interop_with_strongswan` / `ikev2_cert_interop_with_strongswan` / `ikev2_eap_interop_with_strongswan`：`CORDUIT_STRONGSWAN_PSK_PORT`（或 `_CERT_PORT` / `_EAP_PORT`，默认服务器 `127.0.0.1`，可用 `CORDUIT_STRONGSWAN_SERVER`），证书模式需 `CORDUIT_STRONGSWAN_CLIENT_CERT` / `CORDUIT_STRONGSWAN_CLIENT_KEY` / `CORDUIT_STRONGSWAN_CA_CERT`，可选 `CORDUIT_STRONGSWAN_CLIENT_ID`（证书模式默认 `client-cert.example.com`）、`SERVER_ID`、`PSK_SECRET`、`EAP_USER`、`EAP_PASSWORD`、`TARGET`、`HTTP_URL`、`NAT_T`。已在 strongSwan 6.1.0 上通过 PSK、RSA/ECDSA 证书（RFC 7427）、EAP-MSCHAPv2，以及 CBC+HMAC/MODP-2048 协商（含 UDP 回显与 HTTP over ESP）；PSK 套件另在 `CORDUIT_STRONGSWAN_NAT_T=false`、独立网络命名空间下通过 strongSwan 实测非 NAT-T 的 UDP 500 握手与原始 IP 协议 50 ESP 数据面（UDP 回显 + HTTP over ESP）。
@@ -400,6 +464,14 @@ WireGuard 出站仅连接已配置的对端；节点发现、控制面和组网�
 - `easytier_interop_with_reference_node` 与 `easytier_secure_mode_interop_with_reference_node`：`CORDUIT_EASYTIER_CORE` 指向官方 `easytier-core` 可执行文件；分别验证普通 `HandShake` 与 `secure-mode` Noise XX、网络密钥证明、双向安全数据帧及 OSPF 路由同步（已在 EasyTier 2.6.4 上通过，后者启用 `--secure-mode true`）。
 - `control_plane_interop_with_headscale`：`CORDUIT_HEADSCALE_URL`、`CORDUIT_HEADSCALE_AUTHKEY`；可选 `CORDUIT_HEADSCALE_CA_CERT`（HTTPS 自签证书）。验证 `/key`、ts2021 Noise、EarlyNoise、HTTP/2 注册、`/machine/map` 及 `state-file` 持久化。
 - `derp_relay_interop_with_headscale`：`CORDUIT_HEADSCALE_URL`、`CORDUIT_HEADSCALE_AUTHKEY`、`CORDUIT_HEADSCALE_CA_CERT`。注册两个节点并验证真实 Headscale 内嵌 DERP 的 `/derp` 升级、ServerInfo 准入、节点间加密帧转发，以及经真实 DERP 的两个 Corduit 出站间完整 WireGuard + 内层 UDP 数据面（已在 Headscale 0.29.8 上通过）。
+
+### 数独出站
+
+可直接配置 `type: sudoku`。`key` 使用客户端的十六进制主私钥或拆分私钥，`ascii` 和 `enable-pure-downlink` 与服务端保持一致。`custom-table` 和 `custom-tables` 互斥。`aead` 默认 `chacha20-poly1305`，也支持 `aes-128-gcm`。详见[数独传输](Transports.zh-CN.md#数独)和[独立服务端验收](Verification.zh-CN.md#原生数独客户端)。
+
+YAML 省略 `http-mask` 时使用原始 TCP。`http-mask.mode` 可选 `legacy`、`ws`、`stream-one`、`stream`、`poll` 或 `auto`。`stream-one` 使用单次双向 POST，后三种使用分离会话。除 `legacy` 外，可设置 `tls` 和 `host`。`host` 中的端口会覆盖拨号端口，拨号地址仍取 `server`。`sudoku://` 链接省略 `hd` 和 `hm` 时按上游约定使用 `legacy`。
+
+分离会话在明文下使用 HTTP/1.1，开启 `tls` 后通过 ALPN 协商 HTTP/2 或 HTTP/1.1。HTTP/2 每个会话独占一条 TLS 连接，服务端须允许至少两个并发流。`multiplex` 控制 HTTP/1.1 空闲连接复用。`auto` 仅在发送 KIP 命令前尝试从 `stream` 回退到 `poll`。分离会话和使用外层 TLS 的模式仅可作为代理链首跳。
 
 ### 数独客户端桥接
 
@@ -426,14 +498,20 @@ GOST Relay v1 接受经认证的 TCP CONNECT 和单目标 UDP，每帧使用两�
 
 ### VLESS、VMess 和 Trojan 传输
 
-三个协议共享下表的传输设置。VMess 的普通 TCP 和 WebSocket 可以关闭 TLS。其余组合要求 TLS，默认校验证书。REALITY 需要编译 `reality` 特性。`network` 与 `transport` 互斥。可使用 `network: xhttp` 配合 `xhttp-opts`，也可把选项放入 `transport` 映射并设置 `type: xhttp`。内联映射不能与同级传输选项混用。导入器接受 `wsSettings`、`grpcSettings`、`xhttpSettings` 作为对应 `*-opts` 的别名，拒绝重复声明。
+三个协议共享下表的传输设置。VLESS 默认启用 TLS，VMess 默认关闭 TLS。两者的普通 TCP、WebSocket 和 HTTPUpgrade 均可显式设置 `tls: false`。Vision 只支持原始 TCP 上的 TLS 1.3 或 REALITY。Trojan 和所有 HTTP/2 传输要求 TLS。REALITY 需要 `reality` 特性。`network` 与 `transport` 互斥。可使用 `network: xhttp` 配合 `xhttp-opts`，也可把选项放入 `transport` 映射并设置 `type: xhttp`。内联映射不能与同级传输选项混用。导入器接受 `wsSettings`、`grpcSettings`、`httpupgradeSettings`、`httpUpgradeSettings`、`xhttpSettings` 作为对应 `*-opts` 的别名，拒绝重复声明。
 
 | `network` | 选项 | 约束 |
 |---|---|---|
 | `tcp`、`raw` | 无额外传输选项 | 默认传输 |
 | `ws`、`websocket` | `ws-opts` 中的 `host`、`path`、`headers` | ALPN 为 `http/1.1` |
+| `httpupgrade`、`http-upgrade` | `httpupgrade-opts` 中的 `host`、`path`、`headers` | ALPN 为 `http/1.1`，收到有效的 `101` 响应后使用原始字节流 |
+| `h2`、`http2` | `h2-opts` 中的 `host`、`path`、`headers`、`method` | 默认使用 `PUT`，`host` 接受单个值或 1 至 32 个值的列表。内联 `transport` 也接受 `type: http` |
 | `xhttp`、`splithttp` | `xhttp-opts` 中的 `host`、`path`、`headers`、`mode`、`xPaddingBytes` | ALPN 必须协商为 `h2`，填充长度允许 1 至 2048 字节 |
 | `grpc` | `grpc-opts` 中的 `grpc-service-name` 或 `serviceName`、`authority`、`grpc-mode` 或 `multiMode` | ALPN 必须协商为 `h2`。`gun` 使用 `Tun`，`multi` 使用 `TunMulti`。以 `/` 开头的名称须为完整方法路径 |
+
+普通 TLS 上的 HTTP/2、gRPC 和 XHTTP 必须协商 `h2`。如果已认证的 REALITY 服务端省略 ALPN，内核会先检查 HTTP/2 SETTINGS，再发送内层协议数据。`skip-cert-verify` 无法跳过 REALITY 证明和签名校验。
+
+Clash 的 `reality-opts` 接受 `public-key`、`short-id` 与 `spider-x`。公钥支持无填充 Base64URL、标准 Base64 与 64 位十六进制编码。VLESS 可使用 `publicKey`、`shortId`、`spiderX` 等别名。导入器保留 YAML 短 ID 的前导零，拒绝重复字段和冲突的安全模式。`spider-x` 仅作元数据。分享链接使用 `pbk`、`sid` 与 `spx`，详见[订阅与配置导入](Profile-Workflows.zh-CN.md#导入与启用)。
 
 XHTTP 的 `stream-one` 使用双向 POST，`stream-up` 以 GET 下载、长连接 POST 上传。两种流式传输可设置 `noGRPCHeader`。`packet-up` 按序提交 POST 并逐个等待确认，吞吐受往返时延影响。单次 POST 的 `scMaxEachPostBytes` 取值为 1 至 1,000,000，实际单次写入最多 32 KiB。`scMinPostsIntervalMs` 取值为 1 至 1000，默认 30 毫秒。`auto` 在普通 TLS 下选择 `packet-up`，在 REALITY 下选择 `stream-one`。
 
@@ -449,11 +527,11 @@ VMess 的 `udp_submit` 按回包接收端、目标和网络代次复用连接。
 
 原生组用 `outbounds` 引用节点，Clash 组用 `proxies`。选择组可用 `use` 引用节点订阅。`load-balance` 的 `strategy: smart` 使用 1 至 8 个不同的 HTTP(S) 探测地址，选路与退避规则见[策略组](Rules.md#7-策略组选择健康检查与防抖)。
 
-`relay` 按顺序串联 2 至 8 个不同的静态 TCP 节点。任意位置均可使用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v6、ShadowsocksR 或无插件的 Shadowsocks 2017 和 2022。首跳还可使用 HTTPS 代理、NaiveProxy、AnyTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 或 CONNECT-IP。SSH 要求第二跳的主机名为 ASCII。
+`relay` 按顺序串联 2 至 8 个不同的静态 TCP 节点。任意位置均可使用 SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、使用原始 TCP、legacy HTTP、WS 或明文 `stream-one` 的数独、Mieru、Snell v3 至 v6、ShadowsocksR 或无插件的 Shadowsocks 2017 和 2022。首跳还可使用 HTTPS 代理、NaiveProxy、使用外层 TLS 或分离会话的数独、AnyTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、AnyConnect、GlobalProtect、SSTP、IKEv2 或 CONNECT-IP。SSH 要求第二跳的主机名为 ASCII。
 
 客户端只拨号首跳，随后通过已建立的隧道请求下一跳。整条链共享握手期限。缺失节点、重复节点、嵌套组、`use` 和不兼容的跳点都会使配置校验失败。任一跳拒绝连接时终止该请求。桥接接口使用 `relay-chain` 标记此语义，配置文件保持 `type: relay`。
 
-末跳为 SOCKS5 或无插件 Shadowsocks 时，可显式设置 `udp-over-tcp: true` 令整链转发 UDP。末跳须支持选定的 UoT 版本，默认 v2。原生 SOCKS5 UDP ASSOCIATE 和 Shadowsocks 原生 UDP 仍用于单独使用节点的路径。`disable-udp: true` 可关闭组上的数据报转发。
+末跳为明文 HTTP CONNECT、SOCKS4a、SOCKS5 或无插件 Shadowsocks 时，可显式设置 `udp-over-tcp: true` 令整链转发 UDP。末跳须支持选定的 UoT 版本，默认 v2。原生 SOCKS5 UDP ASSOCIATE 和 Shadowsocks 原生 UDP 仍用于单独使用节点的路径。`disable-udp: true` 可关闭组上的数据报转发。
 
 首跳为 IP 隧道时，第二跳的 `server` 必须是兼容的单播 IP。OpenVPN 和 SSTP 接受 IPv4，IPv6 取决于隧道配置和协商。两者均要求端口非零。WireGuard 要求地址与隧道内地址同族。CONNECT-IP 在建连时还会检查代理是否通告了允许该地址使用 TCP 的路由。后续握手仍可将目标域名交给远端代理。隧道建立后，取消单条链只关闭对应的内层 TCP 流。
 
@@ -479,10 +557,13 @@ DNS 解析、匹配顺序和 `match` 兜底规则见[规则表](Rules.md#2-规�
 | `src-port` | 源端口/范围 | `"53,80-90"` |
 | `dst-port` | 目标端口/范围 | `"443"` |
 | `process-name` | 进程名 | `"chrome"` |
+| `protocol` | `TCP`、`UDP`、`HTTP`、`HTTPS`、`QUIC` 或 `STUN` | `"QUIC"` |
 | `rule-set` | 规则集名（见 rule_providers） | `"proxy"` |
 | `match` | 兜底（所有流量） | `""` |
 
-每条规则都需要 `outbound` 指向已定义的出站 tag；`match` 放最后兜底。
+每条规则都需要 `outbound` 指向已定义的出站标签，`match` 放最后兜底。
+
+`PROTOCOL` 按实际传输和可见的协议元数据匹配。HTTP 和 HTTPS 可根据可见 URL 识别。TCP 隧道还可使用 HTTP 请求头或 TLS ClientHello 中的 HTTP ALPN。QUIC 识别使用 v1/v2 长头和同一关联内的短期记录，STUN 检查报文头、固定标识与长度。UDP 443 端口本身不能确认 QUIC。协议未识别时，`NOT` 不会将同一传输上的未知协议判为匹配。`pre-matching` 与 `extended-matching` 的作用见[配置副本](Profile-Workflows.zh-CN.md#模块规则与本地副本)。
 
 ## rule_providers / proxy_providers（外部数据源）
 

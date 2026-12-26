@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub(super) mod dns;
 #[cfg(feature = "tailscale")]
 pub(super) mod inbound;
 #[cfg(all(test, feature = "wireguard"))]
@@ -482,6 +483,21 @@ impl IpLink {
         self.reuse_udp(&mut stack, &key, data, check)
     }
 
+    /// The packet loop may only enqueue on a live mapping. A contended
+    /// driver lock leaves the datagram untouched for the worker path.
+    pub(super) fn try_submit_existing(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &Arc<UdpReplySink>,
+    ) -> Result<bool> {
+        let Some(mut stack) = self.stack.try_lock() else {
+            return Ok(false);
+        };
+        let key = (Arc::as_ptr(sink) as usize, target.clone());
+        self.reuse_udp(&mut stack, &key, data, |_| Ok(()))
+    }
+
     fn reuse_udp(
         &self,
         stack: &mut Stack,
@@ -550,21 +566,39 @@ impl IpLink {
     }
 
     pub(super) fn exchange(&self, remote: SocketAddr, data: &[u8]) -> Result<Vec<u8>> {
+        self.exchange_until(remote, data, Instant::now() + Duration::from_secs(30), None)
+    }
+
+    pub(super) fn exchange_until(
+        &self,
+        remote: SocketAddr,
+        data: &[u8],
+        deadline: Instant,
+        token: Option<&CancellationToken>,
+    ) -> Result<Vec<u8>> {
         let mut stack = self.stack.lock();
+        remaining(deadline)?;
         let local = stack.local_for(remote)?;
         let (handle, port) = stack.open_udp(local)?;
         let result = (|| {
             stack.send_udp(handle, remote, data)?;
             self.notify();
             self.changed.notify_all();
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while self.active() {
+            while self.active() && !token.is_some_and(CancellationToken::is_cancelled) {
                 if let Some(reply) =
                     Stack::receive_udp(stack.sockets.get_mut(handle), local, remote)
                 {
                     return Ok(reply);
                 }
-                self.changed.wait_for(&mut stack, remaining(deadline)?);
+                let wait = remaining(deadline)?;
+                self.changed.wait_for(
+                    &mut stack,
+                    if token.is_some() {
+                        wait.min(Duration::from_millis(100))
+                    } else {
+                        wait
+                    },
+                );
             }
             Err(Error::network("IP tunnel disconnected"))
         })();

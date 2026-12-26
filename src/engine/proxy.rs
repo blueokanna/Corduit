@@ -203,13 +203,17 @@ impl ProxyManager {
         let built =
             self.outbound_manager
                 .build_outbounds(&new_config, proxy_providers, lookup.clone())?;
-        let network = self.network.prepare_reload(&new_config, lookup);
+        let network = self.network.prepare_reload(
+            &new_config,
+            lookup,
+            super::network::dns_dial(&self.outbound_manager, &self.router),
+        );
         let listeners = self.inbound_manager.prepare_reload(&new_config);
         self.inbound_manager.install_listeners(listeners, || {
             self.outbound_manager.install_outbounds(built, || {
-                network();
                 self.router.install_rules(routes);
                 *self.config.write() = new_config;
+                network();
             })
         })
     }

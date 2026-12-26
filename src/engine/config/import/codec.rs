@@ -46,9 +46,19 @@ pub(crate) fn is_json(input: &str) -> bool {
 
 pub(crate) fn profile_text(input: &str) -> Result<Value> {
     check_size(input.len())?;
-    let input = input.trim_start_matches('\u{feff}');
+    text(input.trim_start_matches('\u{feff}'), true)
+}
+
+fn text(input: &str, profile: bool) -> Result<Value> {
     if is_json(input) {
         json(input)
+    } else if input.trim_start().starts_with('<') {
+        Err(invalid(
+            "$",
+            "expected subscription content, received markup",
+        ))
+    } else if let Some(list) = super::links::list(input) {
+        super::links::document(&list, profile)
     } else {
         yaml::decode(input)
     }
@@ -75,7 +85,7 @@ pub(crate) fn subscription(input: &str) -> Result<Value> {
             return json(input);
         }
     }
-    profile_text(input)
+    text(input, false)
 }
 
 pub(crate) fn rule_yaml(input: &str) -> Result<Value> {

@@ -12,11 +12,15 @@
 //! a hostname needs resolution. A policy miss never starts a recursive walk.
 
 pub use crate::common::{bogon, domain as pattern};
+mod aliases;
+pub(crate) use aliases::Aliases;
 pub mod engine_resolver;
 mod persistence;
+pub(crate) mod physical;
 pub use persistence::DnsPersistence;
 pub use recurse_x::config::DnssecTrustAnchorJson as DnssecTrustAnchor;
 pub mod server;
+pub(crate) mod system;
 pub use crate::common::socket::transport;
 pub mod trusted;
 pub mod upstream;

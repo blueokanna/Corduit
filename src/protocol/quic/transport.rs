@@ -33,6 +33,7 @@ use super::config::{ClientConfig, CongestionControl};
 use super::datagram::ReceivedDatagram;
 use super::error::{QuicError, Result};
 use super::obfs::PacketObfs;
+use super::path::Path;
 use super::tls13::{Tls13Client, TransportParameters};
 use crate::common::driver_wake::{DriverWake, transient};
 use crate::common::sync::Notify;
@@ -506,10 +507,9 @@ pub(crate) struct ConnState {
 /// The connection handle shared with streams and the facade.
 pub(crate) struct QuicConn {
     network: u64,
-    pub(crate) udp: Arc<UdpSocket>,
     pub(crate) peer: SocketAddr,
     pub(crate) state: Mutex<ConnState>,
-    pub(crate) writer: DriverWake,
+    pub(super) writer: Path,
     /// Optional packet obfuscation wrapping every datagram on the wire.
     pub(crate) obfs: Option<Arc<PacketObfs>>,
     /// Woken whenever the handshake completes or the connection closes (so
@@ -544,7 +544,16 @@ impl QuicConn {
         hello_auth: Option<Arc<dyn super::HelloAuth>>,
         network: u64,
     ) -> Result<Arc<QuicConn>> {
-        let conn = Self::prepare(udp, peer, config, hello_auth, network)?;
+        udp.set_read_timeout(Some(DRIVER_POLL))
+            .map_err(|e| QuicError::Io(e.to_string()))?;
+        let conn = Self::prepare(
+            Path::Socket(udp, DriverWake::new()),
+            peer,
+            config,
+            hello_auth,
+            network,
+            None,
+        )?;
         let driver = conn.clone();
         std::thread::Builder::new()
             .name("corduit-quic-driver".into())
@@ -553,12 +562,40 @@ impl QuicConn {
         Ok(conn)
     }
 
+    pub(super) fn start_tunnel(
+        tunnel: super::Tunnel,
+        config: ClientConfig,
+        roots: courierust::courierust_tls::RootStore,
+        network: u64,
+    ) -> Result<Arc<Self>> {
+        if config.skip_cert_verify || config.obfs.is_some() || config.max_udp_payload_size > 4096 {
+            return Err(QuicError::InvalidConfig(
+                "invalid QUIC tunnel settings".into(),
+            ));
+        }
+        let conn = Self::prepare(
+            Path::Tunnel(tunnel),
+            config.server_addr,
+            config,
+            None,
+            network,
+            Some(roots),
+        )?;
+        let driver = conn.clone();
+        // Preserve the parent DNS deadline, recursion guard and exchange slot
+        // for outbound protocols whose first UDP submission can block.
+        crate::common::socket::dispatch_lookup(move || driver.run())
+            .map_err(|e| QuicError::Io(e.to_string()))?;
+        Ok(conn)
+    }
+
     fn prepare(
-        udp: UdpSocket,
+        writer: Path,
         peer: SocketAddr,
         config: ClientConfig,
         hello_auth: Option<Arc<dyn super::HelloAuth>>,
         network: u64,
+        roots: Option<courierust::courierust_tls::RootStore>,
     ) -> Result<Arc<Self>> {
         if config.congestion_control != CongestionControl::NewReno {
             return Err(QuicError::InvalidConfig(
@@ -575,9 +612,6 @@ impl QuicConn {
                 "invalid QUIC stream or UDP limit".into(),
             ));
         }
-        udp.set_read_timeout(Some(DRIVER_POLL))
-            .map_err(|e| QuicError::Io(e.to_string()))?;
-        let udp = Arc::new(udp);
         let mut rng_seed = [0u8; 44];
         rng::fill_random(&mut rng_seed);
         let mut rng = ChaChaRng::from_seed(&rng_seed);
@@ -600,7 +634,9 @@ impl QuicConn {
             ..Default::default()
         };
 
-        let roots = if config.skip_cert_verify || hello_auth.is_some() {
+        let roots = if let Some(roots) = roots {
+            roots
+        } else if config.skip_cert_verify || hello_auth.is_some() {
             courierust::courierust_tls::RootStore::new()
         } else {
             crate::common::roots::system_root_store().clone()
@@ -684,10 +720,9 @@ impl QuicConn {
 
         let conn = Arc::new(QuicConn {
             network,
-            udp,
+            writer,
             peer,
             state: Mutex::new(state),
-            writer: DriverWake::new(),
             obfs: config_obfs,
             handshake: Notify::new(),
         });
@@ -735,10 +770,10 @@ impl QuicConn {
                 self.process_fatal(&mut self.lock(), QuicError::Io(e.to_string()));
                 return;
             }
-            let wait = self
+            match self
                 .writer
-                .readable(&self.udp, delay.saturating_sub(stamp.elapsed()));
-            match wait.and_then(|readable| readable.then(|| self.udp.recv(&mut buf)).transpose()) {
+                .recv(&mut buf, delay.saturating_sub(stamp.elapsed()))
+            {
                 Ok(packet) => incoming = packet,
                 Err(e) if transient(&e) || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(e) => {
@@ -757,7 +792,10 @@ impl QuicConn {
                     "outbound network changed",
                 ));
             }
-            packet.send(&self.udp, self.obfs.as_deref())?;
+            match &self.writer {
+                Path::Socket(udp, _) => packet.send(udp, self.obfs.as_deref())?,
+                Path::Tunnel(tunnel) => (tunnel.send)(&packet.wire())?,
+            }
         }
         Ok(())
     }
@@ -2168,6 +2206,16 @@ impl QuicConn {
         stream_id: u64,
         buf: &mut [u8],
     ) -> RecvOutcome {
+        self.recv_buf(st, stream_id, buf, usize::MAX)
+    }
+
+    pub(super) fn recv_buf(
+        &self,
+        st: &mut ConnState,
+        stream_id: u64,
+        buf: impl bytes::BufMut,
+        limit: usize,
+    ) -> RecvOutcome {
         let Some(s) = st.streams.get_mut(&stream_id) else {
             return RecvOutcome::Eof;
         };
@@ -2178,7 +2226,7 @@ impl QuicConn {
             return RecvOutcome::Reset(code);
         }
         if !s.receive.is_empty() {
-            let n = s.receive.read(buf);
+            let n = s.receive.read(buf, limit);
             s.recv_contig += n as u64;
             st.total_read += n as u64;
             bump_recv_credit(st, stream_id);
@@ -2516,11 +2564,12 @@ mod tests {
         config.disable_sni = disable_sni;
         config.max_concurrent_uni_streams = 2;
         QuicConn::prepare(
-            udp,
+            Path::Socket(udp, DriverWake::new()),
             peer,
             config,
             None,
             crate::common::socket::transport::begin_dial(),
+            None,
         )
         .unwrap()
     }
@@ -3042,6 +3091,72 @@ mod tests {
         }
         assert!(conn.send_datagram(&mut st, vec![0]).is_err());
         assert_eq!(st.datagram_tx.len(), MAX_DATAGRAM_QUEUE);
+    }
+
+    #[test]
+    fn bounded_append_and_slice_reads_share_stream_credit_and_fin() {
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        let mut buf = bytes::BytesMut::from(&b"prefix"[..]);
+        let mut append = |st: &mut ConnState, limit| conn.recv_buf(st, 3, &mut buf, limit);
+        conn.on_stream(&mut st, 3, 1024, vec![2; 1024], true)
+            .unwrap();
+        assert!(matches!(append(&mut st, 1025), RecvOutcome::WouldBlock));
+        assert_eq!(st.total_read, 0);
+        conn.on_stream(&mut st, 3, 0, vec![1; 1024], false).unwrap();
+        assert!(matches!(append(&mut st, 1025), RecvOutcome::Data(1025)));
+        assert_eq!(st.total_read, 1025);
+        let mut next = [0; 7];
+        assert!(matches!(
+            conn.recv_into(&mut st, 3, &mut next),
+            RecvOutcome::Data(7)
+        ));
+        assert_eq!(next, [2; 7]);
+        assert!(matches!(append(&mut st, 4096), RecvOutcome::Data(1016)));
+        assert!(matches!(append(&mut st, 4096), RecvOutcome::Eof));
+        assert_eq!(st.total_read, 2048);
+        assert_eq!(&buf[..6], b"prefix");
+        assert_eq!(&buf[6..1030], &[1; 1024]);
+        assert_eq!(&buf[1030..], &[2; 1017]);
+    }
+
+    #[test]
+    fn nonblocking_append_keeps_idle_storage_empty_and_respects_reset() {
+        use crate::protocol::quic::QuicRecvStream;
+        let conn = prepared(false);
+        conn.on_stream(&mut conn.lock(), 3, 2, b"cd".to_vec(), false)
+            .unwrap();
+        let mut recv = QuicRecvStream::new(conn.clone(), 3);
+        let mut dst = Vec::<u8>::new();
+        assert_eq!(recv.try_read_buf(&mut dst, 1024).unwrap(), None);
+        assert_eq!(dst.capacity(), 0);
+        conn.on_stream(&mut conn.lock(), 3, 0, b"ab".to_vec(), false)
+            .unwrap();
+        assert_eq!(
+            recv.try_read_buf(&mut dst, 0).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            recv.try_read(&mut []).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(conn.lock().total_read, 0);
+        assert_eq!(recv.try_read_buf(&mut dst, 1).unwrap(), Some(1));
+        assert_eq!(dst, b"a");
+        conn.process_frame(
+            &mut conn.lock(),
+            PnSpace::Application,
+            0,
+            Frame::ResetStream {
+                stream_id: 3,
+                app_error_code: 11,
+                final_size: 4,
+            },
+        )
+        .unwrap();
+        assert!(recv.try_read_buf(&mut dst, 1024).is_err());
+        assert_eq!(dst, b"a");
+        assert_eq!(conn.lock().total_read, 4);
     }
 
     #[test]

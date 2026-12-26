@@ -4,7 +4,7 @@ use crate::engine::geo::ipset::IpRangeSet;
 use crate::engine::ruleset::succinct::DomainMatcher;
 use crate::engine::ruleset::{
     DomainCondition, HeadlessRule, LogicalMode, MAX_LOGICAL_DEPTH, ProcessGlob, RuleBudget,
-    Transport, append_port_ranges, compile_glob, compile_regex,
+    TrafficCondition, Transport, append_port_ranges, compile_glob, compile_regex,
 };
 use ipnet::IpNet;
 use std::borrow::Cow;
@@ -12,10 +12,19 @@ use std::borrow::Cow;
 const MAX_TREE_NODES: usize = 4096;
 
 pub(super) fn parse(line: &str, budget: &mut RuleBudget) -> Result<CompiledRuleEntry> {
+    parse_with_scope(line, budget, false)
+}
+
+pub(super) fn parse_with_scope(
+    line: &str,
+    budget: &mut RuleBudget,
+    pre_matching: bool,
+) -> Result<CompiledRuleEntry> {
     let mut parser = Parser {
         remaining: line,
         budget,
         nodes: 0,
+        pre_matching,
     };
     let entry = parser.rule(0)?;
     if !parser.remaining.trim().is_empty() {
@@ -28,6 +37,7 @@ struct Parser<'a, 'b> {
     remaining: &'a str,
     budget: &'b mut RuleBudget,
     nodes: usize,
+    pre_matching: bool,
 }
 
 impl<'a> Parser<'a, '_> {
@@ -63,7 +73,7 @@ impl<'a> Parser<'a, '_> {
                 } else {
                     self.leaf_payload()?
                 };
-                return leaf(&kind, payload, depth != 0, self.budget);
+                return leaf(&kind, payload, depth != 0 || self.pre_matching, self.budget);
             }
         };
 
@@ -127,7 +137,7 @@ impl<'a> Parser<'a, '_> {
 fn leaf(
     kind: &str,
     payload: &str,
-    nested: bool,
+    strict: bool,
     budget: &mut RuleBudget,
 ) -> Result<CompiledRuleEntry> {
     let invalid = || syntax(format!("unsupported or invalid {kind} rule"));
@@ -158,13 +168,36 @@ fn leaf(
     if pattern.is_empty() {
         return Err(invalid());
     }
-    if nested && !regex {
+    if kind == "IP-ASN" {
+        let number = pattern.parse::<u32>().map_err(|_| invalid())?;
+        let modifier = parts.next();
+        if number == 0
+            || !pattern.bytes().all(|b| b.is_ascii_digit())
+            || modifier.is_some_and(|s| !s.eq_ignore_ascii_case("no-resolve"))
+            || parts.next().is_some()
+        {
+            return Err(invalid());
+        }
+        return Ok(CompiledRuleEntry::IpAsn {
+            number,
+            no_resolve: modifier.is_some(),
+        });
+    }
+    if (strict || matches!(kind, "PROTOCOL" | "HOSTNAME-TYPE")) && !regex {
+        let (mut src, mut no_resolve) = (false, false);
         for modifier in parts.clone() {
-            if !matches!(kind, "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR")
-                || !(modifier.eq_ignore_ascii_case("src")
-                    || modifier.eq_ignore_ascii_case("no-resolve"))
+            if modifier.eq_ignore_ascii_case("src")
+                && !src
+                && matches!(kind, "IP-CIDR" | "IP-CIDR6")
             {
-                return Err(syntax(format!("unexpected parameter in {kind} child")));
+                src = true;
+            } else if modifier.eq_ignore_ascii_case("no-resolve")
+                && !no_resolve
+                && matches!(kind, "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR")
+            {
+                no_resolve = true;
+            } else {
+                return Err(syntax(format!("unexpected parameter in {kind} rule")));
             }
         }
     }
@@ -196,7 +229,7 @@ fn leaf(
                 ClassicalRuleType::IpCidr
             }
         }
-        "SRC-IP-CIDR" => ClassicalRuleType::SrcIpCidr,
+        "SRC-IP-CIDR" | "SRC-IP" => ClassicalRuleType::SrcIpCidr,
         "PROCESS-NAME" => ClassicalRuleType::ProcessName,
         _ => {
             let mut rule = HeadlessRule::default();
@@ -216,8 +249,14 @@ fn leaf(
                 "NETWORK" => rule
                     .network
                     .push(Transport::parse(pattern).ok_or_else(invalid)?),
-                "DST-PORT" | "SRC-PORT" => {
-                    let ports = if kind == "DST-PORT" {
+                "PROTOCOL" => {
+                    rule.traffic = Some(TrafficCondition::protocol(pattern).ok_or_else(invalid)?)
+                }
+                "HOSTNAME-TYPE" => {
+                    rule.traffic = Some(TrafficCondition::hostname(pattern).ok_or_else(invalid)?)
+                }
+                "DST-PORT" | "DEST-PORT" | "SRC-PORT" => {
+                    let ports = if kind != "SRC-PORT" {
                         &mut rule.ports
                     } else {
                         &mut rule.src_ports
@@ -239,7 +278,7 @@ fn leaf(
     };
     let regex = if rule_type == ClassicalRuleType::DomainRegex {
         let compiled = compile_regex(pattern);
-        if nested {
+        if strict {
             Some(compiled?)
         } else {
             compiled.ok()
@@ -249,7 +288,11 @@ fn leaf(
     };
     Ok(CompiledRuleEntry::Classical {
         rule_type,
-        pattern: pattern.to_owned(),
+        pattern: if kind == "SRC-IP" && !pattern.contains('/') {
+            IpNet::from(pattern.parse::<std::net::IpAddr>().map_err(|_| invalid())?).to_string()
+        } else {
+            pattern.to_owned()
+        },
         regex,
     })
 }

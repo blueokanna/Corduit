@@ -10,18 +10,25 @@ use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub(super) struct Outer {
+pub(in crate::engine::outbound) struct Outer {
     pub socket: UdpSocket,
     amnezia: Option<Arc<Amnezia>>,
+    reserved: Option<[u8; 3]>,
     public_key: [u8; 32],
     buffer: Vec<u8>,
 }
 
 impl Outer {
-    pub fn new(socket: UdpSocket, amnezia: Option<Arc<Amnezia>>, public_key: [u8; 32]) -> Self {
+    pub fn new(
+        socket: UdpSocket,
+        amnezia: Option<Arc<Amnezia>>,
+        public_key: [u8; 32],
+        reserved: Option<[u8; 3]>,
+    ) -> Self {
         Self {
             socket,
             amnezia,
+            reserved,
             public_key,
             buffer: Vec::new(),
         }
@@ -69,6 +76,12 @@ impl Outer {
                 .wrap(kind, packet, &mut self.buffer, &mut SystemRandom)
                 .map_err(protocol)?;
             &self.buffer[..]
+        } else if let Some(reserved) = self.reserved {
+            // WARP applies the routing identifier outside the WireGuard codec.
+            self.buffer.clear();
+            self.buffer.extend_from_slice(packet);
+            self.buffer[1..4].copy_from_slice(&reserved);
+            &self.buffer[..]
         } else {
             packet
         };
@@ -84,6 +97,9 @@ impl Outer {
                 .layout
                 .unwrap(wire, &self.public_key)
                 .map(|(kind, packet)| (kind, &*packet)));
+        }
+        if self.reserved.is_some() && n >= 4 {
+            wire[1..4].fill(0);
         }
         let kind = match wire {
             [MSG_TYPE_HANDSHAKE_RESP, 0, 0, 0, ..] if n == 92 => Kind::Response,

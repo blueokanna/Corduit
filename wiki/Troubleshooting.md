@@ -68,7 +68,13 @@ RPC 请求体上限为 16 MiB。文件入口能省去 JSON 转义和封装开销
 fake-ip 需要 TUN/透明代理配合映射回真实 IP；纯本地代理请用 `enhanced_mode: "normal"`。
 
 **Q: 日志出现 “fake-IP address has no domain mapping; resetting connection”？**
-检查客户端是否仍在使用上一个会话缓存的 Fake-IP。映射表只在进程内保存，引擎重启或调用 `reset_fake_ip_pool` 后，旧地址可能已无法反查。未命中映射时，内核向 TCP 客户端返回 RST 并丢弃 UDP 报文。相同地址的日志每 10 秒合并一次，`suppressed` 表示合并条数。Fake-IP 应答 TTL 默认 10 秒，可通过 `fake-ip-ttl` 调整。清除客户端的旧 DNS 缓存后重新查询。
+映射表只在进程内保存，引擎重启或调用 `reset_fake_ip_pool` 后，旧地址可能已无法反查。允许嗅探时，内核可从 HTTP Host 或 TLS SNI 恢复该次 TCP 连接的域名。恢复失败会复位连接。新 UDP 关联不能使用过期的映射，已有 UDP 关联只在原四元组仍有效且地址未分给其他域名时沿用原域名。客户端应重新查询 DNS。Fake-IP 应答 TTL 默认 10 秒，可通过 `fake-ip-ttl` 调整。
+
+### 出现 Network is unreachable 和 TUN connection budget exhausted
+
+Android 的 `os error 101` 表示系统报告出站网络不可达。先核对故障时间点的物理网络、节点地址族、默认路由及 VPN 套接字保护结果。日志中的策略组名称只能说明所选路径。`198.18.0.x` 是常用 Fake-IP 地址，单凭地址无法判断映射是否异常。
+
+`2048 live` 表示进程内 TUN 代理连接数已达上限。嗅探流程可能先确认本地 SOCKS5 连接再拨号。若此时出站失败，内核会复位对应的 TCP 流并释放名额，无需等客户端发送 FIN。观察 `suppressed` 和活动连接数能区分短时间重试与长期占用。网络恢复后若仍持续满额，按目标和连接时长检查真实并发及未关闭的流。
 
 ### 代理已建立 TCP 连接，随后收到 EOF
 

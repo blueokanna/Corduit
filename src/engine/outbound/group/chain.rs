@@ -2,7 +2,7 @@
 use super::GroupOutbound;
 use crate::common::CancellationToken;
 use crate::common::stream::BoxStream;
-use crate::common::stream::handshake::{interrupt, left};
+use crate::common::stream::handshake::{interrupt_owned, left};
 use crate::engine::config::chain_options::endpoint;
 #[cfg(test)]
 pub(in crate::engine::outbound) use crate::engine::config::chain_options::validate_chains;
@@ -106,34 +106,51 @@ fn open_pinned(
     let connect = || -> Result<_> {
         let entry = &hops[0].1;
         let tcp = crate::common::socket::connect_host(&entry.host(), entry.port(), left(end)?)?;
-        // Keep cancellation and the absolute deadline active below every stream wrapper.
-        let guard = interrupt(&tcp, end, cancel)?;
         check()?;
         tcp.set_read_timeout(Some(left(end)?))?;
         tcp.set_write_timeout(Some(left(end)?))?;
-        Ok((tcp, guard))
+        Ok(tcp)
     };
-    let (mut stream, _handshake_socket) = match hops[0].0 {
-        RelayHandshake::Entry(entry) => (entry.dial_entry(cancel, next(0), end)?, None),
-        RelayHandshake::Socket(hop) => {
-            let (tcp, guard) = connect()?;
-            (hop.handshake_socket(tcp, next(0), end)?, Some(guard))
-        }
-        RelayHandshake::Stream(hop) => {
-            let (tcp, guard) = connect()?;
-            (hop.tunnel_over(Box::new(tcp), next(0), end)?, Some(guard))
-        }
-    };
-    for (i, (hop, _)) in hops.iter().enumerate().skip(1) {
+    // Interrupting blocked I/O can surface as EOF, a TLS alert or a socket
+    // error. Report cancellation or deadline expiry consistently across hops.
+    let completed = |result: Result<BoxStream>| {
         check()?;
         left(end)?;
+        result
+    };
+    let (mut stream, _handshake_socket) = match hops[0].0 {
+        RelayHandshake::Entry(entry) => (completed(entry.dial_entry(cancel, next(0), end))?, None),
+        RelayHandshake::Socket(hop) => {
+            let guard = interrupt_owned(connect()?, end, cancel)?;
+            check()?;
+            let tcp = guard.socket.as_ref().clone();
+            (
+                completed(hop.handshake_socket(tcp, next(0), end))?,
+                Some(guard),
+            )
+        }
+        RelayHandshake::Stream(hop) => {
+            let guard = interrupt_owned(connect()?, end, cancel)?;
+            check()?;
+            let io = Box::new(guard.socket.as_ref().clone());
+            (completed(hop.tunnel_over(io, next(0), end))?, Some(guard))
+        }
+    };
+    let setup = stream.setup_cancellation().map(Arc::new);
+    let _registration = setup.as_ref().and_then(|token| {
+        let weak = Arc::downgrade(token);
+        cancel.on_cancel_scoped(move || {
+            if let Some(token) = weak.upgrade() {
+                token.cancel();
+            }
+        })
+    });
+    for (i, (hop, _)) in hops.iter().enumerate().skip(1) {
         let RelayHandshake::Stream(handshake) = hop else {
             return Err(Error::config("Expected a TCP stream handshake"));
         };
-        stream = handshake.tunnel_over(stream, next(i), end)?;
+        stream = completed(handshake.tunnel_over(stream, next(i), end))?;
     }
-    check()?;
-    left(end)?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     Ok(stream)
@@ -141,6 +158,8 @@ fn open_pinned(
 
 fn uot_version(proxy: &dyn OutboundProxy) -> Option<UotVersion> {
     match proxy.tcp_hop()? {
+        TcpHop::Http(proxy, false) => proxy.uot_version(),
+        TcpHop::Socks4a(proxy) => proxy.uot_version(),
         TcpHop::Socks5(proxy) => proxy.uot_version(),
         TcpHop::Shadowsocks(proxy) => proxy.uot_version(),
         _ => None,
@@ -214,7 +233,7 @@ impl GroupOutbound {
                         .and_then(|exit| uot_version(exit.as_ref()))
                         .ok_or_else(|| {
                             Error::protocol(
-                                "Relay exit requires explicit SOCKS5 or Shadowsocks UoT",
+                                "Relay exit requires explicit UoT on plain HTTP CONNECT, SOCKS4a, SOCKS5 or plugin-free Shadowsocks",
                             )
                         })?;
                     let path = Arc::new(DatagramPath {
@@ -511,16 +530,24 @@ pub(in crate::engine::outbound) mod tests {
             } else {
                 Duration::from_millis(350)
             };
-            assert!(
-                open_cancellable(
-                    &registry,
-                    &members,
-                    &TargetAddr::Domain("probe.invalid".into(), 80),
-                    timeout,
-                    Some(token)
-                )
-                .is_err()
-            );
+            let error = open_cancellable(
+                &registry,
+                &members,
+                &TargetAddr::Domain("probe.invalid".into(), 80),
+                timeout,
+                Some(token.clone()),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(token.pending_hooks(), 0);
+            if cancelled {
+                assert!(error.to_string().contains("cancelled"), "{error}");
+            } else {
+                assert!(
+                    matches!(&error, Error::Io(e) if e.kind() == io::ErrorKind::TimedOut),
+                    "{error}"
+                );
+            }
             assert!(start.elapsed() < Duration::from_secs(2));
             worker.join().unwrap();
         }

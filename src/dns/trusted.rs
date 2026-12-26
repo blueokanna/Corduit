@@ -169,7 +169,7 @@ fn scoped(server: &SocketAddr) -> bool {
     matches!(server, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().is_unicast_link_local())
 }
 
-fn reachable_scope(server: &SocketAddr) -> bool {
+pub(super) fn reachable_scope(server: &SocketAddr) -> bool {
     #[cfg(windows)]
     if let SocketAddr::V6(address) = server
         && address.scope_id() != 0
@@ -459,6 +459,43 @@ mod tests {
         let _armed = Armed::new(vec![SocketAddr::from(([127, 0, 0, 1], port))]);
         let found = resolve("nothing.test", false).expect("an empty answer is still an answer");
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn no_ipv6_hosts_only_uses_only_a_on_the_physical_network() {
+        let _exclusive = exclusive();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let port = spawn_responder(move |query| {
+            let question = query.question()?;
+            tx.send(question.qtype).ok()?;
+            let mut reply = Message::new(query.id);
+            reply.flags.qr = true;
+            reply.flags.ra = true;
+            reply.questions.clone_from(&query.questions);
+            let mut record = poisoned_answer();
+            record.name = question.qname.clone();
+            record.rdata = RData::A(Ipv4Addr::new(192, 0, 2, 3));
+            reply.answers.push(record);
+            Some(reply)
+        });
+        let _armed = Armed::new(vec![([127, 0, 0, 1], port).into()]);
+        let engine = EngineResolver::from_settings(EngineDnsSettings {
+            ipv6: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            engine.resolve("dial.test", 8043).unwrap(),
+            [SocketAddr::from(([192, 0, 2, 3], 8043))]
+        );
+        assert_eq!(
+            engine.resolve_ips("lookup.test", false).unwrap(),
+            [IpAddr::from([192, 0, 2, 3])]
+        );
+        assert!(engine.resolve_ips("denied.test", true).is_err());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [RrType::A, RrType::A]);
+        capture(Vec::new());
+        assert!(engine.resolve("unavailable.test", 443).is_err());
     }
 
     #[test]

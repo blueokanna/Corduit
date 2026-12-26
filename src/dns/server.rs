@@ -8,9 +8,9 @@
 //!
 //! # What it answers
 //!
-//! Static profiles use [`recurse_x::Server`]. For live policies the managed
-//! listener validates each datagram or TCP frame and applies one client quota
-//! across transports before selecting a resolver with its own upstream cache.
+//! Engine profiles use a managed listener. It validates each datagram or TCP
+//! frame and applies one client quota across transports before choosing the
+//! current network's resolver. Standalone fixed resolvers use [`recurse_x::Server`].
 //!
 //! # What it deliberately does not do
 //!
@@ -88,15 +88,15 @@ fn server_config(allow_lan: bool) -> ServerConfig {
     }
 }
 
-struct Maintenance {
-    resolver: Arc<Resolver>,
-    worker: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+struct Listener {
+    server: Option<Server>,
+    maintenance: Option<std::thread::JoinHandle<()>>,
+    shed: u64,
 }
 
 /// A running client-facing DNS listener.
 pub struct DnsServer {
-    server: Arc<Server>,
-    maintenance: Option<Maintenance>,
+    listener: parking_lot::Mutex<Listener>,
     /// The addresses it actually bound, in the order it bound them.
     ///
     /// Recorded rather than assumed: a configured port of `0` is resolved by the
@@ -115,19 +115,15 @@ impl DnsServer {
         Self::start_with_lan_access(resolver, listen, false)
     }
 
-    /// Only the engine owns its resolver. A caller-supplied resolver can be
-    /// shared between listeners, so those listeners do not control its workers.
-    pub(crate) fn start_managed(
+    /// Run maintenance for a dedicated, fixed resolver until this listener
+    /// stops. Use `start` for a resolver shared with other listeners.
+    pub fn start_managed(
         resolver: Arc<Resolver>,
         listen: SocketAddr,
         allow_lan: bool,
     ) -> std::io::Result<Self> {
         let mut listener = Self::start_with_lan_access(resolver.clone(), listen, allow_lan)?;
-        let worker = resolver.spawn_maintenance();
-        listener.maintenance = Some(Maintenance {
-            resolver,
-            worker: parking_lot::Mutex::new(Some(worker)),
-        });
+        listener.listener.get_mut().maintenance = Some(resolver.spawn_maintenance());
         Ok(listener)
     }
 
@@ -139,10 +135,7 @@ impl DnsServer {
         allow_lan: bool,
     ) -> std::io::Result<Self> {
         bind_pair(listen, |listen| {
-            let server = Arc::new(Server::with_config(
-                (*resolver).clone(),
-                server_config(allow_lan),
-            ));
+            let server = Server::with_config((*resolver).clone(), server_config(allow_lan));
             match server
                 .bind_udp(listen)
                 .and_then(|udp| server.bind_tcp(udp).map(|tcp| (udp, tcp)))
@@ -158,9 +151,12 @@ impl DnsServer {
                             .join(" / ")
                     );
                     Ok(Self {
-                        server,
+                        listener: parking_lot::Mutex::new(Listener {
+                            server: Some(server),
+                            maintenance: None,
+                            shed: 0,
+                        }),
                         bound,
-                        maintenance: None,
                     })
                 }
                 Err(error) => {
@@ -183,21 +179,27 @@ impl DnsServer {
     /// which is the one number that separates "the client is broken" from "the
     /// listener is".
     pub fn shed(&self) -> u64 {
-        self.server.udp_shed()
+        let state = self.listener.lock();
+        state.server.as_ref().map_or(state.shed, Server::udp_shed)
     }
 
     /// Stop and wait for every loop to exit.
     pub fn stop(&self) {
-        self.server.shutdown();
-        self.server.join();
-        if let Some(maintenance) = &self.maintenance {
-            maintenance.resolver.shutdown();
-            if let Some(handle) = maintenance.worker.lock().take()
-                && handle.join().is_err()
-            {
+        let mut state = self.listener.lock();
+        let Some(server) = state.server.take() else {
+            return;
+        };
+        server.shutdown();
+        server.join();
+        state.shed = server.udp_shed();
+        if let Some(handle) = state.maintenance.take() {
+            server.resolver().shutdown();
+            if handle.join().is_err() {
                 tracing::warn!("DNS listener maintenance worker panicked during shutdown");
             }
         }
+        drop(server);
+        drop(state);
         info!("DNS listener stopped");
     }
 }
@@ -209,9 +211,12 @@ impl Drop for DnsServer {
     /// every loop notices the flag within 100 ms, so the threads end with or
     /// without the join. [`DnsServer::stop`] is what an orderly shutdown calls.
     fn drop(&mut self) {
-        self.server.shutdown();
-        if let Some(maintenance) = &self.maintenance {
-            maintenance.resolver.shutdown();
+        let state = self.listener.get_mut();
+        if let Some(server) = &state.server {
+            server.shutdown();
+            if state.maintenance.is_some() {
+                server.resolver().shutdown();
+            }
         }
     }
 }

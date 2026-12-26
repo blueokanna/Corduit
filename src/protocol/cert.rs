@@ -841,9 +841,9 @@ pub fn verify_ikev2_signature(
     }
 }
 
-/// SHA-1 hash of a certificate's SubjectPublicKeyInfo, used as the
-/// Certification Authority indicator in an IKEv2 CERTREQ payload.
-pub fn spki_sha1(cert_der: &[u8]) -> Result<[u8; 20]> {
+/// Borrow the complete SubjectPublicKeyInfo TLV from the original certificate.
+/// Hashing just the key bits would omit the algorithm and its parameters.
+fn spki_der(cert_der: &[u8]) -> Result<&[u8]> {
     let (tag, cert_body) = read_tlv(cert_der)
         .ok_or_else(|| ProtocolError::Crypto("malformed X.509 certificate".into()))?;
     if tag != 0x30 {
@@ -877,10 +877,21 @@ pub fn spki_sha1(cert_der: &[u8]) -> Result<[u8; 20]> {
             "X.509 SubjectPublicKeyInfo is not a sequence".into(),
         ));
     }
-    let digest = Sha1::digest(&tbs_body[start..p]);
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&digest);
-    Ok(out)
+    Ok(&tbs_body[start..p])
+}
+
+/// Additional constraint on a leaf which has already passed TLS verification.
+pub(crate) fn matches_spki(leaf: Option<&[u8]>, pins: &[[u8; 32]]) -> bool {
+    pins.is_empty()
+        || leaf
+            .and_then(|der| spki_der(der).ok())
+            .is_some_and(|spki| pins.contains(&crate::crypto::hash::Sha256::digest(spki)))
+}
+
+/// SHA-1 hash of a certificate's SubjectPublicKeyInfo, used as the
+/// Certification Authority indicator in an IKEv2 CERTREQ payload.
+pub fn spki_sha1(cert_der: &[u8]) -> Result<[u8; 20]> {
+    Ok(Sha1::digest(spki_der(cert_der)?))
 }
 
 /// Build an IKEv2 CERTREQ payload body for X.509 trust anchors.
@@ -1135,6 +1146,30 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_key_pins_match_der_spki_for_ec_and_rsa() {
+        // Node.js X509Certificate.publicKey.export({type:'spki',format:'der'}).
+        let ec = include_bytes!("tls13/testdata/ec_cert.der");
+        let rsa = include_bytes!("tls13/testdata/rsa_cert.der");
+        let pins = [
+            "pK3VvQ9VQrKyQDqf/93GtV166XsYtcRbkNk9WYkyFRw=",
+            "WuWokEW3B1lEZcAZHeo62RD8SBCz889rKtq66+TfE58=",
+        ]
+        .map(|s| {
+            crate::crypto::codec::base64_decode(s)
+                .unwrap()
+                .try_into()
+                .unwrap()
+        });
+        assert!(matches_spki(Some(ec), &pins[..1]));
+        assert!(matches_spki(Some(rsa), &pins));
+        assert!(!matches_spki(Some(ec), &pins[1..]));
+        assert!(!matches_spki(Some(rsa), &pins[..1]));
+        assert!(!matches_spki(None, &pins));
+        assert!(!matches_spki(Some(&ec[..ec.len() - 1]), &pins));
+        assert!(matches_spki(None, &[]));
+    }
 
     #[test]
     fn ca_and_leaf_certificates_validate_with_courierust() {

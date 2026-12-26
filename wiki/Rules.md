@@ -115,6 +115,7 @@ rules:
 | `geosite` | 分类名，如 `netflix`、`category-ads-all` | 域名属于该 geosite 分类即命中（Geo 数据库，见 2.3 节）。与 `rule-set` **不是同一个命名空间** |
 | `process-path` | 进程全路径 | 全路径（大小写不敏感）精确相等；`process-name` 只认文件名，这个是钉死可执行文件本身 |
 | `network` | `tcp` / `udp` | 连接使用的传输层 |
+| `protocol` | `HTTP`、`HTTPS`、`QUIC`、`STUN`、`TCP`、`UDP` | 按可见协议元数据或传输层匹配 |
 | `http-method` | HTTP 方法，用 `/` 分隔 | 逐个精确比较，如 `GET/HEAD` |
 | `url-regex` | 正则表达式 | 匹配可见的完整 URL，默认区分大小写 |
 | `user-agent` | 通配符模式 | 匹配整个可见字段，区分大小写 |
@@ -182,6 +183,46 @@ rules:
 `rematch` 只能作为规则目标，不可放进策略组、代理订阅或转发链。它不建立套接字。每次判定最多重新匹配 8 次，共用已解析的地址和 WASM 预算。重复进入同一匹配状态、超出次数上限或跳转后未命中任何终止动作时拒绝连接。成功时只给最初命中的主表规则计数。
 
 进程内的 SolidTCP 桥接保留原始源地址、端口与 DSCP，UDP 沿用关联首包的 DSCP。配置进程规则后，Windows 通过 IP Helper 查询，Linux 和 Android 读取 `/proc`。UID 仅在 Linux 和 Android 能确定套接字归属时提供。UDP 需要匹配具体的本地绑定。权限不足、归属不明时相应字段缺失。进程名可由应用改变，不能用作身份认证。
+
+### 协议识别与模块规则
+
+```yaml
+rules:
+  - 'DOMAIN-SUFFIX,ads.example,REJECT,pre-matching'
+  - 'AND,((DOMAIN,cdn.example,extended-matching),(DEST-PORT,443)),DIRECT'
+  - 'PROTOCOL,QUIC,REJECT'
+  - 'MATCH,DIRECT'
+```
+
+`HOSTNAME-TYPE` 按客户端提交的原始目标分类。`IPv4` 和 `IPv6` 匹配地址字面量，IPv4 映射的 IPv6 地址归入 `IPv6`。`SIMPLE` 匹配单标签名称，`DOMAIN` 匹配多标签名称，末尾根点不计入标签数。域名和解析地址同时存在时按域名分类。该条件不触发探测或解析，SNI、HTTP Host 和后续解析结果均不改变分类。
+
+`HOSTNAME-TYPE` 和 `PROTOCOL` 的参数区分大小写，均不适用于 `pre-matching`。`PROTOCOL,TCP` 和 `PROTOCOL,UDP` 覆盖对应传输层。QUIC 根据 v1/v2 长头识别，短头须关联到同一流的近期记录。每个关联最多保留 128 项，空闲 90 秒后失效。STUN 检查头部标志、Magic Cookie 和长度。仅凭端口无法判定应用协议。无法确认协议时，同一传输上的否定条件也保持未定。
+
+主表、子规则和 Classical 提供器共用上述分类。目标或协议证据不足时，`NOT` 仍返回未定，`AND` 中确定为假的条件或 `OR` 中确定为真的条件可以决定结果。`RULE-SET` 在扩展匹配时使用同一版本的规则集检查原始名称和观测名称。提供器刷新失败时保留旧版本及其探测需求。
+
+启用 `encrypted-dns-follow-outbound-mode = true` 后，内核发起的 TCP DNS、DoT 和 DoH 查询可分别匹配 `PROTOCOL,DNS`、`PROTOCOL,DOT` 和 `PROTOCOL,DOH`。启用 `quic` 后，DoH3 和 DoQ 还可匹配 `PROTOCOL,DOH3`、`PROTOCOL,DOQ`。这些名称区分大小写。域名、地址和端口条件匹配解析器端点。普通 UDP 解析器仍直连，客户端发往 DNS 端口的普通连接不会被归为内核查询。主解析器也可单独[指定策略组](Configuration.md#节点和直连分流)，两种模式互斥。
+
+HTTP 和 HTTPS 可根据可见 URL 判断。SOCKS5 与 HTTP CONNECT 隧道按需检查最多 16 KiB 的初始数据，等待预算为 150 毫秒。HTTP 请求头和 TLS ClientHello 中的 HTTP ALPN 可用于协议识别。`URL-REGEX` 启用 `extended-matching` 后可匹配隧道内明文 HTTP 请求的 Host、路径和查询字符串组成的 URL。单凭 CONNECT 目标或 TLS SNI 无法获得加密路径。启用探测时，入站先确认隧道，随后若命中拒绝规则则关闭连接。
+
+TUN 经本进程回环 SOCKS 关联转发 UDP 时，按每个数据报的 DSCP 匹配策略。允许反馈的拒绝会向原发送方返回通信被禁止的 ICMP 错误。IPv4 使用类型 3、代码 13，IPv6 使用类型 1、代码 1。引用保留原始 IP 头、扩展头和 UDP 校验和，整个错误报文分别限于 576 和 1,280 字节。每个关联每秒最多反馈一次，关联失效后丢弃迟到的反馈。
+
+普通 `REJECT` 在 30 秒内对同一目标最多反馈 50 次，超过后静默丢弃。按规范化域名或目标 IP 维护最多 1,024 个滑动窗口。`REJECT-DROP` 总是静默拒绝，`REJECT-NO-DROP` 跳过目标频率限制。两者对应原生 `reject_drop: true` 和 `reject_drop: false`，也可使用结构化动作 `reject-drop` 和 `reject-no-drop`。两者均不可与 `reject_tinygif` 组合。
+
+已接受的 TCP 连接静默拒绝时，每个监听器最多保留 32 个等待连接，每个连接最多等待 30 秒或读取 64 KiB。明文 HTTP/2 支持直接连接和 h2c Upgrade，每个连接最多保留 32 个静默流。到期或超限时仅重置对应的流，其他流仍可获得响应。HTTP/2 每个连接最多并发 128 个流，缓冲的请求和响应正文合计限 64 MiB。
+
+`URL-REGEX` 的 `REJECT-TINYGIF` 动作在本地返回 HTTP 200 和 1×1 透明 GIF，HEAD 仅返回响应头。该动作适用于普通 HTTP 代理和授权解密的 HTTPS 请求。匹配 SOCKS5 或 CONNECT 隧道中的首个明文 HTTP 请求时需加 `extended-matching`。加密流量不会收到明文 HTTP 响应。
+
+`extended-matching` 允许域名条件和 `RULE-SET` 额外检查可见的 SNI 或 HTTP Host，保留原拨号目标。`pre-matching` 仅用于主表内的拒绝规则，同类规则保持配置顺序，优先于普通规则。支持域名、目标 CIDR、GEOIP、IP-ASN、来源地址、来源端口、目标端口及这些条件的逻辑组合。可直接或在逻辑条件中引用 `RULE-SET`。初次加载和刷新都会检查提供器内容。混合规则集含进程、网络类型、域名正则或无效条目时拒绝更新，继续使用已生效的版本。
+
+TUN 提前匹配时不发起 DNS 请求、不执行 WASM，也不给拒绝的域名分配 Fake-IP。缺少端口等必要字段时，依赖该字段的条件保持未定，取反也不会误拒 DNS 查询。原生配置对应字段为 `extended_matching` 和 `pre_matching`。
+
+| 提前匹配动作 | DNS 查询 | TCP SYN |
+|---|---|---|
+| `REJECT` | 返回空的 `NOERROR` 应答 | 回复 RST |
+| `REJECT-DROP` | 不应答 | 丢弃 |
+| `REJECT-NO-DROP` | A 查询返回 `198.18.0.244`，TTL 为 0，其他查询返回空应答 | 回复 RST |
+
+启用提前显式反馈后，针对 `198.18.0.244` 的 TCP SYN 和 UDP 数据报在本地处理。所有提前匹配的 SYN 重置共用 3 秒 100 次的上限，达到上限后丢弃。
 
 ### 2.2 域名规则的 DNS 行为（重要）
 
@@ -311,7 +352,7 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 |---|---|
 | `domain` | `example.com` 精确匹配，`.example.com` 匹配子域，`+.example.com` 匹配根域及子域，`*` 匹配单个标签。Corduit 还支持 `full:`、`keyword:`、`regexp:` / `regex:`。 |
 | `ip-cidr` | IPv4 和 IPv6 CIDR。 |
-| `classical` | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`PROCESS-NAME`、`PROCESS-NAME-REGEX`、`PROCESS-NAME-WILDCARD`、`PROCESS-PATH`、`PROCESS-PATH-REGEX`、`PROCESS-PATH-WILDCARD`、`SRC-PORT`、`DST-PORT`、`NETWORK`，以及嵌套 `AND`、`OR`、`NOT`。IP CIDR 支持 `src` 和 `no-resolve` 参数。 |
+| `classical` | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`PROCESS-NAME`、`PROCESS-NAME-REGEX`、`PROCESS-NAME-WILDCARD`、`PROCESS-PATH`、`PROCESS-PATH-REGEX`、`PROCESS-PATH-WILDCARD`、`SRC-PORT`、`DST-PORT`、`DEST-PORT`、`NETWORK`、`PROTOCOL`、`HOSTNAME-TYPE`，以及嵌套 `AND`、`OR`、`NOT`。IP CIDR 支持 `src` 和 `no-resolve` 参数。 |
 
 Classical 逻辑使用 `AND,((DOMAIN,example.com),(NOT,((NETWORK,udp))))` 这样的格式。每个子规则带括号，`NOT` 只接受一个子规则。载入时会拒绝空组、非法分隔符及超过 100 层或 4096 个节点的逻辑规则。`DOMAIN-WILDCARD` 匹配整个域名，模式限 4096 字节，`*` 匹配零个或多个字节，`?` 匹配一个字节。`PROCESS-NAME-REGEX` 默认忽略大小写，使用 Rust `regex` 语法，Mihomo 的 .NET 正则扩展（例如环视、反向引用）不受支持。
 

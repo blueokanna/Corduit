@@ -1,6 +1,97 @@
 use super::*;
 
 #[test]
+fn sniffer_ports_and_overrides_survive_import() {
+    let profile=Config::import_yaml("sniffer:\n  enable: true\n  force-dns-mapping: true\n  override-destination: true\n  skip-domain: ['+.skip.test']\n  sniff:\n    HTTP: {ports: [80, 8000-8008], override-destination: false}\n    TLS: {ports: [443]}\n    QUIC: {ports: [8443]}\nrules: ['MATCH,DIRECT']").unwrap();
+    let text = nextjson::to_string(&profile.config).unwrap();
+    let converted = Config::import_json(&text).unwrap();
+    let policy = converted.config.general.sniffer.unwrap().compile().unwrap();
+    assert_eq!(policy.select(8008, None, false, false).http, Some(false));
+    assert_eq!(policy.select(8009, None, false, false).http, None);
+    assert_eq!(policy.select(443, None, false, false).tls, Some(true));
+    assert_eq!(
+        policy
+            .select(8443, Some("mapped.example"), true, false)
+            .quic,
+        Some(true)
+    );
+    assert_eq!(
+        policy
+            .select(8443, Some("mapped.example"), false, false)
+            .quic,
+        None
+    );
+    assert!(!policy.select(443, Some("cdn.SKIP.test"), true, true).tcp());
+    for bad in [
+        "{enable: true, strategy: off}",
+        "{strategy: assume}",
+        "{sniff: {QUIC: {ports: [0]}}}",
+        "{sniff: {TLS: {ports: [65536]}}}",
+        "{sniff: {TLS: {ports: [443.3]}}}",
+        "{sniff: {HTTP: {ports: [90-80]}}}",
+        "{sniff: {HTTP: {overide-destination: true}}}",
+        "{sniff: {http: {}, HTTP: {}}}",
+        "{skip-domain: [bad..host]}",
+    ] {
+        assert!(
+            Config::import_yaml(&format!("sniffer: {bad}\nrules: ['MATCH,DIRECT']")).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn fractional_options_never_change_a_protocol_or_endpoint() {
+    for (options, field, fraction) in [
+        ("type: http", "port", "443.25"),
+        (
+            "type: http, udp-over-tcp: true",
+            "udp-over-tcp-version",
+            "1.75",
+        ),
+        ("type: snell, psk: abc", "version", "4.25"),
+        (
+            "type: mieru, username: user, password: abc",
+            "low-entropy-mode",
+            "32.5",
+        ),
+        (
+            "type: mieru, username: user, password: abc, low-entropy-mode: 32",
+            "low-entropy-rotation",
+            "-1.25",
+        ),
+        (
+            "type: sudoku, key: '0100000000000000000000000000000000000000000000000000000000000000'",
+            "padding-min",
+            "5.1",
+        ),
+    ] {
+        let port = if field == "port" { "" } else { "port: 443, " };
+        let yaml = format!(
+            "proxies: [{{name: edge, server: edge.test, {port}{options}, {field}: {fraction}}}]"
+        );
+        let valid = yaml.replace(fraction, fraction.split_once('.').unwrap().0);
+        let mut profile =
+            Config::import_yaml(&valid).unwrap_or_else(|err| panic!("{field}: {err}"));
+        assert!(provider_nodes(&valid).is_ok(), "{field}");
+        assert!(Config::import_yaml(&yaml).is_err(), "{field}");
+        assert!(provider_nodes(&yaml).is_err(), "{field}");
+        if field != "port" {
+            let node = &mut profile.config.outbounds[0];
+            node.options
+                .insert(field.into(), nextjson::from_str(fraction).unwrap());
+            assert!(
+                validator::ConfigValidator::validate_protocol(node).is_err(),
+                "{field}"
+            );
+            assert!(profile.to_binary().is_err(), "{field}");
+            let raw = codec::binary_options().serialize(&profile).unwrap();
+            assert!(Config::import_binary(&raw).is_err(), "{field}");
+        }
+    }
+}
+
+#[test]
 fn icons_round_trip_as_metadata_and_invalid_sources_are_rejected() {
     let text = "proxies: [{name: edge, type: socks5, server: edge.test, port: 1080, icon: 'https://icons.example/edge.svg'}]\nproxy-groups: [{name: pool, type: select, proxies: [edge, DIRECT], icon: 'material:auto_awesome'}]\nrules: ['MATCH,pool']";
     let profile = Config::import_yaml(text).unwrap();
@@ -103,6 +194,8 @@ fn portable_nodes_cannot_select_local_identity_files_or_tailnet_services() {
         ("ike", "client-certificate"),
         ("ipsec", "key"),
         ("sstp", "server-ca"),
+        ("anyconnect", "ca-cert"),
+        ("globalprotect", "ca-cert"),
         ("openvpn", "client-cert"),
         ("openvpn", "client-key"),
         ("openvpn", "tls-auth"),
@@ -131,6 +224,8 @@ fn portable_nodes_cannot_select_local_identity_files_or_tailnet_services() {
     for (kind, field, value) in [
         ("ikev2", "client-key", "-----BEGIN PRIVATE KEY-----"),
         ("sstp", "ca-cert", "-----BEGIN CERTIFICATE-----"),
+        ("cstp", "ca-cert", "-----BEGIN CERTIFICATE-----"),
+        ("gpst", "ca-cert", "-----BEGIN CERTIFICATE-----"),
         ("tailscale", "privateKey", "inline-key"),
         ("wireguard", "private-key", "inline-key"),
     ] {
@@ -139,6 +234,145 @@ fn portable_nodes_cannot_select_local_identity_files_or_tailnet_services() {
         );
         let (profile, _) = parse_profile(codec::profile_text(&source).unwrap()).unwrap();
         profile.check_portable_endpoints().unwrap();
+    }
+}
+
+#[test]
+fn anyconnect_profile_subscription_and_relay_respect_the_compiled_transport() {
+    let enabled = cfg!(feature = "ip-tunnel");
+    let source = "proxies: [{name: vpn, type: anyconnect, server: gateway.test, port: 443, cookie: 'raw+session/abc=='}, {name: exit, type: http, server: '2001:db8::7', port: 3128}]";
+    let profile = Config::import_portable_text(source);
+    assert_eq!(profile.is_ok(), enabled, "{profile:?}");
+    let nodes = provider_nodes(&source.replace("anyconnect", "cstp"));
+    assert_eq!(nodes.is_ok(), enabled, "{nodes:?}");
+    if enabled {
+        let node = &nodes.unwrap()[0];
+        assert_eq!(node, &profile.unwrap().config.outbounds[0]);
+        assert_eq!(node.outbound_type.as_str(), "anyconnect");
+        let relay = format!(
+            "{source}\nproxy-groups: [{{name: chain, type: relay, proxies: [vpn, exit]}}]\nrules: ['MATCH,chain']"
+        );
+        Config::import_yaml(&relay).unwrap().validate().unwrap();
+        for unsupported in [
+            relay.replace("vpn, exit", "exit, vpn"),
+            relay.replace("2001:db8::7", "exit.test"),
+            relay.replace("2001:db8::7", "::1"),
+        ] {
+            assert!(
+                Config::import_yaml(&unsupported)
+                    .and_then(|profile| profile.validate())
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn globalprotect_requires_gateway_credentials_and_preserves_the_canonical_type() {
+    let source = "proxies: [{name: vpn, type: globalconnect, server: gateway.test, port: 443, username: alice, authcookie: 'raw+session/abc=='}, {name: exit, type: http, server: '2001:db8::7', port: 3128}]";
+    let enabled = cfg!(feature = "ip-tunnel");
+    let profile = Config::import_portable_text(source);
+    assert_eq!(profile.is_ok(), enabled, "{profile:?}");
+    let nodes = provider_nodes(&source.replace("globalconnect", "gpst"));
+    assert_eq!(nodes.is_ok(), enabled);
+    if !enabled {
+        return;
+    }
+    let profile = profile.unwrap();
+    let node = &profile.config.outbounds[0];
+    assert_eq!(&nodes.unwrap()[0], node);
+    assert_eq!(node.outbound_type.as_str(), "globalprotect");
+    assert!(!format!("{node:?}").contains("raw+session"));
+    assert_eq!(
+        Config::import_binary(&profile.to_binary().unwrap())
+            .unwrap()
+            .config
+            .outbounds[0],
+        *node
+    );
+    let chain = format!(
+        "{source}\nproxy-groups: [{{name: chain, type: relay, proxies: [vpn, exit]}}]\nrules: ['MATCH,chain']"
+    );
+    Config::import_yaml(&chain).unwrap().validate().unwrap();
+    for invalid in [
+        chain.replace("vpn, exit", "exit, vpn"),
+        chain.replace("2001:db8::7", "exit.test"),
+        source.replace("authcookie:", "cookie:"),
+        source.replace("username: alice,", ""),
+        source.replace("alice", "alice, mtu: 16369"),
+        source.replace("alice", "alice, skip-cert-verify: true"),
+        source.replace("alice", "alice, domain: ''"),
+        source.replace("alice", "alice, ca-cert: local.pem"),
+        source.replace("raw+session", "authcookie=raw+session"),
+    ] {
+        assert!(
+            Config::import_portable_text(&invalid)
+                .and_then(|profile| profile.validate())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn ordinary_listener_inspection_scope_survives_profile_round_trips() {
+    for kind in ["http", "mixed", "socks5"] {
+        let source = format!(
+            "inbounds: [{{type: {kind}, tag: edge, listen: 127.0.0.1, port: 12345, allowed-hosts: [app.example, '::1']}}]\noutbounds: [{{type: direct, tag: DIRECT}}]"
+        );
+        let result = Config::import_yaml(&source);
+        if cfg!(feature = "tls-mitm") {
+            let profile = result.unwrap();
+            for decoded in [
+                Config::import_binary(&profile.to_binary().unwrap()).unwrap(),
+                Config::import_json(&nextjson::to_string(&profile).unwrap()).unwrap(),
+            ] {
+                assert_eq!(
+                    decoded.config.inbounds[0].options,
+                    profile.config.inbounds[0].options
+                );
+            }
+        } else {
+            assert!(result.is_err());
+        }
+        for invalid in [
+            "[]",
+            "['*.example']",
+            "[a.test, A.TEST.]",
+            "[a.test], other: 1",
+        ] {
+            assert!(Config::import_yaml(&source.replace("[app.example, '::1']", invalid)).is_err());
+        }
+    }
+}
+
+#[test]
+fn tun_mitm_links_require_a_validated_bridge_and_local_authority() {
+    let source = "inbounds:\n  - {type: mixed, tag: bridge, listen: 127.0.0.1, port: 12345, tun-mitm: inspect}\n  - {type: mitm, tag: inspect, listen: 127.0.0.1, port: 12346}\noutbounds: [{type: direct, tag: DIRECT}]";
+    for kind in ["mixed", "socks5"] {
+        let imported = Config::import_yaml(&source.replace("mixed", kind));
+        if cfg!(feature = "tls-mitm") {
+            let profile = imported.unwrap();
+            for decoded in [
+                Config::import_binary(&profile.to_binary().unwrap()).unwrap(),
+                Config::import_json(&nextjson::to_string(&profile).unwrap()).unwrap(),
+            ] {
+                assert_eq!(
+                    decoded.config.inbounds[0].options["tun-mitm"].as_str(),
+                    Some("inspect")
+                );
+            }
+        } else {
+            assert!(imported.is_err());
+        }
+    }
+    for bad in [
+        source.replace("mixed", "http"),
+        source.replace("type: mitm", "type: socks5"),
+        source.replace("tun-mitm: inspect", "tun-mitm: false"),
+        source.replace("tun-mitm: inspect", "tun-mitm: absent"),
+        source.replacen("127.0.0.1", "0.0.0.0", 1),
+    ] {
+        assert!(Config::import_yaml(&bad).is_err(), "{bad}");
     }
 }
 
@@ -886,6 +1120,7 @@ fn shared_transports_validate_tls_aliases_and_nested_options() {
         }
         for opts in [
             r#""network":"xhttp","xhttp-opts":{},"xhttpSettings":{}"#,
+            r#""transport":{"type":"xhttp","mode":"packet-up","scMaxEachPostBytes":1024.5}"#,
             r#""network":"grpc","alpn":["http/1.1"]"#,
             r#""network":"xhttp","xhttp-opts":{"extra":{"downloadSettings":{}}}"#,
             r#""network":"xhttp","xhttp-opts":{"xPaddingBytes":1,"extra":{"xPaddingBytes":2}}"#,
@@ -923,6 +1158,60 @@ fn vless_transports_survive_import() {
             }
         );
         imported.validate().unwrap();
+    }
+}
+
+#[test]
+fn reality_vision_subscription_links_and_clash_preserve_identity_and_routes() {
+    const KEY: &str = "09c0c222c6bad1f39d638b25d3c81d69624241e5331101cf59c8baf5f24ee153";
+    const UUID: &str = "186d9288-78d7-48a7-9415-49aca63c5cc6";
+    let link = format!(
+        "vless://{UUID}@[2001:db8::7]:443?type=raw&security=reality&encryption=none&flow=xtls-rprx-vision&sni=cover.example&fp=chrome&pbk={KEY}&sid=0012&spx=%2F&allowInsecure=0#%E9%9B%AA"
+    );
+    let list = format!("\u{feff}# nodes\r\n{link}\r\n{link}\r\n");
+    let encoded = courierust::courierust_crypto::base64::encode(list.as_bytes());
+    let url_safe = encoded
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_");
+    let wrapped = format!("{}\r\n{}", &url_safe[..48], &url_safe[48..]);
+    let yaml = format!(
+        "proxies:\n  - name: 雪\n    type: vless\n    server: '2001:db8::7'\n    port: 443\n    uuid: {UUID}\n    network: raw\n    servername: cover.example\n    client-fingerprint: chrome\n    flow: xtls-rprx-vision\n    reality-opts: {{public-key: '{KEY}', short-id: 0012}}\nproxy-groups: [{{name: 出口, type: select, proxies: [雪]}}]\nrules: ['MATCH,出口']"
+    );
+    for source in [&list, &encoded, &wrapped, &yaml] {
+        let result = Config::import_portable_text(source);
+        if !cfg!(feature = "reality") {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires feature reality")
+            );
+            continue;
+        }
+        let profile = result.unwrap();
+        let nodes = &profile.config.outbounds;
+        assert_eq!(nodes[0].tag, "雪");
+        assert_eq!(nodes[0].server.as_deref(), Some("2001:db8::7"));
+        for (field, expected) in [
+            ("short-id", "0012"),
+            ("public-key", KEY),
+            ("security", "reality"),
+            ("flow", "xtls-rprx-vision"),
+            ("fingerprint", "chrome"),
+        ] {
+            assert_eq!(nodes[0].options[field].as_str(), Some(expected));
+        }
+        if source == &yaml {
+            assert_eq!(profile.config.rules[0].outbound, "出口");
+        } else {
+            assert_eq!(nodes[2].group_list("outbounds").unwrap(), ["雪", "雪 (2)"]);
+            assert_eq!(profile.config.rules[0].outbound, "Proxy");
+            let feed = provider_nodes(source).unwrap();
+            assert_eq!(feed.len(), 2);
+            assert_eq!(feed[0].options, nodes[0].options);
+        }
+        Config::import_json(&nextjson::to_string(&profile).unwrap()).unwrap();
     }
 }
 
@@ -985,4 +1274,70 @@ fn vless_validation_reports_only_the_tag() {
     let error = validator::ConfigValidator::validate_with_providers(&profile, &[]).unwrap_err();
     assert!(error.to_string().contains("edge"));
     assert!(!format!("{error:?}").contains("not-for-logs"));
+}
+
+#[test]
+fn explicit_doh_groups_and_shorthand_rule_sets_survive_import() {
+    let profile = r##"{"dns":{"nameserver":["https://dns.google/dns-query#出口"],"respect-rules":true,
+        "proxy-server-nameserver":["https://223.5.5.5/dns-query"],
+        "nameserver-policy":{"rule-set:one,two":"rcode://success"}},
+        "rule-providers":{"one":{"type":"file","behavior":"domain","path":"one.txt"},
+            "two":{"type":"file","behavior":"domain","path":"two.txt"}},
+        "proxy-groups":[{"name":"出口","type":"select","proxies":["DIRECT"]}],"rules":["MATCH,出口"]}"##;
+    let dns = import_config_json(profile).unwrap().config.dns;
+    assert_eq!(dns.nameservers, ["https://8.8.8.8/dns-query#proxy=出口"]);
+    assert_eq!(
+        dns.nameserver_policy["rule-set:one,rule-set:two"],
+        ["rcode://success"]
+    );
+    assert_eq!(dns.fake_ip_filter, ["rule-set:one", "rule-set:two"]);
+    for (input, expected) in [
+        (
+            "tcp://[2001:db8::5]:5353#出口",
+            "tcp://[2001:db8::5]:5353#proxy=出口",
+        ),
+        ("tls://192.0.2.53#出口", "tls://192.0.2.53#proxy=出口"),
+        #[cfg(feature = "quic")]
+        ("quic://192.0.2.53#出口", "quic://192.0.2.53#proxy=出口"),
+        #[cfg(feature = "quic")]
+        (
+            "h3://192.0.2.53/dns-query#出口",
+            "h3://192.0.2.53/dns-query#proxy=出口",
+        ),
+        (
+            "tls://192.0.2.53#dns.example#proxy=出口",
+            "tls://192.0.2.53#dns.example#proxy=出口",
+        ),
+    ] {
+        let profile =
+            import_config_json(&profile.replace("https://dns.google/dns-query#出口", input))
+                .unwrap();
+        assert_eq!(profile.config.dns.nameservers, [expected]);
+    }
+    for endpoint in [
+        "udp://192.0.2.53#proxy=出口",
+        #[cfg(not(feature = "quic"))]
+        "h3://192.0.2.53/dns-query#proxy=出口",
+        #[cfg(not(feature = "quic"))]
+        "quic://192.0.2.53#出口",
+        "h3://192.0.2.53/bad path#proxy=出口",
+        "tls://dns.example#proxy=出口",
+        "tls://192.0.2.53#wrong#extra#proxy=出口",
+        "tcp://192.0.2.53#proxy=出口#proxy=出口",
+        "tcp://192.0.2.53#proxy=出口\",\"tls://192.0.2.53#proxy=出口",
+        "tcp://192.0.2.53#proxy=出口\",\"tcp://192.0.2.53",
+    ] {
+        let invalid = profile.replace("https://dns.google/dns-query#出口", endpoint);
+        assert!(import_config_json(&invalid).is_err(), "{endpoint}");
+    }
+    for invalid in [
+        profile.replace("#出口", "#proxy=missing"),
+        profile.replace("#出口", "#不存在"),
+        profile.replace("#出口", "#missing"),
+        profile.replace("rcode://success", "rcode://invalid"),
+        profile.replace("[\"https://223.5.5.5/dns-query\"]", "[]"),
+        profile.replace("one,two", "one,missing"),
+    ] {
+        assert!(import_config_json(&invalid).is_err());
+    }
 }

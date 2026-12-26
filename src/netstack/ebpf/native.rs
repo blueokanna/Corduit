@@ -11,11 +11,9 @@ const CGROUP2_SUPER_MAGIC: libc::c_long = 0x6367_7270;
 
 fn validate_cgroup(cgroup: &File) -> io::Result<()> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: fstatfs writes a statfs on success. The descriptor stays open.
     if unsafe { libc::fstatfs(cgroup.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: The syscall succeeded and initialized stat.
     let stat = unsafe { stat.assume_init() };
     if stat.f_type != CGROUP2_SUPER_MAGIC as _ || !cgroup.metadata()?.is_dir() {
         return Err(io::Error::new(
@@ -68,8 +66,6 @@ impl<'a> SocketMarkProgram<'a> {
             BPF_CGROUP_INET_SOCK_CREATE,
             0,
         ];
-        // SAFETY: The four words are the full fixed prefix of link_create.
-        // Both referenced descriptors stay open throughout this syscall.
         let fd = unsafe {
             libc::syscall(
                 libc::SYS_bpf,
@@ -86,21 +82,16 @@ fn owned(fd: libc::c_long) -> io::Result<OwnedFd> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: Successful PROG_LOAD and LINK_CREATE both return a new descriptor.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
 }
 
 fn load(code: &[Insn]) -> io::Result<OwnedFd> {
-    // bpf_attr.prog_load through expected_attach_type. Aligned u64 pointers
-    // occupy eight bytes on 32-bit Android as well. Zero every unused field.
     let mut attr = [0u8; 72];
     attr[0..4].copy_from_slice(&BPF_PROG_TYPE_CGROUP_SOCK.to_ne_bytes());
     attr[4..8].copy_from_slice(&(code.len() as u32).to_ne_bytes());
     attr[8..16].copy_from_slice(&(code.as_ptr() as u64).to_ne_bytes());
     attr[16..24].copy_from_slice(&(c"PolyForm-Strict-1.0.0".as_ptr() as u64).to_ne_bytes());
     attr[68..72].copy_from_slice(&BPF_CGROUP_INET_SOCK_CREATE.to_ne_bytes());
-    // SAFETY: All bytes are initialized, both pointers are live for the call,
-    // and the instruction count corresponds to the borrowed slice.
     let fd = unsafe { libc::syscall(libc::SYS_bpf, BPF_PROG_LOAD, attr.as_ptr(), attr.len()) };
     owned(fd)
 }

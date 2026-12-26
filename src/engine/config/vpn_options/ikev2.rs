@@ -172,11 +172,9 @@ impl Options {
         let mtu = config
             .options
             .get("mtu")
-            .and_then(nextjson::Value::as_u64)
-            .unwrap_or(1400) as usize;
-        if !(576..=65535).contains(&mtu) {
-            return Err(Error::config("Invalid IKEv2 MTU"));
-        }
+            .map_or(Some(1400), crate::common::json_map::exact_u64)
+            .filter(|n| (576..=65535).contains(n))
+            .ok_or_else(|| Error::config("Invalid IKEv2 MTU"))? as usize;
         let nat_option = config
             .options
             .get("nat-t")

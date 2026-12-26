@@ -13,9 +13,9 @@ use crate::common::socket::{resolve_host, udp_bind_for};
 use crate::common::stream::BoxStream;
 use crate::engine::config::OutboundConfig;
 use crate::engine::config::chain_options::compatible_peer;
+use crate::engine::config::vpn_options::wireguard::Options;
 #[cfg(test)]
 pub(super) use crate::engine::config::vpn_options::wireguard::decode_base64_key;
-use crate::engine::config::vpn_options::wireguard::{Amnezia, Options};
 use crate::engine::connection_tracker::{TrackedConnection, cancellation_for};
 use crate::engine::error::{Error, Result};
 use crate::protocol::wireguard::amnezia::Kind;
@@ -23,9 +23,9 @@ use crate::protocol::wireguard::{
     HandshakeFlight, REKEY_TIMEOUT, WireGuardTunnel, WireguardSession,
 };
 use courierust::courierust_net::outbound::generation;
-use outer::Outer;
+pub(super) use outer::Outer;
 use parking_lot::Mutex;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -79,28 +79,48 @@ impl WireguardOutbound {
         cancel: Option<&CancellationToken>,
     ) -> Result<BoxStream> {
         // WireGuard carries IP packets. Never resolve a later proxy on the host.
-        let TargetAddr::Ip(_) = next else {
+        if !self.options.accepts_hop(next) {
             return Err(Error::config(
-                "WireGuard requires a numeric next-hop address",
+                "WireGuard requires a compatible next hop or in-tunnel DNS",
             ));
-        };
-        let remote = self.destination(next, end)?;
+        }
         let token = cancel.cloned().unwrap_or_default();
-        let stream = self
-            .connected(end, &token)?
-            .tcp(remote, end, &token, None)?;
+        let link = self.connected(end, &token)?;
+        let remote = self.destination(next, end, &link, &token)?;
+        let stream = link.tcp(remote, end, &token, None)?;
         if let Some(cancel) = cancel {
             stream.cancel_on(cancel);
         }
         Ok(Box::new(stream))
     }
 
-    pub(super) fn destination(&self, target: &TargetAddr, deadline: Instant) -> Result<SocketAddr> {
+    fn destination(
+        &self,
+        target: &TargetAddr,
+        deadline: Instant,
+        link: &Link,
+        token: &CancellationToken,
+    ) -> Result<SocketAddr> {
         let valid = |addr: &SocketAddr| {
-            addr.port() != 0 && compatible_peer(self.options.local_address, addr.ip())
+            addr.port() != 0
+                && self
+                    .options
+                    .locals()
+                    .any(|local| compatible_peer(local, addr.ip()))
         };
         match target {
             TargetAddr::Ip(addr) => Some(*addr).filter(valid),
+            TargetAddr::Domain(host, port) if !self.options.dns.is_empty() => {
+                let ip = stack::dns::resolve(
+                    &self.options.dns,
+                    &link.inner,
+                    host,
+                    deadline,
+                    token,
+                    |_| true,
+                )?;
+                Some(SocketAddr::new(ip, *port)).filter(valid)
+            }
             TargetAddr::Domain(host, port) => {
                 crate::common::socket::resolve_destination(host, *port, remaining(deadline)?)?
                     .into_iter()
@@ -145,16 +165,14 @@ impl WireguardOutbound {
             }
             let share = remaining(deadline)? / (endpoints.len() - i) as u32;
             match self.handshake(*endpoint, Instant::now() + share, cancel, network) {
-                Ok((socket, tunnel)) => {
-                    let link = Arc::new(Link::new(
-                        self.options.local_address,
-                        self.options.mtu,
-                        network,
-                        &tunnel,
-                    ));
-                    let worker = link.clone();
+                Ok((outer, tunnel)) => {
                     let mtu = self.options.mtu;
-                    let amnezia = self.options.amnezia.clone();
+                    let inner = match (self.options.local_address, self.options.secondary) {
+                        (IpAddr::V4(ip), Some(ipv6)) => IpLink::dual_stack(ip, ipv6, mtu, network)?,
+                        (local, _) => IpLink::new(local, mtu, network),
+                    };
+                    let link = Arc::new(Link::new(inner, &tunnel));
+                    let worker = link.clone();
                     std::thread::Builder::new()
                         .name("corduit-wireguard".into())
                         .spawn(move || {
@@ -165,7 +183,7 @@ impl WireguardOutbound {
                                 }
                             }
                             let guard = Guard(worker);
-                            if let Err(err) = guard.0.drive(socket, tunnel, mtu, amnezia) {
+                            if let Err(err) = guard.0.drive(outer, tunnel, mtu) {
                                 tracing::debug!(%err,"WireGuard driver stopped");
                             }
                         })?;
@@ -184,7 +202,7 @@ impl WireguardOutbound {
         deadline: Instant,
         cancel: &CancellationToken,
         network: u64,
-    ) -> Result<(UdpSocket, WireGuardTunnel)> {
+    ) -> Result<(Outer, WireGuardTunnel)> {
         let read_slice = Duration::from_millis(100);
         let socket = udp_bind_for(
             SocketAddr::from(([0; 4], 0)),
@@ -199,7 +217,12 @@ impl WireguardOutbound {
             self.options.preshared_key,
             peer,
         );
-        let mut outer = Outer::new(socket, self.options.amnezia.clone(), tunnel.public_key);
+        let mut outer = Outer::new(
+            socket,
+            self.options.amnezia.clone(),
+            tunnel.public_key,
+            self.options.reserved,
+        );
         let mut next = Instant::now();
         let mut flight = HandshakeFlight::default();
         let mut response = vec![0u8; 65536];
@@ -241,7 +264,7 @@ impl WireguardOutbound {
                         &tunnel.create_keepalive().map_err(protocol)?,
                     )?;
                     outer.socket.set_read_timeout(Some(POLL))?;
-                    return Ok((outer.socket, tunnel));
+                    return Ok((outer, tunnel));
                 }
                 Ok(_) => (),
                 Err(e) if transient(&e) => (),
@@ -252,16 +275,17 @@ impl WireguardOutbound {
 
     pub fn relay_udp(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
         let deadline = Instant::now() + SETUP;
-        let remote = self.destination(target, deadline)?;
-        let link = self.connected(deadline, &CancellationToken::new())?;
+        let token = CancellationToken::new();
+        let link = self.connected(deadline, &token)?;
+        let remote = self.destination(target, deadline, &link, &token)?;
         link.exchange(remote, data)
     }
 }
 
 impl Link {
-    pub(super) fn new(local: IpAddr, mtu: usize, network: u64, tunnel: &WireGuardTunnel) -> Self {
+    pub(super) fn new(inner: IpLink, tunnel: &WireGuardTunnel) -> Self {
         Self {
-            inner: Arc::new(IpLink::new(local, mtu, network)),
+            inner: Arc::new(inner),
             session: Mutex::new(
                 tunnel
                     .session
@@ -284,12 +308,10 @@ impl Link {
 
     pub(super) fn drive(
         &self,
-        socket: UdpSocket,
+        mut outer: Outer,
         mut tunnel: WireGuardTunnel,
         mtu: usize,
-        amnezia: Option<Arc<Amnezia>>,
     ) -> Result<()> {
-        let mut outer = Outer::new(socket, amnezia, tunnel.public_key);
         // Receive complete outer datagrams. On Windows truncation is an I/O
         // error and must not tear down unrelated flows sharing this tunnel.
         let mut buf = vec![0u8; 65536];
@@ -434,7 +456,7 @@ impl crate::engine::outbound::RelayEntry for WireguardOutbound {
     }
 
     fn accepts_next_hop(&self, next: &TargetAddr) -> bool {
-        crate::engine::config::chain_options::accepts_peer(self.options.local_address, next)
+        self.options.accepts_hop(next)
     }
 
     fn dial_entry(
@@ -479,19 +501,43 @@ impl OutboundProxy for WireguardOutbound {
         self.relay_udp(target, data)
     }
 
+    fn try_udp_submit(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &Arc<UdpReplySink>,
+    ) -> Result<bool> {
+        let Some(link) = self.link.try_lock().and_then(|slot| slot.clone()) else {
+            return Ok(false);
+        };
+        if !link.active()
+            || link
+                .session
+                .try_lock()
+                .and_then(|s| s.upgrade())
+                .is_none_or(|s| s.is_expired())
+        {
+            return Ok(false);
+        }
+        link.try_submit_existing(target, data, sink)
+    }
+
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
         let deadline = Instant::now() + SETUP;
-        let link = self.connected(deadline, &CancellationToken::new())?;
-        link.submit(target, data, sink, || self.destination(target, deadline))
+        let token = CancellationToken::new();
+        let link = self.connected(deadline, &token)?;
+        link.submit(target, data, sink, || {
+            self.destination(target, deadline, &link, &token)
+        })
     }
 
     fn test_http_latency(&self, url: &str, timeout: Duration) -> Result<Duration> {
         let probe = crate::common::http_probe::HttpProbe::new(url, timeout)?;
         let deadline = Instant::now() + probe.remaining()?;
         let target = TargetAddr::from(&probe);
-        let remote = self.destination(&target, deadline)?;
         let token = CancellationToken::new();
         let link = self.connected(deadline, &token)?;
+        let remote = self.destination(&target, deadline, &link, &token)?;
         let stream = link.tcp(remote, deadline, &token, Some(deadline))?;
         probe.finish_stream(Box::new(stream))
     }
@@ -506,8 +552,8 @@ impl OutboundProxy for WireguardOutbound {
     ) -> Result<()> {
         let deadline = Instant::now() + SETUP;
         let token = cancellation_for(connection.as_ref());
-        let peer = self.destination(&target, deadline)?;
         let link = self.connected(deadline, &token)?;
+        let peer = self.destination(&target, deadline, &link, &token)?;
         let stream = link.tcp(peer, deadline, &token, None)?;
         if let Some(tracked) = &connection {
             tracked.set_destination_ip(Some(peer.ip().to_string()));

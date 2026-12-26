@@ -1,5 +1,7 @@
 use super::{StreamHandle, SyncStream};
 use crate::common::CancellationToken;
+use crate::common::cancel::CancelRegistration;
+use crate::common::shared_socket::SharedTcpStream;
 use crate::common::timer;
 use std::cell::Cell;
 use std::io::{self, Read, Write};
@@ -7,19 +9,31 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Drop the socket reference before retiring the callbacks. A callback
+/// already taken by the scheduler can only upgrade a live guard.
+pub(crate) struct SocketGuard<T> {
+    pub(crate) socket: Arc<T>,
+    _registration: Option<CancelRegistration>,
+    _timer: Option<timer::TimerHandle>,
+}
+
 /// Dropping the guard disarms cancellation before a transport is shared.
 pub(crate) fn cancel_handshake(
     tcp: &TcpStream,
     token: &CancellationToken,
-) -> io::Result<Arc<TcpStream>> {
+) -> io::Result<SocketGuard<TcpStream>> {
     let socket = Arc::new(tcp.try_clone()?);
     let weak = Arc::downgrade(&socket);
-    token.on_cancel(move || {
+    let registration = token.on_cancel_scoped(move || {
         if let Some(socket) = weak.upgrade() {
             let _ = socket.shutdown_shared(Shutdown::Both);
         }
     });
-    Ok(socket)
+    Ok(SocketGuard {
+        socket,
+        _registration: registration,
+        _timer: None,
+    })
 }
 
 /// Interrupt a blocking handshake on cancellation or expiry, even if a peer
@@ -28,15 +42,46 @@ pub(crate) fn interrupt(
     socket: &TcpStream,
     end: Instant,
     cancel: &CancellationToken,
-) -> io::Result<(Arc<TcpStream>, timer::TimerHandle)> {
-    let guard = cancel_handshake(socket, cancel)?;
+) -> io::Result<SocketGuard<SharedTcpStream>> {
+    interrupt_owned(socket.try_clone()?, end, cancel)
+}
+
+/// Give stream-based handshakes a clone of the inner SharedTcpStream. The
+/// cancellation hook then targets the same Winsock handle as a pending recv.
+/// Keeping a separate outer Arc disarms both hooks when setup finishes, even
+/// if the application keeps the stream open.
+pub(crate) fn interrupt_owned(
+    socket: TcpStream,
+    end: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<SocketGuard<SharedTcpStream>> {
+    interrupt_shared(SharedTcpStream::new(socket), end, cancel)
+}
+
+/// Register a fresh deadline for one HTTP exchange on a reused connection.
+pub(crate) fn interrupt_shared(
+    socket: SharedTcpStream,
+    end: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<SocketGuard<SharedTcpStream>> {
+    let guard = Arc::new(socket);
+    let weak = Arc::downgrade(&guard);
+    let registration = cancel.on_cancel_scoped(move || {
+        if let Some(socket) = weak.upgrade() {
+            socket.interrupt();
+        }
+    });
     let weak = Arc::downgrade(&guard);
     let timer = timer::after(left(end)?, move || {
         if let Some(socket) = weak.upgrade() {
-            let _ = socket.shutdown(Shutdown::Both);
+            socket.interrupt();
         }
     });
-    Ok((guard, timer))
+    Ok(SocketGuard {
+        socket: guard,
+        _registration: registration,
+        _timer: Some(timer),
+    })
 }
 
 /// Re-arm each read and write from the same wall-clock budget. This wrapper

@@ -217,7 +217,9 @@ fn services(policy: &Value, profile: &mut Value, selectors: &[Value]) -> Option<
         .get_mut("proxy-groups")?
         .as_array_mut()?;
     if policy["block-foreign-quic"].as_bool()? {
-        domains.push(Value::from("AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,geosite-cn),(RULE-SET,geoip-cn)))))),REJECT"));
+        domains.push(Value::from(
+            "AND,((PROTOCOL,QUIC),(NOT,((OR,((RULE-SET,geosite-cn),(RULE-SET,geoip-cn)))))),REJECT",
+        ));
         let _ = rule_set(&mut providers, root, "cn", "直连", false)?;
     }
     let services = if minimal {
@@ -501,7 +503,7 @@ mod tests {
         assert!(
             rules
                 .iter()
-                .any(|r| r.as_str().unwrap().starts_with("AND,((NETWORK,UDP)"))
+                .any(|r| r.as_str().unwrap().starts_with("AND,((PROTOCOL,QUIC)"))
         );
         assert_eq!(rules.last().unwrap().as_str(), Some("MATCH,默认代理"));
     }

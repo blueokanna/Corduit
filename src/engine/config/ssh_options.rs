@@ -70,8 +70,7 @@ impl TunnelOptions {
         }
         let number = |key: &str, min, max, default| {
             options.get(key).map_or(Ok(default), |value| {
-                value
-                    .as_u64()
+                crate::common::json_map::exact_u64(value)
                     .filter(|n| (min..=max).contains(n))
                     .ok_or_else(|| {
                         Error::config(format!("SSH {key} must be an integer in {min}..={max}"))

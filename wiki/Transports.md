@@ -19,19 +19,31 @@ Manual selectors follow the user's choice. Automatic groups filter for UDP befor
 | VMess | Plain UDP and PacketAddr use one chunk per datagram. Plain UDP rejects empty payloads because an empty chunk closes the stream. XUDP frames may span chunks or share a chunk. |
 | VLESS | Plain UDP uses two-byte lengths. Vision selects XUDP automatically and requires raw TCP with TLS 1.3 or REALITY. `xtls-rprx-vision` blocks UDP port 443. `xtls-rprx-vision-udp443` permits it. |
 | Trojan | A reusable TLS stream carries destination, length, CRLF and payload for each datagram. The reader retains partial frames across polls. |
-| NaiveProxy | HTTP/2 CONNECT. UDP requires explicit UoT on a compatible peer. |
+| HTTP CONNECT and SOCKS4a | UDP requires explicit UoT and a peer that recognizes the UoT destination. Plain SOCKS4 cannot send that domain name. |
+| NaiveProxy | Ordinary CONNECT with certificate verification. Import `naive+https://` for HTTP/2 or `naive+quic://` for HTTP/3. The node type `naive+quic` exports as `naive` with `quic: true`. It requires `quic` and rejects conflicting ALPN or `quic: false`. Both transports carry UDP on an ordered stream with explicit UoT. `naive-core` handles padding negotiation and incremental record decoding. |
+| [Sudoku](#sudoku) | UDP over a separate TCP tunnel with a destination in every record. One association can deliver multiple replies. |
 | AnyTLS | Authenticated TLS sessions can be reused on the same network. Network changes invalidate old sessions. UDP defaults to UoT v2, with per-packet addressing when a domain reply needs an IP. Set `udp-over-tcp-version: 1` for legacy framing. Omit the version when disabling UDP. |
 | Mieru | v3 with `username` and `password`. TCP carries both TCP streams and UDP associations. Supports [low-entropy records](#mieru). |
 | GOST Relay | `gost-relay` speaks Relay v1. Each UDP stream has one destination. Use `tls: true` to protect credentials. Corduit's `nodelay: true` waits for peer status during the dial and requires a server configured to send status immediately. The default permits status to arrive with the first reply, after the client may have written data. |
 | TUIC | Enable `tuic`. Use `version: 4` and `token`, or `version: 5` and `uuid` plus `password`. The credentials select the version when omitted. `udp-relay-mode` accepts `native` for datagrams or `quic` for streams. NewReno only, no 0-RTT. |
 | Hysteria | Enable `hysteria` for v1 TCP and UDP. Specify bandwidth in positive integer Mbps. FakeTCP and WeChat transports are unsupported. Both versions support multiple replies and fragment reassembly. |
 | Hysteria2 | Enable `hysteria2`. A connection becomes available to TCP and UDP only after the HTTP/3 authentication response returns status 233. UDP also requires QUIC DATAGRAM and `Hysteria-UDP: true` in the final response. |
-| ShadowTLS | TCP only. The `shadowtls` feature provides v1–v3, with v3 as the default. v2 and v3 require a `password`. Set `sni`, `server-name` or `tls-host` to up to 256 hostnames without ports, separated by commas or semicolons. `alpn` accepts a comma-separated string. Certificate verification is on by default. |
+| ShadowTLS | The `shadowtls` feature provides v1–v3, with v3 as the default. v2 and v3 require a `password`. Set `sni`, `server-name` or `tls-host` to up to 256 hostnames without ports, separated by commas or semicolons. `alpn` accepts a comma-separated string. Certificate verification is on by default. For UDP, configure a matching inner Shadowsocks peer with `ss-opts` and enable UoT. |
 | ShadowQUIC | Enable `quic`. Requires `username`, `password` and a DNS server name in `sni` or `server-name`. Uses JLS v3, QUIC v1, `h3` and 1-RTT. UDP uses RFC 9221 datagrams with up to 1,150 payload bytes. |
 | SSH | TCP uses `direct-tcpip`. With `ip-tunnel`, UDP uses an [OpenSSH point-to-point tunnel](#ssh-udp). Pin an Ed25519 host key with `host-key` as an OpenSSH public key or `SHA256:` fingerprint. Supply `username` and either `password` or an inline, unencrypted OpenSSH Ed25519 `private-key`. Requires Curve25519, Ed25519 and AES-128-GCM. |
 | OpenVPN | Enable `ip-tunnel`. IPv4 or dual-stack userspace TUN, key method 2, AES-GCM and `P_DATA_V2` over `proto: tcp` or `udp`. The client verifies the server certificate. Supply a username/password pair, `client-cert` and `client-key`, or both pairs. `ca-cert` replaces system roots. [Control channel settings](#openvpn-control-channel) |
 
-Set `udp-over-tcp: true` on SOCKS5, Shadowsocks or Naive nodes to enable UoT. The default wire version is 2. Set `udp-over-tcp-version: 1` for a peer that requires v1. Version 2 defaults to connected mode. For a domain destination from Snell, XUDP, Trojan or addressed UoT, Corduit selects unconnected v2 so each reply can carry its source. Version 1 always carries per-packet addresses. Packet loss on an ordered stream can delay later datagrams. `udp: false` disables UDP on nodes that expose that switch.
+Set `udp-over-tcp: true` on HTTP CONNECT, SOCKS4a, SOCKS5, Shadowsocks or Naive nodes to enable UoT. The default wire version is 2. Set `udp-over-tcp-version: 1` for a peer that requires v1. Version 2 defaults to connected mode. For a domain destination from Snell, XUDP, Trojan or addressed UoT, Corduit selects unconnected v2 so each reply can carry its source. Version 1 always carries per-packet addresses. Packet loss on an ordered stream can delay later datagrams. `udp: false` disables UDP on nodes that expose that switch.
+
+Naive nodes default to HTTP/2. Select HTTP/3 with `quic: true` or `alpn: [h3]`. If both are present they must agree. `extra-headers` accepts up to 32 unique fields within 8 KiB including 32 bytes of overhead per field. The client reserves authentication, framing and padding fields. The HTTP/3 transport uses a bidirectional stream for each CONNECT. A final refusal can arrive before the server acknowledges the request bytes.
+
+With `naive-core`, `Padding::encode_into` returns payload bytes consumed and wire bytes written. A small window can hold only part of a header. Send the produced bytes and retry with the unconsumed payload. `finish_write` rejects an incomplete header. `Padding::receive_into` returns wire bytes consumed and payload bytes written. Keep the unconsumed suffix and call `finish_read` at FIN. When the complete final fragment is available, `validate_fin` checks its boundaries without advancing the decoder.
+
+HTTP/2 checks the entire final DATA frame before delivering its first byte. A short read keeps the suffix in the frame until the reader consumes it or a blocked writer needs another frame. HTTP/3 decodes into the caller's buffer and checks record completion when the QUIC stream ends. Both transports stop on malformed framing. A read timeout permits another read, and closing the write half keeps the reverse direction open.
+
+Use `certificate-public-key-sha256` to pin the proxy's leaf public key. Supply one string or an array of 1–8 distinct strings. Each string is the standard Base64 encoding of the SHA-256 digest of the DER SubjectPublicKeyInfo, with optional `=` padding. Include both old and new keys during rotation. A share link accepts a single digest in the query parameter of the same name. Percent-encode `+` as `%2B`.
+
+NaiveProxy still verifies the chain and server name. A missing certificate or a mismatch against every configured pin stops the connection before CONNECT credentials are sent. Pinned HTTP/2 connections use separate TLS ticket caches. HTTP/3 checks the key before sending SETTINGS. These pins apply only to the leaf. The importer also accepts `server_port` and a `tls` object with `enabled: true`, optional `insecure: false`, `server_name`, `alpn` and `certificate_public_key_sha256`. Conflicting aliases and unknown TLS fields fail import.
 
 Each Shadowsocks 2017 outbound instance shares a 32,768-entry salt window across TCP, native UDP and UoT. Local salts are recorded before transmission. Peer salts enter the window after authentication. Replays do not extend their lifetime. Replacing an outbound starts a fresh window. The window is separate from listener state.
 
@@ -45,11 +57,84 @@ The optional [`try_udp_submit`](../src/engine/outbound.rs) method may reuse an e
 
 Snell v4 and v5 TCP clients can send application data before the first response. A server may combine the tunnel status with its first downstream bytes. Corduit validates the status on the first read, discards any diagnostic text and closes a refused stream without replay. For UDP, v4 and v5 wait for acceptance before sending the first datagram.
 
+## Sudoku
+
+Use `type: sudoku` with `server`, `port` and the client's hexadecimal `key` (64 digits for a master private key or 128 for a split key). Set `aead` to `chacha20-poly1305` or `aes-128-gcm`. Match the peer's `ascii` setting and `enable-pure-downlink` flag. The default uses `prefer_entropy` and packed downlink. The alternatives are `prefer_ascii`, `up_ascii_down_entropy` and `up_entropy_down_ascii`.
+
+`custom-table` sets one X/P/V layout. `custom-tables` lists 1–32 layouts from which the client chooses once per connection. They apply to the entropy direction. `padding-min` and `padding-max` are percentages from 0 to 100. Set `udp: false` to disable datagrams. The `sudoku-core` feature provides the table and codec with `alloc`. The network client requires `std`.
+
+The default uplink uses four clues per byte. Set `packed-uplink: true` only for servers that detect packed uplinks during the handshake. The importer also accepts `packed_uplink`. This Corduit option is independent of `enable-pure-downlink`. The `x` field in a `sudoku://` link selects only the downlink. A failed handshake does not trigger a retry in another encoding.
+
+Each connection chooses a padding probability within the configured interval. Classic encoding allows one padding byte before each puzzle and one before each clue. Packed encoding maps three bytes to four symbols. It always adds padding around the record prefix, even at 0%, and uses an alignment marker for a partial final group. With both directions packed, the client skips the per-node puzzle permutation.
+
+`Table::new` uses a shared read-only inventory. `ClassicEncoder` and `PackedEncoder` expose `capacity` and `encode_into`. Supply a fresh random seed per write and send only the returned number of bytes. If the destination is shorter than `capacity`, it remains untouched. `Decoder::decode_into` accepts a caller-owned slice. Pass `Some(&table)` for classic clues or `None` for packed groups. Keep the returned wire offset separate from the output count. Feed the remaining suffix, including any alignment marker, before checking `incomplete()` at EOF.
+
+YAML nodes default to raw TCP. `http-mask: true` or `http-mask: {mode: legacy, path-root: edge_1}` sends one HTTP/1.1 request header before KIP. The optional root is a single segment of up to 255 ASCII letters, digits, underscores or hyphens.
+
+`http-mask: {mode: ws}` upgrades `/ws` to a binary WebSocket before KIP. For WSS, use `http-mask: {mode: ws, tls: true, host: edge.example.org, path-root: edge_1}`. This requests `/edge_1/ws` and uses `edge.example.org` for Host and TLS verification. The TCP address remains `server`. A port on `host` overrides `port`, and default ports 80 and 443 are omitted from the corresponding Host header. WSS verifies the chain and server name, offers HTTP/1.1 over TLS 1.2 or 1.3 and requires the first relay position. Both WebSocket modes send authentication in the Authorization header.
+
+WebSocket Close ends both directions. Raw TCP, legacy and the HTTP modes below support a write half-close. The HTTP modes use the same `host`, `tls` and `path-root` options as WebSocket.
+
+| `http-mask.mode` | Transport |
+| --- | --- |
+| `stream-one` | A single duplex HTTP/1.1 POST with chunked framing. Intermediaries must forward the response before the request ends. |
+| `stream` | Separate requests for authorization, binary uploads and a streaming download. |
+| `poll` | Separate requests with Base64 lines for the payload. |
+| `auto` | Try `stream` for up to three seconds before KIP. If setup fails, try `poll` within the original deadline. TLS verification failures are final. |
+
+Separate requests stay on the IP that issued the session token. The server must advertise `upload-seq`. Each batch gets up to three attempts with the same sequence and payload. An idle download can resume on a fresh GET. Only `X-Sudoku-Stream-EOF: 1` in a complete trailer ends the downlink. Fallback never replays a KIP command. Separate sessions and all modes with outer TLS require the first relay position.
+
+`stream`, `poll` and `auto` use HTTP/1.1 in cleartext. With `tls: true`, ALPN offers `h2` and `http/1.1`. Each HTTP/2 session owns one verified TLS connection. The download GET and upload POSTs use separate streams, so the server must allow at least two concurrent streams. Sessions never share HTTP/2 connections. The client drives both directions without a download worker.
+
+HTTP/1.1 uses a download worker and a separate upload connection. `multiplex: auto` and `on` allow idle connection reuse for the same node, peer and network generation. `off` disables pooling. Each node retains up to eight idle connections for 30 seconds. The process limits HTTP/1.1 downloads to 128 workers and asynchronous close requests to 32 workers. Both HTTP versions bound the download queue to 512 KiB per session.
+
+On an egress change, the host can call `common::socket::transport::network_changed()`. Corduit also signals changes when it updates the VPN descriptor or egress interface. This wakes blocked reads and full queues in split sessions. Retired sessions stop delivering buffered bytes and cannot reuse their tokens for uploads, new downloads, half-closes or cleanup on the new path. A new session requires fresh authorization.
+
+The importer accepts `sudoku://` links as a list or as individual `proxies` entries. Upstream links default to the legacy prelude when `hd` and `hm` are absent. `hd: true` selects raw TCP. `hm` selects the HTTP mode, `ht` controls TLS, `hh` sets Host, `hy` sets the path root and `hx` controls connection reuse. The publisher's local listener is ignored. The link contains a Base64URL-encoded private credential. Keep the entire link secret. When different downlink tables share an ASCII uplink, the client includes the upstream table hint in its KIP handshake.
+
+## WireGuard and WARP
+
+Import Warp2Clash YAML as a top-level node list or a `proxies` array. Each `type: wireguard` node needs a provisioned private key, peer public key, endpoint and port. Supply `ip` for IPv4 and `ipv6` for IPv6. Dual-stack nodes need an MTU of at least 1,280. If the peer requires `reserved`, use a three-byte array or its four-character Base64 encoding. The field overlaps AmneziaWG message types and cannot be combined with `amnezia-wg-option`. Import does not enroll a device with Cloudflare.
+
+Pair `remote-dns-resolve: true` with `dns` containing 1–8 numeric resolver addresses reachable inside the tunnel. Corduit validates the transaction and question, retries other configured servers on failure and retries truncated replies over TCP. NXDOMAIN is final. Destination lookups stay inside WireGuard, including a domain at the next Relay hop. The outer endpoint still needs to be reachable before the tunnel starts.
+
+## HTTP/2 and REALITY
+
+For VMess, VLESS and Trojan, select `network: h2` or `http2` with `h2-opts`. Inline `transport` also accepts `type: http`. Set `host` to an authority or a list of up to 32 authorities, `method` to the server's method (default `PUT`), `path` to an absolute path and `headers` to additional fields. The stream carries protocol bytes in HTTP/2 DATA frames. Ordinary TLS requires `h2` ALPN. For an authenticated REALITY server that omits ALPN, the client waits for HTTP/2 SETTINGS before sending inner data. An explicit ALPN mismatch fails.
+
+With no `host` or Host header, HTTP/2 uses `www.example.com` as the authority, matching sing-box. Set `host` explicitly if the server checks it. TLS SNI is configured separately.
+
+VLESS defaults to TLS. Explicit `tls: false` is available for raw TCP, WebSocket and HTTPUpgrade without Vision. REALITY verifies both the ephemeral certificate proof and Ed25519 CertificateVerify. An ordinary certificate fails authentication even with `skip-cert-verify: true`.
+
+## HTTPUpgrade
+
+VMess, VLESS and Trojan clients accept `network: httpupgrade` with `httpupgrade-opts` containing `host`, `path` and `headers`. The handshake requires HTTP/1.1 and a valid `101` response. The stream carries raw protocol bytes after the switch, including bytes received with the response headers. Use `ws` for WebSocket framing. Vision requires raw TCP.
+
 ## VMess and VLESS datagram encoding
 
 Set `packet-encoding` on the outbound to `plain` (the default outside Vision), `packetaddr` or `xudp`. Vision requires `xudp`. All three modes reuse a stream for the same reply sink and destination. A blocking exchange opens its own stream and returns the first reply.
 
 PacketAddr requires an IPv4 or IPv6 destination. For remote DNS resolution use plain UDP or XUDP. The handshake marker `sp.packet-addr.v2fly.arpa:0` never goes to DNS. Each datagram carries a nonzero port and an IP address. The header takes 7 bytes for IPv4 and 19 for IPv6. An encrypted VMess chunk with a 16-byte tag can carry at most 65,500 bytes of IPv6 PacketAddr payload.
+
+## AnyConnect CSTP
+
+The `ip-tunnel` feature provides the `anyconnect` outbound, also accepted as `cstp`. The host completes gateway login, SSO and MFA and supplies the raw `webvpn` cookie value in `cookie`. Omit the `webvpn=` prefix. Keep the profile and any exported copies private. Serialization preserves this credential. Replace it after expiration.
+
+Set `server` and `port` to the gateway. `sni` or `server-name` specifies the certificate name and HTTP authority when dialing an IP address. `ca-cert` accepts inline PEM trust anchors in addition to the system roots. Certificate verification is mandatory. The client sends the cookie only after TLS authentication and requires status 200 for `CONNECT /CSCOSSLC/tunnel`. It rejects redirects and compression.
+
+The requested `mtu` defaults to 1400 bytes and accepts 1280 through 16376. The lower of the request and the gateway limit applies. IPv6 requires at least 1280 bytes. One CSTP v1 connection carries TCP and UDP for the assigned address families. Destination DNS queries use the gateway's numeric resolvers through the link, including TCP retry on truncation. Without a compatible resolver, an unmapped hostname fails. Relay accepts this node only at the first hop and requires a unicast IP for the next proxy.
+
+The driver answers dead peer detection (DPD) requests, probes an idle gateway, and sends negotiated keepalives. Server termination, a missed probe, a network change or the earliest nonzero lease, session or rekey deadline closes the link. A later flow can establish another link using a still-valid cookie. DTLS, in-place rekey and installation of gateway routes in the host OS are unsupported. The framing codec builds separately with `cstp-core` on `no_std` targets.
+
+## GlobalProtect GPST
+
+Enable `ip-tunnel` and set `type: globalprotect`, `server`, `port`, `username` and `authcookie`. The aliases `gpst`, `global-protect` and `globalconnect` serialize as `globalprotect`. Supply the raw gateway session value without a field name or URL encoding. The host handles authentication, renewal and any required Host Information Profile (HIP). Exported profiles contain the credential.
+
+Optional `portal`, `domain` and `computer` fields accompany `POST /ssl-vpn/getconfig.esp`. The client accepts up to 256 KiB of XML and rejects redirects, DTDs, invalid assignments and paths outside the gateway. A second TLS connection to the same IP and port sends only `user` and `authcookie` in the tunnel query. Both connections verify the certificate against `sni`, `server-name` or the gateway name. `ca-cert` accepts inline PEM. The default `mtu` is 1400 bytes, configurable from 1280 to 16368. A smaller nonzero gateway MTU takes precedence.
+
+After `START_TUNNEL`, one GPST link carries TCP and UDP for assigned address families. The driver sends a probe after ten seconds without input and closes the connection after another ten seconds without a reply. The earliest nonzero `lifetime` or `timeout` closes the session. ESP and in-place rekey are unsupported. `gpst-core` exposes the frame codec for `no_std` builds. IPv6 assignment via `ip-address-v6` or `ipv6-address` has only been tested with local fixtures.
+
+Both GPST and CSTP apply the gateway's numeric include and exclude routes to new flows and tunnel DNS. An exclusion takes precedence. When the include list is nonempty, every destination must match it. DNS lookup considers other answers and the other assigned address family before failing. The engine never installs these routes on the host or retries a denied destination directly. Both transports support the first Relay hop with a unicast IP as the next endpoint. TLS 1.2 offers ECDHE with AES-GCM. TLS 1.3 also offers ChaCha20-Poly1305.
 
 ## SSTP
 
@@ -169,11 +254,11 @@ Smart scores successful TCP setup and the delay between the initial TLS ClientHe
 
 `relay` negotiates 2–8 distinct static TCP hops in order. Corduit dials the entry locally and reaches each subsequent hop through the established path. A failed hop aborts the chain. Use `gost-relay` for a GOST server.
 
-For datagrams, set `udp-over-tcp: true` on a SOCKS5 or plugin-free Shadowsocks exit that supports UoT. Use `udp-over-tcp-version: 1` for a v1 exit. The default is v2. The chain opens the UoT stream through all its hops and keeps associations separate from direct use of the exit and from other chains. Setting `disable-udp: true` on the group disables this path. Replacing any hop retires the affected associations.
+For datagrams, set `udp-over-tcp: true` on a plain HTTP CONNECT, SOCKS4a, SOCKS5 or plugin-free Shadowsocks exit that supports UoT. Use `udp-over-tcp-version: 1` for a v1 exit. The default is v2. The chain opens the UoT stream through all its hops and keeps associations separate from direct use of the exit and from other chains. Setting `disable-udp: true` on the group disables this path. Replacing any hop retires the affected associations.
 
 | Position | Supported transports |
 | --- | --- |
-| Any hop | SOCKS5, SOCKS4a, plain HTTP CONNECT, GOST Relay without TLS, Mieru, Snell v3–v6, ShadowsocksR and plugin-free Shadowsocks 2017 or 2022 |
-| Entry only | HTTPS proxies, NaiveProxy, AnyTLS, GOST Relay over TLS, SSH, VMess, VLESS, Trojan, ShadowQUIC, TUIC, Hysteria v1/v2, WireGuard, OpenVPN, SSTP, IKEv2 and CONNECT-IP |
+| Any hop | SOCKS5, SOCKS4a, plain HTTP CONNECT, GOST Relay without TLS, Sudoku over raw TCP, legacy HTTP, WS or plaintext `stream-one`, Mieru, Snell v3–v6, ShadowsocksR and plugin-free Shadowsocks 2017 or 2022 |
+| Entry only | HTTPS proxies, NaiveProxy, Sudoku with outer TLS or separate HTTP requests, AnyTLS, ShadowTLS with `ss-opts`, GOST Relay over TLS, SSH, VMess, VLESS, Trojan, ShadowQUIC, TUIC, Hysteria v1/v2, WireGuard, OpenVPN, AnyConnect, GlobalProtect, SSTP, IKEv2 and CONNECT-IP |
 
 SSH requires an ASCII host at hop two. IP tunnels require a compatible unicast address and nonzero port. OpenVPN accepts IPv4 or IPv6 and checks the negotiated address family before opening the inner TCP connection. SSTP accepts IPv4 and IPv6 endpoints allowed by `ipv6-address`. Corduit rejects a hostname at either tunnel's second hop before opening the VPN, so the second hop never reaches the local DNS resolver.

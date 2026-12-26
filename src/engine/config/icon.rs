@@ -87,9 +87,9 @@ fn material<'a>(name: &'a str, fields: Option<&Map>) -> Option<MaterialIcon<'a>>
         _ => return None,
     };
     let fill = get("fill").map_or(Some(false), Value::as_bool)?;
-    let weight = get("weight").map_or(Some(400), Value::as_i64)?;
-    let grade = get("grade").map_or(Some(0), Value::as_i64)?;
-    let optical_size = get("optical-size").map_or(Some(24), Value::as_i64)?;
+    let weight = get("weight").map_or(Some(400), crate::common::json_map::exact_i64)?;
+    let grade = get("grade").map_or(Some(0), crate::common::json_map::exact_i64)?;
+    let optical_size = get("optical-size").map_or(Some(24), crate::common::json_map::exact_i64)?;
     if !(100..=700).contains(&weight)
         || !(-25..=200).contains(&grade)
         || !(20..=48).contains(&optical_size)

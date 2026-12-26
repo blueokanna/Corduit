@@ -229,6 +229,60 @@ impl HttpClient {
     }
 }
 
+/// Parse an HTTP authority with an optional default port. Callers apply any
+/// additional hostname or listener restrictions after parsing.
+pub(crate) fn authority(value: &str, default_port: Option<u16>) -> Option<(&str, u16)> {
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, suffix) = rest.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':')?)
+        };
+        (host, port)
+    } else {
+        let (host, port) = value
+            .split_once(':')
+            .map_or((value, None), |(h, p)| (h, Some(p)));
+        if host.is_empty()
+            || host.contains(['[', ']', '@', '/', '?', '#', '\\'])
+            || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return None;
+        }
+        (host, port)
+    };
+    let port = match port {
+        None => default_port?,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok()?,
+        _ => return None,
+    };
+    (port != 0).then_some((host, port))
+}
+
+pub(crate) fn routing_url(tls: bool, host: &str, port: u16, path: &str) -> Option<String> {
+    use std::fmt::Write;
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut url = String::with_capacity(host.len() + path.len() + 16);
+    url.push_str(if tls { "https://" } else { "http://" });
+    let ipv6 = host.contains(':');
+    if ipv6 {
+        url.push('[');
+    }
+    url.push_str(host);
+    if ipv6 {
+        url.push(']');
+    }
+    if port != if tls { 443 } else { 80 } {
+        write!(url, ":{port}").ok()?;
+    }
+    url.push_str(path);
+    Some(url)
+}
+
 pub(crate) fn parse_url(input: &str) -> Result<Url, HttpError> {
     if input.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
         return Err(HttpError::InvalidUrl("unsafe URL character".into()));
@@ -325,6 +379,24 @@ pub(crate) fn send_once(
     request: &Request<Body>,
 ) -> Result<HttpResponse, HttpError> {
     let tls = (current.scheme == "https").then(shared_tls_connector);
+    send_connected(current, stream, deadline, max_body, request, tls.as_deref())
+}
+
+/// Use the caller's trust store for a single HTTP/1 exchange. A mismatch
+/// between transport and scheme must never downgrade an HTTPS request.
+pub(crate) fn send_connected(
+    current: &Url,
+    stream: TcpStream,
+    deadline: Instant,
+    max_body: usize,
+    request: &Request<Body>,
+    tls: Option<&TlsConnector>,
+) -> Result<HttpResponse, HttpError> {
+    if (current.scheme == "https") != tls.is_some() {
+        return Err(HttpError::InvalidUrl(
+            "scheme and transport disagree".into(),
+        ));
+    }
     let timeout = remaining(deadline)?;
     stream
         .set_write_timeout(Some(timeout))
@@ -336,7 +408,7 @@ pub(crate) fn send_once(
         handshake_timeout: Some(timeout),
         ..ClientConfig::default()
     };
-    let mut connection = H1Connection::from_socket(stream, tls.as_deref(), &current.host, &config)?;
+    let mut connection = H1Connection::from_socket(stream, tls, &current.host, &config)?;
     connection.set_read_deadline(Some(remaining(deadline)?))?;
     let response = collect_response(
         connection.send(request, &config, &current.authority(), false)?,
@@ -441,7 +513,7 @@ fn resolve_location(base: &Url, location: &str) -> Result<Url, HttpError> {
 
 /// Establish a CONNECT tunnel through a plain HTTP proxy. On success the
 /// socket is connected to `host:port` through the proxy.
-fn establish_connect_tunnel(
+pub(crate) fn establish_connect_tunnel(
     stream: &mut TcpStream,
     host: &str,
     port: u16,

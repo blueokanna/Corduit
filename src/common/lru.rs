@@ -185,15 +185,15 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let idx = *self.map.get(key)?;
-        // Take the value out first so no panic between unlink and map removal
-        // can strand it in a recycled slot.
+        // Keep both keys alive until the list is consistent, then release
+        // them before returning. A weak observer may use the key as a lease.
+        let (_canonical, idx) = self.map.remove_entry(key)?;
+        let _auxiliary = self.slots[idx].key.take().expect("live slot owns a key");
         let v = self.slots[idx]
             .value
             .take()
             .expect("live slot owns a value");
         self.remove_at(idx);
-        self.map.remove(key);
         Some(v)
     }
 
@@ -328,10 +328,9 @@ where
         Some((k, v))
     }
 
-    /// Unlink `idx` and recycle its slot, returning the key/value still in
-    /// the slot for the caller to dispose of. Used by `pop`/`pop_lru` after
-    /// the canonical key has been removed from the map.
+    /// Unlink an emptied slot and recycle its index.
     fn remove_at(&mut self, idx: usize) {
+        debug_assert!(self.slots[idx].key.is_none() && self.slots[idx].value.is_none());
         self.unlink(idx);
         self.len -= 1;
         self.free.push(idx);
@@ -566,6 +565,22 @@ mod tests {
         assert_eq!(c.pop("missing"), None);
         // The survivors keep their recency links intact.
         assert_eq!(c.iter().count(), 2);
+    }
+
+    #[test]
+    fn pop_releases_both_keys_before_slot_reuse() {
+        use std::sync::Arc;
+        let mut cache = LruCache::new(cap(2));
+        cache.put(Arc::<str>::from("keep"), 1);
+        for _ in 0..3 {
+            let key = Arc::<str>::from("lease");
+            let weak = Arc::downgrade(&key);
+            cache.put(key, 2);
+            assert!(weak.upgrade().is_some());
+            assert_eq!(cache.pop("lease"), Some(2));
+            assert!(weak.upgrade().is_none());
+            assert_eq!(cache.peek("keep"), Some(&1));
+        }
     }
 
     #[test]

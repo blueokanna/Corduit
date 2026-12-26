@@ -43,11 +43,9 @@ pub(super) struct Route {
 }
 
 impl Route {
-    pub(super) fn udp(target: &TargetAddr, require_ip_reply: bool) -> Self {
+    pub(super) fn udp(target: &TargetAddr, domain_requires_ip: Option<bool>) -> Self {
         let mut route = Self::new(target, true);
-        if let Some(required) = &mut route.domain_requires_ip {
-            *required = require_ip_reply;
-        }
+        route.domain_requires_ip = domain_requires_ip;
         route
     }
 

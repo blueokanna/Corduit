@@ -39,6 +39,7 @@ mod config;
 mod datagram;
 mod error;
 mod obfs;
+mod path;
 mod stream;
 mod tls13;
 mod transport;
@@ -48,6 +49,7 @@ pub use config::{ClientConfig, CongestionControl};
 pub(crate) use datagram::ReceivedDatagram;
 pub use error::{QuicError, Result};
 pub use obfs::{PacketObfs, Salamander, XPlus};
+pub(crate) use path::Tunnel;
 pub use stream::{QuicRecvStream, QuicSendStream, QuicStreamPair};
 
 /// Alternative peer authentication for JLS. Both inputs include the TLS handshake

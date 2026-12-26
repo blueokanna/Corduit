@@ -32,6 +32,62 @@ pub(crate) use dial::{DialSettings, register_default_resolver, register_physical
 /// rest are the ones most likely to look alike anyway.
 const MAX_CONCURRENT_DIALS: usize = 4;
 
+thread_local! {
+    #[cfg_attr(target_os = "android", expect(clippy::missing_const_for_thread_local,
+        reason = "Android's std expands const thread locals through a generated initializer function"))]
+    static DNS_DIAL: std::cell::RefCell<Option<DnsScope>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone)]
+struct DnsScope {
+    end: Instant,
+    // A lookup can outlive a timed-out caller or its parent tunnel.
+    _permit: std::sync::Arc<()>,
+}
+
+pub(crate) fn check_dns_recursion() -> io::Result<()> {
+    if DNS_DIAL.with_borrow(Option::is_some) {
+        return Err(io::Error::other("recursive DNS proxy dial"));
+    }
+    Ok(())
+}
+
+// A proxy may use the ordinary socket API while opening its tunnel. Its node
+// lookup must fit in the upstream's budget and may never dial the proxy again.
+pub(crate) fn with_dns_dial<T>(
+    end: Instant,
+    permit: std::sync::Arc<()>,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    check_dns_recursion()?;
+    crate::common::stream::handshake::left(end)?;
+    in_dns_scope(
+        DnsScope {
+            end,
+            _permit: permit,
+        },
+        work,
+    )
+}
+
+fn in_dns_scope<T>(scope: DnsScope, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<DnsScope>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DNS_DIAL.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(DNS_DIAL.replace(Some(scope)));
+    work()
+}
+
+fn dial_timeout(timeout: Duration) -> io::Result<Duration> {
+    match DNS_DIAL.with_borrow(|scope| scope.as_ref().map(|s| s.end)) {
+        Some(end) => Ok(timeout.min(crate::common::stream::handshake::left(end)?)),
+        None => Ok(timeout),
+    }
+}
+
 /// Exempt an outbound socket from the engine's own tunnel (Android, OHOS).
 ///
 /// The engine **is** the VPN. On the OEM builds that route the VPN app's
@@ -52,8 +108,8 @@ static OUTBOUND_INTERFACES: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 #[cfg(windows)]
 mod egress {
+    use super::transport::network_changed;
     use super::{OUTBOUND_INTERFACES, Ordering};
-    use courierust::courierust_net::outbound::network_changed;
     use parking_lot::Mutex;
 
     // Serialize writers only. Socket creation always reads one atomic pair.
@@ -271,6 +327,7 @@ fn protect_socket2(sock: &socket2::Socket) -> io::Result<()> {
 /// `connect_timeout`), so a black-holed peer cannot hang the caller past
 /// the budget — the classic failure mode of a plain blocking `connect`.
 pub fn connect(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    let timeout = dial_timeout(timeout)?;
     #[cfg(any(
         target_os = "macos",
         all(target_os = "linux", not(target_env = "ohos"))
@@ -332,6 +389,7 @@ fn connect_host_with(
     concurrent: bool,
     resolve: impl FnOnce(&str, u16, Duration) -> io::Result<Vec<SocketAddr>>,
 ) -> io::Result<TcpStream> {
+    let timeout = dial_timeout(timeout)?;
     let started = Instant::now();
     let addrs = resolve(host, port, timeout)?;
     if addrs.is_empty() {
@@ -486,7 +544,10 @@ pub(crate) fn dispatch_lookup(job: impl FnOnce() + Send + 'static) -> io::Result
     use std::sync::{Arc, LazyLock};
     static WORKERS: LazyLock<Arc<BlockingWorkers>> =
         LazyLock::new(|| BlockingWorkers::new("corduit-resolve", 2 * 1024 * 1024));
-    WORKERS.dispatch(job)
+    match DNS_DIAL.with_borrow(Clone::clone) {
+        Some(scope) => WORKERS.dispatch(move || in_dns_scope(scope, job)),
+        None => WORKERS.dispatch(job),
+    }
 }
 
 /// System lookups cannot be interrupted. After the deadline, the receiver
@@ -496,6 +557,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> io::Result<T> + Send + 'static,
 {
+    let timeout = dial_timeout(timeout)?;
     let (tx, rx) = mpsc::sync_channel(1);
     dispatch_lookup(move || {
         let _ = tx.send(work());
@@ -803,6 +865,35 @@ pub(crate) fn reserve_test_port<T>(mut bind: impl FnMut(u16) -> io::Result<T>) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proxy_dns_limits_nested_connects_and_lookup_workers_without_affecting_other_dials() {
+        use std::sync::Arc;
+        let end = Instant::now() + Duration::from_secs(3);
+        let normal = Duration::from_secs(30);
+        with_dns_dial(end, Arc::new(()), || {
+            assert!(dial_timeout(normal)? <= Duration::from_secs(3));
+            assert_eq!(
+                dial_timeout(Duration::from_millis(1))?,
+                Duration::from_millis(1)
+            );
+            assert!(with_dns_dial(end, Arc::new(()), || Ok(())).is_err());
+            bounded_lookup("node", normal, move || {
+                assert_eq!(DNS_DIAL.with_borrow(|s| s.as_ref().unwrap().end), end);
+                assert!(with_dns_dial(end, Arc::new(()), || Ok(())).is_err());
+                Ok(())
+            })
+        })
+        .unwrap();
+        check_dns_recursion().unwrap();
+        assert_eq!(dial_timeout(normal).unwrap(), normal);
+        assert_eq!(
+            with_dns_dial(Instant::now(), Arc::new(()), || Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
     #[test]
     fn unicast_udp_binding_has_one_owner_until_drop() {
         use std::io::ErrorKind;

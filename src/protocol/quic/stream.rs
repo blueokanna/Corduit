@@ -69,7 +69,12 @@ impl QuicSendStream {
         io::Error::other(e.to_string())
     }
 
-    pub(crate) fn send_control(&mut self, mut data: &[u8], deadline: Instant) -> io::Result<()> {
+    pub(crate) fn send_control(&mut self, data: &[u8], deadline: Instant) -> io::Result<()> {
+        self.queue_control(data, deadline)?;
+        self.flush_until(Some(deadline))
+    }
+
+    pub(crate) fn queue_control(&mut self, mut data: &[u8], deadline: Instant) -> io::Result<()> {
         while !data.is_empty() {
             let count = self.write_until(data, Some(deadline))?;
             if count == 0 {
@@ -77,7 +82,7 @@ impl QuicSendStream {
             }
             data = &data[count..];
         }
-        self.flush_until(Some(deadline))
+        Ok(())
     }
 
     // These bounded, single-message streams are new. Publish the final size
@@ -102,7 +107,11 @@ impl QuicSendStream {
         self.flush_until(Some(deadline))
     }
 
-    fn write_until(&mut self, buf: &[u8], deadline: Option<Instant>) -> io::Result<usize> {
+    pub(crate) fn write_until(
+        &mut self,
+        buf: &[u8],
+        deadline: Option<Instant>,
+    ) -> io::Result<usize> {
         loop {
             let poll = poll_interval(deadline)?;
             let mut st = self.conn.lock();
@@ -126,7 +135,7 @@ impl QuicSendStream {
         }
     }
 
-    fn flush_until(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+    pub(crate) fn flush_until(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         loop {
             let poll = poll_interval(deadline)?;
             let st = self.conn.lock();
@@ -198,11 +207,24 @@ impl QuicRecvStream {
 
     /// A nonblocking read for protocols that multiplex several input sources.
     pub(crate) fn try_read(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.try_read_buf(buf, usize::MAX)
+    }
+
+    /// Append at most `limit` bytes directly to the protocol's partial frame.
+    /// An idle stream leaves both length and capacity untouched.
+    pub(crate) fn try_read_buf(
+        &mut self,
+        buf: impl bytes::BufMut,
+        limit: usize,
+    ) -> io::Result<Option<usize>> {
+        if limit == 0 || !buf.has_remaining_mut() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut st = self.conn.lock();
         if let Some(error) = &st.closed {
             return Err(Self::io_err(error));
         }
-        match self.conn.recv_into(&mut st, self.stream_id, buf) {
+        match self.conn.recv_buf(&mut st, self.stream_id, buf, limit) {
             RecvOutcome::Data(n) => Ok(Some(n)),
             RecvOutcome::Eof => Ok(Some(0)),
             RecvOutcome::Reset(code) => {

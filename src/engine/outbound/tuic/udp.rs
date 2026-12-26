@@ -93,7 +93,6 @@ impl Reader {
                 end: Instant::now() + STREAM_TIMEOUT,
             });
         }
-        let mut scratch = [0; 4096];
         let mut index = 0;
         while index < self.0.len() {
             let pending = &mut self.0[index];
@@ -102,15 +101,16 @@ impl Reader {
                     self.0.swap_remove(index);
                     break;
                 }
-                match pending.stream.try_read(&mut scratch) {
+                // At the size limit only FIN is valid. Read at most one extra
+                // byte to distinguish an oversized stream from an exact fit.
+                let room = (MAX_STREAM + 1 - pending.buffer.len()).min(4096);
+                match pending.stream.try_read_buf(&mut pending.buffer, room) {
                     Ok(None) => {
                         index += 1;
                         break;
                     }
                     Ok(Some(0)) => return Ok(Some(self.0.swap_remove(index).buffer.into())),
-                    Ok(Some(n)) if pending.buffer.len() + n <= MAX_STREAM => {
-                        pending.buffer.extend_from_slice(&scratch[..n])
-                    }
+                    Ok(Some(_)) if pending.buffer.len() <= MAX_STREAM => continue,
                     _ => {
                         self.0.swap_remove(index);
                         break;

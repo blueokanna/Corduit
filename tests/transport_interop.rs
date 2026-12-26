@@ -220,6 +220,7 @@ fn check_peer(inbound: &str, outbound: &str, expected: UdpDelivery) {
     assert!(proxy.supports_udp());
     drop(reservation);
     let _peer = test_peer::temporary(settings);
+    let _diagnostics = test_peer::Diagnostics(_peer.1.path());
     check_tcp(&*proxy, &http, false);
     let chain = engine
         .proxy_manager()
@@ -327,19 +328,57 @@ fn mieru_v3_loopback() {
         .unwrap()
         .parse()
         .unwrap();
-    let http = TcpListener::bind("127.0.0.1:0").unwrap();
-    let tcp_port = http.local_addr().unwrap().port();
-    let credential = |name: &str| nextjson::to_string(&std::env::var(name).unwrap()).unwrap();
-    let username = credential("CORDUIT_MIERU_USER");
-    let password = credential("CORDUIT_MIERU_PASSWORD");
-    let low_entropy =
+    check_mieru(
+        port,
+        &std::env::var("CORDUIT_MIERU_USER").unwrap(),
+        &std::env::var("CORDUIT_MIERU_PASSWORD").unwrap(),
         std::env::var("CORDUIT_MIERU_LOW_ENTROPY")
             .ok()
-            .map_or_else(String::new, |mode| {
-                let mode: u8 = mode.parse().unwrap();
-                assert!(matches!(mode, 32 | 40 | 48 | 56));
-                format!(r#", "low-entropy-mode":{mode}, "low-entropy-rotation":-7"#)
-            });
+            .map(|mode| mode.parse().unwrap()),
+    );
+}
+
+#[test]
+#[ignore = "build tests/fixtures/mieru and set CORDUIT_MIERU_PEER"]
+fn mieru_v3_upstream_record_modes() {
+    use std::io::{BufRead, BufReader};
+    let exe = std::env::var_os("CORDUIT_MIERU_PEER").unwrap();
+    for (client, server) in [
+        (None, "OFF"),
+        (Some(32), "56"),
+        (Some(40), "48"),
+        (Some(48), "40"),
+        (Some(56), "32"),
+    ] {
+        eprintln!("Mieru TCP client {client:?}, server {server}");
+        let mut peer = test_peer::Peer(
+            Command::new(&exe)
+                .arg(server)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ready = String::new();
+        BufReader::new(peer.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let (port, password) = ready.trim().split_once(' ').expect("mita startup");
+        check_mieru(port.parse().unwrap(), "corduit", password, client);
+        drop(peer.0.stdin.take());
+        assert!(peer.0.wait().unwrap().success());
+    }
+}
+
+fn check_mieru(port: u16, user: &str, secret: &str, mode: Option<u8>) {
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = http.local_addr().unwrap().port();
+    let username = nextjson::to_string(&user).unwrap();
+    let password = nextjson::to_string(&secret).unwrap();
+    let low_entropy = mode.map_or_else(String::new, |mode| {
+        assert!(matches!(mode, 32 | 40 | 48 | 56));
+        format!(r#", "low-entropy-mode":{mode}, "low-entropy-rotation":-7"#)
+    });
     let profile = Config::import_json(&format!(
         r#"{{"proxies":[
             {{"name":"peer","type":"mieru","server":"127.0.0.1","port":{port},
@@ -368,9 +407,7 @@ fn mieru_v3_loopback() {
         .unwrap();
     tunnel.set_read_timeout(Some(WAIT)).unwrap();
     tunnel.set_write_timeout(Some(WAIT)).unwrap();
-    let (mut peer, _) = origin.accept().unwrap();
-    peer.set_read_timeout(Some(WAIT)).unwrap();
-    peer.set_write_timeout(Some(WAIT)).unwrap();
+    let mut peer = test_peer::accept(&origin, WAIT);
     let payload: Vec<_> = (0..33_013).map(|i| (i % 251) as u8).collect();
     tunnel.write_all(&payload).unwrap();
     let mut echo = vec![0; payload.len()];
@@ -478,9 +515,7 @@ fn sudoku_official_socks5_bridge() {
         .unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     stream.set_write_timeout(Some(WAIT)).unwrap();
-    let (mut origin, _) = http.accept().unwrap();
-    origin.set_read_timeout(Some(WAIT)).unwrap();
-    origin.set_write_timeout(Some(WAIT)).unwrap();
+    let mut origin = test_peer::accept(&http, WAIT);
     let payload: Vec<_> = (0..33_013).map(|i| (i % 251) as u8).collect();
     let mut received = vec![0; payload.len()];
     stream.write_all(&payload).unwrap();

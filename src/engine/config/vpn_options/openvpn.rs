@@ -107,8 +107,7 @@ impl Options {
         };
         let mtu = match config.options.get("mtu") {
             None => 1400,
-            Some(value) => value
-                .as_u64()
+            Some(value) => crate::common::json_map::exact_u64(value)
                 .or_else(|| value.as_str()?.parse().ok())
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| (MIN_MTU..=MAX_MTU).contains(n))
@@ -235,10 +234,11 @@ impl Keys {
             (None, None) => return Ok(None),
             (None, Some(value)) => (value, Mode::Crypt, 1, 0),
             (Some(value), None) => {
+                use crate::common::json_map::exact_u64;
                 let (tx, rx) = match direction {
                     None => (0, 0),
-                    Some(v) if v.as_u64() == Some(0) || v.as_str() == Some("0") => (0, 1),
-                    Some(v) if v.as_u64() == Some(1) || v.as_str() == Some("1") => (1, 0),
+                    Some(v) if exact_u64(v) == Some(0) || v.as_str() == Some("0") => (0, 1),
+                    Some(v) if exact_u64(v) == Some(1) || v.as_str() == Some("1") => (1, 0),
                     _ => return Err(Error::config("Invalid OpenVPN key-direction")),
                 };
                 let mode = match digest

@@ -62,6 +62,7 @@ use crate::engine::config::proxy_options::Socks4Options;
 pub use crate::engine::config::proxy_options::Socks4Version;
 
 pub struct Socks4Outbound {
+    uot: Option<super::uot::Client>,
     config: OutboundConfig,
     server: String,
     port: u16,
@@ -72,34 +73,38 @@ pub struct Socks4Outbound {
 impl Socks4Outbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
         let Socks4Options {
+            uot,
             server,
             port,
             user_id,
             version,
         } = Socks4Options::parse(&config)?;
 
-        // SOCKS4 has no UDP ASSOCIATE. Say so once, at construction, rather
-        // than dropping UDP silently at request time.
-        if config
-            .options
-            .get("udp")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            tracing::warn!(
-                "SOCKS4 outbound '{}': `udp: true` has no wire form in SOCKS4/4a; \
-                 UDP will not use this outbound",
-                config.tag
-            );
-        }
-
         Ok(Self {
+            uot: uot.map(super::uot::Client::new),
             config,
             server,
             port,
             user_id,
             version,
         })
+    }
+
+    pub(super) fn uot_version(&self) -> Option<crate::engine::config::proxy_options::UotVersion> {
+        self.uot.as_ref().and_then(super::uot::Client::version)
+    }
+
+    fn udp_client(&self) -> Result<&super::uot::Client> {
+        self.uot
+            .as_ref()
+            .ok_or_else(|| Error::protocol("SOCKS4a UDP-over-TCP is disabled"))
+    }
+
+    fn open_uot(&self, magic: &TargetAddr, end: std::time::Instant) -> Result<BoxStream> {
+        Ok(Box::new(self.open(
+            magic,
+            crate::common::stream::handshake::left(end)?,
+        )?))
     }
 
     /// Open a tunnel to `target`, leaving the socket positioned right after
@@ -114,6 +119,7 @@ impl Socks4Outbound {
         timeout: Duration,
         cancel: Option<&crate::common::CancellationToken>,
     ) -> Result<TcpStream> {
+        let end = std::time::Instant::now() + timeout;
         let mut stream = crate::common::socket::connect_host(&self.server, self.port, timeout)
             .map_err(|e| Error::network_io("Failed to connect to SOCKS4 server", e))?;
         let _guard = cancel
@@ -121,7 +127,7 @@ impl Socks4Outbound {
             .transpose()?;
         let mut handshake = Handshake {
             io: &mut stream,
-            end: std::time::Instant::now() + timeout,
+            end,
         };
         self.connect_over(&mut handshake, target)?;
         stream.set_read_timeout(None)?;
@@ -237,7 +243,30 @@ impl OutboundProxy for Socks4Outbound {
     }
 
     fn disconnect(&self) -> Result<()> {
+        if let Some(uot) = &self.uot {
+            uot.disconnect();
+        }
         Ok(())
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.uot.is_some()
+    }
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
+    }
+    fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+        self.udp_client()?
+            .exchange(target, data, |magic, end| self.open_uot(magic, end))
+    }
+    fn udp_submit(
+        &self,
+        target: &TargetAddr,
+        data: &[u8],
+        sink: &std::sync::Arc<super::UdpReplySink>,
+    ) -> Result<()> {
+        self.udp_client()?
+            .submit(target, data, sink, |magic, end| self.open_uot(magic, end))
     }
 
     fn tag(&self) -> &str {

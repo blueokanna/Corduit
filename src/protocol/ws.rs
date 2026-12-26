@@ -31,7 +31,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use courierust::courierust_bytes::Bytes;
 use courierust::courierust_error::ErrorKind as CourierKind;
@@ -41,7 +41,7 @@ use courierust::courierust_ws::{
     Event, FrameWriter, MaskSource, Role, Session, SessionConfig, StreamSink,
 };
 
-use crate::common::stream::{SyncStream, shutdown_lenient};
+use crate::common::stream::{SyncStream, handshake::Handshake, shutdown_lenient};
 
 /// Largest single frame / message accepted from the peer (16 MiB). The
 /// wire length field is 64-bit, so an unbounded value would let a peer
@@ -158,15 +158,7 @@ impl<S: SyncStream> WebSocket<S> {
     ) -> io::Result<Self> {
         validate_host(host)?;
         validate_path(path)?;
-        let timeout = budget.min(HANDSHAKE_TIMEOUT);
-        if stream.set_read_timeout(Some(timeout)).is_err()
-            || stream.set_write_timeout(Some(timeout)).is_err()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "websocket: the transport cannot arm a handshake timeout",
-            ));
-        }
+        let end = Instant::now() + budget.min(HANDSHAKE_TIMEOUT);
 
         let key = generate_key()
             .map_err(|e| io::Error::other(format!("websocket: no entropy for the key: {e}")))?;
@@ -178,6 +170,7 @@ impl<S: SyncStream> WebSocket<S> {
         request.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
         request.push_str(&key);
         request.push_str("\r\nSec-WebSocket-Version: 13\r\n");
+        let mut protocols = None;
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("host")
                 || name.eq_ignore_ascii_case("upgrade")
@@ -187,7 +180,15 @@ impl<S: SyncStream> WebSocket<S> {
             {
                 continue;
             }
-            if !is_token(name) || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            if !is_token(name)
+                || invalid_field(value)
+                || name.eq_ignore_ascii_case("sec-websocket-extensions")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+                || name.eq_ignore_ascii_case("content-length")
+                || (name.eq_ignore_ascii_case("sec-websocket-protocol")
+                    && (protocols.replace(value.as_str()).is_some()
+                        || !tokens(value).all(is_token)))
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("websocket: illegal request header {name:?}"),
@@ -200,13 +201,21 @@ impl<S: SyncStream> WebSocket<S> {
         }
         request.push_str("\r\n");
 
-        stream.write_all(request.as_bytes())?;
-        stream.flush()?;
+        let mut handshake = Handshake {
+            io: &mut stream,
+            end,
+        };
+        handshake.write_all(request.as_bytes())?;
+        handshake.flush()?;
+        let (response, split) = read_handshake_response(&mut handshake)?;
+        verify_handshake(&response[..split], &key, protocols)?;
 
-        let response = read_handshake_response(&mut stream)?;
-        verify_handshake(&response, &key)?;
-
-        Ok(Self::session(stream, Role::Client, MAX_MESSAGE))
+        Ok(Self::session(
+            stream,
+            Role::Client,
+            MAX_MESSAGE,
+            &response[split..],
+        ))
     }
 
     /// Wrap a stream whose HTTP upgrade this process has already answered.
@@ -214,10 +223,10 @@ impl<S: SyncStream> WebSocket<S> {
     /// `max_message` caps one (possibly fragmented) message; the caller
     /// owns the handshake, exactly as the RPC server's HTTP layer does.
     pub fn accepted(stream: S, max_message: usize) -> Self {
-        Self::session(stream, Role::Server, max_message)
+        Self::session(stream, Role::Server, max_message, &[])
     }
 
-    fn session(stream: S, role: Role, max_message: usize) -> Self {
+    fn session(stream: S, role: Role, max_message: usize, prefix: &[u8]) -> Self {
         let stream = Arc::new(Mutex::new(stream));
         let reader = SharedIo {
             stream: stream.clone(),
@@ -237,8 +246,10 @@ impl<S: SyncStream> WebSocket<S> {
             compression: None,
             auto_pong: true,
         };
+        let mut reader = BufReader::new(reader, READ_BUFFER);
+        reader.seed(prefix);
         let session = Session::new(
-            BufReader::new(reader, READ_BUFFER),
+            reader,
             FrameWriter::new(StreamSink::new(writer), mask, None),
             config,
         );
@@ -557,26 +568,27 @@ fn validate_path(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Read the handshake response head, up to and including the terminating
-/// empty line. Byte-at-a-time, so no frame byte that follows the headers in
-/// the same segment is ever consumed.
-fn read_handshake_response<S: SyncStream>(stream: &mut S) -> io::Result<Vec<u8>> {
-    let mut head = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
+/// The split point separates the HTTP head from any coalesced frame bytes.
+fn read_handshake_response(stream: &mut impl Read) -> io::Result<(Vec<u8>, usize)> {
+    let mut head = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
     while head.len() < MAX_HANDSHAKE_RESPONSE {
-        match stream.read(&mut byte) {
+        let limit = chunk.len().min(MAX_HANDSHAKE_RESPONSE - head.len());
+        match stream.read(&mut chunk[..limit]) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "websocket: the peer closed during the handshake",
                 ));
             }
-            Ok(_) => {
-                head.push(byte[0]);
-                if head.len() >= 4 && head[head.len() - 4..] == *b"\r\n\r\n" {
-                    return Ok(head);
+            Ok(n) => {
+                let scan = head.len().saturating_sub(3);
+                head.extend_from_slice(&chunk[..n]);
+                if let Some(i) = head[scan..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Ok((head, scan + i + 4));
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
@@ -588,53 +600,86 @@ fn read_handshake_response<S: SyncStream>(stream: &mut S) -> io::Result<Vec<u8>>
 
 /// Validate the status line and the `Sec-WebSocket-Accept` value
 /// (RFC 6455 §4.1: any mismatch must fail the connection).
-fn verify_handshake(response: &[u8], key: &str) -> io::Result<()> {
+fn verify_handshake(response: &[u8], key: &str, protocols: Option<&str>) -> io::Result<()> {
     let text = std::str::from_utf8(response).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "websocket: the handshake response is not UTF-8",
         )
     })?;
-    let mut lines = text.split("\r\n");
-    let status = lines.next().unwrap_or_default();
-    if status.split_whitespace().nth(1) != Some("101") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("websocket: the peer refused the upgrade: {status}"),
-        ));
-    }
-
     let expected = accept_key(key).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("websocket: cannot derive the accept value: {e}"),
         )
     })?;
-    let mut upgrade_ok = false;
-    let mut connection_ok = false;
-    let mut accept_ok = false;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("upgrade") {
-            upgrade_ok = value.eq_ignore_ascii_case("websocket");
-        } else if name.eq_ignore_ascii_case("connection") {
-            connection_ok = value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
-        } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
-            accept_ok = value == expected;
-        }
-    }
-    if !upgrade_ok || !connection_ok || !accept_ok {
+    if !valid_upgrade(text, Some(&expected), protocols) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "websocket: the handshake response does not match the request",
         ));
     }
     Ok(())
+}
+
+fn invalid_field(value: &str) -> bool {
+    value.bytes().any(|b| b != b'\t' && b.is_ascii_control())
+}
+
+fn tokens(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(|s| s.trim_matches([' ', '\t']))
+}
+
+/// HTTPUpgrade also switches to `websocket` but carries raw bytes. In that
+/// mode no nonce was offered and an RFC 6455 accept header is a mismatch.
+pub(crate) fn valid_upgrade(head: &str, expected: Option<&str>, protocols: Option<&str>) -> bool {
+    let Some(head) = head.strip_suffix("\r\n\r\n") else {
+        return false;
+    };
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or_default();
+    if !status.starts_with("HTTP/1.1 101 ") || invalid_field(status) {
+        return false;
+    }
+    let (mut switched, mut connection, mut protocol) = (false, false, false);
+    let mut accept = None;
+    for line in lines {
+        let Some((name, raw)) = line.split_once(':') else {
+            return false;
+        };
+        if !is_token(name) || invalid_field(raw) {
+            return false;
+        }
+        let value = raw.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("upgrade") {
+            if switched || !value.eq_ignore_ascii_case("websocket") {
+                return false;
+            }
+            switched = true;
+        } else if name.eq_ignore_ascii_case("connection") {
+            for token in tokens(value) {
+                if !is_token(token) || token.eq_ignore_ascii_case("close") {
+                    return false;
+                }
+                connection |= token.eq_ignore_ascii_case("upgrade");
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+            if accept.replace(value).is_some() {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            if protocol || !protocols.is_some_and(|list| tokens(list).any(|t| t == value)) {
+                return false;
+            }
+            protocol = true;
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("sec-websocket-extensions")
+        {
+            return false;
+        }
+    }
+    switched && connection && accept == expected
 }
 
 #[cfg(test)]
@@ -763,6 +808,71 @@ mod tests {
         );
         client.close().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn upgrade_keeps_coalesced_frames_at_every_head_boundary() {
+        let header = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        let frames = b"\x82\x03one\x82\x03two";
+        let wire = [header.as_slice(), frames.as_slice()].concat();
+        for i in 0..=wire.len() {
+            let mut stream = wire[..i].chain(&wire[i..]);
+            let (buf, end) = read_handshake_response(&mut stream).unwrap();
+            assert_eq!(&buf[..end], header);
+            verify_handshake(&buf[..end], "dGhlIHNhbXBsZSBub25jZQ==", None).unwrap();
+            let mut tail = buf[end..].to_vec();
+            stream.read_to_end(&mut tail).unwrap();
+            assert_eq!(tail, frames);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        drop(socket);
+        let mut ws = WebSocket::session(client, Role::Client, MAX_MESSAGE, frames);
+        assert_eq!(ws.read_message().unwrap(), Message::Binary(b"one".to_vec()));
+        assert_eq!(ws.read_message().unwrap(), Message::Binary(b"two".to_vec()));
+        let mut max = vec![b'x'; MAX_HANDSHAKE_RESPONSE - 4];
+        max.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            read_handshake_response(&mut max.as_slice()).unwrap().1,
+            MAX_HANDSHAKE_RESPONSE
+        );
+        max.insert(0, b'x');
+        assert_eq!(
+            read_handshake_response(&mut max.as_slice())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn upgrade_requires_unambiguous_framing_and_an_offered_protocol() {
+        let base = "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: expected\r\n";
+        let check = |extra: &str, protocols| {
+            valid_upgrade(&format!("{base}{extra}\r\n"), Some("expected"), protocols)
+        };
+        assert!(check("", None));
+        assert!(check("Sec-WebSocket-Protocol: v2\r\n", Some("v1, v2")));
+        for bad in [
+            "Sec-WebSocket-Accept: expected",
+            "Upgrade: websocket",
+            "Connection: close",
+            "Content-Length: 0",
+            "Transfer-Encoding: chunked",
+            "Sec-WebSocket-Extensions: permessage-deflate",
+            "Sec-WebSocket-Protocol: v3",
+            "Sec-WebSocket-Protocol: v1\r\nSec-WebSocket-Protocol: v2",
+            " malformed: value",
+            "Broken",
+            "Header: x\ny",
+        ] {
+            assert!(!check(&format!("{bad}\r\n"), Some("v1, v2")), "{bad}");
+        }
+        for version in ["HTTP/1.0", "garbage", "HTTP/2"] {
+            let response = format!("{base}\r\n").replace("HTTP/1.1", version);
+            assert!(!valid_upgrade(&response, Some("expected"), None));
+        }
     }
 
     #[test]

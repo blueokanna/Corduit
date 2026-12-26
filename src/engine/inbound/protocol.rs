@@ -352,6 +352,10 @@ impl Server {
         if stop.is_cancelled() {
             return Ok(());
         }
+        if request.udp.is_none() && route.as_ref().is_some_and(|r| r.reject_drop) {
+            super::forward::silent_drop(&raw, &slot);
+            return Ok(());
+        }
         if let Access::Tls { auth, .. } = &self.access {
             match auth.kind {
                 Kind::Vless => stream.on_relay_ready()?,

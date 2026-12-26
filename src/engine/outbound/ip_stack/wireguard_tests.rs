@@ -13,6 +13,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 
+mod warp;
+
 fn config(local: &str, server: SocketAddr, peer: [u8; 32]) -> OutboundConfig {
     OutboundConfig {
         tag: "wg-test".into(),
@@ -77,9 +79,10 @@ fn test_wireguard_outbound_new() {
     );
     assert!(
         proxy
-            .destination(
+            .open_hop(
                 &TargetAddr::Ip("[2001:db8::1]:80".parse().unwrap()),
-                Instant::now() + SETUP
+                Instant::now() + SETUP,
+                None
             )
             .is_err()
     );
@@ -274,16 +277,19 @@ fn abandoned_associations_release_ports_and_disconnect_wakes_waiters() {
     let target = "10.0.0.1:1234".parse().unwrap();
     let udp = TargetAddr::Ip(target);
     let sink = UdpReplySink::new(|_, _| panic!("unexpected reply"));
+    assert!(!link.try_submit_existing(&udp, b"cold", &sink).unwrap());
     link.submit(&udp, b"a", &sink, || Ok(target)).unwrap();
+    assert!(link.try_submit_existing(&udp, b"warm", &sink).unwrap());
     link.submit(&udp, b"b", &sink, || panic!("association was not reused"))
         .unwrap();
     {
         let mut stack = link.stack.lock();
+        assert!(!link.try_submit_existing(&udp, b"busy", &sink).unwrap());
         assert_eq!(stack.ports.len(), 1);
         stack.udp.values_mut().next().unwrap().active -= UDP_IDLE;
-        stack.poll(None);
-        assert!(stack.idle());
     }
+    assert!(!link.try_submit_existing(&udp, b"expired", &sink).unwrap());
+    assert!(link.stack.lock().idle());
     link.submit(&udp, b"c", &sink, || Ok(target)).unwrap();
     drop(sink);
     link.stack.lock().poll(None);
@@ -343,8 +349,8 @@ fn rekey_delivers_late_packets_once_and_keeps_the_association() {
         .store(REKEY_AFTER_MESSAGES, Ordering::Relaxed);
     let local = "10.0.0.2".parse().unwrap();
     let network = crate::common::socket::transport::begin_dial();
-    let link = Link::new(local, 1420, network, &tunnel);
-    let stale = Link::new(local, 1420, network.wrapping_add(1), &tunnel);
+    let link = Link::new(IpLink::new(local, 1420, network), &tunnel);
+    let stale = Link::new(IpLink::new(local, 1420, network.wrapping_add(1)), &tunnel);
     let (tx, rx) = mpsc::channel();
     let sink = UdpReplySink::new(move |_, data| tx.send(data.to_vec()).unwrap());
     let mut server = Stack::new("10.0.0.1".parse().unwrap(), 1420);
@@ -358,7 +364,8 @@ fn rekey_delivers_late_packets_once_and_keeps_the_association() {
         .unwrap();
     let addr = SocketAddr::new(local, *link.stack.lock().ports.iter().next().unwrap());
     thread::scope(|scope| {
-        let worker = scope.spawn(|| link.drive(client, tunnel, 1420, None));
+        let outer = Outer::new(client, None, tunnel.public_key, None);
+        let worker = scope.spawn(|| link.drive(outer, tunnel, 1420));
         struct Stop<'a>(&'a Link);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {

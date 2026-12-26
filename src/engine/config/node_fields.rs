@@ -1,6 +1,7 @@
 //! Accepted fields, aliases and value types for individual outbounds.
 use super::fields::{invalid, text, unknown};
 use super::{OutboundConfig, OutboundType::*};
+use crate::common::json_map::{exact_i64, exact_u64};
 use crate::engine::error::Result;
 use nextjson::Value;
 
@@ -40,7 +41,7 @@ fn nested(value: &Value, path: &str, allowed: &str) -> Result<()> {
                 })
             }),
             "tls" | "skip-cert-verify" | "mux" | "v2ray-http-upgrade" => v.is_bool(),
-            "version" => v.as_u64() == Some(3) || v.as_str() == Some("3"),
+            "version" => exact_u64(v) == Some(3) || v.as_str() == Some("3"),
             _ => text(v, path).is_ok(),
         };
         if !valid {
@@ -58,6 +59,10 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             .map_err(|e| invalid(path, &e.to_string()));
     }
     let extended = match node.outbound_type {
+        AnyConnect => Some("cookie sni server-name mtu ca-cert skip-cert-verify"),
+        GlobalProtect => Some(
+            "username authcookie portal domain computer sni server-name mtu ca-cert skip-cert-verify",
+        ),
         OpenVpn => Some(
             "proto sni mtu username password client-cert client-key ca-cert skip-cert-verify \
              tls-auth tls-crypt auth key-direction",
@@ -110,11 +115,11 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             } else if bools.contains(&key.as_str()) {
                 value.is_bool()
             } else if numbers.contains(&key.as_str()) {
-                value.as_u64().is_some()
+                exact_u64(value).is_some()
             } else if key == "key-direction" {
-                matches!(value.as_u64(), Some(0 | 1)) || matches!(value.as_str(), Some("0" | "1"))
+                matches!(exact_u64(value), Some(0 | 1)) || matches!(value.as_str(), Some("0" | "1"))
             } else if matches!(key.as_str(), "peer-id" | "peerId") {
-                value.is_string() || value.as_u64().is_some()
+                value.is_string() || exact_u64(value).is_some()
             } else {
                 value.is_string()
             };
@@ -122,8 +127,10 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
                 return Err(invalid(&format!("{path}.{key}"), "invalid protocol option"));
             }
         }
-        if matches!(node.outbound_type, Sstp | OpenVpn)
-            && let Some(v) = node.options.get("skip-cert-verify")
+        if matches!(
+            node.outbound_type,
+            Sstp | OpenVpn | AnyConnect | GlobalProtect
+        ) && let Some(v) = node.options.get("skip-cert-verify")
             && v.as_bool() == Some(true)
         {
             return Err(invalid(
@@ -136,8 +143,10 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
     let allowed = match node.outbound_type {
         Direct | Reject => "",
         Socks5 => "username password udp udp-over-tcp udp-over-tcp-version",
-        Socks4 => "user-id username version udp",
-        Http => "username password tls security sni skip-cert-verify alpn fingerprint",
+        Socks4 => "user-id username version udp udp-over-tcp udp-over-tcp-version",
+        Http => {
+            "username password tls security sni skip-cert-verify alpn fingerprint udp udp-over-tcp udp-over-tcp-version"
+        }
         GostRelay => "username password tls sni udp nodelay",
         AnyTls => {
             "password tls security sni servername server-name server_name skip-cert-verify alpn fingerprint udp udp-over-tcp udp-over-tcp-version idle-session-check-interval idle-session-timeout min-idle-session"
@@ -146,6 +155,9 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             "username password private-key host-key udp udp-tunnel-ipv4 udp-tunnel-ipv6 udp-tunnel-unit udp-tunnel-mtu"
         }
         Mieru => "username password protocol udp low-entropy-mode low-entropy-rotation",
+        Sudoku => {
+            "key aead ascii custom-table custom-tables enable-pure-downlink packed-uplink padding-min padding-max udp http-mask multiplex transport"
+        }
         ShadowQuic => "username password sni server-name udp",
         Shadowsocks => {
             "cipher method password udp plugin plugin-opts udp-over-tcp udp-over-tcp-version"
@@ -157,20 +169,20 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             "psk password version obfs obfs-host obfs-uri reuse client-id client_id user-id userkey user-key mode udp"
         }
         Vless => {
-            "uuid flow packet-encoding network transport xhttp-opts grpc-opts ws-opts tls sni servername server-name server_name encryption skip-cert-verify alpn udp security fingerprint public-key short-id"
+            "uuid flow packet-encoding network transport xhttp-opts grpc-opts h2-opts ws-opts httpupgrade-opts tls sni servername server-name server_name encryption skip-cert-verify alpn udp security fingerprint public-key short-id spider-x"
         }
         Vmess => {
-            "uuid alterId alter-id cipher packet-encoding network transport ws-opts grpc-opts xhttp-opts tls sni servername server-name server_name skip-cert-verify alpn udp security fingerprint public-key short-id mldsa65-verify spider-x"
+            "uuid alterId alter-id cipher packet-encoding network transport ws-opts grpc-opts h2-opts xhttp-opts httpupgrade-opts tls sni servername server-name server_name skip-cert-verify alpn udp security fingerprint public-key short-id mldsa65-verify spider-x"
         }
         Trojan => {
-            "password network transport ws-opts grpc-opts xhttp-opts tls sni servername server-name server_name skip-cert-verify alpn udp security fingerprint public-key short-id mldsa65-verify spider-x"
+            "password network transport ws-opts grpc-opts h2-opts xhttp-opts httpupgrade-opts tls sni servername server-name server_name skip-cert-verify alpn udp security fingerprint public-key short-id mldsa65-verify spider-x"
         }
         Naive => {
-            "username user password tls sni server-name alpn udp udp-over-tcp udp-over-tcp-version"
+            "username user password tls sni server-name alpn quic udp udp-over-tcp udp-over-tcp-version extra-headers certificate-public-key-sha256"
         }
         Masque | ConnectIp => "sni username password alpn udp",
         Wireguard => {
-            "private-key privateKey public-key publicKey peer-public-key preshared-key presharedKey pre-shared-key local-address localAddress ip ipv6 mtu udp amnezia-wg-option"
+            "private-key privateKey public-key publicKey peer-public-key preshared-key presharedKey pre-shared-key local-address localAddress ip ipv6 mtu udp amnezia-wg-option reserved remote-dns-resolve dns"
         }
         Tuic => {
             "version token uuid password alpn sni skip-cert-verify disable-sni congestion-controller congestion_control udp-relay-mode reduce-rtt zero-rtt-handshake heartbeat-interval udp"
@@ -182,7 +194,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             "password auth obfs obfs-password sni skip-cert-verify alpn up down disable-mtu-discovery udp"
         }
         ShadowTls => {
-            "password version sni server-name tls-host fingerprint client-fingerprint alpn insecure skip-cert-verify tls-insecure"
+            "password version sni server-name tls-host fingerprint client-fingerprint alpn insecure skip-cert-verify tls-insecure ss-opts udp udp-over-tcp udp-over-tcp-version"
         }
         _ => return Err(invalid(path, "unexpected group")),
     };
@@ -199,16 +211,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
                 "NaiveProxy requires both username and password or neither",
             ));
         }
-        if let Some(alpn) = opts.get("alpn")
-            && !alpn
-                .as_array()
-                .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some("h2"))
-        {
-            return Err(invalid(
-                path,
-                "NaiveProxy requires h2 as the only ALPN protocol",
-            ));
-        }
+        super::proxy_options::NaiveOptions::uses_quic(node)?;
     }
     let string = |key: &str| {
         opts.get(key)
@@ -231,7 +234,11 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
         "private-key privateKey",
         "public-key publicKey peer-public-key",
         "preshared-key presharedKey pre-shared-key",
-        "local-address localAddress ip ipv6",
+        if node.outbound_type == Wireguard && opts.contains_key("ip") {
+            "local-address localAddress ip"
+        } else {
+            "local-address localAddress ip ipv6"
+        },
         "congestion-controller congestion_control",
         "reduce-rtt zero-rtt-handshake",
         "client-id client_id user-id",
@@ -258,25 +265,32 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
         let valid = match key.as_str() {
             "tls" if matches!(node.outbound_type, Naive | AnyTls) => v.as_bool() == Some(true),
             "idle-session-check-interval" | "idle-session-timeout" | "min-idle-session" => {
-                v.as_u64().is_some()
+                exact_u64(v).is_some()
             }
             "udp-over-tcp" => {
                 v.is_bool()
                     && !(v.as_bool() == Some(true)
                         && opts.get("udp").and_then(Value::as_bool) == Some(false))
             }
+            "ss-opts" if node.outbound_type == ShadowTls => {
+                nested(v, &format!("{path}.{key}"), "cipher method password")?;
+                true
+            }
+            "udp-over-tcp-version" if node.outbound_type == ShadowTls => {
+                matches!(exact_u64(v), Some(1 | 2))
+            }
             "udp-over-tcp-version" if node.outbound_type == AnyTls => {
-                matches!(v.as_u64(), Some(1 | 2))
+                matches!(exact_u64(v), Some(1 | 2))
                     && opts.get("udp-over-tcp").and_then(Value::as_bool) != Some(false)
                     && opts.get("udp").and_then(Value::as_bool) != Some(false)
             }
             "udp-over-tcp-version" => {
-                matches!(v.as_u64(), Some(1 | 2))
+                matches!(exact_u64(v), Some(1 | 2))
                     && opts.get("udp-over-tcp").and_then(Value::as_bool) == Some(true)
             }
-            "version" if node.outbound_type == Tuic => matches!(v.as_u64(), Some(4 | 5)),
+            "version" if node.outbound_type == Tuic => matches!(exact_u64(v), Some(4 | 5)),
             "version" if node.outbound_type == ShadowTls => {
-                matches!(v.as_u64(), Some(1..=3))
+                matches!(exact_u64(v), Some(1..=3))
                     || matches!(v.as_str().map(str::trim), Some("1" | "2" | "3"))
             }
             "username" | "user" | "password" if node.outbound_type == Naive => {
@@ -286,6 +300,11 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
                         && (key == "password" || !s.contains(':'))
                 })
             }
+            "extra-headers" if node.outbound_type == Naive => v.is_object(),
+            "certificate-public-key-sha256" if node.outbound_type == Naive => {
+                v.is_string() || v.is_array()
+            }
+            "quic" if node.outbound_type == Naive => v.is_bool(),
             "server-name" if node.outbound_type == Naive => {
                 text(v, path).is_ok_and(|s| !s.contains(char::is_control))
             }
@@ -323,22 +342,35 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             "udp" if matches!(node.outbound_type, Wireguard | Masque | ConnectIp) => {
                 v.as_bool() == Some(true)
             }
-            "udp" if node.outbound_type == Socks4 => v.as_bool() == Some(false),
-            "udp" if node.outbound_type == Naive || opts.contains_key("plugin") => {
+            "udp"
+                if matches!(node.outbound_type, Naive | Http | Socks4)
+                    || opts.contains_key("plugin") =>
+            {
                 v.as_bool() == Some(false)
                     || (v.as_bool() == Some(true)
                         && opts.get("udp-over-tcp").and_then(Value::as_bool) == Some(true))
             }
             "udp" => v.is_bool(),
-            "udp-tunnel-unit" | "udp-tunnel-mtu" => v.as_u64().is_some(),
-            "low-entropy-mode" => matches!(v.as_u64(), Some(0 | 32 | 40 | 48 | 56)),
-            "low-entropy-rotation" => v.as_i64().is_some_and(|n| (-15..=15).contains(&n)),
+            "udp-tunnel-unit" | "udp-tunnel-mtu" => exact_u64(v).is_some(),
+            "low-entropy-mode" => matches!(exact_u64(v), Some(0 | 32 | 40 | 48 | 56)),
+            "low-entropy-rotation" => matches!(exact_i64(v), Some(-15..=15)),
             "reuse" | "disable-mtu-discovery" | "reduce-rtt" | "zero-rtt-handshake" => {
                 v.as_bool() == Some(false)
             }
-            "alterId" | "alter-id" => v.as_u64().is_some_and(|n| n <= u16::MAX as u64),
-            "mtu" => v.as_u64().is_some_and(|n| (576..=65472).contains(&n)),
+            "alterId" | "alter-id" => exact_u64(v).is_some_and(|n| n <= u16::MAX as u64),
+            "mtu" => matches!(exact_u64(v), Some(576..=65472)),
             "amnezia-wg-option" => v.is_object(),
+            "remote-dns-resolve" => v.is_bool(),
+            "dns" => v.as_array().is_some_and(|servers| {
+                (1..=8).contains(&servers.len()) && servers.iter().all(Value::is_string)
+            }),
+            "reserved" => {
+                v.is_string()
+                    || v.as_array().is_some_and(|bytes| {
+                        bytes.len() == 3
+                            && bytes.iter().all(|b| matches!(exact_u64(b), Some(0..=255)))
+                    })
+            }
             "local-address" | "localAddress" | "ip" | "ipv6" => v.as_str().is_some_and(|s| {
                 let addr = s
                     .parse::<std::net::IpAddr>()
@@ -350,7 +382,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
                     _ => true,
                 })
             }),
-            "heartbeat-interval" => v.as_u64().is_some_and(|n| (100..=86_400_000).contains(&n)),
+            "heartbeat-interval" => matches!(exact_u64(v), Some(100..=86_400_000)),
             "udp-relay-mode" => matches!(string(key).as_str(), "native" | "quic"),
             "congestion-controller" | "congestion_control" => {
                 matches!(string(key).as_str(), "new_reno" | "new-reno" | "newreno")
@@ -360,9 +392,9 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             }
             "obfs-password" => opts.contains_key("obfs") && text(v, path).is_ok(),
             "up" | "up-mbps" | "down" | "down-mbps" => {
-                v.as_u64().is_some_and(|n| n <= u32::MAX as u64)
+                exact_u64(v).is_some_and(|n| n <= u32::MAX as u64)
             }
-            "version" if node.outbound_type == Snell => v.as_u64().is_some(),
+            "version" if node.outbound_type == Snell => exact_u64(v).is_some(),
             "alpn" if !matches!(node.outbound_type, ShadowTls | Hysteria) => {
                 tls && v.as_array().is_some_and(|a| {
                     !a.is_empty()
@@ -378,6 +410,12 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
                 })
             }
             "transport" => v.is_object() || v.is_string(),
+            "http-mask" => v.is_bool() || v.is_object(),
+            "enable-pure-downlink" | "packed-uplink" => v.is_bool(),
+            "custom-tables" => v
+                .as_array()
+                .is_some_and(|a| (1..=32).contains(&a.len()) && a.iter().all(Value::is_string)),
+            "padding-min" | "padding-max" => matches!(exact_u64(v), Some(0..=100)),
             "plugin" => text(v, path).is_ok(),
             "plugin-opts" => {
                 let keys = match string("plugin").as_str() {
@@ -396,7 +434,9 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
                 nested(v, &format!("{path}.{key}"), keys)?;
                 true
             }
-            "xhttp-opts" | "grpc-opts" | "ws-opts" => v.is_object(),
+            "xhttp-opts" | "grpc-opts" | "h2-opts" | "ws-opts" | "httpupgrade-opts" => {
+                v.is_object()
+            }
             "flow" => matches!(
                 v.as_str(),
                 Some("" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443")

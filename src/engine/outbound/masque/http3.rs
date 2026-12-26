@@ -2,87 +2,16 @@
 //! datagrams share the same reader, including during setup and shutdown.
 use super::{IDLE, MAX_CAPSULE, MAX_UDP, MasqueOutbound, Received, capsule, datagram, remaining};
 use crate::engine::error::{Error, Result};
-use crate::engine::outbound::h3;
-use crate::protocol::quic::{
-    ClientConfig, ClientConnection, QuicClient, QuicError, QuicRecvStream, QuicSendStream,
-};
-use bytes::{Buf, Bytes, BytesMut};
+#[cfg(test)]
+use crate::engine::outbound::h3::MAX_CONTROL;
+use crate::engine::outbound::h3::{self, frame, number};
+use crate::protocol::quic::{ClientConfig, QuicError, QuicSendStream};
+use bytes::{Bytes, BytesMut};
 use courierust::courierust_quic::varint;
-use std::sync::Arc;
 use std::time::Instant;
-
-const MAX_UNI: usize = 8;
-const MAX_CONTROL: u64 = 16384;
-const ENABLE_CONNECT: u64 = 8;
-const H3_DATAGRAM: u64 = 0x33;
-const MAX_FIELD_SECTION_SIZE: u64 = 6;
 
 fn network(error: QuicError) -> Error {
     Error::network(format!("MASQUE QUIC: {error}"))
-}
-
-fn number(input: &mut &[u8]) -> Result<u64> {
-    let (value, size) =
-        varint::decode(input).map_err(|_| Error::protocol("Truncated HTTP/3 integer"))?;
-    *input = &input[size..];
-    Ok(value)
-}
-
-fn frame(buf: &mut BytesMut, limit: u64) -> Result<Option<(u64, Bytes)>> {
-    let Ok((kind, a)) = varint::decode(buf) else {
-        return Ok(None);
-    };
-    let Ok((length, b)) = varint::decode(&buf[a..]) else {
-        return Ok(None);
-    };
-    if length > limit {
-        return Err(Error::protocol("MASQUE HTTP/3 frame exceeds limit"));
-    }
-    if buf.len() < a + b + length as usize {
-        return Ok(None);
-    }
-    buf.advance(a + b);
-    Ok(Some((kind, buf.split_to(length as usize).freeze())))
-}
-
-#[derive(Debug)]
-struct Settings {
-    datagrams: bool,
-    field_limit: u64,
-}
-
-fn settings(mut payload: &[u8], transport_datagrams: bool) -> Result<Settings> {
-    let mut seen = std::collections::HashSet::new();
-    let mut extended = false;
-    let mut datagrams = false;
-    let mut field_limit = u64::MAX;
-    while !payload.is_empty() {
-        let id = number(&mut payload)?;
-        let value = number(&mut payload)?;
-        if !seen.insert(id) || matches!(id, 2..=5) || seen.len() > 128 {
-            return Err(Error::protocol("Invalid MASQUE HTTP/3 SETTINGS"));
-        }
-        match id {
-            ENABLE_CONNECT => extended = value == 1,
-            H3_DATAGRAM if value > 1 || value == 1 && !transport_datagrams => {
-                return Err(Error::protocol(
-                    "Inconsistent MASQUE HTTP/3 DATAGRAM negotiation",
-                ));
-            }
-            H3_DATAGRAM => datagrams = value == 1,
-            MAX_FIELD_SECTION_SIZE => field_limit = value,
-            _ => {}
-        }
-    }
-    if !extended {
-        return Err(Error::protocol(
-            "MASQUE HTTP/3 extended CONNECT unavailable",
-        ));
-    }
-    Ok(Settings {
-        datagrams,
-        field_limit,
-    })
 }
 
 fn headers(proxy: &MasqueOutbound, path: &str, limit: u64) -> Result<Vec<u8>> {
@@ -128,21 +57,7 @@ fn accepted(block: &[u8]) -> Result<bool> {
     }
     let mut confirmed = false;
     for (name, value) in &fields[1..] {
-        if name.is_empty()
-            || !name.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b)
-            })
-            || value.iter().any(|b| matches!(b, 0 | b'\r' | b'\n'))
-            || matches!(
-                name.as_str(),
-                "connection"
-                    | "proxy-connection"
-                    | "content-length"
-                    | "transfer-encoding"
-                    | "upgrade"
-                    | "keep-alive"
-            )
-        {
+        if !h3::valid_connect_field(name, value) {
             return Err(Error::protocol("Invalid MASQUE HTTP/3 response field"));
         }
         if name == "capsule-protocol" {
@@ -158,48 +73,7 @@ fn accepted(block: &[u8]) -> Result<bool> {
     Ok(confirmed)
 }
 
-struct Incoming {
-    stream: QuicRecvStream,
-    kind: Option<u64>,
-    buf: BytesMut,
-}
-
-impl Incoming {
-    fn new(stream: QuicRecvStream) -> Self {
-        Self {
-            stream,
-            kind: None,
-            buf: BytesMut::new(),
-        }
-    }
-
-    fn read(&mut self) -> Result<bool> {
-        let mut bytes = [0; 4096];
-        match self.stream.try_read(&mut bytes)? {
-            Some(0) => Err(Error::network("MASQUE HTTP/3 stream closed")),
-            Some(n) => {
-                self.buf.extend_from_slice(&bytes[..n]);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-}
-
-pub(super) struct Session {
-    connection: Arc<ClientConnection>,
-    local: Vec<QuicSendStream>,
-    remote: Vec<Incoming>,
-    critical: [bool; 4],
-    settings: Option<Settings>,
-    goaway: Option<u64>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.connection.close();
-    }
-}
+pub(super) struct Session(h3::Session);
 
 impl Session {
     pub(super) fn connect(proxy: &MasqueOutbound, end: Instant) -> Result<Self> {
@@ -210,164 +84,34 @@ impl Session {
         let mut config = ClientConfig::new(addr, proxy.identity.clone());
         config.handshake_timeout = remaining(end)?;
         config.idle_timeout = IDLE;
-        config.max_concurrent_bidi_streams = 0;
-        config.max_concurrent_uni_streams = MAX_UNI as u64;
         config.initial_max_stream_data = 128 * 1024;
         config.initial_max_data = 512 * 1024;
         #[cfg(test)]
         {
             config.fixture_root = proxy.fixture_root;
         }
-        let mut session = Self {
-            connection: QuicClient::new(config)
-                .connect()
-                .map_err(super::super::tcp::quic_setup_error)?,
-            local: Vec::new(),
-            remote: Vec::new(),
-            critical: [false; 4],
-            settings: None,
-            goaway: None,
-        };
-        let mut local = vec![H3_DATAGRAM as u8, 1, MAX_FIELD_SECTION_SIZE as u8];
-        local.extend(varint::encode(h3::MAX_FIELDS as u64));
-        session.local = h3::setup(&session.connection, &local, end)?;
-        while session.settings.is_none() {
-            remaining(end)?;
-            if !session.control()? {
-                session.connection.input_ready().wait(remaining(end)?);
-            }
-        }
-        Ok(session)
+        h3::Session::connect(config, true, end, None, &[]).map(Self)
     }
 
-    /// Peer QPACK and control streams can arrive in any order. Read at most
-    /// one chunk per stream per pass so an extension cannot starve the request.
-    fn control(&mut self) -> Result<bool> {
-        let mut progress = false;
-        for _ in 0..MAX_UNI {
-            let Some(stream) = self.connection.try_accept_uni().map_err(network)? else {
-                break;
-            };
-            if self.remote.len() == MAX_UNI {
-                return Err(Error::protocol("Too many HTTP/3 streams"));
-            }
-            self.remote.push(Incoming::new(stream));
-        }
-        let mut i = 0;
-        while i < self.remote.len() {
-            let input = &mut self.remote[i];
-            progress |= input.read()?;
-            if input.kind.is_none() {
-                let Ok((kind, len)) = varint::decode(&input.buf) else {
-                    i += 1;
-                    continue;
-                };
-                if kind == 1 {
-                    return Err(Error::protocol("Unexpected HTTP/3 push stream"));
-                }
-                if kind > 3 {
-                    self.remote.swap_remove(i);
-                    continue;
-                }
-                if std::mem::replace(&mut self.critical[kind as usize], true) {
-                    return Err(Error::protocol("Duplicate HTTP/3 critical stream"));
-                }
-                input.kind = Some(kind);
-                input.buf.advance(len);
-            }
-            i += 1;
-            if input.kind != Some(0) {
-                // No dynamic entries are permitted. Set Dynamic Table Capacity
-                // to zero (0x20) is the only valid encoder instruction here.
-                if input
-                    .buf
-                    .iter()
-                    .any(|&b| input.kind != Some(2) || b != 0x20)
-                {
-                    return Err(Error::protocol("Unexpected MASQUE QPACK instruction"));
-                }
-                input.buf.clear();
-                continue;
-            }
-            while let Some((kind, payload)) = frame(&mut input.buf, MAX_CONTROL)? {
-                if self.settings.is_none() {
-                    if kind != 4 {
-                        return Err(Error::protocol("HTTP/3 SETTINGS must be first"));
-                    }
-                    self.settings = Some(settings(&payload, self.connection.supports_datagrams())?);
-                    continue;
-                }
-                match kind {
-                    7 => {
-                        let mut bytes = &payload[..];
-                        let id = number(&mut bytes)?;
-                        if !bytes.is_empty()
-                            || id & 3 != 0
-                            || id == 0
-                            || self.goaway.is_some_and(|old| id > old)
-                        {
-                            return Err(Error::protocol("MASQUE HTTP/3 GOAWAY"));
-                        }
-                        self.goaway = Some(id);
-                    }
-                    0..=6 | 8 | 9 | 13 => {
-                        return Err(Error::protocol("Invalid MASQUE HTTP/3 control frame"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(progress)
-    }
-
-    pub(super) fn open(
-        mut self,
-        proxy: &MasqueOutbound,
-        path: &str,
-        end: Instant,
-    ) -> Result<Request> {
-        let settings = self.settings.as_ref().expect("connect waits for SETTINGS");
-        let datagrams = settings.datagrams;
-        let block = headers(proxy, path, settings.field_limit)?;
-        let (mut send, recv) = self.connection.open_bi_until(Some(end)).map_err(network)?;
-        self.control()?;
-        if self.goaway.is_some() {
-            return Err(Error::protocol("MASQUE HTTP/3 server is draining"));
-        }
-        send.send_control(&block, end)?;
-        let mut input = Incoming::new(recv);
-        loop {
-            remaining(end)?;
-            let progress = self.control()?;
-            if !input.read()? && !progress {
-                self.connection.input_ready().wait(remaining(end)?);
-            }
-            while let Some((kind, payload)) = frame(&mut input.buf, h3::MAX_FIELDS as u64)? {
-                match kind {
-                    1 => {
-                        if accepted(&payload)? {
-                            return Ok(Request {
-                                session: self,
-                                send,
-                                input,
-                                datagrams,
-                            });
-                        }
-                    }
-                    0..=9 | 13 => {
-                        return Err(Error::protocol("Invalid frame before CONNECT-UDP response"));
-                    }
-                    _ => {}
-                }
-            }
-        }
+    pub(super) fn open(self, proxy: &MasqueOutbound, path: &str, end: Instant) -> Result<Request> {
+        let mut session = self.0;
+        let datagrams = session.settings().datagrams;
+        let block = headers(proxy, path, session.settings().field_limit)?;
+        let (send, input, ()) =
+            session.request(&block, end, |block| Ok(accepted(block)?.then_some(())))?;
+        Ok(Request {
+            session,
+            send,
+            input,
+            datagrams,
+        })
     }
 }
 
 pub(super) struct Request {
-    session: Session,
+    session: h3::Session,
     send: QuicSendStream,
-    input: Incoming,
+    input: h3::Incoming,
     datagrams: bool,
 }
 
@@ -456,6 +200,7 @@ mod tests {
 
     #[test]
     fn settings_require_extended_connect_and_consistent_datagrams() {
+        let settings = |wire: &[u8], transport| h3::Settings::parse(wire, transport, true);
         for (wire, transport) in [
             (&[][..], true),
             (&[8, 0], true),

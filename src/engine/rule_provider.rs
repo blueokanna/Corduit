@@ -5,11 +5,12 @@ pub use crate::engine::config::subscriptions::{
 };
 use crate::engine::error::{Error, Result};
 use crate::engine::geo::ipset::IpRangeSet;
+use crate::engine::geoip::{CountryMatcher, GeoIpManager};
 use crate::engine::ruleset::MAX_DECODED_BYTES;
 use crate::engine::ruleset::succinct::{DomainMatcher, DomainMatcherBuilder, SuccinctSet};
 use crate::engine::ruleset::{
-    HeadlessRule, MAX_RULE_SET_ENTRIES, MAX_RULE_SET_KEYWORDS, MAX_RULE_SET_REGEXES, RuleBudget,
-    compile_regex,
+    HeadlessRule, MAX_RULE_SET_ENTRIES, MAX_RULE_SET_KEYWORDS, MAX_RULE_SET_REGEXES,
+    ObservedProtocol, RuleBudget, Traffic, compile_regex,
 };
 use ipnet::IpNet;
 use parking_lot::{Mutex, RwLock};
@@ -22,6 +23,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod classical;
+mod early;
+mod observation;
+pub(super) use observation::ProviderUsage;
+use observation::{Observations, Revision};
 
 #[derive(Debug, Clone)]
 pub enum CompiledRuleEntry {
@@ -32,6 +37,10 @@ pub enum CompiledRuleEntry {
     DomainRegex(Regex),
     IpCidr(IpNet),
     IpCidrNoResolve(IpNet),
+    IpAsn {
+        number: u32,
+        no_resolve: bool,
+    },
     ClassicalCondition(Box<HeadlessRule>),
     Classical {
         rule_type: ClassicalRuleType,
@@ -151,6 +160,27 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .any(|start| haystack[start..start + needle.len()].eq_ignore_ascii_case(needle))
 }
 
+#[derive(Default)]
+struct AsnIndex {
+    numbers: std::collections::HashSet<u32>,
+    database: Option<Arc<dyn CountryMatcher>>,
+}
+
+impl std::fmt::Debug for AsnIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(&self.numbers).finish()
+    }
+}
+
+impl AsnIndex {
+    fn matches(&self, ip: IpAddr) -> bool {
+        self.database
+            .as_ref()
+            .and_then(|db| db.lookup_asn(ip))
+            .is_some_and(|asn| self.numbers.contains(&asn))
+    }
+}
+
 /// A rule set arranged for lookup rather than for storage.
 ///
 /// Text entries are folded directly into the compressed domain builder and
@@ -166,6 +196,7 @@ struct RuleIndex {
     /// Destination addresses, merged into intervals.
     dst: IpRangeSet,
     dst_no_resolve: IpRangeSet,
+    asn: AsnIndex,
     /// Source addresses, merged. Kept separate from `dst` because they are
     /// compared against a different address.
     src: IpRangeSet,
@@ -173,6 +204,7 @@ struct RuleIndex {
     process_names: Vec<Box<str>>,
     classical: Vec<HeadlessRule>,
     classical_wants_dst_ip: bool,
+    observations: Observations,
     wants_process: bool,
     /// Entries that parsed but could not be indexed, with the reason.
     /// Kept so a bad rule set is a diagnostic rather than a silent no-match.
@@ -198,6 +230,13 @@ impl RuleIndex {
         self.dst.finish();
         self.dst_no_resolve.finish();
         self.src.finish();
+        if !self.domains.is_empty()
+            || !self.domain_wildcards.is_empty()
+            || !self.keywords.is_empty()
+            || !self.regexes.is_empty()
+        {
+            self.observations.domain();
+        }
         self.wants_process = !self.process_names.is_empty()
             || self.classical.iter().any(HeadlessRule::wants_process);
     }
@@ -222,8 +261,13 @@ impl RuleIndex {
             CompiledRuleEntry::DomainRegex(regex) => self.regexes.push(regex),
             CompiledRuleEntry::IpCidr(network) => self.dst.insert_net(network),
             CompiledRuleEntry::IpCidrNoResolve(network) => self.dst_no_resolve.insert_net(network),
+            CompiledRuleEntry::IpAsn { number, no_resolve } => {
+                self.asn.numbers.insert(number);
+                self.classical_wants_dst_ip |= !no_resolve;
+            }
             CompiledRuleEntry::ClassicalCondition(rule) => {
                 self.classical_wants_dst_ip |= rule.wants_dst_ip();
+                self.observations.include(&rule);
                 self.classical.push(*rule);
             }
             CompiledRuleEntry::Classical {
@@ -271,6 +315,7 @@ impl RuleIndex {
             + self.regexes.len()
             + self.dst.range_count()
             + self.dst_no_resolve.range_count()
+            + self.asn.numbers.len()
             + self.src.range_count()
             + self.process_names.len()
             + self.classical.len()
@@ -298,7 +343,28 @@ impl RuleIndex {
         summary
     }
 
+    #[cfg(test)]
     fn matches(&self, input: &RuleMatchInput<'_>) -> bool {
+        self.evaluate(input, input.ruleset_input().traffic(None)) == Some(true)
+    }
+
+    fn evaluate(&self, input: &RuleMatchInput<'_>, traffic: Traffic<'_>) -> Option<bool> {
+        if self.matches_indexed(input) {
+            return Some(true);
+        }
+        let query = input.ruleset_input();
+        let mut result = Some(false);
+        for rule in &self.classical {
+            match rule.evaluate(&query, traffic) {
+                Some(true) => return Some(true),
+                None => result = None,
+                Some(false) => (),
+            }
+        }
+        result
+    }
+
+    fn matches_indexed(&self, input: &RuleMatchInput<'_>) -> bool {
         if let Some(domain) = input.domain {
             let domain = domain.trim_end_matches('.');
             if self.domains.matches(domain) || self.domain_wildcards.has_wildcards(domain) {
@@ -317,16 +383,13 @@ impl RuleIndex {
             }
         }
 
-        if let Some(address) = input.dst_ip
-            && (self.dst.contains(address) || self.dst_no_resolve.contains(address))
-        {
-            return true;
-        }
-
         if input
-            .resolved
-            .iter()
-            .any(|address| self.dst.contains(*address) || self.dst_no_resolve.contains(*address))
+            .dst_ip
+            .into_iter()
+            .chain(input.dst_candidates())
+            .any(|ip| {
+                self.dst.contains(ip) || self.dst_no_resolve.contains(ip) || self.asn.matches(ip)
+            })
         {
             return true;
         }
@@ -349,9 +412,7 @@ impl RuleIndex {
             }
         }
 
-        self.classical
-            .iter()
-            .any(|rule| rule.matches(&input.ruleset_input()))
+        false
     }
 }
 
@@ -372,10 +433,16 @@ struct CompiledSet {
 impl CompiledSet {
     /// Whether any entry from either representation matches.
     fn matches(&self, input: &RuleMatchInput<'_>) -> bool {
-        if self.index.matches(input) {
-            return true;
+        self.evaluate(input, input.ruleset_input().traffic(None)) == Some(true)
+    }
+
+    fn evaluate(&self, input: &RuleMatchInput<'_>, traffic: Traffic<'_>) -> Option<bool> {
+        if self.rules.is_empty() {
+            self.index.evaluate(input, traffic)
+        } else {
+            // Binary sets and sing-box JSON carry no Surge traffic predicates.
+            Some(self.rules.matches(&input.ruleset_input()))
         }
-        !self.rules.is_empty() && self.rules.matches(&input.ruleset_input())
     }
 
     /// Entries that can decide a match.
@@ -390,7 +457,10 @@ impl CompiledSet {
 }
 
 pub struct RuleProvider {
+    geo: Arc<dyn CountryMatcher>,
     dial: crate::common::socket::DialContext,
+    revision: Arc<Revision>,
+    pre_matching: bool,
     config: RuleProviderConfig,
     refresh: Mutex<()>,
     set: RwLock<CompiledSet>,
@@ -399,12 +469,25 @@ pub struct RuleProvider {
 
 impl RuleProvider {
     pub fn new(config: RuleProviderConfig) -> Self {
-        Self::with_dial(config, crate::common::socket::DialContext::current())
+        Self::with_dial(
+            config,
+            crate::common::socket::DialContext::current(),
+            Arc::default(),
+            Arc::new(GeoIpManager::new()),
+        )
     }
 
-    fn with_dial(config: RuleProviderConfig, dial: crate::common::socket::DialContext) -> Self {
+    fn with_dial(
+        config: RuleProviderConfig,
+        dial: crate::common::socket::DialContext,
+        revision: Arc<Revision>,
+        geo: Arc<dyn CountryMatcher>,
+    ) -> Self {
         Self {
+            geo,
             dial,
+            revision,
+            pre_matching: false,
             config,
             refresh: Mutex::new(()),
             set: RwLock::new(CompiledSet::default()),
@@ -445,6 +528,12 @@ impl RuleProvider {
         };
 
         let set = self.compile_payload(&payload)?;
+        if self.pre_matching && !set.supports_pre_matching() {
+            return Err(Error::config(format!(
+                "Rule provider '{}' contains unsupported pre-matching conditions",
+                self.name()
+            )));
+        }
         let indexed = set.matchable_count();
         if indexed == 0 {
             return Err(Error::config(format!(
@@ -456,7 +545,13 @@ impl RuleProvider {
         if let Some(path) = cache {
             super::provider_updater::cache_download(&path, &payload);
         }
-        *self.set.write() = set;
+        let previous = {
+            let mut live = self.set.write();
+            let previous = std::mem::replace(&mut *live, set);
+            self.revision.changed();
+            previous
+        };
+        drop(previous);
         *self.last_update.write() = Some(Instant::now());
 
         tracing::info!(
@@ -531,6 +626,11 @@ impl RuleProvider {
                     )));
                 }
                 index.finish(domains, wildcards);
+                if !index.asn.numbers.is_empty() {
+                    // A refresh must not publish a partial set when ASN data is missing.
+                    self.geo.validate_asn()?;
+                    index.asn.database = Some(self.geo.clone());
+                }
                 if index.matchable_count() == 0 {
                     return Err(Error::config(format!(
                         "Rule provider '{}' has {} entries but none are usable: {}",
@@ -604,8 +704,12 @@ impl RuleProvider {
                     })?;
             }
         }
+        let mut index = RuleIndex::default();
+        for rule in &rules {
+            index.observations.include(rule);
+        }
         Ok(CompiledSet {
-            index: RuleIndex::default(),
+            index,
             rules: crate::engine::ruleset::RuleSet::new(rules),
         })
     }
@@ -702,6 +806,9 @@ impl RuleProvider {
                 .parse::<IpNet>()
                 .map(CompiledRuleEntry::IpCidr)
                 .map_err(|_| Error::config(format!("Invalid rule CIDR: {line}"))),
+            RuleProviderBehavior::Classical if self.pre_matching => {
+                classical::parse_with_scope(line, budget, true)
+            }
             RuleProviderBehavior::Classical => classical::parse(line, budget),
         }
     }
@@ -753,6 +860,18 @@ impl RuleProvider {
         self.set.read().matches(input)
     }
 
+    /// Evaluate a provider with observed protocol metadata. An undecided
+    /// protocol or destination type remains `None` under negation.
+    pub fn evaluate(
+        &self,
+        input: &RuleMatchInput<'_>,
+        protocol: Option<ObservedProtocol>,
+    ) -> Option<bool> {
+        self.set
+            .read()
+            .evaluate(input, input.ruleset_input().traffic(protocol))
+    }
+
     /// Whether one specific entry matches, without going through the index.
     ///
     /// For diagnostics, and for tests that assert what a parsed entry *means*.
@@ -791,6 +910,11 @@ impl RuleProvider {
                 .into_iter()
                 .chain(input.dst_candidates())
                 .any(|address| network.contains(&address)),
+            CompiledRuleEntry::IpAsn { number, .. } => input
+                .dst_ip
+                .into_iter()
+                .chain(input.dst_candidates())
+                .any(|ip| self.geo.lookup_asn(ip) == Some(*number)),
             CompiledRuleEntry::ClassicalCondition(rule) => rule.matches(&input.ruleset_input()),
             CompiledRuleEntry::Classical {
                 rule_type,
@@ -902,21 +1026,39 @@ impl RuleProvider {
 
 pub(super) type RuleProviders = HashMap<String, Arc<RuleProvider>>;
 
+#[derive(Default)]
+struct ActiveProviders {
+    entries: RuleProviders,
+    // Removing a provider leaves its rule references in the active table. A
+    // later add must still validate that table's early-match requirements.
+    early: std::collections::HashSet<String>,
+}
+
 #[derive(Clone)]
 pub struct RuleProviderManager {
+    geo: Arc<dyn CountryMatcher>,
     dial: crate::common::socket::DialContext,
-    providers: Arc<RwLock<RuleProviders>>,
+    revision: Arc<Revision>,
+    providers: Arc<RwLock<ActiveProviders>>,
 }
 
 impl RuleProviderManager {
     pub fn new() -> Self {
-        Self::with_dial(crate::common::socket::DialContext::current())
+        Self::with_dial(
+            crate::common::socket::DialContext::current(),
+            Arc::new(GeoIpManager::new()),
+        )
     }
 
-    pub(super) fn with_dial(dial: crate::common::socket::DialContext) -> Self {
+    pub(super) fn with_dial(
+        dial: crate::common::socket::DialContext,
+        geo: Arc<dyn CountryMatcher>,
+    ) -> Self {
         Self {
+            geo,
             dial,
-            providers: Arc::new(RwLock::new(HashMap::new())),
+            revision: Arc::default(),
+            providers: Arc::default(),
         }
     }
 
@@ -924,6 +1066,7 @@ impl RuleProviderManager {
     pub(super) fn prepare(
         &self,
         configs: Vec<RuleProviderConfig>,
+        early: &std::collections::HashSet<&str>,
         dns: &super::config::DnsConfig,
         tcp_concurrent: bool,
     ) -> Result<RuleProviders> {
@@ -931,14 +1074,25 @@ impl RuleProviderManager {
         let mut next = HashMap::with_capacity(configs.len());
         for config in configs {
             let name = config.name.clone();
+            let pre_matching = early.contains(name.as_str());
             let provider = match self.get_provider(&name) {
-                Some(existing) if existing.config() == &config => existing,
+                Some(existing)
+                    if existing.config() == &config && existing.pre_matching == pre_matching =>
+                {
+                    existing
+                }
                 _ => {
-                    let provider = Arc::new(RuleProvider::with_dial(config, self.dial.clone()));
+                    let mut provider = RuleProvider::with_dial(
+                        config,
+                        self.dial.clone(),
+                        self.revision.clone(),
+                        self.geo.clone(),
+                    );
+                    provider.pre_matching = pre_matching;
                     provider.load_with(&client).map_err(|error| {
                         Error::config(format!("Failed to load rule provider '{name}': {error}"))
                     })?;
-                    provider
+                    Arc::new(provider)
                 }
             };
             next.insert(name, provider);
@@ -947,36 +1101,98 @@ impl RuleProviderManager {
     }
 
     pub(super) fn replace_all(&self, next: RuleProviders) {
-        *self.providers.write() = next;
+        let early = next
+            .iter()
+            .filter(|(_, p)| p.pre_matching)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut providers = self.providers.write();
+        let old = std::mem::replace(
+            &mut *providers,
+            ActiveProviders {
+                entries: next,
+                early,
+            },
+        );
+        self.revision.changed();
+        drop(providers);
+        drop(old);
     }
 
     pub fn add_provider(&self, config: RuleProviderConfig) -> Result<()> {
         let name = config.name.clone();
-        let provider = Arc::new(RuleProvider::with_dial(config, self.dial.clone()));
+        let mut provider = RuleProvider::with_dial(
+            config,
+            self.dial.clone(),
+            self.revision.clone(),
+            self.geo.clone(),
+        );
+        let previous = {
+            let live = self.providers.read();
+            provider.pre_matching = live.early.contains(&name);
+            live.entries.get(&name).cloned()
+        };
         provider.load()?;
 
         let mut providers = self.providers.write();
-        providers.insert(name, provider);
+        if providers.early.contains(&name) != provider.pre_matching
+            || providers.entries.get(&name).map(Arc::as_ptr) != previous.as_ref().map(Arc::as_ptr)
+        {
+            return Err(Error::config("Rule provider changed while loading"));
+        }
+        providers.entries.insert(name, Arc::new(provider));
+        self.revision.changed();
 
         Ok(())
     }
 
     pub fn remove_provider(&self, name: &str) {
         let mut providers = self.providers.write();
-        providers.remove(name);
+        let removed = providers.entries.remove(name);
+        self.revision.changed();
+        drop(providers);
+        drop(removed);
     }
 
     pub fn get_provider(&self, name: &str) -> Option<Arc<RuleProvider>> {
         let providers = self.providers.read();
-        providers.get(name).cloned()
+        providers.entries.get(name).cloned()
     }
 
     pub fn matches(&self, provider_name: &str, input: &RuleMatchInput<'_>) -> bool {
         let providers = self.providers.read();
-        if let Some(provider) = providers.get(provider_name) {
+        if let Some(provider) = providers.entries.get(provider_name) {
             provider.matches(input)
         } else {
             false
+        }
+    }
+
+    pub(super) fn evaluate(
+        &self,
+        name: &str,
+        mut input: RuleMatchInput<'_>,
+        traffic: Traffic<'_>,
+        observed: Option<&str>,
+    ) -> Option<bool> {
+        let providers = self.providers.read();
+        let provider = providers.entries.get(name)?;
+        let set = provider.set.read();
+        let primary = set.evaluate(&input, traffic);
+        if primary == Some(true) || observed.is_none() || observed == input.domain {
+            return primary;
+        }
+        // Recheck the observed name against the same snapshot without
+        // changing the original destination used by HOSTNAME-TYPE.
+        input.no_resolve = true;
+        let alternate = RuleMatchInput {
+            domain: observed,
+            ..input
+        };
+        match (primary, set.evaluate(&alternate, traffic)) {
+            (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
         }
     }
 
@@ -988,7 +1204,7 @@ impl RuleProviderManager {
         };
         let providers = self.providers.read();
         names.iter().any(|name| {
-            providers.get(name).is_some_and(|provider| {
+            providers.entries.get(name).is_some_and(|provider| {
                 provider.config().behavior == RuleProviderBehavior::Domain
                     && provider.matches(&input)
             })
@@ -1001,13 +1217,6 @@ impl RuleProviderManager {
     pub fn carries_dst_ip_entries(&self, provider_name: &str) -> bool {
         self.get_provider(provider_name)
             .is_some_and(|provider| provider.has_dst_ip_entries())
-    }
-
-    pub(super) fn wants_process(&self) -> bool {
-        self.providers.read().values().any(|provider| {
-            let set = provider.set.read();
-            set.index.wants_process || set.rules.wants_process
-        })
     }
 
     pub fn update_all(&self) -> Vec<Result<bool>> {
@@ -1027,16 +1236,16 @@ impl RuleProviderManager {
 
     pub fn get_all_providers(&self) -> Vec<Arc<RuleProvider>> {
         let providers = self.providers.read();
-        providers.values().cloned().collect()
+        providers.entries.values().cloned().collect()
     }
 
     pub fn provider_count(&self) -> usize {
-        self.providers.read().len()
+        self.providers.read().entries.len()
     }
 
     pub fn get_provider_names(&self) -> Vec<String> {
         let providers = self.providers.read();
-        providers.keys().cloned().collect()
+        providers.entries.keys().cloned().collect()
     }
 }
 
@@ -1181,6 +1390,69 @@ mod tests {
         RuleMatchInput {
             process_name: Some(process),
             ..RuleMatchInput::default()
+        }
+    }
+
+    #[test]
+    fn pre_matching_reload_wins_over_an_in_flight_ordinary_provider_download() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checked.txt");
+        std::fs::write(&path, "DOMAIN,blocked.example").unwrap();
+        let mut checked = test_provider(RuleProviderBehavior::Classical).config;
+        checked.path = Some(path.to_string_lossy().into_owned());
+        let manager = RuleProviderManager::new();
+        manager.add_provider(checked.clone()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = checked.clone();
+        remote.provider_type = RuleProviderType::Http;
+        remote.url = Some(format!(
+            "http://{}/rules/{}",
+            listener.local_addr().unwrap(),
+            getrandom::u64().unwrap()
+        ));
+        remote.path = None;
+        let disk = RuleProvider::new(remote.clone()).http_cache_path().unwrap();
+        let worker = manager.clone();
+        let download = std::thread::spawn(move || worker.add_provider(remote));
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = BufReader::new(&socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let scope = std::collections::HashSet::from(["test"]);
+        let next = manager
+            .prepare(vec![checked], &scope, &Default::default(), false)
+            .unwrap();
+        manager.replace_all(next);
+        let body = "PROCESS-NAME,app";
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        drop(socket);
+        let failure = download.join().unwrap().unwrap_err();
+        assert!(failure.to_string().contains("changed while loading"));
+        assert_eq!(
+            manager.pre_matches("test", &domain_input("blocked.example")),
+            Some(true)
+        );
+        let mut usage = ProviderUsage::default();
+        usage.names.insert("test".into());
+        assert!(!usage.observations(&manager).process());
+        if disk.exists() {
+            std::fs::remove_file(disk).unwrap();
         }
     }
 
@@ -1572,6 +1844,62 @@ mod tests {
             assert!(
                 classical::parse(&line, &mut RuleBudget::default()).is_err(),
                 "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn classical_asn_preserves_lookup_policy_and_checks_the_database() {
+        struct Database(bool);
+        impl CountryMatcher for Database {
+            fn validate_asn(&self) -> Result<()> {
+                self.0
+                    .then_some(())
+                    .ok_or_else(|| Error::config("missing test ASN database"))
+            }
+            fn lookup_asn(&self, ip: IpAddr) -> Option<u32> {
+                (ip == "192.0.2.1".parse::<IpAddr>().unwrap()).then_some(64512)
+            }
+            fn matches_country(&self, _: &str, _: IpAddr) -> bool {
+                false
+            }
+            fn matches_geosite(&self, _: &str, _: &str) -> bool {
+                false
+            }
+            fn load_database(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn load_database_from_bytes(&self, _: Vec<u8>) -> Result<()> {
+                unreachable!()
+            }
+            fn load_geosite_database(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let mut provider = test_provider(RuleProviderBehavior::Classical);
+        let payload = b"DOMAIN,other.test\nIP-ASN,64512,no-resolve";
+        provider.geo = Arc::new(Database(false));
+        assert!(provider.compile_payload(payload).is_err());
+        provider.geo = Arc::new(Database(true));
+        let set = provider.compile_payload(payload).unwrap();
+        assert!(!set.has_dst_ip_entries());
+        assert!(set.matches(&dst_input("192.0.2.1")));
+        assert!(!set.matches(&dst_input("192.0.2.2")));
+        assert!(set.matches(&RuleMatchInput {
+            resolved: &["192.0.2.1".parse().unwrap()],
+            ..domain_input("example.test")
+        }));
+        assert!(
+            provider
+                .compile_payload(b"IP-ASN,64512")
+                .unwrap()
+                .has_dst_ip_entries()
+        );
+        for bad in ["0", "+42", "4294967296", "1,src", "1,no-resolve,no-resolve"] {
+            assert!(
+                provider
+                    .compile_payload(format!("IP-ASN,{bad}").as_bytes())
+                    .is_err()
             );
         }
     }

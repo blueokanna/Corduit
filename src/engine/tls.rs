@@ -142,12 +142,30 @@ pub fn connect_advanced_tls(
     skip_cert_verify: bool,
     options: &AdvancedTlsOptions,
 ) -> Result<crate::common::stream::BoxStream> {
+    connect_advanced_tls_shared(
+        crate::common::shared_socket::SharedTcpStream::new(stream),
+        server_name,
+        alpn,
+        skip_cert_verify,
+        options,
+    )
+}
+
+pub(crate) fn connect_advanced_tls_shared(
+    socket: crate::common::shared_socket::SharedTcpStream,
+    server_name: &str,
+    alpn: &[String],
+    skip_cert_verify: bool,
+    options: &AdvancedTlsOptions,
+) -> Result<crate::common::stream::BoxStream> {
     #[cfg(feature = "reality")]
     if let Some(reality) = options.reality.clone() {
         let alpn = effective_alpn(alpn, false);
-        return crate::protocol::reality::connect(stream, reality, alpn).map_err(|e| Error::Tls {
-            message: format!("REALITY handshake failed: {e}"),
-            source: None,
+        return crate::protocol::reality::connect_shared(socket, reality, alpn).map_err(|e| {
+            Error::Tls {
+                message: format!("REALITY handshake failed: {e}"),
+                source: None,
+            }
         });
     }
 
@@ -159,7 +177,6 @@ pub fn connect_advanced_tls(
             source: None,
         })?;
         let alpn = effective_alpn(alpn, false);
-        let socket = crate::common::shared_socket::SharedTcpStream::new(stream);
         let reader = socket.clone();
         let writer = socket.clone();
         let control = socket.clone();
@@ -196,7 +213,7 @@ pub fn connect_advanced_tls(
         return Ok(Box::new(tls.with_socket(control)) as crate::common::stream::BoxStream);
     }
 
-    let _ = (stream, server_name, alpn, skip_cert_verify, options);
+    let _ = (socket, server_name, alpn, skip_cert_verify, options);
     Err(Error::config(
         "connect_advanced_tls called without any advanced TLS option",
     ))

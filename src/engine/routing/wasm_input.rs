@@ -86,6 +86,8 @@ fn ipv4_ipv6_and_absent_metadata_have_distinct_inputs() {
     let ctx = MatchContext {
         mode: Mode::Rule,
         domain: None,
+        domain_is_hint: false,
+        observed: None,
         dst_ip: Some("2001:db8::1".parse().unwrap()),
         resolved: None,
         uid: None,
@@ -99,6 +101,8 @@ fn ipv4_ipv6_and_absent_metadata_have_distinct_inputs() {
         process_path: None,
         inbound: Default::default(),
         http: None,
+        observed_url: None,
+        protocol: None,
     };
     assert_eq!(
         parameters(&ctx),

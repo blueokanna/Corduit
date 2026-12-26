@@ -23,6 +23,7 @@ mod md5;
 mod sha1;
 mod sha2;
 mod sha3;
+pub(crate) use sha3::Sha3;
 
 pub use blake2::{Blake2b, Blake2s};
 pub use blake3::Blake3;

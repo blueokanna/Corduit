@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::json_map::exact_u64;
 use crate::engine::config::group_options;
 use OutboundType::*;
 
@@ -16,7 +17,12 @@ pub(super) fn read(root: &mut Map, clash: bool) -> Result<(Vec<OutboundConfig>, 
         }
         for (i, value) in array(root, key)?.into_iter().enumerate() {
             let path = format!("{key}[{i}]");
-            let node = parse_node(object(value, &path)?, &path, clash, group)?;
+            let map = if clash && !group {
+                proxy_map(value, &path)?
+            } else {
+                object(value, &path)?
+            };
+            let node = parse_node(map, &path, clash, group)?;
             nodes.push(node);
         }
     }
@@ -32,6 +38,13 @@ pub(super) fn read(root: &mut Map, clash: bool) -> Result<(Vec<OutboundConfig>, 
         }
     }
     Ok((nodes, count))
+}
+
+fn proxy_map(value: Value, path: &str) -> Result<Map> {
+    match value {
+        Value::String(link) => links::node(&link, path),
+        value => object(value, path),
+    }
 }
 
 fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<OutboundConfig> {
@@ -59,7 +72,7 @@ fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<Outb
     let ty = map
         .get("type")
         .and_then(Value::as_str)
-        .and_then(OutboundType::parse)
+        .and_then(OutboundConfig::node_kind)
         .ok_or_else(|| invalid(&format!("{path}.type"), "unknown outbound type"))?;
     if clash && (group != ty.is_group() || matches!(ty, Direct | Reject)) {
         return Err(invalid(
@@ -74,34 +87,109 @@ fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<Outb
             "missing or invalid name",
         ));
     }
+    if ty == Naive {
+        rename(&mut map, "server_port", "port", path)?;
+        for key in [
+            "extra_headers",
+            "udp_over_tcp",
+            "udp_over_tcp_version",
+            "certificate_public_key_sha256",
+        ] {
+            rename(&mut map, key, &key.replace('_', "-"), path)?;
+        }
+        if map.get("tls").is_some_and(Value::is_object) {
+            let location = format!("{path}.tls");
+            let mut tls = object(map.remove("tls").unwrap(), &location)?;
+            if tls.remove("enabled") != Some(Value::Bool(true))
+                || tls
+                    .remove("insecure")
+                    .is_some_and(|v| v.as_bool() != Some(false))
+            {
+                return Err(invalid(&location, "NaiveProxy requires verified TLS"));
+            }
+            for (key, value) in tls {
+                let field = match key.as_str() {
+                    "server_name" => "server-name",
+                    "certificate_public_key_sha256" => "certificate-public-key-sha256",
+                    "alpn" => "alpn",
+                    _ => return Err(unknown(&location, &key)),
+                };
+                if map.insert(field.into(), value).is_some() {
+                    return Err(invalid(&location, "conflicting NaiveProxy TLS options"));
+                }
+            }
+            map.insert("tls".into(), Value::Bool(true));
+        }
+    }
     if let Some(port) = map.get("port")
         && !port.is_null()
-        && !port.as_u64().is_some_and(|p| (1..=65535).contains(&p))
+        && !matches!(exact_u64(port), Some(1..=65535))
     {
         return Err(invalid(&format!("{path}.port"), "expected port 1..65535"));
+    }
+    if ty == Sudoku {
+        rename(&mut map, "httpmask", "http-mask", path)?;
+        for key in [
+            "custom_table",
+            "custom_tables",
+            "enable_pure_downlink",
+            "packed_uplink",
+            "padding_min",
+            "padding_max",
+            "http_mask",
+        ] {
+            rename(&mut map, key, &key.replace('_', "-"), path)?;
+        }
     }
     if matches!(ty, Vless | Vmess | Trojan) {
         for (alias, key) in [
             ("xhttpSettings", "xhttp-opts"),
             ("grpcSettings", "grpc-opts"),
             ("wsSettings", "ws-opts"),
+            ("httpupgradeSettings", "httpupgrade-opts"),
+            ("httpUpgradeSettings", "httpupgrade-opts"),
         ] {
             rename(&mut map, alias, key, path)?;
         }
     }
     if clash && matches!(ty, Vless | Vmess | Trojan) {
         rename(&mut map, "client-fingerprint", "fingerprint", path)?;
+        if ty == Vless {
+            rename(&mut map, "packetEncoding", "packet-encoding", path)?;
+            rename(&mut map, "serverName", "sni", path)?;
+            reality_aliases(&mut map, path)?;
+            for field in ["flow", "security", "packet-encoding", "fingerprint"] {
+                if let Some(Value::String(value)) = map.get_mut(field) {
+                    value.make_ascii_lowercase();
+                }
+            }
+        }
         if let Some(value) = map.remove("reality-opts") {
             let location = format!("{path}.reality-opts");
-            let settings = object(value, &location)?;
-            if map.contains_key("security") || !settings.contains_key("public-key") {
+            let mut settings = object(value, &location)?;
+            if ty == Vless {
+                reality_aliases(&mut settings, &location)?;
+            }
+            if map.get("security").is_some_and(|v| {
+                !v.as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("reality"))
+            }) || !settings.contains_key("public-key")
+            {
                 return Err(invalid(
                     &location,
                     "conflicting security or missing public key",
                 ));
             }
             for (key, value) in settings {
-                if !matches!(key.as_str(), "public-key" | "short-id") {
+                // Mihomo's optional TLS group capability is distinct from a
+                // required certificate verifier. Corduit offers X25519 only.
+                if key == "support-x25519mlkem768" {
+                    if !value.is_bool() {
+                        return Err(invalid(&format!("{location}.{key}"), "expected a boolean"));
+                    }
+                    continue;
+                }
+                if !matches!(key.as_str(), "public-key" | "short-id" | "spider-x") {
                     return Err(unknown(&location, &key));
                 }
                 if map.insert(key, value).is_some() {
@@ -116,6 +204,20 @@ fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<Outb
         return Err(invalid(&format!("{path}.name"), "reserved builtin name"));
     }
     Ok(node)
+}
+
+fn reality_aliases(map: &mut Map, path: &str) -> Result<()> {
+    for (alias, key) in [
+        ("publicKey", "public-key"),
+        ("public_key", "public-key"),
+        ("shortId", "short-id"),
+        ("short_id", "short-id"),
+        ("spiderX", "spider-x"),
+        ("spider_x", "spider-x"),
+    ] {
+        rename(map, alias, key, path)?;
+    }
+    Ok(())
 }
 
 fn check_endpoint(node: &OutboundConfig, p: &str) -> Result<()> {
@@ -152,7 +254,10 @@ pub(super) fn inline_pem(value: &Value) -> bool {
 /// key material, unlike IKEv2's `private-key` path alias.
 pub(super) fn check_portable(node: &OutboundConfig) -> std::result::Result<(), &'static str> {
     let kind = node.outbound_type;
-    if !matches!(kind, Ikev2 | Sstp | OpenVpn | Tailscale) {
+    if !matches!(
+        kind,
+        Ikev2 | Sstp | AnyConnect | GlobalProtect | OpenVpn | Tailscale
+    ) {
         return Ok(());
     }
     for (field, value) in &node.options {
@@ -217,7 +322,7 @@ pub(in crate::engine) fn provider_candidates(input: &str) -> Result<Vec<Outbound
         .enumerate()
         .map(|(i, value)| {
             let path = format!("proxies[{i}]");
-            let map = object(value, &path)?;
+            let map = proxy_map(value, &path)?;
             let clash = map.contains_key("name");
             let node = parse_node(map, &path, clash, false)?;
             if node.outbound_type.is_group()
@@ -378,8 +483,8 @@ fn group(node: &OutboundConfig, path: &str) -> Result<()> {
                                 .all(|u| u.as_str().is_some_and(|s| providers::url(s, false)))
                     })
             }
-            "tolerance" => v.as_u64().is_some(),
-            "timeout" | "interval" => v.as_u64().is_some_and(|n| n > 0),
+            "tolerance" => exact_u64(v).is_some(),
+            "timeout" | "interval" => exact_u64(v).is_some_and(|n| n > 0),
             _ => return Err(unknown(path, key)),
         };
         if !valid {
@@ -395,7 +500,7 @@ fn group(node: &OutboundConfig, path: &str) -> Result<()> {
         let timeout = node
             .options
             .get("timeout")
-            .and_then(Value::as_u64)
+            .and_then(exact_u64)
             .map(std::time::Duration::from_millis)
             .unwrap_or(group_options::DEFAULT_TEST_TIMEOUT);
         group_options::probe_targets(node, url, timeout)

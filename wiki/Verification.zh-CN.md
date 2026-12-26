@@ -36,7 +36,34 @@ cargo test --locked --all-features --lib inbound::mitm::policy::tests
 
 动态 DNS 测试在同一条 TCP 连接和 UDP 上切换上游，检查刷新失败后是否保留原索引，以及规则变化前后尚未完成的查询是否隔离。订阅下载使用待启用配置的域名提供器。TLS 路由测试核对请求方法、源地址、改写后的 URL 与 User-Agent，并检查实际命中次数。
 
+在已授权的 ARM64 Android 设备上执行 `python scripts/check_android_runtime.py --ndk <NDK目录> --serial <设备序列号>`。[脚本](../scripts/check_android_runtime.py)只在临时目录运行回环测试并清理文件。PLK110 上通过 45 项串行测试，另用新进程验证首次启用持久化前发生切网时会丢弃来源不明的快照。测试未安装 APK，也未切换手机的 Wi-Fi 或蜂窝网络。
+
+- 连续模拟 2,050 次 Fake-IP 出站不可达。SOCKS5 已提前确认连接，客户端不发 FIN。每次复位后连接表都应为空，同一四元组可立即重试。另一项测试强制复用单地址池，核对旧 UDP 关联不会向重新分配后的地址转发数据。
+- 让两个回环 DNS 依次回答同一域名，再撤销物理 DNS。引擎和已有监听器应停止使用旧应答，分域查询不得进入默认组。测试还覆盖本地别名的 AAAA、否定应答和上游 CNAME 回环。复测可执行 `cargo test --locked --all-features --lib -- --include-ignored network_change_ imported_dns_qx_alias_ --test-threads=1`。
+
+验证 age 密钥时，在 `tests/age_peer` 运行 `go build -o ../../target/age-peer .`，将 `CORDUIT_AGE_PEER` 设为可执行文件的绝对路径。在仓库根目录执行 `cargo test --locked --all-features --lib age_keys_with_go_peer -- --ignored`。Corduit 为 X25519、MLKEM768-X25519 和 OpenSSH Ed25519 各生成 16 对一次性密钥。[Go 对端](../tests/age_peer/main.go)使用 `filippo.io/age` 1.4.0 读取这 48 对密钥并逐一加密、解密和核对明文。文件加解密由 Go 对端完成，测试范围限于密钥互通。
+
 TLS 测试创建两套独立 CA。代理用上游 CA 校验源站证书，客户端用检查 CA 校验代理签发的证书。WASM 模块改写请求路径和用户代理，保留原查询串，删除响应中的服务器名称并设置 `Cache-Control`。测试还核对无效决策和执行槽位耗尽时的 HTTP 502 响应，并验证 HEAD 响应不包含消息体。
+
+运行 `cargo test --locked --all-features --lib tun_mitm_` 可复测 [TUN 桥](../src/engine/inbound/mitm/tun_tests.rs)。两套独立的信任根用于区分解密检查和源站 TLS 透传。测试核对两个监听器的白名单、SNI、ALPN、原始目标 IP、来源端口、DSCP 和已建立连接上的权限撤销。回环测试经过进程内 TUN 登记路径，无需系统隧道设备。
+
+执行 `go build -o target/inspection-h2 tests/fixtures/inspection-h2/main.go` 构建 [Go 客户端和源站](../tests/fixtures/inspection-h2/main.go)。将 `CORDUIT_INSPECTION_H2_PEER` 设为程序的绝对路径，再运行 `cargo test --locked --all-features --test inspection_h2 -- --ignored --nocapture`。客户端在同一个已认证的 CONNECT 隧道中保留一个未完成的请求，待其他流完成 POST 改写、本地响应和撤销后的拒绝检查后才放行，随后核对延迟响应仍按原策略处理。HTTP/2 与 HTTP/1.1 两种 TLS 源站都执行该流程。HTTP/2 源站还验证单流取消以及带状态尾部字段的 320 KiB gRPC 载荷。
+
+两种源站均验证 Brotli 请求和响应改写、失效编码头清理、默认的 `identity` 和显式指定的 `gzip, deflate, br`。截断的 Brotli 请求返回 HTTP 400。独立策略测试覆盖 HEAD、Range、原请求缺少编码头、可选脚本超限，以及 URL 改写后进入或离开正文检查范围。
+
+Go 客户端核对两种源站的 HEAD 表示长度为 4,000,000,000 字节，本地响应为 2 字节。HEAD、204、205 和 304 均不发送正文。测试源站的 204 和 304 省略长度，205 的长度为零。[缓冲区测试](../src/engine/inbound/http/h2/tests.rs)让另一条流占满连接预算，核对这些响应无需预留 DATA 空间。HTTP/1.1 独立用例还验证了 304 显式声明的表示长度能保留。
+
+Go 在上传和响应两个方向分别计算空正文及 320 KiB 正文的 SHA-256、SHA-512。两种源站均核对上传尾部摘要。上传摘要错误或与请求正文改写冲突时返回 400，源站不会收到请求。尾部字段重复、超长、包含其他字段或凭据，以及请求头与尾部重复声明摘要，均触发该流的 `PROTOCOL_ERROR`。Go 客户端收到这种重置后会停用该连接，因此异常用例使用独立连接池。源站摘要错误或重复时返回 502。Brotli 正文改写后移除原摘要，原样转发的 gRPC 载荷同时保留摘要和状态尾部字段。
+
+执行 `go -C tests/fixtures/dns build -mod=readonly -o ../../../target/dns-peer .` 构建 [Go DNS 对端](../tests/fixtures/dns/main.go)，将 `CORDUIT_DNS_PEER` 设为程序的绝对路径，再运行 `cargo test --locked --all-features --lib -- --include-ignored --test-threads=1 with_go_resolvers proxy_dns_ explicit_doh_groups_`。三条 `[Host]` 策略经 RustBinary 导出和重载后，分别通过 TCP、DoQ 和 DoH3 发送不同域名的查询。对端检查分帧、TLS 服务器名称和 HTTP/3 自定义路径。默认 UDP 解析器不得收到查询。
+
+[SOCKS5 对端](../tests/fixtures/dns/proxy.go)验证嵌套策略组下的 TCP DNS、DoT 和 DoH，覆盖节点引导、证书和名称拒绝、重定向、错误 DNS ID、截断帧、重试及重载。`Age: 13` 与 `max-age=30` 对应剩余 TTL 17 秒，`no-store` 对应零秒。[缓存测试](../src/dns/proxied/tests.rs)另测淘汰、迟到应答、工作线程异常、超时后保留许可及网络切换取消。网络切换会改变进程级网络代际，须串行执行。
+
+DoH 竞速测试为 8450 和 8451 端口的每对请求创建独立同步通道。两条请求均到达后，8451 才返回错误 DNS ID。Corduit 关闭该连接后，8450 才返回 `192.0.2.23`。该顺序可验证并发派发、应答校验和重载后的查询恢复，避免依赖两条链路的时延差。
+
+[UDP ASSOCIATE 对端](../tests/fixtures/dns/udp.go)在 SOCKS5 关联内终止 QUIC，逐包检查来源和目标。DoQ 测试覆盖缺少 FIN、额外字节、截断及错误事务编号。DoH3 测试核对 POST 请求的主机和路径、分段 DATA 帧、媒体类型、重定向拒绝及缓存期限。独立实例测试切换出站模式，确认被拒绝的路由无法复用已有应答。并发查询测试验证首个有效响应能取消另一条阻塞的查询。
+
+`imported_host_ordered_patterns_and_system_snapshot_route_engine_and_client_queries` 验证上游顺序、宿主提供的 DNS 快照，以及 TCP 查询使用新事务编号命中 UDP 查询的缓存。[代理目标测试](../tests/profile_edits/proxy_hosts.rs)核对最终地址、中间跳及 UoT 控制域名。两版 UoT 的双跳 Relay 分别合计单次与持续交换的载荷，均为上传 9 字节、下载 6 字节。
 
 普通 SOCKS5 CONNECT 等待上游握手完成。测试覆盖回复码 0 至 8，未知值按一般失败处理。按 IP 嗅探域名需要客户端首包时，代理可能提前确认 CONNECT。UDP 测试保持控制连接，两次发送并逐次检查多条回复。其他协议请按当前构建的 `Config::endpoint_capabilities()` 核对回包方式，策略组的能力取决于实际选中成员。
 
@@ -48,7 +75,7 @@ Fake-IP 回归测试涵盖提供器引用校验、GeoSite 匹配与规则集热�
 
 ## 规则集与 WebAssembly
 
-先[编译策略模块](Profile-Workflows.zh-CN.md#构建本地策略)，再运行 `profile_policy`。测试会在独立目录编译启用极简分组、UDP 443 规则和节点 DNS 合并的策略。默认策略声明 44 份 MRS 文件，启用 UDP 规则后增加 `geosite/cn.mrs`。设置 `CORDUIT_POLICY_MRS_DIR` 指向快照根目录，可核对每份文件与声明的域名或地址类型。上游分支内容可能变化，复测时应保留版本或文件摘要。
+先[编译策略模块](Profile-Workflows.zh-CN.md#构建本地策略)，再运行 `profile_policy`。测试会在独立目录编译启用极简分组、`PROTOCOL,QUIC` 和节点 DNS 合并的策略。默认策略声明 44 份 MRS 文件，启用 QUIC 规则后增加 `geosite/cn.mrs`。设置 `CORDUIT_POLICY_MRS_DIR` 指向快照根目录，可核对每份文件与声明的域名或地址类型。上游分支内容可能变化，复测时应保留版本或文件摘要。
 
 将 `CORDUIT_SING_BOX` 指向已校验且包含 WireGuard 和 gVisor 的 sing-box 1.14.11 可执行文件。[SRS 互通测试](../tests/srs_interop.rs)用 sing-box 编译规则，逐项比对精确域名、后缀、地址段和逻辑条件，随后检查遇到不支持的更新时能否保留上一份有效规则。
 
@@ -58,7 +85,11 @@ Fake-IP 回归测试涵盖提供器引用校验、GeoSite 匹配与规则集热�
 python3 scripts/check_sing_box.py
 ```
 
-验收脚本按名称核对三个测试程序中的 22 项测试。Linux 和 Windows CI 均先校验发行包再启动对端。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。Vision 还会在隧道内建立 TLS 1.3 连接，逐字节核验三轮 12,000 字节的往返传输。其他测试交换 VLESS 客户端与服务端的角色，并覆盖 TUIC v5 和两个版本的 Hysteria。[验收脚本](../scripts/check_sing_box.py)
+[验收脚本](../scripts/check_sing_box.py)按名称核对三个测试程序中的 32 项测试。Linux 和 Windows CI 均先校验发行包再启动对端。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。其他用例覆盖 Snell v6 双向互通、TUIC v5 和两个版本的 Hysteria。
+
+[VLESS 测试](../src/engine/outbound/vless/interop.rs)使用独立的本地 TLS 1.3 服务作为 REALITY 握手目标，覆盖 TCP、Vision、gRPC、HTTP/2、WebSocket 和 HTTPUpgrade 搭配 XUDP。TCP 和 Vision 还会分别验证错误公钥及错误 short ID 被拒绝。Vision 在隧道内建立 TLS 连接，逐字节核验三轮 12,000 字节的往返传输。其余用例覆盖显式关闭 TLS 的 VLESS 以及 VMess、Trojan 共用的 HTTP/2 传输。
+
+[Warp2Clash 测试](../src/engine/outbound/ip_stack/wireguard_tests/warp.rs)使用 sing-box 用户态 WireGuard 对端，由本地适配器处理三个保留字节。用例验证双栈 TCP 和 UDP、CNAME 解析、截断后 TCP 重试、DNS 事务不匹配、备用服务器切换、NXDOMAIN 和取消查询。测试不访问 Cloudflare。
 
 SOCKS5 测试双向验证 UoT v1/v2。`authenticated_socks5_uot_versions` 连接带认证的 sing-box 服务端，核对 IPv4、IPv6、远端 DNS、多次回复及客户端隔离。`socks5_ingress_uot_with_sing_box` 由 sing-box 接入 Corduit 的 SOCKS5 和混合监听。只有同时匹配入站标签、认证用户和回环目标的 UDP 请求才能到达目标端。测试核对 IPv4、IPv6 应答、映射稳定性和双客户端隔离。省略 `udp-over-tcp` 时使用标准 UDP ASSOCIATE。[测试源码](../tests/transport_interop.rs)
 
@@ -77,6 +108,8 @@ AmneziaWG 对端使用官方 Go 实现 `v3.1.20261221`。执行 `go -C tests/fix
 `snell-core` 提供 v6 记录整形，`shadowtls-core` 提供 v2 记录头和握手 HMAC，`wireguard-core` 包含 AmneziaWG 数据报封装。三个特性已用 Rust 1.95.0 在禁用默认特性的 `thumbv6m-none-eabi` 构建中一起检查。
 
 [Hysteria2 测试](../src/engine/outbound/quic_interop.rs)在 UDP 请求等待应答期间改变进程级网络代次，检查旧映射的迟到回复是否被丢弃，以及下一次提交能否收到新回复。请串行运行互通测试。该用例模拟宿主发出网络变化通知，未切换物理网卡。
+
+执行 `go -C tests/fixtures/cstp build -mod=readonly -o ../../../target/ssl-vpn-peer .` 构建 [CSTP](../tests/fixtures/cstp/main.go) 和 [GPST](../tests/fixtures/cstp/gpst.go) 对端。将 `CORDUIT_CSTP_PEER` 指向程序的绝对路径，运行 `cargo test --locked --no-default-features --features ip-tunnel --lib -- --include-ignored --test-threads=1 ssl_vpn:: cstp:: gpst::`。[测试](../src/engine/outbound/ssl_vpn/tests.rs)使用 Go TLS 1.2、1.3 和独立的 gVisor 网络，覆盖双栈 TCP 传输 65,537 字节及半关闭、零长度至协商上限的 UDP 一发两回、分流路由、含排除地址的 DNS 应答、存活探测及网关关闭。GPST 另核对表单编码、定长及分块 XML、分段到达的 `START_TUNNEL`。使用临时证书和本地会话值，尚未验证 Cisco 或 Palo Alto 生产网关。
 
 执行 `cargo test --locked --all-features --lib sstp`，验证 PPP 状态机与本地 TLS 对端。用例覆盖取消、端点重试、认证拒绝、IPCP 和 IPv6CP 接口标识冲突与确认。双栈用例核对 SSTP 绑定顺序、合并到达的回显请求、IPv4 UDP、两种源地址范围的 IPv6 UDP，以及 IPv6 TCP 收发。[测试](../src/engine/outbound/sstp.rs)
 
@@ -113,7 +146,102 @@ Windows CI 校验发行文件摘要，在回环上分别运行 [TUIC v4](https:/
 
 Windows 上，TCP 刚选中的端口可能已被通配地址上的 UDP 套接字独占。`exclusive_udp_wildcard_only_retries_ephemeral_pairs` 使用 `SO_EXCLUSIVEADDRUSE` 复现 Winsock 错误 10013。Shadowsocks 监听器请求端口零时会释放 TCP 并重新选址，总共最多尝试 16 次。指定固定端口时立即返回原始错误。
 
-DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映射的迟到报文不会进入新关联。Xray 独立互通覆盖 [28 组传输](Performance.md#vlessvmess-和-trojan-互通验证)。
+DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映射的迟到报文不会进入新关联。[此前的 Xray 记录](Performance.md#vlessvmess-和-trojan-互通验证)覆盖 28 组传输。当前[互通测试](../src/engine/outbound/vless/interop.rs)为 VLESS、VMess、VMess XUDP 和 Trojan 各增加一组 HTTPUpgrade。将已校验的 Xray 程序、临时 localhost 证书 `cert.pem` 和 `key.pem` 放在 `CORDUIT_XRAY_DIR` 指向的目录，执行 `cargo test --locked --all-features --lib xray_loopback -- --ignored --test-threads=1` 可运行全部 32 组。
+
+`reference_server_stream_udp` 验证 HTTP CONNECT、SOCKS4a、NaiveProxy 和 Shadowsocks 上的 UoT v1/v2，以及 Trojan 自有分帧。[NaiveProxy 测试](../src/engine/outbound/naive.rs)核对 HTTP/2 和 HTTP/3 的不可信证书拒绝、HTTP 407 和 SOCKS4a 第二跳。两种隧道在空闲读取超时 50 ms 后均可继续双向收发。连续两次关闭写端成功，随后写入被拒绝，客户端仍可收到对端的最后一段数据。HTTP/3 另测取消阻塞读取。`reference_server_naive_h3_uot` 验证两版 UoT 在 QUIC 上的传输。
+
+`public_key_pins_match_der_spki_for_ec_and_rsa` 对照 Node.js 独立计算的 EC 与 RSA 叶子公钥摘要。`naive_public_key_pins_survive_profile_and_subscription_import` 覆盖 RustBinary、订阅字段、别名冲突、非法 Base64 及 8 个摘要的上限。设置 `CORDUIT_SING_BOX` 后运行 `cargo test --locked --all-features --lib reference_server_naive_ -- --ignored --test-threads=1`，核对两种传输的公钥不匹配、密钥轮换和并发隧道。独立 TLS 对端验证证书不受信、主机名错误或公钥不匹配时均收不到 HTTP 请求。
+
+执行 `go -C tests/fixtures/naive-h3 build -mod=readonly -o ../../../target/naive-h3-peer .` 构建 [quic-go 对端](../tests/fixtures/naive-h3/main.go)，将 `CORDUIT_NAIVE_H3_PEER` 指向其绝对路径，再运行 `cargo test --locked --all-features --lib -- --ignored --test-threads=1 naive_h3_pending_connect naive_h3_fixed_output`。对端核对 CONNECT 目标、认证和填充头，在取消和超时用例中发送 103 后保持等待。对端不会连接请求中的目标。
+
+同一对端还会拒绝带有错误公钥用例专用标记的 CONNECT。该用例要求客户端报告公钥不匹配，对端未收到对应请求。公钥错误、主动取消和超时三种情况均核对取消回调已释放。
+
+分帧用例核对双向各八条记录及随后的裸数据切换。客户端轮换使用 1、2、17、3 和 257 字节的接收缓冲区，覆盖跨帧记录头、空记录、255 字节填充及 65,535 字节载荷。记录头、载荷或填充中途收到 FIN 时均须报告 `InvalidData`。
+
+设置 `CORDUIT_SING_BOX` 后执行 `python scripts/measure_naive.py --loopback`。[脚本](../scripts/measure_naive.py)构建临时 release 副本并打印源码摘要。四次测量使用同一份 Windows x64 可执行文件，编译器为 Rust 1.100.1，源码摘要为 `2589666360e8ffbc9cb507ca80c86e38c1905ce4d3baf450233ae49bdd40ef2f`。首轮测量期间另有构建任务运行。
+
+[HTTP/2 内存接收测试](../benches/relay/naive_receive.rs)每组预热一次，测量九轮取中位数。前六组各交付 8 MiB。`padded-fin` 交付 1,024 字节，含 255 字节 Naive 填充及 HTTP/2 外层填充，输入每次最多 1,200 字节，应用每次读取一个字节。分配统计包含接收区扩容和流控，排除隧道创建、目标缓冲区、TLS 和套接字。七组的应用数据待取队列容量均为零。
+
+| 输入 | 分配次数 | 申请字节数 | 首轮（µs） | 三次复测（µs） |
+| --- | ---: | ---: | ---: | ---: |
+| `tiny` | 2 | 4,122 | 58,577 | 37,280 / 43,581 / 36,325 |
+| `coalesced` | 3 | 36,899 | 3,026 | 2,988 / 2,752 / 2,667 |
+| `full` | 3 | 36,899 | 1,211 | 920 / 1,229 / 1,180 |
+| `fragmented` | 3 | 36,899 | 1,563 | 972 / 1,530 / 1,063 |
+| `short` | 3 | 36,899 | 2,077 | 1,397 / 2,213 / 1,524 |
+| `padded` | 3 | 36,899 | 2,091 | 1,315 / 1,894 / 2,677 |
+| `padded-fin` | 1 | 4,096 | 14 | 7 / 8 / 8 |
+
+在已建立的 sing-box 1.14.11 回环隧道上，每次预热 16 次后测量 128 次 64 字节往返。下载预热一次后测量五轮，每轮 8 MiB，逐字节校验。各轮之间的下载速率波动较大。未计入建链耗时，未测量功耗或其他客户端的性能。
+
+| 轮次 | HTTP/2 p50/p95（µs） | HTTP/2 中位速率（MiB/s） | HTTP/3 p50/p95（µs） | HTTP/3 中位速率（MiB/s） |
+| --- | ---: | ---: | ---: | ---: |
+| 首轮 | 114/175 | 97.0 | 171/249 | 41.1 |
+| 复测 1 | 76/97 | 282.2 | 108/155 | 55.6 |
+| 复测 2 | 80/106 | 161.4 | 120/152 | 51.7 |
+| 复测 3 | 86/129 | 178.5 | 118/163 | 52.5 |
+
+[ShadowTLS 测试](../src/engine/outbound/shadowtls/interop.rs)为 v1、v2 和 v3 配置内层 Shadowsocks AES-128-GCM。每个版本分别验证默认证书策略、错误内层密码、TCP 回环、HTTP 探测，以及每个地址族和 UoT 版本的两条独立 UDP 关联。
+
+### 模块导入与 HTTP 动作
+
+执行 `cargo test --locked --all-features --test profile_edits` 验证离线导入。复测 Surge 两个索引与六份公开模块时，将 `CORDUIT_SURGE_SNAPSHOT` 指向本地 JSON 文件，每项为 `[路径, 200, 正文]`，具体路径见[测试](../tests/profile_edits.rs)。执行 `cargo test --locked --all-features --lib --test profile_edits -- host_supplied_surge --ignored --nocapture`。一项测试调用本地 C ABI，另一项安装静态规则，核对响应、路径与头字段，测试期间不访问目标站点。清单中的脚本标识仅用于匹配宿主实现。
+
+将 `CORDUIT_CLASH_PAGE` 指向保存的 ClashModule 页面可运行 `full_static_catalog`。固定快照按 URL 去重后有 508 个模块、304 项重写和 17 项规则资源，在线目录会随站点更新而变化。
+
+构建[响应过滤器](Profile-Workflows.zh-CN.md#响应过滤器)后，执行 `cargo test --locked --all-features --lib compiled_response_guest_ -- --ignored --nocapture`，对比两种文本接口，分别验证 1 MiB 正文上限和 1,000 万 fuel 的执行预算。`cargo test --locked --all-features --test http_inspection response_guest_binding_ -- --ignored` 验证本地绑定授权。
+
+通过 `CORDUIT_SURGE_SNAPSHOT` 提供高德、小红书、闲鱼 v8 和小蚕 v13 的 Surge 归档。执行 `python scripts/prepare_loon_corpus.py target/loon --fetch` 获取五份 Loon 插件及闲鱼 v9、小蚕 v14 两份 Surge 声明。[校验脚本](../scripts/prepare_loon_corpus.py)固定提交和 SHA-256 摘要，去掉 `--fetch` 可离线核验。将 `CORDUIT_LOON_DIR` 指向 `target/loon` 的绝对路径，运行 `cargo test --locked --all-features --lib -- --ignored --test-threads=1 archived_loon_ archived_surge_modules_run_compiled_http_guests archived_xianyu_ archived_xiaocan_`。测试按归档声明安装规则并处理本地请求和响应，不使用真实账户或执行远程脚本。
+
+将 `CORDUIT_CLASH_CORPUS` 指向固定版本的目录正文文件，执行 `cargo test --locked --all-features --lib host_supplied_clash_reader_news_and_ad_modules_run_compiled_responses -- --ignored`。测试重建 `sg-212`、`sg-230`、`sg-400`、`sg-438` 四份清单，安装编译后的 WASM，核对 URL 匹配、403 原文保留及微信读书的同步时间戳。行为对照使用的 Git blob 分别为 `5cf932685a5a73fe2df0ef96f4aa67c9ff1ce288`（广告联盟）、`30dd48682172a28f665b27aa093e8383d3eb6d1c`（微信读书）、`9b7c03e1cf08401da24f7eed33699e68a46d30d3`（腾讯新闻）、`e5c2707ba66005405c0c55611360ab02b64b7879`（起点）。
+
+执行 `cargo test --locked --all-features --lib --test http_inspection -- --include-ignored --test-threads=1 host_supplied_clash_tieba_ host_supplied_clash_qx_ host_supplied_clash_amdc_ qx_amdc_ qx_binary_opt_in_ binary_response_abi_`。`sg-437` 与 `qx-284` 回放覆盖 Protobuf 未知字段保留、异常长度、重复参数和查询改写。QX 用例另测 Bing（`qx-269`）、菜鸟（`qx-271`）和 `qx-266`、`qx-271`、`qx-275`、`qx-283` 共用的 AMDC 声明。回环 HTTP 源站验证二进制替换及错误和分段响应的校验字段保留。测试使用本地响应样本，不访问真实账户。
+
+执行 `python scripts/verify_response_sources.py target/references --fetch` 获取 36 份[固定版本的参考源码](../scripts/verify_response_sources.py)，去掉 `--fetch` 即可离线校验 Git blob 标识和 SHA-256 摘要。校验程序按参考源码中每个字符首次出现的位置核对[哔哩哔哩字幕字表](../scripts/response-filter/src/qx/subtitle-pairs.txt)，可通过 `--write-subtitle-pairs` 重新生成。清单还包含两个微信脚本、高德和酷安的历史版本及小红书脚本改名前的最后一个版本。运行时仅加载宿主提供的 WASM。
+
+执行 `cargo test --locked --manifest-path scripts/response-filter/Cargo.toml` 验证微信小程序（`qx-267`）、彩云天气（`qx-270`）、车来了（`qx-272`）、Keep（`qx-276`）、Reddit（`qx-281`）、什么值得买（`qx-282`）及喜马拉雅（`qx-288`）的两种文本接口。用例覆盖 Unicode 转义、重复键、末尾错误、数字精度、数组位置、对象枚举顺序、改写过程中的临时扩展和 1 MiB 边界。上述 `host_supplied_clash_qx_` 用例通过归档声明调用编译后的 WASM。
+
+准备好固定版本的页面及正文后，执行 `python -X utf8 scripts/check_response_replays.py target`。[报告程序](../scripts/check_response_replays.py)检查归档摘要，构建 WASM，核对测试全名，并将每次实际动作与严格导入清单关联。本地回放覆盖 454 个 HTTP 脚本标识中的 32 个、555 个文档与标识组合中的 36 个、439 份含 HTTP 脚本文档中的 24 份。其中 34 个组合改写正文，2 个组合返回经授权的 302（`qx-0` 和 `qx-294`）。每份文档只要有一项操作成功就计入一次。`qx-0` 的 10 个标识中有 9 个计入。独立的 12306 请求规则和 `qx-286` 的两个固定搜索模板均未计入。执行 `python scripts/test_response_replays.py` 检查程序对结果缺失、重复、动作类型或归属错误的拒绝行为。
+
+响应过滤器 release 产物为 1,176,407 字节，SHA-256 为 `2ac7550a399299d067a4b5d83d652dbec867cb49aa8156ffa02948435c0611d3`。使用 `--no-default-features` 构建后为 865,951 字节，SHA-256 为 `d970c7ab3896e662d8050f1c5ad72006eb8daaa01a38fcfc8d32431e0ba9d309`。将 `CORDUIT_RESPONSE_NO_HTML` 指向第二份 WASM，执行 `cargo test --locked --all-features --lib response_filter_without_html_preserves_html_pages -- --ignored` 验证豆瓣和两个微信脚本保留原文。另有 `wasm_aliases` 测试验证 `qx-0` 的 10 个标识共用一份程序。小红书混合样本在两种接口下均返回相同的 40 条记录。fuel 反映解释器执行量，线性内存不含宿主分配及网络开销。
+
+| 输入 | 接口 | fuel | 线性内存（字节） |
+| --- | --- | ---: | ---: |
+| 80 条混合记录 | JSON | 2,277,003 | 1,376,256 |
+| 80 条混合记录 | `transform_http_text_v1` | 790,116 | 1,310,720 |
+| 1 MiB 长字段 | 文本 | 9,012,036 | 2,359,296 |
+| 60,000 条相同记录，960,012 字节 | 文本 | 2,358,137 | 2,228,224 |
+| 30,000 对重复记录，720,012 字节 | 文本 | 3,903,709 | 2,293,760 |
+| 30,000 对不同数字 ID 的记录，937,792 字节 | 文本 | 5,641,450 | 2,883,584 |
+| 30,000 条字符串数字 ID 和排名，817,808 字节 | 文本 | 3,320,127 | 2,097,152 |
+| 30,000 条固定前缀 ID，847,808 字节 | 文本 | 3,321,545 | 2,097,152 |
+| 30,000 条固定后缀 ID，847,808 字节 | 文本 | 3,321,500 | 2,097,152 |
+| 优量汇，1,048,571 字节扩展到 1 MiB | 文本 | 9,019,462 | 2,359,296 |
+| 贴吧 Protobuf，含不透明字段的 1 MiB 正文 | 二进制 | 113,520 | 2,359,296 |
+| 彩云天气信息流，1 MiB | 文本 | 9,022,643 | 2,359,296 |
+| 微信小程序，含连续中文的 1,048,568 字节正文 | 文本 | 2,951,714 | 2,359,296 |
+
+1 MiB 嵌套搜索页和关注页分别消耗 9,018,233 和 9,018,754 fuel。ID 用例逐字节核对完整输出，覆盖十进制位数变化。另一个交替使用两种 ID 后缀的 847,808 字节样本和 1 MiB 高密度 Protobuf 样本均耗尽 1,000 万 fuel，每次超限后的独立调用均成功。优量汇输入为 1,048,572 字节时，替换结果会超出上限，因此保留原文。
+
+五份固定版本的仓库归档提供了 829 个地址中的 827 份正文，另外两项 `hongguo-lite` 资源未能取得。以 `MATCH,DIRECT` 为基础配置，未指定动作的列表使用 `DIRECT`，不覆盖模块参数，共 797 份通过严格导入、30 份失败。通过项包括 484 个模块、299 项重写、14 项规则，其中 455 份声明了脚本或外部文件，342 份没有这两类依赖。共导入 102,130 条路由，编译 7,577 项 HTTP 动作。任务清单包含 16 个通用脚本、9 个定时任务、1 个事件和 15 个面板。统计范围为导入及清单重建，不能据此推断 JavaScript 兼容性或线上服务行为。
+
+`qx-168` 保留 3 项动作和 2 个脚本标识。固定输出的 WASM 用于核对 `apiios_dq.xiangha.com` 与 `apiios.xiangha.com` 的脚本分派。仅出现在 URL 规则中的 `appweb_dq.xiangha.com` 不获得授权。Go 客户端按 CONNECT 目标 `api_dq.example.test` 独立校验证书。SNI 缺失或不匹配时收不到 HTTP 响应，匹配时可取得 HTTP/1.1 本地响应并完成 HTTP/2 改写。移除绑定后，新流和新 CONNECT 请求都被拒绝。`qx_legacy_name_requires_both_listener_and_https_binding_after_reload` 另行核对重载后的监听器授权。
+
+[响应测试](../src/engine/inbound/mitm/policy/response_tests.rs)逐字节核对 `sg-365` 和 `sg-366` 的 Map Local 文本，包括第 40 行不完整的 JSON，并分别验证五条 JSON 改写。`sg-501` 和 `sg-503` 覆盖 DualSubs 主机选择与 TCP 授权范围。`sg-159`、`sg-160` 和 `sg-496` 覆盖哔哩哔哩二进制响应分派。测试使用固定输出的 WASM 验证脚本选择和正文替换，未运行第三方字幕翻译或二进制过滤代码。
+
+`sg-321` 至 `sg-324` 的第 27 行都是空 jq 程序，原文均未通过严格导入。显式启用 `skip_empty_jq` 后，报告会列出该行，每份保留 6 条路由和 25 项 HTTP 动作。独立用例重建清单，并对每份模块验证五条响应路径，涵盖递归删除、嵌套菜单筛选及保留的评论过滤规则。
+
+以下用例使用[显式导入选项](Profile-Workflows.zh-CN.md)，单独统计。`sg-500` 只需提供 `system_dns`，C ABI 用例核对 29 条静态映射、196 条解析策略、11 组上游和 32 处快照引用，无跳过项。阿里 DoQ 的四个引导地址来自同一模块的静态映射。`sg-103` 传入 `arguments: {ability: ""}` 后保留两项 HTTP 声明与一个定时任务。`qx-291` 修订第 29 行后，使用已审查的 WASM 替代程序回放六项 HTTP 动作。
+
+`host_supplied_clash_syntax_repairs_replay_with_no_omitted_actions` 核对 `qx-192` 的脚本标识、`qx-99` 的 26 条有效动作，以及 `sg-164` 的调度表达式和参数。`qx-99` 的重定向无法把未声明的主机加入检查范围。对 `sg-455` 和 `sg-456` 第 24 行指定 `jq-prune-object-values` 后，每份保留 9 条路由与 16 项 HTTP 动作。响应测试在两个网关域名下验证嵌套对象过滤和本地响应。原始 jq 无法编译，仅在 `end` 前补空格仍会保留样本中的目标条目。
+
+`profile_module_arguments` 在严格导入的归档中识别出 40 份带可选参数的文档。`host_supplied_task_parameters_compile_and_replay_archived_declarations` 另行核对 `sg-29`、`sg-125`、`sg-126`、`sg-305`、`sg-403` 和 `sg-404` 的必填字段名、类型和行号，再通过 C ABI 提供测试参数并重建任务清单，不执行账户操作。`cargo test --locked --all-features --test http_forwarding --test http_inspection` 通过回环验证代理认证、授权范围变化、源站 TLS 透传、HEAD 元数据、压缩和正文限额。
+
+复测时把原页面保存为 `target/clash-module-index.html`，按 [prepare_clash_corpus.py](../scripts/prepare_clash_corpus.py) 的 `REVISIONS` 选择五个 GitHub 提交，将对应归档以 `<仓库名>.zip` 放入 `target/`。运行 `python -X utf8 scripts/prepare_clash_corpus.py`。脚本校验页面与语料摘要以及各归档版本，仅读取所需条目，不解压整个归档。新版页面需要单独建立基线。
+
+将 `CORDUIT_CLASH_PAGE`、`CORDUIT_CLASH_CORPUS`、`CORDUIT_CLASH_SAMPLES` 分别设为原页面、`target/catalog-corpus.json` 和 `target/` 的绝对路径。运行 `cargo test --locked --all-features --lib --test profile_edits -- --ignored --nocapture full_static_catalog strict_clash_catalog_imports host_supplied_clash`。定向用例检查 C ABI 导入、DNS 映射和部分 MITM 策略的响应正文，使用保存的模块和本地构造的请求、响应，不运行第三方脚本。
+
+复测[六个面板](Profile-Workflows.zh-CN.md#任务与面板)时，先构建面板 WASM 并按上文设置 `CORDUIT_CLASH_CORPUS`。执行 `cargo test --locked --all-features --lib --test module_tasks -- --include-ignored --test-threads=1 module_tasks:: dns_panel_ traffic_panel_ network_panels_ clock_events_`。C ABI 用例使用归档模块和显式输入。UDP 对端验证 A 与 AAAA 缓存刷新及重启隔离。使用独立测试根证书的 HTTPS 回环对端验证订阅 HEAD、下载字节数与编码、独立的 204 响应、五站并行 POST 和经 CONNECT 的双栈 WARP trace。上述用例不访问公网。`live_panel_download_renders_the_measured_bytes` 需单独启用公网下载。
 
 在 Linux 上执行 `cargo test --locked --all-features --lib transparent::udp::tests`，检查 IPv4、IPv6 的原始目标和异常控制消息。默认忽略的 `replies_use_the_original_source_and_release_the_socket` 需要设置 `IP_TRANSPARENT` 的权限。
 
@@ -129,6 +257,8 @@ DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映�
 
 ### SSH 与 Mieru 独立回环对端
 
+无需管理员权限即可执行双栈回环测试。运行 `go -C tests/fixtures/ssh-tun build -mod=readonly -o ../../../target/ssh-tun-peer .` 构建 [Go SSH 对端](../tests/fixtures/ssh-tun/main.go)，将 `CORDUIT_SSH_TUN_PEER` 指向该程序，再执行 `cargo test --locked --all-features --lib ssh_udp_independent_dual_stack_peer -- --ignored`。对端核对 OpenSSH 隧道请求、地址族、IP 报文长度与校验和。单条 SSH 连接承载 IPv4 和 IPv6 各 820 个数据报，每包收到两份回复。该测试使用 `x/crypto/ssh`，无需系统 TUN 设备。
+
 SSH 测试连接 `127.0.0.1`，固定服务端的 Ed25519 主机公钥。设置 `CORDUIT_SSH_TEST_PORT`、`CORDUIT_SSH_TEST_USER`、`CORDUIT_SSH_TEST_HOST_KEY`，再从 `CORDUIT_SSH_TEST_PASSWORD` 和 `CORDUIT_SSH_TEST_PRIVATE_KEY` 中选择一项。服务端需允许 `direct-tcpip` 访问回环目标。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::ssh::tests::sshd_loopback`。目标端等到 EOF 后回传全部 3,145,741 字节。Alpine 虚拟机中的 OpenSSH 10.2p1 已通过两种认证测试。Linux CI 在独立网络命名空间运行公钥用例。[测试](../src/engine/outbound/ssh/tests.rs) · [验收脚本](../scripts/check_native_peers.sh)
 
 Linux UDP 用例使用 `PermitTunnel point-to-point` 和预配置的 `tun75`。OpenSSH 10.2p1 通过了达到内层 MTU 的 IPv6 数据报、双地址族多回复、跨 SSH 流控窗口及 256 KiB 阈值换钥传输。用例沿用 TCP 测试的主机公钥固定与认证配置。[验收脚本](../scripts/check_native_peers.sh)
@@ -136,6 +266,29 @@ Linux UDP 用例使用 `PermitTunnel point-to-point` 和预配置的 `tun75`。O
 Mieru v3 测试读取 `CORDUIT_MIERU_PORT`、`CORDUIT_MIERU_USER` 和 `CORDUIT_MIERU_PASSWORD`。对端在 `127.0.0.1` 上监听 TCP，并为测试用户启用 `allowLoopbackIP`。执行 `cargo test --locked --all-features --test transport_interop -- --ignored --exact mieru_v3_loopback`。官方 `mita` v3.41.0 Linux amd64 发行版已在仅开放回环网络的虚拟机中通过，覆盖 TCP CONNECT、HTTP CONNECT 第二跳、UDP 映射复用、双客户端回包和单次交换，外层均为 TCP。[测试](../tests/transport_interop.rs) · [Mieru 发行版](https://github.com/enfein/mieru/releases/tag/v3.41.0)
 
 设置 `CORDUIT_MIERU_LOW_ENTROPY` 为 32、40、48 或 56，在 `mita` 配置 `trafficPattern.lowEntropy`，即可复测低熵记录。常规模式及客户端/服务端 32/56、40/48、48/40、56/32 四种组合均已通过。每组核对了 33,013 字节的双向 TCP 传输和内层 UDP 关联。[官方流量配置](https://github.com/enfein/mieru/blob/v3.41.0/docs/traffic-pattern.md#low-entropy-pattern)
+
+一次复测上述五组配置，可用 `go -C tests/fixtures/mieru build -mod=readonly -o ../../../target/mieru-peer .` 构建 [mita 测试对端](../tests/fixtures/mieru/main.go)。将 `CORDUIT_MIERU_PEER` 指向该程序，运行 `cargo test --locked --all-features --test transport_interop -- --ignored --exact mieru_v3_upstream_record_modes`。每组单独启动上游 v3.41.0 服务端，使用临时口令和回环 TCP 监听器。UDP 目标覆盖 IPv4 与 IPv6，测试范围不含外层 UDP。
+
+### 原生数独客户端
+
+对端使用上游编码器生成分享链接。legacy 模式下，对端检查 HTTP 方法、路径前缀及 Host，再将完整字节流移交上游握手函数。WS 和 WSS 检查路径、Host 覆盖和错误凭据拒绝，WSS 另验 SNI 及 HTTP/1.1 ALPN。两种 WebSocket 模式均覆盖 HTTP CONNECT 第二跳、握手期间取消、应答同包携带的首批数据和建链后的双向收发。
+
+执行 `go -C tests/fixtures/sudoku build -mod=readonly -o ../../../target/sudoku-peer .` 构建[回环对端](../tests/fixtures/sudoku/main.go)，将 `CORDUIT_SUDOKU_PEER` 指向该程序，再执行 `cargo test --locked --all-features --lib native_sudoku_tcp_and_datagrams -- --ignored --nocapture`。对端调用上游 v0.5.2-2 的 Go 服务端握手和数据报编解码，逐连接核对 `UplinkPacked`。32 种配置中 24 种使用经典上行，8 种使用压缩上行。经典模式另在 0% 和 100% 填充率下检查握手记录的五个填充位置。布局测试覆盖相同 ASCII 上行配合不同下行表的情况。
+
+每组均核对 65,534 字节 TCP 回显和 60,000 字节域名数据报。IPv6 载荷分别为 0、1、255、16,360、16,361、16,362、16,384、60,000 和 65,527 字节，每包验证两次回复及来源。首条认证记录扣除 23 字节的长度和地址头后可容纳 16,361 字节载荷。65,528 字节的 IPv6 载荷在本地被拒绝。原始 TCP、legacy 和 HTTP 请求模式验证半关闭写端，WS 和 WSS 双向关闭。
+
+双向 POST 用例将上游链接的 `stream` 显式改为 `stream-one`。[分离会话对端](../tests/fixtures/sudoku/session.go)处理首次上传后丢弃确认，并在首个 GET 结束时省略 EOF 尾部字段。用例检查上传重试、下行续接、FIN 和关闭请求。`auto` 回退覆盖仅接受 `poll` 的 TLS 对端及签发令牌后首次下载失败的场景。HTTP/2 的 `stream` 和 `poll` 通过 Go 反向代理终止 TLS，核对 GET 和 POST 共用客户端连接，后端仍由上游 HTTPMask 服务端通过 HTTP/1.1 处理会话。上述模式还覆盖 HTTP CONNECT 第二跳。
+
+`relabeled_clues_match_exhaustive_enumeration` 对照 288 个棋盘，核对 25,728 组唯一解线索的内容和顺序。只读题库占 10,464 字节，每张经典排列表占 1,152 字节。`every_four_cell_assignment_has_the_expected_solution_count` 独立统计全部 465,920 种四格赋值，区分无解、多解和唯一解。`sudoku-core` 测试还核对 ASCII 别名及 420 种自定义布局的反向映射。
+
+执行 `cargo bench --locked --no-default-features --features sudoku-core --bench sudoku_codec` 复测[固定缓冲编解码](../benches/sudoku_codec.rs)。每轮处理 64 条 16,414 字节的记录，解码端连续读取整个字节流并逐字节校验。预热一次，测量 11 轮取中位数。下表为 Windows x64、Rust 1.100.1 上与旧版交错运行三次后，新版三次中位数的中位数。12 组均在预分配后零堆分配。同期有其他构建，结果仅覆盖内存编解码，未计入 AEAD、网络或功耗。
+
+| 编码 | 可选填充率 | 线缆字节数 | ASCII 解码 MiB/s | Entropy 解码 MiB/s | `xpxvvpvv` 解码 MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 经典 | 0% | 4,201,984 | 36.3 | 34.1 | 31.4 |
+| 经典 | 10% | 4,727,307 | 31.7 | 33.2 | 31.4 |
+| 压缩 | 0% | 1,401,448 | 340.6 | 314.0 | 335.2 |
+| 压缩 | 10% | 1,541,019 | 210.8 | 210.3 | 225.0 |
 
 ### 数独客户端桥接
 

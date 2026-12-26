@@ -1,7 +1,9 @@
 //! Inbound routing context shared by stream and datagram listeners.
 use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::outbound::{OutboundManager, TargetAddr};
-use crate::engine::routing::{InboundContext, Network, RouteDecision, RouteRequest, Router};
+use crate::engine::routing::{
+    DatagramObservation, InboundContext, Network, RouteDecision, RouteRequest, Router,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -18,7 +20,7 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn route(&self, target: &TargetAddr, network: Network) -> RouteDecision {
-        self.route_for_delivery(target, network, false)
+        self.route_for_delivery(target, network, false, &DatagramObservation::default())
     }
 
     pub(super) fn route_for_delivery(
@@ -26,12 +28,13 @@ impl Session {
         target: &TargetAddr,
         network: Network,
         require_ip_reply: bool,
+        protocol: &DatagramObservation,
     ) -> RouteDecision {
         let (domain, dst_ip) = match target {
             TargetAddr::Ip(addr) => (None, Some(addr.ip())),
             TargetAddr::Domain(host, _) => (Some(host.as_str()), None),
         };
-        self.router.route_for_delivery(
+        self.router.route_observed(
             &RouteRequest {
                 domain,
                 dst_ip,
@@ -49,6 +52,7 @@ impl Session {
             },
             &self.outbounds,
             require_ip_reply,
+            protocol,
         )
     }
 

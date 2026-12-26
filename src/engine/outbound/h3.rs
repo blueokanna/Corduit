@@ -1,4 +1,7 @@
-//! HTTP/3 setup and static QPACK shared by CONNECT-UDP and Hysteria 2.
+//! HTTP/3 setup and static QPACK for tunnels and DNS.
+mod dns;
+pub(crate) use dns::dns_post;
+mod session;
 use crate::engine::error::{Error, Result};
 use crate::protocol::quic::{ClientConnection, QuicSendStream};
 use courierust::courierust_h3::qpack::{
@@ -6,9 +9,32 @@ use courierust::courierust_h3::qpack::{
 };
 use courierust::courierust_hpack::huffman::HuffmanDecoder;
 use courierust::courierust_quic::varint;
+pub(super) use session::{Incoming, Session, frame, number};
+#[cfg(test)]
+pub(super) use session::{MAX_CONTROL, Settings};
 use std::time::Instant;
 
 pub(super) const MAX_FIELDS: usize = 65536;
+
+pub(super) fn valid_connect_field(name: &str, value: &[u8]) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b)
+        })
+        && !value.iter().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+        && !matches!(value.first(), Some(b' ' | b'\t'))
+        && !matches!(value.last(), Some(b' ' | b'\t'))
+        && !matches!(
+            name,
+            "connection"
+                | "proxy-connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "upgrade"
+                | "keep-alive"
+                | "te"
+        )
+}
 
 /// Responses have one pseudo-header. A malformed response is a protocol
 /// error even when the first field looks like a denial.
@@ -55,13 +81,22 @@ pub(super) fn setup(
 }
 
 pub(super) fn encode_fields(fields: &[(&str, impl AsRef<[u8]>)]) -> Vec<u8> {
+    encode_sensitive(fields, |_| false)
+}
+
+pub(super) fn encode_sensitive(
+    fields: &[(&str, impl AsRef<[u8]>)],
+    sensitive: impl Fn(&str) -> bool,
+) -> Vec<u8> {
     let table = DynamicTable::new(0);
     let mut out = Vec::with_capacity(128);
     encode_field_section_prefix(0, 0, 0, &mut out);
     for (name, value) in fields {
         let start = out.len();
         encode_field_line(name, value.as_ref(), &table, 0, &mut out);
-        if matches!(*name, "proxy-authorization" | "hysteria-auth") {
+        if out[start] & 0x80 == 0
+            && (matches!(*name, "proxy-authorization" | "hysteria-auth") || sensitive(name))
+        {
             // Both use literal values. N is bit 5 with a name reference,
             // bit 4 with a literal name (RFC 9204 sections 4.5.4 and 4.5.6).
             out[start] |= if out[start] & 0x40 != 0 { 0x20 } else { 0x10 };

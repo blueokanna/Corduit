@@ -8,7 +8,7 @@
 
 Corduit is a synchronous Rust network engine for applications that manage proxy listeners, DNS policy and packet tunnels in their own process. A host can validate a subscription offline, select an outbound for each connection, reload a profile and inspect traffic through the same engine instance. Protocol codecs can also be built with `no_std + alloc`.
 
-This README describes the **0.4.9 source tree**. The registry badge and docs.rs refer to the published crate. Check the host application's lockfile before relying on a new API.
+This README describes the **0.5.0 source tree**. The registry badge and docs.rs refer to the published crate. Check the host application's lockfile before relying on a new API.
 
 ## Lawful use
 
@@ -71,7 +71,7 @@ Subscription refreshes reuse unchanged nodes and their probe results. Changing a
 
 Nodes and groups can carry Material Symbols metadata, including family, fill, weight, grade and optical size. Rust hosts can read these settings through `OutboundConfig::icon_metadata()` and render them in their own interface. [Icon configuration](wiki/Configuration.md#图标元数据)
 
-A `relay` group chains two to eight distinct static TCP hops. Only the first hop is dialed locally. Snell, ShadowsocksR, Mieru and GOST Relay without TLS can run at any position. GOST Relay over TLS, OpenVPN and SSTP must come first. OpenVPN and SSTP accept a unicast IP literal for the second hop. IPv6 requires a matching tunnel configuration and successful negotiation. See [hop restrictions](wiki/Transports.md#failover-and-ordered-chains) for the full list.
+A `relay` group chains two to eight distinct static TCP hops. Only the first hop is dialed locally. Snell, ShadowsocksR, Mieru and GOST Relay without TLS can run at any position. GOST Relay over TLS, OpenVPN, AnyConnect, GlobalProtect and SSTP must come first. These IP tunnels require a unicast IP literal for the second hop. IPv6 requires a matching tunnel configuration and successful negotiation. See [hop restrictions](wiki/Transports.md#failover-and-ordered-chains) for the full list.
 
 A SOCKS5 or plugin-free Shadowsocks exit with `udp-over-tcp: true` can carry UDP through the entire chain. Select v1 when the exit requires it. Each chain keeps its own associations and the earlier hops need only TCP. [Relay UDP configuration](wiki/Transports.md#failover-and-ordered-chains)
 
@@ -108,10 +108,18 @@ rules: ["MATCH,DIRECT"]
 
 Use `nameserver-policy` for client queries and `proxy-server-nameserver-policy` for node hostnames. Both accept domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. A comma-separated key shares one upstream group across selectors. Use `direct-nameserver` for direct dials. [Split DNS configuration](wiki/Configuration.md#节点和直连分流)
 
+TCP DNS, DoT and DoH can follow outbound rules or use an explicit proxy group. DoQ and DoH3 also require the `quic` feature and a UDP-capable outbound. Surge modules opt in with `encrypted-dns-follow-outbound-mode = true`. Configure `proxy-server-nameserver` separately for proxy hostnames. A failed proxy exchange never triggers a direct retry. [Endpoint syntax and cache limits](wiki/Profile-Workflows.md#import-and-activation)
+
 When TUN uses Fake-IP, `fake-ip-filter` accepts domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. Matches use the current rule data and receive real DNS answers. [Fake-IP filter configuration](wiki/Configuration.md#fake-ip-过滤)
+
+Hosts can call `notify_network_change` in the engine process after a physical handover. Corduit retires old DNS answers and keeps valid Fake-IP leases. [Sniffer settings](wiki/Configuration.md#sniffer) control HTTP Host, TLS SNI and QUIC v1/v2 Initial inspection by port. Destination replacement defaults to off.
+
+The in-process `generate_age_key` method creates X25519, MLKEM768-X25519 and OpenSSH Ed25519 identities. The [key generation API](wiki/Methods-Reference.md#age-密钥) returns unencrypted private material. The `no_std` API requires a caller-supplied secure random source.
 
 ### Profile tools
 
+- [Local profile copies](wiki/Profile-Workflows.md#modules-rules-and-local-copies) combine subscriptions with selected rules, DNS presets and a metered WASM transform. Hosts can browse Surge and ClashModule catalogs, preview Quantumult X resource bundles offline, review skipped lines and bind supported HTTP actions to authorized origins. Remote JavaScript requires a host-supplied WASM replacement.
+- [Module verification](wiki/Verification.md#module-imports-and-http-actions) covers 827 archived ClashModule documents. Of the 797 that passed strict import, 455 require host-supplied scripts or files. Local [Rust WASM replays](wiki/Profile-Workflows.md#response-filters) exercised 32 of 454 HTTP script identifiers across 24 documents. Of the 36 verified document/identifier pairs, 34 changed response bodies and two issued authorized WeChat redirects. [The report](scripts/check_response_replays.py) lists the verified identifiers and gaps in partially covered documents. Separate tests cover Surge and Loon declarations and [six WASM panels](wiki/Profile-Workflows.md#tasks-and-panels).
 - [WebAssembly](wiki/Profile-Workflows.md#webassembly-interfaces) supports profile transforms, routing predicates and [HTTP policies for authorized TLS inspection](wiki/Profile-Workflows.md#http-policies). Each invocation starts with fresh state, a finite budget and no host imports by default. Rust hosts can link functions for reviewed profile transforms through `apply_trusted` or compile once with `TrustedProfileScript` for repeated calls.
 - [The policy module](scripts/profile-policy/) generates regional and service groups, DNS settings and MRS provider declarations from a proxy list. Its configuration is compiled into the module. Review remote sources before activation.
 - [WebDAV](wiki/Profile-Workflows.md#webdav-concurrency) reads and writes one HTTPS resource. Creation uses `If-None-Match: *`. Updates require a strong ETag for the same resource. The host decides when to activate a download.
@@ -122,16 +130,19 @@ The [protocol guide](wiki/Transports.md) covers UDP framing, authenticated liste
 
 | Path | Scope |
 | --- | --- |
-| Listeners | HTTP, SOCKS5, mixed, Shadowsocks 2017 and 2022, Snell v3–v6, and authenticated Trojan, VLESS and GOST Relay v1 over TLS. SOCKS5 and mixed listeners accept UDP ASSOCIATE and UoT v1/v2. Each VLESS connection can carry up to 64 concurrent XUDP sessions. Authorized HTTP/1.1 TLS inspection is optional. On Linux and Android, REDIRECT accepts TCP. TPROXY accepts TCP and can bind UDP on the same port with `udp: true`. |
-| HTTP and SOCKS outbounds | HTTP CONNECT with optional TLS, SOCKS4/4a TCP, SOCKS5 CONNECT, UDP ASSOCIATE and UoT v1/v2 with a compatible peer. An ordinary SOCKS5 CONNECT waits for the outbound relay. IP sniffing can require an early reply to obtain the client preface. |
+| Listeners | HTTP, SOCKS5, mixed, Shadowsocks 2017 and 2022, Snell v3–v6, and authenticated Trojan, VLESS and GOST Relay v1 over TLS. SOCKS5 and mixed listeners accept UDP ASSOCIATE and UoT v1/v2. Each VLESS connection can carry up to 64 concurrent XUDP sessions. Authorized TLS inspection supports HTTP/1.1 and opt-in HTTP/2. On Linux and Android, REDIRECT accepts TCP. TPROXY accepts TCP and can bind UDP on the same port with `udp: true`. |
+| HTTP and SOCKS outbounds | HTTP CONNECT with optional TLS, SOCKS4/4a TCP and SOCKS5 CONNECT. SOCKS5 supports UDP ASSOCIATE. HTTP CONNECT, SOCKS4a and SOCKS5 can use UoT v1/v2 with a compatible peer. |
 | Shadowsocks | AEAD 2017 and [Shadowsocks 2022](wiki/Transports.md#shadowsocks-2022) support TCP, native UDP and UoT v1/v2 in both directions. Each listener uses one credential. AES 2022 outbounds support SIP023 identity headers. TCP plugins require UoT for datagrams. |
 | ShadowsocksR, Snell | SSR supports native UDP for selected methods. Snell v3–v6 clients and listeners carry UDP over TCP. The listener routes each datagram independently and requires an IP source for replies. |
-| VMess, VLESS, Trojan | VMess clients and both ends of VLESS support plain UDP framing, PacketAddr for IP destinations and XUDP. Outbound associations isolate clients and destinations and accept multiple replies. Vision requires TLS 1.3 over TCP and carries UDP exclusively over XUDP. Clients can also use REALITY. Trojan carries addressed UDP frames over a reusable TLS stream. |
-| Naive and MASQUE | Naive uses HTTP/2 CONNECT with optional UoT v1/v2. MASQUE supports CONNECT-UDP over HTTP/1.1, HTTP/2 or optional HTTP/3 and CONNECT-IP over HTTP/1.1 or HTTP/2 with `ip-tunnel`. |
+| VMess, VLESS, Trojan | Clients share TCP, WebSocket, HTTPUpgrade, HTTP/2, gRPC and XHTTP transports. VMess clients and both ends of VLESS support plain UDP framing, PacketAddr for IP destinations and XUDP. Vision requires raw TCP with TLS 1.3 or REALITY and carries UDP over XUDP. Trojan carries addressed UDP frames over a reusable TLS stream. |
+| [Sudoku](wiki/Transports.md#sudoku) | Native KIP over raw TCP, a legacy HTTP prelude, WS/WSS, a duplex HTTP/1.1 POST or separate HTTP/1.1 and HTTP/2 streams. Each direction can use classic clues or packed groups. The uplink defaults to classic. Addressed UDP uses a separate tunnel. `sudoku-core` and `naive-core` provide fixed-buffer codecs for `no_std + alloc`. |
+| Naive and MASQUE | Naive uses HTTP/2 or HTTP/3 CONNECT with optional UoT v1/v2. MASQUE supports CONNECT-UDP over HTTP/1.1, HTTP/2 or HTTP/3 and CONNECT-IP over HTTP/1.1 or HTTP/2 with `ip-tunnel`. HTTP/3 requires `quic`. |
 | Stream protocols | AnyTLS over TLS with UoT v1/v2, GOST Relay v1, Mieru v3 over TCP and SSH with a pinned host key. SSH uses `direct-tcpip` for TCP and supports UDP via OpenSSH point-to-point forwarding with `ip-tunnel`. ShadowQUIC requires `quic`. |
 | Native traffic policy | On Linux and rooted Android, cgroup v2 eBPF marks new TCP and UDP sockets by UID. Corduit or the host can manage dual-stack policy routes. Windows uses IP Helper for Wintun routing and optional dynamic WFP filters to restrict selected executables to Wintun and loopback. See [platform checks](wiki/Verification.md#native-traffic-policy). |
-| IP tunnels and overlays | WireGuard, IKEv2/IPsec, Tailscale/Headscale and EasyTier. SSTP carries TCP and UDP over verified TLS and PPP, with IPCP for IPv4 and optional IPv6CP. OpenVPN uses `ip-tunnel` for IPv4 or dual-stack userspace TUN with AES-GCM and supports `tls-auth` and `tls-crypt` v1. Some modes require elevated privileges or native network APIs. [SSTP settings](wiki/Transports.md#sstp) · [OpenVPN settings](wiki/Transports.md#openvpn-control-channel) |
-| Optional transports | ShadowTLS v1–v3 carry TCP. TUIC v4 uses a token and v5 uses a UUID and password. Both support native datagrams and UDP over QUIC streams. Hysteria v1 and Hysteria2 support TCP and UDP. Hysteria2 requires server permission and QUIC DATAGRAM for UDP. |
+| [AnyConnect CSTP](wiki/Transports.md#anyconnect-cstp) | The host supplies the `webvpn` cookie after login. CSTP v1 carries IPv4 and IPv6 TCP, UDP and gateway DNS over verified TLS. Interactive login and DTLS are outside this transport. |
+| [GlobalProtect GPST](wiki/Transports.md#globalprotect-gpst) | The host supplies a gateway username and `authcookie`. GPST carries TCP, UDP and DNS over verified TLS within the gateway's IP routes. Portal login, HIP reporting and ESP are unsupported. |
+| IP tunnels and overlays | WireGuard accepts [WARP configurations](wiki/Transports.md#wireguard-and-warp) with dual-stack addresses and in-tunnel DNS. Other transports include IKEv2/IPsec, Tailscale/Headscale and EasyTier. [SSTP](wiki/Transports.md#sstp) carries TCP and UDP over verified TLS and PPP with IPCP and optional IPv6CP. [OpenVPN](wiki/Transports.md#openvpn-control-channel) uses `ip-tunnel` for IPv4 or dual-stack userspace TUN with AES-GCM, `tls-auth` and `tls-crypt` v1. Some modes require elevated privileges or native network APIs. |
+| Optional transports | ShadowTLS v1–v3 carry TCP and support UDP through inner Shadowsocks with UoT v1/v2. TUIC v4 uses a token and v5 uses a UUID and password. Both support native datagrams and UDP over QUIC streams. Hysteria v1 and Hysteria2 support TCP and UDP. Hysteria2 requires server permission and QUIC DATAGRAM for UDP. |
 
 [Rootless tailnet services](wiki/Transports.md#rootless-tailnet-services) map selected TCP and UDP ports to loopback services through the Rust userspace stack. Each node has its own identity and does not need a system TUN device. Network-wide traffic capture has separate platform requirements.
 
@@ -141,7 +152,7 @@ SOCKS5 UDP keeps an authenticated control connection per association and destina
 
 ### Build selection
 
-The [default features](Cargo.toml) include `std`, TLS, WireGuard, IKEv2, SSTP, Tailscale, EasyTier and `tls-mitm`. Compiling inspection support leaves it inactive until a listener is configured. `tuic`, `hysteria` and `hysteria2` each enable `quic`. `tls13`, `reality` and `shadowtls` are separate opt-ins. Check the exact build before importing a profile on another platform.
+The [default features](Cargo.toml) include `std`, TLS, `reality` (which enables `tls13`), WireGuard, IKEv2, SSTP, Tailscale, EasyTier and `tls-mitm`. Compiling inspection support leaves it inactive until a listener is configured. `tuic`, `hysteria` and `hysteria2` each enable `quic`. `shadowtls` is opt-in. Check the exact build before importing a profile on another platform.
 
 ```sh
 cargo build --locked --release
@@ -155,7 +166,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 CI checks pinned Concord, GOST, mihomo and sing-box releases on loopback. The QUIC matrix covers IPv4 and IPv6 TCP and UDP over Hysteria, Hysteria2 and TUIC v5. Windows also runs standalone TUIC v4/v5, Hysteria2 and ShadowQUIC servers. Coverage-guided fuzzing exercises profiles, WebAssembly and packets, with longer runs each week. [Integration tests](wiki/Verification.md)
 
-Keep listeners on loopback unless remote access is intentional. Protect controller tokens, CA keys, subscription URLs and provider caches. [TLS inspection](wiki/Profile-Workflows.md#authorized-tls-inspection) requires authorized clients, a dedicated signing CA and independent origin verification. It handles HTTP/1.1 over CONNECT. HTTP/2, HTTP/3 and upgraded protocols are outside the inspection path.
+Keep listeners on loopback unless remote access is intentional. Protect controller tokens, CA keys, subscription URLs and provider caches. [TLS inspection](wiki/Profile-Workflows.md#authorized-tls-inspection) requires authorized clients, a dedicated signing CA and independent origin verification. CONNECT and explicitly linked TUN flows can use HTTP/1.1 or buffered HTTP/2. HTTP/3, protocol upgrades and bidirectional streaming RPCs are outside the inspection path.
 
 The [SOCKS5 loopback tests](wiki/Verification.md#socks5-loopback-measurements) compare Corduit 0.4.9 with Concord v0.1.1+3 and v0.1.0+3 on Windows. They measure TCP throughput, UDP batches of sixteen replies and connection latency with native and scripted rules. The driver samples proxy CPU and memory separately. See the [performance record](wiki/Performance.md) for build hashes and test conditions. TUN, mobile networks, encrypted outbounds and DNS require separate measurements.
 

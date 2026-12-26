@@ -93,7 +93,7 @@ impl<'a> TuicAuth<'a> {
         let options = &config.options;
         let has_token = options.contains_key("token");
         let version = match options.get("version") {
-            Some(value) => value.as_u64(),
+            Some(value) => crate::common::json_map::exact_u64(value),
             None => Some(if has_token { 4 } else { 5 }),
         };
         let text = |key: &str| {
@@ -156,13 +156,9 @@ impl TuicConfig {
         }
         let heartbeat = options
             .get("heartbeat-interval")
-            .and_then(Value::as_u64)
-            .unwrap_or(10000);
-        if !(100..=86_400_000).contains(&heartbeat) {
-            return Err(Error::config(
-                "TUIC heartbeat interval must be 100..=86400000 ms",
-            ));
-        }
+            .map_or(Some(10000), crate::common::json_map::exact_u64)
+            .filter(|n| (100..=86_400_000).contains(n))
+            .ok_or_else(|| Error::config("TUIC heartbeat interval must be 100..=86400000 ms"))?;
         let settings = Self {
             server,
             port,

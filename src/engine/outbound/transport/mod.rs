@@ -1,6 +1,7 @@
 //! Stream transports shared by VLESS, VMess and Trojan.
 mod grpc;
 pub(super) mod h2;
+mod upgrade;
 
 use self::h2::H2Stream;
 use crate::common::stream::BoxStream;
@@ -35,8 +36,14 @@ impl Transport {
         let tcp = crate::common::socket::connect_host(server, port, remaining()?)?;
         tcp.set_read_timeout(Some(remaining()?))?;
         tcp.set_write_timeout(Some(remaining()?))?;
+        #[cfg(feature = "reality")]
+        let reality = tls
+            .as_ref()
+            .is_some_and(|opts| opts.advanced.reality.is_some());
+        #[cfg(not(feature = "reality"))]
+        let reality = false;
         let stream: BoxStream = match tls {
-            None => Box::new(tcp),
+            None => Box::new(crate::common::shared_socket::SharedTcpStream::new(tcp)),
             Some(opts) if !opts.advanced.is_empty() => connect_advanced_tls(
                 tcp,
                 opts.sni,
@@ -57,17 +64,18 @@ impl Transport {
             .connect(tcp, opts.sni)
             .map_err(crate::engine::tls::handshake_error)?,
         };
-        let stream = self.open(stream, remaining()?)?;
+        let stream = self.open(stream, remaining()?, reality)?;
         remaining()?;
         Ok(stream)
     }
 
-    pub(super) fn open(&self, stream: BoxStream, budget: Duration) -> Result<BoxStream> {
+    fn open(&self, stream: BoxStream, budget: Duration, reality: bool) -> Result<BoxStream> {
         if budget.is_zero() {
             return Err(Error::network("Outbound transport setup timed out"));
         }
         match self {
             Self::Tcp => Ok(stream),
+            Self::HttpUpgrade(http) => upgrade::open(stream, http, budget),
             Self::WebSocket(http) => {
                 if stream
                     .negotiated_protocol()
@@ -85,10 +93,19 @@ impl Transport {
                 Ok(Box::new(stream))
             }
             Self::Http2(config) => {
-                if stream.negotiated_protocol().as_deref() != Some(b"h2") {
-                    return Err(Error::protocol("TLS peer did not negotiate h2"));
-                }
-                Ok(Box::new(H2Stream::open(stream, config.clone(), budget)?))
+                // sing-box REALITY omits ALPN in its authenticated TLS flight.
+                // Require the peer's HTTP/2 preface before sending inner data.
+                let prior_knowledge = match stream.negotiated_protocol().as_deref() {
+                    Some(b"h2") => false,
+                    None if reality => true,
+                    _ => return Err(Error::protocol("TLS peer did not negotiate h2")),
+                };
+                Ok(Box::new(H2Stream::open(
+                    stream,
+                    config.clone(),
+                    budget,
+                    prior_knowledge,
+                )?))
             }
         }
     }

@@ -172,10 +172,41 @@ pub struct ClientHello {
 /// length). REALITY depends on this being fixed.
 pub const SESSION_ID_OFFSET: usize = 39;
 
-/// Build a `Some Third-Partyies` shaped by `spec`.
+/// Build a TLS ClientHello shaped by `spec`.
 pub fn build_client_hello(spec: &ClientHelloSpec<'_>) -> Result<ClientHello> {
+    build_with_auth(spec, None).map(|(hello, _)| hello)
+}
+
+pub(super) fn build_with_auth(
+    spec: &ClientHelloSpec<'_>,
+    required: Option<u16>,
+) -> Result<(ClientHello, Vec<u16>)> {
     let mut omitted: Vec<(u16, &'static str)> = Vec::new();
-    let profile = spec.fingerprint.base_profile();
+    let mut profile = spec.fingerprint.base_profile();
+    let mut schemes = match profile.as_mut() {
+        Some(p)
+            if p.extensions
+                .contains(&super::codec::EXT_SIGNATURE_ALGORITHMS) =>
+        {
+            core::mem::take(&mut p.signature_algorithms)
+        }
+        Some(_) if required.is_some() => {
+            return Err(Tls13Error::InvalidConfig(
+                "TLS profile omits required signature_algorithms".into(),
+            ));
+        }
+        Some(_) => Vec::new(),
+        None => alloc::vec![
+            super::codec::SIG_RSA_PSS_SHA256,
+            super::codec::SIG_ECDSA_SECP256R1_SHA256,
+            super::codec::SIG_ED25519
+        ],
+    };
+    if let Some(scheme) = required
+        && !schemes.contains(&scheme)
+    {
+        schemes.push(scheme);
+    }
     let mut stream = Stream::new(spec.random);
 
     let mut body = Vec::new();
@@ -206,10 +237,18 @@ pub fn build_client_hello(spec: &ClientHelloSpec<'_>) -> Result<ClientHello> {
     body.extend_from_slice(&[0x01, 0x00]);
 
     let mut exts: Vec<(u16, Vec<u8>)> = Vec::new();
+    if spec.server_name.len() > u16::MAX as usize - 5 {
+        return Err(Tls13Error::InvalidConfig(
+            "SNI exceeds extension length".into(),
+        ));
+    }
+    let grease_group = grease_cipher.then(|| stream.grease());
     let push_sni = |exts: &mut Vec<(u16, Vec<u8>)>| {
         if !spec.server_name.is_empty() {
             let host = spec.server_name.as_bytes();
-            let mut sni = Vec::with_capacity(3 + host.len());
+            // RFC 6066 §3 wraps the host_name entry in a ServerNameList.
+            let mut sni = Vec::with_capacity(5 + host.len());
+            sni.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
             sni.push(0x00);
             sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
             sni.extend_from_slice(host);
@@ -226,15 +265,11 @@ pub fn build_client_hello(spec: &ClientHelloSpec<'_>) -> Result<ClientHello> {
             }
             exts.push((
                 super::codec::EXT_SUPPORTED_GROUPS,
-                groups_body(&[super::codec::GROUP_X25519], false, &mut stream),
+                groups_body(&[super::codec::GROUP_X25519], None),
             ));
             exts.push((
                 super::codec::EXT_SIGNATURE_ALGORITHMS,
-                sig_algs_body(&[
-                    super::codec::SIG_RSA_PSS_SHA256,
-                    super::codec::SIG_ECDSA_SECP256R1_SHA256,
-                    super::codec::SIG_ED25519,
-                ]),
+                sig_algs_body(&schemes),
             ));
             exts.push((
                 super::codec::EXT_SUPPORTED_VERSIONS,
@@ -242,26 +277,16 @@ pub fn build_client_hello(spec: &ClientHelloSpec<'_>) -> Result<ClientHello> {
             ));
             exts.push((
                 super::codec::EXT_KEY_SHARE,
-                key_share_body(spec.key_share, false, &mut stream),
+                key_share_body(spec.key_share, None),
             ));
         }
         Some(p) => {
             for ext_type in &p.extensions {
                 match *ext_type {
-                    super::codec::EXT_SERVER_NAME => {
-                        if spec.server_name.is_empty() {
-                            continue;
-                        }
-                        let host = spec.server_name.as_bytes();
-                        let mut sni = Vec::with_capacity(3 + host.len());
-                        sni.push(0x00);
-                        sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
-                        sni.extend_from_slice(host);
-                        exts.push((super::codec::EXT_SERVER_NAME, sni));
-                    }
+                    super::codec::EXT_SERVER_NAME => push_sni(&mut exts),
                     super::codec::EXT_SUPPORTED_GROUPS => exts.push((
                         super::codec::EXT_SUPPORTED_GROUPS,
-                        groups_body(&p.groups, true, &mut stream),
+                        groups_body(&p.groups, grease_group),
                     )),
                     super::codec::EXT_EC_POINT_FORMATS => exts.push((
                         super::codec::EXT_EC_POINT_FORMATS,
@@ -269,7 +294,7 @@ pub fn build_client_hello(spec: &ClientHelloSpec<'_>) -> Result<ClientHello> {
                     )),
                     super::codec::EXT_SIGNATURE_ALGORITHMS => exts.push((
                         super::codec::EXT_SIGNATURE_ALGORITHMS,
-                        sig_algs_body(&p.signature_algorithms),
+                        sig_algs_body(&schemes),
                     )),
                     super::codec::EXT_ALPN => {
                         let alpn = alpn_list(spec.alpn, &p.alpn);
@@ -286,7 +311,7 @@ pub fn build_client_hello(spec: &ClientHelloSpec<'_>) -> Result<ClientHello> {
                     }
                     super::codec::EXT_KEY_SHARE => exts.push((
                         super::codec::EXT_KEY_SHARE,
-                        key_share_body(spec.key_share, true, &mut stream),
+                        key_share_body(spec.key_share, grease_group),
                     )),
                     super::codec::EXT_PSK_KEY_EXCHANGE_MODES => exts.push((
                         super::codec::EXT_PSK_KEY_EXCHANGE_MODES,
@@ -303,7 +328,7 @@ pub fn build_client_hello(spec: &ClientHelloSpec<'_>) -> Result<ClientHello> {
                     }
                     super::codec::EXT_STATUS_REQUEST => exts.push((
                         super::codec::EXT_STATUS_REQUEST,
-                        alloc::vec![0x01, 0x00, 0x00, 0x01, 0x00],
+                        alloc::vec![0x01, 0x00, 0x00, 0x00, 0x00],
                     )),
                     super::codec::EXT_SIGNED_CERTIFICATE_TIMESTAMP => {
                         exts.push((super::codec::EXT_SIGNED_CERTIFICATE_TIMESTAMP, Vec::new()))
@@ -381,7 +406,7 @@ pub fn build_client_hello(spec: &ClientHelloSpec<'_>) -> Result<ClientHello> {
 
     hello.omitted_extensions.sort_unstable_by_key(|(t, _)| *t);
     hello.omitted_extensions.dedup_by_key(|(t, _)| *t);
-    Ok(hello)
+    Ok((hello, schemes))
 }
 
 /// ALPN body: caller list wins, otherwise the profile's list.
@@ -406,22 +431,13 @@ fn alpn_list(caller: &[String], profile: &[String]) -> Vec<u8> {
 }
 
 /// `supported_groups` body.
-fn groups_body(groups: &[u16], grease: bool, stream: &mut Stream) -> Vec<u8> {
-    let mut list = Vec::new();
-    let mut count = 0usize;
-    let grease_value = grease.then(|| stream.grease());
-    if let Some(g) = grease_value {
-        list.extend_from_slice(&g.to_be_bytes());
-        count += 1;
+fn groups_body(groups: &[u16], grease: Option<u16>) -> Vec<u8> {
+    let size = (groups.len() + usize::from(grease.is_some())) * 2;
+    let mut out = Vec::with_capacity(2 + size);
+    out.extend_from_slice(&(size as u16).to_be_bytes());
+    for group in grease.into_iter().chain(groups.iter().copied()) {
+        out.extend_from_slice(&group.to_be_bytes());
     }
-    for group in groups {
-        list.extend_from_slice(&group.to_be_bytes());
-        count += 1;
-    }
-    let _ = count;
-    let mut out = Vec::with_capacity(2 + list.len());
-    out.extend_from_slice(&(list.len() as u16).to_be_bytes());
-    out.extend_from_slice(&list);
     out
 }
 
@@ -465,19 +481,18 @@ fn supported_versions_body(versions: &[u16], grease: Option<u16>) -> Vec<u8> {
 
 /// `key_share` body with a single X25519 share (client form: 2-byte list
 /// length).
-fn key_share_body(public: &[u8; 32], grease: bool, stream: &mut Stream) -> Vec<u8> {
-    let mut entry = Vec::with_capacity(36);
-    if grease {
-        let g = stream.grease();
-        entry.extend_from_slice(&g.to_be_bytes());
-        entry.extend_from_slice(&0u16.to_be_bytes()); // empty GREASE share
+fn key_share_body(public: &[u8; 32], grease: Option<u16>) -> Vec<u8> {
+    let size = if grease.is_some() { 41u16 } else { 36 };
+    let mut out = Vec::with_capacity(2 + usize::from(size));
+    out.extend_from_slice(&size.to_be_bytes());
+    if let Some(g) = grease {
+        out.extend_from_slice(&g.to_be_bytes());
+        // RFC 8446 §4.2.8 requires a nonempty key_exchange for every group.
+        out.extend_from_slice(&[0, 1, 0]);
     }
-    entry.extend_from_slice(&super::codec::GROUP_X25519.to_be_bytes());
-    entry.extend_from_slice(&32u16.to_be_bytes());
-    entry.extend_from_slice(public);
-    let mut out = Vec::with_capacity(2 + entry.len());
-    out.extend_from_slice(&(entry.len() as u16).to_be_bytes());
-    out.extend_from_slice(&entry);
+    out.extend_from_slice(&super::codec::GROUP_X25519.to_be_bytes());
+    out.extend_from_slice(&32u16.to_be_bytes());
+    out.extend_from_slice(public);
     out
 }
 
@@ -638,6 +653,48 @@ mod tests {
             }
         }
         p
+    }
+
+    #[test]
+    fn nested_extension_lengths_and_signature_offers_match_the_wire() {
+        use super::super::codec::*;
+        let u16_at = |bytes: &[u8]| u16::from_be_bytes([bytes[0], bytes[1]]);
+        for fp in [
+            Fingerprint::Off,
+            Fingerprint::Chrome,
+            Fingerprint::Randomized,
+        ] {
+            let (hello, offered) =
+                build_with_auth(&spec(fp, &[0x22; 32], &[]), Some(SIG_ED25519)).unwrap();
+            let emitted = profile_from_bytes(&hello.raw, 't');
+            assert_eq!(offered, emitted.signature_algorithms);
+            assert_eq!(offered.iter().filter(|&&s| s == SIG_ED25519).count(), 1);
+            let mut pos = SESSION_ID_OFFSET + 32;
+            pos += 2 + usize::from(u16_at(&hello.raw[pos..]));
+            pos += 1 + usize::from(hello.raw[pos]);
+            let exts = parse_extensions(&hello.raw, &mut pos).unwrap();
+            assert_eq!(pos, hello.raw.len());
+            let get = |kind| {
+                exts.iter()
+                    .find(|(id, _)| *id == kind)
+                    .unwrap()
+                    .1
+                    .as_slice()
+            };
+            assert_eq!(get(EXT_SERVER_NAME), b"\x00\x0e\x00\x00\x0bexample.com");
+            if emitted.extensions.contains(&EXT_STATUS_REQUEST) {
+                assert_eq!(get(EXT_STATUS_REQUEST), &[1, 0, 0, 0, 0]);
+            }
+            let shares = get(EXT_KEY_SHARE);
+            assert_eq!(usize::from(u16_at(shares)), shares.len() - 2);
+            let mut cursor = &shares[2..];
+            while !cursor.is_empty() {
+                assert!(emitted.groups.contains(&u16_at(cursor)));
+                let size = usize::from(u16_at(&cursor[2..]));
+                assert!(size > 0);
+                cursor = &cursor[4 + size..];
+            }
+        }
     }
 
     /// The Chrome profile is emitted faithfully: cipher list, extension set

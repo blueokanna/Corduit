@@ -151,7 +151,9 @@ impl Jobs {
             match outcome {
                 Ok(Ok(())) => (),
                 Ok(Err(error)) => {
-                    proxy.reset_tcp_flow(&conn);
+                    if proxy.reset_tcp_flow(&conn) {
+                        proxy.stats.record_proxy_error();
+                    }
                     tracing::debug!(%error, "TUN TCP negotiation failed");
                 }
                 Err(_) => {

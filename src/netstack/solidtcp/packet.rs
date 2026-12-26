@@ -803,6 +803,65 @@ pub fn build_udp(
     }
 }
 
+/// Quote the validated ingress headers verbatim, including IP options,
+/// extension headers and the original UDP checksum. Never allocate the full
+/// datagram to generate a minimum-MTU error.
+#[cfg(feature = "std")]
+pub(super) fn udp_unreachable(
+    src: SocketAddr,
+    dst: SocketAddr,
+    headers: &[u8],
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if src.is_ipv4() != dst.is_ipv4()
+        || [src, dst].iter().any(|addr| {
+            let ip = addr.ip().to_canonical();
+            ip.is_unspecified() || ip.is_multicast() || ip == Ipv4Addr::BROADCAST
+        })
+    {
+        return None;
+    }
+    let (header, max_len, kind, code) = if src.is_ipv4() {
+        // RFC 1812 §5.2.7.1, communication administratively prohibited.
+        (20, 576, 3, 13)
+    } else {
+        // RFC 4443 §3.1, communication with destination administratively prohibited.
+        (40, 1280, 1, 1)
+    };
+    if headers.len() < header + 8 {
+        return None;
+    }
+    let total = (header + 8 + headers.len() + payload.len()).min(max_len);
+    let mut packet = vec![0; total];
+    packet[header] = kind;
+    packet[header + 1] = code;
+    let quote = &mut packet[header + 8..];
+    let n = quote.len().min(headers.len());
+    quote[..n].copy_from_slice(&headers[..n]);
+    quote[n..].copy_from_slice(&payload[..total - header - 8 - n]);
+    let check = if header == 20 {
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 1;
+        packet[12..16].copy_from_slice(&headers[16..20]);
+        packet[16..20].copy_from_slice(&headers[12..16]);
+        let ip_check = checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&ip_check.to_be_bytes());
+        checksum(&packet[20..])
+    } else {
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&((total - 40) as u16).to_be_bytes());
+        packet[6] = 58;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&headers[24..40]);
+        packet[24..40].copy_from_slice(&headers[8..24]);
+        transport_checksum(&packet[8..24], &packet[24..40], 58, &packet[40..])
+    };
+    packet[header + 2..header + 4].copy_from_slice(&check.to_be_bytes());
+    Some(packet)
+}
+
 /// Build IPv4 UDP packet
 pub fn build_ipv4_udp(
     src_ip: Ipv4Addr,
@@ -1016,6 +1075,65 @@ mod tests {
             IpAddr::V6(v6("2001:db8::1")),
             IpAddr::V6(v6("fd7a:115c:a1e0::1")),
         )
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn rejected_udp_quotes_preserve_lengths_and_both_checksums() {
+        for (from, to) in [v4_src_dst(), v6_src_dst()] {
+            let src = SocketAddr::new(from, 50300);
+            let dst = SocketAddr::new(to, 443);
+            let (header, limit) = if from.is_ipv4() {
+                (20, 576)
+            } else {
+                (40, 1280)
+            };
+            for len in [0, 13, 60_000] {
+                let payload = vec![0x35; len];
+                let mut original = build_udp(from, to, 50300, 443, &payload).unwrap();
+                if from.is_ipv4() {
+                    original[1] = (46 << 2) | 3;
+                    original[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+                    original[8] = 47;
+                    original[10..12].fill(0);
+                    let check = checksum(&original[..20]);
+                    original[10..12].copy_from_slice(&check.to_be_bytes());
+                } else {
+                    original[..4].copy_from_slice(&[0x6b, 0xb1, 0x23, 0x45]);
+                    original[7] = 37;
+                }
+                let packet = udp_unreachable(src, dst, &original[..header + 8], &payload).unwrap();
+                assert_eq!(packet.len(), (header + 8 + original.len()).min(limit));
+                let outer = parse_packet(&packet).unwrap();
+                assert_eq!((outer.src_addr, outer.dst_addr), (to, from));
+                assert!(matches!(outer.transport, TransportInfo::Icmp));
+                let quote = &packet[header + 8..];
+                assert_eq!(quote, &original[..quote.len()]);
+                if from.is_ipv4() {
+                    assert_eq!(&packet[20..22], &[3, 13]);
+                    assert_eq!(checksum(&packet[20..]), 0);
+                    assert_eq!(checksum(&quote[..20]), 0);
+                } else {
+                    assert_eq!(&packet[40..42], &[1, 1]);
+                    assert_eq!(
+                        transport_checksum(&packet[8..24], &packet[24..40], 58, &packet[40..]),
+                        0
+                    );
+                }
+                if len < limit {
+                    assert_eq!(parse_packet(quote).unwrap().dscp, 46);
+                }
+            }
+        }
+        let src = "192.0.2.1:40500".parse().unwrap();
+        for dst in [
+            "255.255.255.255:443",
+            "224.0.0.1:443",
+            "0.0.0.0:443",
+            "[::1]:443",
+        ] {
+            assert!(udp_unreachable(src, dst.parse().unwrap(), &[0; 48], &[]).is_none());
+        }
     }
 
     #[test]

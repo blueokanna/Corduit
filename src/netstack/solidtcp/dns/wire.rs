@@ -13,6 +13,7 @@ const MAX_TCP: usize = u16::MAX as usize;
 
 pub(super) struct Request {
     pub(super) query: DnsQuery,
+    pub(super) network: u64,
     message: Message,
     transport: Transport,
 }
@@ -95,6 +96,7 @@ impl Request {
             qclass: key.class.to_u16(),
         };
         Ok(Self {
+            network: courierust::courierust_net::outbound::generation(),
             query,
             message,
             transport,
@@ -126,6 +128,9 @@ impl Request {
         engine: &crate::dns::engine_resolver::EngineResolver,
     ) -> Result<Vec<u8>> {
         let response = engine.answer_record(&self.message);
+        if self.network != courierust::courierust_net::outbound::generation() {
+            return self.answer(Rcode::SERVFAIL, &[], 0);
+        }
         let limit = self.message.edns.as_ref().map_or(512, |opt| {
             usize::from(opt.udp_payload_size).clamp(512, MAX_UDP)
         });

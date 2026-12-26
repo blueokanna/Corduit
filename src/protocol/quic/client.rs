@@ -52,11 +52,6 @@ impl QuicClient {
     /// Establish (or reuse) the connection. Blocks until the TLS
     /// 1.3-over-QUIC handshake completes or the handshake timeout elapses.
     pub fn connect(&self) -> Result<Arc<ClientConnection>> {
-        let deadline = Instant::now()
-            .checked_add(self.config.handshake_timeout)
-            .ok_or_else(|| {
-                QuicError::InvalidConfig("handshake timeout exceeds clock range".into())
-            })?;
         {
             let guard = self.conn.lock();
             if let Some(c) = guard.as_ref()
@@ -65,6 +60,27 @@ impl QuicClient {
                 return Ok(c.clone());
             }
         }
+
+        let client = self.connect_dedicated(None, &[])?;
+        *self.conn.lock() = Some(client.clone());
+        Ok(client)
+    }
+
+    /// A tunnel owns this connection exclusively, including during TLS setup.
+    /// Cancellation must never close a pooled connection shared by other callers.
+    pub(crate) fn connect_dedicated(
+        &self,
+        cancel: Option<&crate::common::CancellationToken>,
+        pins: &[[u8; 32]],
+    ) -> Result<Arc<ClientConnection>> {
+        if cancel.is_some_and(|token| token.is_cancelled()) {
+            return Err(QuicError::Closed);
+        }
+        let deadline = Instant::now()
+            .checked_add(self.config.handshake_timeout)
+            .ok_or_else(|| {
+                QuicError::InvalidConfig("handshake timeout exceeds clock range".into())
+            })?;
 
         // The UDP socket retains the route binding chosen at creation.
         let network = crate::common::socket::transport::begin_dial();
@@ -91,7 +107,44 @@ impl QuicClient {
             self.hello_auth.clone(),
             network,
         )?;
-        let client = Arc::new(ClientConnection { conn });
+        Self::establish(conn, cancel, pins, deadline)
+    }
+
+    pub(crate) fn connect_tunnel(
+        config: ClientConfig,
+        tunnel: super::Tunnel,
+        roots: courierust::courierust_tls::RootStore,
+        cancel: &crate::common::CancellationToken,
+        deadline: Instant,
+    ) -> Result<Arc<ClientConnection>> {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            return Err(QuicError::Closed);
+        }
+        let network = crate::common::socket::transport::begin_dial();
+        let conn = QuicConn::start_tunnel(tunnel, config, roots, network)?;
+        Self::establish(conn, Some(cancel), &[], deadline)
+    }
+
+    fn establish(
+        conn: Arc<QuicConn>,
+        cancel: Option<&crate::common::CancellationToken>,
+        pins: &[[u8; 32]],
+        deadline: Instant,
+    ) -> Result<Arc<ClientConnection>> {
+        // A dedicated connection remains cancellable during payload I/O. A
+        // failed attempt or retired tunnel must release its hook immediately.
+        let registration = cancel.and_then(|token| {
+            let weak = Arc::downgrade(&conn);
+            token.on_cancel_scoped(move || {
+                if let Some(connection) = weak.upgrade() {
+                    connection.close(&mut connection.lock(), None);
+                }
+            })
+        });
+        let client = Arc::new(ClientConnection {
+            conn,
+            _registration: registration,
+        });
 
         // A peer can send packets without completing the handshake. Limit
         // total elapsed time independently of the transport idle timer.
@@ -99,9 +152,20 @@ impl QuicClient {
             client.close();
             return Err(error);
         }
+        // Verify before the caller can send HTTP/3 SETTINGS or credentials.
+        if !pins.is_empty() {
+            let matches = crate::protocol::cert::matches_spki(
+                client.conn.lock().tls.peer_certificate(),
+                pins,
+            );
+            if !matches {
+                client.close();
+                return Err(QuicError::Certificate(
+                    "TLS server public key mismatch".into(),
+                ));
+            }
+        }
 
-        let mut guard = self.conn.lock();
-        *guard = Some(client.clone());
         Ok(client)
     }
 
@@ -121,6 +185,7 @@ impl QuicClient {
 /// A live QUIC connection to the server.
 pub struct ClientConnection {
     conn: Arc<QuicConn>,
+    _registration: Option<crate::common::cancel::CancelRegistration>,
 }
 
 impl ClientConnection {

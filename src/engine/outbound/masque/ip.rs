@@ -138,7 +138,10 @@ impl ConnectIpOutbound {
         };
         // Disarm before sharing the transport. A concurrent callback that
         // already holds the descriptor makes this setup unusable.
-        drop(Arc::try_unwrap(handshake).map_err(|_| Error::network("CONNECT-IP setup cancelled"))?);
+        drop(
+            Arc::try_unwrap(handshake.socket)
+                .map_err(|_| Error::network("CONNECT-IP setup cancelled"))?,
+        );
         check()?;
         let session = Arc::new(Session {
             local,

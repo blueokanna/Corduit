@@ -80,6 +80,17 @@ fn key_end(text: &str, flow: bool) -> Result<Option<usize>> {
     Ok(key)
 }
 
+// REALITY short IDs are hexadecimal strings. A numeric YAML scalar would
+// discard significant leading zeroes before the protocol parser sees it.
+fn short_id_key(text: &str, end: usize) -> bool {
+    matches!(
+        text[..end]
+            .trim_end_matches(SPACE)
+            .trim_matches(['\'', '"']),
+        "short-id" | "shortId" | "short_id"
+    )
+}
+
 impl<'a> Guard<'a> {
     fn charge(&mut self, n: usize) -> Result<()> {
         self.events += n;
@@ -159,6 +170,7 @@ impl<'a> Guard<'a> {
                     depth
                 };
                 self.out.yaml.extend(std::iter::repeat_n(' ', column));
+                let short_id = key.is_some_and(|end| short_id_key(text, end));
                 if seq || key.is_some() {
                     text = self.entry(text, key)?.trim_start_matches(SPACE);
                     if seq && (indicator(text, "-") || key_end(text, false)?.is_some()) {
@@ -172,7 +184,7 @@ impl<'a> Guard<'a> {
                 pending = text.is_empty() || text.starts_with('#');
                 if text.starts_with(['|', '>']) {
                     self.block_scalar(text, indent, column)?;
-                } else if !pending && !comment(self.inline(text, depth, false)?) {
+                } else if !pending && !comment(self.inline(text, depth, false, short_id)?) {
                     return Err(malformed());
                 } else {
                     self.out.yaml.push('\n');
@@ -249,7 +261,13 @@ impl<'a> Guard<'a> {
         Ok(text)
     }
 
-    fn inline(&mut self, text: &'a str, depth: usize, flow: bool) -> Result<&'a str> {
+    fn inline(
+        &mut self,
+        text: &'a str,
+        depth: usize,
+        flow: bool,
+        short_id: bool,
+    ) -> Result<&'a str> {
         if depth > MAX_DEPTH {
             return Err(depth_limit());
         }
@@ -273,7 +291,11 @@ impl<'a> Guard<'a> {
                 if colon(raw, flow).is_some() {
                     return Err(malformed());
                 }
-                plain(&mut self.out.yaml, raw)?;
+                if short_id && raw.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    write!(self.out.yaml, "'{raw}'").unwrap();
+                } else {
+                    plain(&mut self.out.yaml, raw)?;
+                }
                 Ok(&text[raw.len()..])
             }
         }
@@ -392,8 +414,10 @@ impl<'a> Guard<'a> {
                 self.out.yaml.push(',');
             }
             first = false;
+            let mut short_id = false;
             if map {
                 let end = key_end(rest, true)?.ok_or_else(malformed)?;
+                short_id = short_id_key(rest, end);
                 rest = self.entry(rest, Some(end))?;
                 rest = self.flow_space(rest)?;
             } else {
@@ -404,7 +428,7 @@ impl<'a> Guard<'a> {
                 self.out.yaml.push('~');
             } else {
                 rest = self.anchor(rest)?;
-                rest = self.inline(rest, depth + 1, true)?;
+                rest = self.inline(rest, depth + 1, true, short_id)?;
                 rest = self.flow_space(rest)?;
             }
             if rest.starts_with(close) {

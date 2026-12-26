@@ -921,6 +921,143 @@ fn udp_delayed_replies_during_partial_frame_preserve_association_and_counters() 
 }
 
 #[test]
+fn sniffer_quic_forwards_the_whole_flight_over_native_udp_and_uot() {
+    use crate::engine::outbound::{OutboundProxy, UdpReplySink};
+    use crate::engine::routing::{proxy_mode, tests::ModeGuard};
+    use crate::flow::sniff::{initial::tests::fragment, tests::client_hello};
+    use crate::protocol::{
+        Address,
+        shadowsocks::{CipherSpec, open_datagram, seal_datagram},
+        uot,
+    };
+    struct Echo;
+    impl OutboundProxy for Echo {
+        fn connect(&self) -> Result<()> {
+            Ok(())
+        }
+        fn disconnect(&self) -> Result<()> {
+            Ok(())
+        }
+        fn tag(&self) -> &str {
+            "DIRECT"
+        }
+        fn supports_udp(&self) -> bool {
+            true
+        }
+        fn test_http_latency(&self, _: &str, _: Duration) -> Result<Duration> {
+            unreachable!()
+        }
+        fn udp_submit(
+            &self,
+            target: &TargetAddr,
+            data: &[u8],
+            sink: &Arc<UdpReplySink>,
+        ) -> Result<()> {
+            assert_eq!(target, &TargetAddr::Domain("edge.example".into(), 443));
+            sink.deliver(target, data);
+            Ok(())
+        }
+    }
+    let _mode = ModeGuard::pin(proxy_mode::RULE);
+    let cfg = Config::import_yaml("sniffer: {enable: true, sniff: {QUIC: {ports: [443], override-destination: true}}}\nrules: ['DOMAIN,edge.example,DIRECT','IP-CIDR,203.0.113.8/32,REJECT,no-resolve','MATCH,DIRECT']").unwrap().config;
+    let proxy =
+        ProxyManager::new_isolated(cfg.clone(), vec![], vec![], InstanceNetwork::isolated(&cfg))
+            .unwrap();
+    let manager = proxy.outbound_manager_arc();
+    manager
+        .registry()
+        .write()
+        .insert("DIRECT".into(), Arc::new(Echo));
+    let mut inbound = config(InboundType::Shadowsocks);
+    inbound.options = [
+        ("cipher".into(), "aes-128-gcm".into()),
+        ("password".into(), PASSWORD.into()),
+        ("udp".into(), true.into()),
+    ]
+    .into();
+    let listener = ProtocolInbound::new(
+        inbound,
+        proxy.router(),
+        manager.clone(),
+        Arc::new(RwLock::new(true)),
+        &SaltHistories::default(),
+    );
+    listener.start().unwrap();
+    let addr = listener.running.lock().as_ref().unwrap().listener.addr();
+    let client = udp_socket();
+    let spec = CipherSpec::new("aes-128-gcm").unwrap();
+    let target = Address::from("203.0.113.7:443".parse::<SocketAddr>().unwrap());
+    let denied = Address::from("203.0.113.8:443".parse::<SocketAddr>().unwrap());
+    let hello = client_hello(b"edge.example");
+    let head = fragment(false, 1, 2, 0, 0, &hello[..26]);
+    let tail = fragment(false, 1, 2, 1, 26, &hello[26..]);
+    let send = |target, data: &[u8]| {
+        client
+            .send_to(&seal_datagram(PASSWORD, spec, target, data).unwrap(), addr)
+            .unwrap()
+    };
+    send(&denied, &fragment(false, 3, 4, 0, 0, &hello));
+    send(&target, &head);
+    send(&target, &tail);
+    for frame in [&head, &tail] {
+        let mut buf = [0; 1600];
+        let (n, src) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(src, addr);
+        let (source, data) = open_datagram(PASSWORD, spec, &buf[..n]).unwrap();
+        assert_eq!(source, target);
+        assert_eq!(&data, frame);
+    }
+    listener.stop().unwrap();
+    for (host, connected) in [
+        (uot::V1_HOST, false),
+        (uot::V2_HOST, false),
+        (uot::V2_HOST, true),
+    ] {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(socket.local_addr().unwrap()).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let accepted = Accepted::for_test(socket.accept().unwrap().0);
+        let router = proxy.router();
+        let outbounds = manager.clone();
+        let worker = std::thread::spawn(move || {
+            let _ = crate::engine::inbound::socks5::serve_connection(
+                accepted,
+                router,
+                outbounds,
+                Arc::default(),
+                "socks",
+                1080,
+            );
+        });
+        let mut request = vec![5, 1, 0, 5, 1, 0, 3, host.len() as u8];
+        request.extend(host.as_bytes());
+        request.extend([0, 0]);
+        if host == uot::V2_HOST {
+            request.push(u8::from(connected));
+            target.write_to_vec(&mut request).unwrap();
+        }
+        let mut framed = Vec::new();
+        for frame in [&tail, &head] {
+            if !connected {
+                framed.extend([0, 203, 0, 113, 7, 1, 187]);
+            }
+            framed.extend((frame.len() as u16).to_be_bytes());
+            framed.extend(frame);
+        }
+        request.extend_from_slice(&framed);
+        stream.write_all(&request).unwrap();
+        let mut reply = [0; 12];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply[..4], &[5, 0, 5, 0]);
+        let mut actual = vec![0; framed.len()];
+        stream.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, framed);
+        drop(stream);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn shadowsocks_authenticates_before_routing_and_drops_replays_across_restarts() {
     use crate::protocol::Address;
     use crate::protocol::shadowsocks::{

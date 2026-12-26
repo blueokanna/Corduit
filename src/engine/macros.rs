@@ -204,28 +204,28 @@ macro_rules! get_option {
     };
     ($options:expr, $key:expr, u16) => {
         $options.get($key).and_then(|v| match v {
-            nextjson::Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
+            nextjson::Value::Number(n) => n.as_u128().and_then(|n| u16::try_from(n).ok()),
             nextjson::Value::String(s) => s.parse::<u16>().ok(),
             _ => None,
         })
     };
     ($options:expr, $key:expr, u32) => {
         $options.get($key).and_then(|v| match v {
-            nextjson::Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
+            nextjson::Value::Number(n) => n.as_u128().and_then(|n| u32::try_from(n).ok()),
             nextjson::Value::String(s) => s.parse::<u32>().ok(),
             _ => None,
         })
     };
     ($options:expr, $key:expr, u64) => {
         $options.get($key).and_then(|v| match v {
-            nextjson::Value::Number(n) => n.as_u64(),
+            nextjson::Value::Number(n) => n.as_u128().and_then(|n| u64::try_from(n).ok()),
             nextjson::Value::String(s) => s.parse::<u64>().ok(),
             _ => None,
         })
     };
     ($options:expr, $key:expr, i64) => {
         $options.get($key).and_then(|v| match v {
-            nextjson::Value::Number(n) => n.as_i64(),
+            nextjson::Value::Number(n) => n.as_i128().and_then(|n| i64::try_from(n).ok()),
             nextjson::Value::String(s) => s.parse::<i64>().ok(),
             _ => None,
         })
@@ -238,7 +238,10 @@ macro_rules! get_option {
                 "false" | "no" | "0" | "off" => Some(false),
                 _ => None,
             },
-            nextjson::Value::Number(n) => n.as_i64().map(|n| n != 0),
+            nextjson::Value::Number(n) => n
+                .as_i128()
+                .and_then(|n| i64::try_from(n).ok())
+                .map(|n| n != 0),
             _ => None,
         })
     };
@@ -594,6 +597,7 @@ mod tests {
             ("max_u32", Value::from(u32::MAX)),
             ("overflow_u32", Value::from(u64::from(u32::MAX) + 1)),
             ("negative", Value::from(-1)),
+            ("fraction", Value::from(1.5)),
         ]);
         assert_eq!(get_option!(map, "max_u16", u16), Some(u16::MAX));
         assert_eq!(get_option!(map, "overflow_u16", u16), None);
@@ -601,6 +605,11 @@ mod tests {
         assert_eq!(get_option!(map, "overflow_u32", u32), None);
         assert_eq!(get_option!(map, "negative", u16), None);
         assert_eq!(get_option!(map, "negative", u32), None);
+        assert_eq!(get_option!(map, "fraction", u16), None);
+        assert_eq!(get_option!(map, "fraction", u32), None);
+        assert_eq!(get_option!(map, "fraction", u64), None);
+        assert_eq!(get_option!(map, "fraction", i64), None);
+        assert_eq!(get_option!(map, "fraction", bool), None);
     }
 
     #[test]

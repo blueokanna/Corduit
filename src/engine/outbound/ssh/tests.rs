@@ -219,14 +219,8 @@ fn sshd_loopback() {
     worker.join().unwrap();
 }
 
-#[cfg(all(target_os = "linux", feature = "ip-tunnel"))]
-#[test]
-#[ignore = "requires PermitTunnel and a provisioned loopback OpenSSH peer"]
-fn sshd_udp_loopback() {
-    use crate::engine::outbound::UdpReplySink;
-    use std::net::UdpSocket;
-
-    let mut cfg = external_sshd_config();
+#[cfg(feature = "ip-tunnel")]
+fn connected_tunnel(mut cfg: OutboundConfig) -> SshOutbound {
     cfg.options.insert("udp".into(), true.into());
     cfg.options
         .insert("udp-tunnel-unit".into(), nextjson::Value::from(75u64));
@@ -237,6 +231,64 @@ fn sshd_udp_loopback() {
     let proxy = SshOutbound::new(cfg).unwrap();
     assert!(proxy.supports_udp());
     proxy.connect().unwrap();
+    proxy
+}
+
+#[cfg(feature = "ip-tunnel")]
+fn check_tunnel_replies(proxy: &SshOutbound, target: TargetAddr, count: u16) {
+    use crate::engine::outbound::UdpReplySink;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink = UdpReplySink::new(move |address, bytes| {
+        let _ = tx.send((address.clone(), bytes.to_vec()));
+    });
+    for i in 0..count {
+        // Alternate odd-length packets and full-MTU IPv6 datagrams.
+        let mut payload = vec![i as u8; 1352 - usize::from(i % 2)];
+        payload[..2].copy_from_slice(&i.to_be_bytes());
+        proxy.udp_submit(&target, &payload, &sink).unwrap();
+        for expected in [payload.as_slice(), b"second"] {
+            let (source, bytes) = rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|error| panic!("{target:?} packet {i}: {error}"));
+            assert_eq!(source, target);
+            assert_eq!(bytes, expected);
+        }
+    }
+}
+
+#[cfg(feature = "ip-tunnel")]
+#[test]
+#[ignore = "build tests/fixtures/ssh-tun and set CORDUIT_SSH_TUN_PEER"]
+fn ssh_udp_independent_dual_stack_peer() {
+    use crate::engine::outbound::test_peer::Peer;
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    let mut peer = Peer(
+        Command::new(std::env::var_os("CORDUIT_SSH_TUN_PEER").unwrap())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready = String::new();
+    io::BufReader::new(peer.0.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let (port, pin) = ready.trim().split_once(' ').unwrap();
+    let proxy = connected_tunnel(config(port.parse().unwrap(), pin));
+    // Cross the independent peer's 2 MiB channel window on a single login.
+    for address in ["10.75.0.1:5353", "[fd75::1]:5353"] {
+        check_tunnel_replies(&proxy, TargetAddr::Ip(address.parse().unwrap()), 820);
+    }
+    proxy.disconnect().unwrap();
+    assert!(peer.0.wait().unwrap().success());
+}
+
+#[cfg(all(target_os = "linux", feature = "ip-tunnel"))]
+#[test]
+#[ignore = "requires PermitTunnel and a provisioned loopback OpenSSH peer"]
+fn sshd_udp_loopback() {
+    use std::net::UdpSocket;
+    let proxy = connected_tunnel(external_sshd_config());
     for origin in ["10.75.0.1:0", "[fd75::1]:0"] {
         let socket = UdpSocket::bind(origin).unwrap();
         socket
@@ -253,21 +305,7 @@ fn sshd_udp_loopback() {
                 socket.send_to(b"second", source).unwrap();
             }
         });
-        let (tx, rx) = std::sync::mpsc::channel();
-        let sink = UdpReplySink::new(move |address, bytes| {
-            let _ = tx.send((address.clone(), bytes.to_vec()));
-        });
-        for i in 0..553u16 {
-            let mut payload = vec![i as u8; 1352];
-            payload[..2].copy_from_slice(&i.to_be_bytes());
-            proxy.udp_submit(&target, &payload, &sink).unwrap();
-            let one = rx
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap_or_else(|error| panic!("{origin} packet {i}: {error}"));
-            let two = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            assert_eq!(one, (target.clone(), payload));
-            assert_eq!(two, (target.clone(), b"second".to_vec()));
-        }
+        check_tunnel_replies(&proxy, target, 553);
         worker.join().unwrap();
     }
     proxy.disconnect().unwrap();

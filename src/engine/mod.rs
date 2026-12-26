@@ -69,8 +69,10 @@ pub mod connection_tracker;
 pub use crate::common::error;
 pub use crate::geodata::{geo, geoip, mmdb};
 pub mod health_check;
+pub mod http_module;
 pub mod inbound;
 pub mod logging;
+pub mod module_tasks;
 pub(crate) mod network;
 pub mod outbound;
 mod predicate;
@@ -79,6 +81,7 @@ pub mod provider_updater;
 pub mod proxy;
 pub mod proxy_provider;
 pub mod random;
+pub mod resources;
 pub mod routing;
 pub mod rule_provider;
 pub mod ruleset;
@@ -115,6 +118,7 @@ use std::time::Instant;
 /// The main Corduit proxy server
 pub struct Corduit {
     config: Config,
+    tasks: std::sync::Arc<module_tasks::TaskRegistry>,
     proxy_manager: std::sync::Arc<ProxyManager>,
     traffic_stats: std::sync::Arc<TrafficStatsManager>,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -127,6 +131,11 @@ pub struct Corduit {
 }
 
 impl Corduit {
+    /// Local, explicitly bound WASM programs for non-HTTP module actions.
+    pub fn module_tasks(&self) -> &std::sync::Arc<module_tasks::TaskRegistry> {
+        &self.tasks
+    }
+
     /// Create an embedded engine with its own resolver, routing state and connections.
     pub fn new(config: Config) -> Result<Self> {
         Self::from_profile(ImportedConfig {
@@ -163,6 +172,10 @@ impl Corduit {
         self.network.activate(
             &self.config,
             self.proxy_manager.router().dns_lookup(&self.config, None),
+            network::dns_dial(
+                &self.proxy_manager.outbound_manager_arc(),
+                &self.proxy_manager.router(),
+            ),
         )
     }
 
@@ -232,6 +245,7 @@ impl Corduit {
 
         Ok(Self {
             config,
+            tasks: std::sync::Arc::default(),
             proxy_manager: std::sync::Arc::new(proxy_manager),
             traffic_stats: std::sync::Arc::new(traffic_stats),
             running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

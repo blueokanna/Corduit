@@ -4,6 +4,7 @@ mod wire;
 
 pub(super) use self::wire::MAX_QUERY;
 use self::wire::Request;
+use crate::common::domain::{HOST_GLOB, filter_glob, host_matches};
 use crate::common::lru::LruCache;
 use crate::dns::engine_resolver::{
     AddressAnswer, NegativeDnsAnswer, negative_dns_answer, resolver,
@@ -12,8 +13,11 @@ use crate::dns::pattern::{
     LOCAL_HOSTNAME_SUFFIXES, any_suffix_matches, normalize_suffix, suffix_matches,
 };
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
+use crate::tun_config::REJECT_ADDRESS;
 pub(super) use crate::tun_config::{DEFAULT_DNS_PORT, Transport};
-pub use crate::tun_config::{DnsInterception, FakeIpConfig, validate_interception};
+pub use crate::tun_config::{
+    DnsInterception, FakeIpConfig, PreMatcher, PreRejection, validate_interception,
+};
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, VecDeque};
 use parking_lot::{Mutex, RwLock};
@@ -75,7 +79,12 @@ struct Leases {
 
 impl Leases {
     fn new(config: &FakeIpConfig, next: u32) -> Self {
-        let unused = config.pool_size.saturating_sub(FIRST_FAKE_IP_OFFSET);
+        // This address can be returned by a refreshed policy while older
+        // Fake-IP leases are still live. Never lease it to a real name.
+        let reserved = u32::from(REJECT_ADDRESS)
+            .checked_sub(u32::from(config.range_start))
+            .is_some_and(|n| (FIRST_FAKE_IP_OFFSET..config.pool_size).contains(&n));
+        let unused = config.pool_size.saturating_sub(FIRST_FAKE_IP_OFFSET) - u32::from(reserved);
         Self {
             names: BTreeMap::new(),
             addresses: LruCache::new(
@@ -112,14 +121,19 @@ impl Leases {
             return Ok(ip);
         }
         let ip = if self.unused > 0 {
-            let addr = u32::from(config.range_start)
-                .checked_add(self.next)
-                .ok_or(SolidTcpError::FakeIpPoolExhausted)?;
+            let addr = loop {
+                let addr = u32::from(config.range_start)
+                    .checked_add(self.next)
+                    .ok_or(SolidTcpError::FakeIpPoolExhausted)?;
+                self.next += 1;
+                if self.next == config.pool_size {
+                    self.next = FIRST_FAKE_IP_OFFSET;
+                }
+                if addr != u32::from(REJECT_ADDRESS) {
+                    break addr;
+                }
+            };
             self.unused -= 1;
-            self.next += 1;
-            if self.next == config.pool_size {
-                self.next = FIRST_FAKE_IP_OFFSET;
-            }
             Ipv4Addr::from(addr)
         } else {
             if self.recycled.is_empty() {
@@ -180,9 +194,12 @@ impl FakeIpPool {
 
     /// Reserved offsets can never be stale DNS answers.
     pub(super) fn is_allocatable(&self, ip: Ipv4Addr) -> bool {
-        u32::from(ip)
-            .checked_sub(u32::from(self.config.range_start))
-            .is_some_and(|offset| (FIRST_FAKE_IP_OFFSET..self.config.pool_size).contains(&offset))
+        ip != REJECT_ADDRESS
+            && u32::from(ip)
+                .checked_sub(u32::from(self.config.range_start))
+                .is_some_and(|offset| {
+                    (FIRST_FAKE_IP_OFFSET..self.config.pool_size).contains(&offset)
+                })
     }
 
     pub fn cleanup(&self) {
@@ -286,14 +303,18 @@ impl ClientDnsMode {
 /// comparisons rather than parsing.
 #[derive(Debug, Clone)]
 pub struct ClientDnsSettings {
+    /// Consult the current rule table without keeping an obsolete engine alive.
+    pub pre_match: Option<std::sync::Weak<dyn PreMatcher>>,
     pub mode: ClientDnsMode,
     /// Which TUN destinations are handled locally and whether to force real answers.
     pub interception: DnsInterception,
     pub fake_ip: FakeIpConfig,
-    /// `fake-ip-filter`: suffixes that must always receive a real address.
+    /// `fake-ip-filter` suffixes, label patterns and explicit whole-host globs.
     pub filter: Vec<String>,
     /// `hosts`: name to addresses, keys lower-cased.
     pub hosts: Vec<(String, Vec<IpAddr>)>,
+    /// Alias owners require actual resolution even when the default is Fake-IP.
+    pub aliases: std::collections::HashSet<recurse_x::Name>,
     /// Resolve and answer `AAAA` queries. When false every `AAAA` query gets an
     /// empty answer, which makes a client fall back to `A` instead of stalling
     /// on a v6 path the tunnel may not carry; that is why it defaults to false.
@@ -305,11 +326,13 @@ pub struct ClientDnsSettings {
 impl Default for ClientDnsSettings {
     fn default() -> Self {
         Self {
+            pre_match: None,
             mode: ClientDnsMode::FakeIp,
             interception: DnsInterception::default(),
             fake_ip: FakeIpConfig::default(),
             filter: Vec::new(),
             hosts: Vec::new(),
+            aliases: Default::default(),
             ipv6: false,
             fake_ip_ttl: FAKE_IP_TTL_SECS,
         }
@@ -339,7 +362,12 @@ impl ClientDnsSettings {
         hosts: &[(String, Vec<IpAddr>)],
     ) -> std::result::Result<Self, String> {
         let mut normalized = Vec::with_capacity(filter.size_hint().0);
+        let mut globs = 0;
         for entry in filter.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(pattern) = filter_glob(entry, &mut globs)? {
+                normalized.push(format!("{HOST_GLOB}{pattern}"));
+                continue;
+            }
             let pattern = DomainPattern::parse(entry).map_err(|e| e.to_string())?;
             normalized.push(match pattern {
                 DomainPattern::Any | DomainPattern::Wildcard(_) => entry.to_ascii_lowercase(),
@@ -362,10 +390,12 @@ impl ClientDnsSettings {
 
         Ok(Self {
             mode,
+            pre_match: None,
             interception: DnsInterception::default(),
             fake_ip: FakeIpConfig::from_cidr(fake_ip_range)?,
             filter: normalized,
             hosts: static_hosts,
+            aliases: Default::default(),
             ipv6: false,
             fake_ip_ttl: FAKE_IP_TTL_SECS,
         })
@@ -412,12 +442,15 @@ impl ClientDnsSettings {
 /// means there is exactly one owner for each fact and no way for two copies to
 /// disagree.
 struct AnswerPolicy {
+    pre_match: Option<std::sync::Weak<dyn PreMatcher>>,
     mode: ClientDnsMode,
     interception: DnsInterception,
     filter: Vec<String>,
     patterns: Vec<DomainPattern>,
+    host_globs: Vec<String>,
     rule_filter: Option<crate::tun_config::FakeIpMatcher>,
     hosts: HostsTable,
+    aliases: std::collections::HashSet<recurse_x::Name>,
     ipv6: bool,
     fake_ip_ttl: u32,
 }
@@ -432,8 +465,21 @@ impl AnswerPolicy {
             }
         }
         let mut patterns = Vec::new();
+        let mut host_globs = Vec::new();
+        let mut globs = 0;
         let mut filter = Vec::new();
         for entry in settings.filter {
+            match filter_glob(&entry, &mut globs) {
+                Ok(Some(pattern)) => {
+                    host_globs.push(pattern);
+                    continue;
+                }
+                Err(error) => {
+                    warn!(%error, "Invalid Fake-IP host glob");
+                    continue;
+                }
+                Ok(None) => (),
+            }
             match DomainPattern::parse(&entry) {
                 Ok(pattern @ (DomainPattern::Any | DomainPattern::Wildcard(_))) => {
                     patterns.push(pattern)
@@ -445,6 +491,7 @@ impl AnswerPolicy {
         filter.sort_unstable();
         filter.dedup();
         Self {
+            pre_match: settings.pre_match,
             mode: if settings.interception.native() {
                 ClientDnsMode::Normal
             } else {
@@ -453,8 +500,10 @@ impl AnswerPolicy {
             interception: settings.interception,
             filter,
             patterns,
+            host_globs,
             rule_filter: None,
             hosts,
+            aliases: settings.aliases,
             ipv6: settings.ipv6,
             fake_ip_ttl: settings.fake_ip_ttl,
         }
@@ -472,6 +521,23 @@ impl AnswerPolicy {
             || self.rule_filter.as_ref().is_some_and(|rule| rule(domain))
         {
             return true;
+        }
+        if !self.host_globs.is_empty() && domain.is_ascii() {
+            let host = domain.strip_suffix('.').unwrap_or(domain);
+            let lower;
+            let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+                lower = host.to_ascii_lowercase();
+                &lower
+            } else {
+                host
+            };
+            if self
+                .host_globs
+                .iter()
+                .any(|pattern| host_matches(pattern, host))
+            {
+                return true;
+            }
         }
         if self.filter.is_empty() {
             return false;
@@ -499,6 +565,8 @@ impl AnswerPolicy {
 /// What the responder wants done with a query.
 #[derive(Debug)]
 pub enum DnsVerdict {
+    /// Consume this question without writing a response or forwarding it.
+    Drop,
     /// Send these bytes back to the client. `faked_domain` is set when a fake
     /// address was allocated, for stats and for the reverse mapping.
     Answer {
@@ -514,6 +582,7 @@ pub enum DnsVerdict {
 /// Only client DNS answers create an observation. Shared CDN addresses are
 /// deliberately ambiguous; guessing a hostname would select the wrong rule.
 struct ObservedDomain {
+    network: u64,
     name: Option<Arc<str>>,
     expires: Instant,
 }
@@ -546,14 +615,18 @@ impl DnsHandler {
         }
     }
 
-    fn observe(&self, domain: &str, addresses: &[IpAddr], ttl: u32) {
+    fn observe(&self, domain: &str, addresses: &[IpAddr], ttl: u32, network: u64) {
         let now = Instant::now();
         let expires = now + Duration::from_secs(u64::from(ttl));
         let domain = domain.trim_end_matches('.');
         let mut name = None;
         let mut observed = self.observed.lock();
+        if network != courierust::courierust_net::outbound::generation() {
+            return;
+        }
         for ip in addresses {
             if let Some(previous) = observed.get_mut(ip)
+                && previous.network == network
                 && previous.expires > now
             {
                 if !previous
@@ -574,6 +647,7 @@ impl DnsHandler {
             observed.put(
                 *ip,
                 ObservedDomain {
+                    network,
                     name: Some(Arc::clone(name)),
                     expires,
                 },
@@ -590,7 +664,9 @@ impl DnsHandler {
     pub(super) fn observed_shared(&self, ip: IpAddr) -> Option<Arc<str>> {
         let mut observed = self.observed.lock();
         let entry = observed.get(&ip)?;
-        if entry.expires <= Instant::now() {
+        if entry.expires <= Instant::now()
+            || entry.network != courierust::courierust_net::outbound::generation()
+        {
             observed.pop(&ip);
             return None;
         }
@@ -634,14 +710,42 @@ impl DnsHandler {
         self.handle_query_for(data, Transport::Udp)
     }
 
+    pub(super) fn pre_matcher(&self) -> Option<Arc<dyn PreMatcher>> {
+        self.policy.pre_match.as_ref()?.upgrade()
+    }
+
     pub(super) fn handle_query_for(&self, data: &[u8], transport: Transport) -> Result<DnsVerdict> {
         let request = Request::parse_for(data, transport)?;
         let query = &request.query;
+        if query.qclass == RrClass::IN.to_u16()
+            && !query.domain.is_empty()
+            && !request.unsupported_edns()
+            && let Some(policy) = self
+                .pre_matcher()
+                .and_then(|rules| rules.reject_dns(&query.domain))
+        {
+            let addresses: &[IpAddr] = match policy {
+                PreRejection::Drop => return Ok(DnsVerdict::Drop),
+                PreRejection::NoDrop if query.qtype == DnsQueryType::A => {
+                    &[IpAddr::V4(REJECT_ADDRESS)]
+                }
+                _ => &[],
+            };
+            return Ok(DnsVerdict::Answer {
+                bytes: request.answer(Rcode::NOERROR, addresses, 0)?,
+                faked_domain: None,
+            });
+        }
         let supported = query.qclass == RrClass::IN.to_u16()
             && matches!(query.qtype, DnsQueryType::A | DnsQueryType::AAAA);
         // Only the legacy UDP responder forwards other record types. Explicitly
         // intercepted queries must not escape to the original destination.
-        if !supported && transport == Transport::Udp && self.policy.interception.automatic() {
+        let alias = self.policy.aliases.contains(request.name());
+        if !supported
+            && !alias
+            && transport == Transport::Udp
+            && self.policy.interception.automatic()
+        {
             return Ok(DnsVerdict::Forward);
         }
         let want_v6 = query.qtype == DnsQueryType::AAAA;
@@ -649,8 +753,9 @@ impl DnsHandler {
             request.answer(Rcode::BADVERS, &[], 0)?
         } else if !supported {
             if query.qclass == RrClass::IN.to_u16()
-                && self.policy.interception.native()
-                && let Some(engine) = resolver()
+                && (self.policy.interception.native() || alias)
+                && let Some(engine) =
+                    resolver().filter(|engine| !alias || engine.has_alias(request.name()))
             {
                 request.native_record(&engine)?
             } else {
@@ -660,10 +765,11 @@ impl DnsHandler {
             request.answer(Rcode::NOERROR, &[], 0)?
         } else if let Some(addresses) = self.policy.hosts.lookup(request.name()) {
             self.build_address_response(&request, addresses, HOSTS_TTL_SECS)?
-        } else if self.policy.mode == ClientDnsMode::Normal
+        } else if alias
+            || self.policy.mode == ClientDnsMode::Normal
             || self.policy.is_filtered(&query.domain, request.name())
         {
-            self.build_real_answer(&request, self.resolve_real(&query.domain, want_v6))?
+            self.build_real_answer(&request, self.resolve_real(&request, want_v6, alias))?
         } else if want_v6 {
             request.answer(Rcode::NOERROR, &[], 0)?
         } else {
@@ -689,6 +795,9 @@ impl DnsHandler {
         answer: std::result::Result<ClientDnsAnswer, String>,
     ) -> Result<Vec<u8>> {
         let query = &request.query;
+        if request.network != courierust::courierust_net::outbound::generation() {
+            return request.answer(Rcode::SERVFAIL, &[], 0);
+        }
         match answer {
             Ok(ClientDnsAnswer::Addresses(AddressAnswer { addresses, ttl })) => {
                 tracing::debug!(
@@ -715,10 +824,21 @@ impl DnsHandler {
     /// an absent resolver permits the system path; errors cannot bypass policy.
     fn resolve_real(
         &self,
-        domain: &str,
+        request: &Request,
         want_v6: bool,
+        alias: bool,
     ) -> std::result::Result<ClientDnsAnswer, String> {
-        let engine = resolver()
+        let domain = &request.query.domain;
+        let active = resolver();
+        // A detached alias must not fall through to the system resolver.
+        if alias
+            && !active
+                .as_ref()
+                .is_some_and(|engine| engine.has_alias(request.name()))
+        {
+            return Err("DNS alias unavailable".into());
+        }
+        let engine = active
             .map(|engine| engine.address_answer(domain, want_v6))
             .or_else(|| {
                 crate::dns::trusted::is_active()
@@ -748,7 +868,7 @@ impl DnsHandler {
         let wanted = select_family(addresses, query.qtype, request.answer_limit());
         let bytes = request.answer(Rcode::NOERROR, &wanted, ttl)?;
         if bytes.u16_at(6).is_ok_and(|count| count > 0) {
-            self.observe(&query.domain, &wanted, ttl);
+            self.observe(&query.domain, &wanted, ttl, request.network);
         }
         Ok(bytes)
     }
@@ -812,8 +932,12 @@ fn with_system_fallback(
 
 /// One system-resolver lookup, restricted to the requested family.
 fn system_lookup(domain: &str, want_v6: bool) -> std::result::Result<Vec<IpAddr>, String> {
-    let mut wanted =
-        crate::common::socket::resolve_system_ips(domain).map_err(|error| error.to_string())?;
+    let mut wanted = if want_v6 {
+        crate::common::socket::resolve_system_ips(domain)
+    } else {
+        crate::dns::system::ipv4(domain)
+    }
+    .map_err(|error| error.to_string())?;
     wanted.retain(|ip| ip.is_ipv6() == want_v6);
     if wanted.is_empty() {
         Err("no address of the requested family".to_string())
@@ -1073,7 +1197,7 @@ mod tests {
                 // No allocation happened, so no answer can name a pool address.
                 assert_eq!(u16::from_be_bytes([bytes[6], bytes[7]]), 0);
             }
-            DnsVerdict::Forward => panic!("an A query must be answered, not forwarded"),
+            DnsVerdict::Forward | DnsVerdict::Drop => panic!("expected an A response"),
         }
         assert_eq!(pool.size(), 0);
     }
@@ -1142,6 +1266,116 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "installs the process DNS resolver, run serially"]
+    fn imported_dns_qx_alias_in_fake_ip_mode_keeps_the_original_observation() {
+        use crate::dns::engine_resolver::{EngineDnsSettings, clear, configure};
+        let source = "app.example";
+        let target = "pinned.example";
+        let ip = Ipv4Addr::new(192, 0, 2, 42);
+        configure(EngineDnsSettings {
+            aliases: [(source.into(), target.into())].into(),
+            hosts: [(target.into(), ip.into())].into(),
+            ..Default::default()
+        });
+        let (handler, pool) = handler(ClientDnsSettings {
+            aliases: [recurse_x::Name::from_ascii(source).unwrap()].into(),
+            ..fake_ip_mode()
+        });
+        let ask = |kind, transport| {
+            let DnsVerdict::Answer {
+                bytes,
+                faked_domain: None,
+            } = handler
+                .handle_query_for(&query_bytes(44, source, kind), transport)
+                .unwrap()
+            else {
+                panic!("unexpected fake address")
+            };
+            Message::parse(&bytes).unwrap()
+        };
+        for transport in [Transport::Tcp, Transport::Udp] {
+            assert_eq!(ask(1, transport).answers[0].rdata, RData::A(ip));
+            assert_eq!(
+                ask(5, transport).answers[0].rdata,
+                RData::Cname(recurse_x::Name::from_ascii(target).unwrap())
+            );
+            assert_eq!(handler.observed_domain(ip.into()).as_deref(), Some(source));
+        }
+        clear();
+        assert_eq!(ask(1, Transport::Udp).flags.rcode, Rcode::SERVFAIL);
+        assert_eq!(pool.size(), 0);
+    }
+
+    #[test]
+    fn imported_real_ip_filters_are_anchored_before_fake_ip_allocation() {
+        use crate::engine::{Config, ProfileEdits};
+        let profile =
+            Config::import_yaml("mixed-port: 17890\ndns: {fake-ip-filter: [existing.test]}")
+                .unwrap();
+        let (edits, _) = ProfileEdits::parse_module(
+            "[General]\nalways-real-ip = %APPEND% *-update.xoyocdn.com, xg-flow.xoyo.com, ?.box.test, *.only.test, 192.0.2.?, DC._msDCS.*.*",
+            &Default::default(),
+        ).unwrap();
+        let (profile, report) = edits.apply(profile).unwrap();
+        assert_eq!(report.real_ip_hosts, 6);
+        let profile = Config::import_yaml(&profile.to_yaml().unwrap()).unwrap();
+        let settings = ClientDnsSettings::from_parts(
+            ClientDnsMode::FakeIp,
+            "198.18.0.0/16",
+            &profile.config.dns.fake_ip_filter,
+            &[],
+        )
+        .unwrap()
+        .with_interception("hijack", &[])
+        .unwrap();
+        let (handler, pool) = handler(settings);
+        for host in [
+            "foo-update.xoyocdn.com",
+            "FOO.BAR-Update.XoyoCDN.COM.",
+            "xg-flow.xoyo.com",
+            "A.box.test",
+            "a.b.only.test",
+            "child.existing.test",
+            "dc._msdcs.example.test",
+        ] {
+            assert!(filtered(&handler.policy, host), "{host}");
+        }
+        for host in [
+            "update.xoyocdn.com",
+            "xg-flow.xoyo.com.evil",
+            "child.xg-flow.xoyo.com",
+            "ab.box.test",
+            "dc.msdcs.example.test",
+            "only.test",
+        ] {
+            assert!(!filtered(&handler.policy, host), "{host}");
+        }
+        for transport in [Transport::Tcp, Transport::Udp] {
+            let DnsVerdict::Answer {
+                bytes,
+                faked_domain: None,
+            } = handler
+                .handle_query_for(&query_bytes(1, "192.0.2.9", 1), transport)
+                .unwrap()
+            else {
+                panic!("expected real address")
+            };
+            assert_eq!(
+                Message::parse(&bytes).unwrap().answers[0].rdata,
+                RData::A(Ipv4Addr::new(192, 0, 2, 9))
+            );
+            assert!(matches!(
+                handler.handle_query_for(&query_bytes(2, "192.0.2.10", 1), transport),
+                Ok(DnsVerdict::Answer {
+                    faked_domain: Some(_),
+                    ..
+                })
+            ));
+        }
+        assert_eq!(pool.size(), 1);
+    }
+
+    #[test]
     fn profile_filter_suffixes_are_honoured_and_normalized() {
         let settings = ClientDnsSettings::from_parts(
             ClientDnsMode::FakeIp,
@@ -1184,7 +1418,7 @@ mod tests {
 
         match verdict {
             DnsVerdict::Answer { faked_domain, .. } => assert!(faked_domain.is_none()),
-            DnsVerdict::Forward => panic!("an A query must be answered, not forwarded"),
+            DnsVerdict::Forward | DnsVerdict::Drop => panic!("expected an A response"),
         }
         assert_eq!(pool.size(), 0);
     }
@@ -1604,6 +1838,28 @@ mod tests {
     }
 
     #[test]
+    fn late_real_dns_answers_fail_without_invalidating_fake_ip_leases() {
+        let (handler, pool) = handler(fake_ip_mode());
+        let ip = pool.allocate("pinned.example").unwrap();
+        let mut request = Request::parse(&query_bytes(9, "late.example", 1)).unwrap();
+        request.network = request.network.wrapping_sub(1);
+        for answer in [
+            ClientDnsAnswer::Addresses(AddressAnswer {
+                addresses: vec![v4("192.0.2.1")],
+                ttl: 30,
+            }),
+            ClientDnsAnswer::NxDomain,
+            ClientDnsAnswer::NoData,
+        ] {
+            let bytes = handler.build_real_answer(&request, Ok(answer)).unwrap();
+            let response = Message::parse(&bytes).unwrap();
+            assert_eq!(response.flags.rcode, Rcode::SERVFAIL);
+            assert!(response.answers.is_empty());
+        }
+        assert_eq!(pool.allocate("pinned.example").unwrap(), ip);
+    }
+
+    #[test]
     fn client_real_answers_never_outlive_the_resolver_ttl() {
         let (handler, _) = handler(fake_ip_mode());
         let request = Request::parse(&query_bytes(9, "short.example", 1)).unwrap();
@@ -1887,14 +2143,16 @@ mod tests {
     fn observed_names_expire_and_shared_addresses_are_not_guessed() {
         let handler = DnsHandler::new(Arc::new(FakeIpPool::new()), &ClientDnsSettings::default());
         let ip = v4("192.0.2.42");
-        handler.observe("API.BILIBILI.COM.", &[ip], 60);
+        let network = courierust::courierust_net::outbound::generation();
+        handler.observe("API.BILIBILI.COM.", &[ip], 60, network);
+        handler.observe("late.invalid", &[ip], 60, network.wrapping_sub(1));
         assert_eq!(
             handler.observed_domain(ip).as_deref(),
             Some("api.bilibili.com")
         );
-        handler.observe("another.example", &[ip], 60);
+        handler.observe("another.example", &[ip], 60, network);
         assert_eq!(handler.observed_domain(ip), None);
-        handler.observe("api.bilibili.com", &[ip], 0);
+        handler.observe("api.bilibili.com", &[ip], 0, network);
         assert_eq!(handler.observed_domain(ip), None);
     }
 }

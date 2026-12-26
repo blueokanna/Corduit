@@ -1,6 +1,6 @@
 //! Bind leaf operations to their manager's socket policy and traffic counters.
 //! TCP accounting stays in the copy loop. UDP replies are counted by UdpReplySink.
-use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink};
+use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink, mapped};
 use crate::common::CancellationToken;
 use crate::common::socket::DialContext;
 use crate::common::stream::BoxStream;
@@ -38,6 +38,14 @@ impl MeteredOutbound {
             tracker.add_global_upload(size as u64);
         }
     }
+
+    fn destination(&self, target: &TargetAddr) -> Result<Option<TargetAddr>> {
+        if self.direct {
+            Ok(None)
+        } else {
+            mapped::destination(target)
+        }
+    }
 }
 
 impl TcpDialer for MeteredOutbound {
@@ -52,7 +60,10 @@ impl TcpDialer for MeteredOutbound {
             .inner
             .tcp_dialer()
             .ok_or_else(|| Error::protocol("Outbound requires its own TCP relay"))?;
-        self.dial.try_scope(|| dialer.dial_tcp(cancel, target))
+        self.dial.try_scope(|| {
+            let mapped = self.destination(target)?;
+            dialer.dial_tcp(cancel, mapped.as_ref().unwrap_or(target))
+        })
     }
 }
 
@@ -113,6 +124,7 @@ impl OutboundProxy for MeteredOutbound {
             );
         }
         self.dial.try_scope(|| {
+            let target = self.destination(&target)?.unwrap_or(target);
             self.inner
                 .relay_tcp_with_connection(inbound, target, connection)
         })
@@ -128,8 +140,11 @@ impl OutboundProxy for MeteredOutbound {
         let sent = if self.direct {
             self.inner.try_udp_submit(target, data, sink)?
         } else {
-            self.dial
-                .try_scope(|| self.inner.try_udp_submit(target, data, sink))?
+            self.dial.try_scope(|| {
+                mapped::try_submit(target, sink, |addr, recipient| {
+                    self.inner.try_udp_submit(addr, data, recipient)
+                })
+            })?
         };
         if sent {
             self.uploaded(&sink.tracker, data.len());
@@ -137,15 +152,24 @@ impl OutboundProxy for MeteredOutbound {
         Ok(sent)
     }
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
-        self.dial
-            .try_scope(|| self.inner.udp_submit(target, data, sink))?;
+        self.dial.try_scope(|| {
+            if self.direct {
+                self.inner.udp_submit(target, data, sink)
+            } else {
+                mapped::submit(target, sink, |addr, recipient| {
+                    self.inner.udp_submit(addr, data, recipient)
+                })
+            }
+        })?;
         self.uploaded(&sink.tracker, data.len());
         Ok(())
     }
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
-        let reply = self
-            .dial
-            .try_scope(|| self.inner.relay_udp_packet(target, data))?;
+        let reply = self.dial.try_scope(|| {
+            let mapped = self.destination(target)?;
+            self.inner
+                .relay_udp_packet(mapped.as_ref().unwrap_or(target), data)
+        })?;
         self.uploaded(&self.tracker, data.len());
         if self.direct {
             self.tracker.add_direct_download(reply.len() as u64);

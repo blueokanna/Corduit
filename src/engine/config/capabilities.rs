@@ -76,7 +76,7 @@ impl Config {
                     Snell => inbound
                         .options
                         .get("version")
-                        .map_or(Some(4), |v| v.as_u64()),
+                        .map_or(Some(4), crate::common::json_map::exact_u64),
                     _ => None,
                 },
                 missing_feature: kind.disabled_feature(),
@@ -123,7 +123,16 @@ impl OutboundConfig {
             return Some(("plugin", "shadowtls"));
         }
         if !cfg!(feature = "quic")
-            && self.outbound_type == OutboundType::Masque
+            && self.outbound_type == OutboundType::Naive
+            && self.options.get("quic").and_then(|v| v.as_bool()) == Some(true)
+        {
+            return Some(("quic", "quic"));
+        }
+        if !cfg!(feature = "quic")
+            && matches!(
+                self.outbound_type,
+                OutboundType::Masque | OutboundType::Naive
+            )
             && self
                 .options
                 .get("alpn")
@@ -168,27 +177,19 @@ impl OutboundConfig {
                         5
                     })
                 },
-                |version| version.as_u64(),
+                crate::common::json_map::exact_u64,
             ),
-            Hysteria | GostRelay => Some(1),
+            Hysteria | GostRelay | AnyConnect => Some(1),
             Hysteria2 | Ikev2 | Ssh => Some(2),
-            ShadowTls => Some(
-                self.options
-                    .get("version")
-                    .and_then(|value| {
-                        value
-                            .as_u64()
-                            .or_else(|| value.as_str()?.trim().parse().ok())
-                    })
-                    .unwrap_or(3),
-            ),
+            ShadowTls => self.options.get("version").map_or(Some(3), |value| {
+                crate::common::json_map::exact_u64(value)
+                    .or_else(|| value.as_str()?.trim().parse().ok())
+            }),
             Mieru => Some(3),
-            Snell => Some(
-                self.options
-                    .get("version")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(4),
-            ),
+            Snell => self
+                .options
+                .get("version")
+                .map_or(Some(4), crate::common::json_map::exact_u64),
             _ => None,
         };
         let missing_feature = self.missing_requirement().map(|(_, feature)| feature);
@@ -201,8 +202,9 @@ impl OutboundConfig {
             .get("udp-over-tcp")
             .map_or(kind == AnyTls, |v| v.as_bool() == Some(true));
         let udp = match kind {
-            Socks5 | Vless | Vmess | Trojan | Shadowsocks | Snell | ShadowsocksR | Hysteria
-            | Hysteria2 | Tuic | Naive | AnyTls | Mieru | GostRelay | ShadowQuic
+            Socks4 | Socks5 | Vless | Vmess | Trojan | Shadowsocks | Snell | ShadowsocksR
+            | Hysteria | Hysteria2 | Tuic | Naive | Http | AnyTls | Mieru | Sudoku | GostRelay
+            | ShadowQuic
                 if !enabled =>
             {
                 Unsupported
@@ -217,15 +219,23 @@ impl OutboundConfig {
             {
                 Unsupported
             }
-            Naive | AnyTls if uot => Association,
+            Socks4 | Http | Naive | AnyTls if uot => Association,
+            ShadowTls
+                if enabled
+                    && self.options.contains_key("ss-opts")
+                    && (uot || self.options.contains_key("udp")) =>
+            {
+                Association
+            }
             Ssh if cfg!(feature = "ip-tunnel")
                 && self.options.get("udp").and_then(|v| v.as_bool()) == Some(true) =>
             {
                 Association
             }
             Direct | Socks5 | Vless | Shadowsocks | Wireguard | Masque | ConnectIp | Ikev2
-            | Sstp | Tailscale | Easytier | OpenVpn | Trojan | Tuic | Hysteria | Snell
-            | ShadowsocksR | Mieru | GostRelay | ShadowQuic | Vmess => Association,
+            | Sstp | AnyConnect | GlobalProtect | Tailscale | Easytier | OpenVpn | Trojan
+            | Tuic | Hysteria | Snell | ShadowsocksR | Mieru | Sudoku | GostRelay | ShadowQuic
+            | Vmess => Association,
             Hysteria2 => NegotiatedAssociation,
             Selector | Urltest | Fallback | Loadbalance
                 if self.options.get("disable-udp").and_then(|v| v.as_bool()) == Some(true) =>
@@ -256,6 +266,47 @@ impl OutboundConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn naive_http3_requirements_are_reported_for_both_spellings() {
+        let mut cfg = Config::import_yaml(
+            "proxies: [{type: naive, name: n, server: n.test, port: 443}]\nrules: ['MATCH,n']",
+        )
+        .unwrap()
+        .config;
+        for (key, value) in [
+            ("quic", nextjson::json!(true)),
+            ("alpn", nextjson::json!(["h3"])),
+        ] {
+            let node = &mut cfg.outbounds[0];
+            node.options.clear();
+            node.options.insert(key.into(), value);
+            assert_eq!(
+                node.missing_requirement(),
+                (!cfg!(feature = "quic")).then_some((key, "quic"))
+            );
+            let cap = cfg
+                .endpoint_capabilities()
+                .find(|cap| cap.direction == EndpointDirection::Outbound && cap.protocol == "naive")
+                .unwrap();
+            assert_eq!(
+                cap.missing_feature,
+                (!cfg!(feature = "quic")).then_some("quic")
+            );
+            assert_eq!(cap.tcp, cfg!(feature = "quic"));
+            assert_eq!(cap.udp, UdpDelivery::Unsupported);
+            cfg.outbounds[0]
+                .options
+                .insert("udp-over-tcp".into(), nextjson::json!(true));
+            assert_eq!(
+                cfg.outbounds[0].capabilities(0).udp,
+                if cfg!(feature = "quic") {
+                    UdpDelivery::Association
+                } else {
+                    UdpDelivery::Unsupported
+                }
+            );
+        }
+    }
     #[test]
     fn offline_report_tracks_direction_features_and_udp_options() {
         let mut profile = Config::import_yaml(
@@ -337,6 +388,18 @@ rules: ['MATCH,pool']"#,
         };
         for (fields, version, udp) in [
             ("type: naive", None, Unsupported),
+            ("type: http", None, Unsupported),
+            (
+                "type: socks4, version: 4a, udp-over-tcp: true",
+                Some(4),
+                Association,
+            ),
+            ("type: socks4, version: '4'", Some(4), Unsupported),
+            (
+                "type: http, udp-over-tcp: true, udp-over-tcp-version: 2",
+                None,
+                Association,
+            ),
             (
                 "type: naive, udp: true, udp-over-tcp: true, udp-over-tcp-version: 1",
                 None,
@@ -422,6 +485,10 @@ rules: ['MATCH,pool']"#,
         }
         for invalid in [
             "type: naive, udp: true",
+            "type: http, udp: true",
+            "type: socks4, version: '4', udp-over-tcp: true",
+            "type: socks4, udp: true",
+            "type: http, udp: false, udp-over-tcp: true",
             "type: naive, udp: false, udp-over-tcp: true",
             "type: anytls, password: secret, udp-over-tcp-version: 3",
             "type: anytls, password: secret, udp: false, udp-over-tcp-version: 1",

@@ -1,4 +1,8 @@
 //! One socket path for recursive DNS, encrypted DNS and HTTP providers.
+pub(crate) use crate::signal::NETWORK_CHANGES;
+#[cfg(test)]
+pub(crate) use crate::signal::NetworkChanges;
+pub use crate::signal::network_changed;
 use std::sync::Once;
 use std::time::Duration;
 

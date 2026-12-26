@@ -86,10 +86,16 @@ macro_rules! impl_protocol_enum {
 pub mod address;
 #[cfg(all(feature = "std", feature = "tls"))]
 pub mod cert;
+#[cfg(any(feature = "ip-tunnel", feature = "cstp-core"))]
+pub mod cstp;
 pub mod error;
+#[cfg(any(feature = "ip-tunnel", feature = "gpst-core"))]
+pub mod gpst;
 #[cfg(any(feature = "std", feature = "mieru-core"))]
 pub mod mieru;
 pub mod mschap;
+#[cfg(any(feature = "std", feature = "naive-core"))]
+pub mod naive;
 #[cfg(feature = "std")]
 pub mod obfs;
 #[cfg(feature = "std")]
@@ -115,6 +121,8 @@ pub(crate) mod shadowsocks;
 pub(crate) mod snell;
 #[cfg(any(feature = "std", feature = "snell-core"))]
 pub mod snell_v6;
+#[cfg(any(feature = "std", feature = "sudoku-core"))]
+pub mod sudoku;
 pub mod uot;
 
 #[cfg(all(feature = "std", feature = "quic"))]

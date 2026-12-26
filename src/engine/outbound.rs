@@ -35,6 +35,8 @@ mod gost;
 mod group;
 #[cfg(feature = "quic")]
 mod h3;
+#[cfg(feature = "quic")]
+pub(crate) use h3::dns_post;
 mod http;
 #[cfg(feature = "hysteria")]
 mod hysteria;
@@ -44,6 +46,7 @@ mod hysteria2;
 mod ikev2;
 #[cfg(feature = "ip-tunnel")]
 mod ip_stack;
+mod mapped;
 mod masque;
 mod metered;
 mod mieru;
@@ -71,10 +74,13 @@ mod snell;
 mod socks4;
 mod socks5;
 mod ssh;
+#[cfg(feature = "ip-tunnel")]
+mod ssl_vpn;
 mod ssr;
 #[cfg(feature = "sstp")]
 mod sstp;
 mod stream_udp;
+mod sudoku;
 #[cfg(feature = "tailscale")]
 mod tailscale;
 mod tcp;
@@ -110,6 +116,9 @@ pub use openvpn::OpenVpnOutbound;
 #[cfg(feature = "quic")]
 pub use shadowquic::ShadowQuicOutbound;
 pub use ssh::SshOutbound;
+#[cfg(feature = "ip-tunnel")]
+pub use ssl_vpn::SslVpnOutbound;
+pub use sudoku::SudokuOutbound;
 pub(crate) use tcp::relay_inbound;
 pub use tcp::{RelayEntry, StreamHandshake, TcpDialer, relay_bidirectional_with_connection};
 #[cfg(test)]
@@ -187,6 +196,7 @@ pub enum TcpHop<'a> {
     Socks4a(&'a Socks4Outbound),
     Shadowsocks(&'a ShadowsocksOutbound),
     Naive(&'a NaiveOutbound),
+    SudokuTls(&'a SudokuOutbound),
     #[cfg(feature = "ip-tunnel")]
     ConnectIp(&'a ConnectIpOutbound),
     #[cfg(feature = "wireguard")]
@@ -208,6 +218,7 @@ impl<'a> TcpHop<'a> {
             Self::Socks4a(hop) => Stream(hop),
             Self::Shadowsocks(hop) => Stream(hop),
             Self::Naive(hop) => Socket(hop),
+            Self::SudokuTls(hop) => Socket(hop),
             #[cfg(feature = "ip-tunnel")]
             Self::ConnectIp(hop) => Entry(hop),
             #[cfg(feature = "wireguard")]
@@ -254,6 +265,7 @@ pub type UdpReplyFn = dyn Fn(&TargetAddr, &[u8]) + Send + Sync + 'static;
 
 pub struct UdpReplySink {
     deliver: Arc<UdpReplyFn>,
+    mapped: std::sync::OnceLock<Box<mapped::Associations>>,
     tracker: Arc<ConnectionTracker>,
     address: ReplyAddress,
     #[cfg(any(unix, windows))]
@@ -268,6 +280,34 @@ pub(crate) enum ReplyAddress {
 }
 
 impl UdpReplySink {
+    /// Only the transport destination changes. Downstream peers still see the
+    /// original address, with exactly one accounting event per reply.
+    pub(crate) fn observe_replies(
+        self: &Arc<Self>,
+        original: Option<TargetAddr>,
+        observe: impl Fn(&[u8]) -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let owner = Arc::downgrade(self);
+        let address = if original.is_some() {
+            ReplyAddress::Original
+        } else {
+            self.address
+        };
+        Arc::new(Self {
+            deliver: Arc::new(move |source, data| {
+                if let Some(sink) = owner.upgrade()
+                    && observe(data)
+                {
+                    (sink.deliver)(original.as_ref().unwrap_or(source), data);
+                }
+            }),
+            tracker: self.tracker.clone(),
+            mapped: Default::default(),
+            address,
+            #[cfg(any(unix, windows))]
+            nonblocking: self.nonblocking,
+        })
+    }
     pub fn new<F>(deliver: F) -> Arc<Self>
     where
         F: Fn(&TargetAddr, &[u8]) + Send + Sync + 'static,
@@ -290,6 +330,7 @@ impl UdpReplySink {
     {
         Arc::new(Self {
             deliver: Arc::new(deliver),
+            mapped: Default::default(),
             tracker,
             address: ReplyAddress::Original,
             #[cfg(any(unix, windows))]
@@ -308,6 +349,7 @@ impl UdpReplySink {
     {
         Arc::new(Self {
             deliver: Arc::new(deliver),
+            mapped: Default::default(),
             tracker,
             address,
             #[cfg(any(unix, windows))]
@@ -701,6 +743,17 @@ fn build_leaf(
         OutboundType::Vmess => Some(Arc::new(VmessOutbound::new(config.clone())?)),
         OutboundType::Vless => Some(Arc::new(VlessOutbound::new(config.clone())?)),
         OutboundType::Trojan => Some(Arc::new(TrojanOutbound::new(config.clone())?)),
+        #[cfg(feature = "ip-tunnel")]
+        OutboundType::AnyConnect | OutboundType::GlobalProtect => {
+            Some(Arc::new(SslVpnOutbound::new(config.clone())?))
+        }
+        #[cfg(not(feature = "ip-tunnel"))]
+        OutboundType::AnyConnect | OutboundType::GlobalProtect => {
+            return Err(crate::engine::config::disabled_protocol_error(
+                &config.tag,
+                "ip-tunnel",
+            ));
+        }
         #[cfg(feature = "wireguard")]
         OutboundType::Wireguard => Some(Arc::new(WireguardOutbound::new(config.clone())?)),
         #[cfg(not(feature = "wireguard"))]
@@ -795,6 +848,7 @@ fn build_leaf(
         OutboundType::AnyTls => Some(Arc::new(AnyTlsOutbound::new(config.clone())?)),
         OutboundType::Ssh => Some(Arc::new(SshOutbound::new(config.clone())?)),
         OutboundType::Mieru => Some(Arc::new(MieruOutbound::new(config.clone())?)),
+        OutboundType::Sudoku => Some(Arc::new(SudokuOutbound::new(config.clone())?)),
         #[cfg(feature = "quic")]
         OutboundType::ShadowQuic => Some(Arc::new(ShadowQuicOutbound::new(config.clone())?)),
         #[cfg(not(feature = "quic"))]
@@ -1179,6 +1233,10 @@ impl OutboundManager {
             self.proxy_list.read().len()
         );
         Ok(())
+    }
+
+    pub(super) fn has_proxy_mapping(&self, host: &str) -> bool {
+        self.dial.with_proxy_addresses(host, |_| ()).is_some()
     }
 
     /// Get a proxy by tag.

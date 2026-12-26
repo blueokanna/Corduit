@@ -12,6 +12,7 @@ use std::time::Duration;
 pub(in crate::engine) enum Transport {
     Tcp,
     WebSocket(HttpOptions),
+    HttpUpgrade(HttpOptions),
     Http2(Arc<H2Config>),
 }
 
@@ -133,7 +134,7 @@ impl HttpOptions {
         }
         if !path.starts_with('/') {
             if !xhttp {
-                return Err(Error::config("WebSocket path must start with /"));
+                return Err(Error::config("HTTP request path must start with /"));
             }
             path.insert(0, '/');
         }
@@ -227,6 +228,55 @@ pub(in crate::engine) struct Xhttp {
 pub(in crate::engine) enum H2Config {
     Xhttp(Xhttp),
     Grpc(Grpc),
+    Http(HttpTunnel),
+}
+
+pub(in crate::engine) struct HttpTunnel {
+    pub hosts: Vec<String>,
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+}
+
+impl HttpTunnel {
+    fn parse(opts: &Map, inline: bool) -> Result<Self> {
+        for key in opts.keys() {
+            if !(matches!(key, "host" | "method" | "path" | "headers") || inline && key == "type") {
+                return Err(Error::config("Unsupported HTTP/2 tunnel option"));
+            }
+        }
+        let method = text(opts.get("method"), "method")?.unwrap_or("PUT");
+        if !is_token(method) || method.len() > 32 || matches!(method, "CONNECT" | "HEAD" | "TRACE")
+        {
+            return Err(Error::config("Invalid HTTP/2 tunnel method"));
+        }
+        let mut fields = opts.clone();
+        let mut hosts = Vec::new();
+        if let Some(list) = opts.get("host").and_then(Value::as_array) {
+            if !(1..=32).contains(&list.len()) {
+                return Err(Error::config("Expected 1..32 HTTP/2 authorities"));
+            }
+            for value in list {
+                hosts.push(authority(
+                    value
+                        .as_str()
+                        .ok_or_else(|| Error::config("Invalid HTTP/2 authority"))?,
+                )?);
+            }
+            fields.insert("host".into(), Value::from(hosts[0].as_str()));
+        }
+        // sing-box v2rayhttp.dialHTTP2 uses a fixed default independent of SNI.
+        let http = HttpOptions::parse(&fields, "www.example.com", false)?;
+        if hosts.is_empty() {
+            hosts.push(http.host);
+        }
+        Ok(Self {
+            hosts,
+            method: method.into(),
+            path: http.path,
+            headers: http.headers,
+        })
+    }
 }
 
 pub(in crate::engine) struct Grpc {
@@ -323,8 +373,16 @@ impl Transport {
         let name = normalized.as_str();
         let xhttp = matches!(name, "xhttp" | "splithttp");
         let ws = matches!(name, "ws" | "websocket");
+        let upgrade = matches!(name, "httpupgrade" | "http-upgrade");
         let grpc = name == "grpc";
-        for (key, selected) in [("ws-opts", ws), ("xhttp-opts", xhttp), ("grpc-opts", grpc)] {
+        let h2 = matches!(name, "h2" | "http2") || (inline.is_some() && name == "http");
+        for (key, selected) in [
+            ("ws-opts", ws),
+            ("httpupgrade-opts", upgrade),
+            ("xhttp-opts", xhttp),
+            ("grpc-opts", grpc),
+            ("h2-opts", h2),
+        ] {
             if options.contains_key(key) && (!selected || inline.is_some()) {
                 return Err(Error::config(format!("Conflicting {key}")));
             }
@@ -337,12 +395,16 @@ impl Transport {
         {
             return Ok(Self::Tcp);
         }
-        let key = if xhttp {
+        let key = if h2 {
+            "h2-opts"
+        } else if xhttp {
             "xhttp-opts"
         } else if grpc {
             "grpc-opts"
         } else if ws {
             "ws-opts"
+        } else if upgrade {
+            "httpupgrade-opts"
         } else {
             return Err(Error::config("Unsupported transport or TCP options"));
         };
@@ -354,6 +416,10 @@ impl Transport {
                 .ok_or_else(|| Error::config(format!("{key} must be an object")))?,
             (None, None) => &empty,
         };
+        if h2 {
+            let http = HttpTunnel::parse(opts, inline.is_some())?;
+            return Ok(Self::Http2(Arc::new(H2Config::Http(http))));
+        }
         if grpc {
             let grpc = Grpc::parse(opts, sni, inline.is_some())?;
             return Ok(Self::Http2(Arc::new(H2Config::Grpc(grpc))));
@@ -406,6 +472,9 @@ impl Transport {
         if ws {
             return Ok(Self::WebSocket(http));
         }
+        if upgrade {
+            return Ok(Self::HttpUpgrade(http));
+        }
         let mode = match text(opts.get("mode"), "xhttp.mode")?.unwrap_or("auto") {
             "auto" if reality => XhttpMode::One,
             "auto" | "packet-up" => XhttpMode::Packet,
@@ -417,8 +486,7 @@ impl Transport {
             let Some(value) = opts.get(name) else {
                 return Ok(default);
             };
-            value
-                .as_u64()
+            crate::common::json_map::exact_u64(value)
                 .filter(|n| (min..=max).contains(n))
                 .ok_or_else(|| Error::config(format!("Invalid XHTTP {name}")))
         };
@@ -452,7 +520,7 @@ impl Transport {
     pub(in crate::engine) fn alpn(&self, config: &OutboundConfig) -> Result<Vec<String>> {
         let required = match self {
             Self::Tcp => None,
-            Self::WebSocket(_) => Some("http/1.1"),
+            Self::WebSocket(_) | Self::HttpUpgrade(_) => Some("http/1.1"),
             Self::Http2(_) => Some("h2"),
         };
         let Some(value) = config.options.get("alpn") else {

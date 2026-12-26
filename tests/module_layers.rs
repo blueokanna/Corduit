@@ -16,12 +16,14 @@ use scan::scan;
 // access to its callers. Nested modules inherit their parent's policy.
 const LAYERS: &[(&str, &[&str])] = &[
     ("crypto", &[]),
-    ("platform", &[]),
+    ("signal", &[]),
+    ("platform", &["signal"]),
     ("tun_config", &[]),
-    ("common", &["platform"]),
+    ("common", &["platform", "signal"]),
     ("rule_index", &["common"]),
     ("geodata", &["common", "rule_index"]),
-    ("flow", &["common"]),
+    // QUIC Initial parsing uses the shared RFC 9001 primitives.
+    ("flow", &["common", "crypto"]),
     ("nat", &["common", "crypto"]),
     ("protocol", &["common", "crypto"]),
     ("dns", &["common", "crypto", "geodata"]),

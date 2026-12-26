@@ -11,6 +11,31 @@ fn ip(value: &str) -> Option<IpAddr> {
 }
 
 pub(super) fn normalize_tun(root: &mut Map, general: &mut Map) -> Result<()> {
+    if let Some(v) = root.remove("sniffer")
+        && general.insert("sniffer".into(), v).is_some()
+    {
+        return Err(invalid("sniffer", "also present in general"));
+    }
+    if let Some(value) = general.get_mut("sniffer").filter(|v| !v.is_null()) {
+        if let Some(protocols) = value.get_mut("sniff").and_then(Value::as_object_mut) {
+            for key in ["HTTP", "TLS", "QUIC"] {
+                rename(protocols, &key.to_ascii_lowercase(), key, "sniffer.sniff")?;
+                if let Some(ports) = protocols
+                    .get_mut(key)
+                    .and_then(|p| p.get_mut("ports"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for port in ports {
+                        if let Some(number) = port.as_u64() {
+                            *port = Value::String(number.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let s = decode::<SnifferSettings>(value.clone(), "sniffer")?;
+        s.compile()?;
+    }
     if let Some(value) = root.remove("tun")
         && general.insert("tun".into(), value).is_some()
     {
@@ -159,7 +184,7 @@ pub(super) fn listeners(
     Ok((general, inbounds))
 }
 
-pub(super) fn dns(root: &mut Map, clash: bool) -> Result<DnsConfig> {
+pub(super) fn dns(root: &mut Map, clash: bool) -> Result<(DnsConfig, bool)> {
     let mut map = match root.remove("dns") {
         Some(value) => object(value, "dns")?,
         None => Map::new(),
@@ -171,6 +196,32 @@ pub(super) fn dns(root: &mut Map, clash: bool) -> Result<DnsConfig> {
         return Err(invalid("dns.hosts", "also present at root"));
     }
     rename(&mut map, "nameserver", "nameservers", "dns")?;
+    let respect_rules = match clash.then(|| map.remove("respect-rules")).flatten() {
+        Some(Value::Bool(value)) => value,
+        None => false,
+        _ => return Err(invalid("dns.respect-rules", "expected a boolean")),
+    };
+    if let Some(Value::Object(hosts)) = map.get_mut("hosts") {
+        for (_, entry) in hosts.iter_mut() {
+            if let Value::Array(values) = entry {
+                if !(1..=128).contains(&values.len())
+                    || values.iter().any(|v| {
+                        v.as_str()
+                            .is_none_or(|s| s.trim().parse::<IpAddr>().is_err())
+                    })
+                {
+                    return Err(invalid("dns.hosts", "expected 1 to 128 IP literals"));
+                }
+                *entry = Value::String(
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
+        }
+    }
     for key in [
         "fallback-filter",
         "enhanced-mode",
@@ -185,6 +236,9 @@ pub(super) fn dns(root: &mut Map, clash: bool) -> Result<DnsConfig> {
         "fake-ip-filter",
         "fake-ip-ttl",
         "use-hosts",
+        "use-local-host-item-for-proxy",
+        "encrypted-dns-follow-outbound-mode",
+        "concurrent-encrypted-dns",
         "cache-size",
         "query-budget-ms",
         "max-ttl-cap",
@@ -223,7 +277,81 @@ pub(super) fn dns(root: &mut Map, clash: bool) -> Result<DnsConfig> {
             }
         }
     }
-    strict(map, "dns")
+    Ok((strict(map, "dns")?, respect_rules))
+}
+
+pub(super) fn clash_dns_routes(
+    dns: &mut DnsConfig,
+    outbounds: &[OutboundConfig],
+    providers: &[RuleProviderConfig],
+    respect_rules: bool,
+) -> Result<()> {
+    let groups: HashSet<_> = outbounds
+        .iter()
+        .filter(|o| o.outbound_type.is_group())
+        .map(|o| o.tag.as_str())
+        .collect();
+    for endpoint in &mut dns.nameservers {
+        if let Some((url, tag)) = endpoint.split_once('#')
+            && groups.contains(tag)
+            && ["https://", "tls://", "tcp://", "quic://", "h3://"]
+                .iter()
+                .any(|scheme| url.starts_with(scheme))
+        {
+            let url = match url {
+                "https://dns.cloudflare.com/dns-query" | "https://cloudflare-dns.com/dns-query" => {
+                    "https://1.1.1.1/dns-query"
+                }
+                "https://dns.google/dns-query" => "https://8.8.8.8/dns-query",
+                other => other,
+            };
+            *endpoint = format!("{url}#proxy={tag}");
+        }
+    }
+    if respect_rules
+        && !crate::dns::engine_resolver::proxied::outbound(&dns.nameservers)
+            .is_ok_and(|group| group.is_some())
+    {
+        return Err(invalid(
+            "dns.respect-rules",
+            "expected supported DNS endpoints with explicit proxy group selectors",
+        ));
+    }
+    let names: HashSet<_> = providers.iter().map(|p| p.name.as_str()).collect();
+    for policy in [
+        &mut dns.nameserver_policy,
+        &mut dns.proxy_server_nameserver_policy,
+    ] {
+        for (mut key, servers) in std::mem::take(policy) {
+            if key.starts_with("rule-set:") && key.contains(',') {
+                key = key
+                    .split(',')
+                    .map(str::trim)
+                    .map(|item| {
+                        if !item.contains(':') && names.contains(item) {
+                            format!("rule-set:{item}")
+                        } else {
+                            item.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+            if policy.insert(key, servers).is_some() {
+                return Err(invalid("dns", "duplicate rule-set policy"));
+            }
+        }
+    }
+    for (key, servers) in &dns.nameserver_policy {
+        if servers.as_slice() == ["rcode://success"] {
+            for selector in key.split(',').map(str::trim) {
+                if !dns.fake_ip_filter.iter().any(|s| s == selector) {
+                    dns.fake_ip_filter.push(selector.to_owned());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate(config: &Config) -> Result<()> {
@@ -264,10 +392,10 @@ pub(super) fn validate(config: &Config) -> Result<()> {
     let dns = &config.dns;
     validator::ConfigValidator::validate_dns_upstreams(dns)?;
     for (i, addr) in dns.hosts.values().enumerate() {
-        if addr.trim().parse::<IpAddr>().is_err() {
+        if DnsConfig::host_addresses(addr).is_none() {
             return Err(invalid(
                 &format!("dns.hosts[{i}]"),
-                "host aliases are unsupported",
+                "expected IP addresses, use dns.aliases for exact DNS aliases",
             ));
         }
     }
@@ -283,18 +411,12 @@ pub(super) fn validate(config: &Config) -> Result<()> {
     let mut binds = HashSet::new();
     for (i, inbound) in config.inbounds.iter().enumerate() {
         let path = format!("inbounds[{i}]");
-        if !matches!(
+        if matches!(
             inbound.inbound_type,
-            InboundType::Mitm
-                | InboundType::Tproxy
-                | InboundType::Redir
-                | InboundType::Trojan
-                | InboundType::Vless
-                | InboundType::GostRelay
-                | InboundType::Shadowsocks
-                | InboundType::Snell
-        ) && let Some(key) = inbound.options.keys().next()
-        {
+            InboundType::Http | InboundType::Socks5 | InboundType::Mixed
+        ) && let Some(key) = inbound.options.keys().find(|key| {
+            !cfg!(feature = "tls-mitm") || !matches!(key.as_str(), "allowed-hosts" | "tun-mitm")
+        }) {
             return Err(unknown(&path, key));
         }
         let addr = ip(&inbound.listen)
@@ -311,5 +433,5 @@ pub(super) fn validate(config: &Config) -> Result<()> {
         )
         .map_err(|_| invalid(&path, "invalid or unsupported listener configuration"))?;
     }
-    Ok(())
+    crate::engine::config::inspection::validate_tun_links(&config.inbounds)
 }

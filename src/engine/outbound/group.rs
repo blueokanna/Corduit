@@ -441,6 +441,43 @@ impl GroupOutbound {
         self.primary_for(None).ok()
     }
 
+    /// Only a chain of manual selectors can be pinned before a DNS lookup.
+    /// An automatic group may choose by destination or rotate on every dial.
+    pub(in crate::engine) fn fixed_member(&self) -> Result<Option<Arc<dyn OutboundProxy>>> {
+        let _guard = DispatchGuard::enter(self)?;
+        if !self.is_selector() {
+            return Ok(None);
+        }
+        let proxy = self.resolved()?;
+        match proxy.as_group() {
+            Some(group) => group.fixed_member(),
+            None => Ok(Some(proxy)),
+        }
+    }
+
+    /// Open one tunnel for an engine-owned request without an inbound stream.
+    /// Follow the active selection at every level, keeping relay chains intact.
+    pub(in crate::engine) fn dial_selected_tcp(
+        &self,
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+    ) -> Result<BoxStream> {
+        let _guard = DispatchGuard::enter(self)?;
+        if let Some(dialer) = self.tcp_dialer() {
+            return dialer.dial_tcp(cancel, target);
+        }
+        let proxy = self.resolved_for(Some(target))?;
+        if let Some(group) = proxy.as_group() {
+            return group.dial_selected_tcp(cancel, target);
+        }
+        self.dial.try_scope(|| {
+            proxy
+                .tcp_dialer()
+                .ok_or_else(|| Error::config("Selected proxy cannot open a TCP tunnel"))?
+                .dial_tcp(cancel, target)
+        })
+    }
+
     /// Measured latency of every member that has one.
     pub fn member_latencies(&self) -> HashMap<String, Option<Duration>> {
         let health = self.health.read();
@@ -695,10 +732,11 @@ impl TcpDialer for GroupOutbound {
             ));
         }
         self.dial.try_scope(|| {
+            let mapped = super::mapped::destination(target)?;
             chain::open_cancellable(
                 &self.registry,
                 &self.members,
-                target,
+                mapped.as_ref().unwrap_or(target),
                 Duration::from_secs(30),
                 Some(cancel.clone()),
             )
@@ -776,7 +814,14 @@ impl OutboundProxy for GroupOutbound {
 
     fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
         if self.strategy == GroupStrategy::Relay {
-            return self.chain_udp(|path| path.exchange(target, data));
+            // A relay opens raw hop handshakes, bypassing the metered leaf.
+            let reply = self.chain_udp(|path| {
+                let mapped = super::mapped::destination(target)?;
+                path.exchange(mapped.as_ref().unwrap_or(target), data)
+            })?;
+            self.tracker.add_global_upload(data.len() as u64);
+            self.tracker.add_global_download(reply.len() as u64);
+            return Ok(reply);
         }
         self.with_udp(target, udp::Delivery::Exchange, |proxy| {
             proxy.relay_udp_packet(target, data)
@@ -788,7 +833,13 @@ impl OutboundProxy for GroupOutbound {
     /// back to the member's blocking one-shot relay instead.
     fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
         if self.strategy == GroupStrategy::Relay {
-            return self.chain_udp(|path| path.submit(target, data, sink));
+            self.chain_udp(|path| {
+                super::mapped::submit(target, sink, |addr, recipient| {
+                    path.submit(addr, data, recipient)
+                })
+            })?;
+            sink.tracker.add_global_upload(data.len() as u64);
+            return Ok(());
         }
         let delivery = if sink.needs_ip_reply(target) {
             udp::Delivery::IpReply

@@ -19,19 +19,31 @@
 | VMess | 普通 UDP 和 PacketAddr 每包占用一个分块。空分块表示流结束，因此普通 UDP 拒绝空载荷。XUDP 帧可以跨分块传输，同一分块也可包含多帧。 |
 | VLESS | 普通 UDP 使用两字节长度前缀。Vision 自动选择 XUDP，要求原始 TCP 上的 TLS 1.3 或 REALITY。`xtls-rprx-vision` 拒绝 UDP 443，`xtls-rprx-vision-udp443` 允许该端口。 |
 | Trojan | 复用 TLS 流，每帧携带目标地址、长度、CRLF 和负载。分次到达的帧会保留到下一次读取。 |
-| NaiveProxy | 使用 HTTP/2 CONNECT。UDP 需要显式启用 UoT 并确认对端兼容。 |
+| HTTP CONNECT 与 SOCKS4a | 需显式启用 UoT，并确认对端识别 UoT 目标域名。纯 SOCKS4 无法传递该域名。 |
+| NaiveProxy | 使用普通 CONNECT，强制校验证书。`naive+https://` 使用 HTTP/2，`naive+quic://` 使用 HTTP/3。节点类型 `naive+quic` 导出为 `naive` 和 `quic: true`，需 `quic` 特性，拒绝冲突的 ALPN 或 `quic: false`。两种传输的 UDP 均需显式启用 UoT，数据报走有序流。`naive-core` 负责填充协商和增量解码。 |
+| [数独](#数独) | UDP 走独立 TCP 隧道，每个数据报携带地址。一个关联可接收多个回包。 |
 | AnyTLS | 在同一网络上可复用已认证的 TLS 会话，网络切换后旧会话失效。UDP 默认使用 UoT v2，域名请求需返回源 IP 时逐包携带地址。使用旧版封装可设置 `udp-over-tcp-version: 1`。关闭 UDP 时需移除版本字段。 |
 | Mieru | 使用 v3、`username` 和 `password`。TCP 连接和 UDP 关联均以 TCP 为外层传输，支持[低熵记录](#mieru)。 |
 | GOST Relay | `gost-relay` 对接 Relay v1，每条 UDP 流绑定一个目标。携带凭据时应启用 `tls: true`。Corduit 设置 `nodelay: true` 时会在拨号阶段等待确认，需要服务端立即发送状态。默认允许状态与首份应答一起到达，此时客户端可能已经发送数据。 |
 | TUIC | 需 `tuic` 特性。v4 使用 `version: 4` 和 `token`，v5 使用 `version: 5`、`uuid` 和 `password`。省略版本时按凭据推断。`udp-relay-mode` 的 `native` 使用数据报，`quic` 使用流。仅支持 NewReno，不发送 0-RTT 数据。 |
 | Hysteria | v1 的 TCP 和 UDP 需 `hysteria` 特性，上下行带宽按正整数 Mbps 填写。不支持 FakeTCP 和 WeChat 封装。两个版本均支持多回包和分片重组。 |
 | Hysteria2 | 需 `hysteria2` 特性。HTTP/3 认证返回状态码 233 后，TCP 和 UDP 才能使用该连接。UDP 还要求协商 QUIC DATAGRAM，且最终响应须携带 `Hysteria-UDP: true`。 |
-| ShadowTLS | 仅支持 TCP，需 `shadowtls` 特性，支持 v1–v3，默认 v3。v2、v3 需要 `password`。`sni`、`server-name`、`tls-host` 三选一，最多填写 256 个不含端口的主机名，以逗号或分号分隔。`alpn` 使用逗号分隔的字符串。默认开启证书校验。 |
+| ShadowTLS | 需 `shadowtls` 特性，支持 v1–v3，默认 v3。v2、v3 需要 `password`。`sni`、`server-name`、`tls-host` 三选一，最多填写 256 个不含端口的主机名，以逗号或分号分隔。`alpn` 使用逗号分隔的字符串。默认开启证书校验。UDP 需配置与对端一致的内层 Shadowsocks `ss-opts` 并启用 UoT。 |
 | ShadowQUIC | 需 `quic` 特性。填写 `username`、`password` 和域名形式的 `sni` 或 `server-name`。使用 JLS v3、QUIC v1、`h3` 和 1-RTT。UDP 走 RFC 9221 数据报，负载上限为 1,150 字节。 |
 | SSH | TCP 使用 `direct-tcpip`。[UDP](#ssh-udp)使用 OpenSSH 点对点隧道，需 `ip-tunnel` 特性。用 `host-key` 固定 Ed25519 主机公钥，接受 OpenSSH 公钥或 `SHA256:` 指纹。填写 `username`，再提供 `password` 或内联、未加密的 OpenSSH Ed25519 `private-key`。对端需支持 Curve25519、Ed25519 和 AES-128-GCM。 |
 | OpenVPN | 需 `ip-tunnel` 特性。支持用户态 IPv4 或双栈 TUN、密钥方法 2、AES-GCM 和 `P_DATA_V2`，外层为 `proto: tcp` 或 `udp`。强制校验服务端证书。用户名和密码、`client-cert` 和 `client-key` 两组凭据可提供任一组或同时提供。`ca-cert` 替换系统信任根。[控制通道配置](#openvpn-控制通道) |
 
-SOCKS5、Shadowsocks 和 Naive 节点可设置 `udp-over-tcp: true` 启用 UoT，默认使用 v2。若对端要求 v1，设置 `udp-over-tcp-version: 1`。v2 默认采用连接模式。Snell、XUDP、Trojan 或逐包寻址的 UoT 入口请求域名目标时，内核选择 v2 非连接模式，使回包能携带源地址。v1 始终逐包携带地址。底层流丢包可能阻塞后续数据报。支持 `udp` 开关的节点可通过 `udp: false` 关闭 UDP。
+HTTP CONNECT、SOCKS4a、SOCKS5、Shadowsocks 和 Naive 节点可设置 `udp-over-tcp: true` 启用 UoT，默认使用 v2。若对端要求 v1，设置 `udp-over-tcp-version: 1`。v2 默认采用连接模式。Snell、XUDP、Trojan 或逐包寻址的 UoT 入口请求域名目标时，内核选择 v2 非连接模式，使回包能携带源地址。v1 始终逐包携带地址。底层流丢包可能阻塞后续数据报。支持 `udp` 开关的节点可通过 `udp: false` 关闭 UDP。
+
+Naive 节点默认使用 HTTP/2。设置 `quic: true` 或 `alpn: [h3]` 选择 HTTP/3，同时填写时须一致。`extra-headers` 最多接受 32 个不重复的字段，计入每项 32 字节开销后总计不超过 8 KiB。认证、分帧和填充字段由客户端管理。HTTP/3 的每个 CONNECT 使用一条双向流，服务端可以在确认请求字节前返回拒绝状态。
+
+`naive-core` 的 `Padding::encode_into` 返回已消费的载荷字节数和写入的线缆字节数。窗口过小时可能只写入部分记录头，调用方应先发送这部分字节，再传入尚未消费的载荷。`finish_write` 拒绝未完成的记录头。`Padding::receive_into` 返回已消费的线缆字节数和写入的载荷字节数。调用方保留未消费的后缀，收到 FIN 时调用 `finish_read`。若已取得完整的最后一个片段，可先用 `validate_fin` 检查记录边界，解码位置保持不变。
+
+HTTP/2 在交付最后一个 DATA 帧的首字节前检查整帧。短读后，未读部分留在原帧中，直到读端取完或受流控阻塞的写端需要读取下一帧。HTTP/3 直接解码到调用方缓冲区，在 QUIC 流结束时检查记录完整性。两种传输遇到分帧错误都会终止，读取超时后可继续读取，关闭写端后仍可接收反向数据。
+
+`certificate-public-key-sha256` 可固定代理服务器的叶子证书公钥。值为单个字符串或含 1 至 8 个不同字符串的数组。对 DER 格式的 SubjectPublicKeyInfo 计算 SHA-256，再用标准 Base64 编码，末尾的 `=` 可省略。轮换期间可同时填写新旧公钥摘要。分享链接的同名查询参数只接受一个摘要，建议把 `+` 编码成 `%2B`。
+
+NaiveProxy 仍会校验证书链和服务器名称。启用固定后，缺少证书或所有摘要均不匹配时，连接会在发送 CONNECT 凭据前终止。HTTP/2 为每条固定公钥的连接使用独立的 TLS 票据缓存，HTTP/3 在发送 SETTINGS 前检查公钥。固定范围仅限叶子证书。导入时也支持 `server_port` 和嵌套的 `tls` 对象。该对象须设置 `enabled: true`，可选字段为 `insecure: false`、`server_name`、`alpn` 和 `certificate_public_key_sha256`。别名冲突或含未知 TLS 字段时导入失败。
 
 每个 Shadowsocks 2017 出站实例为 TCP、原生 UDP 和 UoT 共用一个包含 32,768 条记录的盐值窗口。发送前登记本地盐值，对端盐值通过认证后才登记。重放不会延长记录寿命。出站实例被替换时重新建立窗口，与入站监听器的窗口相互独立。
 
@@ -50,6 +62,79 @@ Snell v4、v5 的 TCP 客户端可以先发送业务数据。服务端可能将�
 出站的 `packet-encoding` 可设为 `plain`、`packetaddr` 或 `xudp`。普通节点默认使用 `plain`，Vision 只允许 `xudp`。三种模式都按回包接收端和目标复用流。阻塞调用独立建流，只返回第一份应答。
 
 PacketAddr 只接受 IPv4 或 IPv6 目标。需要远端解析域名时使用普通 UDP 或 XUDP。握手标记 `sp.packet-addr.v2fly.arpa:0` 不参与 DNS 解析。每包携带独立的 IP 地址和非零端口，IPv4 头占 7 字节，IPv6 头占 19 字节。使用 16 字节认证标签的 VMess 加密分块最多承载 65,500 字节的 IPv6 PacketAddr 载荷。
+
+## 数独
+
+`type: sudoku` 需要 `server`、`port` 和十六进制客户端 `key`，主私钥为 64 位十六进制字符，拆分私钥为 128 位。`aead` 可选 `chacha20-poly1305` 或 `aes-128-gcm`。`ascii` 和 `enable-pure-downlink` 应与对端一致。默认使用 `prefer_entropy` 和压缩下行，另支持 `prefer_ascii`、`up_ascii_down_entropy` 和 `up_entropy_down_ascii`。
+
+`custom-table` 指定单个 X/P/V 布局，`custom-tables` 可列出 1 至 32 个布局，每条连接从中选择一个。自定义布局作用于熵模式方向。`padding-min`、`padding-max` 均为 0 至 100 的整数百分比。`udp: false` 关闭数据报。`sudoku-core` 提供依赖 `alloc` 的题库和编解码，网络客户端需要 `std`。
+
+默认上行每字节发送四条线索。确认服务端能在握手时识别压缩上行后，可设置 `packed-uplink: true`，导入时也接受 `packed_uplink`。这是 Corduit 的独立选项，与 `enable-pure-downlink` 互不影响。`sudoku://` 分享链接的 `x` 字段只选择下行编码。握手失败后不会更换编码重试。
+
+每条连接在指定区间内选定填充概率。经典模式在每道题前及每条线索前各有一次填充机会。压缩模式每三个字节编码为四个符号，即使填充率为 0%，记录前缀仍有强制填充。末组不足三个字节时追加对齐标记。上下行均使用压缩模式时，客户端无需生成节点的棋盘排列。
+
+各平台的 `Table::new` 共用编译期生成的只读题库。`ClassicEncoder` 和 `PackedEncoder` 均提供 `capacity` 与 `encode_into`。每次写入使用新的随机种子，只发送返回长度内的字节。目标缓冲区小于 `capacity` 时保持原状。`Decoder::decode_into` 可直接写入调用方切片，经典线索传 `Some(&table)`，压缩分组传 `None`。返回的输入消耗量与输出长度分别计数。收到 EOF 时先处理剩余输入，包括末尾对齐标记，再用 `incomplete()` 检查是否存在残缺数据。
+
+YAML 节点默认使用原始 TCP。设置 `http-mask: true` 或 `http-mask: {mode: legacy, path-root: edge_1}` 后，客户端会在 KIP 前发送一次 HTTP/1.1 请求头。可选的路径前缀仅接受单段，最多 255 个 ASCII 字母、数字、下划线或连字符。
+
+`http-mask: {mode: ws}` 先在 `/ws` 完成 WebSocket 升级，再通过二进制帧传输 KIP。使用 WSS 时可配置 `http-mask: {mode: ws, tls: true, host: edge.example.org, path-root: edge_1}`。此时请求路径为 `/edge_1/ws`，Host、SNI 和证书校验使用 `edge.example.org`，TCP 仍拨入 `server`。若 `host` 含端口，则覆盖节点的 `port`。Host 头省略 WS 的默认端口 80 和 WSS 的默认端口 443。WSS 校验证书链和主机名，使用 TLS 1.2 或 1.3，ALPN 仅提供 HTTP/1.1，在代理链中仅限首跳。两种模式都通过 Authorization 头认证。
+
+WebSocket Close 会结束双向传输。原始 TCP、legacy 和下列 HTTP 模式支持半关闭写端。HTTP 模式沿用 WebSocket 的 `host`、`tls` 和 `path-root` 设置。
+
+| `http-mask.mode` | 传输方式 |
+| --- | --- |
+| `stream-one` | 通过单个 HTTP/1.1 POST 双向分块传输。中间代理必须能在请求结束前转发响应。 |
+| `stream` | 分别发起会话授权、二进制上传和流式下载请求。 |
+| `poll` | 上下行分别发起请求，载荷按行使用 Base64 编码。 |
+| `auto` | KIP 握手前先尝试 `stream`，最多三秒。建链失败时在原超时预算内尝试 `poll`。TLS 验证失败直接终止。 |
+
+分离会话的后续请求固定使用签发令牌的 IP，服务端须声明 `upload-seq`。每批上传最多尝试三次，重试沿用原序号和载荷。下行空闲结束后可重新发起 GET，只有完整的尾部字段 `X-Sudoku-Stream-EOF: 1` 表示远端已结束下行。回退不会重发 KIP 命令。分离会话及开启外层 TLS 的模式在代理链中仅限首跳。
+
+`stream`、`poll` 和 `auto` 在明文连接中使用 HTTP/1.1。启用 `tls: true` 后，ALPN 同时提供 `h2` 和 `http/1.1`。每个 HTTP/2 会话独占一条经验证的 TLS 连接。下载 GET 和上传 POST 使用不同的流，服务端须允许至少两个并发流。客户端在同一线程上驱动两个方向，无需单独的下载线程。
+
+HTTP/1.1 使用独立下载线程和上传连接。`multiplex: auto` 和 `on` 仅允许在节点、对端和网络代际相同时复用空闲连接，`off` 关闭连接池。每个节点最多保留八条空闲连接，有效期 30 秒。每进程最多同时运行 128 个 HTTP/1.1 下载线程和 32 个异步关闭任务。两个 HTTP 版本的每会话下载队列上限均为 512 KiB。
+
+出口切换时，宿主可调用 `common::socket::transport::network_changed()`。内核更新 VPN 描述符或出口接口时也会发出通知，唤醒分离会话中阻塞的套接字读取和已满队列。旧会话停止交付缓存数据，禁止在新出口沿用旧令牌上传、重开下行、半关闭或发送清理请求。新会话须重新授权。
+
+可导入 `sudoku://` 链接列表，或将链接作为 `proxies` 中的单个节点。链接省略 `hd` 和 `hm` 时默认使用 legacy 前导头，`hd: true` 选择原始 TCP。`hm` 选择 HTTP 模式，`ht` 控制 TLS，`hh` 指定 Host，`hy` 指定路径前缀，`hx` 控制连接复用。导入时忽略发布者的本地监听端口。链接含 Base64URL 编码的私钥凭据，请妥善保管完整链接。多个下行表共用 ASCII 上行时，客户端通过 KIP 握手发送上游定义的表标识。
+
+## WireGuard 与 WARP
+
+Warp2Clash 的 YAML 可以直接导入顶层节点列表，也可放进 `proxies` 数组。每个 `type: wireguard` 节点需提供已分配的私钥、对端公钥、服务器和端口。`ip` 指定 IPv4，`ipv6` 指定 IPv6。双栈节点的 MTU 至少为 1,280。需要 `reserved` 时，填写三个字节组成的数组或四字符 Base64 编码。该字段与 AmneziaWG 消息类型共用字节，不能与 `amnezia-wg-option` 同时设置。导入过程不会向 Cloudflare 注册设备。
+
+启用 `remote-dns-resolve: true` 时，`dns` 需填写 1 至 8 个隧道内可达的 DNS 服务器 IP。内核校验事务和问题，失败时重试其他已配置的服务器，响应截断时改用 TCP。收到 NXDOMAIN 后终止解析。目标域名和 Relay 下一跳域名仅在隧道内解析。外层对端仍须在建隧道前可达。
+
+## HTTP/2 与 REALITY
+
+VMess、VLESS 和 Trojan 可设置 `network: h2` 或 `http2`，配合 `h2-opts` 使用。内联 `transport` 也接受 `type: http`。`host` 支持单个主机名或最多 32 个主机名，可附端口。`method` 默认为 `PUT`，`path` 必须以 `/` 开头，`headers` 用于附加请求头。HTTP/2 DATA 帧直接承载协议字节。普通 TLS 必须协商 `h2`。已通过身份验证的 REALITY 对端省略 ALPN 时，客户端等待 HTTP/2 SETTINGS 后才发送内层数据。显式 ALPN 冲突会终止连接。
+
+未设置 `host` 和 Host 请求头时，HTTP/2 使用与 sing-box 一致的默认 `:authority` 值 `www.example.com`。服务端校验该字段时应显式配置 `host`。TLS SNI 单独设置。
+
+VLESS 默认启用 TLS。未使用 Vision 的原始 TCP、WebSocket 和 HTTPUpgrade 可以设置 `tls: false`。REALITY 同时验证临时证书证明与 Ed25519 CertificateVerify 签名，即使开启 `skip-cert-verify: true` 也拒绝普通证书回退。
+
+## HTTPUpgrade
+
+VMess、VLESS 和 Trojan 出站可设置 `network: httpupgrade`，在 `httpupgrade-opts` 下填写 `host`、`path`、`headers`。握手要求 HTTP/1.1 和有效的 `101` 响应。切换后直接传输原始字节，保留与响应头同批到达的数据。需要 WebSocket 分帧时使用 `ws`。Vision 仅支持原始 TCP。
+
+## AnyConnect CSTP
+
+`ip-tunnel` 提供 `anyconnect` 出站，接受别名 `cstp`。宿主完成网关登录、SSO 和多因素认证后，将 `webvpn` Cookie 的原始值写入 `cookie`，省略 `webvpn=` 前缀。配置及导出副本均包含凭据，需按敏感数据保管。会话过期后由宿主更新凭据。
+
+`server` 和 `port` 指定网关。通过 IP 拨号时，`sni` 或 `server-name` 指定证书名称及 HTTP 主机名。`ca-cert` 接受内联 PEM，补充系统信任根。证书验证通过后才发送 Cookie。`CONNECT /CSCOSSLC/tunnel` 要求最终状态码为 200，拒绝重定向和压缩。
+
+`mtu` 默认 1400 字节，可配置 1280 至 16376，实际采用请求值和网关上限中的较小值。启用 IPv6 要求至少 1280 字节。同一条 CSTP v1 连接承载已分配地址族的 TCP 与 UDP。目标域名通过隧道向网关提供的 DNS 地址查询，截断后仍在隧道内转用 TCP。没有可用解析器时，未配置映射的域名请求失败。Relay 中仅允许首跳，下一跳须为单播 IP。
+
+驱动响应对端存活探测（DPD），在空闲时主动探测网关并按协商间隔保活。收到终止帧、探测超时、网络切换或租期、会话、换钥中的最早非零期限到达时，关闭隧道。后续流量可凭仍有效的 Cookie 重新建连。内核不支持 DTLS、原连接换钥及向宿主系统安装网关路由。`cstp-core` 可在 `no_std` 目标上独立构建帧编解码器。
+
+## GlobalProtect GPST
+
+启用 `ip-tunnel`，填写 `type: globalprotect`、`server`、`port`、`username` 和 `authcookie`。导入时接受 `gpst`、`global-protect` 和 `globalconnect`，导出时统一为 `globalprotect`。`authcookie` 使用网关会话原始值，省略字段名，避免预先进行 URL 编码。宿主负责认证、会话更新及网关要求的主机信息报告（HIP）。导出副本包含凭据。
+
+`POST /ssl-vpn/getconfig.esp` 可附加 `portal`、`domain` 和 `computer`。XML 上限为 256 KiB，拒绝重定向、DTD、非法地址和指向其他网关的隧道路径。第二条 TLS 连接使用相同的网关 IP 和端口，隧道查询串只携带 `user` 和 `authcookie`。两次握手均按 `sni`、`server-name` 或网关名校验证书。`ca-cert` 接受内联 PEM。`mtu` 默认 1400 字节，可配置 1280 至 16368，网关下发的非零上限更小时取较小值。
+
+收到 `START_TUNNEL` 后，同一条 GPST 链路承载已分配地址族的 TCP 与 UDP。连续 10 秒未收到数据时发送探测，再过 10 秒无回应则关闭连接。`lifetime` 或 `timeout` 中最早的非零期限决定会话上限。内核不支持 ESP 和原连接换钥。`gpst-core` 提供 `no_std` 帧编解码器。IPv6 地址字段 `ip-address-v6` 和 `ipv6-address` 仅有本地测试对端验证。
+
+GPST 与 CSTP 均按网关下发的 IP 路由检查新连接和隧道 DNS。排除路由优先。包含列表非空时，目标必须命中其中一项。DNS 会继续检查同一应答中的其他地址和已分配的另一地址族。内核不向操作系统安装路由，拒绝的目标不会改走直连。两种隧道在 Relay 中均限首跳，下一跳须为单播 IP。TLS 1.2 使用 ECDHE 和 AES-GCM，TLS 1.3 还支持 ChaCha20-Poly1305。
 
 ## SSTP
 
@@ -169,11 +254,11 @@ Smart 分别记录 TCP 拨号耗时和 TLS ClientHello 到 ServerHello 的首响
 
 `relay` 按顺序协商 2 至 8 个不同的静态 TCP 节点。内核仅在本地拨入首跳，后续握手均沿已建链路进行。任一跳失败即终止整条链。连接 GOST 服务端应使用 `gost-relay`。
 
-转发 UDP 时，须在支持 UoT 的 SOCKS5 或无插件 Shadowsocks 末跳设置 `udp-over-tcp: true`。默认使用 v2，旧版末跳可设置 `udp-over-tcp-version: 1`。UoT 流经过整条链，关联与单独使用末跳及其他链路的关联隔离。组内 `disable-udp: true` 可关闭数据报转发。替换任意一跳都会使受影响的关联失效。
+转发 UDP 时，须在支持 UoT 的明文 HTTP CONNECT、SOCKS4a、SOCKS5 或无插件 Shadowsocks 末跳设置 `udp-over-tcp: true`。默认使用 v2，旧版末跳可设置 `udp-over-tcp-version: 1`。UoT 流经过整条链，关联与单独使用末跳及其他链路的关联隔离。组内 `disable-udp: true` 可关闭数据报转发。替换任意一跳都会使受影响的关联失效。
 
 | 位置 | 支持的协议 |
 | --- | --- |
-| 任意跳 | SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、Mieru、Snell v3 至 v6、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022 |
-| 仅首跳 | HTTPS 代理、NaiveProxy、AnyTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、SSTP、IKEv2 和 CONNECT-IP |
+| 任意跳 | SOCKS5、SOCKS4a、明文 HTTP CONNECT、未启用 TLS 的 GOST Relay、使用原始 TCP、legacy HTTP、WS 或明文 `stream-one` 的数独、Mieru、Snell v3 至 v6、ShadowsocksR、无插件的 Shadowsocks 2017 或 2022 |
+| 仅首跳 | HTTPS 代理、NaiveProxy、使用外层 TLS 或分离会话的数独、AnyTLS、配置 `ss-opts` 的 ShadowTLS、启用 TLS 的 GOST Relay、SSH、VMess、VLESS、Trojan、ShadowQUIC、TUIC、Hysteria v1/v2、WireGuard、OpenVPN、AnyConnect、GlobalProtect、SSTP、IKEv2 和 CONNECT-IP |
 
 SSH 要求第二跳主机名使用 ASCII。IP 隧道要求兼容的单播地址和非零端口。OpenVPN 支持 IPv4 或 IPv6，会在拨号内层 TCP 前核对隧道已协商的地址族。SSTP 支持 IPv4 及 `ipv6-address` 配置允许的 IPv6 目标。两种隧道均在建立 VPN 前拒绝第二跳域名。

@@ -432,6 +432,10 @@ pub(crate) struct Tls13Client {
 }
 
 impl Tls13Client {
+    pub(super) fn peer_certificate(&self) -> Option<&[u8]> {
+        self.leaf.as_ref().map(|leaf| leaf.der.as_slice())
+    }
+
     /// Build a fresh client handshake: generates the X25519 key share,
     /// constructs the ClientHello for the Initial packet-number space,
     /// and initializes the transcript with it.
@@ -848,8 +852,7 @@ impl Tls13Client {
             return Err(QuicError::Protocol("empty certificate chain".into()));
         }
 
-        let leaf_der = chain[0].clone();
-        let leaf = x509::parse_certificate(&leaf_der)
+        let leaf = x509::parse_certificate(&chain[0])
             .map_err(|e| QuicError::Certificate(e.to_string()))?;
 
         // JLS authenticates the server key share in ServerHello. The suite is

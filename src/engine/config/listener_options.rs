@@ -128,7 +128,7 @@ impl<'a> SnellOptions<'a> {
         let auth = SharedSecret::parse(config, "psk")?;
         let version = options
             .get("version")
-            .map_or(Some(4), Value::as_u64)
+            .map_or(Some(4), crate::common::json_map::exact_u64)
             .filter(|v| (3..=6).contains(v))
             .ok_or_else(|| Error::config("Snell version must be 3 through 6"))?
             as u8;

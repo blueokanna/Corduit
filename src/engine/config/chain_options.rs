@@ -43,6 +43,10 @@ pub(crate) fn socks4a_target(target: &TargetAddr) -> bool {
 pub(super) fn supports_uot_exit(node: &OutboundConfig) -> bool {
     let compatible = match node.outbound_type {
         OutboundType::Socks5 => true,
+        OutboundType::Socks4 => {
+            Socks4Options::parse(node).is_ok_and(|cfg| cfg.version == Socks4Version::V4a)
+        }
+        OutboundType::Http => matches!(wants_tls(node), Ok(false)),
         OutboundType::Shadowsocks => ShadowsocksOptions::supports_hop(node),
         _ => false,
     };
@@ -99,6 +103,12 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
             };
             let supported = match node.outbound_type {
                 Snell | ShadowsocksR | Mieru => true,
+                Sudoku => {
+                    index == 0
+                        || !super::sudoku_options::Options::parse(node)?
+                            .mask
+                            .requires_entry()
+                }
                 GostRelay => super::proxy_options::GostRelayOptions::parse(node)
                     .is_ok_and(|opts| index == 0 || opts.tls_name.is_none()),
                 Socks5 => plain_socks(),
@@ -116,6 +126,10 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                         })
                 }),
                 Shadowsocks => ShadowsocksOptions::supports_hop(node),
+                #[cfg(feature = "shadowtls")]
+                ShadowTls if index == 0 => super::shadowtls_options::ShadowTlsOptions::parse(node)?
+                    .inner
+                    .is_some(),
                 Naive | AnyTls | Vless | Vmess | Trojan | ShadowQuic | Tuic | Hysteria
                 | Hysteria2 => index == 0 && node.outbound_type.disabled_feature().is_none(),
                 Ssh if index == 0 => {
@@ -129,12 +143,12 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                     accepts_hop(Ipv6Mode::parse(node)?, &hops[1].1)
                 }
                 #[cfg(feature = "ip-tunnel")]
-                ConnectIp if index == 0 => {
+                ConnectIp | AnyConnect | GlobalProtect if index == 0 => {
                     matches!(&hops[1].1, TargetAddr::Ip(addr) if connect_ip_unicast(addr.ip()))
                 }
                 #[cfg(feature = "wireguard")]
                 Wireguard if index == 0 => {
-                    wireguard_address(node).is_ok_and(|local| accepts_peer(local, &hops[1].1))
+                    super::vpn_options::wireguard::Options::parse(node)?.accepts_hop(&hops[1].1)
                 }
                 #[cfg(feature = "ikev2")]
                 Ikev2 if index == 0 => {
@@ -144,7 +158,7 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
             };
             if !supported {
                 return Err(Error::config(format!(
-                    "Relay '{}' hop {} '{}' is incompatible with its position or next endpoint. After the first hop use plain SOCKS5, SOCKS4a (IPv4 or hostname), HTTP CONNECT, non-TLS GOST Relay, Mieru, Snell, ShadowsocksR or plugin-free Shadowsocks AEAD. IP tunnels require a compatible unicast IP at hop 2",
+                    "Relay '{}' hop {} '{}' is incompatible with its position or next endpoint. After the first hop use plain SOCKS5, SOCKS4a (IPv4 or hostname), HTTP CONNECT, non-TLS GOST Relay, Mieru, single-connection Sudoku without outer TLS, Snell, ShadowsocksR or plugin-free Shadowsocks AEAD. IP tunnels require a compatible unicast IP at hop 2",
                     group.tag,
                     index + 1,
                     node.tag
@@ -186,7 +200,7 @@ pub(crate) fn connect_ip_unicast(ip: IpAddr) -> bool {
 }
 
 #[cfg(any(feature = "wireguard", feature = "ikev2"))]
-fn inner_address(config: &OutboundConfig, keys: &[&str]) -> Result<Option<IpAddr>> {
+pub(super) fn inner_address(config: &OutboundConfig, keys: &[&str]) -> Result<Option<IpAddr>> {
     keys.iter()
         .find_map(|key| config.options.get(*key))
         .and_then(nextjson::Value::as_str)
@@ -205,14 +219,6 @@ fn inner_address(config: &OutboundConfig, keys: &[&str]) -> Result<Option<IpAddr
         .transpose()
 }
 
-#[cfg(feature = "wireguard")]
-pub(crate) fn wireguard_address(config: &OutboundConfig) -> Result<IpAddr> {
-    Ok(
-        inner_address(config, &["local-address", "localAddress", "ip", "ipv6"])?
-            .unwrap_or_else(|| IpAddr::from([10, 0, 0, 2])),
-    )
-}
-
 #[cfg(feature = "ikev2")]
 pub(crate) fn ikev2_address(config: &OutboundConfig) -> Result<Option<IpAddr>> {
     inner_address(
@@ -227,7 +233,7 @@ pub(crate) fn ikev2_address(config: &OutboundConfig) -> Result<Option<IpAddr>> {
     )
 }
 
-#[cfg(any(feature = "wireguard", feature = "ikev2"))]
+#[cfg(feature = "ip-tunnel")]
 pub(crate) fn compatible_peer(local: IpAddr, remote: IpAddr) -> bool {
     remote.is_ipv4() == local.is_ipv4()
         && smoltcp::wire::IpAddress::from(remote).is_unicast()

@@ -237,11 +237,9 @@ impl ControlOptions {
         let mtu = config
             .options
             .get("mtu")
-            .and_then(Value::as_u64)
-            .unwrap_or(1280);
-        if !(576..=65472).contains(&mtu) {
-            return Err(Error::config("Invalid Tailscale MTU"));
-        }
+            .map_or(Some(1280), crate::common::json_map::exact_u64)
+            .filter(|n| (576..=65472).contains(n))
+            .ok_or_else(|| Error::config("Invalid Tailscale MTU"))?;
         Ok(Self {
             endpoint,
             auth_key,
@@ -348,7 +346,7 @@ pub(in crate::engine) fn port_mappings(config: &OutboundConfig) -> Result<Vec<Po
             };
             let port = rule
                 .get("port")
-                .and_then(Value::as_u64)
+                .and_then(crate::common::json_map::exact_u64)
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|p| *p != 0)
                 .ok_or_else(|| invalid("port must be an integer in 1..=65535"))?;

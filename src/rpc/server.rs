@@ -474,6 +474,7 @@ mod tests {
             "clear_ohos_vpn_fd",
             "set_android_vpn_fd",
             "set_protect_socket_callback_enabled",
+            "notify_network_change",
         ] {
             let request = format!(r#"{{"method":"{method}","params":{{"fd":3,"enabled":false}}}}"#);
             let reply: nextjson::Value =

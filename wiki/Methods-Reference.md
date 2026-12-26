@@ -1,6 +1,18 @@
 # 方法参考（Methods Reference）
 
-FFI、HTTP 和 WebSocket 使用相同的方法名和命名参数。以 `_vpn_fd` 结尾的方法及 `set_protect_socket_callback_enabled` 仅允许进程内 FFI 调用。表中 `data` 表示成功时的返回值。无参数时可省略 `params`。调用失败时，响应包含 `code` 和 `error`。
+FFI、HTTP 和 WebSocket 使用相同的方法名和命名参数。以 `_vpn_fd` 结尾的方法、`set_protect_socket_callback_enabled`、`notify_network_change`、`generate_age_key` 和[配置副本方法](Profile-Workflows.zh-CN.md#模块规则与本地副本)仅允许进程内 FFI 调用。表中 `data` 表示成功时的返回值。无参数时可省略 `params`。调用失败时，响应包含 `code` 和 `error`。
+
+## Age 密钥
+
+通过进程内 JSON 或 RustBinary 调用 `generate_age_key`，只传入 `algorithm`。返回对象包含规范化的 `algorithm`、公开收件人 `recipient` 和未加密私钥 `identity`。系统随机源失败时，调用返回错误。
+
+| `algorithm` | 收件人 | 私钥格式 |
+|---|---|---|
+| `X25519` | `age1…` | `AGE-SECRET-KEY-1…` |
+| `MLKEM768-X25519` | `age1pq1…` | `AGE-SECRET-KEY-PQ-1…` |
+| `ED25519` | `ssh-ed25519 …` | OpenSSH 私钥，可供 age 的 SSH 适配器使用 |
+
+兼容输入 `MLKEY768-X25519`，输出统一为 `MLKEM768-X25519`。私钥不得写入日志、订阅或错误报告。宿主应及时释放 FFI 响应并清理可写副本，剪贴板和不可变字符串可能保留副本。Rust 的 `crypto::age::KeyPair::generate_with` 要求安全随机源完整填充 32 字节，`parse_native` 只解析前两种原生身份。接口范围为密钥生成和导出，文件加解密由 age 客户端完成。
 
 ## 生命周期
 
@@ -85,7 +97,8 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 | method | params | 返回 data | 说明 |
 |---|---|---|---|
 | `get_rules` | — | `[RuleDto]` | `{rule_type,payload,outbound,matched_count}`，`rule_type` 用 profile 的写法（`domain-suffix` / `ip-cidr` / `rule-set`） |
-| `get_dns_config` | — | `DnsConfigDto` | `enable`、`listen`、`enhanced_mode`、`nameservers`、`fallback`、`nameserver_policy`、`default_nameserver`、`fallback_filter`、`fake_ip_range`、`fake_ip_filter`、`fake_ip_ttl`、`host_count`、`use_hosts`、`cache_size`、`query_budget_ms`、`max_ttl_cap`、`negative_ttl_cap`、`stale_window_secs`。只返回静态映射数量 |
+| `get_dns_config` | — | `DnsConfigDto` | 返回[上游、分域、缓存及 Fake-IP 配置](Configuration.md#dnsdns)，包括 `ipv6`、`use_local_host_item_for_proxy`、`encrypted_dns_follow_outbound_mode`、`concurrent_encrypted_dns`。静态映射只返回数量 |
+| `notify_network_change` | `system_dns?: string[]` | `null` | 仅进程内调用。切换物理 DNS 并中断依赖旧出口的操作，保留有效 Fake-IP 租约。数组最多 16 个 IP，使用 UDP 53。空数组关闭物理 DNS，省略时使用桌面路由捕获的地址。无效数组会撤销旧地址并返回错误 |
 | `get_dns_stats` | — | `DnsStatsDto` | `{configured,primary,fallback}`，仅统计活动引擎解析器，读取不触发查询。字段与缺省值见 [DNS 排障](Troubleshooting.md#系统能解析节点域名启用-tun-后解析失败) |
 | `persist_dns_cache` | — | `usize` | 同步保存主解析器与独立回退缓存并返回条目数。已配置但未初始化时返回 0。未配置或写入失败时返回错误 |
 | `set_proxy_mode` | `mode: i32` | `null` | `0` 沿用配置，`1` 全局，`2` 直连，`3` 规则 |

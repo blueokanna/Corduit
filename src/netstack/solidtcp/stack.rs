@@ -7,7 +7,7 @@ mod tcp_relay;
 
 use crate::common::LogThrottle;
 use crate::flow::sniff::{self, Probe};
-use crate::flow::tun_bridge::{Flow, Registration};
+use crate::flow::tun_bridge::{Flow, Registration, TcpRejection, UdpBridge};
 use crate::netstack::packet_queue::PacketSender;
 use crate::netstack::solidtcp::device::DeviceConfig;
 use crate::netstack::solidtcp::dns::{
@@ -23,7 +23,8 @@ use crate::netstack::solidtcp::stats::StackStats;
 use crate::netstack::solidtcp::tcp::{
     MAX_RECV_WINDOW, TcpAction, TcpConfig, TcpConnection, TcpManager,
 };
-use crate::netstack::solidtcp::udp::{UdpConfig, UdpManager};
+use crate::netstack::solidtcp::udp::{UdpConfig, UdpManager, UdpSession};
+use crate::tun_config::{PreRejection, REJECT_ADDRESS};
 #[cfg(test)]
 use bytes::BytesMut;
 use parking_lot::{Mutex, RwLock};
@@ -85,6 +86,14 @@ const UDP_ASSOCIATION_IDLE: Duration = Duration::from_secs(120);
 struct UdpAssociation {
     socket: StdUdpSocket,
     control: TcpStream,
+    feedback: Option<Arc<UdpFeedback>>,
+    bridge: std::sync::Weak<UdpBridge>,
+}
+
+#[derive(Default)]
+struct UdpFeedback {
+    session: std::sync::OnceLock<std::sync::Weak<RwLock<UdpSession>>>,
+    last: Mutex<Option<Instant>>,
 }
 
 impl Drop for UdpAssociation {
@@ -98,12 +107,14 @@ impl UdpAssociation {
         dst_addr: SocketAddr,
         domain: Option<&str>,
         payload: &[u8],
+        original: &[u8],
     ) -> crate::common::datagram::Frame {
         let domain = domain.filter(|name| name.len() <= u8::MAX as usize);
         let header = domain.map_or(if dst_addr.is_ipv4() { 10 } else { 22 }, |name| {
             7 + name.len()
         });
-        let mut framed = crate::common::datagram::Frame::with_capacity(payload.len() + header);
+        let mut framed =
+            crate::common::datagram::Frame::with_capacity(payload.len() + header + original.len());
         framed.extend_from_slice(&[0x00, 0x00, 0x00]);
 
         match domain {
@@ -125,13 +136,20 @@ impl UdpAssociation {
         }
         framed.extend_from_slice(&dst_addr.port().to_be_bytes());
         framed.extend_from_slice(payload);
+        // Private metadata after the wire range, never sent to the SOCKS server.
+        framed.extend_from_slice(original);
 
         framed
     }
 
-    fn send(&self, frame: &[u8]) -> Result<()> {
-        if self.socket.send(frame)? != frame.len() {
-            return Err(SolidTcpError::UdpError("Partial UDP datagram write".into()));
+    fn send(&self, frame: crate::common::datagram::Frame, original_len: usize) -> Result<()> {
+        let wire_len = frame.len() - original_len;
+        if let Some(bridge) = self.bridge.upgrade() {
+            bridge.send(frame, wire_len, || (&self.control).write_all(&[1]))?;
+        } else if self.socket.send(&frame[..wire_len])? != wire_len {
+            return Err(
+                io::Error::new(io::ErrorKind::WriteZero, "Partial UDP datagram write").into(),
+            );
         }
         Ok(())
     }
@@ -305,6 +323,10 @@ pub struct SolidStack {
     running: Arc<AtomicBool>,
     tun_tx: Option<PacketSender>,
     fake_ip_miss_log: Arc<LogThrottle>,
+    budget_log: LogThrottle,
+    // The synthetic rejection address never opens a UDP association. Bound
+    // its feedback separately, including when it falls outside the Fake-IP pool.
+    reject_udp: Mutex<crate::common::lru::LruCache<NatKey, Instant>>,
     udp_relays: relay::Relays,
     tcp_dns: tcp_dns::Workers,
     tcp_dialers: tcp_open::Dialers,
@@ -371,6 +393,10 @@ impl SolidStack {
             running: Arc::new(AtomicBool::new(false)),
             tun_tx: None,
             fake_ip_miss_log: Arc::new(LogThrottle::new(FAKE_IP_MISS_LOG_INTERVAL)),
+            budget_log: LogThrottle::new(Duration::from_secs(5)),
+            reject_udp: Mutex::new(crate::common::lru::LruCache::new(
+                std::num::NonZeroUsize::new(1024).unwrap(),
+            )),
             udp_relays: relay::Relays::default(),
             tcp_dns: tcp_dns::Workers::default(),
             tcp_dialers: tcp_open::Dialers::default(),
@@ -409,6 +435,7 @@ impl SolidStack {
         self.tcp_dialers.stop();
         self.tcp_relays.stop();
         self.udp_relays.stop();
+        self.reject_udp.lock().clear();
         self.udp_manager.close_all();
         self.nat_table.clear();
         info!("SolidStack stopped");
@@ -561,7 +588,11 @@ impl SolidStack {
 
         if let Some(conn) = self.tcp_manager.get_connection(src_addr, dst_addr) {
             self.process_tcp_segment(&conn, tcp_info, payload)?;
-        } else if !tcp_info.flags.rst {
+        } else if !tcp_info.flags.rst
+            && !self
+                .tcp_manager
+                .suppress_reset(NatKey::new(src_addr, dst_addr))
+        {
             debug!(
                 "No connection for packet, sending RST: {} -> {}",
                 src_addr, dst_addr
@@ -625,6 +656,31 @@ impl SolidStack {
             None
         };
 
+        if !local_dns
+            && let Some(rules) = self.dns_handler.pre_matcher()
+            && let Some(policy) = rules.reject_syn(
+                src_addr,
+                domain.as_deref().or(observed_domain.as_deref()),
+                (fake_ip.is_none() || fake_ip == Some(REJECT_ADDRESS)).then_some(dst_addr.ip()),
+                dst_addr.port(),
+            )
+        {
+            if policy == PreRejection::Drop {
+                self.stats.record_dropped();
+                return Ok(());
+            }
+            return self.send_tcp_packet(
+                dst_addr,
+                src_addr,
+                0,
+                tcp_info.seq.wrapping_add(1),
+                TcpFlags::rst_ack(),
+                0,
+                &[],
+                None,
+            );
+        }
+
         debug!(
             "TCP SYN: {} -> {} (domain: {:?}, is_fake_ip: {})",
             src_addr,
@@ -635,6 +691,10 @@ impl SolidStack {
 
         let recover_fake_ip = domain.is_none()
             && self.dns_handler.mode() == ClientDnsMode::FakeIp
+            && self
+                .dns_handler
+                .pre_matcher()
+                .is_none_or(|m| m.allows_recovery(dst_addr.port(), None))
             && fake_ip.is_some_and(|ip| self.fake_ip_pool.is_allocatable(ip));
         if let (Some(ip), None, false) = (fake_ip, &domain, recover_fake_ip) {
             if let Some(suppressed) = self.fake_ip_miss_log.admit() {
@@ -659,11 +719,12 @@ impl SolidStack {
         }
 
         let Some(slot) = ProxySlot::acquire() else {
-            warn!(
-                "TUN connection budget exhausted ({MAX_TUN_PROXY_CONNECTIONS} live); \
-                 resetting {} -> {}",
-                src_addr, dst_addr
-            );
+            self.stats.record_proxy_error();
+            if let Some(suppressed) = self.budget_log.admit() {
+                warn!(limit = MAX_TUN_PROXY_CONNECTIONS, stack_tcp = self.tcp_manager.connection_count(),
+                    mapped = domain.is_some(), suppressed, src = %src_addr, dst = %dst_addr,
+                    "TUN connection budget exhausted, resetting TCP flow");
+            }
             self.send_tcp_packet(
                 dst_addr,
                 src_addr,
@@ -751,6 +812,7 @@ impl SolidStack {
 
     fn clone_for_proxy(&self) -> StackProxy {
         StackProxy {
+            dns_handler: self.dns_handler.clone(),
             proxy_addr: self.config.proxy_addr,
             proxy_credentials: self.config.proxy_credentials.clone(),
             tun_tx: self.tun_tx.clone(),
@@ -886,10 +948,22 @@ impl SolidStack {
                 dst_addr,
                 payload.len()
             );
-            return self.handle_dns_query(src_addr, dst_addr, payload, parsed.dscp);
+            return self.handle_dns_query(
+                src_addr,
+                dst_addr,
+                payload,
+                parsed.dscp,
+                &raw[..payload_start],
+            );
         }
 
-        self.handle_udp_data(src_addr, dst_addr, payload, parsed.dscp)
+        self.handle_udp_data(
+            src_addr,
+            dst_addr,
+            payload,
+            parsed.dscp,
+            &raw[..payload_start],
+        )
     }
 
     fn handle_dns_query(
@@ -898,6 +972,7 @@ impl SolidStack {
         dst_addr: SocketAddr,
         payload: &[u8],
         dscp: u8,
+        headers: &[u8],
     ) -> Result<()> {
         self.stats.record_dns_query();
         debug!(
@@ -912,6 +987,7 @@ impl SolidStack {
             return Ok(());
         }
         match answer {
+            Ok(DnsVerdict::Drop) => self.stats.record_dropped(),
             Ok(DnsVerdict::Answer {
                 bytes,
                 faked_domain,
@@ -946,7 +1022,7 @@ impl SolidStack {
                     "DNS query {} -> {} is not pool-answerable; forwarding as UDP",
                     src_addr, dst_addr
                 );
-                return self.handle_udp_data(src_addr, dst_addr, payload, dscp);
+                return self.handle_udp_data(src_addr, dst_addr, payload, dscp, headers);
             }
             Err(e) => {
                 warn!("DNS query handling failed: {}", e);
@@ -963,23 +1039,40 @@ impl SolidStack {
         dst_addr: SocketAddr,
         payload: &[u8],
         dscp: u8,
+        headers: &[u8],
     ) -> Result<()> {
+        let key = NatKey::new(src_addr, dst_addr);
+        if dst_addr.ip() == IpAddr::V4(REJECT_ADDRESS)
+            && self
+                .dns_handler
+                .pre_matcher()
+                .is_some_and(|m| m.reserves_reject_address())
+        {
+            let mut sent = self.reject_udp.lock();
+            if !self.is_running()
+                || sent
+                    .peek(&key)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            {
+                self.stats.record_dropped();
+                return Ok(());
+            }
+            sent.put(key, Instant::now());
+            drop(sent);
+            if let Some(tx) = &self.tun_tx
+                && let Some(packet) =
+                    super::packet::udp_unreachable(src_addr, dst_addr, headers, payload)
+            {
+                let len = packet.len();
+                tx.send_owned(packet)
+                    .map_err(|_| SolidTcpError::ChannelClosed)?;
+                self.stats.record_sent(len);
+            }
+            return Ok(());
+        }
         let domain = match dst_addr.ip() {
             IpAddr::V4(ip) if self.fake_ip_pool.is_fake_ip(ip) => {
-                match self.fake_ip_pool.lookup_shared(ip) {
-                    Some(domain) => Some(domain),
-                    None => {
-                        if let Some(suppressed) = self.fake_ip_miss_log.admit() {
-                            warn!(
-                                address = %dst_addr,
-                                suppressed,
-                                "dropping UDP to a fake-IP address with no domain mapping \
-                                 (client holds a stale DNS answer and should re-resolve)"
-                            );
-                        }
-                        return Ok(());
-                    }
-                }
+                self.fake_ip_pool.lookup_shared(ip)
             }
             _ => self.dns_handler.observed_shared(dst_addr.ip()),
         };
@@ -992,8 +1085,10 @@ impl SolidStack {
             domain
         );
 
-        let key = NatKey::new(src_addr, dst_addr);
-        if let Err(error) = self.udp_relays.submit(self, key, domain, payload, dscp) {
+        if let Err(error) = self
+            .udp_relays
+            .submit(self, key, domain, payload, dscp, headers)
+        {
             self.stats.record_dropped();
             debug!(%error, %src_addr, %dst_addr, "UDP forwarding failed");
         }
@@ -1168,6 +1263,7 @@ impl Write for Handshake<'_> {
 
 #[derive(Clone)]
 struct StackProxy {
+    dns_handler: Arc<DnsHandler>,
     proxy_addr: SocketAddr,
     proxy_credentials: Option<(String, String)>,
     tun_tx: Option<PacketSender>,
@@ -1237,12 +1333,54 @@ impl StackProxy {
         Self::socks5_negotiate_auth(&mut tcp_stream, self.proxy_credentials.as_ref())?;
 
         let local = control.local_addr()?;
+        let mut feedback = None;
+        let mut bridge = std::sync::Weak::new();
         let pending = if local.ip().to_canonical().is_loopback() {
             let socket = crate::common::socket::udp_bind(
                 SocketAddr::new(local.ip(), 0),
                 UDP_ASSOCIATION_IDLE,
             )?;
-            let guard = Registration::udp(&control, flow, socket.local_addr()?);
+            let reject = self.tun_tx.as_ref().map(|tx| {
+                let tx = tx.clone();
+                let running = self.running.clone();
+                let stats = self.stats.clone();
+                let state = Arc::new(UdpFeedback::default());
+                let live = Arc::downgrade(&state);
+                feedback = Some(state);
+                Arc::new(move |headers: &[u8], payload: &[u8]| {
+                    let Some(live) = live.upgrade() else { return };
+                    // The receive loop may still have a snapshot of a retired transport.
+                    // Serialize delivery with remove_if_current, including tuple reuse.
+                    let Some(session) = live.session.get().and_then(std::sync::Weak::upgrade)
+                    else {
+                        return;
+                    };
+                    let session = session.read();
+                    let mut last = live.last.lock();
+                    if !running.load(Ordering::Acquire)
+                        || !session.is_active()
+                        || last.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+                    {
+                        return;
+                    }
+                    *last = Some(Instant::now());
+                    if let Some(packet) =
+                        super::packet::udp_unreachable(flow.src, flow.dst, headers, payload)
+                    {
+                        let len = packet.len();
+                        if tx.send_owned(packet).is_ok() {
+                            stats.record_sent(len);
+                        } else {
+                            stats.record_dropped();
+                        }
+                    }
+                }) as crate::flow::tun_bridge::UdpReject
+            });
+            let channel = reject.map(|reject| Arc::new(UdpBridge::new(reject)));
+            if let Some(channel) = &channel {
+                bridge = Arc::downgrade(channel);
+            }
+            let guard = Registration::udp(&control, flow, socket.local_addr()?, channel);
             Some((socket, guard))
         } else {
             None
@@ -1326,10 +1464,15 @@ impl StackProxy {
             .connect(relay_addr)
             .map_err(|e| SolidTcpError::ProxyError(format!("UDP relay connect failed: {e}")))?;
         udp_socket.set_nonblocking(true)?;
+        if bridge.strong_count() != 0 {
+            control.set_nodelay(true)?;
+        }
         control.set_nonblocking(true)?;
         Ok(UdpAssociation {
             socket: udp_socket,
             control,
+            feedback,
+            bridge,
         })
     }
 
@@ -1358,6 +1501,12 @@ impl StackProxy {
             };
             if updated && let Probe::Done(name) = sniff::probe(&prefix) {
                 let name = name?;
+                let port = conn.read().key.dst.port();
+                if let Some(m) = self.dns_handler.pre_matcher()
+                    && !m.allows_recovery(port, Some((&name, prefix[0] == 22)))
+                {
+                    return None;
+                }
                 let mut connection = conn.write();
                 if connection.is_closed()
                     || Instant::now() >= deadline
@@ -1435,7 +1584,7 @@ impl StackProxy {
         domain: Option<String>,
         observed_domain: Option<String>,
         dscp: u8,
-        conn: &RwLock<TcpConnection>,
+        conn: &Arc<RwLock<TcpConnection>>,
         deadline: Instant,
     ) -> Result<TcpStream> {
         let remaining = || {
@@ -1459,7 +1608,34 @@ impl StackProxy {
             dst: key.dst,
             dscp,
         };
-        let hint = Registration::tcp(&stream, flow, domain.as_deref(), observed_domain);
+        let live = Arc::downgrade(conn);
+        let manager = Arc::downgrade(&self.tcp_manager);
+        let (running, tx, stats) = (
+            self.running.clone(),
+            self.tun_tx.clone(),
+            self.stats.clone(),
+        );
+        let reject = Box::new(move |action| {
+            if let (Some(manager), Some(conn)) = (manager.upgrade(), live.upgrade()) {
+                match action {
+                    TcpRejection::Silent => {
+                        if manager.silent_discard(key, &conn) {
+                            stats.record_dropped();
+                        }
+                    }
+                    TcpRejection::Reset => {
+                        Self::reset_flow(&conn, &manager, &running, tx.as_ref(), &stats);
+                    }
+                }
+            }
+        });
+        let hint = Registration::tcp(
+            &stream,
+            flow,
+            domain.as_deref(),
+            observed_domain,
+            Some(reject),
+        );
         self.socks5_handshake(&mut handshake, key.dst, domain.as_deref())?;
         drop(hint);
         debug!(?key, "SOCKS5 handshake complete");
@@ -2084,6 +2260,49 @@ mod tests {
     }
 
     #[test]
+    fn udp_rejection_feedback_is_rate_limited_and_expires_with_the_association() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let packet = build_ipv4_udp(
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(203, 0, 113, 5),
+            50300,
+            443,
+            b"payload",
+        );
+        stack.process_packet(&packet).unwrap();
+        let mut control = accept_control(&listener);
+        control.read_exact(&mut [0; 3]).unwrap();
+        control.write_all(&[5, 0]).unwrap();
+        control.read_exact(&mut [0; 10]).unwrap();
+        let hint = Registration::take_udp(&control).unwrap();
+        let relay = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut bound = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+        bound[8..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+        control.write_all(&bound).unwrap();
+        control.read_exact(&mut [0]).unwrap();
+        let bridge = hint.bridge.unwrap();
+        let mut batch = std::collections::VecDeque::new();
+        bridge.drain(&mut batch);
+        let (original, end) = batch.pop_front().unwrap();
+        assert_eq!(&original[10..end], b"payload");
+        let reject = &bridge.reject;
+        reject(&original[end..], &original[10..end]);
+        reject(&original[end..], &original[10..end]);
+        let error = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(&error[28..], packet);
+        assert!(rx.try_recv().is_err());
+        stack.stop();
+        stack.start();
+        reject(&original[end..], &original[10..end]);
+        assert!(rx.try_recv().is_err());
+        stack.stop();
+    }
+
+    #[test]
     fn udp_replies_keep_flow_identity_and_stop_closes_idle_controls() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
@@ -2201,6 +2420,64 @@ mod tests {
     }
 
     #[test]
+    fn fake_ip_udp_lease_is_pinned_only_while_the_original_flow_is_live() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut dns = ClientDnsSettings::default();
+        dns.fake_ip.pool_size = 4; // one allocatable address forces immediate reuse
+        let stack = StackBuilder::new()
+            .proxy_addr(listener.local_addr().unwrap())
+            .client_dns(dns)
+            .build();
+        stack.start();
+        let client = Ipv4Addr::new(192, 0, 2, 2);
+        let remote = stack.fake_ip_pool.allocate("a.example").unwrap();
+        let send = |port, marker| {
+            stack
+                .process_packet(&build_ipv4_udp(client, remote, port, 443, &[marker]))
+                .unwrap()
+        };
+        send(50001, 1);
+        let mut control = accept_control(&listener);
+        control.read_exact(&mut [0; 3]).unwrap();
+        control.write_all(&[5, 0]).unwrap();
+        control.read_exact(&mut [0; 10]).unwrap();
+        let relay = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bound = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+        bound[8..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+        control.write_all(&bound).unwrap();
+        let receive = |marker| {
+            let mut buf = [0u8; 64];
+            let (len, peer) = relay.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..len - 1], b"\0\0\0\x03\x09a.example\x01\xbb");
+            assert_eq!(buf[len - 1], marker);
+            peer
+        };
+        let peer = receive(1);
+        stack.fake_ip_pool.clear();
+        send(50002, 2);
+        send(50001, 3);
+        assert_eq!(receive(3), peer);
+        assert_eq!(stack.fake_ip_pool.allocate("b.example").unwrap(), remote);
+        send(50001, 4);
+        let session = stack
+            .udp_manager
+            .get_session((client, 50001).into(), (remote, 443).into())
+            .unwrap();
+        assert_eq!(session.read().stats().0, 2);
+        assert_eq!(stack.udp_manager.session_count(), 1);
+        stack
+            .udp_manager
+            .remove_session((client, 50001).into(), (remote, 443).into());
+        stack.fake_ip_pool.clear();
+        send(50001, 5);
+        assert_eq!(stack.udp_manager.session_count(), 0);
+        stack.stop();
+    }
+
+    #[test]
     fn ending_a_udp_session_replaces_its_transport_without_reusing_old_replies() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
@@ -2219,19 +2496,33 @@ mod tests {
             control.read_exact(&mut [0; 3]).unwrap();
             control.write_all(&[5, 0]).unwrap();
             control.read_exact(&mut [0; 10]).unwrap();
+            let hint = Registration::take_udp(&control).unwrap();
+            let bridge = hint.bridge.unwrap();
             let mut bound = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
             bound[8..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
             control.write_all(&bound).unwrap();
-            let mut buf = [0; 11];
-            let (len, peer) = relay.recv_from(&mut buf).unwrap();
-            assert_eq!(len, buf.len());
+            control.read_exact(&mut [0]).unwrap();
+            let mut batch = std::collections::VecDeque::new();
+            bridge.drain(&mut batch);
+            let (original, end) = batch.pop_front().unwrap();
+            let buf: [u8; 11] = original[..end].try_into().unwrap();
             assert_eq!(buf[10], marker);
-            (control, peer, buf)
+            let reject = move || (bridge.reject)(&original[end..], &original[10..end]);
+            (control, hint.peer, buf, reject)
         };
-        let (old, old_peer, old_frame) = open(1);
+        let (old, old_peer, old_frame, reject_old) = open(1);
         let previous = stack.udp_manager.remove_session(key.src, key.dst).unwrap();
+        reject_old();
+        assert!(rx.try_recv().is_err());
         relay.send_to(&old_frame, old_peer).unwrap();
-        let (_current, peer, buf) = open(2);
+        let (_current, peer, buf, reject_current) = open(2);
+        reject_old();
+        reject_current();
+        let error = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            &error[28..],
+            build_ipv4_udp(client, remote, 50100, 443, &[2])
+        );
         drop(old);
         stack.udp_manager.remove_if_current(key, &previous);
         relay.send_to(&buf, peer).unwrap();
@@ -2299,6 +2590,339 @@ mod tests {
         );
         assert_eq!(stack.tcp_manager().connection_count(), 0);
         assert_eq!(stack.stats().snapshot().tcp_connections_active, 0);
+        stack.stop();
+    }
+
+    #[test]
+    fn pre_matching_rejects_before_dns_allocation_and_syn_ack() {
+        use crate::engine::{
+            Config, Corduit,
+            routing::{RouteRequest, proxy_mode},
+        };
+        let config = Config::import_yaml("mixed-port: 17890\nrules: ['MATCH,DIRECT', 'DOMAIN-SUFFIX,example.org,REJECT,pre-matching', 'IP-CIDR,192.0.2.0/24,REJECT,no-resolve,pre-matching']").unwrap().config;
+        let engine = Corduit::new(config).unwrap();
+        let router = engine.proxy_manager().router();
+        router.set_runtime_proxy_mode(proxy_mode::RULE);
+        let weak = Arc::downgrade(&router);
+        let settings = ClientDnsSettings {
+            pre_match: Some(weak),
+            ..Default::default()
+        };
+        let mut stack = StackBuilder::new().client_dns(settings).build();
+        let (tx, rx) = mpsc::channel();
+        stack.set_tun_tx(tx);
+        stack.start();
+        let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03ads\x07example\x03org\x00\x00\x01\x00\x01";
+        let DnsVerdict::Answer {
+            bytes,
+            faked_domain,
+        } = stack.dns_handler().handle_query(query).unwrap()
+        else {
+            panic!("expected a local reply");
+        };
+        assert_eq!(bytes[3] & 0xf, 0);
+        assert_eq!(&bytes[6..8], &[0, 0]);
+        assert!(faked_domain.is_none());
+        assert_eq!(stack.fake_ip_pool().size(), 0);
+        let mapped = stack.fake_ip_pool().allocate("ads.example.org").unwrap();
+        for dst in [mapped, Ipv4Addr::new(192, 0, 2, 10)] {
+            let syn = build_ipv4_tcp(
+                Ipv4Addr::new(198, 18, 0, 1),
+                dst,
+                40000,
+                443,
+                1000,
+                0,
+                TcpFlags::syn_only(),
+                64240,
+                &[],
+                None,
+            );
+            stack.process_packet(&syn).unwrap();
+            let reply = rx.try_recv().unwrap();
+            assert!(
+                matches!(parse_packet(&reply).unwrap().transport, TransportInfo::Tcp(tcp) if tcp.flags.rst && tcp.flags.ack)
+            );
+        }
+        assert_eq!(stack.tcp_manager().connection_count(), 0);
+        let request = RouteRequest {
+            domain: Some("ads.example.org"),
+            ..Default::default()
+        };
+        assert_eq!(router.route(&request).outbound, "REJECT");
+        assert_eq!(router.rule_hits(), [0, 3, 1]);
+        router.set_runtime_proxy_mode(proxy_mode::DIRECT);
+        assert!(matches!(
+            stack.dns_handler().handle_query(query).unwrap(),
+            DnsVerdict::Answer {
+                faked_domain: Some(_),
+                ..
+            }
+        ));
+        stack.stop();
+    }
+
+    #[test]
+    fn pre_matching_drop_and_no_drop_control_dns_syn_and_reset_pressure() {
+        use crate::engine::{Config, Corduit, routing::proxy_mode};
+        let config = Config::import_yaml("rules: ['DOMAIN,ads.example.org,REJECT-DROP,pre-matching', 'DOMAIN,rst.example.org,REJECT-NO-DROP,pre-matching', 'DOMAIN,lim.example.org,REJECT,pre-matching', 'IP-CIDR,192.0.2.0/24,REJECT-DROP,no-resolve,pre-matching', 'MATCH,DIRECT']").unwrap().config;
+        let engine = Corduit::new(config).unwrap();
+        let router = engine.proxy_manager().router();
+        router.set_runtime_proxy_mode(proxy_mode::RULE);
+        let settings = ClientDnsSettings {
+            pre_match: Some(Arc::downgrade(&router) as _),
+            ..Default::default()
+        };
+        let mut stack = StackBuilder::new().client_dns(settings).build();
+        let (tx, rx) = mpsc::channel();
+        stack.set_tun_tx(tx);
+        stack.start();
+        let mut query = *b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03ads\x07example\x03org\x00\x00\x01\x00\x01";
+        let client = Ipv4Addr::new(198, 18, 0, 1);
+        stack
+            .process_packet(&build_ipv4_udp(
+                client,
+                Ipv4Addr::new(198, 18, 0, 2),
+                50000,
+                53,
+                &query,
+            ))
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            stack.dns_handler().handle_query(&query).unwrap(),
+            DnsVerdict::Drop
+        ));
+        query[13..16].copy_from_slice(b"lim");
+        for i in 0..51 {
+            assert_eq!(
+                matches!(
+                    stack.dns_handler().handle_query(&query).unwrap(),
+                    DnsVerdict::Drop
+                ),
+                i == 50
+            );
+        }
+        query[13..16].copy_from_slice(b"rst");
+        for _ in 0..55 {
+            let DnsVerdict::Answer {
+                bytes,
+                faked_domain: None,
+            } = stack.dns_handler().handle_query(&query).unwrap()
+            else {
+                panic!("missing rejection address")
+            };
+            assert!(bytes.ends_with(&REJECT_ADDRESS.octets()));
+            assert_eq!(recurse_x::Message::parse(&bytes).unwrap().answers.len(), 1);
+        }
+        let qtype = query.len() - 3;
+        query[qtype] = 28;
+        let DnsVerdict::Answer { bytes, .. } = stack.dns_handler().handle_query(&query).unwrap()
+        else {
+            panic!("expected NODATA for AAAA")
+        };
+        assert_eq!(&bytes[6..8], &[0, 0]);
+        assert_eq!(stack.fake_ip_pool().size(), 0);
+        for i in 0..256 {
+            assert_ne!(
+                stack
+                    .fake_ip_pool()
+                    .allocate(&format!("node-{i}.test"))
+                    .unwrap(),
+                REJECT_ADDRESS
+            );
+        }
+        let syn = |dst| {
+            build_ipv4_tcp(
+                client,
+                dst,
+                40000,
+                443,
+                1000,
+                0,
+                TcpFlags::syn_only(),
+                64240,
+                &[],
+                None,
+            )
+        };
+        stack
+            .process_packet(&syn(Ipv4Addr::new(192, 0, 2, 1)))
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        for _ in 0..100 {
+            stack.process_packet(&syn(REJECT_ADDRESS)).unwrap();
+            let reply = rx.try_recv().unwrap();
+            assert!(
+                matches!(parse_packet(&reply).unwrap().transport, TransportInfo::Tcp(t) if t.flags.rst && t.flags.ack)
+            );
+        }
+        stack.process_packet(&syn(REJECT_ADDRESS)).unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(stack.tcp_manager().connection_count(), 0);
+        stack.stop();
+    }
+
+    #[test]
+    fn pre_matching_udp_rejection_is_local_with_default_and_custom_pools() {
+        use crate::engine::{Config, Corduit, routing::proxy_mode};
+        let config = Config::import_yaml(
+            "rules: ['DOMAIN,ads.example.org,REJECT-NO-DROP,pre-matching', 'MATCH,DIRECT']",
+        )
+        .unwrap()
+        .config;
+        let engine = Corduit::new(config).unwrap();
+        let router = engine.proxy_manager().router();
+        router.set_runtime_proxy_mode(proxy_mode::RULE);
+        for custom in [false, true] {
+            let mut settings = ClientDnsSettings {
+                pre_match: Some(Arc::downgrade(&router) as _),
+                ..Default::default()
+            };
+            if custom {
+                settings.fake_ip.range_start = Ipv4Addr::new(10, 80, 0, 0);
+            }
+            let mut stack = StackBuilder::new().client_dns(settings).build();
+            let (tx, rx) = mpsc::channel();
+            stack.set_tun_tx(tx);
+            stack.start();
+            assert_eq!(stack.fake_ip_pool().is_fake_ip(REJECT_ADDRESS), !custom);
+            let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03ads\x07example\x03org\x00\x00\x01\x00\x01";
+            let DnsVerdict::Answer { bytes, .. } = stack.dns_handler().handle_query(query).unwrap()
+            else {
+                panic!("expected synthetic A record")
+            };
+            assert!(bytes.ends_with(&REJECT_ADDRESS.octets()));
+            for port in [443, 853] {
+                let packet = build_ipv4_udp(
+                    Ipv4Addr::new(192, 0, 2, 1),
+                    REJECT_ADDRESS,
+                    51234,
+                    port,
+                    b"probe",
+                );
+                stack.process_packet(&packet).unwrap();
+                stack.process_packet(&packet).unwrap();
+                let reply = rx.try_recv().unwrap();
+                assert_eq!(&reply[20..22], &[3, 13]);
+                assert_eq!(&reply[28..], packet);
+                assert!(rx.try_recv().is_err());
+            }
+            assert_eq!(stack.connection_count(), 0);
+            stack.stop();
+            assert!(stack.reject_udp.lock().is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_sniffed_fake_ip_dials_release_slots_without_client_fin() {
+        use crate::common::listener::Accepted;
+        use crate::engine::{Config, Corduit, inbound, routing::proxy_mode};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let config = Config::import_yaml(&format!(
+            "proxies: [{{name: node, type: socks5, server: 127.0.0.1, port: {port}}}]\nrules: ['DOMAIN,fail.example,node,extended-matching','MATCH,REJECT']"
+        )).unwrap().config;
+        let engine = Corduit::new(config).unwrap();
+        let manager = engine.proxy_manager();
+        let router = manager.router();
+        router.set_runtime_proxy_mode(proxy_mode::RULE);
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let ip = stack.fake_ip_pool().allocate("fail.example").unwrap();
+        // Each failure is followed immediately by a new SYN on the same tuple.
+        // No cleanup thread, idle timer, client RST or FIN can rescue this test.
+        let attempts = MAX_TUN_PROXY_CONNECTIONS + 2;
+        let peer = std::thread::spawn(move || {
+            for _ in 0..attempts {
+                let mut stream = accept_control(&upstream);
+                stream.read_exact(&mut [0; 3]).unwrap();
+                stream.write_all(&[5, 0]).unwrap();
+                let mut request = [0; 19];
+                stream.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"\x05\x01\x00\x03\x0cfail.example\x20\xfb");
+                stream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            }
+        });
+        let inbound = std::thread::spawn(move || {
+            for _ in 0..attempts {
+                inbound::serve_test_socks(
+                    Accepted::for_test(accept_control(&listener)),
+                    router.clone(),
+                    manager.outbound_manager_arc(),
+                    Arc::default(),
+                    "tun",
+                    7890,
+                )
+                .unwrap();
+            }
+        });
+        for _ in 0..attempts {
+            let ack = fake_ip_test_syn(&stack, &rx, ip);
+            fake_ip_test_payload(
+                &stack,
+                ip,
+                0,
+                ack,
+                b"GET / HTTP/1.1\r\nHost: fail.example\r\n\r\n",
+            );
+            loop {
+                let packet = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                if matches!(parse_packet(&packet).unwrap().transport, TransportInfo::Tcp(t) if t.flags.rst)
+                {
+                    break;
+                }
+            }
+            assert_eq!(stack.connection_count(), 0);
+        }
+        inbound.join().unwrap();
+        peer.join().unwrap();
+        assert_eq!(
+            stack.stats.snapshot().tcp_connections_total,
+            attempts as u64
+        );
+        stack.stop();
+    }
+
+    #[test]
+    fn late_tun_drop_discards_only_the_matching_connection_and_its_retransmissions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stack, rx) = fake_ip_test_stack(listener.local_addr().unwrap());
+        let ip = Ipv4Addr::new(203, 0, 113, 10);
+        let take = || {
+            let ack = fake_ip_test_syn(&stack, &rx, ip);
+            let mut control = accept_control(&listener);
+            control.read_exact(&mut [0; 3]).unwrap();
+            control.write_all(&[5, 0]).unwrap();
+            control.read_exact(&mut [0; 10]).unwrap();
+            let hint = Registration::take_tcp(&control, None, Some(ip.into()), 8443).unwrap();
+            (ack, control, hint.reject.unwrap())
+        };
+        let (ack, first, discard) = take();
+        discard(TcpRejection::Silent);
+        drop(first);
+        fake_ip_test_payload(&stack, ip, 0, ack, b"retry");
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(stack.tcp_manager().connection_count(), 0);
+        let (_, second, late) = take();
+        stack.tcp_manager().remove_connection(
+            (Ipv4Addr::new(198, 18, 0, 1), 40000).into(),
+            (ip, 8443).into(),
+        );
+        drop(second);
+        let (_, current, discard) = take();
+        late(TcpRejection::Silent);
+        assert_eq!(stack.tcp_manager().connection_count(), 1);
+        discard(TcpRejection::Reset);
+        let packet = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            matches!(parse_packet(&packet).unwrap().transport, TransportInfo::Tcp(t) if t.flags.rst && t.flags.ack)
+        );
+        assert!(!stack.tcp_manager().suppress_reset(NatKey::new(
+            (Ipv4Addr::new(198, 18, 0, 1), 40000).into(),
+            (ip, 8443).into()
+        )));
+        drop(current);
         stack.stop();
     }
 
@@ -2398,11 +3022,21 @@ mod tests {
 
     #[test]
     fn tcp_dns_handles_split_and_pipelined_queries_at_a_reserved_endpoint() {
+        use crate::engine::{Config, Corduit, routing::proxy_mode};
+        let config = Config::import_yaml(
+            "rules: ['DOMAIN,drop.test,REJECT-DROP,pre-matching','MATCH,DIRECT']",
+        )
+        .unwrap()
+        .config;
+        let engine = Corduit::new(config).unwrap();
+        let router = engine.proxy_manager().router();
+        router.set_runtime_proxy_mode(proxy_mode::RULE);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let dns = ClientDnsSettings::default()
+        let mut dns = ClientDnsSettings::default()
             .with_interception("hijack", &["tcp://198.18.0.2:8443".into()])
             .unwrap();
+        dns.pre_match = Some(Arc::downgrade(&router) as _);
         let (tx, replies) = mpsc::channel::<BytesMut>();
         let mut stack = StackBuilder::new()
             .proxy_addr(listener.local_addr().unwrap())
@@ -2417,6 +3051,11 @@ mod tests {
         frame.extend_from_slice(query);
         let mut second = frame.clone();
         second[3] += 1;
+        // A dropped query consumes exactly one frame, including its prefix.
+        let mut silent = frame.clone();
+        silent[3] += 2;
+        silent[15..19].copy_from_slice(b"drop");
+        frame.extend(silent);
         frame.extend(second);
         fake_ip_test_payload(&stack, ip, 0, ack, &frame[..1]);
         fake_ip_test_payload(&stack, ip, 9, ack, &frame[9..]);
@@ -2450,7 +3089,8 @@ mod tests {
             }
         }
         assert_eq!(ids, [0x1234, 0x1235]);
-        assert_eq!(stack.stats().snapshot().dns_queries, 2);
+        assert_eq!(stack.stats().snapshot().dns_queries, 3);
+        assert_eq!(router.rule_hits(), [1, 0]);
         assert_eq!(stack.fake_ip_pool().size(), 1);
         assert_eq!(
             listener.accept().unwrap_err().kind(),

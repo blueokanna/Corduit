@@ -1,9 +1,10 @@
 //! Shared predicate compilation for offline validation and live rule tables.
+mod url;
 use super::{Config, Mode, RuleConfig, RuleType};
 use crate::engine::error::{Error, Result};
 use crate::engine::predicate as wasm;
 use crate::engine::ruleset::{
-    Transport as Network, compile_glob, compile_literal_glob, compile_regex,
+    TrafficCondition, Transport as Network, compile_glob, compile_literal_glob, compile_regex,
     compile_regex_with_case, parse_port_ranges,
 };
 use ipnet::IpNet;
@@ -27,6 +28,10 @@ pub(in crate::engine) struct CompiledRule {
     pub(in crate::engine) matcher: Matcher,
     /// `no-resolve` skips the lookup but can reuse an earlier answer.
     pub(in crate::engine) no_resolve: bool,
+    pub(in crate::engine) extended_matching: bool,
+    pub(in crate::engine) pre_matching: bool,
+    pub(in crate::engine) reject_tinygif: bool,
+    pub(in crate::engine) reject_drop: Option<bool>,
     /// Connections this rule has decided since it was compiled.
     pub(in crate::engine) hits: AtomicU64,
 }
@@ -37,18 +42,39 @@ pub(in crate::engine) struct CompiledRule {
 pub(in crate::engine) enum Matcher {
     Text,
     Regex(Box<Regex>),
+    FixedUrl(Box<url::FixedUrl>),
     Glob(Box<regex::bytes::Regex>),
     Wasm(Arc<wasm::Program>),
     Ip(IpNet),
     Ports(Box<[(u16, u16)]>),
     Numbers(Box<[(u32, u32)]>),
     Network(Network),
+    Traffic(TrafficCondition),
     Children(Box<[CompiledRule]>),
 }
 
 /// Check unreachable definitions too. Cache the longest path from each
 /// table so a shared child cannot hide a depth violation on another path.
 pub(in crate::engine) fn validate_sub_rules(config: &Config) -> Result<()> {
+    if config.sub_rules.values().flatten().any(|r| r.pre_matching) {
+        return Err(Error::config(
+            "pre-matching is only available in the main table",
+        ));
+    }
+    if config
+        .rules
+        .iter()
+        .chain(config.sub_rules.values().flatten())
+        .any(|r| r.pre_matching || r.reject_tinygif || r.reject_drop.is_some())
+        && !config
+            .outbounds
+            .iter()
+            .any(|node| node.tag == "REJECT" && node.outbound_type == super::OutboundType::Reject)
+    {
+        return Err(Error::config(
+            "pre-matching and rejection policies require a REJECT outbound",
+        ));
+    }
     fn height<'a>(
         config: &'a Config,
         name: &'a str,
@@ -152,8 +178,75 @@ fn compile_nested_rules(
     Ok(compiled)
 }
 
+fn early_predicate(kind: RuleType) -> bool {
+    use RuleType::*;
+    matches!(
+        kind,
+        Domain
+            | DomainSuffix
+            | DomainKeyword
+            | DomainWildcard
+            | IpCidr
+            | IpAsn
+            | Geoip
+            | SrcIpCidr
+            | DstPort
+            | SrcPort
+            | RuleSet
+            | And
+            | Or
+            | Not
+    )
+}
+
+fn early_child(rule: &CompiledRule) -> bool {
+    early_predicate(rule.rule_type)
+        && match &rule.matcher {
+            Matcher::Children(children) => children.iter().all(early_child),
+            _ => true,
+        }
+}
+
 fn compile_matcher(rule: &RuleConfig, depth: usize, budget: &mut wasm::Budget) -> Result<Matcher> {
     let rule_type = rule.rule_type;
+    if rule.reject_drop.is_some()
+        && (depth != 0
+            || rule_type == RuleType::SubRule
+            || rule.outbound != "REJECT"
+            || rule.reject_tinygif)
+    {
+        return Err(Error::config(
+            "reject-drop requires a top-level REJECT without a GIF response",
+        ));
+    }
+    if rule.reject_tinygif
+        && (depth != 0 || rule_type != RuleType::UrlRegex || rule.outbound != "REJECT")
+    {
+        return Err(Error::config(
+            "REJECT-TINYGIF requires a top-level URL rejection",
+        ));
+    }
+    if rule.pre_matching && (depth != 0 || rule.outbound != "REJECT" || !early_predicate(rule_type))
+    {
+        return Err(Error::config(
+            "pre-matching requires a supported top-level rejection",
+        ));
+    }
+    if rule.extended_matching
+        && !matches!(
+            rule_type,
+            RuleType::Domain
+                | RuleType::DomainSuffix
+                | RuleType::DomainKeyword
+                | RuleType::DomainWildcard
+                | RuleType::RuleSet
+                | RuleType::UrlRegex
+        )
+    {
+        return Err(Error::config(
+            "extended-matching requires a domain, URL or rule-set predicate",
+        ));
+    }
     let outbound = rule.outbound.as_str();
 
     if rule_type == RuleType::SubRule
@@ -166,6 +259,9 @@ fn compile_matcher(rule: &RuleConfig, depth: usize, budget: &mut wasm::Budget) -
         RuleType::And | RuleType::Or | RuleType::Not | RuleType::SubRule
     ) {
         let children = compile_nested_rules(&rule.rules, depth + 1, budget)?;
+        if rule.pre_matching && !children.iter().all(early_child) {
+            return Err(Error::config("unsupported logical pre-matching operand"));
+        }
         match rule_type {
             RuleType::And | RuleType::Or if children.is_empty() => {
                 return Err(Error::config(format!(
@@ -223,9 +319,10 @@ fn compile_matcher(rule: &RuleConfig, depth: usize, budget: &mut wasm::Budget) -
         ));
     }
     let matcher = match rule_type {
-        RuleType::UrlRegex => {
-            Matcher::Regex(Box::new(compile_regex_with_case(&rule.payload, false)?))
-        }
+        RuleType::UrlRegex => match url::FixedUrl::parse(&rule.payload) {
+            Some(fixed) => Matcher::FixedUrl(Box::new(fixed)),
+            None => Matcher::Regex(Box::new(compile_regex_with_case(&rule.payload, false)?)),
+        },
         RuleType::UserAgent => Matcher::Glob(Box::new(compile_literal_glob(&rule.payload)?)),
         RuleType::HttpMethod => {
             for method in rule.payload.split('/') {
@@ -276,6 +373,15 @@ fn compile_matcher(rule: &RuleConfig, depth: usize, budget: &mut wasm::Budget) -
                 rule.payload
             ))
         })?),
+        RuleType::Protocol => Matcher::Traffic(
+            TrafficCondition::protocol(&rule.payload)
+                .ok_or_else(|| Error::config("Unsupported PROTOCOL predicate"))?,
+        ),
+        RuleType::HostnameType => {
+            Matcher::Traffic(TrafficCondition::hostname(&rule.payload).ok_or_else(|| {
+                Error::config("HOSTNAME-TYPE expects IPv4, IPv6, DOMAIN or SIMPLE")
+            })?)
+        }
         _ => Matcher::Text,
     };
 
@@ -314,6 +420,10 @@ fn compile_rule(
         outbound: rule.outbound.clone(),
         matcher,
         no_resolve: rule.no_resolve,
+        extended_matching: rule.extended_matching,
+        pre_matching: rule.pre_matching,
+        reject_tinygif: rule.reject_tinygif,
+        reject_drop: rule.reject_drop,
         hits: AtomicU64::new(0),
     })
 }

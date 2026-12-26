@@ -21,11 +21,13 @@
 
 use nextjson::NsonSerialize;
 
+use crate::common::json_map::{exact_i64, exact_u64};
 use crate::runtime;
 pub(crate) mod lifecycle;
 
 pub mod controller;
 mod http1;
+mod profiles;
 pub mod server;
 
 // ---------------------------------------------------------------------------
@@ -62,15 +64,13 @@ impl<'a> Args<'a> {
     }
 
     fn u16(&self, key: &str) -> Result<u16, String> {
-        self.get(key)?
-            .as_u64()
+        exact_u64(self.get(key)?)
             .and_then(|v| u16::try_from(v).ok())
             .ok_or_else(|| format!("argument '{key}' must be an integer in u16 range"))
     }
 
     fn u32(&self, key: &str) -> Result<u32, String> {
-        self.get(key)?
-            .as_u64()
+        exact_u64(self.get(key)?)
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| format!("argument '{key}' must be an integer in u32 range"))
     }
@@ -79,23 +79,17 @@ impl<'a> Args<'a> {
         match self.0.get(key) {
             None => Ok(None),
             Some(v) if v.is_null() => Ok(None),
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .map(Some)
-                .ok_or_else(|| format!("argument '{key}' must be an integer in u32 range")),
+            Some(_) => self.u32(key).map(Some),
         }
     }
 
     fn u64(&self, key: &str) -> Result<u64, String> {
-        self.get(key)?
-            .as_u64()
+        exact_u64(self.get(key)?)
             .ok_or_else(|| format!("argument '{key}' must be an unsigned integer"))
     }
 
     fn i32(&self, key: &str) -> Result<i32, String> {
-        self.get(key)?
-            .as_i64()
+        exact_i64(self.get(key)?)
             .and_then(|v| i32::try_from(v).ok())
             .ok_or_else(|| format!("argument '{key}' must be an integer in i32 range"))
     }
@@ -121,7 +115,7 @@ impl<'a> Args<'a> {
                 .to_string();
             let port = item
                 .get("port")
-                .and_then(|v| v.as_u64())
+                .and_then(exact_u64)
                 .and_then(|v| u16::try_from(v).ok())
                 .ok_or_else(|| format!("proxy '{server}' missing 'port' in u16 range"))?;
             out.push((server, port));
@@ -175,7 +169,10 @@ fn dispatch_with_context(
     trusted_process: bool,
 ) -> HandlerResult {
     if !trusted_process
-        && (method.ends_with("_vpn_fd") || method == "set_protect_socket_callback_enabled")
+        && (method.ends_with("_vpn_fd")
+            || method == "set_protect_socket_callback_enabled"
+            || method == "notify_network_change"
+            || profiles::is_local(method))
     {
         return Err("method is available only through the in-process FFI boundary".into());
     }
@@ -184,6 +181,15 @@ fn dispatch_with_context(
     }
     let args = Args(args);
     match method {
+        "generate_age_key" => profiles::generate_age_key(args),
+        "profile_catalog" => profiles::catalog(args),
+        "profile_module_arguments" => profiles::module_arguments(args),
+        "profile_copy" => profiles::copy(args),
+        "profile_system_proxy" => profiles::system_proxy(args),
+        "profile_tasks" => profiles::tasks(args),
+        "profile_presets" => profiles::presets(),
+        #[cfg(feature = "tls-mitm")]
+        "profile_http_module" => profiles::http_module(args),
         // ---- lifecycle ----
         "init_app" => {
             runtime::init_app();
@@ -245,6 +251,10 @@ fn dispatch_with_context(
         "get_rules" => call(runtime::get_rules()),
         "get_dns_config" => call(runtime::get_dns_config()),
         "get_dns_stats" => value(&runtime::get_dns_stats()),
+        "notify_network_change" => {
+            runtime::notify_network_change(args.0.get("system_dns"))?;
+            ok_null()
+        }
         "persist_dns_cache" => call(runtime::persist_dns_cache()),
         "set_proxy_mode" => {
             let mode = args.i32("mode")?;
@@ -470,6 +480,15 @@ pub const CORDUIT_API_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// In-process method inventory for native binding discovery. Web clients have
 /// no access to the VPN descriptor and socket-protection methods.
 pub const CORDUIT_METHODS: &[&str] = &[
+    "generate_age_key",
+    "profile_catalog",
+    "profile_module_arguments",
+    "profile_copy",
+    "profile_system_proxy",
+    "profile_tasks",
+    "profile_presets",
+    #[cfg(feature = "tls-mitm")]
+    "profile_http_module",
     // lifecycle
     "init_app",
     // proxy control
@@ -494,6 +513,7 @@ pub const CORDUIT_METHODS: &[&str] = &[
     "get_rules",
     "get_dns_config",
     "get_dns_stats",
+    "notify_network_change",
     "persist_dns_cache",
     "set_proxy_mode",
     "get_proxy_mode",
@@ -593,6 +613,19 @@ mod tests {
         assert_eq!(args.u64("timeout_ms").unwrap(), 1000);
         assert!(args.string("missing").is_err());
         assert!(args.u16("tag").is_err());
+    }
+
+    #[test]
+    fn integer_arguments_reject_fractions_without_changing_integral_values() {
+        let values = nextjson::json!({"n":443.75,"signed":-1.25,"port":65535.0,"proxies":[{"server":"a.test","port":80.5}]});
+        let args = Args(&values);
+        assert!(args.u16("n").is_err());
+        assert!(args.u32("n").is_err());
+        assert!(args.opt_u32("n").is_err());
+        assert!(args.u64("n").is_err());
+        assert!(args.i32("signed").is_err());
+        assert!(args.proxies("proxies").is_err());
+        assert_eq!(args.u16("port").unwrap(), 65535);
     }
 
     #[test]

@@ -34,10 +34,10 @@ fn listen() -> Result<(), Box<dyn std::error::Error>> {
 { "method": "get_version" }
 ```
 
-0.4.9 源码构建的成功响应如下。
+0.5.0 源码构建的成功响应如下。
 
 ```json
-{ "code": 0, "data": "Corduit v0.4.9" }
+{ "code": 0, "data": "Corduit v0.5.0" }
 ```
 
 调用不存在的方法 `unknown` 时，错误信息位于 `error` 字段。
@@ -100,7 +100,7 @@ const stats = await rpc("get_traffic_stats_dto");
 
 ## 流量与日志订阅
 
-0.4.9 的鉴权 WebSocket 支持 `subscribe` 和 `unsubscribe`。订阅属于当前连接，默认关闭。`topics` 可选 `traffic`、`logs` 或两者。重复和未知主题会被拒绝，已有订阅保持不变。重新订阅成功后替换旧主题，日志从新的订阅时刻开始读取。
+鉴权 WebSocket 支持 `subscribe` 和 `unsubscribe`。订阅属于当前连接，默认关闭。`topics` 可选 `traffic`、`logs` 或两者。重复和未知主题会被拒绝，已有订阅保持不变。重新订阅成功后替换旧主题，日志从新的订阅时刻开始读取。
 
 ```js
 const ws = new WebSocket(`ws://127.0.0.1:8765/ws?token=${TOKEN}`);

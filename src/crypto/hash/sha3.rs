@@ -96,7 +96,7 @@ fn keccak_f1600(state: &mut [u64; 25]) {
 pub struct Sha3 {
     state: [u64; 25],
     rate: usize,
-    buf: [u8; 168], // max rate = 168 bytes (SHA3-224)
+    buf: [u8; 168], // max rate = 168 bytes (SHAKE128)
     buf_len: usize,
     out_len: usize,
     finished: bool,
@@ -126,6 +126,39 @@ impl Sha3 {
             self.state[i] ^= load_u64_le(chunk);
         }
         keccak_f1600(&mut self.state);
+    }
+
+    fn pad(&mut self) {
+        self.buf[self.buf_len..self.rate].fill(0);
+        self.buf[self.buf_len] = self.domain;
+        self.buf[self.rate - 1] |= 0x80;
+        for (i, chunk) in self.buf[..self.rate].as_chunks::<8>().0.iter().enumerate() {
+            self.state[i] ^= load_u64_le(chunk);
+        }
+        keccak_f1600(&mut self.state);
+        self.finished = true;
+        self.buf_len = 0;
+    }
+
+    pub(crate) fn shake128(input: &[u8]) -> Self {
+        let mut sponge = Self::new(168, 0, 0x1f);
+        sponge.update(input);
+        sponge.pad();
+        sponge
+    }
+
+    pub(crate) fn squeeze128(&mut self, block: &mut [u8; 168]) {
+        debug_assert!(self.finished && self.rate == 168);
+        for (bytes, word) in block.as_chunks_mut::<8>().0.iter_mut().zip(&self.state) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        keccak_f1600(&mut self.state);
+    }
+
+    pub(crate) fn shake256(input: &[u8], out: &mut [u8]) {
+        let mut sponge = Self::new(136, out.len(), 0x1f);
+        sponge.update(input);
+        sponge.finalize_into(out);
     }
 }
 
@@ -176,16 +209,7 @@ impl Digest for Sha3 {
 
     fn finalize_into(mut self, out: &mut [u8]) {
         debug_assert!(out.len() >= self.out_len);
-        self.buf[self.buf_len] ^= self.domain;
-        for b in &mut self.buf[self.buf_len + 1..self.rate - 1] {
-            *b = 0;
-        }
-        self.buf[self.rate - 1] ^= 0x80;
-        let mut arr = [0u8; 168];
-        arr[..self.rate].copy_from_slice(&self.buf[..self.rate]);
-        self.absorb_block(&arr[..self.rate]);
-        self.finished = true;
-        self.buf_len = 0;
+        self.pad();
 
         let mut written = 0;
         while written < self.out_len {
@@ -195,11 +219,15 @@ impl Digest for Sha3 {
             }
             let take = (self.out_len - written).min(self.rate);
             out[written..written + take].copy_from_slice(&bytes[..take]);
+            crate::crypto::util::zeroize(&mut bytes);
             written += take;
             if written < self.out_len {
                 keccak_f1600(&mut self.state);
             }
         }
+        self.state.fill(0);
+        core::hint::black_box(&self.state);
+        crate::crypto::util::zeroize(&mut self.buf);
     }
 }
 
@@ -271,6 +299,36 @@ mod tests {
             s.push_str(&format!("{:02x}", b));
         }
         s
+    }
+
+    #[test]
+    fn padding_handles_partial_updates_and_the_last_rate_byte() {
+        let bytes = core::array::from_fn::<_, 271, _>(|i| i as u8);
+        for (len, expected) in [
+            (
+                135,
+                "fded8fd9d6551c601eeb3b7c6bc5e5cfd8aad1d015b7e9aaa9c9b9475231d5e2",
+            ),
+            (
+                136,
+                "cf3ccff92480a29160c2d38317c430e14749bfee1788106957dfe73f8c4930e5",
+            ),
+            (
+                137,
+                "ce9d7dc90913ee5d92745019479a5352c6d6279bef18ed07dc0a83ee8084daca",
+            ),
+            (
+                271,
+                "d409bcbb54825556454a757a1f629135ba49c0467dcf6b4e0aa69e9718dd31e6",
+            ),
+        ] {
+            for split in 0..=len {
+                let mut h = Sha3_256::new();
+                h.update(&bytes[..split]);
+                h.update(&bytes[split..len]);
+                assert_eq!(hex(&h.finalize()), expected);
+            }
+        }
     }
 
     #[test]

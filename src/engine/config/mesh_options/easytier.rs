@@ -56,7 +56,7 @@ impl EasytierOptions {
         }
         let peer_id = value(config, &["peer-id", "peerId"])
             .map(|id| {
-                id.as_u64()
+                crate::common::json_map::exact_u64(id)
                     .or_else(|| id.as_str()?.trim().parse().ok())
                     .and_then(|id| u32::try_from(id).ok())
                     .filter(|id| *id != 0)
@@ -75,11 +75,9 @@ impl EasytierOptions {
         let mtu = config
             .options
             .get("mtu")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1380);
-        if !(576..=1900).contains(&mtu) {
-            return Err(Error::config("Invalid EasyTier MTU (576..=1900)"));
-        }
+            .map_or(Some(1380), crate::common::json_map::exact_u64)
+            .filter(|n| (576..=1900).contains(n))
+            .ok_or_else(|| Error::config("Invalid EasyTier MTU (576..=1900)"))?;
         Ok(Self {
             server,
             port,

@@ -144,6 +144,8 @@ pub(crate) struct Datagram {
 pub(crate) enum QueuedPayload {
     Compact(Frame),
     Received(Datagram, usize),
+    /// Original loopback frame. The IP and UDP headers follow the wire bytes.
+    Bridged(Frame, std::ops::Range<usize>),
 }
 
 impl QueuedPayload {
@@ -158,8 +160,15 @@ impl QueuedPayload {
 
     pub(crate) fn capacity(&self) -> usize {
         match self {
-            Self::Compact(frame) => frame.capacity(),
+            Self::Compact(frame) | Self::Bridged(frame, _) => frame.capacity(),
             Self::Received(packet, _) => packet.bytes.len(),
+        }
+    }
+
+    pub(crate) fn original_headers(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bridged(frame, range) => Some(&frame[range.end..]),
+            _ => None,
         }
     }
 }
@@ -171,6 +180,7 @@ impl Deref for QueuedPayload {
         match self {
             Self::Compact(frame) => frame,
             Self::Received(packet, offset) => &packet[*offset..],
+            Self::Bridged(frame, range) => &frame[range.clone()],
         }
     }
 }

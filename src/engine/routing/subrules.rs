@@ -1,5 +1,7 @@
 //! Named tables share compiled predicates and one lookup budget per flow.
-use super::{CompiledRule, HashSet, MAX_RULE_DEPTH, MatchContext, Router, RuleTable, RuleType};
+use super::{
+    CompiledRule, HashSet, MAX_RULE_DEPTH, MatchContext, RouteDecision, Router, RuleTable, RuleType,
+};
 
 pub(super) struct Rematch {
     pub(super) name: Option<Box<str>>,
@@ -34,7 +36,7 @@ impl Router {
         context: &mut MatchContext<'a>,
         accepts: &mut dyn FnMut(&str) -> bool,
         local: bool,
-    ) -> Option<(String, Option<usize>, Option<RuleType>)> {
+    ) -> Option<RouteDecision> {
         use std::sync::atomic::Ordering;
         let mut search = Search::new(accepts);
         let mut table = root;
@@ -45,7 +47,7 @@ impl Router {
             while let Some(index) = next(context) {
                 let Some(matched) = self.select_rule(&table[index], root, context, &mut search)
                 else {
-                    return Some((
+                    return Some(RouteDecision::new(
                         "REJECT".into(),
                         origin.or(Some(index)),
                         Some(RuleType::Wasm),
@@ -66,7 +68,11 @@ impl Router {
                         context.resolved.is_some(),
                     );
                     if visited.len() >= MAX_RULE_DEPTH || visited.contains(&state) {
-                        return Some(("REJECT".into(), origin, Some(rule.rule_type)));
+                        return Some(RouteDecision::new(
+                            "REJECT".into(),
+                            origin,
+                            Some(rule.rule_type),
+                        ));
                     }
                     visited.push(state);
                     // A previously missed table can now match REMATCH-NAME.
@@ -76,16 +82,34 @@ impl Router {
                 if local {
                     let defaults = self.defaults.read();
                     if !defaults.direct_or_reject.contains(&rule.outbound) {
-                        return Some((defaults.direct.clone(), None, None));
+                        return Some(RouteDecision::new(defaults.direct.clone(), None, None));
                     }
                 }
                 root[first].hits.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(first, kind = ?rule.rule_type, outbound = %rule.outbound, "Rule matched");
-                return Some((rule.outbound.clone(), origin, Some(rule.rule_type)));
+                let mut decision =
+                    RouteDecision::new(rule.outbound.clone(), origin, Some(rule.rule_type));
+                if rule.outbound == "REJECT" {
+                    let mut policy =
+                        root.rejections
+                            .action(rule.reject_drop, context.domain, context.dst_ip);
+                    // A rejection after SYN-ACK can also generate a reset.
+                    // Share the same limit with pre-matching SYN responses.
+                    if !rule.reject_tinygif
+                        && context.network == super::Network::Tcp
+                        && context.inbound.inbound_type == Some("TUN")
+                    {
+                        policy = root.rejections.syn(policy);
+                    }
+                    decision.reject_drop = policy == super::PreRejection::Drop;
+                    decision.reject_tinygif = rule.reject_tinygif && !decision.reject_drop;
+                }
+                return Some(decision);
             }
             // Neither a skipped UDP-incompatible action nor an unfinished jump may
             // accidentally turn into implicit direct access.
-            return (search.skipped || origin.is_some()).then(|| ("REJECT".into(), origin, None));
+            return (search.skipped || origin.is_some())
+                .then(|| RouteDecision::new("REJECT".into(), origin, None));
         }
     }
 

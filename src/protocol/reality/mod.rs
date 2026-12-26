@@ -42,6 +42,8 @@ pub mod wire;
 mod client;
 
 #[cfg(feature = "reality")]
+pub(crate) use client::connect_shared;
+#[cfg(feature = "reality")]
 pub use client::{RealityClientOptions, connect};
 
 use alloc::string::{String, ToString};

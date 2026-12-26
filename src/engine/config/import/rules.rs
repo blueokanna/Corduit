@@ -17,10 +17,12 @@ pub(super) fn action(value: Value, path: &str, aliases: &Map) -> Result<RuleConf
         ("route", Some(name)) => text(name, path)?,
         ("direct", None) => "DIRECT",
         ("reject", None) => "REJECT",
+        ("reject-drop", None) => "REJECT-DROP",
+        ("reject-no-drop", None) => "REJECT-NO-DROP",
         _ => {
             return Err(invalid(
                 path,
-                "expected route with outbound, direct or reject",
+                "expected route with outbound, direct, reject, reject-drop or reject-no-drop",
             ));
         }
     };
@@ -30,11 +32,14 @@ pub(super) fn action(value: Value, path: &str, aliases: &Map) -> Result<RuleConf
     {
         return Err(invalid(path, "invalid action target"));
     }
-    let no_resolve = match fields.remove("no-resolve") {
-        Some(Value::Bool(flag)) => flag,
-        None => false,
-        _ => return Err(invalid(path, "no-resolve must be a boolean")),
+    let mut flag = |name: &str| match fields.remove(name) {
+        Some(Value::Bool(value)) => Ok(value),
+        None => Ok(false),
+        _ => Err(invalid(path, &format!("{name} must be a boolean"))),
     };
+    let no_resolve = flag("no-resolve")?;
+    let extended_matching = flag("extended-matching")?;
+    let pre_matching = flag("pre-matching")?;
     if let Some(key) = fields.keys().next() {
         return Err(unknown(path, key));
     }
@@ -44,6 +49,8 @@ pub(super) fn action(value: Value, path: &str, aliases: &Map) -> Result<RuleConf
     }
     let mut rule = condition(predicate.trim(), target, path, 0, aliases)?;
     rule.no_resolve = no_resolve;
+    rule.pre_matching = pre_matching;
+    rule.extended_matching = extended_matching;
     Ok(rule)
 }
 
@@ -57,6 +64,10 @@ pub fn parse_clash_rule(line: &str) -> Result<RuleConfig> {
 pub(super) fn native(value: Value, path: &str) -> Result<RuleConfig> {
     let mut map = object(value, path)?;
     rename(&mut map, "no-resolve", "no_resolve", path)?;
+    rename(&mut map, "extended-matching", "extended_matching", path)?;
+    rename(&mut map, "pre-matching", "pre_matching", path)?;
+    rename(&mut map, "reject-tinygif", "reject_tinygif", path)?;
+    rename(&mut map, "reject-drop", "reject_drop", path)?;
     strict(map, path)
 }
 
@@ -90,10 +101,10 @@ pub(super) fn geosite_providers(root: &mut Map, providers: &[RuleProviderConfig]
 }
 
 pub(super) fn parse(line: &str, path: &str, aliases: &Map) -> Result<RuleConfig> {
-    // IP predicates have a single, comma-free payload. Split from the left
+    // Predicates with modifiers have a single, comma-free payload. Split from the left
     // so an outbound named `src` or `no-resolve` is still unambiguous.
     if let Some((kind, rest)) = line.split_once(',')
-        && RuleType::parse(&kind.trim().to_ascii_lowercase()).is_some_and(ip_predicate)
+        && RuleType::parse(&kind.trim().to_ascii_lowercase()).is_some_and(has_modifiers)
     {
         let mut fields = rest.split(',');
         let payload = fields.next().unwrap();
@@ -113,11 +124,58 @@ pub(super) fn parse(line: &str, path: &str, aliases: &Map) -> Result<RuleConfig>
     let (body, last) = line
         .rsplit_once(',')
         .ok_or_else(|| invalid(path, "missing rule target"))?;
-    condition(body.trim(), last.trim(), path, 0, aliases)
+    if last.trim().eq_ignore_ascii_case("extended-matching")
+        && let Some((predicate, target)) = body.rsplit_once(',')
+        && predicate
+            .split_once(',')
+            .is_some_and(|(kind, _)| kind.trim().eq_ignore_ascii_case("url-regex"))
+    {
+        let mut rule = condition(predicate.trim(), target.trim(), path, 0, aliases)?;
+        rule.extended_matching = true;
+        return Ok(url_action(rule));
+    }
+    if last.trim().eq_ignore_ascii_case("pre-matching")
+        && let Some((predicate, target)) = body.rsplit_once(',')
+        && (target.trim() == "REJECT" || drop_policy(target.trim()).is_some())
+    {
+        let mut rule = condition(predicate.trim(), target.trim(), path, 0, aliases)?;
+        rule.pre_matching = true;
+        return Ok(rule);
+    }
+    condition(body.trim(), last.trim(), path, 0, aliases).map(url_action)
+}
+
+pub(super) fn drop_policy(target: &str) -> Option<bool> {
+    if target.eq_ignore_ascii_case("REJECT-DROP") {
+        Some(true)
+    } else if target.eq_ignore_ascii_case("REJECT-NO-DROP") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn url_action(mut rule: RuleConfig) -> RuleConfig {
+    if rule.rule_type == UrlRegex && rule.outbound.eq_ignore_ascii_case("REJECT-TINYGIF") {
+        rule.outbound = "REJECT".into();
+        rule.reject_tinygif = true;
+    }
+    rule
 }
 
 fn ip_predicate(kind: RuleType) -> bool {
     matches!(kind, IpCidr | IpSuffix | IpAsn | Geoip | RuleSet)
+}
+
+fn domain_predicate(kind: RuleType) -> bool {
+    matches!(
+        kind,
+        Domain | DomainSuffix | DomainKeyword | DomainWildcard | RuleSet
+    )
+}
+
+fn has_modifiers(kind: RuleType) -> bool {
+    ip_predicate(kind) || domain_predicate(kind)
 }
 
 fn apply_modifiers<'a>(
@@ -127,15 +185,31 @@ fn apply_modifiers<'a>(
 ) -> Result<()> {
     let (mut src, mut no_resolve) = (false, false);
     for field in fields.map(str::trim) {
-        if !src && field.eq_ignore_ascii_case("src") {
+        if !src && ip_predicate(rule.rule_type) && field.eq_ignore_ascii_case("src") {
             src = true;
-        } else if !no_resolve && field.eq_ignore_ascii_case("no-resolve") {
+        } else if !no_resolve
+            && ip_predicate(rule.rule_type)
+            && field.eq_ignore_ascii_case("no-resolve")
+        {
             no_resolve = true;
+        } else if !rule.extended_matching
+            && domain_predicate(rule.rule_type)
+            && field.eq_ignore_ascii_case("extended-matching")
+        {
+            rule.extended_matching = true;
+        } else if !rule.pre_matching && field.eq_ignore_ascii_case("pre-matching") {
+            rule.pre_matching = true;
         } else {
             return Err(invalid(path, "unsupported or repeated rule modifier"));
         }
     }
     if src {
+        if rule.extended_matching {
+            return Err(invalid(
+                path,
+                "src and extended-matching cannot be combined",
+            ));
+        }
         rule.rule_type = match rule.rule_type {
             IpCidr => SrcIpCidr,
             IpSuffix => SrcIpSuffix,
@@ -222,7 +296,7 @@ fn extra_fields(value: &str, kind: RuleType) -> bool {
     })
 }
 
-fn condition(
+pub(super) fn condition(
     body: &str,
     target: &str,
     path: &str,
@@ -238,13 +312,46 @@ fn condition(
     let kind = kind.trim().to_ascii_lowercase();
     let rule_type = match kind.as_str() {
         "final" => Match,
+        "dest-port" => DstPort,
+        "src-ip" => SrcIpCidr,
+        "host" => Domain,
+        "host-suffix" => DomainSuffix,
+        "host-keyword" => DomainKeyword,
+        "host-wildcard" => DomainWildcard,
+        "ip6-cidr" => IpCidr,
+        "protocol" if matches!(payload, Some("TCP" | "UDP")) => Network,
         "src-ip-cidr6" => SrcIpCidr,
         _ => RuleType::parse(&kind)
             .ok_or_else(|| invalid(&format!("{path}.type"), "unknown rule type"))?,
     };
+    // Each logical operand inherits its target. Bound that expansion before
+    // allocating the nested JSON representation, even for a single long line.
+    if depth == 0
+        && matches!(rule_type, And | Or | Not | SubRule)
+        && (1 + body.matches('(').count()).saturating_mul(128 + target.len())
+            > Config::MAX_PROFILE_BYTES
+    {
+        return Err(invalid(
+            path,
+            "expanded logical rule exceeds document budget",
+        ));
+    }
+    // Logical children inherit the canonical outbound. Only the terminal
+    // rule carries a response policy. SUB-RULE targets are table names.
+    let reject_drop = if depth == 0 && rule_type != SubRule {
+        drop_policy(target)
+    } else {
+        None
+    };
+    let target = if reject_drop.is_some() {
+        "REJECT"
+    } else {
+        target
+    };
     let mut rule = RuleConfig {
         rule_type,
         outbound: target.into(),
+        reject_drop,
         ..Default::default()
     };
     match (rule_type, payload) {
@@ -304,7 +411,14 @@ fn condition(
         }
         (_, Some(value)) => {
             let value = if depth > 0
-                && ip_predicate(rule_type)
+                && rule_type == UrlRegex
+                && let Some((value, flag)) = value.rsplit_once(',')
+                && flag.trim().eq_ignore_ascii_case("extended-matching")
+            {
+                rule.extended_matching = true;
+                value.trim()
+            } else if depth > 0
+                && has_modifiers(rule_type)
                 && let Some((value, modifiers)) = value.split_once(',')
             {
                 apply_modifiers(&mut rule, modifiers.split(','), path)?;
@@ -322,7 +436,12 @@ fn condition(
             if kind.ends_with("cidr6") && !value.contains(':') {
                 return Err(invalid(path, "expected IPv6 CIDR"));
             }
-            if rule_type == Geosite
+            if kind == "src-ip" && !value.contains('/') {
+                let ip = value
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| invalid(path, "invalid source IP"))?;
+                rule.payload = ipnet::IpNet::from(ip).to_string();
+            } else if rule_type == Geosite
                 && let Some(provider) = aliases.get(value)
             {
                 rule.rule_type = RuleSet;
@@ -363,10 +482,29 @@ pub(super) fn validate(
     }
     let value = rule.payload.as_str();
     let ty = rule.rule_type;
+    if rule.reject_drop.is_some()
+        && (depth != 0 || ty == SubRule || rule.outbound != "REJECT" || rule.reject_tinygif)
+    {
+        return Err(invalid(path, "invalid reject-drop policy"));
+    }
+    if rule.reject_tinygif && (depth != 0 || ty != UrlRegex || rule.outbound != "REJECT") {
+        return Err(invalid(path, "expected a URL rejection for REJECT-TINYGIF"));
+    }
+    if rule.pre_matching && (depth != 0 || ty == SubRule) {
+        return Err(invalid(path, "unsupported nested pre-matching rule"));
+    }
+    if rule.extended_matching && !domain_predicate(ty) && ty != UrlRegex {
+        return Err(invalid(path, "unsupported extended-matching predicate"));
+    }
     if rule.no_resolve && !matches!(ty, IpCidr | IpSuffix | IpAsn | Geoip | RuleSet) {
         return Err(invalid(path, "no-resolve is unsupported for this rule"));
     }
     if matches!(ty, And | Or | Not | SubRule) {
+        if rule.pre_matching {
+            predicates
+                .validate(rule)
+                .map_err(|_| invalid(path, "invalid pre-matching condition"))?;
+        }
         if !value.is_empty()
             || rule.rules.is_empty()
             || (matches!(ty, Not | SubRule) && rule.rules.len() != 1)

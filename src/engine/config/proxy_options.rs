@@ -30,7 +30,7 @@ impl UotVersion {
         if !udp {
             return Err(Error::config("udp-over-tcp conflicts with udp: false"));
         }
-        match version.map_or(Some(2), nextjson::Value::as_u64) {
+        match version.map_or(Some(2), crate::common::json_map::exact_u64) {
             Some(1) => Ok(Some(Self::V1)),
             Some(2) => Ok(Some(Self::V2)),
             _ => Err(Error::config("udp-over-tcp-version must be 1 or 2")),
@@ -84,6 +84,7 @@ impl Socks4Version {
 }
 
 pub(crate) struct Socks4Options {
+    pub uot: Option<UotVersion>,
     pub server: String,
     pub port: u16,
     pub user_id: Vec<u8>,
@@ -115,8 +116,18 @@ impl Socks4Options {
         }
 
         let version = Socks4Version::parse(text(config, "version")?)?;
+        let uot = UotVersion::parse(config, false)?;
+        if uot.is_some() && version != Socks4Version::V4a {
+            return Err(Error::config(
+                "UDP-over-TCP needs SOCKS4a domain forwarding",
+            ));
+        }
+        if uot.is_none() && flag(config, "udp", false)? {
+            return Err(Error::config("SOCKS4a UDP requires udp-over-tcp"));
+        }
 
         Ok(Self {
+            uot,
             server: server.to_owned(),
             port,
             user_id,
@@ -164,6 +175,7 @@ impl Socks5Options {
 }
 
 pub(crate) struct HttpOptions {
+    pub uot: Option<UotVersion>,
     pub server: String,
     pub port: u16,
     pub username: Option<String>,
@@ -180,6 +192,10 @@ pub(crate) struct HttpTlsOptions {
 
 impl HttpOptions {
     pub fn parse(config: &OutboundConfig) -> Result<Self> {
+        let uot = UotVersion::parse(config, false)?;
+        if uot.is_none() && flag(config, "udp", false)? {
+            return Err(Error::config("HTTP CONNECT UDP requires udp-over-tcp"));
+        }
         let (server, port) = config.server_endpoint(&config.tag)?;
         let server = server.to_owned();
 
@@ -241,6 +257,7 @@ impl HttpOptions {
         };
 
         Ok(Self {
+            uot,
             server,
             port,
             username,
@@ -353,7 +370,7 @@ impl<'a> MieruOptions<'a> {
         use crate::protocol::mieru::LowEntropyMode;
         let mode = match config.options.get("low-entropy-mode") {
             None => None,
-            Some(value) => match value.as_u64() {
+            Some(value) => match crate::common::json_map::exact_u64(value) {
                 Some(0) => None,
                 Some(32) => Some(LowEntropyMode::Bits32),
                 Some(40) => Some(LowEntropyMode::Bits40),
@@ -369,8 +386,7 @@ impl<'a> MieruOptions<'a> {
         let rotation = match config.options.get("low-entropy-rotation") {
             None => 0,
             Some(value) => {
-                let rotation = value
-                    .as_i64()
+                let rotation = crate::common::json_map::exact_i64(value)
                     .filter(|r| (-15..=15).contains(r))
                     .ok_or_else(|| Error::config("Mieru low-entropy-rotation must be -15..=15"))?;
                 if mode.is_none() {
@@ -406,14 +422,129 @@ impl<'a> MieruOptions<'a> {
 }
 
 pub(in crate::engine) struct NaiveOptions<'a> {
+    pub quic: bool,
     pub server: &'a str,
     pub port: u16,
     pub sni: Option<&'a str>,
     pub credentials: Option<(&'a str, &'a str)>,
+    pub pins: Vec<[u8; 32]>,
+    pub headers: courierust::courierust_hpack::HeaderList,
     pub uot: Option<UotVersion>,
 }
 
 impl<'a> NaiveOptions<'a> {
+    fn pins(config: &OutboundConfig) -> Result<Vec<[u8; 32]>> {
+        let Some(value) = config.options.get("certificate-public-key-sha256") else {
+            return Ok(Vec::new());
+        };
+        let bad =
+            || Error::config("NaiveProxy requires 1 to 8 distinct Base64 SHA-256 public key pins");
+        let entries = match value {
+            nextjson::Value::String(_) => std::slice::from_ref(value),
+            nextjson::Value::Array(entries) if (1..=8).contains(&entries.len()) => {
+                entries.as_slice()
+            }
+            _ => return Err(bad()),
+        };
+        let mut pins = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let pin: [u8; 32] = entry
+                .as_str()
+                .filter(|s| matches!(s.len(), 43 | 44))
+                .and_then(crate::crypto::codec::base64_decode)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(bad)?;
+            if pins.contains(&pin) {
+                return Err(bad());
+            }
+            pins.push(pin);
+        }
+        Ok(pins)
+    }
+
+    pub(super) fn quic_alpn(value: &nextjson::Value) -> Option<bool> {
+        let [protocol] = value.as_array()?.as_slice() else {
+            return None;
+        };
+        match protocol.as_str()? {
+            "h2" => Some(false),
+            "h3" => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(super) fn uses_quic(config: &OutboundConfig) -> Result<bool> {
+        let alpn = config
+            .options
+            .get("alpn")
+            .map(|value| {
+                Self::quic_alpn(value)
+                    .ok_or_else(|| Error::config("NaiveProxy requires exactly one of h2 or h3"))
+            })
+            .transpose()?;
+        let quic = flag(config, "quic", alpn.unwrap_or(false))?;
+        if alpn.is_some_and(|h3| h3 != quic) {
+            return Err(Error::config("NaiveProxy quic and ALPN disagree"));
+        }
+        if quic && !cfg!(feature = "quic") {
+            return Err(Error::config("NaiveProxy HTTP/3 requires feature quic"));
+        }
+        Ok(quic)
+    }
+
+    fn headers(config: &OutboundConfig) -> Result<courierust::courierust_hpack::HeaderList> {
+        use courierust::courierust_hpack::HeaderField;
+        use courierust::courierust_http::{HeaderName, HeaderValue};
+        let Some(raw) = config.options.get("extra-headers") else {
+            return Ok(vec![]);
+        };
+        let bad = || Error::config("Invalid, duplicate or reserved NaiveProxy CONNECT header");
+        let entries = raw.as_object().filter(|v| v.len() <= 32).ok_or_else(bad)?;
+        let mut fields = Vec::<HeaderField>::with_capacity(entries.len());
+        let mut left = 8192usize;
+        for (name, value) in entries.iter() {
+            let value = value.as_str().ok_or_else(bad)?;
+            left = left
+                .checked_sub(name.len() + value.len() + 32)
+                .ok_or_else(bad)?;
+            if name.is_empty()
+                || name.starts_with(':')
+                || value.contains(char::is_control)
+                || value.starts_with(' ')
+                || value.ends_with(' ')
+            {
+                return Err(bad());
+            }
+            let name =
+                HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes()).map_err(|_| bad())?;
+            if matches!(
+                name.as_str(),
+                "host"
+                    | "connection"
+                    | "proxy-connection"
+                    | "upgrade"
+                    | "keep-alive"
+                    | "te"
+                    | "transfer-encoding"
+                    | "content-length"
+                    | "trailer"
+                    | "expect"
+                    | "proxy-authorization"
+                    | "proxy-authenticate"
+                    | "padding"
+                    | "padding-type-request"
+                    | "padding-type-reply"
+                    | "capsule-protocol"
+            ) || fields.iter().any(|f| f.name == name)
+            {
+                return Err(bad());
+            }
+            let value = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| bad())?;
+            fields.push(HeaderField::new_never_indexed(name, value));
+        }
+        Ok(fields)
+    }
+
     pub(in crate::engine) fn parse(config: &'a OutboundConfig) -> Result<Self> {
         if config.outbound_type != crate::engine::config::OutboundType::Naive {
             return Err(Error::config("Expected a NaiveProxy outbound"));
@@ -429,15 +560,18 @@ impl<'a> NaiveOptions<'a> {
             option("password"),
         ) {
             (None, None) => None,
-            (Some(user), Some(pass)) => Some((user, pass)),
+            (Some(user), Some(pass)) if user.len() + pass.len() <= 4096 => Some((user, pass)),
             _ => return Err(Error::config("NaiveProxy requires paired credentials")),
         };
         let sni = option("sni").or_else(|| option("server-name"));
         Ok(Self {
+            quic: Self::uses_quic(config)?,
             server,
             port,
             sni,
             credentials,
+            pins: Self::pins(config)?,
+            headers: Self::headers(config)?,
             uot,
         })
     }

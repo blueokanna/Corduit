@@ -20,6 +20,7 @@ pub mod vpn;
 
 use std::ffi::{CString, c_char};
 use std::ptr;
+use zeroize::Zeroize;
 
 use crate::api;
 use crate::common::json_map::CheckedValue;
@@ -141,7 +142,7 @@ unsafe fn read_cstr<'a>(ptr: *const c_char, limit: usize) -> Result<&'a str, Str
 pub unsafe extern "C" fn corduit_string_free(ptr: *mut c_char) {
     unsafe {
         if !ptr.is_null() {
-            drop(CString::from_raw(ptr));
+            CString::from_raw(ptr).into_bytes_with_nul().zeroize();
         }
     }
 }
@@ -154,9 +155,20 @@ pub unsafe extern "C" fn corduit_string_free(ptr: *mut c_char) {
 pub unsafe extern "C" fn corduit_binary_free(resp: FfiBinaryResponse) {
     unsafe {
         if !resp.data.is_null() && resp.len > 0 {
-            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
-                resp.data, resp.len,
-            )));
+            let mut bytes = Box::from_raw(ptr::slice_from_raw_parts_mut(resp.data, resp.len));
+            bytes.zeroize();
+        }
+    }
+}
+
+/// Clear the temporary private identity after either encoder finishes, including
+/// on an encoding error or unwind. The caller owns the encoded response.
+struct EncodedSource(nextjson::Value);
+
+impl Drop for EncodedSource {
+    fn drop(&mut self) {
+        if let Some(nextjson::Value::String(identity)) = self.0.get_mut("identity") {
+            identity.zeroize();
         }
     }
 }
@@ -224,8 +236,8 @@ pub unsafe extern "C" fn corduit_call(
                 .0
         };
 
-        let response = dispatch_trusted(method, &value)?;
-        nextjson::to_string(&response).map_err(|e| format!("response encode failed: {e}"))
+        let response = EncodedSource(dispatch_trusted(method, &value)?);
+        nextjson::to_string(&response.0).map_err(|e| format!("response encode failed: {e}"))
     }));
 
     match result {
@@ -275,8 +287,8 @@ pub unsafe extern "C" fn corduit_call_binary(
                 .0
         };
 
-        let response = dispatch_trusted(method, &value)?;
-        rustbinary::serialize(&response).map_err(|e| format!("response encode failed: {e}"))
+        let response = EncodedSource(dispatch_trusted(method, &value)?);
+        rustbinary::serialize(&response.0).map_err(|e| format!("response encode failed: {e}"))
     }));
 
     match result {
@@ -292,6 +304,71 @@ pub unsafe extern "C" fn corduit_call_binary(
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn age_key_generation_is_local_and_checked_on_both_transports() {
+        let method = c"generate_age_key";
+        for (input, expected) in [
+            ("x25519", "X25519"),
+            ("MLKEM768-X25519", "MLKEM768-X25519"),
+            ("MLKEY768-X25519", "MLKEM768-X25519"),
+            ("ED25519", "ED25519"),
+        ] {
+            let args = nextjson::json!({"algorithm":input});
+            assert!(crate::rpc::dispatch("generate_age_key", &args).is_err());
+            let json = CString::new(nextjson::to_string(&args).unwrap()).unwrap();
+            let bin = rustbinary::serialize(&args).unwrap();
+            let mut recipients = Vec::new();
+            for binary in [false, true] {
+                let value: nextjson::Value = unsafe {
+                    if binary {
+                        let response =
+                            corduit_call_binary(method.as_ptr(), bin.as_ptr(), bin.len());
+                        assert_eq!(response.code, 0);
+                        let value = rustbinary::deserialize(std::slice::from_raw_parts(
+                            response.data,
+                            response.len,
+                        ))
+                        .unwrap();
+                        corduit_binary_free(response);
+                        value
+                    } else {
+                        let response = corduit_call(method.as_ptr(), json.as_ptr());
+                        assert_eq!(response.code, 0);
+                        let value =
+                            nextjson::from_str(CStr::from_ptr(response.data).to_str().unwrap())
+                                .unwrap();
+                        corduit_string_free(response.data);
+                        value
+                    }
+                };
+                assert_eq!(value.get("algorithm").unwrap().as_str(), Some(expected));
+                let recipient = value.get("recipient").unwrap().as_str().unwrap();
+                let identity = value.get("identity").unwrap().as_str().unwrap();
+                if expected == "ED25519" {
+                    assert!(
+                        recipient.starts_with("ssh-ed25519 ")
+                            && identity.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+                    );
+                } else {
+                    let pair = crate::crypto::age::KeyPair::parse_native(identity).unwrap();
+                    assert_eq!(pair.recipient(), recipient);
+                }
+                recipients.push(recipient.to_owned());
+            }
+            assert_ne!(recipients[0], recipients[1]);
+        }
+        for text in [
+            "null",
+            "{}",
+            r#"{"algorithm":1}"#,
+            r#"{"algorithm":"unknown"}"#,
+            r#"{"algorithm":"X25519","seed":"bad"}"#,
+        ] {
+            let value: nextjson::Value = nextjson::from_str(text).unwrap();
+            assert!(dispatch_trusted("generate_age_key", &value).is_err());
+        }
+    }
 
     #[test]
     fn native_transports_can_query_the_host_descriptor() {

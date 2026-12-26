@@ -1,5 +1,11 @@
 //! Strict, offline import. No runtime providers, listeners or global settings are touched.
 pub(crate) mod codec;
+mod edits;
+pub use edits::{
+    ImportReport, ModuleImportOptions, ModuleRepair, ProfileEdits, SystemProxyEdits,
+    SystemProxyExceptions, presets,
+};
+mod links;
 mod nodes;
 use super::fields::{invalid, text, unknown};
 pub(in crate::engine) use nodes::provider_candidates;
@@ -7,8 +13,10 @@ pub(crate) use nodes::provider_nodes;
 mod providers;
 mod rules;
 mod settings;
+mod sudoku_link;
 #[cfg(test)]
 mod tests;
+mod vless_link;
 mod yaml;
 
 use super::subscriptions::{ProxyProviderConfig, RuleProviderConfig};
@@ -69,6 +77,11 @@ impl Config {
 
     pub(crate) fn import_text(input: &str) -> Result<ImportedConfig> {
         import_value(codec::profile_text(input)?)
+    }
+
+    /// Decode JSON, YAML or proxy links without opening endpoint credentials on disk.
+    pub fn import_portable_text(input: &str) -> Result<ImportedConfig> {
+        Self::import_portable(codec::profile_text(input)?)
     }
 
     /// Check endpoint references before protocol constructors can open files.
@@ -194,6 +207,7 @@ impl ImportedConfig {
             .map(|p| (p.name.as_str(), p.behavior))
             .collect();
         validator::ConfigValidator::validate_dns_providers(&config.dns, &sets)?;
+        validator::ConfigValidator::validate_dns_outbounds(config)?;
         let mut predicates = rule_compiler::PredicateValidator::new(config)?;
         for (i, rule) in config.rules.iter().enumerate() {
             rules::validate(
@@ -248,7 +262,15 @@ fn import_value(doc: Value) -> Result<ImportedConfig> {
 }
 
 fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
-    let mut root = object(doc, "$")?;
+    // Clash proxy generators also emit the contents of `proxies` directly.
+    let mut root = match doc {
+        Value::Array(nodes) if !nodes.is_empty() && nodes.len() <= 10_000 => {
+            let mut root = Map::new();
+            root.insert("proxies".into(), Value::Array(nodes));
+            root
+        }
+        doc => object(doc, "$")?,
+    };
     let native = ["general", "inbounds", "outbounds"]
         .iter()
         .any(|k| root.contains_key(k));
@@ -275,9 +297,12 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
                 )
             }));
     let (general, inbounds) = settings::listeners(&mut root, clash)?;
-    let mut dns = settings::dns(&mut root, clash)?;
+    let (mut dns, respect_rules) = settings::dns(&mut root, clash)?;
     let (proxy_providers, rule_providers) = providers::read(&mut root, clash)?;
     let (outbounds, clash_nodes) = nodes::read(&mut root, clash)?;
+    if clash {
+        settings::clash_dns_routes(&mut dns, &outbounds, &rule_providers, respect_rules)?;
+    }
     let aliases = if clash {
         rules::geosite_providers(&mut root, &rule_providers)?
     } else {

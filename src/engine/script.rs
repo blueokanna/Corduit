@@ -4,6 +4,7 @@
 use super::config::{Config, ImportedConfig, codec};
 use super::wasm_vm::{I32, I64, Instance, MAX_MODULE, Module};
 pub use super::wasm_vm::{Linker, Store, ValueType};
+use std::{collections::BTreeMap, sync::Arc};
 
 const MAX_MEMORY: usize = 64 * 1024 * 1024;
 // JSON parsing and rewriting groups scale with the input. Limit the cost even
@@ -83,21 +84,70 @@ pub struct TrustedProfileScript {
 
 /// Per-invocation guest resource use. Excludes host callbacks, decoding the
 /// module, profile validation and allocations outside guest linear memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, nextjson::NsonSerialize)]
 pub struct ScriptUsage {
     /// Includes instantiation, start, allocation and transformation.
     pub fuel: u64,
     /// WebAssembly memory can only grow, so the final length is the peak.
     pub linear_memory_bytes: usize,
-    /// Length of the normalized UTF-8 JSON sent to the guest.
+    /// Length of the input, including any separate HTTP text body.
     pub input_bytes: usize,
-    /// Length of the UTF-8 JSON returned by the guest.
+    /// Length of the output, including any separate HTTP text body.
     pub output_bytes: usize,
 }
 
 /// Shared memory ABI. Callers validate their own document schema before returning.
 pub(super) struct JsonTransform {
     module: Module,
+}
+
+/// A single installation can map multiple identifiers to identical code.
+/// Borrow the bytes only during binding. Every call still creates a fresh
+/// instance and store, and the caller accounts for every declared path.
+#[derive(Default)]
+pub(super) struct TransformCache<'a>(BTreeMap<&'a [u8], Arc<JsonTransform>>);
+
+impl<'a> TransformCache<'a> {
+    pub(super) fn compile(&mut self, bytes: &'a [u8]) -> Result<Arc<JsonTransform>, ScriptError> {
+        use std::collections::btree_map::Entry;
+        match self.0.entry(bytes) {
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => Ok(entry
+                .insert(Arc::new(JsonTransform::compile(bytes)?))
+                .clone()),
+        }
+    }
+}
+
+/// Only an explicitly selected HTTP transform receives a second slice.
+/// The normal profile, task and HTTP JSON interfaces always call `transform`.
+pub(super) struct TransformInput<'a> {
+    json: String,
+    payload: Option<(&'static str, &'a [u8])>,
+}
+
+impl From<String> for TransformInput<'_> {
+    fn from(json: String) -> Self {
+        Self {
+            json,
+            payload: None,
+        }
+    }
+}
+
+#[cfg(feature = "tls-mitm")]
+const HTTP_TEXT: &str = "transform_http_text_v1";
+#[cfg(feature = "tls-mitm")]
+const HTTP_BINARY: &str = "transform_http_binary_v1";
+
+#[cfg(feature = "tls-mitm")]
+impl<'a> TransformInput<'a> {
+    pub(super) fn http_text(json: String, body: &'a str) -> Self {
+        Self {
+            json,
+            payload: Some((HTTP_TEXT, body.as_bytes())),
+        }
+    }
 }
 
 fn compile_module(bytes: &[u8]) -> Result<Module, ScriptError> {
@@ -264,12 +314,48 @@ impl TrustedProfileScript {
         self.run(ProfileScript::input(source)?, state, configure)
     }
 
+    /// Return the guest's original JSON after portable endpoint and profile
+    /// validation. This preserves Clash keys for an editor. The same caller
+    /// isolation requirements as [`Self::apply`] apply, even without imports.
+    pub fn apply_json<H: 'static>(
+        &self,
+        source: &str,
+        state: H,
+        configure: impl FnOnce(&mut Linker<H>, &mut Store<H>) -> Result<(), ScriptError>,
+    ) -> Result<String, ScriptError> {
+        self.invoke(
+            ProfileScript::input(source)?,
+            state,
+            configure,
+            |text, _| {
+                codec::json(text)
+                    .and_then(Config::import_portable)
+                    .map_err(|_| ScriptError::Output)?;
+                Ok(text.to_owned())
+            },
+        )
+    }
+
     fn run<H: 'static>(
         &self,
         input: String,
         state: H,
         configure: impl FnOnce(&mut Linker<H>, &mut Store<H>) -> Result<(), ScriptError>,
     ) -> Result<(ImportedConfig, ScriptUsage), ScriptError> {
+        self.invoke(input, state, configure, |text, usage| {
+            Config::import_json(text)
+                .map(|profile| (profile, usage))
+                .map_err(|_| ScriptError::Output)
+        })
+    }
+
+    fn invoke<H: 'static, T>(
+        &self,
+        input: String,
+        state: H,
+        configure: impl FnOnce(&mut Linker<H>, &mut Store<H>) -> Result<(), ScriptError>,
+        finish: impl FnOnce(&str, ScriptUsage) -> Result<T, ScriptError>,
+    ) -> Result<T, ScriptError> {
         let mut linker = Linker::new();
         let mut store = Store::new(state);
         configure(&mut linker, &mut store)?;
@@ -277,21 +363,61 @@ impl TrustedProfileScript {
             &self.module,
             linker,
             store,
-            input,
+            input.into(),
             Config::MAX_PROFILE_BYTES,
-            |text, usage| {
-                Config::import_json(text)
-                    .map(|profile| (profile, usage))
-                    .map_err(|_| ScriptError::Output)
+            |bytes, usage| {
+                let text = std::str::from_utf8(bytes).map_err(|_| ScriptError::Output)?;
+                finish(text, usage)
             },
         )
     }
 }
 
 impl JsonTransform {
-    pub(super) fn run<T>(
+    #[cfg(feature = "tls-mitm")]
+    pub(super) fn supports_http_text(&self) -> bool {
+        self.module.exports_func(HTTP_TEXT, &[I32; 3], I64)
+    }
+
+    #[cfg(feature = "tls-mitm")]
+    pub(super) fn supports_http_binary(&self) -> bool {
+        self.module.exports_func(HTTP_BINARY, &[I32; 3], I64)
+    }
+
+    /// A binary response can only be kept or replaced. The first byte is
+    /// the operation, leaving the remaining bytes independent of UTF-8.
+    #[cfg(feature = "tls-mitm")]
+    pub(super) fn run_http_binary(
         &self,
-        input: String,
+        json: String,
+        body: &[u8],
+        limit: usize,
+    ) -> Result<(Option<Vec<u8>>, ScriptUsage), ScriptError> {
+        if body.len() > limit {
+            return Err(ScriptError::Input);
+        }
+        let mut store = Store::new(());
+        store.set_limits(16 << 20, 65536, 10_000_000);
+        Self::invoke(
+            &self.module,
+            Linker::new(),
+            store,
+            TransformInput {
+                json,
+                payload: Some((HTTP_BINARY, body)),
+            },
+            limit.checked_add(1).ok_or(ScriptError::Output)?,
+            |bytes, usage| match bytes {
+                [0] => Ok((None, usage)),
+                [1, replacement @ ..] => Ok((Some(replacement.to_vec()), usage)),
+                _ => Err(ScriptError::Output),
+            },
+        )
+    }
+
+    pub(super) fn run<'a, T>(
+        &self,
+        input: impl Into<TransformInput<'a>>,
         memory_limit: usize,
         fuel: u64,
         output_limit: usize,
@@ -303,9 +429,14 @@ impl JsonTransform {
             &self.module,
             Linker::new(),
             store,
-            input,
+            input.into(),
             output_limit,
-            finish,
+            |bytes, usage| {
+                finish(
+                    std::str::from_utf8(bytes).map_err(|_| ScriptError::Output)?,
+                    usage,
+                )
+            },
         )
     }
 
@@ -313,27 +444,34 @@ impl JsonTransform {
         module: &Module,
         linker: Linker<H>,
         store: Store<H>,
-        input: String,
+        input: TransformInput<'_>,
         output_limit: usize,
-        finish: impl FnOnce(&str, ScriptUsage) -> Result<T, ScriptError>,
+        finish: impl FnOnce(&[u8], ScriptUsage) -> Result<T, ScriptError>,
     ) -> Result<T, ScriptError> {
         let initial_fuel = store.fuel;
-        let input_bytes = input.len();
+        let json_bytes = input.json.len();
+        let input_bytes = json_bytes
+            .checked_add(input.payload.map_or(0, |(_, body)| body.len()))
+            .ok_or(ScriptError::Input)?;
         let mut instance = Instance::new(module, &linker, store).ok_or(ScriptError::Execution)?;
-        let len = u32::try_from(input.len()).map_err(|_| ScriptError::Input)? as u64;
+        let len = u32::try_from(input_bytes).map_err(|_| ScriptError::Input)? as u64;
         let ptr = instance
             .call("alloc", &[len])
             .ok_or(ScriptError::Execution)?;
-        instance
+        let dest = instance
             .memory
             .get_mut(ptr as usize..)
-            .and_then(|s| s.get_mut(..input.len()))
-            .ok_or(ScriptError::Memory)?
-            .copy_from_slice(input.as_bytes());
-        drop(input);
-        let result = instance
-            .call("transform", &[ptr, len])
-            .ok_or(ScriptError::Execution)?;
+            .and_then(|s| s.get_mut(..input_bytes))
+            .ok_or(ScriptError::Memory)?;
+        dest[..json_bytes].copy_from_slice(input.json.as_bytes());
+        drop(input.json);
+        let result = if let Some((export, body)) = input.payload {
+            dest[json_bytes..].copy_from_slice(body);
+            instance.call(export, &[ptr, json_bytes as u64, body.len() as u64])
+        } else {
+            instance.call("transform", &[ptr, len])
+        }
+        .ok_or(ScriptError::Execution)?;
         let start = (result >> 32) as usize;
         let len = result as u32 as usize;
         if len == 0 || len > output_limit {
@@ -341,9 +479,8 @@ impl JsonTransform {
         }
         let end = start.checked_add(len).ok_or(ScriptError::Memory)?;
         let output = instance.memory.get(start..end).ok_or(ScriptError::Memory)?;
-        let text = std::str::from_utf8(output).map_err(|_| ScriptError::Output)?;
         finish(
-            text,
+            output,
             ScriptUsage {
                 fuel: initial_fuel - instance.fuel(),
                 linear_memory_bytes: instance.memory.len(),
@@ -366,6 +503,42 @@ mod tests {
         bytes.extend_from_slice(body);
         bytes.push(11);
         ProfileScript::compile(&bytes).unwrap()
+    }
+
+    #[cfg(feature = "tls-mitm")]
+    #[test]
+    fn binary_response_abi_requires_a_single_operation_and_enforces_the_declared_limit() {
+        // The third export returns everything written by the host, including
+        // the metadata. This lets us control invalid output independently of
+        // the real response filter and exercise the host's length checks.
+        let mut wasm = b"\0asm\x01\0\0\0\x01\x13\x03\x60\x01\x7f\x01\x7f\x60\x02\x7f\x7f\x01\x7e\x60\x03\x7f\x7f\x7f\x01\x7e\x03\x04\x03\0\x01\x02\x05\x03\x01\0\x01".to_vec();
+        wasm.extend([7, 33 + HTTP_BINARY.len() as u8, 4]);
+        wasm.extend(b"\x06memory\x02\0\x05alloc\0\0\x09transform\0\x01");
+        wasm.push(HTTP_BINARY.len() as u8);
+        wasm.extend(HTTP_BINARY.bytes());
+        wasm.extend([
+            0, 2, 10, 20, 3, 4, 0, 65, 0, 11, 4, 0, 66, 0, 11, 8, 0, 32, 1, 32, 2, 106, 173, 11,
+        ]);
+        let binary = JsonTransform::compile(&wasm).unwrap();
+        assert!(binary.supports_http_binary());
+        assert!(!binary.supports_http_text());
+        let run = |prefix: &str, bytes: &[u8], limit| {
+            binary
+                .run_http_binary(prefix.into(), bytes, limit)
+                .map(|r| r.0)
+        };
+        assert_eq!(run("\0", &[], 0), Ok(None));
+        assert_eq!(run("\x01", &[], 0), Ok(Some(vec![])));
+        assert_eq!(run("\x01", &[0, 255], 2), Ok(Some(vec![0, 255])));
+        assert_eq!(run("\x01", &[0, 255], 1), Err(ScriptError::Input));
+        for (prefix, bytes) in [
+            ("", &[][..]),
+            ("\0", &[1]),
+            ("\x02", &[]),
+            ("\x01x", &[255]),
+        ] {
+            assert_eq!(run(prefix, bytes, 1), Err(ScriptError::Output));
+        }
     }
 
     // The guest uses host.alloc and returns the input length at offset 0.
@@ -391,6 +564,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(profile.config.inbounds[0].port, 8123);
+    }
+
+    #[test]
+    fn trusted_json_preserves_clash_keys_and_rejects_invalid_output() {
+        let script = TrustedProfileScript::compile(IMPORTED_ALLOC).unwrap();
+        let echo = |source: &str| {
+            script.apply_json(source, (), |linker, _| {
+                linker.func_wrap("host", "alloc", |_| 0)
+            })
+        };
+        let output = echo("mixed-port: 8123\nrules: ['MATCH,DIRECT']").unwrap();
+        assert!(output.contains(r#""mixed-port":8123"#));
+        assert!(output.contains(r#""MATCH,DIRECT""#));
+        assert_eq!(echo("rules: ['MATCH,absent']"), Err(ScriptError::Output));
+        assert_eq!(echo("[]"), Err(ScriptError::Input));
     }
 
     #[test]

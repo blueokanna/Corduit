@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A synchronous TLS 1.2 / 1.3 stream over a shared TCP socket.
-pub struct TlsStream {
-    inner: std::sync::Mutex<courierust::courierust_tls::TlsStream<Arc<TcpStream>, Arc<TcpStream>>>,
+pub struct TlsStream<R = Arc<TcpStream>> {
+    inner: std::sync::Mutex<courierust::courierust_tls::TlsStream<R, Arc<TcpStream>>>,
     /// The raw socket (used to force-wake a blocked reader on shutdown).
     socket: Arc<TcpStream>,
     peer: Option<SocketAddr>,
@@ -26,10 +26,10 @@ pub struct TlsStream {
     write_closed: AtomicBool,
 }
 
-impl TlsStream {
+impl<R: CRead> TlsStream<R> {
     /// Wrap a completed TLS stream (client or server side).
     pub(crate) fn new(
-        tls: courierust::courierust_tls::TlsStream<Arc<TcpStream>, Arc<TcpStream>>,
+        tls: courierust::courierust_tls::TlsStream<R, Arc<TcpStream>>,
         socket: Arc<TcpStream>,
     ) -> Self {
         let peer = socket.peer_addr().ok();
@@ -76,7 +76,7 @@ impl TlsStream {
     }
 }
 
-impl Read for TlsStream {
+impl<R: CRead> Read for TlsStream<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut guard = self
             .inner
@@ -99,7 +99,7 @@ impl Read for TlsStream {
     }
 }
 
-impl Write for TlsStream {
+impl<R: CRead> Write for TlsStream<R> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut guard = self
             .inner
@@ -121,7 +121,7 @@ impl Write for TlsStream {
     }
 }
 
-impl crate::common::stream::SyncStream for TlsStream {
+impl<R: CRead + Send> crate::common::stream::SyncStream for TlsStream<R> {
     #[cfg(any(unix, windows))]
     fn poll_source(&self) -> Option<crate::common::stream::PollSource> {
         Some(crate::common::stream::PollSource(self.socket.clone()))

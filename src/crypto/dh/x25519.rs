@@ -188,7 +188,7 @@ fn fe_reduce(mut f: Fe) -> Fe {
     let mut borrow = 0u64;
     for i in 0..5 {
         let (di, b) = t[i].overflowing_sub(p[i].wrapping_add(borrow));
-        d[i] = di;
+        d[i] = di & MASK51;
         borrow = b as u64;
     }
     // borrow == 1 → t < p → keep t; borrow == 0 → t >= p → use t - p.
@@ -222,12 +222,9 @@ fn fe_sub(a: Fe, b: Fe) -> Fe {
     let mut d = [0u64; 5];
     let mut borrow = 0u64;
     for i in 0..5 {
-        let (mut di, b2) = a.0[i].overflowing_sub(b.0[i].wrapping_add(borrow));
+        let (di, b2) = a.0[i].overflowing_sub(b.0[i].wrapping_add(borrow));
         borrow = b2 as u64;
-        if borrow == 1 {
-            di = di.wrapping_add(1u64 << 51);
-        }
-        d[i] = di;
+        d[i] = di & MASK51;
     }
 
     // If a < b then d = a - b + 2^255, and since p = 2^255 - 19, the
@@ -236,12 +233,9 @@ fn fe_sub(a: Fe, b: Fe) -> Fe {
     let mut borrow2 = 0u64;
     for i in 0..5 {
         let sub: u64 = if i == 0 { 19 } else { 0 };
-        let (mut v, b3) = d[i].overflowing_sub(sub.wrapping_add(borrow2));
+        let (v, b3) = d[i].overflowing_sub(sub.wrapping_add(borrow2));
         borrow2 = b3 as u64;
-        if borrow2 == 1 {
-            v = v.wrapping_add(1u64 << 51);
-        }
-        dm[i] = v;
+        dm[i] = v & MASK51;
     }
 
     // Constant-time select: borrow == 1 → d - 19, else d.
@@ -393,7 +387,60 @@ pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
 
     let zinv = fe_invert(z2);
     let result = fe_mul(x2, zinv);
+    crate::crypto::util::zeroize(&mut k);
     result.to_bytes()
+}
+
+/// RFC 8032 §5.1.5. Complete extended Edwards addition, always doing both
+/// operations for each bit. The scalar and encoding differ from X25519.
+pub(crate) fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
+    type Point = [Fe; 4];
+    fn add([x, y, z, t]: Point, [u, v, w, s]: Point) -> Point {
+        const D2: Fe = Fe([
+            1859910466990425,
+            932731440258426,
+            1072319116312658,
+            1815898335770999,
+            633789495995903,
+        ]);
+        let a = fe_mul(fe_sub(y, x), fe_sub(v, u));
+        let b = fe_mul(fe_add(y, x), fe_add(v, u));
+        let c = fe_mul(fe_mul(t, s), D2);
+        let d = fe_mul(fe_add(z, z), w);
+        let (e, f, g, h) = (fe_sub(b, a), fe_sub(d, c), fe_add(d, c), fe_add(b, a));
+        [fe_mul(e, f), fe_mul(g, h), fe_mul(f, g), fe_mul(e, h)]
+    }
+    let x = Fe([
+        1738742601995546,
+        1146398526822698,
+        2070867633025821,
+        562264141797630,
+        587772402128613,
+    ]);
+    let y = Fe([
+        1801439850948184,
+        1351079888211148,
+        450359962737049,
+        900719925474099,
+        1801439850948198,
+    ]);
+    let base = [x, y, Fe::one(), fe_mul(x, y)];
+    let mut h = crate::crypto::hash::Sha512::digest(seed);
+    clamp((&mut h[..32]).try_into().unwrap());
+    let mut point = [Fe::zero(), Fe::one(), Fe::one(), Fe::zero()];
+    for i in (0..255).rev() {
+        point = add(point, point);
+        let mut sum = add(point, base);
+        let bit = u64::from((h[i / 8] >> (i % 8)) & 1);
+        for j in 0..4 {
+            cswap(bit, &mut point[j], &mut sum[j]);
+        }
+    }
+    crate::crypto::util::zeroize(&mut h);
+    let inv = fe_invert(point[2]);
+    let mut encoded = fe_mul(point[1], inv).to_bytes();
+    encoded[31] |= (fe_mul(point[0], inv).to_bytes()[0] & 1) << 7;
+    encoded
 }
 
 /// Compute the X25519 public key from a private key.

@@ -66,12 +66,12 @@ pub mod zstd;
 pub mod url;
 
 #[cfg(feature = "std")]
-pub mod cancel;
+pub use crate::signal::cancel;
 #[cfg(feature = "std")]
 pub mod clock;
 #[cfg(feature = "std")]
 pub(crate) mod datagram;
-#[cfg(any(feature = "quic", feature = "ip-tunnel"))]
+#[cfg(any(feature = "quic", feature = "ip-tunnel", feature = "tls-mitm"))]
 pub(crate) mod driver_wake;
 #[cfg(feature = "std")]
 pub mod exec;

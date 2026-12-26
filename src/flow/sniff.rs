@@ -1,16 +1,35 @@
-//! Inspect the first client bytes of a literal-address TCP tunnel.
+//! Inspect the first client bytes of a TCP tunnel without consuming them.
 
+use super::ObservedProtocol;
 use crate::common::domain::{is_hostname, is_local_hostname};
 use courierust::courierust_h1 as h1;
 use courierust::courierust_io::{BufReader, SliceReader};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
+pub(crate) mod initial;
 
 pub(crate) const MAX_PREFIX: usize = 16 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_millis(150);
 
+#[derive(Default, Debug, Eq, PartialEq)]
+pub(crate) struct Observation {
+    pub name: Option<String>,
+    pub protocol: Option<ObservedProtocol>,
+    pub url: Option<String>,
+    /// Bytes still in the socket through the first HTTP header terminator.
+    pub http_head: Option<(usize, bool)>,
+    pub alpn: WebAlpn,
+}
+
+#[derive(Default, Debug, Eq, PartialEq)]
+pub(crate) struct WebAlpn {
+    pub http11: bool,
+    pub h2: bool,
+    http10: bool,
+}
+
 /// Leave all application bytes in the socket for the ordinary TCP relay.
-pub(crate) fn peek_name(stream: &TcpStream) -> Option<String> {
+pub(crate) fn peek(stream: &TcpStream) -> Option<Observation> {
     let previous = stream.read_timeout().ok()?;
     stream.set_read_timeout(Some(TIMEOUT)).ok()?;
     let name = probe_stream(stream);
@@ -18,7 +37,7 @@ pub(crate) fn peek_name(stream: &TcpStream) -> Option<String> {
     name
 }
 
-fn probe_stream(stream: &TcpStream) -> Option<String> {
+fn probe_stream(stream: &TcpStream) -> Option<Observation> {
     let deadline = Instant::now() + TIMEOUT;
     let mut initial = [0; 2048];
     let mut extended = Vec::new();
@@ -31,8 +50,8 @@ fn probe_stream(stream: &TcpStream) -> Option<String> {
             return None;
         }
         if available > inspected {
-            if let Probe::Done(name) = probe(&buffer[..available]) {
-                return name;
+            if let Some(observation) = inspect(&buffer[..available]) {
+                return Some(observation);
             }
             inspected = available;
         }
@@ -61,21 +80,46 @@ pub(crate) enum Probe {
 
 /// Classify a contiguous TCP prefix without consuming bytes or resolving DNS.
 pub(crate) fn probe(prefix: &[u8]) -> Probe {
+    match inspect_prefix(prefix, false) {
+        Some(info) => Probe::Done(info.name),
+        None => Probe::NeedMore,
+    }
+}
+
+fn inspect(prefix: &[u8]) -> Option<Observation> {
+    inspect_prefix(prefix, true)
+}
+
+fn inspect_prefix(prefix: &[u8], capture_url: bool) -> Option<Observation> {
     let prefix = &prefix[..prefix.len().min(MAX_PREFIX)];
+    let mut protocol = None;
+    let mut observation = Observation::default();
     let result = match prefix.first() {
-        Some(22) => tls_name(prefix),
-        Some(byte) if byte.is_ascii_alphabetic() => http_name(prefix),
+        Some(22) => tls_name(prefix, &mut observation),
+        Some(byte) if byte.is_ascii_alphabetic() => http_name(
+            prefix,
+            &mut protocol,
+            capture_url.then_some(&mut observation),
+        ),
         Some(_) => Probe::Done(None),
         None => Probe::NeedMore,
     };
     match result {
-        Probe::Done(name) => Probe::Done(name.filter(|name| !is_local_hostname(name))),
-        Probe::NeedMore if prefix.len() == MAX_PREFIX => Probe::Done(None),
-        Probe::NeedMore => Probe::NeedMore,
+        Probe::Done(name) => Some(Observation {
+            name: name.filter(|name| !is_local_hostname(name)),
+            protocol: protocol.or(observation.protocol),
+            ..observation
+        }),
+        Probe::NeedMore if prefix.len() == MAX_PREFIX => Some(Observation::default()),
+        Probe::NeedMore => None,
     }
 }
 
-fn http_name(prefix: &[u8]) -> Probe {
+fn http_name(
+    prefix: &[u8],
+    protocol: &mut Option<ObservedProtocol>,
+    observation: Option<&mut Observation>,
+) -> Probe {
     let Some(line_end) = prefix.iter().position(|&byte| byte == b'\n') else {
         return if prefix.iter().any(|&byte| byte < b' ' && byte != b'\r') {
             Probe::Done(None)
@@ -83,11 +127,12 @@ fn http_name(prefix: &[u8]) -> Probe {
             Probe::NeedMore
         };
     };
-    if !prefix[..=line_end].ends_with(b"\r\n")
-        || h1::parse_request_line(&prefix[..=line_end]).is_err()
-    {
+    if !prefix[..=line_end].ends_with(b"\r\n") {
         return Probe::Done(None);
     }
+    let Ok(request) = h1::parse_request_line(&prefix[..=line_end]) else {
+        return Probe::Done(None);
+    };
     let Some(end) = prefix.windows(4).position(|window| window == b"\r\n\r\n") else {
         return Probe::NeedMore;
     };
@@ -100,24 +145,37 @@ fn http_name(prefix: &[u8]) -> Probe {
     let (Some(host), None) = (host_headers.next(), host_headers.next()) else {
         return Probe::Done(None);
     };
-    Probe::Done(host.to_str().ok().and_then(http_authority_name))
-}
-
-fn http_authority_name(authority: &str) -> Option<String> {
-    let authority = authority.trim_matches([' ', '\t']);
-    let host = if let Some((host, port)) = authority.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        port.parse::<u16>().ok()?;
-        host
-    } else {
-        authority
+    let Some((host, port)) = host
+        .to_str()
+        .ok()
+        .and_then(|s| crate::common::http::authority(s.trim_matches([' ', '\t']), Some(80)))
+    else {
+        return Probe::Done(None);
     };
-    hostname(host.as_bytes())
+    let name = hostname(host.as_bytes());
+    if name.is_none() && host.parse::<std::net::IpAddr>().is_err() {
+        return Probe::Done(None);
+    }
+    *protocol = Some(ObservedProtocol::Http);
+    // Only origin-form targets have an unambiguous Host-derived URL. The
+    // observed URL is never used for dialing or as a substitute for TLS data.
+    if let Some(observation) = observation
+        && !request.target.as_str().contains(['#', '\\'])
+    {
+        observation.url = crate::common::http::routing_url(
+            false,
+            name.as_deref().unwrap_or(host),
+            port,
+            request.target.as_str(),
+        );
+        if observation.url.is_some() {
+            observation.http_head = Some((end + 4, prefix.starts_with(b"HEAD ")));
+        }
+    }
+    Probe::Done(name)
 }
 
-fn tls_name(mut records: &[u8]) -> Probe {
+fn tls_name(mut records: &[u8], observation: &mut Observation) -> Probe {
     let mut fragments = Vec::new();
     loop {
         let Some((header, rest)) = records.split_at_checked(5) else {
@@ -148,7 +206,14 @@ fn tls_name(mut records: &[u8]) -> Probe {
                 return Probe::Done(None);
             }
             if let Some(body) = body.get(..size) {
-                return Probe::Done(client_hello_name(body));
+                let Some((name, alpn)) = client_hello(body) else {
+                    return Probe::Done(None);
+                };
+                if alpn.http11 || alpn.h2 || alpn.http10 {
+                    observation.protocol = Some(ObservedProtocol::Https);
+                    observation.alpn = alpn;
+                }
+                return Probe::Done(name);
             }
         }
         if rest.is_empty() {
@@ -161,7 +226,7 @@ fn tls_name(mut records: &[u8]) -> Probe {
     }
 }
 
-fn client_hello_name(mut hello: &[u8]) -> Option<String> {
+fn client_hello(mut hello: &[u8]) -> Option<(Option<String>, WebAlpn)> {
     let version_and_random = take(&mut hello, 34)?;
     let session = vector(&mut hello, 1)?;
     if version_and_random[0] != 3 || version_and_random[1] > 3 || session.len() > 32 {
@@ -176,9 +241,31 @@ fn client_hello_name(mut hello: &[u8]) -> Option<String> {
         return None;
     }
     let mut name = None;
+    let mut web = None;
     while !extensions.is_empty() {
         let kind = take(&mut extensions, 2)?;
         let mut extension = vector(&mut extensions, 2)?;
+        if kind == [0, 16] {
+            let mut protocols = vector(&mut extension, 2)?;
+            if web.is_some() || !extension.is_empty() || protocols.is_empty() {
+                return None;
+            }
+            let mut http = WebAlpn::default();
+            while !protocols.is_empty() {
+                let id = vector(&mut protocols, 1)?;
+                if id.is_empty() {
+                    return None;
+                }
+                match id {
+                    b"h2" => http.h2 = true,
+                    b"http/1.1" => http.http11 = true,
+                    b"http/1.0" => http.http10 = true,
+                    _ => (),
+                }
+            }
+            web = Some(http);
+            continue;
+        }
         if kind != [0, 0] {
             continue;
         }
@@ -194,7 +281,8 @@ fn client_hello_name(mut hello: &[u8]) -> Option<String> {
             return None;
         }
     }
-    name
+    // Without ALPN a TLS ClientHello alone cannot identify HTTP.
+    Some((name, web.unwrap_or_default()))
 }
 
 fn take<'a>(input: &mut &'a [u8], size: usize) -> Option<&'a [u8]> {
@@ -223,19 +311,19 @@ fn hostname(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    fn tls_record(body: &[u8]) -> Vec<u8> {
+    pub(crate) fn tls_record(body: &[u8]) -> Vec<u8> {
         let mut record = vec![22, 3, 1];
         record.extend_from_slice(&(body.len() as u16).to_be_bytes());
         record.extend_from_slice(body);
         record
     }
 
-    fn client_hello(name: &[u8]) -> Vec<u8> {
+    pub(crate) fn client_hello(name: &[u8]) -> Vec<u8> {
         let mut hello = vec![3, 3];
         hello.extend_from_slice(&[0; 32]);
         hello.extend_from_slice(&[0, 0, 2, 0x13, 1, 1, 0]);
@@ -276,6 +364,35 @@ mod tests {
             probe(&tls_record(&client_hello(b"bad@name"))),
             Probe::Done(None)
         );
+    }
+
+    #[test]
+    fn tls_protocol_requires_valid_web_alpn_and_is_independent_of_sni() {
+        let original = client_hello(b"edge.example");
+        assert_eq!(inspect(&tls_record(&original)).unwrap().protocol, None);
+        for (ids, expected) in [
+            (b"\x02h2".as_slice(), Some(ObservedProtocol::Https)),
+            (b"\x02h2\x08http/1.1", Some(ObservedProtocol::Https)),
+            (b"\x08http/1.0", Some(ObservedProtocol::Https)),
+            (b"\x03dot\x08http/1.1", Some(ObservedProtocol::Https)),
+            (b"\x03dot", None),
+            (b"\x03h2", None),
+        ] {
+            let mut hello = original.clone();
+            hello.extend([0, 16, 0, (ids.len() + 2) as u8, 0, ids.len() as u8]);
+            hello.extend(ids);
+            hello[3] = (hello.len() - 4) as u8;
+            hello[46] = (hello.len() - 47) as u8;
+            let mut records = tls_record(&hello[..12]);
+            records.extend(tls_record(&hello[12..]));
+            let info = inspect(&records).unwrap();
+            assert_eq!(info.protocol, expected);
+            assert_eq!(info.alpn.h2, ids.starts_with(b"\x02h2"));
+            assert_eq!(info.alpn.http11, ids.ends_with(b"\x08http/1.1"));
+            if ids != b"\x03h2" {
+                assert_eq!(info.name.as_deref(), Some("edge.example"));
+            }
+        }
     }
 
     #[test]
@@ -324,7 +441,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
             client.write_all(last).unwrap();
         });
-        assert_eq!(peek_name(&server).as_deref(), Some("app.example"));
+        let info = peek(&server).unwrap();
+        assert_eq!(info.name.as_deref(), Some("app.example"));
+        assert_eq!(info.protocol, Some(ObservedProtocol::Http));
         assert_eq!(server.read_timeout().unwrap(), Some(Duration::from_secs(2)));
         let expected = [first.as_slice(), last].concat();
         let mut received = vec![0; expected.len()];
@@ -341,7 +460,7 @@ mod tests {
             "a".repeat(5000)
         );
         writer.write_all(header.as_bytes()).unwrap();
-        assert_eq!(peek_name(&reader).as_deref(), Some("site.example"));
+        assert_eq!(peek(&reader).unwrap().name.as_deref(), Some("site.example"));
         let mut received = vec![0; header.len()];
         reader.read_exact(&mut received).unwrap();
         assert_eq!(received, header.as_bytes());
@@ -353,7 +472,7 @@ mod tests {
             let (mut server, mut client) = socket_pair();
             client.write_all(&prefix).unwrap();
             let start = Instant::now();
-            assert_eq!(peek_name(&server), None);
+            assert_eq!(peek(&server).unwrap_or_default(), Observation::default());
             assert!(start.elapsed() < Duration::from_secs(1));
             let mut remaining = vec![0; prefix.len()];
             server.read_exact(&mut remaining).unwrap();

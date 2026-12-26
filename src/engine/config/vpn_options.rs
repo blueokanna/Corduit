@@ -6,6 +6,8 @@ use crate::engine::error::{Error, Result};
 pub(in crate::engine) mod ikev2;
 #[cfg(feature = "ip-tunnel")]
 pub(in crate::engine) mod openvpn;
+#[cfg(feature = "ip-tunnel")]
+pub(in crate::engine) mod ssl_vpn;
 #[cfg(feature = "sstp")]
 pub(in crate::engine) mod sstp;
 #[cfg(feature = "wireguard")]
@@ -16,6 +18,10 @@ pub(in crate::engine) fn validate(config: &OutboundConfig) -> Result<()> {
         return Err(disabled_protocol_error(&config.tag, feature));
     }
     match config.outbound_type {
+        #[cfg(feature = "ip-tunnel")]
+        OutboundType::AnyConnect | OutboundType::GlobalProtect => {
+            ssl_vpn::Options::parse(config).map(drop)
+        }
         #[cfg(feature = "ikev2")]
         OutboundType::Ikev2 => ikev2::Options::parse(config).map(drop),
         #[cfg(feature = "ip-tunnel")]

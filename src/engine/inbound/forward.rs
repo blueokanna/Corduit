@@ -36,36 +36,97 @@ pub(super) fn split_authority_path(rest: &str) -> (&str, &str) {
     rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()))
 }
 
-/// Parse the wire authority once. Only the caller can decide whether a port
-/// may be omitted and whether a host needs additional scope checks.
-pub(super) fn authority(value: &str, default_port: Option<u16>) -> Option<(&str, u16)> {
-    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
-        let (host, suffix) = rest.split_once(']')?;
-        host.parse::<std::net::Ipv6Addr>().ok()?;
-        let port = if suffix.is_empty() {
-            None
-        } else {
-            Some(suffix.strip_prefix(':')?)
-        };
-        (host, port)
-    } else {
-        let (host, port) = value
-            .split_once(':')
-            .map_or((value, None), |(h, p)| (h, Some(p)));
-        if host.is_empty()
-            || host.contains(['[', ']', '@', '/', '?', '#', '\\'])
-            || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-        {
-            return None;
+pub(super) use crate::common::http::{authority, routing_url};
+
+/// Accepted sockets already completed TCP. Withhold application feedback
+/// until the peer gives up, with a hard limit on time, bytes and concurrent
+/// waiters. TUN has a separate packet discard path that needs no waiter.
+pub(super) fn silent_drop(socket: &std::net::TcpStream, slot: &crate::common::listener::Slot) {
+    use std::time::Duration;
+    if let Some(_permit) = slot.silent_permit()
+        && let Ok(waiter) = socket.try_clone().map(std::sync::Arc::new)
+        && let Some(_watch) = slot.watch_socket(&waiter)
+    {
+        let mut socket = waiter.as_ref();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut remaining = 64 * 1024;
+        let mut buf = [0u8; 2048];
+        while remaining != 0 {
+            let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if timeout.is_zero() || socket.set_read_timeout(Some(timeout)).is_err() {
+                break;
+            }
+            let limit = remaining.min(buf.len());
+            match socket.read(&mut buf[..limit]) {
+                Ok(0) => break,
+                Ok(n) => remaining -= n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
         }
-        (host, port)
-    };
-    let port = match port {
-        None => default_port?,
-        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok()?,
-        _ => return None,
-    };
-    (port != 0).then_some((host, port))
+    }
+    // courierust's Handler returns a Response for every request. Shut down
+    // the transport before handing control back to its response writer.
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+}
+
+pub(super) fn tiny_gif(is_head: bool) -> Response<Body> {
+    use crate::engine::http_module::TINY_GIF;
+    let mut response = Response::with_status(StatusCode::OK);
+    response.headers.insert(
+        HeaderName::from_static("content-type"),
+        HeaderValue::from_static("image/gif"),
+    );
+    response.headers.insert(
+        HeaderName::from_static("cache-control"),
+        HeaderValue::from_static("no-store"),
+    );
+    response.headers.insert(
+        HeaderName::from_static("content-length"),
+        HeaderValue::from_bytes(TINY_GIF.len().to_string().as_bytes()).unwrap(),
+    );
+    if !is_head {
+        response.body = Body::from(TINY_GIF.to_vec());
+    }
+    response
+}
+
+pub(super) fn write_tiny_gif(stream: &mut impl Write, is_head: bool) -> io::Result<()> {
+    let mut headers = tiny_gif(true).headers;
+    headers.insert(
+        HeaderName::from_static("connection"),
+        HeaderValue::from_static("close"),
+    );
+    let mut reply = Vec::with_capacity(192);
+    courierust::courierust_h1::write_response_head(
+        &mut reply,
+        StatusCode::OK,
+        Version::HTTP_11,
+        &headers,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    if !is_head {
+        reply.extend_from_slice(crate::engine::http_module::TINY_GIF);
+    }
+    stream.write_all(&reply)?;
+    stream.flush()
+}
+
+/// Acknowledged tunnels carrying TLS or incomplete HTTP never get plaintext.
+pub(super) fn tunnel_tiny_gif(
+    stream: &mut std::net::TcpStream,
+    observation: &crate::flow::sniff::Observation,
+) -> io::Result<()> {
+    if let Some((count, is_head)) = observation.http_head {
+        // Consume only the header already validated by peek. Leaving the
+        // whole request unread can reset the socket before the reply arrives.
+        stream.read_exact(&mut vec![0; count])?;
+        write_tiny_gif(stream, is_head)?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+    }
+    Ok(())
 }
 
 /// Route and send the same path, including a query without an explicit slash.
@@ -83,34 +144,60 @@ pub(super) fn origin_form(target: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Match the authority actually dialed, even if a client supplied a different Host.
-pub(super) fn routing_url(tls: bool, host: &str, port: u16, path: &str) -> Option<String> {
-    use std::fmt::Write;
-    if !path.starts_with('/') {
-        return None;
-    }
-    let mut url = String::with_capacity(host.len() + path.len() + 16);
-    url.push_str(if tls { "https://" } else { "http://" });
-    let ipv6 = host.contains(':');
-    if ipv6 {
-        url.push('[');
-    }
-    url.push_str(host);
-    if ipv6 {
-        url.push(']');
-    }
-    if port != if tls { 443 } else { 80 } {
-        write!(url, ":{port}").ok()?;
-    }
-    url.push_str(path);
-    Some(url)
-}
-
 /// A routing decision and the next hop must agree on these singleton fields.
 pub(super) fn ambiguous_headers(headers: &HeaderMap) -> bool {
     ["host", "user-agent", "proxy-authorization"]
         .iter()
         .any(|name| headers.get_all(name).nth(1).is_some())
+}
+
+/// RFC 9110 §8.6 permits only decimal digits. Some codecs accept a leading
+/// plus sign when parsing an unsigned integer. Collapse equal lengths before
+/// another codec or a policy can interpret the individual fields differently.
+pub(super) fn content_length(headers: &mut HeaderMap) -> io::Result<Option<u64>> {
+    let mut length = None;
+    let mut duplicate = false;
+    for value in headers.get_all("content-length") {
+        let n = value
+            .to_str()
+            .ok()
+            .filter(|s| s.as_bytes().iter().all(u8::is_ascii_digit))
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Malformed Content-Length")
+            })?;
+        if let Some(previous) = length.replace(n) {
+            if previous != n {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Conflicting Content-Length values",
+                ));
+            }
+            duplicate = true;
+        }
+    }
+    if duplicate && let Some(n) = length {
+        headers.insert(
+            HeaderName::from_static("content-length"),
+            HeaderValue::from_bytes(n.to_string().as_bytes())?,
+        );
+    }
+    Ok(length)
+}
+
+/// Applies to final responses, after informational responses have been handled.
+pub(super) fn bodyless_response(head: bool, status: StatusCode) -> bool {
+    head || matches!(status.as_u16(), 204 | 205 | 304)
+}
+
+/// HEAD and 304 can describe a representation larger than the body budget.
+/// A 204 cannot carry a length and a 205 can only have zero content.
+pub(super) fn bodyless_length(status: StatusCode, length: Option<u64>) -> Option<u64> {
+    match status.as_u16() {
+        204 => None,
+        205 => Some(0),
+        _ => length,
+    }
 }
 
 pub(super) fn http_context<'a>(
@@ -136,12 +223,9 @@ pub(crate) fn is_hop_by_hop(name: &str) -> bool {
 pub(crate) enum StreamRequestFraming {
     None { had_content_length: bool },
     Length(u64),
-    Chunked,
+    Chunked { content_digest: bool },
 }
 
-/// Upper bound for a single forwarded response body (64 MiB). Prevents a
-/// hostile origin from exhausting memory with an unbounded download.
-const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound for a forwarded response header block.
 const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 /// Overall deadline for reading one response.
@@ -160,23 +244,14 @@ const HOP_BY_HOP: &[&str] = &[
     "proxy-authenticate",
 ];
 
-/// Serialize and send one HTTP/1.1 request over a raw relay stream.
+/// Send a checked HTTP/1.1 request head and its body over a raw relay stream.
 ///
 /// `body` is the fully materialized request body (may be empty). The caller
 /// is responsible for `shutdown()`-ing the write half afterwards so the
 /// outbound relay knows the request is complete.
-pub(crate) fn send_request<W: Write>(
-    write: &mut W,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    host: &str,
-    port: u16,
-    body: &[u8],
-) -> Result<()> {
-    let head = build_request_head(method, path, headers, host, port, body.len());
+pub(crate) fn send_request<W: Write>(write: &mut W, head: &[u8], body: &[u8]) -> Result<()> {
     write
-        .write_all(&head)
+        .write_all(head)
         .map_err(|e| Error::network(format!("Failed to write request head: {e}")))?;
     if !body.is_empty() {
         write
@@ -312,8 +387,11 @@ pub(crate) fn build_streaming_request_head(
         StreamRequestFraming::Length(length) => {
             out.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
         }
-        StreamRequestFraming::Chunked => {
+        StreamRequestFraming::Chunked { content_digest } => {
             out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+            if content_digest {
+                out.extend_from_slice(b"Trailer: Content-Digest\r\n");
+            }
         }
     }
     out.extend_from_slice(b"\r\n");
@@ -330,36 +408,75 @@ pub(crate) fn parse_response_head(
 }
 
 /// Read and parse the origin's raw HTTP/1.x response into a courierust
-/// `Response`. The body is fully buffered (bounded by
-/// [`MAX_RESPONSE_BODY_BYTES`]) and de-chunked when the origin used
+/// `Response`. The body is buffered within the caller's remaining connection
+/// budget and de-chunked when the origin used
 /// `Transfer-Encoding: chunked`. `is_head` must be true for HEAD requests
 /// (responses to HEAD carry no body).
-pub(crate) fn read_http_response<R: Read>(read: &mut R, is_head: bool) -> Result<Response<Body>> {
+pub(super) fn read_http_response<R: Read>(
+    read: &mut R,
+    is_head: bool,
+    body_limit: impl FnOnce(Option<u64>) -> usize,
+) -> Result<Response<Body>> {
+    read_buffered_response(read, is_head, body_limit, |_| true, false)
+}
+
+/// Reserve each addition before retaining it. A concurrent HTTP/2 exchange
+/// can consume the rest of the connection budget after headers arrive.
+pub(super) fn read_buffered_response<R: Read>(
+    read: &mut R,
+    is_head: bool,
+    body_limit: impl FnOnce(Option<u64>) -> usize,
+    reserve: impl FnMut(usize) -> bool,
+    capture_digest: bool,
+) -> Result<Response<Body>> {
     let mut reader = BufReader::new(ResponseReader {
         stream: read,
         deadline: Instant::now() + RESPONSE_DEADLINE,
     });
-    let (status, headers, chunked, content_length) = read_head(&mut reader)?;
+    // A proxy exchange ends with a final response. A 100 or 103 cannot be
+    // sent as the final HEADERS frame, and this relay never switches protocols.
+    let mut interim = 0;
+    let (status, headers, chunked, content_length) = loop {
+        let head = read_head(&mut reader)?;
+        if !head.0.is_informational() {
+            break head;
+        }
+        if head.0 == StatusCode::SWITCHING_PROTOCOLS || interim == 8 {
+            return Err(Error::protocol("Unexpected informational response"));
+        }
+        interim += 1;
+    };
 
-    let no_body = is_head
-        || status.is_informational()
-        || status == StatusCode::NO_CONTENT
-        || status == StatusCode::NOT_MODIFIED;
+    let no_body = bodyless_response(is_head, status);
 
-    let mut body = Vec::new();
+    let mut body = ResponseBuffer {
+        bytes: Vec::new(),
+        reserve,
+    };
+    let mut digest = None;
+    let connection_named = connection_tokens(&headers);
     if !no_body {
+        // A declared identity length may exclude every optional body script.
+        // For mandatory rewrites, enforce the smaller budget before buffering.
+        let known =
+            content_length.filter(|_| !chunked && !headers.contains_key("content-encoding"));
+        let limit = body_limit(known);
         if chunked {
-            read_chunked(&mut reader, &mut body)?;
+            digest = read_chunked(
+                &mut reader,
+                &mut body,
+                limit,
+                capture_digest && !connection_named.contains("content-digest"),
+            )?;
         } else if let Some(length) = content_length {
-            check_body_limit(length, MAX_RESPONSE_BODY_BYTES)?;
+            check_body_limit(length, limit)?;
             copy_body(&mut reader, &mut body, length)?;
         } else {
-            read_until_eof(&mut reader, &mut body, MAX_RESPONSE_BODY_BYTES)?;
+            read_until_eof(&mut reader, &mut body, limit)?;
         }
     }
 
     let mut resp_headers = HeaderMap::new();
-    let connection_named = connection_tokens(&headers);
     for (name, value) in headers.iter() {
         let name_str = name.as_str();
         if HOP_BY_HOP.contains(&name_str)
@@ -371,13 +488,49 @@ pub(crate) fn read_http_response<R: Read>(read: &mut R, is_head: bool) -> Result
         resp_headers.append(name.clone(), value.clone());
     }
 
+    // A HEAD or 304 may advertise the representation length. Never allocate
+    // that many bytes or use it as the framing of a no-content response.
+    if no_body && let Some(length) = bodyless_length(status, content_length) {
+        resp_headers.insert(
+            HeaderName::from_static("content-length"),
+            HeaderValue::from_bytes(length.to_string().as_bytes())
+                .map_err(|_| Error::protocol("Invalid response length"))?,
+        );
+    }
     Ok(Response {
         status,
         version: Version::HTTP_11,
         headers: resp_headers,
-        body: Body::from(body),
-        trailers: None,
+        body: if no_body {
+            Body::Empty
+        } else {
+            Body::from(body.bytes)
+        },
+        trailers: digest.map(|value| {
+            let mut trailers = HeaderMap::new();
+            trailers.insert(HeaderName::from_static("content-digest"), value);
+            trailers
+        }),
     })
+}
+
+struct ResponseBuffer<F> {
+    bytes: Vec<u8>,
+    reserve: F,
+}
+
+impl<F: FnMut(usize) -> bool> Write for ResponseBuffer<F> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if !(self.reserve)(self.bytes.len() + data.len()) {
+            return Err(io::Error::other("HTTP/2 connection body budget exhausted"));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 struct ResponseReader<'a, R> {
@@ -436,7 +589,6 @@ fn parse_head(head: &[u8]) -> Result<(StatusCode, HeaderMap, bool, Option<u64>)>
 
     let mut headers = HeaderMap::new();
     let mut chunked = false;
-    let mut content_length: Option<u64> = None;
 
     for line in lines {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -461,33 +613,16 @@ fn parse_head(head: &[u8]) -> Result<(StatusCode, HeaderMap, bool, Option<u64>)>
         let header_value = HeaderValue::from_bytes(value.as_bytes())
             .map_err(|e| Error::network(format!("Invalid response header value: {e}")))?;
 
-        match name.to_ascii_lowercase().as_str() {
-            "transfer-encoding" => {
-                if chunked || !value.eq_ignore_ascii_case("chunked") {
-                    return Err(Error::network("Unsupported or repeated transfer coding"));
-                }
-                chunked = true;
+        if header_name.as_str() == "transfer-encoding" {
+            if chunked || !value.eq_ignore_ascii_case("chunked") {
+                return Err(Error::network("Unsupported or repeated transfer coding"));
             }
-            "content-length" => {
-                if !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(Error::network("Malformed Content-Length"));
-                }
-                let len = value
-                    .parse::<u64>()
-                    .map_err(|_| Error::network("Malformed Content-Length"))?;
-                if let Some(existing) = content_length {
-                    if existing != len {
-                        return Err(Error::network("Conflicting Content-Length values"));
-                    }
-                } else {
-                    content_length = Some(len);
-                }
-            }
-            _ => {}
+            chunked = true;
         }
         headers.append(header_name, header_value);
     }
 
+    let content_length = content_length(&mut headers).map_err(|e| Error::network(e.to_string()))?;
     if chunked && content_length.is_some() {
         return Err(Error::network(
             "Response has both Transfer-Encoding and Content-Length",
@@ -521,14 +656,20 @@ fn parse_status(line: &[u8]) -> Result<StatusCode> {
     Ok(StatusCode::from_u16(code))
 }
 
-fn read_chunked(read: &mut impl BufRead, body: &mut Vec<u8>) -> Result<()> {
+fn read_chunked(
+    read: &mut impl BufRead,
+    body: &mut impl Write,
+    mut limit: usize,
+    capture_digest: bool,
+) -> Result<Option<HeaderValue>> {
     let mut line = Vec::new();
     loop {
         let size = read_chunk_size(read, &mut line, 1024)?;
         if size == 0 {
-            return discard_chunk_trailers(read, &mut line, MAX_RESPONSE_HEADER_BYTES);
+            return chunk_trailers(read, &mut line, MAX_RESPONSE_HEADER_BYTES, capture_digest);
         }
-        check_body_limit(size, MAX_RESPONSE_BODY_BYTES - body.len())?;
+        check_body_limit(size, limit)?;
+        limit -= size as usize;
         copy_body(read, body, size)?;
         read_chunk_end(read)?;
     }
@@ -553,19 +694,52 @@ pub(super) fn read_chunk_size(
     u64::from_str_radix(size, 16).map_err(|_| Error::protocol("Invalid chunk size"))
 }
 
+#[cfg(feature = "tls-mitm")]
 pub(super) fn discard_chunk_trailers(
     read: &mut impl BufRead,
     line: &mut Vec<u8>,
-    mut remaining: usize,
+    limit: usize,
 ) -> Result<()> {
+    chunk_trailers(read, line, limit, false).map(drop)
+}
+
+// Only the inspected HTTP/2 response path can validate and relay a digest.
+// All other readers consume the trailer block without promoting any fields.
+fn chunk_trailers(
+    read: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    mut remaining: usize,
+    capture_digest: bool,
+) -> Result<Option<HeaderValue>> {
+    let mut digest = None;
     loop {
         read_framing_line(read, line, remaining.min(8192))?;
         remaining -= line.len();
         if line == b"\r\n" {
-            return Ok(());
+            return Ok(digest);
         }
-        if !line.contains(&b':') || line[..line.len() - 2].contains(&b'\r') {
+        let field = &line[..line.len() - 2];
+        let Some(colon) = field.iter().position(|&b| b == b':') else {
             return Err(Error::protocol("Invalid chunk trailer"));
+        };
+        if field.contains(&b'\r') {
+            return Err(Error::protocol("Invalid chunk trailer"));
+        }
+        if capture_digest {
+            let name = HeaderName::from_bytes(&field[..colon])
+                .map_err(|_| Error::protocol("Invalid chunk trailer name"))?;
+            if name.as_str() == "content-digest" {
+                let value = std::str::from_utf8(&field[colon + 1..])
+                    .map_err(|_| Error::protocol("Invalid Content-Digest trailer"))?
+                    .trim_matches([' ', '\t']);
+                if digest.is_some() || value.len() > 256 {
+                    return Err(Error::protocol("Invalid Content-Digest trailer"));
+                }
+                digest = Some(
+                    HeaderValue::from_bytes(value.as_bytes())
+                        .map_err(|_| Error::protocol("Invalid Content-Digest trailer"))?,
+                );
+            }
         }
     }
 }
@@ -609,7 +783,7 @@ pub(super) fn copy_body(read: &mut impl Read, body: &mut impl Write, length: u64
     Ok(())
 }
 
-fn read_until_eof(read: &mut impl BufRead, body: &mut Vec<u8>, limit: usize) -> Result<()> {
+fn read_until_eof(read: &mut impl BufRead, body: &mut impl Write, limit: usize) -> Result<()> {
     let copied = io::copy(&mut read.take(limit as u64), body)
         .map_err(|e| Error::network(format!("Failed to read response body: {e}")))?;
     if copied == limit as u64 {
@@ -870,9 +1044,65 @@ mod tests {
                 .2
         );
         let mut wire = &b"HTTP/1.1 200 OK\r\nConnection: x\r\nConnection: Y, close\r\nx: a\r\ny: b\r\nContent-Length: 0\r\n\r\n"[..];
-        let reply = read_http_response(&mut wire, false).unwrap();
+        let reply = read_http_response(&mut wire, false, |_| 0).unwrap();
         assert!(!reply.headers.contains_key("x"));
         assert!(!reply.headers.contains_key("y"));
+    }
+
+    #[test]
+    fn bodyless_responses_preserve_only_valid_representation_lengths() {
+        for (status, head, expected) in [
+            (200, true, Some("4000000000")),
+            (204, false, None),
+            (205, false, Some("0")),
+            (304, false, Some("4000000000")),
+        ] {
+            let wire = format!("HTTP/1.1 {status} Test\r\nContent-Length: 4000000000\r\n\r\n");
+            let response =
+                read_http_response(&mut wire.as_bytes(), head, |_| panic!("no body")).unwrap();
+            assert!(matches!(response.body, Body::Empty));
+            assert_eq!(
+                response
+                    .headers
+                    .get("content-length")
+                    .map(|h| h.to_str().unwrap()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn digest_trailer_is_opt_in_and_never_promoted_from_http1_chunks() {
+        let read = |capture, headers: &str, trailers: &str| {
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n{headers}\r\n1\r\na\r\n2\r\nbc\r\n0\r\n{trailers}\r\n"
+            );
+            read_buffered_response(&mut wire.as_bytes(), false, |_| 3, |_| true, capture)
+        };
+        let fields = "coNTent-diGest:\tvalue \r\nSet-Cookie: late\r\nContent-Length: 99\r\n";
+        let reply = read(true, "", fields).unwrap();
+        assert!(reply.headers.is_empty());
+        assert_eq!(reply.body.as_bytes().unwrap(), b"abc");
+        let trailers = reply.trailers.unwrap();
+        assert_eq!(trailers.len(), 1);
+        assert_eq!(trailers.get("content-digest").unwrap().as_bytes(), b"value");
+        assert!(read(false, "", fields).unwrap().trailers.is_none());
+        assert!(
+            read(true, "Connection: Content-Digest\r\n", fields)
+                .unwrap()
+                .trailers
+                .is_none()
+        );
+        assert!(read(true, "", &fields.repeat(2)).is_err());
+        assert!(
+            read(
+                true,
+                "",
+                &format!("Content-Digest: {}\r\n", "x".repeat(257))
+            )
+            .is_err()
+        );
+        assert!(read(true, "", "Content-Digest: a\r\nbad\r\n").is_err());
     }
 
     #[test]
@@ -890,10 +1120,25 @@ mod tests {
             &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3 ;x=y\r\nabc\r\n3\r\ndef\r\n0\r\nX-Note: test\r\nX-Other: test\r\n\r\n"[..],
         ] {
             let mut reader = SingleByte(wire);
-            let reply = read_http_response(&mut reader, false).unwrap();
+            let reply = read_http_response(&mut reader, false, |_| 6).unwrap();
             assert_eq!(reply.body.as_bytes().unwrap(), b"abcdef");
             assert!(reader.0.is_empty());
+            assert!(read_http_response(&mut SingleByte(wire), false, |_| 5).is_err());
         }
+    }
+
+    #[test]
+    fn interim_heads_never_end_the_exchange_or_change_the_body_budget() {
+        let mut wire = &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </img>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"[..];
+        let response = read_http_response(&mut wire, false, |_| 3).unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert!(!response.headers.contains_key("link"));
+        assert_eq!(response.body.as_bytes().unwrap(), b"abc");
+        let mut switching = &b"HTTP/1.1 101 Switching Protocols\r\n\r\n"[..];
+        assert!(read_http_response(&mut switching, false, |_| 0).is_err());
+        let too_many =
+            "HTTP/1.1 103 Early Hints\r\n\r\n".repeat(9) + "HTTP/1.1 204 No Content\r\n\r\n";
+        assert!(read_http_response(&mut too_many.as_bytes(), false, |_| 0).is_err());
     }
 
     #[test]

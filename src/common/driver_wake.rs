@@ -87,6 +87,21 @@ impl DriverWake {
         Ok(true)
     }
 
+    #[cfg(feature = "tls-mitm")]
+    pub(crate) fn tcp_readable(
+        &self,
+        socket: &std::net::TcpStream,
+        delay: Duration,
+    ) -> io::Result<bool> {
+        #[cfg(any(unix, windows))]
+        if self.socket.is_some() {
+            return self.wait_socket(&socket2::SockRef::from(socket), delay);
+        }
+        // The TLS record reader can resume a partial record after a timeout.
+        socket.set_read_timeout(Some(delay))?;
+        Ok(true)
+    }
+
     #[cfg(all(feature = "ip-tunnel", any(unix, windows)))]
     pub(crate) fn stream_readable(
         &self,

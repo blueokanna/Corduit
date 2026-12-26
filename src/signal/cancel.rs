@@ -1,4 +1,4 @@
-//! Cancellation for the synchronous engine.
+//! Cancellation for synchronous operations.
 //!
 //! A [`CancellationToken`] is a cheap, cloneable handle that flips exactly
 //! once. Loops check [`CancellationToken::is_cancelled`] between bounded
@@ -29,7 +29,7 @@
 //! variable.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 /// A closure run once when the token is cancelled.
@@ -39,7 +39,31 @@ struct Inner {
     cancelled: AtomicBool,
     wake: Mutex<()>,
     cond: Condvar,
-    hooks: Mutex<Vec<Hook>>,
+    hooks: Mutex<Vec<(u64, Hook)>>,
+}
+
+/// Removes a pending hook when its operation ends. A callback already taken
+/// by `cancel` may still run, so it must refer to the operation weakly.
+#[must_use = "dropping the registration removes the cancellation hook"]
+pub(crate) struct CancelRegistration {
+    inner: Weak<Inner>,
+    id: u64,
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let removed = {
+            let mut hooks = inner.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            hooks
+                .binary_search_by_key(&self.id, |(id, _)| *id)
+                .ok()
+                .map(|index| hooks.remove(index))
+        };
+        drop(removed);
+    }
 }
 
 /// A single-use cancellation signal shared by clones.
@@ -84,11 +108,11 @@ impl CancellationToken {
             let _guard = self.inner.wake.lock().unwrap_or_else(|e| e.into_inner());
             self.inner.cond.notify_all();
         }
-        let hooks: Vec<Hook> = {
+        let hooks = {
             let mut guard = self.inner.hooks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        for hook in hooks {
+        for (_, hook) in hooks {
             hook();
         }
     }
@@ -108,18 +132,36 @@ impl CancellationToken {
     where
         F: FnOnce() + Send + 'static,
     {
+        let _ = self.register(hook);
+    }
+
+    /// A long-lived token can span many successive connection attempts.
+    /// Keep each callback only for the lifetime of its own operation.
+    pub(crate) fn on_cancel_scoped(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> Option<CancelRegistration> {
+        self.register(hook).map(|id| CancelRegistration {
+            inner: Arc::downgrade(&self.inner),
+            id,
+        })
+    }
+
+    fn register(&self, hook: impl FnOnce() + Send + 'static) -> Option<u64> {
         if self.is_cancelled() {
             hook();
-            return;
+            return None;
         }
         {
             let mut guard = self.inner.hooks.lock().unwrap_or_else(|e| e.into_inner());
             if !self.is_cancelled() {
-                guard.push(Box::new(hook));
-                return;
+                let id = guard.last().map_or(0, |(id, _)| id + 1);
+                guard.push((id, Box::new(hook)));
+                return Some(id);
             }
         }
         hook();
+        None
     }
 
     /// Whether cancellation has been signalled.
@@ -161,7 +203,7 @@ impl CancellationToken {
 
     /// The number of hooks still registered, for tests.
     #[cfg(test)]
-    fn pending_hooks(&self) -> usize {
+    pub(crate) fn pending_hooks(&self) -> usize {
         self.inner
             .hooks
             .lock()
@@ -233,7 +275,6 @@ mod tests {
                 done_tx.send(cancelled).unwrap();
             });
             ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            // Wake without changing the predicate, including during startup.
             for _ in 0..20 {
                 token.inner.cond.notify_all();
                 assert!(matches!(
@@ -253,6 +294,34 @@ mod tests {
         let b = a.clone();
         a.cancel();
         assert!(b.is_cancelled());
+    }
+
+    #[test]
+    fn scoped_callbacks_retire_in_any_order_without_accumulating() {
+        let token = CancellationToken::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let record = |n| {
+            let log = log.clone();
+            move || log.lock().unwrap().push(n)
+        };
+        let first = token.on_cancel_scoped(record(1));
+        token.on_cancel(record(2));
+        let third = token.on_cancel_scoped(record(3));
+        let fourth = token.on_cancel_scoped(record(4));
+        drop(third);
+        drop(first);
+        for _ in 0..10000 {
+            drop(token.on_cancel_scoped(|| panic!("expired callback")));
+        }
+        assert_eq!(token.pending_hooks(), 2);
+        let nested = token.on_cancel_scoped(record(5));
+        drop(token.on_cancel_scoped(move || drop(nested)));
+        assert_eq!(token.pending_hooks(), 2);
+        token.cancel();
+        drop(fourth);
+        assert!(token.on_cancel_scoped(record(6)).is_none());
+        assert_eq!(*log.lock().unwrap(), [2, 4, 6]);
+        assert_eq!(token.pending_hooks(), 0);
     }
 
     #[test]

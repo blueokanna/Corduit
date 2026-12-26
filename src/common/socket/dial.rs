@@ -24,6 +24,12 @@ pub trait HostResolver: Send + Sync {
     fn resolve_for(&self, _role: DnsRole, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         self.resolve(host, port)
     }
+
+    /// Explicit, local IP overrides for a destination carried through a proxy.
+    /// This lookup must never perform I/O or return cached network answers.
+    fn proxy_addresses(&self, _host: &str) -> Option<&[IpAddr]> {
+        None
+    }
 }
 
 /// One coherent snapshot, captured before a lookup can leave the calling thread.
@@ -126,8 +132,45 @@ impl DialContext {
         self.active_settings().map(drop)
     }
 
+    pub(crate) fn with_proxy_addresses<T>(
+        &self,
+        host: &str,
+        select: impl FnOnce(&[IpAddr]) -> T,
+    ) -> Option<T> {
+        let resolver = self.settings()?.resolver?;
+        resolver
+            .proxy_addresses(host)
+            .filter(|ips| !ips.is_empty())
+            .map(select)
+    }
+
     pub(crate) fn snapshot(&self) -> Self {
         Self(DialSource::Fixed(self.settings()), self.1)
+    }
+
+    /// Keep a caller's admission permit alive inside a blocking lookup. A timed
+    /// out caller must not free capacity while its resolver is still working.
+    pub(crate) fn with_lookup_guard(&self, guard: Arc<()>) -> io::Result<Self> {
+        struct Guarded {
+            resolver: Option<Arc<dyn HostResolver>>,
+            role: DnsRole,
+            _guard: Arc<()>,
+        }
+        impl HostResolver for Guarded {
+            fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+                match &self.resolver {
+                    Some(resolver) => resolver.resolve_for(self.role, host, port),
+                    None => super::resolve_system(host, port),
+                }
+            }
+        }
+        let settings = self.active_settings()?;
+        let resolver = Guarded {
+            resolver: settings.resolver,
+            role: self.1,
+            _guard: guard,
+        };
+        Ok(Self::new(Some(Arc::new(resolver)), settings.tcp_concurrent))
     }
 
     pub fn tcp_concurrent(&self) -> bool {

@@ -27,8 +27,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::common::cancel::CancellationToken;
+use crate::common::cancel::{CancelRegistration, CancellationToken};
 use crate::common::exec::BlockingWorkers;
+use crate::common::stream::StreamHandle;
 
 /// Budget for the single connect that releases a blocked `accept`.
 ///
@@ -52,10 +53,48 @@ struct Slots {
     max: usize,
     active: AtomicUsize,
     wake: (Mutex<()>, Condvar),
+    /// Connections currently withholding a response for a denied peer.
+    waiting: AtomicUsize,
 }
 
 /// A permit for one live connection; releases its slot on drop.
-pub(crate) struct Slot(Arc<Slots>);
+pub(crate) struct Slot(Arc<Slots>, CancellationToken);
+
+/// Independent of the socket lifetime. A multiplexed connection returns
+/// its permit as soon as the last silent stream closes.
+pub(crate) struct SilentPermit<'a>(&'a AtomicUsize);
+
+impl Drop for SilentPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Slot {
+    pub(crate) fn silent_permit(&self) -> Option<SilentPermit<'_>> {
+        if self.1.is_cancelled() {
+            return None;
+        }
+        self.0
+            .waiting
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 32).then_some(n + 1)
+            })
+            .ok()?;
+        Some(SilentPermit(&self.0.waiting))
+    }
+
+    /// Stop must interrupt the same Winsock handle that is reading or writing.
+    /// Removing the hook never keeps a completed connection open.
+    pub(crate) fn watch_socket(&self, socket: &Arc<TcpStream>) -> Option<CancelRegistration> {
+        let socket = Arc::downgrade(socket);
+        self.1.on_cancel_scoped(move || {
+            if let Some(socket) = socket.upgrade() {
+                let _ = socket.shutdown_shared(Shutdown::Both);
+            }
+        })
+    }
+}
 
 pub(crate) struct Accepted {
     pub stream: TcpStream,
@@ -86,6 +125,7 @@ impl Slots {
             max: max.max(1),
             active: AtomicUsize::new(0),
             wake: (Mutex::new(()), Condvar::new()),
+            waiting: AtomicUsize::new(0),
         })
     }
 
@@ -109,7 +149,7 @@ impl Slots {
             return None;
         }
         slots.active.fetch_add(1, Ordering::AcqRel);
-        Some(Slot(Arc::clone(slots)))
+        Some(Slot(Arc::clone(slots), cancel.clone()))
     }
 
     fn release(&self) {
@@ -323,6 +363,52 @@ fn wake_accept(target: &SocketAddr) {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn stopped_listener_interrupts_waiting_reads_and_refuses_late_registration() {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut listener = ConnectionListener::new(listener, addr, 1);
+        let (started, ready) = std::sync::mpsc::channel();
+        let (done, stopped) = std::sync::mpsc::channel();
+        listener
+            .start_owned("test-denied", move |accepted| {
+                let waiter = Arc::new(accepted.stream);
+                let _watch = accepted.slot.watch_socket(&waiter).unwrap();
+                waiter
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                started.send(()).unwrap();
+                let result = waiter.as_ref().read(&mut [0]);
+                assert!(matches!(result, Ok(0) | Err(_)));
+                assert!(accepted.slot.watch_socket(&waiter).is_none());
+                assert!(accepted.slot.silent_permit().is_none());
+                drop(accepted.slot);
+                done.send(()).unwrap();
+            })
+            .unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        listener.stop();
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(listener.active(), 0);
+    }
+
+    #[test]
+    fn waiting_budget_is_per_listener_and_independent_of_socket_lifetime() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let Accepted { stream, slot, .. } = Accepted::for_test(listener.accept().unwrap().0);
+        let socket = Arc::new(stream);
+        let mut active: Vec<_> = (0..32).map(|_| slot.silent_permit().unwrap()).collect();
+        assert!(slot.silent_permit().is_none());
+        let _watch = slot.watch_socket(&socket).unwrap();
+        let other = Slots::acquire(&Slots::new(1), &CancellationToken::new()).unwrap();
+        assert!(other.silent_permit().is_some());
+        active.pop();
+        assert!(slot.silent_permit().is_some());
+    }
 
     /// The whole point of the blocking design: an idle listener must cost
     /// nothing, and stopping it must still be immediate. This test would hang

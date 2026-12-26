@@ -29,7 +29,6 @@ struct CachedGroup {
 
 pub(in crate::engine) struct UdpEligibility {
     include_denials: bool,
-    // None covers IP literals and capability queries without a destination.
     domain_requires_ip: Option<bool>,
     depth: usize,
     groups: HashMap<*const GroupOutbound, CachedGroup>,
@@ -66,8 +65,7 @@ impl UdpEligibility {
         if let Some(cached) = self.groups.get(&key) {
             return cached.result.unwrap_or(self.include_denials);
         }
-        // Config validation rejects cycles. Mark the group before recursing
-        // to bound inspection even for a registry assembled by an embedder.
+
         self.groups.insert(
             key,
             CachedGroup {
@@ -152,14 +150,22 @@ impl GroupOutbound {
         result
     }
 
+    fn udp_domain(&self, target: &TargetAddr, delivery: Delivery) -> Option<bool> {
+        let TargetAddr::Domain(host, _) = target else {
+            return None;
+        };
+        self.dial
+            .with_proxy_addresses(host, |_| ())
+            .is_none()
+            .then_some(delivery == Delivery::IpReply)
+    }
+
     fn udp_member(
         &self,
         target: &TargetAddr,
         delivery: Delivery,
     ) -> Result<Arc<dyn OutboundProxy>> {
-        let mut walk = UdpEligibility::for_destination(
-            matches!(target, TargetAddr::Domain(..)).then_some(delivery == Delivery::IpReply),
-        );
+        let mut walk = UdpEligibility::for_destination(self.udp_domain(target, delivery));
         if self.strategy == GroupStrategy::Select {
             let proxy = self.resolved_for(Some(target))?;
             if !walk.accepts(&proxy) {
@@ -231,6 +237,30 @@ impl GroupOutbound {
         choose(proxies)
     }
 
+    /// A QUIC connection must keep the same UDP path for every packet.
+    /// Resolve each nested group once, including its UDP eligibility checks.
+    #[cfg(feature = "quic")]
+    pub(in crate::engine) fn udp_leaf(
+        &self,
+        target: &TargetAddr,
+    ) -> Result<Arc<dyn OutboundProxy>> {
+        if self.disable_udp || self.strategy == GroupStrategy::Relay {
+            return Err(Error::protocol("UDP disabled for this group"));
+        }
+        let _guard = DispatchGuard::enter(self)?;
+        let proxy = if let Some(smart) = &self.smart {
+            let route = Route::udp(target, self.udp_domain(target, Delivery::Submit));
+            let (index, proxy) = smart.choose(self, Some(route), Instant::now())?;
+            self.checked_udp_member(index, proxy)?
+        } else {
+            self.udp_member(target, Delivery::Submit)?
+        };
+        match proxy.as_group() {
+            Some(group) => group.udp_leaf(target),
+            None => Ok(proxy),
+        }
+    }
+
     pub(super) fn with_udp<T>(
         &self,
         target: &TargetAddr,
@@ -245,7 +275,7 @@ impl GroupOutbound {
         let Some(smart) = &self.smart else {
             return send(self.udp_member(target, delivery)?.as_ref());
         };
-        let route = Route::udp(target, delivery == Delivery::IpReply);
+        let route = Route::udp(target, self.udp_domain(target, delivery));
         let (index, proxy) = smart.choose(self, Some(route), Instant::now())?;
         let proxy = self.checked_udp_member(index, proxy)?;
         let outcome = send(proxy.as_ref());

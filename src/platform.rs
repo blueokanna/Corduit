@@ -33,7 +33,7 @@ where
     F: Fn(i32) -> bool + Send + Sync + 'static,
 {
     VPN.replace(Some(Box::new(callback)));
-    courierust::courierust_net::outbound::network_changed();
+    crate::signal::network_changed();
     info!("Socket protect callback registered");
 }
 
@@ -41,7 +41,7 @@ where
 #[cfg(any(target_os = "android", target_env = "ohos"))]
 pub fn clear_protect_callback() {
     VPN.replace(None);
-    courierust::courierust_net::outbound::network_changed();
+    crate::signal::network_changed();
     info!("Socket protect callback cleared");
 }
 
@@ -80,7 +80,7 @@ pub static ANDROID_VPN_FD: AtomicI32 = AtomicI32::new(-1);
 pub fn set_android_vpn_fd(fd: i32) {
     info!("Setting Android VPN fd to {}", fd);
     VPN.set_fd(fd);
-    courierust::courierust_net::outbound::network_changed();
+    crate::signal::network_changed();
 }
 
 /// Get the current Android VPN file descriptor
@@ -94,7 +94,7 @@ pub fn get_android_vpn_fd() -> i32 {
 pub fn clear_android_vpn_fd() {
     info!("Clearing Android VPN fd");
     if VPN.clear_fd() {
-        courierust::courierust_net::outbound::network_changed();
+        crate::signal::network_changed();
     }
 }
 
@@ -107,7 +107,7 @@ pub static IOS_VPN_FD: AtomicI32 = AtomicI32::new(-1);
 pub fn set_ios_vpn_fd(fd: i32) {
     info!("Setting iOS VPN fd to {}", fd);
     IOS_VPN_FD.store(fd, Ordering::SeqCst);
-    courierust::courierust_net::outbound::network_changed();
+    crate::signal::network_changed();
 }
 
 /// Get the current iOS VPN file descriptor
@@ -121,7 +121,7 @@ pub fn get_ios_vpn_fd() -> i32 {
 pub fn clear_ios_vpn_fd() {
     info!("Clearing iOS VPN fd");
     if IOS_VPN_FD.swap(-1, Ordering::SeqCst) >= 0 {
-        courierust::courierust_net::outbound::network_changed();
+        crate::signal::network_changed();
     }
 }
 
@@ -142,7 +142,7 @@ pub fn set_ohos_vpn_fd(fd: i32) {
         return;
     }
     VPN.set_fd(fd);
-    courierust::courierust_net::outbound::network_changed();
+    crate::signal::network_changed();
 }
 
 /// Get the current OHOS VPN file descriptor
@@ -156,7 +156,7 @@ pub fn get_ohos_vpn_fd() -> i32 {
 pub fn clear_ohos_vpn_fd() {
     info!("Clearing OHOS VPN fd");
     if VPN.clear_fd() {
-        courierust::courierust_net::outbound::network_changed();
+        crate::signal::network_changed();
     }
 }
 
@@ -169,7 +169,7 @@ pub static OHOS_PROCESS_PROTECTED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_env = "ohos")]
 pub fn set_ohos_process_protected(protected: bool) {
     if VPN.set_process_protected(protected) {
-        courierust::courierust_net::outbound::network_changed();
+        crate::signal::network_changed();
     }
 }
 

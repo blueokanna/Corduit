@@ -445,6 +445,24 @@ pub fn get_dns_config() -> std::result::Result<DnsConfigDto, String> {
     })
 }
 
+/// Publish the physical DNS snapshot in the same transition that retires
+/// in-flight dials. A malformed snapshot must also retire the old route.
+pub(crate) fn notify_network_change(
+    system_dns: Option<&nextjson::Value>,
+) -> std::result::Result<(), &'static str> {
+    use crate::dns::physical;
+    match system_dns.map(physical::parse).transpose() {
+        Ok(servers) => {
+            physical::change(servers);
+            Ok(())
+        }
+        Err(reason) => {
+            physical::change(Some(Vec::new()));
+            Err(reason)
+        }
+    }
+}
+
 /// Flush initialized engine resolver caches without starting a lookup.
 pub fn persist_dns_cache() -> std::result::Result<usize, String> {
     let engine = crate::dns::engine_resolver::resolver().ok_or("DNS resolver is not configured")?;
@@ -498,7 +516,7 @@ fn client_dns_settings(config: &Config) -> Result<crate::netstack::solidtcp::Cli
 
     let hosts: Vec<(String, Vec<IpAddr>)> = dns
         .active_hosts()
-        .map(|(name, address)| (name.to_owned(), vec![address]))
+        .map(|(name, addresses)| (name.to_owned(), addresses))
         .collect();
 
     let mut literals = Vec::with_capacity(dns.fake_ip_filter.len());
@@ -510,16 +528,19 @@ fn client_dns_settings(config: &Config) -> Result<crate::netstack::solidtcp::Cli
             literals.push(entry.as_str());
         }
     }
-    let settings = ClientDnsSettings::from_filter_entries(
+    let mut settings = ClientDnsSettings::from_filter_entries(
         mode,
         &dns.fake_ip_range,
         literals.into_iter(),
         &hosts,
     )
     .map_err(CorduitError::Config)?;
+    let aliases = crate::dns::Aliases::compile(&dns.aliases)
+        .map_err(|reason| CorduitError::Config(reason.into()))?;
+    settings.aliases.extend(aliases.sources().cloned());
     let tun = &config.general.tun;
     settings
-        .with_ipv6(config.general.ipv6)
+        .with_ipv6(config.general.ipv6 && dns.ipv6)
         .with_fake_ip_ttl(dns.fake_ip_ttl)
         .with_interception(&tun.dns_mode, &tun.dns_hijack)
         .map_err(CorduitError::Config)
@@ -539,14 +560,14 @@ fn client_dns_policy(
     Option<crate::tun_config::FakeIpMatcher>,
 )> {
     let config = engine.config();
-    let settings = client_dns_settings(config)?;
+    let mut settings = client_dns_settings(config)?;
+    let router = engine.proxy_manager().router();
+    let weak = std::sync::Arc::downgrade(&router);
+    settings.pre_match = Some(weak);
     let matcher = if settings.mode == crate::netstack::solidtcp::ClientDnsMode::FakeIp
         && !settings.interception.native()
     {
-        engine
-            .proxy_manager()
-            .router()
-            .fake_ip_matcher(&config.dns.fake_ip_filter)?
+        router.fake_ip_matcher(&config.dns.fake_ip_filter)?
     } else {
         None
     };
@@ -1220,6 +1241,7 @@ fn parse_ffi_profile(input: &str) -> Result<(Config, ProfileProviders)> {
 fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
     use crate::engine::config::*;
     let general = GeneralConfig {
+        sniffer: ffi_config.general.sniffer,
         tun: ffi_config.general.tun,
         socks_port: ffi_config.general.socks_port,
         mixed_port: ffi_config.general.mixed_port,
@@ -1250,6 +1272,7 @@ fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
     // flattened to the zero value.
     let mut dns = DnsConfig::default();
     dns.enable = ffi_config.dns.enable;
+    dns.ipv6 = ffi_config.dns.ipv6.unwrap_or(true);
     dns.listen = ffi_config.dns.listen;
     dns.nameservers = ffi_config.dns.nameservers;
     dns.fallback = ffi_config.dns.fallback;
@@ -1262,8 +1285,12 @@ fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
     dns.proxy_server_hosts = ffi_config.dns.proxy_server_hosts;
     dns.direct_nameserver = ffi_config.dns.direct_nameserver;
     dns.direct_nameserver_follow_policy = ffi_config.dns.direct_nameserver_follow_policy;
+    dns.use_local_host_item_for_proxy = ffi_config.dns.use_local_host_item_for_proxy;
+    dns.encrypted_dns_follow_outbound_mode = ffi_config.dns.encrypted_dns_follow_outbound_mode;
+    dns.concurrent_encrypted_dns = ffi_config.dns.concurrent_encrypted_dns;
     dns.fake_ip_filter = ffi_config.dns.fake_ip_filter;
     dns.hosts = ffi_config.dns.hosts;
+    dns.aliases = ffi_config.dns.aliases;
     if let Some(filter) = ffi_config.dns.fallback_filter {
         if let Some(geoip) = filter.geoip {
             dns.fallback_filter.geoip = geoip;
@@ -1323,8 +1350,9 @@ fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
         .outbounds
         .into_iter()
         .map(|outbound| -> Result<OutboundConfig> {
-            let opts = decode_options("outbound", &outbound.tag, &outbound.options)?;
-            let outbound_type = parse_outbound_type(&outbound.outbound_type, &outbound.tag)?;
+            let mut opts = decode_options("outbound", &outbound.tag, &outbound.options)?;
+            let outbound_type =
+                parse_outbound_type(&outbound.outbound_type, &outbound.tag, &mut opts)?;
 
             Ok(OutboundConfig {
                 outbound_type,
@@ -1345,6 +1373,10 @@ fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
             outbound: rule.outbound,
             process_name: rule.process_name,
             no_resolve: rule.no_resolve,
+            extended_matching: rule.extended_matching,
+            pre_matching: rule.pre_matching,
+            reject_tinygif: rule.reject_tinygif,
+            reject_drop: rule.reject_drop,
             rules: rule.rules,
         })
     };
@@ -1476,12 +1508,14 @@ fn validate_tun_reload(current: &Config, new: &Config) -> Result<()> {
         || credentials(current) != credentials(new)
         || current.general.tun != new.general.tun
         || current.general.ipv6 != new.general.ipv6
+        || current.dns.ipv6 != new.dns.ipv6
         || current.dns.enhanced_mode != new.dns.enhanced_mode
         || current.dns.fake_ip_range != new.dns.fake_ip_range
         || current.dns.fake_ip_filter != new.dns.fake_ip_filter
         || current.dns.fake_ip_ttl != new.dns.fake_ip_ttl
         || current.dns.use_hosts != new.dns.use_hosts
         || current.dns.hosts != new.dns.hosts
+        || current.dns.aliases != new.dns.aliases
     {
         return Err(CorduitError::Config(
             "Stop TUN before changing its device, routes, SOCKS5 endpoint, credentials or client DNS settings"
@@ -1555,18 +1589,19 @@ fn parse_inbound_type(value: &str, tag: &str) -> Result<crate::engine::InboundTy
     })
 }
 
-fn parse_outbound_type(value: &str, tag: &str) -> Result<crate::engine::OutboundType> {
+fn parse_outbound_type(
+    value: &str,
+    tag: &str,
+    options: &mut HashMap<String, nextjson::Value>,
+) -> Result<crate::engine::OutboundType> {
     use crate::engine::OutboundType;
 
     // Older control clients use a distinct spelling for the multi-hop group.
     if value.eq_ignore_ascii_case("relay-chain") {
         return Ok(OutboundType::Relay);
     }
-    OutboundType::parse(&value.to_ascii_lowercase()).ok_or_else(|| {
-        CorduitError::Config(format!(
-            "Unsupported outbound protocol '{value}' for '{tag}'; refusing unsafe direct fallback"
-        ))
-    })
+    crate::engine::OutboundConfig::decode_type(&value.to_ascii_lowercase(), options)
+        .map_err(|err| CorduitError::Config(format!("Invalid outbound '{tag}' ({value}): {err}")))
 }
 
 fn parse_rule_type(value: &str) -> Result<crate::engine::RuleType> {
@@ -3102,6 +3137,20 @@ mod config_conversion_tests {
             ]
         }"#;
         let (config, _) = parse_ffi_profile(raw).unwrap();
+        assert!(config.dns.ipv6);
+        let routed = raw.replace(r#""nameservers":[]"#, r#""nameservers":["https://192.0.2.53/dns-query","https://192.0.2.54/dns-query"],"concurrent-encrypted-dns":true,"encrypted_dns_follow_outbound_mode":true,"use-local-host-item-for-proxy":true"#);
+        let (routed, _) = parse_ffi_profile(&routed).unwrap();
+        assert!(routed.dns.use_local_host_item_for_proxy);
+        assert!(routed.dns.encrypted_dns_follow_outbound_mode);
+        assert!(routed.dns.concurrent_encrypted_dns);
+        let updated=raw.replace(r#""dns":{"enable":false"#,r#""dns":{"ipv6":false,"enable":false"#).replace(r#""general":{"#,r#""general":{"sniffer":{"strategy":"on","sniff":{"QUIC":{"ports":[443,"8000-8010"],"override-destination":true}}},"#);
+        let (next, _) = parse_ffi_profile(&updated).unwrap();
+        assert!(!next.dns.ipv6);
+        let policy = next.general.sniffer.unwrap().compile().unwrap();
+        assert_eq!(policy.select(443, None, false, false).quic, Some(true));
+        assert_eq!(policy.select(8000, None, false, false).quic, Some(true));
+        assert!(!policy.select(443, None, false, true).tcp());
+        assert!(parse_ffi_profile(&updated.replace("8000-8010", "65536")).is_err());
         let dto = DnsConfigDto::from_dns_config(&config.dns);
         assert_eq!(
             (
@@ -3158,22 +3207,32 @@ mod config_conversion_tests {
 
     #[test]
     fn supported_aliases_are_explicit() {
+        let mut options = HashMap::new();
         assert_eq!(
-            parse_outbound_type("socks", "proxy").unwrap(),
+            parse_outbound_type("socks", "proxy", &mut options).unwrap(),
             crate::engine::OutboundType::Socks5
         );
         assert_eq!(
-            parse_outbound_type("tuic", "proxy").unwrap(),
+            parse_outbound_type("tuic", "proxy", &mut options).unwrap(),
             crate::engine::OutboundType::Tuic
         );
         assert_eq!(
-            parse_outbound_type("hysteria2", "proxy").unwrap(),
+            parse_outbound_type("hysteria2", "proxy", &mut options).unwrap(),
             crate::engine::OutboundType::Hysteria2
         );
         assert_eq!(
-            parse_outbound_type("hy2", "proxy").unwrap(),
+            parse_outbound_type("hy2", "proxy", &mut options).unwrap(),
             crate::engine::OutboundType::Hysteria2
         );
+        assert!(options.is_empty());
+        assert_eq!(
+            parse_outbound_type("Naive+QUIC", "proxy", &mut options).unwrap(),
+            crate::engine::OutboundType::Naive
+        );
+        assert_eq!(options["quic"].as_bool(), Some(true));
+        options.insert("quic".into(), false.into());
+        assert!(parse_outbound_type("naive+quic", "proxy", &mut options).is_err());
+        assert_eq!(options["quic"].as_bool(), Some(false));
     }
 
     #[test]
@@ -3186,8 +3245,8 @@ mod config_conversion_tests {
 
     #[test]
     fn unsupported_protocols_fail_closed() {
-        for protocol in ["hysteria3", "naive+quic", "typo"] {
-            let error = parse_outbound_type(protocol, "proxy").unwrap_err();
+        for protocol in ["hysteria3", "naive+udp", "typo"] {
+            let error = parse_outbound_type(protocol, "proxy", &mut HashMap::new()).unwrap_err();
             assert!(matches!(error, CorduitError::Config(_)));
             assert!(error.to_string().contains(protocol));
         }
@@ -3259,7 +3318,11 @@ mod config_conversion_tests {
         .unwrap();
         let mut changed = profile.clone();
         changed.general.tcp_concurrent = !profile.general.tcp_concurrent;
+        changed.general.sniffer = Some(Default::default());
         validate_tun_reload(&profile, &changed).unwrap();
+        changed.dns.ipv6 = !profile.dns.ipv6;
+        assert!(validate_tun_reload(&profile, &changed).is_err());
+        changed.dns.ipv6 = profile.dns.ipv6;
         changed.general.tun.mtu = Some(1500);
         assert!(validate_tun_reload(&profile, &changed).is_err());
         changed.general.tun = profile.general.tun.clone();

@@ -73,7 +73,6 @@ fn literal_cidr_forwards_large_response_without_waiting_for_origin_eof() {
     assert!(body.iter().all(|byte| *byte == 0x5a));
     received.send(()).unwrap();
     server.join().unwrap();
-    // Reuse the inbound connection. The second literal must hit REJECT.
     client
         .get_mut()
         .write_all(
@@ -193,6 +192,11 @@ fn http_and_mixed_route_get_and_connect_by_listener_and_socket_peer() {
             "GET http://example.org:0/a HTTP/1.1",
             "GET https://example.org:8443/a HTTP/1.1",
             "CONNECT example.org:443 HTTP/1.1\r\nhost: bad.test",
+            "CONNECT bad.test:443 HTTP/1.1",
+            "CONNECT example.org:80 HTTP/1.1",
+            "CONNECT example.org:443 HTTP/1.1\r\nContent-Length: 0",
+            "CONNECT example.org:443 HTTP/1.1\r\nContent-Length: 5",
+            "CONNECT example.org:443 HTTP/1.1\r\nTransfer-Encoding: chunked",
             "GET / HTTP/1.1\r\nUser-Agent: one\r\nuser-agent: two",
         ] {
             let mut stream = client(bind_client().0);

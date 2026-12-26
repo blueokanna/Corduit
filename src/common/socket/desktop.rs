@@ -98,7 +98,7 @@ pub(crate) fn install_egress(
     }
     capture(interfaces.each_ref().map(Option::is_some));
     *EGRESS.write() = Some(interfaces);
-    courierust::courierust_net::outbound::network_changed();
+    super::transport::network_changed();
     Ok(())
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn clear_egress(release: impl FnOnce()) {
     let _transition = TRANSITION.lock();
     release();
     *EGRESS.write() = None;
-    courierust::courierust_net::outbound::network_changed();
+    super::transport::network_changed();
 }
 
 pub(super) fn apply_outbound_interface(socket: &Socket, destination: IpAddr) -> io::Result<()> {

@@ -2,7 +2,7 @@
 use super::{OutboundProxy, TargetAddr, TcpDialer, UdpReplySink, tcp, uot};
 use crate::common::CancellationToken;
 use crate::common::http_probe::HttpProbe;
-use crate::common::stream::handshake::{Handshake, cancel_handshake, left};
+use crate::common::stream::handshake::{Handshake, SocketGuard, cancel_handshake, left};
 use crate::common::stream::{BoxStream, SyncStream};
 use crate::engine::config::OutboundConfig;
 use crate::engine::error::{Error, Result};
@@ -111,7 +111,7 @@ impl GostRelayOutbound {
         &self,
         end: Instant,
         cancel: Option<&CancellationToken>,
-    ) -> Result<(BoxStream, Option<Arc<std::net::TcpStream>>)> {
+    ) -> Result<(BoxStream, Option<SocketGuard<std::net::TcpStream>>)> {
         if let Some(token) = cancel {
             tcp::check_cancelled(token)?;
         }

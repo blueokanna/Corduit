@@ -24,27 +24,42 @@ const MAX_PENDING_PER_FLOW: usize = 8;
 const RECHECK: Duration = Duration::from_secs(1);
 const WORKER_IDLE: Duration = Duration::from_secs(3);
 
+fn missing_lease(stack: &SolidStack, key: NatKey) -> Result<()> {
+    stack.stats.record_dropped();
+    if let Some(suppressed) = stack.fake_ip_miss_log.admit() {
+        tracing::warn!(address=%key.dst,suppressed,"Dropping UDP without a matching fake-IP lease or live association");
+    }
+    Ok(())
+}
+
 struct Pending {
     deadline: Instant,
     dscp: u8,
-    domain: Option<String>,
-    frames: Vec<(Frame, usize)>,
+    domain: Option<Arc<str>>,
+    frames: Vec<OutboundFrame>,
+}
+
+struct OutboundFrame {
+    frame: Frame,
+    payload_len: usize,
+    original_len: usize,
 }
 
 struct Active {
+    domain: Option<Arc<str>>,
     transport: UdpAssociation,
     session: Arc<RwLock<UdpSession>>,
 }
 
 impl Active {
-    fn send(&self, frame: &[u8], len: usize, shared: &Shared) -> Result<bool> {
+    fn send(&self, packet: OutboundFrame, shared: &Shared) -> Result<bool> {
         let mut session = self.session.write();
         if !session.is_active() || session.is_timed_out(shared.idle) {
             return Ok(false);
         }
-        self.transport.send(frame)?;
-        session.record_sent(len);
-        shared.sessions.count_sent(len);
+        self.transport.send(packet.frame, packet.original_len)?;
+        session.record_sent(packet.payload_len);
+        shared.sessions.count_sent(packet.payload_len);
         Ok(true)
     }
 
@@ -76,6 +91,7 @@ impl Relays {
         domain: Option<Arc<str>>,
         payload: &[u8],
         dscp: u8,
+        headers: &[u8],
     ) -> Result<()> {
         let mut state = self.worker.lock();
         if !stack.is_running() {
@@ -84,6 +100,14 @@ impl Relays {
         // Admission and retirement commit under the same lock. A worker that
         // has decided to exit cannot accept a final packet into a dead queue.
         let current = state.as_ref().and_then(|worker| worker.shared.upgrade());
+        let fake =
+            matches!(key.dst.ip(),std::net::IpAddr::V4(ip) if stack.fake_ip_pool.is_fake_ip(ip));
+        // A lease can expire during a live UDP exchange. Only the original
+        // tuple may continue, and only on its existing transport. Never let
+        // recycling an address change the destination of an open association.
+        if fake && domain.is_none() && current.is_none() {
+            return missing_lease(stack, key);
+        }
         let fresh;
         let (shared, mut table) = 'admit: {
             if let Some(live) = &current {
@@ -104,17 +128,30 @@ impl Relays {
             (&fresh, fresh.table.lock())
         };
         let worker = state.as_mut().unwrap();
-        let frame = || UdpAssociation::frame(key.dst, domain.as_deref(), payload);
-        let mut encoded = None;
+        let frame = |name: Option<&str>| OutboundFrame {
+            frame: UdpAssociation::frame(key.dst, name, payload, headers),
+            payload_len: payload.len(),
+            original_len: headers.len(),
+        };
         if let Some(flow) = table.flows.get(&key) {
-            let packet = frame();
-            if flow.send(&packet, payload.len(), shared)? {
+            if fake && domain.is_some() && flow.domain != domain && !flow.expired(shared.idle) {
+                return missing_lease(stack, key);
+            }
+            let name = if fake {
+                flow.domain.as_deref()
+            } else {
+                domain.as_deref()
+            };
+            if flow.send(frame(name), shared)? {
                 return Ok(());
             }
-            encoded = Some(packet);
             shared.sessions.remove_if_current(key, &flow.session);
             table.flows.remove(&key);
             shared.notify();
+        }
+        if fake && (domain.is_none() || table.opening.get(&key).is_some_and(|p| p.domain != domain))
+        {
+            return missing_lease(stack, key);
         }
         match table.opening.get(&key) {
             Some(pending) if pending.frames.len() >= MAX_PENDING_PER_FLOW => {
@@ -130,15 +167,15 @@ impl Relays {
             }
             _ => {}
         }
-        let frame = encoded.unwrap_or_else(frame);
-        let bytes = frame.capacity();
+        let frame = frame(domain.as_deref());
+        let bytes = frame.frame.capacity();
         if bytes > MAX_PENDING_BYTES - table.pending_bytes {
             return Err(SolidTcpError::UdpError(
                 "UDP handshake byte limit reached".into(),
             ));
         }
         if let Some(pending) = table.opening.get_mut(&key) {
-            pending.frames.push((frame, payload.len()));
+            pending.frames.push(frame);
         } else {
             if table.dialers < MAX_DIALERS && table.dialers <= table.opening.len() {
                 worker.dialers.retain(|task| !task.is_finished());
@@ -155,8 +192,8 @@ impl Relays {
                 Pending {
                     deadline: Instant::now() + super::PROXY_HANDSHAKE_TIMEOUT,
                     dscp,
-                    domain: domain.map(|name| name.to_string()),
-                    frames: vec![(frame, payload.len())],
+                    domain,
+                    frames: vec![frame],
                 },
             );
             table.queue.push_back(key);
@@ -311,13 +348,22 @@ impl Shared {
             table.pending_bytes -= pending
                 .frames
                 .iter()
-                .map(|(frame, _)| frame.capacity())
+                .map(|packet| packet.frame.capacity())
                 .sum::<usize>();
             let result = result.and_then(|transport| {
-                let session =
-                    self.sessions
-                        .get_or_create_session(key.src, key.dst, pending.domain)?;
-                Ok(Active { transport, session })
+                let session = self.sessions.get_or_create_session(
+                    key.src,
+                    key.dst,
+                    pending.domain.as_deref().map(str::to_owned),
+                )?;
+                if let Some(feedback) = &transport.feedback {
+                    let _ = feedback.session.set(Arc::downgrade(&session));
+                }
+                Ok(Active {
+                    transport,
+                    session,
+                    domain: pending.domain,
+                })
             });
             let flow = match result {
                 Ok(flow) => flow,
@@ -331,8 +377,8 @@ impl Shared {
             };
             // Drain the bounded prefix before publishing the flow to newer senders.
             let mut sent = false;
-            for (frame, len) in pending.frames {
-                if matches!(flow.send(&frame, len, self), Ok(true)) {
+            for frame in pending.frames {
+                if matches!(flow.send(frame, self), Ok(true)) {
                     sent = true;
                 } else {
                     self.proxy.stats.record_dropped();

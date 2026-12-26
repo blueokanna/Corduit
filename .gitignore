@@ -1,6 +1,8 @@
 # Rust build artifacts
 /target
 /scripts/profile-policy/target
+/scripts/traffic-panel/target
+/scripts/response-filter/target
 /fuzz/target
 /fuzz/artifacts
 /fuzz/corpus

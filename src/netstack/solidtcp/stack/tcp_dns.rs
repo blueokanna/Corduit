@@ -132,12 +132,18 @@ fn serve(proxy: &StackProxy, handler: &DnsHandler, flow: &RwLock<TcpConnection>)
             }
             drop(conn);
             proxy.stats.record_dns_query();
-            let DnsVerdict::Answer {
-                bytes,
-                faked_domain,
-            } = handler.handle_query_for(&query, Transport::Tcp)?
-            else {
-                return Err(SolidTcpError::DnsError("unsupported TCP DNS query".into()));
+            let (bytes, faked_domain) = match handler.handle_query_for(&query, Transport::Tcp)? {
+                DnsVerdict::Answer {
+                    bytes,
+                    faked_domain,
+                } => (bytes, faked_domain),
+                DnsVerdict::Drop => {
+                    proxy.stats.record_dropped();
+                    continue;
+                }
+                DnsVerdict::Forward => {
+                    return Err(SolidTcpError::DnsError("unsupported TCP DNS query".into()));
+                }
             };
             let len = u16::try_from(bytes.len())
                 .map_err(|_| SolidTcpError::DnsError("TCP DNS answer too large".into()))?;

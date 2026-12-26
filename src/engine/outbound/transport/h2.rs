@@ -5,7 +5,7 @@ use crate::common::stream::{BoxStream, SyncStream};
 use crate::crypto::uuid::Uuid;
 #[cfg(test)]
 use crate::engine::config::transport::{Grpc, HttpOptions};
-use crate::engine::config::transport::{H2Config, Xhttp, XhttpMode as Mode};
+use crate::engine::config::transport::{H2Config, HttpTunnel, Xhttp, XhttpMode as Mode};
 use courierust::courierust_bytes::Bytes;
 use courierust::courierust_error::ErrorKind;
 use courierust::courierust_h2::connection::{Config, Connection, Event};
@@ -37,6 +37,34 @@ fn session_id() -> io::Result<String> {
     id[6] = (id[6] & 0x0f) | 0x40;
     id[8] = (id[8] & 0x3f) | 0x80;
     Ok(Uuid::from_bytes(id).hyphenated().to_string())
+}
+
+impl HttpTunnel {
+    fn headers(&self) -> io::Result<HeaderList> {
+        let host = match self.hosts.as_slice() {
+            [host] => host,
+            hosts => &hosts[getrandom::u32().map_err(io::Error::other)? as usize % hosts.len()],
+        };
+        let mut fields = Vec::with_capacity(self.headers.len() + 4);
+        for (name, value) in [
+            (":method", self.method.as_str()),
+            (":scheme", "https"),
+            (":authority", host.as_str()),
+            (":path", self.path.as_str()),
+        ] {
+            fields.push(HeaderField::new(
+                HeaderName::from_lowercase(name),
+                HeaderValue::from_bytes(value.as_bytes())?,
+            ));
+        }
+        for (name, value) in &self.headers {
+            fields.push(HeaderField::new_never_indexed(
+                HeaderName::from_bytes(name.as_bytes())?,
+                HeaderValue::from_bytes(value.as_bytes())?,
+            ));
+        }
+        Ok(fields)
+    }
 }
 
 impl Xhttp {
@@ -92,7 +120,13 @@ impl Xhttp {
 }
 
 #[derive(Clone)]
-struct Io(Arc<Mutex<BoxStream>>);
+pub(in crate::engine::outbound) struct Io(Arc<Mutex<BoxStream>>);
+
+impl Io {
+    pub(in crate::engine::outbound) fn new(stream: BoxStream) -> Self {
+        Self(Arc::new(Mutex::new(stream)))
+    }
+}
 
 impl courierust_io::Read for Io {
     fn read(&mut self, buf: &mut [u8]) -> courierust::Result<usize> {
@@ -116,7 +150,7 @@ impl H2Config {
     fn mode(&self) -> Mode {
         match self {
             Self::Xhttp(x) => x.mode,
-            Self::Grpc(_) => Mode::One,
+            Self::Grpc(_) | Self::Http(_) => Mode::One,
         }
     }
 }
@@ -135,6 +169,7 @@ struct Session {
     up: Option<u32>,
     down_ok: bool,
     up_ok: bool,
+    post_complete: bool,
     eof: bool,
     finished: bool,
     failed: bool,
@@ -150,12 +185,13 @@ impl H2Stream {
         stream: BoxStream,
         config: Arc<H2Config>,
         budget: Duration,
+        require_preface: bool,
     ) -> io::Result<Self> {
         let budget = budget.min(IO_BUDGET);
         let deadline = Instant::now() + budget;
         stream.set_read_timeout(Some(crate::common::stream::RELAY_READ_POLL.min(budget)))?;
         stream.set_write_timeout(Some(budget))?;
-        let io = Io(Arc::new(Mutex::new(stream)));
+        let io = Io::new(stream);
         let mut h2 = Connection::new(
             io.clone(),
             io.clone(),
@@ -179,6 +215,7 @@ impl H2Stream {
         let (headers, decoder) = match config.as_ref() {
             H2Config::Xhttp(x) => (x.headers(&session, one.then_some(0), 0)?, None),
             H2Config::Grpc(g) => (g.headers()?, Some(grpc::Decoder::default())),
+            H2Config::Http(http) => (http.headers()?, None),
         };
         h2.send_headers(down, &headers, !one)?;
         h2.flush()?;
@@ -190,6 +227,7 @@ impl H2Stream {
             up: one.then_some(down),
             down_ok: false,
             up_ok: false,
+            post_complete: false,
             eof: false,
             finished: false,
             failed: false,
@@ -199,11 +237,11 @@ impl H2Stream {
             first: Bytes::new(),
             overflow: VecDeque::new(),
         };
-        if !one {
+        if !one || require_preface {
             while !state.h2.peer_settings_received() {
                 state.wait(deadline)?;
             }
-            if state.h2.peer_settings().max_concurrent_streams < 2 {
+            if !one && state.h2.peer_settings().max_concurrent_streams < 2 {
                 return Err(invalid("XHTTP split transport requires two HTTP/2 streams"));
             }
         }
@@ -242,10 +280,18 @@ impl Session {
             }
             self.eof = true;
         } else if self.up == Some(id) {
-            if !self.up_ok || (self.config.mode() == Mode::Split && !self.finished) {
+            if !self.up_ok || (self.config.mode() == Mode::Split && !self.finished && !self.down_ok)
+            {
                 return Err(invalid("XHTTP upload ended prematurely"));
             }
-            self.up = None;
+            if self.config.mode() == Mode::Split {
+                // The peer can finish its POST response before the final GET
+                // bytes arrive. Stop new uploads but drain that independent GET.
+                self.post_complete = true;
+                self.finished = true;
+            } else {
+                self.up = None;
+            }
         }
         Ok(())
     }
@@ -281,7 +327,7 @@ impl Session {
                     } else if headers.iter().any(|h| {
                         h.name.as_str() == "content-encoding" && h.value.as_bytes() != b"identity"
                     }) {
-                        return Err(invalid("Unexpected XHTTP content encoding"));
+                        return Err(invalid("Unexpected HTTP/2 tunnel content encoding"));
                     }
                     if stream_id == self.down {
                         self.down_ok = true;
@@ -332,8 +378,19 @@ impl Session {
                     }
                     self.end(stream_id)?;
                 }
+                // RFC 9113 §8.1 allows a server to stop an unfinished request
+                // after a complete response. Preserve any unread response DATA.
+                Event::Rst {
+                    stream_id,
+                    error_code: ErrorCode::NoError,
+                } if self.up == Some(stream_id)
+                    && ((stream_id == self.down && self.eof) || self.post_complete) =>
+                {
+                    self.finished = true;
+                    self.up = None;
+                }
                 Event::Rst { error_code, .. } | Event::StreamError { error_code, .. } => {
-                    return Err(invalid(format!("XHTTP stream reset ({error_code:?})")));
+                    return Err(invalid(format!("HTTP/2 stream reset ({error_code:?})")));
                 }
                 Event::GoAway {
                     last_stream_id,
@@ -399,7 +456,7 @@ impl Session {
         let id = self.up.ok_or(io::ErrorKind::BrokenPipe)?;
         let bytes = match self.config.as_ref() {
             H2Config::Grpc(_) => grpc::encode(&buf[..n])?,
-            H2Config::Xhttp(_) => Bytes::from(&buf[..n]),
+            H2Config::Xhttp(_) | H2Config::Http(_) => Bytes::from(&buf[..n]),
         };
         loop {
             match self.h2.send_data(id, bytes.clone(), packet) {
@@ -491,7 +548,7 @@ impl Write for H2Stream {
         }
         let session = self.state.get_mut();
         let result = session.send(buf);
-        if result.is_err() {
+        if result.is_err() && !session.finished {
             // The peer may already have received a partial POST or gRPC message.
             session.failed = true;
         }

@@ -36,6 +36,7 @@ use crate::protocol::vless::VlessAddressType;
 
 pub struct VlessOutbound {
     tag: String,
+    tls_enabled: bool,
     transport: Transport,
     server: String,
     port: u16,
@@ -56,6 +57,7 @@ pub struct VlessOutbound {
 impl VlessOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
         let VlessOptions {
+            tls_enabled,
             server,
             port,
             transport,
@@ -70,6 +72,7 @@ impl VlessOutbound {
         } = VlessOptions::parse(&config)?;
         Ok(Self {
             tag: config.tag,
+            tls_enabled,
             transport,
             server,
             port,
@@ -89,7 +92,7 @@ impl VlessOutbound {
         if self.flow.is_vision() {
             return vision::connect(self, timeout);
         }
-        let tls = Some(transport::TlsOptions {
+        let tls = self.tls_enabled.then_some(transport::TlsOptions {
             sni: &self.sni,
             alpn: &self.alpn,
             skip_cert_verify: self.skip_cert_verify,
@@ -299,11 +302,24 @@ mod tests {
             r#""network":"ws","grpc-opts":{}"#,
             r#""transport":{"type":"ws","path":"/bad path"}"#,
             r#""xhttp-opts":{"path":"/"}"#,
-            r#""tls":false"#,
+            r#""tls":false,"sni":"example.com""#,
+            r#""tls":false,"security":"tls""#,
+            r#""tls":false,"network":"h2""#,
+            r#""network":"h2","h2-opts":{"host":[]}"#,
+            r#""network":"h2","h2-opts":{"host":["ok.test","bad/path"]}"#,
+            r#""network":"h2","h2-opts":{"method":"CONNECT"}"#,
+            r#""network":"tcp","h2-opts":{}"#,
             r#""flow":"unknown""#,
         ] {
             assert!(node(invalid).is_err(), "accepted {invalid}");
         }
+        assert!(!node(r#""tls":false"#).unwrap().tls_enabled);
+        assert_eq!(
+            node(r#""network":"h2","h2-opts":{"host":["one.test","two.test"],"path":"/data"}"#)
+                .unwrap()
+                .alpn,
+            ["h2"]
+        );
         let ws = node(r#""transport":{"type":"ws","path":"/ws","headers":{"Host":"example.org"}}"#)
             .unwrap();
         assert_eq!(ws.alpn, ["http/1.1"]);

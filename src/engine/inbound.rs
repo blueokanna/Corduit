@@ -16,16 +16,29 @@ mod http;
 #[cfg(feature = "tls-mitm")]
 mod mitm;
 #[cfg(feature = "tls-mitm")]
-pub use mitm::MitmScripts;
+pub use mitm::{HttpModule, HttpModuleReport, MitmScripts};
 mod mixed;
 mod protocol;
 mod session;
 mod socks5;
+#[cfg(test)]
+pub(crate) use socks5::serve_connection as serve_test_socks;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) mod transparent;
 
 pub(crate) use crate::flow::sniff;
 pub use auth::InboundAuth;
+
+/// Access rules are fixed at listener creation. Module revisions are shared
+/// with the manager, so a reload must also recheck the new listener scope.
+#[derive(Default)]
+pub(crate) struct ProxyAccess {
+    auth: InboundAuth,
+    #[cfg(feature = "tls-mitm")]
+    cleartext: Option<mitm::Cleartext>,
+    #[cfg(feature = "tls-mitm")]
+    tun_inspection: Option<mitm::TunInspection>,
+}
 
 use http::HttpInbound;
 use mixed::MixedInbound;
@@ -250,7 +263,7 @@ impl InboundManager {
         })
     }
 
-    /// Local, instance-specific HTTPS policies. Bindings survive listener reloads.
+    /// Local, instance-specific HTTP policies. Bindings survive listener reloads.
     #[cfg(feature = "tls-mitm")]
     pub fn mitm_scripts(&self) -> &MitmScripts {
         &self.mitm_scripts
@@ -266,27 +279,59 @@ impl InboundManager {
         let mut listeners = Vec::new();
         let ready = Arc::new(RwLock::new(false));
         let auth = Arc::new(InboundAuth::new(config.general.authentication.as_deref()));
+        #[cfg(feature = "tls-mitm")]
+        let authorities: std::collections::HashMap<_, _> = config
+            .inbounds
+            .iter()
+            .filter(|listener| listener.inbound_type == InboundType::Mitm)
+            .map(|listener| (listener.tag.as_str(), mitm::TunInspection::default()))
+            .collect();
         for inbound_config in &config.inbounds {
+            let access = || {
+                Arc::new(ProxyAccess {
+                    auth: auth.as_ref().clone(),
+                    #[cfg(feature = "tls-mitm")]
+                    cleartext: crate::engine::config::inspection::inspection_hosts(
+                        inbound_config,
+                        config.general.authentication.as_deref(),
+                    )
+                    .ok()
+                    .map(|allowed| {
+                        mitm::Cleartext::new(
+                            inbound_config.tag.clone(),
+                            allowed,
+                            mitm_scripts.clone(),
+                        )
+                    }),
+                    #[cfg(feature = "tls-mitm")]
+                    tun_inspection: inbound_config
+                        .options
+                        .get("tun-mitm")
+                        .and_then(nextjson::Value::as_str)
+                        .and_then(|tag| authorities.get(tag))
+                        .cloned(),
+                })
+            };
             let listener: Box<dyn InboundListener> = match inbound_config.inbound_type {
                 InboundType::Http => Box::new(HttpInbound::new(
                     inbound_config.clone(),
                     Arc::clone(router),
                     Arc::clone(outbound_manager),
-                    Arc::clone(&auth),
+                    access(),
                     Arc::clone(&ready),
                 )),
                 InboundType::Socks5 => Box::new(Socks5Inbound::new(
                     inbound_config.clone(),
                     Arc::clone(router),
                     Arc::clone(outbound_manager),
-                    Arc::clone(&auth),
+                    access(),
                     Arc::clone(&ready),
                 )),
                 InboundType::Mixed => Box::new(MixedInbound::new(
                     inbound_config.clone(),
                     Arc::clone(router),
                     Arc::clone(outbound_manager),
-                    Arc::clone(&auth),
+                    access(),
                     Arc::clone(&ready),
                 )),
                 InboundType::Trojan
@@ -357,6 +402,7 @@ impl InboundManager {
                             Arc::clone(&auth),
                             Arc::clone(&ready),
                             Arc::clone(mitm_scripts),
+                            authorities[inbound_config.tag.as_str()].clone(),
                         ))
                     }
                     #[cfg(not(feature = "tls-mitm"))]

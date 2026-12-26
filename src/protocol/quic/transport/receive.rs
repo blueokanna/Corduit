@@ -136,14 +136,15 @@ impl ReceiveQueue {
         self.ready.push_back(bytes);
     }
 
-    pub(super) fn read(&mut self, dst: &mut [u8]) -> usize {
+    pub(super) fn read(&mut self, mut dst: impl bytes::BufMut, limit: usize) -> usize {
+        let limit = limit.min(dst.remaining_mut());
         let mut n = 0;
-        while n < dst.len()
+        while n < limit
             && let Some(chunk) = self.ready.front_mut()
         {
             let bytes = &chunk[self.head..];
-            let take = bytes.len().min(dst.len() - n);
-            dst[n..n + take].copy_from_slice(&bytes[..take]);
+            let take = bytes.len().min(limit - n);
+            dst.put_slice(&bytes[..take]);
             n += take;
             self.head += take;
             if self.head == chunk.len() {
@@ -181,10 +182,10 @@ mod tests {
             assert!(queue.insert(0, start, data));
             assert_eq!(queue.ready.back().unwrap().as_ptr(), pointer);
         }
-        assert_eq!(queue.read(&mut []), 0);
+        assert_eq!(queue.read(&mut [0u8; 0][..], usize::MAX), 0);
         for part in expected.chunks(2047) {
             let mut out = [0; 2047];
-            assert_eq!(queue.read(&mut out), part.len());
+            assert_eq!(queue.read(&mut out[..], usize::MAX), part.len());
             assert_eq!(&out[..part.len()], part);
         }
         assert!(queue.is_empty());
@@ -199,14 +200,16 @@ mod tests {
         }
         assert_eq!(queue.ready.len(), 8192 / SMALL);
         let mut out = [0; 8192];
-        assert_eq!(queue.read(&mut out), out.len());
+        assert_eq!(queue.read(&mut out[..], usize::MAX), out.len());
         assert!(out.iter().enumerate().all(|(i, &b)| b == i as u8));
         assert!(queue.insert(8192, 0, vec![9; 8193]));
         assert_eq!(queue.ready[0].capacity(), 1);
         assert!(queue.insert(8192, 8193, vec![2; 1 << 18]));
-        assert_eq!(queue.read(&mut vec![0; 1 << 18]), 1 << 18);
+        let mut prefix = Vec::<u8>::new();
+        assert_eq!(queue.read(&mut prefix, 1 << 18), 1 << 18);
+        assert_eq!(prefix.len(), 1 << 18);
         assert_eq!(queue.ready[0].capacity(), 1);
-        assert_eq!(queue.read(&mut out), 1);
+        assert_eq!(queue.read(&mut out[..], usize::MAX), 1);
         assert_eq!(out[0], 2);
     }
 
@@ -226,7 +229,7 @@ mod tests {
         }
         assert!(queue.gaps.0.is_empty());
         let mut out = vec![0; bytes.len()];
-        assert_eq!(queue.read(&mut out), out.len());
+        assert_eq!(queue.read(&mut out[..], usize::MAX), out.len());
         assert_eq!(out, bytes);
     }
 
@@ -240,9 +243,9 @@ mod tests {
         assert_eq!(queue.gaps.0.len(), 1);
         assert!(queue.insert(0, 0, bytes[..121].to_vec()));
         let mut out = vec![0; bytes.len()];
-        assert_eq!(queue.read(&mut out[..113]), 113);
+        assert_eq!(queue.read(&mut out[..], 113), 113);
         assert!(queue.insert(113, 0, bytes[..112].to_vec()));
-        assert_eq!(queue.read(&mut out[113..]), bytes.len() - 113);
+        assert_eq!(queue.read(&mut out[113..], usize::MAX), bytes.len() - 113);
         assert_eq!(out, bytes);
         assert!(queue.is_empty());
     }

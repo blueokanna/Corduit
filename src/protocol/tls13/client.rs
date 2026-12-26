@@ -52,6 +52,11 @@ use std::sync::Arc;
 
 /// How the server is authenticated.
 pub trait ServerAuth: Send {
+    /// Additional signature scheme required for the authenticated peer.
+    fn required_signature_scheme(&self) -> Option<u16> {
+        None
+    }
+
     /// Check the server certificate before `CertificateVerify` is validated.
     ///
     /// `leaf_der` is the leaf certificate as sent, `leaf` its parsed form,
@@ -230,7 +235,11 @@ pub fn connect<R: Read, W: Write>(
         session_id: [0u8; 32],
         key_share: &public,
     };
-    let hello = fingerprint::build_client_hello(&spec)?;
+    let required_scheme = config
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.required_signature_scheme());
+    let (hello, offered_schemes) = fingerprint::build_with_auth(&spec, required_scheme)?;
     let session_id_offset = hello.session_id_offset;
     let mut client_hello = hello.raw;
     if let Some(mut hook) = config.hello_hook {
@@ -256,14 +265,6 @@ pub fn connect<R: Read, W: Write>(
     } else {
         config.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
     };
-    let mut offered_schemes = config.fingerprint.signature_algorithms();
-    if offered_schemes.is_empty() {
-        offered_schemes = vec![
-            codec::SIG_RSA_PSS_SHA256,
-            codec::SIG_ECDSA_SECP256R1_SHA256,
-            codec::SIG_ED25519,
-        ];
-    }
 
     let mut reader = reader;
     let mut writer = writer;
@@ -404,9 +405,14 @@ pub fn connect<R: Read, W: Write>(
                     }
                     let scheme = u16::from_be_bytes([body[0], body[1]]);
                     let sig_len = u16::from_be_bytes([body[2], body[3]]) as usize;
-                    if body.len() < 4 + sig_len {
+                    if body.len() != 4 + sig_len {
                         return Err(Tls13Error::Protocol(
-                            "truncated CertificateVerify signature".into(),
+                            "invalid CertificateVerify signature length".into(),
+                        ));
+                    }
+                    if required_scheme.is_some_and(|required| scheme != required) {
+                        return Err(Tls13Error::Certificate(
+                            "unexpected CertificateVerify signature scheme".into(),
                         ));
                     }
                     if !offered_schemes.contains(&scheme) {
@@ -748,7 +754,9 @@ impl<R: Read, W: Write> Write for Tls13Stream<R, W> {
 impl<R: Read + Send, W: Write + Send> crate::common::stream::SyncStream for Tls13Stream<R, W> {
     #[cfg(any(unix, windows))]
     fn poll_source(&self) -> Option<crate::common::stream::PollSource> {
-        self.socket.as_ref().map(|socket| socket.poll_source())
+        self.socket
+            .as_ref()
+            .and_then(crate::common::stream::SyncStream::poll_source)
     }
 
     fn negotiated_protocol(&self) -> Option<Vec<u8>> {

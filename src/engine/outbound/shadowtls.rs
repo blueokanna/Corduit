@@ -56,17 +56,21 @@
 //! bytes on the wire are identical either way; only the two lines that present
 //! them differ, and a conformant TLS stack needs the record, not the nesting.
 
+#[cfg(test)]
+mod interop;
 mod legacy;
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use courierust::courierust_tls::crypto::rng::fill_random;
 use tracing::debug;
 
+use crate::common::CancellationToken;
 use crate::common::socket::connect_host;
+use crate::common::stream::handshake::left;
 use crate::common::stream::{BoxStream, SyncStream, is_benign_shutdown_error};
 use crate::crypto::hash::{Sha1, Sha256};
 use crate::crypto::mac::Hmac;
@@ -74,9 +78,8 @@ use crate::crypto::util::ct_eq;
 use crate::engine::config::OutboundConfig;
 use crate::engine::config::shadowtls_options::ShadowTlsOptions;
 pub use crate::engine::config::shadowtls_options::{ShadowTlsConfig, ShadowTlsVersion};
-use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
-use crate::engine::outbound::{OutboundProxy, TargetAddr};
+use crate::engine::outbound::{OutboundProxy, TargetAddr, UdpReplySink};
 use crate::protocol::tls13::{
     ClientHelloDraft, ClientHelloHook, Tls13ClientConfig, connect, fingerprint::Fingerprint,
 };
@@ -676,6 +679,8 @@ pub struct ShadowTlsOutbound {
     settings: ShadowTlsConfig,
     password: Vec<u8>,
     fingerprint: Fingerprint,
+    inner: Option<super::shadowsocks::Method>,
+    uot: Option<super::uot::Client>,
 }
 
 /// Debug without the password: the one field that must never reach a log line,
@@ -707,8 +712,12 @@ impl ShadowTlsOutbound {
             settings,
             password,
             fingerprint,
+            inner,
+            uot,
         } = ShadowTlsOptions::parse(&config)?;
         Ok(Self {
+            inner: inner.map(Into::into),
+            uot: uot.map(super::uot::Client::new),
             password: password.as_bytes().to_vec(),
             tag: config.tag,
             settings,
@@ -721,16 +730,39 @@ impl ShadowTlsOutbound {
         &self.settings
     }
 
-    /// Dial the server and run the camouflage handshake, leaving the socket in
-    /// the frame phase.
-    fn open(&self, timeout: Duration) -> Result<BoxStream> {
-        let sock = connect_host(&self.settings.server, self.settings.port, timeout)
-            .map_err(|e| Error::network_io("Failed to connect to ShadowTLS server", e))?;
-        sock.set_read_timeout(Some(timeout))
-            .map_err(|e| Error::network(format!("set read timeout: {e}")))?;
-        sock.set_write_timeout(Some(timeout))
-            .map_err(|e| Error::network(format!("set write timeout: {e}")))?;
+    fn tunnel(&self, target: &TargetAddr, end: Instant) -> Result<BoxStream> {
+        self.establish(Some(target), end, &CancellationToken::new())
+    }
 
+    fn udp_client(&self) -> Result<&super::uot::Client> {
+        self.uot
+            .as_ref()
+            .ok_or_else(|| Error::config("ShadowTLS UDP requires Shadowsocks with UDP over TCP"))
+    }
+
+    fn establish(
+        &self,
+        target: Option<&TargetAddr>,
+        end: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<BoxStream> {
+        super::tcp::check_cancelled(cancel)?;
+        let sock = connect_host(&self.settings.server, self.settings.port, left(end)?)
+            .map_err(|e| Error::network_io("Failed to connect to ShadowTLS server", e))?;
+        let _guard = crate::common::stream::handshake::interrupt(&sock, end, cancel)?;
+        super::tcp::check_cancelled(cancel)?;
+        sock.set_read_timeout(Some(left(end)?))?;
+        sock.set_write_timeout(Some(left(end)?))?;
+        let stream = self.wrap(sock)?;
+        super::tcp::check_cancelled(cancel)?;
+        left(end)?;
+        match (&self.inner, target) {
+            (Some(method), Some(target)) => method.open_over(stream, target, end),
+            _ => Ok(stream),
+        }
+    }
+
+    fn wrap(&self, sock: TcpStream) -> Result<BoxStream> {
         let sni = match self.settings.sni.as_slice() {
             [name] => name,
             names => {
@@ -859,13 +891,39 @@ pub(crate) fn open_client_stream(
     Ok(Box::new(stream))
 }
 
+impl super::RelayEntry for ShadowTlsOutbound {
+    fn dial_entry(
+        &self,
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        end: Instant,
+    ) -> Result<BoxStream> {
+        self.establish(Some(target), end, cancel)
+    }
+}
+
 impl OutboundProxy for ShadowTlsOutbound {
+    fn tcp_dialer(&self) -> Option<&dyn super::TcpDialer> {
+        Some(self)
+    }
+
+    fn tcp_hop(&self) -> Option<super::TcpHop<'_>> {
+        self.inner.as_ref().map(|_| super::TcpHop::Entry(self))
+    }
+
     fn connect(&self) -> Result<()> {
-        let _probe = self.open(CONNECT_TIMEOUT)?;
+        let _probe = self.establish(
+            None,
+            Instant::now() + CONNECT_TIMEOUT,
+            &CancellationToken::new(),
+        )?;
         Ok(())
     }
 
     fn disconnect(&self) -> Result<()> {
+        if let Some(client) = &self.uot {
+            client.disconnect();
+        }
         Ok(())
     }
 
@@ -878,51 +936,43 @@ impl OutboundProxy for ShadowTlsOutbound {
     }
 
     fn supports_udp(&self) -> bool {
-        false
+        self.uot.is_some()
     }
 
-    fn relay_udp_packet(&self, _target: &TargetAddr, _data: &[u8]) -> Result<Vec<u8>> {
-        Err(Error::config(
-            "ShadowTLS carries one TCP stream at a time and has no datagram framing, so UDP \
-             cannot be routed through this outbound",
-        ))
+    fn accepts_udp_domain(&self, _: bool) -> bool {
+        self.supports_udp()
+    }
+
+    fn relay_udp_packet(&self, target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
+        self.udp_client()?
+            .exchange(target, data, |magic, end| self.tunnel(magic, end))
+    }
+
+    fn udp_submit(&self, target: &TargetAddr, data: &[u8], sink: &Arc<UdpReplySink>) -> Result<()> {
+        self.udp_client()?
+            .submit(target, data, sink, |magic, end| self.tunnel(magic, end))
     }
 
     fn supports_http_probe(&self) -> bool {
-        false
+        self.inner.is_some()
     }
 
-    fn test_http_latency(&self, test_url: &str, _timeout: Duration) -> Result<Duration> {
+    fn test_http_latency(&self, test_url: &str, timeout: Duration) -> Result<Duration> {
+        if self.supports_http_probe() {
+            let probe =
+                crate::common::http_probe::HttpProbe::new(test_url, timeout.min(CONNECT_TIMEOUT))?;
+            let stream = self.tunnel(
+                &TargetAddr::from(&probe),
+                Instant::now() + probe.remaining()?,
+            )?;
+            return probe.finish_stream(probe.bound_stream(stream));
+        }
         Err(Error::config(format!(
             "testing '{test_url}' through the ShadowTLS outbound '{}' would need an HTTP responder \
              at the far end, but ShadowTLS's peer is a TLS pass-through for the handshake and the \
              inner protocol's own framing afterwards: a raw GET has nothing to answer it",
             self.tag
         )))
-    }
-
-    fn relay_tcp(&self, inbound: BoxStream, target: TargetAddr) -> Result<()> {
-        self.relay_tcp_with_connection(inbound, target, None)
-    }
-
-    fn relay_tcp_with_connection(
-        &self,
-        inbound: BoxStream,
-        target: TargetAddr,
-        connection: Option<Arc<TrackedConnection>>,
-    ) -> Result<()> {
-        let stream = self.open(CONNECT_TIMEOUT)?;
-        debug!(
-            "ShadowTLS: tunnelling to {target} via {}:{}",
-            self.settings.server, self.settings.port
-        );
-        let tracker = connection
-            .as_ref()
-            .map_or_else(crate::engine::connection_tracker::global_tracker, |conn| {
-                conn.tracker()
-            });
-        let cancel = crate::engine::connection_tracker::cancellation_for(connection.as_ref());
-        super::relay_bidirectional_with_connection(inbound, stream, tracker, connection, cancel)
     }
 }
 

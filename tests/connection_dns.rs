@@ -72,9 +72,13 @@ struct Nameserver {
 }
 
 impl Nameserver {
-    fn finish(mut self) {
+    fn finish(self) {
+        self.finish_with_ipv6(true);
+    }
+
+    fn finish_with_ipv6(mut self, ipv6: bool) {
         self.stop.store(true, Ordering::Release);
-        assert_eq!(self.worker.take().unwrap().join().unwrap(), [true, true]);
+        assert_eq!(self.worker.take().unwrap().join().unwrap(), [true, ipv6]);
     }
 }
 
@@ -754,20 +758,18 @@ fn remote_names_do_not_reach_local_dns_and_direct_records_the_peer() {
     let direct = std::thread::spawn(move || connect(proxy, "direct.test", remote, true));
     dns.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut buf = [0; 4096];
-    let mut expected = vec![RrType::A, RrType::AAAA];
-    while !expected.is_empty() {
-        let (n, from) = dns.recv_from(&mut buf).unwrap();
-        let query = Message::parse(&buf[..n]).unwrap();
-        let q = query.question().unwrap();
-        assert_eq!(q.qname, Name::from_ascii("direct.test").unwrap());
-        assert!(expected.contains(&q.qtype));
-        expected.retain(|kind| *kind != q.qtype);
-        dns.send_to(&dns_reply(&query, Ipv4Addr::LOCALHOST), from)
-            .unwrap();
-    }
+    // dns.ipv6 is false for both the direct and proxy-server resolvers.
+    // The empty-queue check below catches any additional AAAA query.
+    let (n, from) = dns.recv_from(&mut buf).unwrap();
+    let query = Message::parse(&buf[..n]).unwrap();
+    let q = query.question().unwrap();
+    assert_eq!(q.qname, Name::from_ascii("direct.test").unwrap());
+    assert_eq!(q.qtype, RrType::A);
+    dns.send_to(&dns_reply(&query, Ipv4Addr::LOCALHOST), from)
+        .unwrap();
     let direct = direct.join().unwrap();
     let peers = server.join().unwrap();
-    node_server.finish();
+    node_server.finish_with_ipv6(false);
     general.set_nonblocking(true).unwrap();
     assert_eq!(
         general.recv(&mut buf).unwrap_err().kind(),

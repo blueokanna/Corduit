@@ -6,6 +6,143 @@ use crate::dns::engine_resolver::{self, EngineResolver, PolicyLookup, ResolverRe
 use parking_lot::RwLock;
 use std::sync::Arc;
 
+#[cfg(feature = "quic")]
+mod quic;
+
+pub(super) fn dns_dial(
+    manager: &Arc<super::outbound::OutboundManager>,
+    router: &Arc<super::routing::Router>,
+) -> engine_resolver::proxied::DnsDial {
+    use super::outbound::OutboundProxy;
+    use engine_resolver::proxied::{Channel, Connector, DnsRoute};
+    use std::collections::HashMap;
+    use std::io;
+    use std::sync::Weak;
+
+    // Reuse the connector identity only while the selected leaf is the same
+    // object. Provider replacements can keep the tag and change the endpoint.
+    // Weak ownership avoids a cycle through the leaf's live DialContext.
+    struct Binding {
+        address: std::net::SocketAddr,
+        proxy: Weak<dyn OutboundProxy>,
+        dial: Connector,
+    }
+    let selected = parking_lot::Mutex::new(HashMap::<usize, Binding>::new());
+    let manager = Arc::downgrade(manager);
+    let router = Arc::downgrade(router);
+    Arc::new(move |destination| {
+        let manager = manager
+            .upgrade()
+            .ok_or_else(|| io::Error::other("DNS outbound manager retired"))?;
+        let index = destination.index;
+        let address = destination.address;
+        let proxy = match destination.group {
+            Some(group) => manager.get_proxy(group),
+            None if destination.direct => manager
+                .get_proxy("DIRECT")
+                .filter(|p| p.as_direct().is_some()),
+            None => {
+                let tag = router
+                    .upgrade()
+                    .ok_or_else(|| io::Error::other("DNS router retired"))?
+                    .route_dns(address, destination.domain, destination.protocol)?;
+                manager.get_proxy(&tag)
+            }
+        };
+        let proxy = proxy.ok_or_else(|| io::Error::other("DNS outbound unavailable"))?;
+        #[cfg(feature = "quic")]
+        let udp = matches!(
+            destination.protocol,
+            crate::dns::UpstreamProtocol::Quic | crate::dns::UpstreamProtocol::Http3
+        );
+        let leaf = match proxy.as_group() {
+            #[cfg(feature = "quic")]
+            Some(group) if udp => Some(
+                group
+                    .udp_leaf(&super::target::TargetAddr::Ip(address))
+                    .map_err(io::Error::other)?,
+            ),
+            Some(group) => group.fixed_member().map_err(io::Error::other)?,
+            None if destination.group.is_none() => Some(proxy.clone()),
+            None => return Err(io::Error::other("DNS proxy group required")),
+        };
+        if leaf.as_ref().is_some_and(|leaf| leaf.is_reject()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let node = Arc::downgrade(leaf.as_ref().unwrap_or(&proxy));
+        let mut current = selected.lock();
+        if leaf.is_some()
+            && let Some(old) = current.get(&index)
+            && old.address == address
+            && old.proxy.ptr_eq(&node)
+        {
+            return Ok(DnsRoute::Pinned(old.dial.clone()));
+        }
+        let weak = node.clone();
+        #[cfg(feature = "quic")]
+        let tracker = manager.connection_tracker();
+        let dial: Connector = Arc::new(move |address, cancel| {
+            let proxy = weak
+                .upgrade()
+                .ok_or_else(|| io::Error::other("DNS proxy retired"))?;
+            let target = super::target::TargetAddr::Ip(address);
+            #[cfg(feature = "quic")]
+            if udp {
+                if !proxy.supports_udp() {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                let cancel = cancel.clone();
+                let tunnel = crate::protocol::quic::Tunnel::new(|receive| {
+                    let sink = super::outbound::UdpReplySink::with_tracker(
+                        tracker.clone(),
+                        move |source, packet| {
+                            if matches!(source, super::target::TargetAddr::Ip(addr) if *addr == address)
+                            {
+                                receive(packet);
+                            }
+                        },
+                    );
+                    move |data| {
+                        if cancel.is_cancelled() {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        proxy
+                            .udp_submit(&target, data, &sink)
+                            .map_err(io::Error::other)
+                    }
+                });
+                return Ok(Channel::Datagram(Box::new(move |request| {
+                    quic::exchange(address, tunnel, request)
+                })));
+            }
+            if let Some(group) = proxy.as_group() {
+                group.dial_selected_tcp(cancel, &target)
+            } else {
+                proxy
+                    .tcp_dialer()
+                    .ok_or_else(|| io::Error::other("Selected DNS proxy has no TCP tunnel"))?
+                    .dial_tcp(cancel, &target)
+            }
+            .map(Channel::Stream)
+            .map_err(io::Error::other)
+        });
+        if leaf.is_some() {
+            current.insert(
+                index,
+                Binding {
+                    address,
+                    proxy: node,
+                    dial: dial.clone(),
+                },
+            );
+            Ok(DnsRoute::Pinned(dial))
+        } else {
+            current.remove(&index);
+            Ok(DnsRoute::PerDial(dial))
+        }
+    })
+}
+
 pub(super) struct Profile {
     resolver: Option<Arc<EngineResolver>>,
     concurrent: bool,
@@ -69,9 +206,13 @@ impl InstanceNetwork {
         &self,
         config: &Config,
         lookup: Option<PolicyLookup>,
+        dial: engine_resolver::proxied::DnsDial,
     ) -> impl FnOnce() + use<> {
         let candidate = self.local.clone().map(|slot| {
             let profile = Profile::build(config);
+            if let Some(resolver) = &profile.resolver {
+                resolver.bind_dns_dial(dial);
+            }
             if let (Some(resolver), Some(lookup)) = (&profile.resolver, lookup) {
                 resolver.bind_policy(lookup);
             }
@@ -88,17 +229,25 @@ impl InstanceNetwork {
         }
     }
 
-    pub(super) fn activate(&self, config: &Config, lookup: Option<PolicyLookup>) -> NetworkLease {
+    pub(super) fn activate(
+        &self,
+        config: &Config,
+        lookup: Option<PolicyLookup>,
+        dial: engine_resolver::proxied::DnsDial,
+    ) -> NetworkLease {
         if let Some(slot) = &self.local {
             let mut current = slot.write();
             let profile = current.get_or_insert_with(|| Profile::build(config));
+            if let Some(resolver) = &profile.resolver {
+                resolver.bind_dns_dial(dial);
+            }
             if let (Some(resolver), Some(lookup)) = (&profile.resolver, lookup) {
                 resolver.bind_policy(lookup);
             }
             NetworkLease::Local(slot.clone())
         } else {
             let registration =
-                ResolverRegistration::install(config.dns.resolver_settings(), lookup);
+                ResolverRegistration::install(config.dns.resolver_settings(), lookup, dial);
             crate::common::socket::set_tcp_concurrent(config.general.tcp_concurrent);
             NetworkLease::Process {
                 _registration: registration,

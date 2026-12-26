@@ -572,7 +572,7 @@ impl TcpConnection {
         if seg.flags.ack && self.valid_ack(seg.ack) {
             self.snd_una = seg.ack;
             self.state = TcpState::Established;
-            info!("TCP ESTABLISHED: {:?}", self.key);
+            tracing::debug!("TCP ESTABLISHED: {:?}", self.key);
             if !payload.is_empty() || seg.flags.fin {
                 return self.on_stream(seg, payload);
             }
@@ -870,6 +870,9 @@ impl TcpConnection {
 /// TCP connection manager
 pub struct TcpManager {
     stats: Arc<StackStats>,
+    // A late policy decision may come after SYN-ACK. Keep only the tuple so
+    // retransmissions do not trigger the unknown-connection RST path.
+    silent: parking_lot::Mutex<crate::common::lru::LruCache<NatKey, Instant>>,
     connections: DashMap<NatKey, Arc<RwLock<TcpConnection>>>,
     /// Applied to every connection the manager opens.
     config: Arc<TcpConfig>,
@@ -888,6 +891,9 @@ impl TcpManager {
         Self {
             stats,
             connections: DashMap::new(),
+            silent: parking_lot::Mutex::new(crate::common::lru::LruCache::new(
+                std::num::NonZeroUsize::new(1024).unwrap(),
+            )),
             config: Arc::new(config),
         }
     }
@@ -914,6 +920,9 @@ impl TcpManager {
         match self.connections.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(entry) => (Arc::clone(entry.get()), false),
             dashmap::mapref::entry::Entry::Vacant(entry) => {
+                // A fresh SYN owns the tuple from this point on. Serialize
+                // with late rejection using the same map-shard lock order.
+                self.silent.lock().pop(&key);
                 let conn = Arc::new(RwLock::new(TcpConnection::with_config(
                     key,
                     tcp_info.seq,
@@ -951,15 +960,44 @@ impl TcpManager {
         self.discard_if_current(key, expected);
     }
 
+    pub(super) fn silent_discard(
+        &self,
+        key: NatKey,
+        expected: &Arc<RwLock<TcpConnection>>,
+    ) -> bool {
+        self.finish_if_current(key, expected, true)
+    }
+
+    pub(super) fn suppress_reset(&self, key: NatKey) -> bool {
+        self.silent
+            .lock()
+            .peek(&key)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+    }
+
     pub(super) fn discard_if_current(
         &self,
         key: NatKey,
         expected: &Arc<RwLock<TcpConnection>>,
     ) -> bool {
-        let Some((_, connection)) = self
-            .connections
-            .remove_if(&key, |_, current| Arc::ptr_eq(current, expected))
-        else {
+        self.finish_if_current(key, expected, false)
+    }
+
+    fn finish_if_current(
+        &self,
+        key: NatKey,
+        expected: &Arc<RwLock<TcpConnection>>,
+        silent: bool,
+    ) -> bool {
+        let Some((_, connection)) = self.connections.remove_if(&key, |_, current| {
+            if !Arc::ptr_eq(current, expected) {
+                return false;
+            }
+            if silent {
+                self.silent.lock().put(key, Instant::now());
+            }
+            true
+        }) else {
             return false;
         };
         self.stats.record_tcp_closed();
@@ -977,6 +1015,7 @@ impl TcpManager {
             let key = connection.read().key;
             self.remove_if_current(key, &connection);
         }
+        self.silent.lock().clear();
     }
 
     pub fn cleanup(&self) {

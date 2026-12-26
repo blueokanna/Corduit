@@ -5,7 +5,7 @@ use crate::common::{CancellationToken, datagram::Frame, stream::RELAY_THREAD_STA
 use crate::engine::connection_tracker::ConnectionHandle;
 use crate::engine::error::Result;
 use crate::engine::outbound::{ReplyAddress, TargetAddr, UdpReplySink};
-use crate::engine::routing::{Network, RouteDecision};
+use crate::engine::routing::{DatagramProtocols, Network, RouteDecision};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -121,6 +121,7 @@ impl<P: Protocol> Datagrams<P> {
                 session: session.clone(),
                 stop: runtime.stop.clone(),
                 flows: Arc::default(),
+                protocols: DatagramProtocols::new(),
             };
             runtime.tables.push(worker.flows.clone());
             thread::Builder::new()
@@ -180,6 +181,7 @@ struct Worker<P> {
     session: Session,
     stop: CancellationToken,
     flows: Flows,
+    protocols: DatagramProtocols<(Client, TargetAddr)>,
 }
 
 impl<P: Protocol> Worker<P> {
@@ -205,12 +207,20 @@ impl<P: Protocol> Worker<P> {
         }
     }
 
-    fn submit(&self, client: Client, target: TargetAddr, payload: &[u8]) {
+    fn submit(&mut self, client: Client, target: TargetAddr, payload: &[u8]) {
         if self.stop.is_cancelled() {
             return;
         }
-        let decision = self.session.route(&target, Network::Udp);
         let key = (client, target.clone());
+        let protocol = self
+            .protocols
+            .inspect(&self.session.router, &key, &target, payload, false);
+        if protocol.deferred() {
+            return;
+        }
+        let decision = self
+            .session
+            .route_for_delivery(&target, Network::Udp, false, &protocol);
         let Some(proxy) = self
             .session
             .outbounds
@@ -242,12 +252,19 @@ impl<P: Protocol> Worker<P> {
             };
             (flow.sink.clone(), flow.cancel.clone(), fresh)
         };
-        if cancel.is_cancelled() || proxy.udp_submit(&target, payload, &sink).is_err() {
+        let mut uploaded = 0;
+        let sent = !cancel.is_cancelled()
+            && protocol
+                .submit(proxy.as_ref(), &target, payload, &sink, |len| {
+                    uploaded += len
+                })
+                .is_ok();
+        if !sent && uploaded == 0 {
             if fresh {
                 self.flows.lock().remove(&key);
             }
         } else if let Some(flow) = self.flows.lock().get(&key) {
-            flow.handle.add_upload(payload.len() as u64);
+            flow.handle.add_upload(uploaded as u64);
             *flow.active.lock() = Instant::now();
         }
     }

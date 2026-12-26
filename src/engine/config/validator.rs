@@ -22,6 +22,7 @@ impl ConfigValidator {
         Self::validate_dns(&config.dns)?;
         Self::validate_inbounds(&config.inbounds, config.general.authentication.as_deref())?;
         Self::validate_outbounds(&config.outbounds)?;
+        Self::validate_dns_outbounds(config)?;
         let mut predicates = rule_compiler::PredicateValidator::new(config)?;
         for rule in config
             .rules
@@ -39,6 +40,9 @@ impl ConfigValidator {
     /// Validate general configuration
     pub(super) fn validate_general(general: &GeneralConfig) -> Result<()> {
         general.tun.validate()?;
+        if let Some(settings) = &general.sniffer {
+            settings.compile()?;
+        }
         for (label, port) in [
             ("socks_port", general.socks_port),
             ("mixed_port", general.mixed_port),
@@ -93,12 +97,57 @@ impl ConfigValidator {
     }
 
     pub(super) fn validate_dns_upstreams(dns: &DnsConfig) -> Result<()> {
+        let follow = crate::dns::engine_resolver::proxied::follow(
+            dns.encrypted_dns_follow_outbound_mode,
+            dns.concurrent_encrypted_dns,
+            &dns.nameservers,
+            &dns.nameserver_policy,
+            &dns.fallback,
+            dns.dnssec,
+        )
+        .map_err(Error::config)?;
+        let proxied = crate::dns::engine_resolver::proxied::outbound(&dns.nameservers)
+            .map_err(Error::config)?
+            .is_some();
+        if proxied
+            && (dns.proxy_server_nameserver.is_empty() || !dns.fallback.is_empty() || dns.dnssec)
+        {
+            return Err(Error::config(
+                "Proxied DNS requires proxy-server-nameserver and does not support fallback or local DNSSEC",
+            ));
+        }
         let mut needs_bootstrap = false;
         let mut has_bootstrap = false;
-        let mut check_group = |label: &str, servers: &[String], policy: bool| -> Result<bool> {
+        let mut static_hosts = None;
+        let mut check_group = |label: &str,
+                               servers: &[String],
+                               policy: bool,
+                               follows: bool|
+         -> Result<bool> {
+            if servers
+                .iter()
+                .any(|s| s.trim() == crate::dns::Upstream::PHYSICAL)
+            {
+                let default = label == "nameservers";
+                if (!default && !label.starts_with("nameserver-policy["))
+                    || dns.persist.is_some()
+                    || (default && !dns.fallback.is_empty())
+                {
+                    return Err(Error::config(
+                        "Physical DNS requires a memory-only default or split group without default fallback",
+                    ));
+                }
+                crate::dns::physical::validate(servers, default).map_err(Error::config)?;
+            }
             let mut tunneled = None;
             for (index, server) in servers.iter().enumerate() {
-                let upstream = crate::dns::Upstream::parse(server)
+                let routed = label == "nameservers" && proxied;
+                let endpoint = if routed {
+                    server.split_once("#proxy=").unwrap().0
+                } else {
+                    server
+                };
+                let upstream = crate::dns::Upstream::parse(endpoint)
                     .map_err(|error| Error::config(format!("dns.{label}[{index}]: {error}")))?;
                 if label == "default-nameserver" && upstream.needs_bootstrap() {
                     return Err(Error::config(format!(
@@ -106,7 +155,29 @@ impl ConfigValidator {
                     )));
                 }
                 needs_bootstrap |= upstream.needs_bootstrap();
-                has_bootstrap |= !policy && upstream.is_literal();
+                has_bootstrap |= !policy && !routed && !follows && upstream.is_literal();
+                // An endpoint that follows rules cannot bootstrap itself, even
+                // when a sibling in the same routed group uses an IP literal.
+                if follows
+                    && upstream.needs_bootstrap()
+                    && !has_bootstrap
+                    && dns.default_nameserver.is_empty()
+                {
+                    let table = static_hosts.get_or_insert_with(|| {
+                        let mut table = recurse_x::hosts::HostsTable::default();
+                        for (name, addresses) in dns.active_hosts() {
+                            let _ = table.insert(&crate::dns::pattern::host_key(name), &addresses);
+                        }
+                        table
+                    });
+                    if !recurse_x::Name::from_ascii(upstream.host())
+                        .is_ok_and(|name| table.lookup(&name).is_some())
+                    {
+                        return Err(Error::config(format!(
+                            "dns.{label}[{index}] requires a static host address or independent default-nameserver"
+                        )));
+                    }
+                }
                 let tunnel = upstream.protocol() == crate::dns::UpstreamProtocol::Masque;
                 if tunneled.replace(tunnel).is_some_and(|old| old != tunnel) {
                     return Err(Error::config(format!(
@@ -116,9 +187,9 @@ impl ConfigValidator {
             }
             Ok(tunneled.unwrap_or(false))
         };
-        let tunneled = check_group("nameservers", &dns.nameservers, false)?;
-        let fallback_tunneled = check_group("fallback", &dns.fallback, false)?;
-        check_group("default-nameserver", &dns.default_nameserver, false)?;
+        let tunneled = check_group("nameservers", &dns.nameservers, false, follow.primary)?;
+        let fallback_tunneled = check_group("fallback", &dns.fallback, false, false)?;
+        check_group("default-nameserver", &dns.default_nameserver, false, false)?;
         if tunneled && !dns.fallback.is_empty() && !fallback_tunneled {
             return Err(Error::config(
                 "dns.fallback must use MASQUE with a MASQUE default group",
@@ -129,12 +200,17 @@ impl ConfigValidator {
             "proxy-server-nameserver",
             &dns.proxy_server_nameserver,
             true,
+            false,
         )?;
-        check_group("direct-nameserver", &dns.direct_nameserver, true)?;
+        check_group("direct-nameserver", &dns.direct_nameserver, true, false)?;
         if dns.direct_nameserver_follow_policy && dns.direct_nameserver.is_empty() {
             return Err(Error::config(
                 "dns.direct-nameserver-follow-policy requires direct-nameserver",
             ));
+        }
+        let aliases = crate::dns::Aliases::compile(&dns.aliases).map_err(Error::config)?;
+        if !aliases.is_empty() && !dns.use_hosts {
+            return Err(Error::config("dns.aliases requires use-hosts"));
         }
         for (label, policy) in [
             ("nameserver-policy", &dns.nameserver_policy),
@@ -143,17 +219,30 @@ impl ConfigValidator {
                 &dns.proxy_server_nameserver_policy,
             ),
         ] {
-            crate::dns::engine_resolver::compile_nameserver_policy(
+            let (routes, dispatch) = crate::dns::engine_resolver::compile_nameserver_policy(
                 policy.keys().map(|key| (key.as_str(), 2)),
             )
             .map_err(|reason| Error::config(format!("dns.{label}: {reason}")))?;
+            if !aliases.is_empty() && dispatch.overlaps_alias(&routes, &aliases) {
+                return Err(Error::config(format!(
+                    "dns.aliases conflicts with dns.{label}"
+                )));
+            }
             for (selectors, servers) in policy {
+                if servers.as_slice() == ["rcode://success"]
+                    && selectors
+                        .split(',')
+                        .all(|s| s.trim().starts_with("rule-set:"))
+                {
+                    continue;
+                }
                 if servers.is_empty() {
                     return Err(Error::config(format!(
                         "dns.{label} contains an empty group"
                     )));
                 }
-                check_group(&format!("{label}['{selectors}']"), servers, true)?;
+                let follows = label == "nameserver-policy" && follow.policies.contains(selectors);
+                check_group(&format!("{label}['{selectors}']"), servers, true, follows)?;
             }
         }
         if dns.dnssec && needs_bootstrap && !has_bootstrap {
@@ -178,6 +267,11 @@ impl ConfigValidator {
     }
 
     pub(super) fn validate_dns_settings(dns: &DnsConfig) -> Result<()> {
+        if dns.use_local_host_item_for_proxy && !dns.use_hosts {
+            return Err(Error::config(
+                "dns.use-local-host-item-for-proxy requires use-hosts",
+            ));
+        }
         if dns.enable {
             dns.listen
                 .trim()
@@ -193,7 +287,14 @@ impl ConfigValidator {
         crate::tun_config::FakeIpConfig::from_cidr(&dns.fake_ip_range)
             .map_err(|error| Error::config(format!("dns.{error}")))?;
 
+        let mut globs = 0;
         for entry in &dns.fake_ip_filter {
+            if crate::common::domain::filter_glob(entry, &mut globs)
+                .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?
+                .is_some()
+            {
+                continue;
+            }
             if crate::common::domain::DomainSelector::parse(entry)
                 .map_err(|error| Error::config(format!("dns.fake-ip-filter: {error}")))?
                 .is_none()
@@ -211,6 +312,7 @@ impl ConfigValidator {
             }
         }
 
+        let aliases = crate::dns::Aliases::compile(&dns.aliases).map_err(Error::config)?;
         for (label, hosts) in [
             ("hosts", &dns.hosts),
             ("proxy-server-hosts", &dns.proxy_server_hosts),
@@ -218,12 +320,20 @@ impl ConfigValidator {
             use recurse_x::pattern::DomainPattern;
             let mut seen = HashSet::new();
             for (host, address) in hosts {
-                if !matches!(DomainPattern::parse(host), Ok(pattern) if pattern != DomainPattern::Any)
-                    || !seen.insert(host.trim().trim_end_matches('.').to_ascii_lowercase())
-                    || address.trim().parse::<std::net::IpAddr>().is_err()
+                let unique = DomainPattern::parse(host).is_ok_and(|pattern| {
+                    pattern != DomainPattern::Any
+                        && seen.insert(pattern.to_string())
+                        && !aliases.sources().any(|name| pattern.matches(name))
+                });
+                if !unique
+                    || if label == "hosts" {
+                        DnsConfig::host_addresses(address).is_none()
+                    } else {
+                        address.trim().parse::<std::net::IpAddr>().is_err()
+                    }
                 {
                     return Err(Error::config(format!(
-                        "dns.{label} requires a unique specific domain pattern and an IP literal"
+                        "dns.{label} requires a unique specific domain pattern and valid IP addresses"
                     )));
                 }
             }
@@ -293,7 +403,7 @@ impl ConfigValidator {
             }
             Self::validate_inbound(inbound, authentication)?;
         }
-        Ok(())
+        super::inspection::validate_tun_links(inbounds)
     }
 
     pub(super) fn validate_inbound(
@@ -323,7 +433,11 @@ impl ConfigValidator {
 
         match inbound.inbound_type {
             InboundType::Http | InboundType::Socks5 | InboundType::Mixed => {
-                // These types are supported
+                if inbound.options.contains_key("tun-mitm") {
+                    super::inspection::inspection_hosts(inbound, authentication)?;
+                } else {
+                    super::inspection::allowed_hosts(inbound)?;
+                }
             }
             InboundType::Trojan
             | InboundType::Vless
@@ -356,23 +470,7 @@ impl ConfigValidator {
                         inbound.tag
                     )));
                 }
-                let hosts = super::inspection::allowed_hosts(inbound)?;
-                if !inbound
-                    .listen
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-                    && (hosts.is_none()
-                        || authentication.is_none_or(|auth| {
-                            auth.is_empty()
-                                || auth.iter().any(|cred| {
-                                    cred.username.trim().is_empty() || cred.password.is_empty()
-                                })
-                        }))
-                {
-                    return Err(Error::config(
-                        "Non-loopback MITM requires authentication and allowed-hosts",
-                    ));
-                }
+                super::inspection::inspection_hosts(inbound, authentication)?;
                 for (key, value) in &inbound.options {
                     if key == "allowed-hosts" {
                         continue;
@@ -428,6 +526,7 @@ impl ConfigValidator {
             OutboundType::Http => HttpOptions::parse(config).map(drop),
             OutboundType::GostRelay => GostRelayOptions::parse(config).map(drop),
             OutboundType::Mieru => MieruOptions::parse(config).map(drop),
+            OutboundType::Sudoku => super::sudoku_options::Options::parse(config).map(drop),
             OutboundType::Ssh => super::ssh_options::SshOptions::parse(config).map(drop),
             OutboundType::Masque | OutboundType::ConnectIp => {
                 super::masque_options::MasqueOptions::parse(config).map(drop)
@@ -457,6 +556,8 @@ impl ConfigValidator {
             OutboundType::Wireguard
             | OutboundType::Ikev2
             | OutboundType::Sstp
+            | OutboundType::AnyConnect
+            | OutboundType::GlobalProtect
             | OutboundType::OpenVpn => super::vpn_options::validate(config),
             #[cfg(any(feature = "tailscale", feature = "easytier"))]
             OutboundType::Tailscale | OutboundType::Easytier => {
@@ -476,6 +577,8 @@ impl ConfigValidator {
             OutboundType::Wireguard
             | OutboundType::Ikev2
             | OutboundType::Sstp
+            | OutboundType::AnyConnect
+            | OutboundType::GlobalProtect
             | OutboundType::OpenVpn => Err(disabled_protocol_error(
                 &config.tag,
                 config
@@ -551,6 +654,7 @@ impl ConfigValidator {
                             | OutboundType::GostRelay
                             | OutboundType::AnyTls
                             | OutboundType::Mieru
+                            | OutboundType::Sudoku
                             | OutboundType::Ssh
                             | OutboundType::OpenVpn
                             | OutboundType::ShadowQuic
@@ -578,6 +682,32 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// Keep DNS errors independent of profile-supplied tags and URLs so the
+    /// importer can report them without disclosing credentials.
+    pub(super) fn validate_dns_outbounds(config: &Config) -> Result<()> {
+        if config.dns.concurrent_encrypted_dns
+            && !config.dns.encrypted_dns_follow_outbound_mode
+            && !config
+                .outbounds
+                .iter()
+                .any(|o| o.tag == "DIRECT" && o.outbound_type == OutboundType::Direct)
+        {
+            return Err(Error::config(
+                "Concurrent direct DNS requires a direct outbound tagged DIRECT",
+            ));
+        }
+        if let Some(group) = crate::dns::engine_resolver::proxied::outbound(&config.dns.nameservers)
+            .map_err(Error::config)?
+            && !config
+                .outbounds
+                .iter()
+                .any(|o| o.tag == group && o.outbound_type.is_group())
+        {
+            return Err(Error::config("DNS references an unknown proxy group"));
+        }
+        Ok(())
+    }
+
     /// Native and imported profiles reach this point with validated endpoints and predicates.
     pub(super) fn validate_cross_references(
         config: &Config,
@@ -585,7 +715,6 @@ impl ConfigValidator {
     ) -> Result<()> {
         rule_compiler::validate_sub_rules(config)?;
         super::chain_options::validate_chains(&config.outbounds)?;
-        // Collect all outbound tags
         let outbound_tags: HashSet<_> = config.outbounds.iter().map(|o| o.tag.as_str()).collect();
         let rematches: HashSet<_> = config
             .outbounds

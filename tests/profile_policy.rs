@@ -173,7 +173,8 @@ proxies:
             .iter()
             .any(|rule| rule.rule_type == corduit::engine::RuleType::And
                 && rule.outbound == "REJECT"
-                && rule.rules.len() == 3)
+                && rule.rules.len() == 2
+                && rule.rules[0]["payload"].as_str() == Some("QUIC"))
     );
     assert_eq!(cfg.rules.last().unwrap().outbound, "默认代理");
 }

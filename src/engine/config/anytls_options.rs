@@ -62,7 +62,7 @@ impl<'a> AnyTlsOptions<'a> {
         }
         let number = |name: &str, default, min, max| {
             config.options.get(name).map_or(Ok(default), |v| {
-                v.as_u64()
+                crate::common::json_map::exact_u64(v)
                     .filter(|n| (min..=max).contains(n))
                     .ok_or_else(|| Error::config(format!("AnyTLS {name} must be in {min}..={max}")))
             })

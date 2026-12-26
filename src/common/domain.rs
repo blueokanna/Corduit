@@ -44,6 +44,148 @@ pub(crate) fn host_key(pattern: &str) -> String {
     pattern.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Whole-host patterns are distinct from bare Fake-IP suffixes and from
+/// RecurseX label wildcards. Keep that distinction in exported profiles.
+pub(crate) const HOST_GLOB: &str = "host-glob:";
+pub(crate) const MAX_HOST_GLOBS: usize = 128;
+/// A DNS policy can contain many names sharing one resolver group. An
+/// explicit ordinal preserves first-match order through unordered maps.
+pub(crate) const MAX_ORDERED_DNS: usize = 256;
+
+/// Return the native key for a whole-name pattern when it has an equivalent
+/// RecurseX spelling. Keep embedded globs in a separate namespace.
+pub(crate) fn dns_policy_key(pattern: &str) -> String {
+    if !pattern.contains(['*', '?']) {
+        pattern.to_owned()
+    } else if let Some(base) = pattern.strip_prefix("*.")
+        && !base.contains(['*', '?'])
+    {
+        format!("*.*.{base}")
+    } else {
+        format!("{HOST_GLOB}{pattern}")
+    }
+}
+
+pub(crate) fn ordered_dns_selector(value: &str) -> Result<Option<(u16, String)>, &'static str> {
+    let Some(entry) = value.trim().strip_prefix(HOST_GLOB) else {
+        return Ok(None);
+    };
+    let (index, pattern) = entry.split_once(':').ok_or("missing DNS policy ordinal")?;
+    let index = index
+        .parse::<u16>()
+        .ok()
+        .filter(|&n| n > 0 && index.bytes().all(|c| c.is_ascii_digit()))
+        .ok_or("invalid DNS policy ordinal")?;
+    Ok(Some((index, dns_policy_pattern(pattern)?)))
+}
+
+pub(crate) fn dns_policy_pattern(value: &str) -> Result<String, &'static str> {
+    let pattern = dns_glob(value)?;
+    if !pattern.bytes().any(|c| c.is_ascii_alphanumeric())
+        || pattern
+            .trim_start_matches("*.")
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+    {
+        return Err("expected a specific DNS pattern");
+    }
+    Ok(pattern)
+}
+
+pub(crate) fn filter_glob(entry: &str, count: &mut usize) -> Result<Option<String>, &'static str> {
+    let Some(pattern) = entry.trim().strip_prefix(HOST_GLOB) else {
+        return Ok(None);
+    };
+    if *count >= MAX_HOST_GLOBS {
+        return Err("too many whole-host patterns");
+    }
+    *count += 1;
+    dns_glob(pattern).map(Some)
+}
+
+pub(crate) fn host_glob(pattern: &str) -> Result<String, &'static str> {
+    if pattern.contains('_') {
+        return Err("invalid whole-host pattern");
+    }
+    dns_glob(pattern)
+}
+
+/// DNS service labels such as `_msdcs` are legal in DNS queries. Keep
+/// these out of the separate HTTP authority and system proxy grammars.
+pub(crate) fn dns_glob(pattern: &str) -> Result<String, &'static str> {
+    let pattern = pattern.strip_suffix('.').unwrap_or(pattern);
+    if pattern.len() > 253
+        || pattern.contains("**")
+        || pattern.matches(['*', '?']).count() > 16
+        || pattern.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'*' | b'?'))
+        })
+    {
+        return Err("invalid whole-host pattern");
+    }
+    Ok(pattern.to_ascii_lowercase())
+}
+
+/// Match canonical ASCII names without backtracking. A star can cross label
+/// boundaries, while a question mark consumes one non-separator character.
+pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
+    if pattern.contains('?') {
+        let matches = |p: &[u8], s: &[u8]| {
+            p.iter()
+                .zip(s)
+                .all(|(&p, &s)| p == s || p == b'?' && s != b'.')
+        };
+        let mut parts = pattern.as_bytes().split(|&b| b == b'*').peekable();
+        let mut rest = host.as_bytes();
+        let mut first = true;
+        while let Some(part) = parts.next() {
+            let Some(limit) = rest.len().checked_sub(part.len()) else {
+                return false;
+            };
+            let offset = if first {
+                0
+            } else if parts.peek().is_none() {
+                limit
+            } else {
+                let Some(i) = (0..=limit).find(|&i| matches(part, &rest[i..])) else {
+                    return false;
+                };
+                i
+            };
+            if !matches(part, &rest[offset..]) {
+                return false;
+            }
+            rest = &rest[offset + part.len()..];
+            first = false;
+        }
+        return rest.is_empty();
+    }
+    let Some((start, rest)) = pattern.split_once('*') else {
+        return pattern == host;
+    };
+    let Some(host) = host.strip_prefix(start) else {
+        return false;
+    };
+    let mut parts = rest.split('*');
+    let suffix = parts.next_back().unwrap();
+    let Some(mut middle) = host.strip_suffix(suffix) else {
+        return false;
+    };
+    for part in parts {
+        let Some((_, tail)) = middle.split_once(part) else {
+            return false;
+        };
+        middle = tail;
+    }
+    true
+}
+
 /// Normalize a simple `fake-ip-filter` entry to its bare suffix.
 ///
 /// `"+.Example.COM."` and `"*.example.com"` and `".example.com"` all become

@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: corduit-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -52,6 +56,7 @@ jobs:
         run: |
           python3 scripts/test_relay_logs.py
           python3 scripts/test_fuzz_profiles.py
+          python3 scripts/test_response_replays.py
 
       - name: Report Rust file sizes against the first parent
         if: runner.os == 'Linux'
@@ -63,6 +68,18 @@ jobs:
       - name: Test all features
         run: cargo test --locked --workspace --all-features
 
+      - name: Check profile worker framing and cancellation
+        shell: bash
+        run: |
+          cargo test --locked --all-features --example profile_worker
+          cargo build --locked --all-features --example profile_worker
+          worker=target/debug/examples/profile_worker
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/check_profile_worker.py "$worker.exe"
+          else
+            python3 scripts/check_profile_worker.py "$worker"
+          fi
+
       - name: Build and execute the WebAssembly profile policy
         if: runner.os == 'Linux'
         env:
@@ -72,7 +89,74 @@ jobs:
           cargo test --locked --manifest-path scripts/profile-policy/Cargo.toml
           cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release
           cargo build --locked --manifest-path scripts/profile-policy/Cargo.toml --target wasm32-unknown-unknown --release --example route
+          cargo test --locked --manifest-path scripts/traffic-panel/Cargo.toml
+          cargo build --locked --manifest-path scripts/traffic-panel/Cargo.toml --target wasm32-unknown-unknown --release
+          cargo test --locked --manifest-path scripts/response-filter/Cargo.toml
+          cargo test --locked --manifest-path scripts/response-filter/Cargo.toml --no-default-features
+          cargo build --locked --manifest-path scripts/response-filter/Cargo.toml --target-dir target/no-html --target wasm32-unknown-unknown --release --no-default-features
+          cargo build --locked --manifest-path scripts/response-filter/Cargo.toml --target wasm32-unknown-unknown --release
+          export CORDUIT_RESPONSE_NO_HTML=target/no-html/wasm32-unknown-unknown/release/corduit_response_filter.wasm
+          cargo test --locked --all-features --lib -- --ignored --test-threads=1 compiled_response_guest_ response_filter_without_html_preserves_html_pages
+          cargo test --locked --all-features --test http_inspection response_guest_binding_requires_local_https_body_and_state_authorization -- --ignored
+          cargo test --locked --all-features --test module_tasks -- --include-ignored --skip live_panel_ --skip host_supplied_task_parameters_
           cargo test --locked --all-features --test profile_policy -- --ignored
+          cargo test --locked --all-features --test profile_edits local_ffi_applies_real_wasm_and_preserves_providers -- --ignored
+
+      - name: Check inspected HTTP/2 with a Go client and TLS origins
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          export CORDUIT_INSPECTION_H2_PEER="$RUNNER_TEMP/inspection-h2"
+          go build -o "$CORDUIT_INSPECTION_H2_PEER" tests/fixtures/inspection-h2/main.go
+          cargo test --locked --all-features --test inspection_h2 -- --ignored
+
+      - name: Check DNS policy and SOCKS5 transport against Go resolvers
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          export CORDUIT_DNS_PEER="$RUNNER_TEMP/dns-peer"
+          go -C tests/fixtures/dns build -mod=readonly -o "$CORDUIT_DNS_PEER" .
+          cargo test --locked --all-features --lib -- --ignored --test-threads=1 with_go_resolvers proxy_dns_network_change
+
+      - name: Check NaiveProxy CONNECT and record framing with quic-go
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          export CORDUIT_NAIVE_H3_PEER="$RUNNER_TEMP/naive-h3-peer"
+          go -C tests/fixtures/naive-h3 build -mod=readonly -o "$CORDUIT_NAIVE_H3_PEER" .
+          cargo test --locked --all-features --lib -- --ignored --test-threads=1 naive_h3_pending_connect naive_h3_fixed_output
+
+      - name: Check native Sudoku against the upstream KIP server
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          export CORDUIT_SUDOKU_PEER="$RUNNER_TEMP/sudoku-peer"
+          go -C tests/fixtures/sudoku build -mod=readonly -o "$CORDUIT_SUDOKU_PEER" .
+          cargo test --locked --all-features --lib native_sudoku_tcp_and_datagrams -- --ignored
+
+      - name: Check CSTP and GPST over TLS 1.2 and TLS 1.3 with gVisor
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          export CORDUIT_CSTP_PEER="$RUNNER_TEMP/cstp-peer"
+          go -C tests/fixtures/cstp build -mod=readonly -o "$CORDUIT_CSTP_PEER" .
+          cargo test --locked --all-features --lib -- --ignored --test-threads=1 ssl_vpn::
+
+      - name: Check SSH UDP over a user-space dual-stack tunnel
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          export CORDUIT_SSH_TUN_PEER="$RUNNER_TEMP/ssh-tun-peer"
+          go -C tests/fixtures/ssh-tun build -mod=readonly -o "$CORDUIT_SSH_TUN_PEER" .
+          cargo test --locked --all-features --lib ssh_udp_independent_dual_stack_peer -- --ignored
+
+      - name: Check Mieru TCP and UDP associations against upstream mita
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          export CORDUIT_MIERU_PEER="$RUNNER_TEMP/mieru-peer"
+          go -C tests/fixtures/mieru build -mod=readonly -o "$CORDUIT_MIERU_PEER" .
+          cargo test --locked --all-features --test transport_interop -- --ignored --exact mieru_v3_upstream_record_modes
 
       - name: Check rule sets and loopback transports with sing-box 1.14.11
         if: runner.os == 'Linux'
@@ -443,12 +527,17 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Clippy (profile policy)
-        run: cargo clippy --locked --manifest-path scripts/profile-policy/Cargo.toml --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --manifest-path scripts/profile-policy/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path scripts/traffic-panel/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path scripts/response-filter/Cargo.toml --all-targets -- -D warnings
 
       - name: Format check
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path scripts/profile-policy/Cargo.toml -- --check
+          cargo fmt --manifest-path scripts/traffic-panel/Cargo.toml -- --check
+          cargo fmt --manifest-path scripts/response-filter/Cargo.toml -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
   # ---- Feature matrix: the optional QUIC/TUIC/Hysteria2 code must compile ---
@@ -483,7 +572,7 @@ jobs:
 
       - name: Check independent tunnel, mesh, QUIC and ShadowTLS features
         run: |
-          for feature in sstp-core ip-tunnel wireguard ikev2 sstp tailscale easytier quic tuic hysteria hysteria2 shadowtls; do
+          for feature in sstp-core cstp-core gpst-core sudoku-core naive-core snell-core shadowtls-core mieru-core ip-tunnel wireguard ikev2 sstp tailscale easytier quic tuic hysteria hysteria2 shadowtls; do
             cargo check --locked --no-default-features --features "$feature" --lib
           done
 
@@ -492,6 +581,7 @@ jobs:
           rustup target add x86_64-unknown-none
           cargo check --locked --no-default-features --target x86_64-unknown-none
           cargo check --locked --no-default-features --features reality-core --target x86_64-unknown-none
+          cargo check --locked --no-default-features --features sudoku-core,naive-core,cstp-core,gpst-core,snell-core,shadowtls-core,mieru-core,wireguard-core,sstp-core --target x86_64-unknown-none
       - name: Test (no_std core)
         run: cargo test --locked --no-default-features --features reality-core --lib
 

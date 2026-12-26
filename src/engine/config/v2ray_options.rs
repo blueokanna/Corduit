@@ -80,6 +80,7 @@ impl VlessFlow {
 }
 
 pub(in crate::engine) struct VlessOptions {
+    pub tls_enabled: bool,
     pub server: String,
     pub port: u16,
     pub transport: Transport,
@@ -123,20 +124,16 @@ impl VlessOptions {
                 .ok_or_else(|| Error::config(format!("VLESS {key} must be boolean"))),
             None => Ok(default),
         };
-        let security = text("security")?.unwrap_or("tls").to_ascii_lowercase();
-        if !flag("tls", true)? || !matches!(security.as_str(), "tls" | "reality") {
-            return Err(Error::config("VLESS requires TLS or REALITY"));
-        }
+        let tls_enabled = flag("tls", true)?;
+        let (explicit_sni, skip_cert_verify, reality) = tls_settings(config, tls_enabled)?;
         if !matches!(text("encryption")?, None | Some("" | "none")) {
             return Err(Error::config("Unsupported VLESS encryption"));
         }
         for name in [
-            "h2-opts",
             "http-opts",
             "reality-opts",
             "xhttpSettings",
             "streamSettings",
-            "spider-x",
             "spider_x",
             "client-fingerprint",
         ] {
@@ -144,18 +141,19 @@ impl VlessOptions {
                 return Err(Error::config(format!("Unsupported VLESS option {name}")));
             }
         }
-        let mut explicit_sni = None;
-        for key in ["sni", "servername", "server-name", "server_name"] {
-            if let Some(value) = text(key)?
-                && explicit_sni.replace(value).is_some_and(|s| s != value)
-            {
-                return Err(Error::config("Conflicting VLESS server names"));
-            }
+        if let Some(path) = text("spider-x")?
+            && (path.len() > 2048 || path.contains(char::is_control))
+        {
+            return Err(Error::config("Invalid REALITY spider-x"));
         }
-        let sni = server_name(explicit_sni.unwrap_or(&server))?;
-        let skip_cert_verify = flag("skip-cert-verify", false)?;
+        let sni = explicit_sni.unwrap_or_else(|| server.clone());
         let udp_enabled = flag("udp", true)?;
-        let transport = Transport::parse(config, &sni, security == "reality")?;
+        let transport = Transport::parse(config, &sni, reality)?;
+        if !tls_enabled && matches!(transport, Transport::Http2(_)) {
+            return Err(Error::config(
+                "VLESS HTTP/2 transports require TLS or REALITY",
+            ));
+        }
         let alpn = transport.alpn(config)?;
         let flow = match text("flow")?.unwrap_or("") {
             "" => VlessFlow::None,
@@ -163,31 +161,15 @@ impl VlessOptions {
             "xtls-rprx-vision-udp443" => VlessFlow::XtlsRprxVisionUdp443,
             _ => return Err(Error::config("Unsupported VLESS flow")),
         };
-        if flow.is_vision() && !matches!(transport, Transport::Tcp) {
+        if flow.is_vision() && (!tls_enabled || !matches!(transport, Transport::Tcp)) {
             return Err(Error::config(
                 "VLESS Vision requires raw TCP over TLS 1.3 or REALITY",
             ));
         }
         let udp_encoding = PacketEncoding::parse(config, flow.is_vision())?;
-        if text("fingerprint")?.is_some_and(|s| s.trim().is_empty()) {
-            return Err(Error::config("Invalid VLESS fingerprint"));
-        }
-        for key in [
-            "public-key",
-            "public_key",
-            "short-id",
-            "short_id",
-            "mldsa65-verify",
-            "mldsa65_verify",
-        ] {
-            if text(key)?.is_some() && security != "reality" {
-                return Err(Error::config(
-                    "VLESS REALITY settings require security=reality",
-                ));
-            }
-        }
         let advanced = AdvancedTlsOptions::from_options(&config.options, &sni)?;
         Ok(Self {
+            tls_enabled,
             server,
             port,
             transport,
@@ -274,8 +256,7 @@ impl VmessOptions {
             config.options.get("alter-id"),
         ) {
             (None, None) => 0,
-            (Some(v), None) | (None, Some(v)) => v
-                .as_u64()
+            (Some(v), None) | (None, Some(v)) => crate::common::json_map::exact_u64(v)
                 .and_then(|n| u16::try_from(n).ok())
                 .ok_or_else(|| Error::config("Invalid VMess alterId"))?,
             _ => return Err(Error::config("Conflicting VMess alterId options")),

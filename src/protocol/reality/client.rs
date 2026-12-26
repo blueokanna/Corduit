@@ -15,10 +15,9 @@ use crate::protocol::tls13::{Result as Tls13Result, Tls13Error};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use courierust::courierust_tls::x509::Certificate;
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Timeout for the TLS handshake (a REALITY server answers quickly, but a
@@ -49,6 +48,27 @@ pub struct RealityClientOptions {
 }
 
 impl RealityClientOptions {
+    /// Ordinary streams and Vision's record reader share the same TLS authentication.
+    pub(crate) fn tls_config(&self, alpn: Vec<String>, now: i64) -> Tls13ClientConfig {
+        let auth_key = AuthKeySlot::default();
+        let hook = RealityHook {
+            server_public: self.public_key,
+            short_id: self.short_id.clone(),
+            auth_key: auth_key.clone(),
+            timestamp: now as u32,
+        };
+        Tls13ClientConfig {
+            server_name: self.server_name.clone(),
+            alpn,
+            fingerprint: self.fingerprint.clone(),
+            now,
+            verify: false,
+            auth: Some(Box::new(RealityAuth { auth_key })),
+            hello_hook: Some(Box::new(hook)),
+            ..Default::default()
+        }
+    }
+
     /// Parse the REALITY fields out of an outbound's `options` map.
     ///
     /// Every missing or malformed field is an error naming the field; no
@@ -142,13 +162,17 @@ impl RealityClientOptions {
 
 fn decode_public_key(text: &str) -> RealityResult<[u8; 32]> {
     let trimmed = text.trim();
-    // A 64-character hex string is accepted as well; the reference prints
-    // X25519 keys in base64.
+    // REALITY exports unpadded base64url. Also accept standard base64 and hex.
     let bytes = if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         crate::crypto::codec::hex_decode(trimmed.as_bytes())
             .map_err(|e| RealityError::Config(alloc::format!("'public-key' hex: {e:?}")))?
     } else {
-        crate::crypto::codec::base64_decode(trimmed)
+        if !matches!(trimmed.len(), 43 | 44)
+            || (trimmed.contains(['-', '_']) && trimmed.contains(['+', '/']))
+        {
+            return Err(RealityError::Config("invalid 'public-key' encoding".into()));
+        }
+        crate::crypto::codec::base64url_decode(trimmed)
             .ok_or_else(|| RealityError::Config("'public-key' is not valid base64".into()))?
     };
     if bytes.len() != 32 {
@@ -164,9 +188,10 @@ fn decode_public_key(text: &str) -> RealityResult<[u8; 32]> {
 
 /// Shared slot between the `ClientHello` hook (which computes the auth key)
 /// and the server authentication (which checks the proof).
-type AuthKeySlot = Arc<Mutex<Option<[u8; 32]>>>;
+type AuthKeySlot = Arc<OnceLock<[u8; 32]>>;
 
 struct RealityHook {
+    timestamp: u32,
     server_public: [u8; 32],
     short_id: Vec<u8>,
     auth_key: AuthKeySlot,
@@ -175,16 +200,22 @@ struct RealityHook {
 impl ClientHelloHook for RealityHook {
     fn on_client_hello(&mut self, draft: &mut ClientHelloDraft<'_>) -> Tls13Result<()> {
         let shared = client_shared_secret(draft.key_share_private, &self.server_public);
+        if shared == [0; 32] {
+            return Err(Tls13Error::InvalidConfig(
+                "Invalid REALITY public key".into(),
+            ));
+        }
         let auth_key = derive_auth_key(&shared, draft.random);
         let meta = SessionMeta {
             version: client_version(),
-            timestamp: unix_now(),
+            timestamp: self.timestamp,
             short_id_len: self.short_id.len() as u8,
         };
         seal_session_id(&auth_key, draft.random, draft.raw, &meta, &self.short_id)
             .map_err(Tls13Error::from)?;
-        *self.auth_key.lock() = Some(auth_key);
-        Ok(())
+        self.auth_key
+            .set(auth_key)
+            .map_err(|_| Tls13Error::Protocol("Repeated REALITY ClientHello".into()))
     }
 }
 
@@ -193,25 +224,26 @@ struct RealityAuth {
 }
 
 impl ServerAuth for RealityAuth {
+    fn required_signature_scheme(&self) -> Option<u16> {
+        Some(crate::protocol::tls13::codec::SIG_ED25519)
+    }
+
     fn verify_certificate(
         &mut self,
         _leaf_der: &[u8],
         leaf: &Certificate,
         _chain: &[Vec<u8>],
     ) -> Tls13Result<()> {
-        let auth_key = (*self.auth_key.lock()).ok_or_else(|| {
+        let auth_key = self.auth_key.get().ok_or_else(|| {
             Tls13Error::Certificate(
                 "REALITY: certificate received before the session id was sealed".into(),
             )
         })?;
-        if verify_ephemeral_certificate(&auth_key, &leaf.spki.key, &leaf.signature) {
+        if verify_ephemeral_certificate(auth_key, &leaf.spki.key, &leaf.signature) {
             return Ok(());
         }
         Err(Tls13Error::Certificate(
-            "REALITY fallback: the server presented a real certificate, so this session was not \
-             authenticated by the configured public key (rejection, redirection, or a man in the \
-             middle)"
-                .into(),
+            "REALITY authentication failed: missing or invalid ephemeral certificate proof".into(),
         ))
     }
 }
@@ -226,8 +258,21 @@ pub fn connect(
     options: RealityClientOptions,
     alpn: Vec<String>,
 ) -> RealityResult<BoxStream> {
+    connect_shared(
+        crate::common::shared_socket::SharedTcpStream::new(stream),
+        options,
+        alpn,
+    )
+}
+
+pub(crate) fn connect_shared(
+    socket: crate::common::shared_socket::SharedTcpStream,
+    options: RealityClientOptions,
+    alpn: Vec<String>,
+) -> RealityResult<BoxStream> {
     let _ = &options.spider_x; // parsed for compatibility; see the module docs
 
+    let stream = socket.socket();
     let _ = stream.set_nodelay(true);
     let wire = |error: std::io::Error| RealityError::Wire(error.to_string());
     let read = stream
@@ -243,17 +288,6 @@ pub fn connect(
     stream.set_read_timeout(Some(read)).map_err(wire)?;
     stream.set_write_timeout(Some(write)).map_err(wire)?;
 
-    let auth_key: AuthKeySlot = Arc::new(Mutex::new(None));
-    let hook = RealityHook {
-        server_public: options.public_key,
-        short_id: options.short_id.clone(),
-        auth_key: auth_key.clone(),
-    };
-    let auth = RealityAuth {
-        auth_key: auth_key.clone(),
-    };
-
-    let socket = crate::common::shared_socket::SharedTcpStream::new(stream);
     let reader = socket.clone();
     let writer = socket.clone();
     let control = socket.clone();
@@ -264,16 +298,8 @@ pub fn connect(
     );
 
     let config = Tls13ClientConfig {
-        server_name: options.server_name.clone(),
-        alpn,
-        fingerprint: options.fingerprint.clone(),
-        now: unix_now_i64(),
-        roots: None,
-        verify: false,
-        auth: Some(Box::new(auth)),
-        hello_hook: Some(Box::new(hook)),
-        compatibility_ccs: true,
         shutdown_hook,
+        ..options.tls_config(alpn, unix_now_i64())
     };
 
     let tls = tls13_connect(reader, writer, config).map_err(|e| match e {
@@ -288,16 +314,35 @@ pub fn connect(
     Ok(Box::new(tls.with_socket(control)) as BoxStream)
 }
 
-fn unix_now() -> u32 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0)
-}
-
 fn unix_now_i64() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_key_encodings_are_exact_and_do_not_mix_alphabets() {
+        let key = [0xfb; 32];
+        let standard = courierust::courierust_crypto::base64::encode(&key);
+        let url = standard
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_");
+        for text in [&standard, &url, &crate::crypto::codec::hex_encode(&key)] {
+            assert_eq!(decode_public_key(text).unwrap(), key);
+        }
+        for invalid in [
+            url.replacen('-', "+", 1),
+            url[1..].to_owned(),
+            format!("{standard}="),
+            "00".repeat(31),
+        ] {
+            assert!(decode_public_key(&invalid).is_err());
+        }
+    }
 }

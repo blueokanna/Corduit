@@ -10,6 +10,7 @@ use super::config::ClientConfig;
 use super::error::Result;
 use super::{BoxStream, TlsStream};
 use crate::common::roots::{TlsCache, system_root_store};
+use courierust::courierust_fingerprint::TlsProfile;
 use courierust::courierust_tls::RootStore;
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ const RELAY_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 pub struct TlsConnector {
     inner: Arc<TlsCache<Arc<courierust::courierust_tls::TlsConnector>>>,
     config: ClientConfig,
+    profile: Option<Arc<TlsProfile>>,
     #[cfg(test)]
     fixture_roots: Option<RootStore>,
 }
@@ -38,9 +40,19 @@ impl TlsConnector {
         Ok(Self {
             inner: Arc::new(TlsCache::new()),
             config,
+            profile: None,
             #[cfg(test)]
             fixture_roots: None,
         })
+    }
+
+    /// Use a dedicated ClientHello and ticket cache for a protocol that
+    /// needs a narrower set of interoperable suites.
+    #[cfg(feature = "ip-tunnel")]
+    pub(crate) fn with_profile(config: ClientConfig, profile: TlsProfile) -> Result<Self> {
+        let mut connector = Self::new(config)?;
+        connector.profile = Some(Arc::new(profile));
+        Ok(connector)
     }
 
     #[cfg(test)]
@@ -80,7 +92,7 @@ impl TlsConnector {
                 min_version: courierust::courierust_tls::TlsVersion::Tls12,
                 max_version: courierust::courierust_tls::TlsVersion::Tls13,
                 identity: None,
-                profile: None,
+                profile: self.profile.as_deref().cloned(),
             },
         );
         Arc::new(inner)
@@ -101,12 +113,46 @@ impl TlsConnector {
         server_name: &str,
         extra_roots: &[Vec<u8>],
     ) -> Result<(BoxStream, Option<Vec<u8>>)> {
+        self.connect_shared(Arc::new(stream), server_name, extra_roots)
+    }
+
+    pub(crate) fn connect_shared(
+        &self,
+        stream: Arc<TcpStream>,
+        server_name: &str,
+        extra_roots: &[Vec<u8>],
+    ) -> Result<(BoxStream, Option<Vec<u8>>)> {
+        self.connect_checked(stream, server_name, extra_roots, &[])
+    }
+
+    pub(crate) fn connect_checked(
+        &self,
+        stream: Arc<TcpStream>,
+        server_name: &str,
+        extra_roots: &[Vec<u8>],
+        pins: &[[u8; 32]],
+    ) -> Result<(BoxStream, Option<Vec<u8>>)> {
+        self.connect_with_reader(stream.clone(), stream, server_name, extra_roots, pins)
+    }
+
+    /// A synchronous protocol driver may need to drain the TLS reader's
+    /// private buffer without blocking on another socket receive.
+    pub(crate) fn connect_with_reader<R: courierust::courierust_io::Read + Send + 'static>(
+        &self,
+        reader: R,
+        stream: Arc<TcpStream>,
+        server_name: &str,
+        extra_roots: &[Vec<u8>],
+        pins: &[[u8; 32]],
+    ) -> Result<(BoxStream, Option<Vec<u8>>)> {
         let name = self
             .config
             .server_name
             .clone()
             .unwrap_or_else(|| server_name.to_string());
-        let connector = if extra_roots.is_empty() {
+        // Resumed sessions omit the peer certificate. A pinned handshake must
+        // have its own ticket cache, even when other dials run concurrently.
+        let connector = if extra_roots.is_empty() && pins.is_empty() {
             self.inner.current(|now| self.build(now))
         } else {
             let now = std::time::SystemTime::now()
@@ -128,14 +174,18 @@ impl TlsConnector {
         stream.set_read_timeout(Some(read_timeout))?;
         stream.set_write_timeout(Some(write_timeout))?;
 
-        let arc = Arc::new(stream);
-        let tls = connector.connect(&name, arc.clone(), arc.clone())?;
+        let tls = connector.connect(&name, reader, stream.clone())?;
+        if !crate::protocol::cert::matches_spki(tls.peer_certificate(), pins) {
+            return Err(super::TlsError::Certificate(
+                "TLS server public key mismatch".into(),
+            ));
+        }
 
         // The relay needs a bounded read timeout so the writer thread is
         // never starved by a blocked reader.
-        arc.set_read_timeout(Some(RELAY_READ_TIMEOUT.min(read_timeout)))?;
+        stream.set_read_timeout(Some(RELAY_READ_TIMEOUT.min(read_timeout)))?;
 
-        let tls_stream = TlsStream::new(tls, arc);
+        let tls_stream = TlsStream::new(tls, stream);
         let peer_cert = tls_stream.peer_certificate();
         Ok((Box::new(tls_stream) as BoxStream, peer_cert))
     }

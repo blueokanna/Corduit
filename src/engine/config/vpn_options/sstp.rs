@@ -178,8 +178,8 @@ impl Options {
         let mtu = config
             .options
             .get("mtu")
-            .and_then(nextjson::Value::as_u64)
-            .unwrap_or(1400);
+            .map_or(Some(1400), crate::common::json_map::exact_u64)
+            .ok_or_else(|| Error::config("Invalid SSTP MTU"))?;
         let ipv6 = Ipv6Mode::parse(config)?;
         // The 12-bit SSTP length includes both the SSTP and PPP headers.
         if !(576..=(sstp::MAX_PACKET_LEN - 8) as u64).contains(&mtu) {

@@ -42,11 +42,12 @@ pub trait StreamHandshake: Send + Sync {
     ) -> Result<BoxStream>;
 }
 
-/// Entry handshakes that require the original socket, for example for a TLS connector.
+/// Entry handshakes share the socket registered for cancellation throughout
+/// the chain. Duplicating its OS handle would detach pending Windows reads.
 pub(super) trait SocketHandshake: Send + Sync {
     fn handshake_socket(
         &self,
-        socket: TcpStream,
+        socket: crate::common::shared_socket::SharedTcpStream,
         target: &TargetAddr,
         end: Instant,
     ) -> Result<BoxStream>;

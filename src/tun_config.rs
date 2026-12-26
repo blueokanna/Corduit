@@ -60,6 +60,36 @@ pub(crate) const DEFAULT_DNS_PORT: u16 = 53;
 
 pub(crate) type FakeIpMatcher = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
+pub(crate) const REJECT_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 244);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreRejection {
+    Reject,
+    Drop,
+    NoDrop,
+}
+
+/// Synchronous decisions made before TUN allocates an address or TCP state.
+/// Implementations must use local information only. A synthetic destination
+/// has no known IP address and DNS questions have no connection ports.
+pub trait PreMatcher: Send + Sync {
+    /// Check before buffering, then recheck the recovered name and protocol.
+    fn allows_recovery(&self, _port: u16, _observed: Option<(&str, bool)>) -> bool {
+        true
+    }
+    fn reject_dns(&self, domain: &str) -> Option<PreRejection>;
+    fn reject_syn(
+        &self,
+        source: SocketAddr,
+        domain: Option<&str>,
+        destination: Option<IpAddr>,
+        port: u16,
+    ) -> Option<PreRejection>;
+    fn reserves_reject_address(&self) -> bool {
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
     #[default]

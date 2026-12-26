@@ -2,6 +2,7 @@
 
 use super::{AddressAnswer, EngineResolver, Plan, Selection, query, retryable_dns_error};
 use crate::common::socket::dispatch_lookup;
+use courierust::courierust_net::outbound::generation;
 use recurse_x::{Name, Resolver, RrType};
 use std::io;
 use std::net::IpAddr;
@@ -9,14 +10,23 @@ use std::sync::{Arc, mpsc};
 
 #[derive(Clone)]
 pub(super) struct RoutedQuery {
+    network: u64,
     name: Name,
     pub(super) resolver: Arc<Resolver>,
+    // A dedicated direct or proxy resolver does not own the general alias
+    // table. Carry its owner through the lookup only when a name was changed.
+    alias_owner: Option<Arc<Plan>>,
     filter: AddressFilter,
 }
 
 #[derive(Clone)]
 enum AddressFilter {
     None,
+    Proxied(
+        Arc<super::proxied::ProxiedDns>,
+        super::proxied::Caches,
+        std::ops::Range<usize>,
+    ),
     Final(Arc<Plan>),
     Country {
         plan: Arc<Plan>,
@@ -35,12 +45,37 @@ impl EngineResolver {
         name: Name,
         selection: Selection,
     ) -> io::Result<RoutedQuery> {
+        let network = generation();
+        if let Some(dns) = &self.dispatch.proxied
+            && let Some(range) = dns.range(selection)
+        {
+            let (resolver, cache) = self
+                .with_live(|live, primary| {
+                    (
+                        primary.clone(),
+                        live.proxied.get_or_init(|| dns.caches()).clone(),
+                    )
+                })
+                .ok_or_else(|| self.no_resolver(&name))?;
+            return Ok(RoutedQuery {
+                alias_owner: None,
+                network,
+                name,
+                resolver,
+                filter: AddressFilter::Proxied(dns.clone(), cache, range),
+            });
+        }
+        if selection != Selection::Default {
+            if self.dispatch.is_empty_answer(selection) {
+                return Err(super::NegativeDnsAnswer::NoData.into_error());
+            }
+            let resolver = self
+                .with_live(|live, primary| self.dispatch.resolver(selection, primary, &live.groups))
+                .ok_or_else(|| self.no_resolver(&name))??;
+            return Ok(RoutedQuery::direct(name, resolver, network));
+        }
         let (primary, separate) = self.live().ok_or_else(|| self.no_resolver(&name))?;
         let dns = &primary.config().dns;
-        if selection != Selection::Default {
-            let resolver = self.dispatch.resolver(selection, &primary)?;
-            return Ok(RoutedQuery::direct(name, resolver));
-        }
         let (resolver, filter) =
             if !self.plan.fallback.is_empty() && dns.fallback.forces_fallback(&name) {
                 let resolver = match separate {
@@ -53,7 +88,7 @@ impl EngineResolver {
                 // An empty default would switch RecurseX to root recursion.
                 return Err(self.no_resolver(&name));
             } else if self.plan.fallback.is_empty() {
-                return Ok(RoutedQuery::direct(name, primary));
+                return Ok(RoutedQuery::direct(name, primary, network));
             } else if self.plan.country.is_some() {
                 (
                     primary,
@@ -66,6 +101,8 @@ impl EngineResolver {
                 (primary, AddressFilter::Final(Arc::clone(&self.plan)))
             };
         Ok(RoutedQuery {
+            alias_owner: None,
+            network,
             name,
             resolver,
             filter,
@@ -74,18 +111,64 @@ impl EngineResolver {
 }
 
 impl RoutedQuery {
-    pub(super) fn direct(name: Name, resolver: Arc<Resolver>) -> Self {
+    pub(super) fn direct(name: Name, resolver: Arc<Resolver>, network: u64) -> Self {
         Self {
+            alias_owner: None,
+            network,
             name,
             resolver,
             filter: AddressFilter::None,
         }
     }
 
+    pub(super) fn with_alias_owner(mut self, owner: Option<Arc<Plan>>) -> Self {
+        self.alias_owner = owner;
+        self
+    }
+
+    pub(super) fn answer(&self, request: &recurse_x::Message) -> recurse_x::Message {
+        if generation() != self.network {
+            return request.error_response(recurse_x::Rcode::SERVFAIL);
+        }
+        match &self.filter {
+            AddressFilter::Proxied(dns, cache, range) => {
+                dns.answer(request, &self.resolver, cache, range.clone())
+            }
+            _ => self.resolver.handle_query(request, None),
+        }
+    }
+
     pub(super) fn family(&self, rr_type: RrType) -> io::Result<AddressAnswer> {
-        let first = query(&self.resolver, &self.name, rr_type);
+        // An A lookup may still be waiting for a worker when the AAAA leg
+        // finishes. Never start that work on a retired route.
+        self.check_network()?;
+        let result = self.lookup(rr_type);
+        self.check_network()?;
+        result
+    }
+
+    fn check_network(&self) -> io::Result<()> {
+        if generation() != self.network {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "DNS route retired",
+            ));
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, rr_type: RrType) -> io::Result<AddressAnswer> {
+        let aliases = self.alias_owner.as_ref().map(|plan| &plan.aliases);
+        if let AddressFilter::Proxied(dns, cache, range) = &self.filter {
+            let request = recurse_x::Message::query(0, self.name.clone(), rr_type, true);
+            let reply = dns.resolve(&request, &self.resolver, cache, range.clone())?;
+            let mut result = super::address_result(&self.name, &reply.data, aliases)?;
+            result.ttl = result.ttl.min(reply.ttl);
+            return Ok(result);
+        }
+        let first = query(&self.resolver, &self.name, rr_type, aliases);
         let (policy, answer) = match &self.filter {
-            AddressFilter::None => return first,
+            AddressFilter::None | AddressFilter::Proxied(..) => return first,
             AddressFilter::Final(plan) => (&plan.suspect, first?),
             AddressFilter::Country { plan, retry } => {
                 match first {
@@ -102,7 +185,11 @@ impl RoutedQuery {
                     _ => {}
                 }
                 let fallback = retry.as_ref().ok_or_else(|| unavailable(&self.name))?;
-                (&plan.suspect, query(fallback, &self.name, rr_type)?)
+                self.check_network()?;
+                (
+                    &plan.suspect,
+                    query(fallback, &self.name, rr_type, aliases)?,
+                )
             }
         };
         // RecurseX filters primary answers. Final answers still have to pass
@@ -116,7 +203,10 @@ impl RoutedQuery {
         Ok(answer)
     }
 
-    pub(super) fn both(self) -> io::Result<(Vec<IpAddr>, Vec<IpAddr>)> {
+    pub(super) fn addresses(self, ipv6: bool) -> io::Result<(Vec<IpAddr>, Vec<IpAddr>)> {
+        if !ipv6 {
+            return Ok((self.family(RrType::A)?.addresses, Vec::new()));
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         let a = self.clone();
         let (v4, v6) = if dispatch_lookup(move || {

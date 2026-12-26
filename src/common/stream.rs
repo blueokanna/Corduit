@@ -162,6 +162,12 @@ pub(crate) mod handshake;
 
 /// A synchronous duplex byte stream with peer metadata and half-close.
 pub trait SyncStream: Read + Write + Send {
+    /// Multi-socket transports can interrupt pending I/O while later relay
+    /// hops negotiate. The caller detaches the hook before returning the stream.
+    fn setup_cancellation(&self) -> Option<CancellationToken> {
+        None
+    }
+
     /// Complete a deferred inbound handshake after the outbound is established,
     /// before any application byte or shared socket handle reaches the relay.
     fn on_relay_ready(&mut self) -> io::Result<()> {
@@ -270,7 +276,6 @@ impl SharedStream {
         Self(Arc::new(handle))
     }
 
-    #[cfg(feature = "ip-tunnel")]
     pub(crate) fn from_arc(handle: Arc<dyn StreamHandle>) -> Self {
         Self(handle)
     }
@@ -394,6 +399,11 @@ impl Write for PrefixedStream {
 }
 
 impl SyncStream for PrefixedStream {
+    #[cfg(any(unix, windows))]
+    fn poll_source(&self) -> Option<PollSource> {
+        self.inner.poll_source()
+    }
+
     fn finish_write(&mut self) -> io::Result<()> {
         self.inner.finish_write()
     }
@@ -581,6 +591,10 @@ impl<T: SyncStream + ?Sized> SyncStream for &mut T {
 pub struct PollSource(pub(crate) Arc<TcpStream>);
 
 impl SyncStream for Box<dyn SyncStream> {
+    fn setup_cancellation(&self) -> Option<CancellationToken> {
+        (**self).setup_cancellation()
+    }
+
     fn on_relay_ready(&mut self) -> io::Result<()> {
         (**self).on_relay_ready()
     }
@@ -883,13 +897,16 @@ impl RelayControl {
         Ok(())
     }
 
-    fn stop(&self) {
+    /// Only the direction initiating shutdown owns the terminal I/O error.
+    /// Releasing the partner can itself produce a socket error on Windows.
+    fn stop(&self) -> bool {
         if self.finished.swap(true, Ordering::AcqRel) {
-            return;
+            return false;
         }
         for side in self.sides.iter().filter_map(Weak::upgrade) {
             side.release();
         }
+        true
     }
 }
 
@@ -1018,15 +1035,13 @@ fn copy_direction(
                 continue;
             }
             Err(e) => {
-                control.stop();
-                return Err(e);
+                return if control.stop() { Err(e) } else { Ok(()) };
             }
         };
 
         prefix.observe(&buf.bytes[..n]);
         if let Err(e) = dst.write_all(&buf.bytes[..n], control) {
-            control.stop();
-            return Err(e);
+            return if control.stop() { Err(e) } else { Ok(()) };
         }
 
         {

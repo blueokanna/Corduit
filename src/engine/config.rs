@@ -6,6 +6,7 @@ mod controller;
 mod fields;
 pub(super) mod group_options;
 mod icon;
+pub(super) mod sudoku_options;
 pub use icon::{IconMetadata, MaterialIcon, MaterialSymbolFamily};
 pub(super) mod listener_options;
 pub(super) mod masque_options;
@@ -34,13 +35,18 @@ use crate::dns::engine_resolver::{
     default_max_ttl_cap, default_negative_ttl_cap, default_query_budget_ms,
     default_stale_window_secs,
 };
+pub(crate) mod sniffer;
 mod tun;
+pub use sniffer::{SniffProtocol, SniffProtocols, SnifferSettings};
 pub mod validator;
 mod wire;
 pub use tun::TunSettings;
 
 pub(super) use import::provider_candidates;
-pub use import::{ImportedConfig, import_config_json, parse_clash_rule};
+pub use import::{
+    ImportReport, ImportedConfig, ModuleImportOptions, ModuleRepair, ProfileEdits,
+    SystemProxyEdits, SystemProxyExceptions, import_config_json, parse_clash_rule, presets,
+};
 pub(crate) use import::{codec, provider_nodes, split_ffi_profile};
 pub(super) use node_fields::validate_node_options;
 
@@ -111,6 +117,9 @@ impl Config {
 /// General configuration
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
 pub struct GeneralConfig {
+    /// Absent settings preserve automatic, rule-driven observation.
+    #[njson(default)]
+    pub sniffer: Option<SnifferSettings>,
     #[njson(default)]
     pub tun: TunSettings,
 
@@ -168,6 +177,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
+            sniffer: None,
             tun: TunSettings::default(),
             socks_port: None,
             mixed_port: None,
@@ -264,6 +274,10 @@ pub struct DnsConfig {
     #[njson(default)]
     pub enable: bool,
 
+    /// Allow AAAA lookups. The address family of the DNS server is independent.
+    #[njson(default = "default_enabled_true")]
+    pub ipv6: bool,
+
     /// Address the client-facing DNS server listens on.
     #[njson(default = "default_dns_listen")]
     pub listen: String,
@@ -346,14 +360,30 @@ pub struct DnsConfig {
     #[njson(default = "default_fake_ip_ttl", alias = "fake_ip_ttl")]
     pub fake_ip_ttl: u32,
 
-    /// Static host entries, answered without asking anyone.
+    /// Static host entries. Each value is an IP or an ordered comma-separated list.
     #[njson(default)]
     #[njson(with = "crate::common::json_map")]
     pub hosts: std::collections::HashMap<String, String>,
 
+    /// Exact local DNS aliases. Each target is resolved under its own policy.
+    #[njson(default, with = "crate::common::json_map")]
+    pub aliases: HashMap<String, String>,
+
     /// Whether `hosts` is consulted at all.
     #[njson(default = "default_enabled_true", alias = "use_hosts")]
     pub use_hosts: bool,
+
+    /// Send a matching static host address as the final proxy destination.
+    /// This never invokes a resolver or changes the domain used for routing.
+    #[njson(default, alias = "use_local_host_item_for_proxy")]
+    pub use_local_host_item_for_proxy: bool,
+
+    /// Route DNS transport connections through the active outbound mode.
+    #[njson(default, alias = "encrypted_dns_follow_outbound_mode")]
+    pub encrypted_dns_follow_outbound_mode: bool,
+    /// Query all encrypted default endpoints within one shared deadline.
+    #[njson(default, alias = "concurrent_encrypted_dns")]
+    pub concurrent_encrypted_dns: bool,
 
     /// Entries the resolver's forward cache may hold.
     #[njson(default = "default_dns_cache_size", alias = "cache_size")]
@@ -389,7 +419,17 @@ impl DnsConfig {
     /// Built here rather than in the resolver so the dependency runs one way:
     /// the engine knows about DNS, DNS does not know about engine config.
     pub fn resolver_settings(&self) -> crate::dns::engine_resolver::EngineDnsSettings {
+        let mut hosts = HashMap::new();
+        let mut host_lists = HashMap::new();
+        for (name, addresses) in self.active_hosts() {
+            if let [ip] = addresses.as_slice() {
+                hosts.insert(name.to_owned(), *ip);
+            } else {
+                host_lists.insert(name.to_owned(), addresses);
+            }
+        }
         crate::dns::engine_resolver::EngineDnsSettings {
+            ipv6: self.ipv6,
             nameservers: self.nameservers.clone(),
             fallback: self.fallback.clone(),
             default_nameserver: self.default_nameserver.clone(),
@@ -403,11 +443,13 @@ impl DnsConfig {
                 .collect(),
             direct_servers: self.direct_nameserver.clone(),
             direct_follow_policy: self.direct_nameserver_follow_policy,
+            use_local_host_item_for_proxy: self.use_local_host_item_for_proxy && self.use_hosts,
+            follow_outbound: self.encrypted_dns_follow_outbound_mode,
+            concurrent_encrypted_dns: self.concurrent_encrypted_dns,
             policy: self.nameserver_policy.clone(),
-            hosts: self
-                .active_hosts()
-                .map(|(name, ip)| (name.to_owned(), ip))
-                .collect(),
+            hosts,
+            host_lists,
+            aliases: self.aliases.clone(),
             cache_size: self.cache_size,
             query_budget_ms: self.query_budget_ms,
             max_ttl_cap: self.max_ttl_cap,
@@ -435,11 +477,25 @@ impl DnsConfig {
             .map_err(|error| format!("invalid fake-ip-range '{}': {error}", self.fake_ip_range))
     }
 
-    pub(crate) fn active_hosts(&self) -> impl Iterator<Item = (&str, std::net::IpAddr)> {
+    pub(super) fn host_addresses(value: &str) -> Option<Vec<std::net::IpAddr>> {
+        let mut addrs = Vec::new();
+        for (i, item) in value.split(',').enumerate() {
+            if i >= 128 {
+                return None;
+            }
+            let address = item.trim().parse().ok()?;
+            if !addrs.contains(&address) {
+                addrs.push(address);
+            }
+        }
+        Some(addrs)
+    }
+
+    pub(crate) fn active_hosts(&self) -> impl Iterator<Item = (&str, Vec<std::net::IpAddr>)> {
         self.hosts
             .iter()
             .filter(|_| self.use_hosts)
-            .filter_map(|(name, value)| Some((name.as_str(), value.trim().parse().ok()?)))
+            .filter_map(|(name, value)| Some((name.as_str(), Self::host_addresses(value)?)))
     }
 
     /// Look up an exact configuration key. Runtime wildcard matching uses RecurseX.
@@ -459,6 +515,7 @@ impl Default for DnsConfig {
     fn default() -> Self {
         Self {
             enable: false,
+            ipv6: true,
             listen: default_dns_listen(),
             nameservers: default_dns_nameservers(),
             fallback: Vec::new(),
@@ -475,7 +532,11 @@ impl Default for DnsConfig {
             fake_ip_filter: Vec::new(),
             fake_ip_ttl: default_fake_ip_ttl(),
             hosts: std::collections::HashMap::new(),
+            aliases: HashMap::new(),
             use_hosts: true,
+            use_local_host_item_for_proxy: false,
+            encrypted_dns_follow_outbound_mode: false,
+            concurrent_encrypted_dns: false,
             cache_size: default_dns_cache_size(),
             query_budget_ms: default_query_budget_ms(),
             max_ttl_cap: default_max_ttl_cap(),
@@ -512,7 +573,7 @@ pub struct InboundConfig {
 }
 
 /// Outbound configuration
-#[derive(Debug, Clone, PartialEq, NsonDeserialize)]
+#[derive(Clone, PartialEq, NsonDeserialize)]
 #[njson(try_from = "crate::common::json_map::CheckedValue")]
 pub struct OutboundConfig {
     /// Outbound type
@@ -531,6 +592,20 @@ pub struct OutboundConfig {
     /// Protocol-specific options
     #[njson(flatten)]
     pub options: HashMap<String, nextjson::Value>,
+}
+
+// Options contain session cookies, private keys, passwords and nested
+// protocol credentials. Diagnostic output must never print their values.
+impl std::fmt::Debug for OutboundConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundConfig")
+            .field("outbound_type", &self.outbound_type)
+            .field("tag", &self.tag)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("option_count", &self.options.len())
+            .finish()
+    }
 }
 
 impl OutboundConfig {
@@ -617,6 +692,23 @@ pub struct RuleConfig {
     #[njson(default)]
     pub no_resolve: bool,
 
+    /// Also test the observed TLS SNI or HTTP authority on domain predicates.
+    #[njson(default)]
+    pub extended_matching: bool,
+
+    /// Prioritize this rejection and check it before a TUN DNS reply or SYN-ACK.
+    #[njson(default)]
+    pub pre_matching: bool,
+
+    /// Answer a visible URL rejection with a transparent GIF instead of an error.
+    #[njson(default)]
+    pub reject_tinygif: bool,
+
+    /// Explicit REJECT-DROP (true) or REJECT-NO-DROP (false). When absent,
+    /// ordinary rejections use the router's per-destination rate limit.
+    #[njson(default)]
+    pub reject_drop: Option<bool>,
+
     /// Child rules for `and` / `or` / `not`.
     ///
     /// Decoded on demand rather than typed as `Vec<RuleConfig>`: the derived
@@ -643,6 +735,10 @@ impl Default for RuleConfig {
             outbound: String::new(),
             process_name: None,
             no_resolve: false,
+            extended_matching: false,
+            pre_matching: false,
+            reject_tinygif: false,
+            reject_drop: None,
             rules: Vec::new(),
         }
     }
@@ -765,12 +861,15 @@ pub enum OutboundType {
     AnyTls,
     Ssh,
     Mieru,
+    Sudoku,
     OpenVpn,
     ShadowQuic,
     Masque,
     ConnectIp,
     Ikev2,
     Sstp,
+    AnyConnect,
+    GlobalProtect,
     Tailscale,
     Easytier,
     Socks5,
@@ -809,12 +908,15 @@ impl_config_enum!(OutboundType {
     AnyTls => "anytls",
     Ssh => "ssh",
     Mieru => "mieru",
+    Sudoku => "sudoku",
     OpenVpn => "openvpn",
     ShadowQuic => "shadowquic",
     Masque => "masque" | "connect-udp",
     ConnectIp => "connect-ip",
     Ikev2 => "ikev2" | "ike" | "ipsec" | "ipsec-ikev2",
     Sstp => "sstp",
+    AnyConnect => "anyconnect" | "cstp",
+    GlobalProtect => "globalprotect" | "global-protect" | "gpst" | "globalconnect",
     Tailscale => "tailscale" | "ts",
     Easytier => "easytier" | "et",
     Socks5 => "socks5" | "socks",
@@ -858,7 +960,12 @@ impl OutboundType {
     pub const fn disabled_feature(self) -> Option<&'static str> {
         match self {
             OutboundType::Wireguard if !cfg!(feature = "wireguard") => Some("wireguard"),
-            OutboundType::ConnectIp | OutboundType::OpenVpn if !cfg!(feature = "ip-tunnel") => {
+            OutboundType::ConnectIp
+            | OutboundType::OpenVpn
+            | OutboundType::AnyConnect
+            | OutboundType::GlobalProtect
+                if !cfg!(feature = "ip-tunnel") =>
+            {
                 Some("ip-tunnel")
             }
             OutboundType::ShadowQuic if !cfg!(feature = "quic") => Some("quic"),
@@ -926,6 +1033,10 @@ pub enum RuleType {
     ProcessNameRegex,
     ProcessPathRegex,
     Network,
+    /// Application protocol observed on a packet or visible HTTP exchange.
+    Protocol,
+    /// Form of the destination supplied by the client, before DNS or sniffing.
+    HostnameType,
     RuleSet,
     /// Match the source against a provider declared with behavior `ipcidr`.
     SrcRuleSet,
@@ -979,6 +1090,8 @@ impl_config_enum!(RuleType {
     ProcessNameRegex => "process-name-regex" | "process_name_regex",
     ProcessPathRegex => "process-path-regex" | "process_path_regex",
     Network => "network",
+    Protocol => "protocol",
+    HostnameType => "hostname-type" | "hostname_type",
     RuleSet => "rule-set" | "rule_set",
     SrcRuleSet => "src-rule-set" | "src_rule_set",
     Geosite => "geosite",
