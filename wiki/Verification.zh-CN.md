@@ -278,7 +278,7 @@ DIRECT 和 ShadowsocksR 的断开测试保留客户端接收端，核对旧映�
 
 SSH 测试连接 `127.0.0.1`，固定服务端的 Ed25519 主机公钥。设置 `CORDUIT_SSH_TEST_PORT`、`CORDUIT_SSH_TEST_USER`、`CORDUIT_SSH_TEST_HOST_KEY`，再从 `CORDUIT_SSH_TEST_PASSWORD` 和 `CORDUIT_SSH_TEST_PRIVATE_KEY` 中选择一项。服务端需允许 `direct-tcpip` 访问回环目标。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::ssh::tests::sshd_loopback`。目标端等到 EOF 后回传全部 3,145,741 字节。Alpine 虚拟机中的 OpenSSH 10.2p1 已通过两种认证测试。Linux CI 在独立网络命名空间运行公钥用例。[测试](../src/engine/outbound/ssh/tests.rs) · [验收脚本](../scripts/check_native_peers.sh)
 
-Linux UDP 用例使用 `PermitTunnel point-to-point` 和预配置的 `tun75`。OpenSSH 10.2p1 通过了达到内层 MTU 的 IPv6 数据报、双地址族多回复、跨 SSH 流控窗口及 256 KiB 阈值换钥传输。用例沿用 TCP 测试的主机公钥固定与认证配置。[验收脚本](../scripts/check_native_peers.sh)
+Linux UDP 用例使用 `PermitTunnel point-to-point` 和预配置的 `tun75`。单条经认证的 SSH 会话在每个地址族上传输 553 个数据报，覆盖奇数长度载荷和达到内层 MTU 的 IPv6 报文。用例逐包校验两份回复，覆盖客户端接收窗口更新及 256 KiB 阈值换钥。Alpine 虚拟机中的 OpenSSH 10.2p1 亦通过了双栈 UDP、流控与换钥验证。[验收脚本](../scripts/check_native_peers.sh)
 
 Mieru v3 测试读取 `CORDUIT_MIERU_PORT`、`CORDUIT_MIERU_USER` 和 `CORDUIT_MIERU_PASSWORD`。对端在 `127.0.0.1` 上监听 TCP，并为测试用户启用 `allowLoopbackIP`。执行 `cargo test --locked --all-features --test transport_interop -- --ignored --exact mieru_v3_loopback`。官方 `mita` v3.41.0 Linux amd64 发行版已在仅开放回环网络的虚拟机中通过，覆盖 TCP CONNECT、HTTP CONNECT 第二跳、UDP 映射复用、双客户端回包和单次交换，外层均为 TCP。[测试](../tests/transport_interop.rs) · [Mieru 发行版](https://github.com/enfein/mieru/releases/tag/v3.41.0)
 

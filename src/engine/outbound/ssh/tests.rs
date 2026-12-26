@@ -241,17 +241,26 @@ fn check_tunnel_replies(proxy: &SshOutbound, target: TargetAddr, count: u16) {
     let sink = UdpReplySink::new(move |address, bytes| {
         let _ = tx.send((address.clone(), bytes.to_vec()));
     });
-    for i in 0..count {
-        // Alternate odd-length packets and full-MTU IPv6 datagrams.
+    let mut datagrams = (0..count).map(|i| {
         let mut payload = vec![i as u8; 1352 - usize::from(i % 2)];
         payload[..2].copy_from_slice(&i.to_be_bytes());
-        proxy.udp_submit(&target, &payload, &sink).unwrap();
-        for expected in [payload.as_slice(), b"second"] {
-            let (source, bytes) = rx
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap_or_else(|error| panic!("{target:?} packet {i}: {error}"));
-            assert_eq!(source, target);
-            assert_eq!(bytes, expected);
+        (i, payload)
+    });
+    while let Some(first) = datagrams.next() {
+        let batch = [Some(first), datagrams.next()];
+        for (i, payload) in batch.iter().flatten() {
+            proxy
+                .udp_submit(&target, payload, &sink)
+                .unwrap_or_else(|error| panic!("{target:?} send packet {i}: {error}"));
+        }
+        for (i, payload) in batch.into_iter().flatten() {
+            for (reply, expected) in [payload.as_slice(), b"second"].into_iter().enumerate() {
+                let (source, bytes) = rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap_or_else(|error| panic!("{target:?} packet {i} reply {reply}: {error}"));
+                assert_eq!(source, target, "packet {i} reply {reply}");
+                assert_eq!(bytes, expected, "{target:?} packet {i} reply {reply}");
+            }
         }
     }
 }
@@ -275,7 +284,6 @@ fn ssh_udp_independent_dual_stack_peer() {
         .unwrap();
     let (port, pin) = ready.trim().split_once(' ').unwrap();
     let proxy = connected_tunnel(config(port.parse().unwrap(), pin));
-    // Cross the independent peer's 2 MiB channel window on a single login.
     for address in ["10.75.0.1:5353", "[fd75::1]:5353"] {
         check_tunnel_replies(&proxy, TargetAddr::Ip(address.parse().unwrap()), 820);
     }
@@ -288,6 +296,8 @@ fn ssh_udp_independent_dual_stack_peer() {
 #[ignore = "requires PermitTunnel and a provisioned loopback OpenSSH peer"]
 fn sshd_udp_loopback() {
     use std::net::UdpSocket;
+
+    const DATAGRAMS_PER_FAMILY: u16 = 553;
     let proxy = connected_tunnel(external_sshd_config());
     for origin in ["10.75.0.1:0", "[fd75::1]:0"] {
         let socket = UdpSocket::bind(origin).unwrap();
@@ -297,15 +307,13 @@ fn sshd_udp_loopback() {
         let target = TargetAddr::Ip(socket.local_addr().unwrap());
         let worker = thread::spawn(move || {
             let mut received = [0; 1500];
-            // More than one SSH window in each direction, with packet sizes
-            // checking that the two replies preserve datagram boundaries.
-            for _ in 0..553 {
+            for _ in 0..DATAGRAMS_PER_FAMILY {
                 let (n, source) = socket.recv_from(&mut received).unwrap();
                 socket.send_to(&received[..n], source).unwrap();
                 socket.send_to(b"second", source).unwrap();
             }
         });
-        check_tunnel_replies(&proxy, target, 553);
+        check_tunnel_replies(&proxy, target, DATAGRAMS_PER_FAMILY);
         worker.join().unwrap();
     }
     proxy.disconnect().unwrap();

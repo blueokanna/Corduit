@@ -36,7 +36,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 wait_for_peer() {
-    for attempt in $(seq 1 100); do
+    for _ in $(seq 1 100); do
         if ! kill -0 "$peer_pid" 2>/dev/null; then break; fi
         if grep -Fq "$1" "$2"; then return; fi
         sleep 0.1
