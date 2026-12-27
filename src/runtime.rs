@@ -178,11 +178,12 @@ pub(crate) fn with_instance_legacy<T>(
 ///
 /// `initialize_corduit` and `start_proxy_from_yaml` do exactly this; they differ
 /// only in the shape of the JSON they were handed, so the replacement itself
-/// lives here. The previous instance must stop before the new one binds the
-/// same ports, hence the pause.
+/// lives here. The previous instance releases its listeners before publication.
 pub(crate) fn install_instance_locked(
     core_config: Config,
     providers: ProfileProviders,
+    stop_replaced_controller: impl FnOnce(),
+    dashboard_reload: crate::engine::proxy::DashboardReload,
 ) -> Result<()> {
     if tun_attached() {
         return Err(CorduitError::Config(
@@ -198,18 +199,15 @@ pub(crate) fn install_instance_locked(
     corduit.proxy_manager().router().validate_resources()?;
     if let Some(running) = instance.as_ref() {
         tracing::info!("Stopping the running engine before re-initialization");
+        stop_replaced_controller();
         if let Err(error) = running.stop() {
             tracing::warn!("error while stopping the previous instance: {error}");
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
     }
     // A failed Geo resource check must leave the running resolver and its writers intact.
     corduit
         .proxy_manager()
-        .set_dashboard_reload(|manager, config| {
-            reload_dashboard_for(&CORDUIT_INSTANCE, tun_attached, manager, config)
-                .map_err(|error| crate::engine::Error::config(error.to_string()))
-        });
+        .set_dashboard_reload(dashboard_reload);
     corduit.apply_network_settings();
     *instance = Some(corduit);
     Ok(())
@@ -219,28 +217,26 @@ pub(crate) fn install_instance_locked(
 ///
 /// The two reload entry points differ only in how they obtain a core config,
 /// so the reload itself is here.
-pub(crate) fn reload_with(core_config: Config, providers: ProfileProviders) -> Result<()> {
+pub(crate) fn reload_with(
+    core_config: Config,
+    reload: impl FnOnce(&mut crate::engine::Corduit, Config) -> Result<()>,
+) -> Result<()> {
     let _lifecycle = handles::TUN_LIFECYCLE_LOCK.lock();
     let attached = tun_attached();
     with_instance_mut(|corduit| {
         validate_tun_transition(corduit.config(), &core_config, attached)?;
-        corduit
-            .reload_with_providers(
-                core_config,
-                providers.rule_providers,
-                providers.proxy_providers,
-            )
-            .map_err(CorduitError::from)
+        reload(corduit, core_config)
     })
 }
 
 /// REST servers can also be embedded with an independent manager. Only the
 /// process engine owns the active TUN, resolver and DNS listener.
-fn reload_dashboard_for(
+pub(crate) fn reload_dashboard_for(
     installed: &parking_lot::RwLock<Option<crate::engine::Corduit>>,
     attached: impl FnOnce() -> bool,
     manager: &std::sync::Arc<crate::engine::proxy::ProxyManager>,
     config: Config,
+    reload: impl FnOnce(&mut crate::engine::Corduit, Config) -> Result<()>,
 ) -> Result<()> {
     let _lifecycle = handles::TUN_LIFECYCLE_LOCK.lock();
     let mut instance = installed.write();
@@ -248,7 +244,7 @@ fn reload_dashboard_for(
         && std::sync::Arc::ptr_eq(manager, &engine.proxy_manager())
     {
         validate_tun_transition(engine.config(), &config, attached())?;
-        return engine.reload(config).map_err(CorduitError::from);
+        return reload(engine, config);
     }
     drop(instance);
     drop(_lifecycle);
@@ -566,6 +562,15 @@ fn client_dns_policy(
     let router = engine.proxy_manager().router();
     let weak = std::sync::Arc::downgrade(&router);
     settings.pre_match = Some(weak);
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "ios",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    if config.general.tun.auto_route {
+        validate_fake_ip_routes(config)?;
+    }
     let matcher = if settings.mode == crate::netstack::solidtcp::ClientDnsMode::FakeIp
         && !settings.interception.native()
     {
@@ -574,6 +579,43 @@ fn client_dns_policy(
         None
     };
     Ok((settings, matcher))
+}
+
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn validate_fake_ip_routes(config: &Config) -> Result<()> {
+    use crate::engine::config::DnsMode;
+    let tun = &config.general.tun;
+    let mode = tun.dns_mode.trim();
+    if config.dns.enhanced_mode != DnsMode::FakeIp
+        || mode.eq_ignore_ascii_case("native")
+        || mode.eq_ignore_ascii_case("disabled")
+    {
+        return Ok(());
+    }
+    let pool: ipnet::IpNet = config
+        .dns
+        .fake_ip_range
+        .trim()
+        .parse()
+        .map_err(|error| CorduitError::Config(format!("Invalid TUN Fake-IP range: {error}")))?;
+    let pool = pool.trunc();
+    let exclusions = tun.exclusions()?;
+    if let Some(prefix) = crate::tun_config::system_bypass()
+        .iter()
+        .chain(&exclusions)
+        .find(|prefix| prefix.contains(&pool) || pool.contains(*prefix))
+    {
+        return Err(CorduitError::Config(format!(
+            "TUN Fake-IP range {pool} overlaps excluded route {prefix}"
+        )));
+    }
+    Ok(())
 }
 
 /// The credentials the TUN stack must present to the engine's own SOCKS5
@@ -781,17 +823,6 @@ pub fn stop_tun_mode() -> std::result::Result<(), String> {
     }
 }
 
-pub fn initialize_corduit(config_json: String) -> Result<()> {
-    tracing::info!("Initializing corduit...");
-
-    let (core_config, providers) = parse_ffi_profile(&config_json)?;
-    let _lifecycle = handles::TUN_LIFECYCLE_LOCK.lock();
-    install_instance_locked(core_config, providers)?;
-
-    tracing::info!("Corduit initialized successfully");
-    Ok(())
-}
-
 /// Start the engine-side transparent TCP listener used by the Android root
 /// backend. Firewall installation remains outside Corduit so command parsing
 /// and privilege boundaries stay in the platform layer.
@@ -852,16 +883,10 @@ pub(crate) fn stop_engine_locked() -> Result<()> {
         return Ok(());
     }
 
-    std::thread::sleep(std::time::Duration::from_millis(500));
     *CORDUIT_INSTANCE.write() = None;
 
     tracing::info!("Corduit proxy server stopped successfully");
     Ok(())
-}
-
-pub fn reload_corduit(config_json: String) -> Result<()> {
-    let (core_config, providers) = parse_ffi_profile(&config_json)?;
-    reload_with(core_config, providers)
 }
 
 pub fn get_corduit_status() -> Result<ProxyStatus> {
@@ -1227,11 +1252,12 @@ pub(crate) struct ProfileProviders {
     pub(crate) proxy_providers: Vec<ProxyProviderConfig>,
 }
 
-fn parse_ffi_profile(input: &str) -> Result<(Config, ProfileProviders)> {
+pub(crate) fn parse_ffi_profile(input: &str) -> Result<(Config, ProfileProviders)> {
     let (value, proxy_providers, rule_providers) = crate::engine::config::split_ffi_profile(input)
         .map_err(|e| CorduitError::Parse(e.to_string()))?;
-    let config = nextjson::from_value(value)
-        .map_err(|_| CorduitError::Parse("Invalid JSON engine configuration".into()))?;
+    let config = nextjson::from_value(value).map_err(|error| {
+        CorduitError::Parse(format!("Invalid JSON engine configuration: {error}"))
+    })?;
     Ok((
         convert_ffi_config_to_core(config)?,
         ProfileProviders {
@@ -1265,6 +1291,8 @@ fn convert_ffi_config_to_core(ffi_config: CorduitConfig) -> Result<Config> {
             .ok_or_else(|| CorduitError::Config("Invalid general.log_level".into()))?,
         ipv6: ffi_config.general.ipv6,
         tcp_concurrent: ffi_config.general.tcp_concurrent,
+        tcp_idle_timeout_secs: ffi_config.general.tcp_idle_timeout_secs,
+        udp_idle_timeout_secs: ffi_config.general.udp_idle_timeout_secs,
         external_controller: ffi_config.general.external_controller,
         external_ui: ffi_config.general.external_ui,
         secret: ffi_config.general.secret,
@@ -1437,7 +1465,7 @@ fn local_proxy_addr(config: &Config, port: u16) -> Result<std::net::SocketAddr> 
     Ok(SocketAddr::new(loopback, port))
 }
 
-fn tun_attached() -> bool {
+pub(crate) fn tun_attached() -> bool {
     #[cfg(windows)]
     {
         handles::WINDOWS_TUN_DEVICE.read().is_some()
@@ -3149,6 +3177,22 @@ mod config_conversion_tests {
         }"#;
         let (config, _) = parse_ffi_profile(raw).unwrap();
         assert!(config.dns.ipv6);
+        assert_eq!(config.general.tcp_idle_timeout_secs, 90);
+        assert_eq!(config.general.udp_idle_timeout_secs, 90);
+        let with_timeouts = raw.replace(
+            r#""general":{"#,
+            r#""general":{"tcp_idle_timeout_secs":45,"udp-idle-timeout-secs":120,"#,
+        );
+        let timeouts = parse_ffi_profile(&with_timeouts).unwrap().0.general;
+        assert_eq!(
+            (
+                timeouts.tcp_idle_timeout_secs,
+                timeouts.udp_idle_timeout_secs
+            ),
+            (45, 120)
+        );
+        let unknown = with_timeouts.replace("udp-idle-timeout-secs", "udp-idle-timeout-sec");
+        assert!(parse_ffi_profile(&unknown).is_err());
         let aliases = raw.replace(
             r#""enhanced_mode":"fake_ip""#,
             r#""enhanced-mode":"fake-ip","fake-ip-ttl":23,"fake-ip-filter":["edge.test"],
@@ -3307,7 +3351,12 @@ mod config_conversion_tests {
         let independent = other.proxy_manager();
         let mut changed = profile.clone();
         changed.dns.fake_ip_ttl += 1;
-        assert!(reload_dashboard_for(&installed, || true, &manager, changed.clone()).is_err());
+        let reload = |engine: &mut crate::engine::Corduit, config| {
+            engine.reload(config).map_err(CorduitError::from)
+        };
+        assert!(
+            reload_dashboard_for(&installed, || true, &manager, changed.clone(), reload).is_err()
+        );
         assert_eq!(
             manager.get_config().dns.fake_ip_ttl,
             profile.dns.fake_ip_ttl
@@ -3317,6 +3366,7 @@ mod config_conversion_tests {
             || panic!("independent manager checked TUN"),
             &independent,
             changed.clone(),
+            reload,
         )
         .unwrap();
         assert_eq!(
@@ -3327,7 +3377,7 @@ mod config_conversion_tests {
             installed.read().as_ref().unwrap().config().dns.fake_ip_ttl,
             profile.dns.fake_ip_ttl
         );
-        reload_dashboard_for(&installed, || false, &manager, changed.clone()).unwrap();
+        reload_dashboard_for(&installed, || false, &manager, changed.clone(), reload).unwrap();
         assert_eq!(
             installed.read().as_ref().unwrap().config().dns.fake_ip_ttl,
             changed.dns.fake_ip_ttl
@@ -3373,6 +3423,36 @@ mod config_conversion_tests {
             password: "test".into(),
         }]);
         assert!(validate_tun_reload(&profile, &changed).is_err());
+    }
+
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    #[test]
+    fn synthetic_dns_pool_must_stay_reachable_through_automatic_capture() {
+        use crate::engine::config::DnsMode;
+        let mut config = Config::default();
+        config.dns.enhanced_mode = DnsMode::FakeIp;
+        validate_fake_ip_routes(&config).unwrap();
+        config.dns.fake_ip_range = "192.168.20.8/24".into();
+        assert!(
+            validate_fake_ip_routes(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("192.168.0.0/16")
+        );
+        for mode in ["native", "disabled"] {
+            config.general.tun.dns_mode = mode.into();
+            validate_fake_ip_routes(&config).unwrap();
+        }
+        config.general.tun.dns_mode = "hijack".into();
+        config.dns.fake_ip_range = "198.18.0.0/16".into();
+        config.general.tun.route_exclude_address = vec!["198.18.10.0/24".into()];
+        assert!(validate_fake_ip_routes(&config).is_err());
     }
 
     #[cfg(windows)]

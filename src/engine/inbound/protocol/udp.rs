@@ -17,7 +17,6 @@ use std::sync::mpsc::{self, Receiver, TrySendError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-const IDLE: Duration = Duration::from_secs(90);
 const PARTIAL: Duration = Duration::from_secs(30);
 const QUEUE: usize = 32;
 const MAX_TARGETS: usize = 64;
@@ -104,6 +103,7 @@ pub(super) fn relay(
     binding: Binding,
 ) -> Result<()> {
     let cancel = tracked.cancellation_token();
+    let idle_timeout = tracked.tracker().udp_idle_timeout();
     let (tx, replies) = mpsc::sync_channel(QUEUE);
     let (jobs, rx) = mpsc::sync_channel(QUEUE);
     let Binding {
@@ -123,19 +123,21 @@ pub(super) fn relay(
         tracked: tracked.clone(),
         cancel,
         active: Instant::now(),
+        idle_timeout,
         started: None,
     };
     // A short timeout drains plaintext already buffered inside the stream before polling.
     client
         .stream
         .set_read_timeout(Some(Duration::from_millis(2)))?;
+    client.stream.set_write_timeout(Some(PARTIAL))?;
     std::thread::Builder::new()
         .name("corduit-stream-udp".into())
         .stack_size(crate::common::stream::RELAY_THREAD_STACK)
         .spawn(move || {
             // Keep admission charged until even a blocking one-shot submit has returned.
             let _slot = slot;
-            submit(rx, session, tracked, outbound);
+            submit(rx, session, tracked, outbound, idle_timeout);
         })?;
     loop {
         let frame = decoder.receive(&mut client)?;
@@ -182,10 +184,11 @@ fn submit(
     session: Session,
     tracked: Arc<TrackedConnection>,
     fixed: Option<String>,
+    idle_timeout: Duration,
 ) {
     let cancel = tracked.cancellation_token();
     let mut targets = HashMap::<(u64, TargetAddr), (Weak<()>, Instant)>::new();
-    let mut protocols = DatagramProtocols::new();
+    let mut protocols = DatagramProtocols::with_idle_timeout(idle_timeout);
     for Datagram {
         sequence,
         channel,
@@ -210,7 +213,7 @@ fn submit(
                 let key = (sequence, target.clone());
                 if targets.len() >= MAX_TARGETS && !targets.contains_key(&key) {
                     targets.retain(|_, (owner, active)| {
-                        owner.strong_count() != 0 && active.elapsed() < IDLE
+                        owner.strong_count() != 0 && active.elapsed() < idle_timeout
                     });
                     if targets.len() >= MAX_TARGETS {
                         continue;
@@ -258,6 +261,7 @@ struct Client {
     tracked: Arc<TrackedConnection>,
     cancel: CancellationToken,
     active: Instant,
+    idle_timeout: Duration,
     started: Option<Instant>,
 }
 
@@ -272,7 +276,7 @@ impl Client {
         if self.cancel.is_cancelled() {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
-        let mut remaining = IDLE.saturating_sub(self.active.elapsed());
+        let mut remaining = self.idle_timeout.saturating_sub(self.active.elapsed());
         if let Some(start) = self.started {
             remaining = remaining.min(PARTIAL.saturating_sub(start.elapsed()));
         }

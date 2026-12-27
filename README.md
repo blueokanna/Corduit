@@ -12,7 +12,9 @@ This README describes the **0.5.0 source tree**. The registry badge and docs.rs 
 
 ## Lawful use
 
-Use Corduit only where permitted by applicable law and with authorization from the network and device owners. Some jurisdictions, including mainland China, restrict the provision or use of proxies, VPNs and tunnels to circumvent state network controls. The maintainers do not authorize or support unlawful use and will close related issues and pull requests. The [license](LICENSE) makes lawful use a condition of the grant and provides the software without warranty. Consult qualified local counsel if the intended use is unclear.
+Use Corduit with authorization from the network and device owners. You are responsible for complying with applicable laws on telecommunications, network access, export controls, and sanctions. Some jurisdictions, including mainland China, restrict the provision or use of proxies, VPNs and tunnels to circumvent state network controls. The maintainers may close issues and pull requests that facilitate unlawful use.
+
+Corduit is available under the PolyForm Noncommercial License 1.0.0. [License](LICENSE)
 
 ## Run a local check
 
@@ -170,6 +172,6 @@ On Ubuntu 24.04, CI uses OpenSSH and OpenVPN 2.6 to verify TCP forwarding and du
 
 Keep listeners on loopback unless remote access is intentional. Protect controller tokens, CA keys, subscription URLs and provider caches. [TLS inspection](wiki/Profile-Workflows.md#authorized-tls-inspection) requires authorized clients, a dedicated signing CA and independent origin verification. CONNECT and explicitly linked TUN flows can use HTTP/1.1 or buffered HTTP/2. HTTP/3, protocol upgrades and bidirectional streaming RPCs are outside the inspection path.
 
-The [SOCKS5 loopback tests](wiki/Verification.md#socks5-loopback-measurements) compare Corduit 0.4.9 with Concord v0.1.1+3 and v0.1.0+3 on Windows. They measure TCP throughput, UDP batches of sixteen replies and connection latency with native and scripted rules. The driver samples proxy CPU and memory separately. See the [performance record](wiki/Performance.md) for build hashes and test conditions. TUN, mobile networks, encrypted outbounds and DNS require separate measurements.
+In five Windows loopback rounds, Corduit used less memory than Concord, mihomo and sing-box with both SOCKS5 DIRECT and 400 idle Shadowsocks tunnels. DIRECT eight-stream download throughput and RTT P99 trailed all three peers by median. The performance record includes executable hashes, processor affinity and commands to reproduce the measurements. [Verification and raw measurements](wiki/Verification.md#socks5-loopback-measurements)
 
 Report reproducible defects through [GitHub Issues](https://github.com/blueokanna/Corduit/issues). Include the revision, enabled features, target, address family and a redacted profile. Remove tokens, passwords, subscription URLs and private keys. See [LICENSE](LICENSE) for distribution terms.

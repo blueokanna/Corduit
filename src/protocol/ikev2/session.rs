@@ -16,8 +16,8 @@ use crate::protocol::mschap;
 use super::dh;
 use super::esp::{EspKeys, EspSa};
 use super::message::{
-    self, ConfigAttribute, TrafficSelector, auth_method, cp_attr, cp_type, find_payload, notify,
-    protocol_id, single_payload,
+    self, ConfigAttribute, TrafficSelector, auth_method, cp_attr, cp_type, find_payload, id_type,
+    notify, protocol_id, single_payload,
 };
 use super::params::{
     Encryption, IkeKeys, Integrity, Prf, Suite, derive_child_keys, derive_ike_keys,
@@ -54,7 +54,8 @@ pub struct AuthConfig {
     /// Identity sent in IDi (type + value).
     pub local_id_type: u8,
     pub local_id: Vec<u8>,
-    /// Expected responder identity (optional, sent as IDr and used to check).
+    /// Expected responder identity, sent as IDr. Required for certificate
+    /// authentication, where the leaf must authorize this identity too.
     pub remote_id: Option<(u8, Vec<u8>)>,
     /// Trust anchors (DER certificates) for responder certificate verification.
     pub server_roots: Vec<Vec<u8>>,
@@ -77,6 +78,33 @@ impl AuthConfig {
             0,
             65535,
         )]
+    }
+}
+
+fn identity_matches(body: &[u8], kind: u8, expected: &[u8]) -> bool {
+    if body.len() < 4 || body[0] != kind {
+        return false;
+    }
+    // The reserved bytes are ignored on receipt (RFC 7296 §3.5).
+    if kind == id_type::FQDN {
+        return body[4..].eq_ignore_ascii_case(expected);
+    }
+    body[4..] == *expected
+}
+
+fn certificate_matches_identity(
+    leaf: &courierust::courierust_tls::x509::Certificate,
+    kind: u8,
+    expected: &[u8],
+) -> bool {
+    match kind {
+        id_type::FQDN if !expected.is_empty() && !expected.contains(&b'*') => leaf
+            .dns_names
+            .iter()
+            .any(|name| name.as_bytes().eq_ignore_ascii_case(expected)),
+        id_type::IPV4_ADDR if expected.len() == 4 => leaf.ip_names.iter().any(|ip| ip == expected),
+        id_type::IPV6_ADDR if expected.len() == 16 => leaf.ip_names.iter().any(|ip| ip == expected),
+        _ => false,
     }
 }
 
@@ -831,13 +859,16 @@ impl Handshake {
             })
             .collect();
         let idr_body = single_payload(&refs, payload::IDENTIFICATION_RESPONDER)?.to_vec();
-        if let Some((remote_type, remote_id)) = &self.auth.remote_id {
-            let expected = message::identification_body(*remote_type, remote_id)?;
-            if idr_body != expected {
-                return Err(ProtocolError::Protocol(
-                    "responder identity does not match IDr".into(),
-                ));
-            }
+        if idr_body.len() < 4
+            || self
+                .auth
+                .remote_id
+                .as_ref()
+                .is_some_and(|(kind, expected)| !identity_matches(&idr_body, *kind, expected))
+        {
+            return Err(ProtocolError::Protocol(
+                "responder IDr does not match the configured gateway identity".into(),
+            ));
         }
         let auth_body = single_payload(&refs, payload::AUTHENTICATION)?;
         self.verify_responder_auth(&refs, auth_body, &idr_body, None)?;
@@ -954,7 +985,10 @@ impl Handshake {
             }
         };
         if auth.method != auth_method::SHARED_KEY {
-            if !self.auth.server_roots.is_empty() && matches!(auth.method, 1 | 9 | 10 | 14) {
+            if shared_secret.is_none()
+                && !self.auth.server_roots.is_empty()
+                && matches!(auth.method, 1 | 9 | 10 | 14)
+            {
                 return self.verify_responder_certificate(refs, &auth, &signed);
             }
             return Err(ProtocolError::Protocol(
@@ -974,6 +1008,11 @@ impl Handshake {
         auth: &super::Authentication,
         signed: &[u8],
     ) -> Result<()> {
+        let (kind, expected) = self.auth.remote_id.as_ref().ok_or_else(|| {
+            ProtocolError::Crypto(
+                "certificate authentication requires an expected IKEv2 gateway identity".into(),
+            )
+        })?;
         let certs: Vec<Vec<u8>> = refs
             .iter()
             .filter(|p| p.kind == payload::CERTIFICATE)
@@ -994,6 +1033,15 @@ impl Handshake {
         let now = unix_now();
         let leaf =
             crate::protocol::cert::verify_certificate_chain(&self.auth.server_roots, &certs, now)?;
+        let certificate =
+            courierust::courierust_tls::x509::parse_certificate(&leaf).map_err(|e| {
+                ProtocolError::Crypto(format!("invalid IKEv2 gateway certificate: {e}"))
+            })?;
+        if !certificate_matches_identity(&certificate, *kind, expected) {
+            return Err(ProtocolError::Crypto(
+                "IKEv2 gateway certificate subject alternative name does not match IDr".into(),
+            ));
+        }
         crate::protocol::cert::verify_ikev2_signature(&leaf, auth.method, signed, &auth.data)?;
         Ok(())
     }
@@ -1154,26 +1202,21 @@ impl Handshake {
                 body: &p.body,
             })
             .collect();
-        let idr_body = if let Some(body) = find_payload(&refs, payload::IDENTIFICATION_RESPONDER) {
-            let body = body.to_vec();
-            if let Some((remote_type, remote_id)) = &self.auth.remote_id {
-                let expected = message::identification_body(*remote_type, remote_id)?;
-                if body != expected {
-                    return Err(ProtocolError::Protocol(
-                        "responder identity does not match IDr".into(),
-                    ));
-                }
-            }
-            self.responder_id_body = Some(body.clone());
-            body
-        } else {
-            self.responder_id_body.clone().ok_or_else(|| {
-                ProtocolError::Protocol("final IKE_AUTH response lacks IDr".into())
-            })?
-        };
+        let authenticated_id = self.responder_id_body.as_deref().ok_or_else(|| {
+            ProtocolError::Protocol("EAP responder identity was not authenticated".into())
+        })?;
+        let idr_body =
+            find_payload(&refs, payload::IDENTIFICATION_RESPONDER).unwrap_or(authenticated_id);
+        if !identity_matches(idr_body, authenticated_id[0], &authenticated_id[4..]) {
+            return Err(ProtocolError::Protocol(
+                "responder identity changed during EAP authentication".into(),
+            ));
+        }
         let auth_body = single_payload(&refs, payload::AUTHENTICATION)?;
-        let secret = self.shared_secret_for_auth.clone();
-        self.verify_responder_auth(&refs, auth_body, &idr_body, secret.as_deref())?;
+        let secret = self.shared_secret_for_auth.as_deref().ok_or_else(|| {
+            ProtocolError::Protocol("final EAP authentication has no shared key".into())
+        })?;
+        self.verify_responder_auth(&refs, auth_body, idr_body, Some(secret))?;
         self.finish_child_sa(&refs, None)
     }
 
@@ -1972,7 +2015,6 @@ pub fn cbc_suite() -> Suite {
 mod tests {
     use super::*;
     use crate::protocol::cert::{CertificateAuthority, SigningKey};
-    use crate::protocol::ikev2::message::id_type;
     use std::sync::Arc;
 
     /// Minimal in-process responder implementing enough of RFC 7296 to
@@ -2384,6 +2426,45 @@ mod tests {
     }
 
     #[test]
+    fn gateway_identity_uses_the_certificate_san() {
+        use courierust::courierust_tls::x509::parse_certificate;
+        let (ca, _) = CertificateAuthority::generate_with_key("Test IKE CA").unwrap();
+        let issued = ca
+            .issue_server(
+                "vpn.example.com",
+                &["other.example.com".into(), "*.example.net".into()],
+                &["192.0.2.8".parse().unwrap()],
+            )
+            .unwrap();
+        let leaf = parse_certificate(&issued.certificate_der).unwrap();
+        assert!(certificate_matches_identity(
+            &leaf,
+            id_type::FQDN,
+            b"OTHER.example.com"
+        ));
+        assert!(certificate_matches_identity(
+            &leaf,
+            id_type::IPV4_ADDR,
+            &[192, 0, 2, 8]
+        ));
+        assert!(!certificate_matches_identity(
+            &leaf,
+            id_type::IPV4_ADDR,
+            &[192, 0, 2, 9]
+        ));
+        assert!(!certificate_matches_identity(
+            &leaf,
+            id_type::FQDN,
+            b"vpn.example.com"
+        ));
+        assert!(!certificate_matches_identity(
+            &leaf,
+            id_type::FQDN,
+            b"vpn.example.net"
+        ));
+    }
+
+    #[test]
     fn certificate_handshake_verifies_chain_and_signature() {
         let suite = test_suite();
         let (ca, _) = CertificateAuthority::generate_with_key("Test IKE CA").unwrap();
@@ -2418,6 +2499,7 @@ mod tests {
             key: Arc::new(client_key),
         });
         auth.server_roots = vec![ca.certificate_der().to_vec()];
+        auth.remote_id = Some((id_type::FQDN, b"vpn.example.com".to_vec()));
         let (handshake, first) = Handshake::new(&[suite], auth, None).unwrap();
         let child = drive_auth(handshake, responder, first);
         assert_eq!(child.assigned_ipv4, Some("10.0.0.2".parse().unwrap()));
@@ -2442,6 +2524,7 @@ mod tests {
             password: "clientPass".into(),
         });
         auth.server_roots = vec![ca.certificate_der().to_vec()];
+        auth.remote_id = Some((id_type::FQDN, b"vpn.example.com".to_vec()));
         let (handshake, first) = Handshake::new(&[suite], auth, None).unwrap();
         let child = drive_auth(handshake, responder, first);
         assert_eq!(child.assigned_ipv4, Some("10.0.0.2".parse().unwrap()));

@@ -1,6 +1,6 @@
 # FFI API（C ABI，供 Flutter / 原生）
 
-手写的 C ABI，无 `flutter_rust_bridge`、无代码生成。Flutter/Dart、Kotlin、Swift、C/C++ 直接按下面的符号绑定。
+Flutter、Kotlin、Swift 和 C/C++ 宿主使用同一组 C ABI 符号。C 与 C++ 直接包含公共头文件。`corduit_api_version()` 返回 ABI 版本，`corduit_methods()` 返回当前构建支持的方法名 JSON 数组，两者均由 `corduit_string_free()` 释放。[corduit.h](../include/corduit.h)
 
 ## 符号总表
 
@@ -9,55 +9,50 @@
 typedef struct {
     int32_t code;   // 0=成功，非 0=错误
     char*   data;   // 成功: JSON 字符串；失败: 错误消息。用完调 corduit_string_free
-} FfiResponse;
+} CorduitResponse;
 
 typedef struct {
     int32_t  code;
     uint8_t* data;  // rustbinary 字节
     size_t   len;
-} FfiBinaryResponse;
+} CorduitBinaryResponse;
 
 // 入口
-FfiResponse         corduit_call(const char* method, const char* args_json);
-FfiBinaryResponse   corduit_call_binary(const char* method, const uint8_t* payload, size_t len);
+CorduitResponse       corduit_call(const char* method, const char* args_json);
+CorduitBinaryResponse corduit_call_binary(const char* method, const uint8_t* payload, size_t len);
 void                corduit_init(void);
 char*               corduit_api_version(void);   // 用完 corduit_string_free
 char*               corduit_methods(void);       // 方法名 JSON 数组，用完 corduit_string_free
 void                corduit_string_free(char* ptr);
-void                corduit_binary_free(FfiBinaryResponse resp);
+void                corduit_binary_free(CorduitBinaryResponse resp);
 ```
 
 Apple 平台另提供 `corduit_packet_flow_start_proxy`、`corduit_packet_flow_start`、`corduit_packet_flow_submit`、`corduit_packet_flow_read` 和 `corduit_packet_flow_stop`。这些符号仅用于扩展进程，签名及缓冲区约定见 [corduit_vpn.h](../include/corduit_vpn.h)，集成步骤见 [Apple Packet Tunnel](Apple-Packet-Tunnel.md)。
 
 ## 调用约定
 
-1. `args_json` 是命名参数对象，例如 `{"outbound_name":"ss-jp","timeout_ms":3000}`。无参数时可传 `NULL`、`null` 或 `{}`。JSON 和 RustBinary 入口均拒绝数组、非空标量以及同一对象内的重复键，包括嵌套对象。
-2. 返回的 `data` 是**调用方负责释放**的堆内存（`corduit_string_free` / `corduit_binary_free`）。
-3. 线程安全：内部是同步引擎（work-stealing 池 + 专用线程），无 async runtime；`corduit_call*` 可从任意线程调用。
-4. **不会跨边界 panic**：内部 panic 会被捕获并转为 `code!=0` 的错误响应。
+1. `args_json` 是命名参数对象，例如 `{"outbound_name":"ss-jp","timeout_ms":3000}`。无参数时可传 `NULL`、`null` 或 `{}`，二进制入口也接受 `NULL` 和长度 `0`。JSON 和 RustBinary 入口拒绝未知参数、数组、非空标量和任何对象内的重复键。
+2. 返回的 `data` 供调用方只读。用原始指针及长度调用对应的 `corduit_string_free` 或 `corduit_binary_free`，每份响应释放一次。
+3. `corduit_call*` 可从任意线程同步调用。输入缓冲区须在调用返回前保持有效。
+4. 支持展开的构建会捕获请求处理中的 panic，并返回非零错误码。
 
 `corduit_call` 失败时返回 UTF-8 错误文本，内嵌 NUL 会写成可见的 `\u0000`。二进制入口通过 `len` 指明错误文本长度。
 
-FFI 配置里的 `options` 是编码为字符串的 JSON 对象。入站选项不能包含 `type`、`tag`、`listen`、`port`，出站选项不能包含 `type`、`tag`、`server`、`port`。`general.mode`、`general.log_level` 和 `dns.enhanced_mode` 使用内核的枚举解析规则，`warn` 和 `warning` 等价，未知取值会报错。
+FFI 配置按各层结构校验字段，未知字段会报错。协议专属的 `options` 使用编码为字符串的 JSON 对象，并由对应协议校验。入站选项不能包含 `type`、`tag`、`listen`、`port`，出站选项不能包含 `type`、`tag`、`server`、`port`。`general.mode`、`general.log_level` 和 `dns.enhanced_mode` 使用内核的枚举解析规则，`warn` 和 `warning` 等价，未知取值会报错。
+
+Windows x64 和 Ubuntu x86_64 上，同一份合约测试以 C11 和 C++17 分别链接动态库并运行，覆盖版本、方法列表、未知参数拒绝和响应释放。Linux CI 使用 `cargo rustc --locked --lib --crate-type cdylib` 构建动态库后运行两种调用方式。[合约测试](../tests/ffi_contract.c) · [CI 工作流](../.github/workflows/ci.yml)
 
 ## C 语言示例
 
 ```c
+#include "corduit.h"
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-typedef struct { int code; char* data; } FfiResponse;
-extern FfiResponse corduit_call(const char*, const char*);
-extern void corduit_init(void);
-extern void corduit_string_free(char*);
-extern char* corduit_methods(void);
 
 int main(void) {
     corduit_init();
 
     // 1) 获取版本
-    FfiResponse r = corduit_call("get_version", NULL);
+    CorduitResponse r = corduit_call("get_version", NULL);
     if (r.code == 0) {
         printf("version: %s\n", r.data);
     }
@@ -65,7 +60,7 @@ int main(void) {
 
     // 2) 带参数调用
     const char* args = "{\"outbound_name\":\"ss-jp\",\"timeout_ms\":3000}";
-    FfiResponse r2 = corduit_call("test_outbound_latency", args);
+    CorduitResponse r2 = corduit_call("test_outbound_latency", args);
     if (r2.code == 0) {
         printf("latency result: %s\n", r2.data);
     }

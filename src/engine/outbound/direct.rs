@@ -7,7 +7,7 @@
 mod replies;
 
 use super::udp_sessions::{SessionSink, UdpSession, UdpSessions};
-use crate::common::socket::DialContext;
+use crate::common::socket::{ConnectedTcp, DialContext};
 use crate::common::stream::BoxStream;
 use crate::common::{CancellationToken, datagram};
 use crate::engine::config::OutboundConfig;
@@ -138,7 +138,7 @@ impl OutboundProxy for DirectOutbound {
 impl super::TcpDialer for DirectOutbound {
     fn dial_tcp(&self, cancel: &CancellationToken, target: &TargetAddr) -> Result<BoxStream> {
         super::tcp::check_cancelled(cancel)?;
-        Ok(Box::new(self.open_tcp(target)?))
+        Ok(Box::new(self.open_tcp(target)?.stream))
     }
 }
 
@@ -161,14 +161,14 @@ impl DirectOutbound {
     }
 
     // The native handoff path reaches this socket without the factory wrapper.
-    pub(super) fn open_tcp(&self, target: &TargetAddr) -> Result<std::net::TcpStream> {
+    pub(super) fn open_tcp(&self, target: &TargetAddr) -> Result<ConnectedTcp> {
         let timeout = Duration::from_secs(30);
         let socket = match target {
             TargetAddr::Ip(addr) => {
                 self.dial.ensure_active()?;
-                crate::common::socket::connect(addr, timeout)
+                crate::common::socket::connect_addr(addr, timeout)
             }
-            TargetAddr::Domain(host, port) => self.dial.connect_host(host, *port, timeout),
+            TargetAddr::Domain(host, port) => self.dial.connect_host_addr(host, *port, timeout),
         }?;
         tracing::debug!("Direct connection to {target} established");
         Ok(socket)
@@ -385,7 +385,8 @@ mod tests {
         let target = TargetAddr::Domain("local.invalid".into(), addr.port());
         let proxy = first.get_proxy("local").unwrap();
         let tcp = proxy.as_direct().unwrap().open_tcp(&target).unwrap();
-        assert_eq!(tcp.peer_addr().unwrap(), addr);
+        assert_eq!(tcp.address, addr);
+        assert_eq!(tcp.stream.peer_addr().unwrap(), addr);
         assert_eq!(resolver.0.load(Ordering::Relaxed), 1);
     }
 

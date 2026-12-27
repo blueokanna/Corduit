@@ -193,10 +193,14 @@ fn system() -> Result<Counters> {
         return Err(invalid());
     }
     let table = Table(raw);
+    let count = unsafe { (*table.0).NumEntries } as usize;
+    if count > isize::MAX as usize / size_of::<ip::MIB_IF_ROW2>() {
+        return Err(invalid());
+    }
     // SAFETY: the OS allocates NumEntries initialized rows in this variable-sized table.
     let entries = unsafe {
         let base = std::ptr::addr_of!((*table.0).Table).cast::<ip::MIB_IF_ROW2>();
-        std::slice::from_raw_parts(base, (*table.0).NumEntries as usize)
+        std::slice::from_raw_parts(base, count)
     };
     let mut rows = Counters::new();
     for row in entries {

@@ -37,11 +37,8 @@
 //!
 //! # Safety
 //!
-//! This module is one of the crate's four audited `unsafe` sites — the
-//! others are `common::roots`, `common::socket` and `crypto::aead::ghash_hw`
-//! (the GHASH carry-less multiply); the list lives in `common`. It is
-//! reached from `crypto`, which itself is `#![deny(unsafe_code)]`. The
-//! unsafe surface is exactly:
+//! The safe wrappers in this module establish the CPU feature and array
+//! bounds required by the intrinsics. The unsafe operations are:
 //!
 //! 1. the CPUID / HWCAP probe (architectural, read-only);
 //! 2. the per-architecture round functions, each

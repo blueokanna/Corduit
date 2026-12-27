@@ -10,6 +10,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const CHUNK: usize = 64 * 1024;
 const CHUNKS: usize = 4096;
 const PARALLEL: usize = 8;
+const CHUNKS_PER_STREAM: usize = CHUNKS / PARALLEL;
+const PARALLEL_BYTES: usize = CHUNK * CHUNKS_PER_STREAM * PARALLEL;
+const _: () = assert!(CHUNKS.is_multiple_of(PARALLEL));
 
 fn serve(port: u16, policy: Option<&str>) {
     let profile = format!(
@@ -24,7 +27,10 @@ fn serve(port: u16, policy: Option<&str>) {
         Some(policy) => relay::rules::config(port, policy),
         None => nextjson::from_str(&profile).unwrap(),
     };
-    let engine = corduit::Corduit::new(config).unwrap();
+    serve_engine(corduit::Corduit::new(config).unwrap());
+}
+
+fn serve_engine(engine: corduit::Corduit) {
     engine.start().unwrap();
     let _ = io::stdin().read(&mut [0]);
     engine.stop().unwrap();
@@ -126,9 +132,19 @@ fn connect_observed(
     proxy: SocketAddr,
     ip: Ipv4Addr,
     port: u16,
-    mut mark: impl FnMut(),
+    mark: impl FnMut(),
 ) -> Option<TcpStream> {
     assert!(ip.is_loopback());
+    let [a, b, c, d] = ip.octets();
+    connect_request(proxy, &[1, a, b, c, d], port, mark)
+}
+
+fn connect_request(
+    proxy: SocketAddr,
+    address: &[u8],
+    port: u16,
+    mut mark: impl FnMut(),
+) -> Option<TcpStream> {
     let mut client = TcpStream::connect_timeout(&proxy, IO_TIMEOUT).unwrap();
     client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
     client.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -138,9 +154,12 @@ fn connect_observed(
     client.read_exact(&mut hello).unwrap();
     assert_eq!(hello, [5, 0]);
     mark();
-    let [hi, lo] = port.to_be_bytes();
-    let [a, b, c, d] = ip.octets();
-    client.write_all(&[5, 1, 0, 1, a, b, c, d, hi, lo]).unwrap();
+    let mut request = [0; 3 + 1 + 1 + 255 + 2];
+    let size = 3 + address.len();
+    request[..3].copy_from_slice(&[5, 1, 0]);
+    request[3..size].copy_from_slice(address);
+    request[size..size + 2].copy_from_slice(&port.to_be_bytes());
+    client.write_all(&request[..size + 2]).unwrap();
     let mut reply = [0; 4];
     client.read_exact(&mut reply).unwrap();
     assert_eq!([reply[0], reply[2]], [5, 0]);
@@ -159,12 +178,16 @@ fn connect_observed(
 }
 
 fn tunnel(proxy: SocketAddr, target: &TcpListener) -> (TcpStream, TcpStream) {
-    let mut client = connect(
+    let client = connect(
         proxy,
         Ipv4Addr::LOCALHOST,
         target.local_addr().unwrap().port(),
     )
     .unwrap();
+    verify_tunnel(client, target)
+}
+
+fn verify_tunnel(mut client: TcpStream, target: &TcpListener) -> (TcpStream, TcpStream) {
     client.write_all(&[0xa5]).unwrap();
     let start = Instant::now();
     let mut server = loop {
@@ -211,24 +234,64 @@ fn round_trip_us(mut client: &TcpStream, mut server: &TcpStream) -> [f64; 3] {
     [50, 95, 99].map(|p| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6)
 }
 
-fn transfer(from: &TcpStream, to: &TcpStream, marker: u8, chunks: usize) -> f64 {
+fn transfer(from: &TcpStream, to: &TcpStream, marker: u8, chunks: usize) -> Duration {
     let started = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut data = vec![0; CHUNK];
-            send_chunks(from, &mut data, marker, chunks);
+            send_chunks(from, &mut data, marker, chunks, None);
         });
         let mut data = vec![0; CHUNK];
         let mut expected = vec![0; CHUNK];
-        check_chunks(to, &mut data, &mut expected, marker, chunks);
+        check_chunks(to, &mut data, &mut expected, marker, chunks, None);
     });
-    (CHUNK * chunks) as f64 / 1048576.0 / started.elapsed().as_secs_f64()
+    started.elapsed()
 }
 
-fn send_chunks(mut to: &TcpStream, data: &mut [u8], marker: u8, chunks: usize) {
+#[derive(Default)]
+struct IoTiming {
+    start: Duration,
+    done: Duration,
+    longest: Duration,
+    chunk: usize,
+}
+
+impl IoTiming {
+    fn record(&mut self, chunk: usize, elapsed: Duration) {
+        if elapsed > self.longest {
+            self.longest = elapsed;
+            self.chunk = chunk;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Download {
+    send: IoTiming,
+    receive: IoTiming,
+}
+
+fn fill_chunk(data: &mut [u8], marker: u8, index: usize) {
+    data.fill(index as u8 ^ marker);
+    // Preserve stream identity and distinguish chunks 256 positions apart.
+    data[0] = marker;
+    data[1..5].copy_from_slice(&(index as u32).to_le_bytes());
+}
+
+fn send_chunks(
+    mut to: &TcpStream,
+    data: &mut [u8],
+    marker: u8,
+    chunks: usize,
+    mut timing: Option<&mut IoTiming>,
+) {
     for index in 0..chunks {
-        data.fill(index as u8 ^ marker);
+        fill_chunk(data, marker, index);
+        let start = timing.as_ref().map(|_| Instant::now());
         to.write_all(data).unwrap();
+        if let (Some(timing), Some(start)) = (timing.as_deref_mut(), start) {
+            timing.record(index, start.elapsed());
+        }
     }
 }
 
@@ -238,15 +301,23 @@ fn check_chunks(
     expected: &mut [u8],
     marker: u8,
     chunks: usize,
+    mut timing: Option<&mut IoTiming>,
 ) {
     for index in 0..chunks {
+        let start = timing.as_ref().map(|_| Instant::now());
         from.read_exact(data).unwrap();
-        expected.fill(index as u8 ^ marker);
+        if let (Some(timing), Some(start)) = (timing.as_deref_mut(), start) {
+            timing.record(index, start.elapsed());
+        }
+        fill_chunk(expected, marker, index);
         assert!(data == expected, "corrupt payload in chunk {index}");
     }
 }
 
-fn parallel_download(connections: &[(TcpStream, TcpStream); PARALLEL]) -> [Duration; PARALLEL] {
+fn parallel_download(
+    connections: &[(TcpStream, TcpStream); PARALLEL],
+    trace: bool,
+) -> [Download; PARALLEL] {
     use std::sync::{OnceLock, mpsc};
 
     // Publishing None on unwind releases already spawned threads if setup fails.
@@ -259,12 +330,13 @@ fn parallel_download(connections: &[(TcpStream, TcpStream); PARALLEL]) -> [Durat
 
     let start = OnceLock::new();
     let (ready, setup) = mpsc::channel();
-    let mut finished = [Duration::ZERO; PARALLEL];
+    let mut finished: [Download; PARALLEL] = Default::default();
     std::thread::scope(|scope| {
         let _guard = StartGuard(&start);
-        for (i, ((client, server), end)) in connections.iter().zip(&mut finished).enumerate() {
+        for (i, ((client, server), Download { send, receive })) in
+            connections.iter().zip(&mut finished).enumerate()
+        {
             let marker = i as u8;
-            let chunks = CHUNKS / PARALLEL;
             let mut outgoing = vec![0; CHUNK];
             let mut incoming = vec![0; CHUNK];
             let mut expected = vec![0; CHUNK];
@@ -272,16 +344,38 @@ fn parallel_download(connections: &[(TcpStream, TcpStream); PARALLEL]) -> [Durat
             let send_ready = ready.clone();
             scope.spawn(move || {
                 send_ready.send(()).unwrap();
-                if start.wait().is_some() {
-                    send_chunks(server, &mut outgoing, marker, chunks);
+                if let Some(started) = start.wait() {
+                    if trace {
+                        send.start = started.elapsed();
+                    }
+                    send_chunks(
+                        server,
+                        &mut outgoing,
+                        marker,
+                        CHUNKS_PER_STREAM,
+                        trace.then_some(&mut *send),
+                    );
+                    if trace {
+                        send.done = started.elapsed();
+                    }
                 }
             });
             let receive_ready = ready.clone();
             scope.spawn(move || {
                 receive_ready.send(()).unwrap();
                 if let Some(started) = start.wait() {
-                    check_chunks(client, &mut incoming, &mut expected, marker, chunks);
-                    *end = started.elapsed();
+                    if trace {
+                        receive.start = started.elapsed();
+                    }
+                    check_chunks(
+                        client,
+                        &mut incoming,
+                        &mut expected,
+                        marker,
+                        CHUNKS_PER_STREAM,
+                        trace.then_some(&mut *receive),
+                    );
+                    receive.done = started.elapsed();
                 }
             });
         }
@@ -298,7 +392,9 @@ fn parallel_download(connections: &[(TcpStream, TcpStream); PARALLEL]) -> [Durat
 
 mod relay {
     pub(super) mod dns;
+    pub(super) mod recovery;
     pub(super) mod rules;
+    pub(super) mod shadowsocks_idle;
     pub(super) mod solidtcp;
     pub(super) mod udp;
 }
@@ -357,6 +453,14 @@ fn main() {
                 std::env::args().nth(3).as_deref(),
             );
         }
+        Some("--serve-profile") => {
+            let path = std::env::args().nth(2).expect("profile path");
+            let profile =
+                corduit::engine::Config::import_file(&path).expect("import benchmark profile");
+            return serve_engine(corduit::Corduit::from_profile(profile).expect("prepare proxy"));
+        }
+        Some("--shadowsocks-idle") => return relay::shadowsocks_idle::run(),
+        Some("--tcp-recovery") => return relay::recovery::run(),
         Some("--route-rules") => return relay::rules::run(trace),
         Some(mode @ ("--solidtcp-child" | "--solidtcp-loss-child")) => {
             return relay::solidtcp::child(
@@ -373,6 +477,8 @@ fn main() {
         Some("--socks5-udp") => return relay::udp::run(),
         _ => (),
     }
+    // Tunnel zero carries 1 GiB before the parallel phase. Reuse it only for historical comparisons.
+    let first = usize::from(!std::env::args().any(|arg| arg == "--reuse-first-tunnel"));
     let (addr, pid, _proxy) = start_proxy();
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     target.set_nonblocking(true).unwrap();
@@ -383,32 +489,48 @@ fn main() {
     std::thread::sleep(Duration::from_secs(1));
     let idle = sample(pid);
     let (client, server) = &connections[0];
-    let up = transfer(client, server, 0, CHUNKS);
-    let down = transfer(server, client, 255, CHUNKS);
+    let upload = transfer(client, server, 0, CHUNKS);
+    let download = transfer(server, client, 255, CHUNKS);
     let start = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(|| transfer(client, server, 0, CHUNKS));
         transfer(server, client, 255, CHUNKS);
     });
-    let duplex = (2 * CHUNK * CHUNKS) as f64 / 1048576.0 / start.elapsed().as_secs_f64();
-    let finished = parallel_download(connections.first_chunk().unwrap());
-    let elapsed = finished.iter().max().unwrap().as_secs_f64();
-    let parallel = (CHUNK * CHUNKS) as f64 / 1048576.0 / elapsed;
+    let bidirectional = start.elapsed();
+    let finished = parallel_download(connections[first..].first_chunk().unwrap(), trace);
+    let elapsed = finished.iter().map(|lane| lane.receive.done).max().unwrap();
     let loaded = sample(pid);
     let cpu_ms = loaded
         .cpu_ms
         .checked_sub(idle.cpu_ms)
         .expect("proxy CPU clock regressed");
-    let gib = (CHUNK * CHUNKS * 5) as f64 / 1_073_741_824.0;
+    let gib = (CHUNK * CHUNKS * 4 + PARALLEL_BYTES) as f64 / 1_073_741_824.0;
     // Keep latency probes outside the CPU interval, on a tunnel unused by bulk transfers.
-    let (client, server) = &connections[PARALLEL];
+    let (client, server) = &connections[first + PARALLEL];
     let [p50, p95, p99] = round_trip_us(client, server);
     drop(connections);
     std::thread::sleep(Duration::from_secs(4));
     let closed = sample(pid);
+    let rate = |bytes: usize, time: Duration| bytes as f64 / 1_048_576.0 / time.as_secs_f64();
+    let up = rate(CHUNK * CHUNKS, upload);
+    let down = rate(CHUNK * CHUNKS, download);
+    let duplex = rate(2 * CHUNK * CHUNKS, bidirectional);
+    let parallel = rate(PARALLEL_BYTES, elapsed);
     if trace {
-        for (i, elapsed) in finished.iter().enumerate() {
-            print!("stream_{i}_ns={} ", elapsed.as_nanos());
+        for (i, Download { send, receive }) in finished.iter().enumerate() {
+            print!(
+                "stream_{i}_ns={} stream_{i}_write_ns={} ",
+                receive.done.as_nanos(),
+                send.done.as_nanos()
+            );
+            for (op, timing) in [("read", receive), ("write", send)] {
+                print!(
+                    "stream_{i}_{op}_start_ns={} stream_{i}_{op}_max_ns={} stream_{i}_{op}_max_chunk={} ",
+                    timing.start.as_nanos(),
+                    timing.longest.as_nanos(),
+                    timing.chunk
+                );
+            }
         }
     }
     #[cfg(windows)]
@@ -425,11 +547,18 @@ fn main() {
         loaded.rss,
         cpu_ms as f64 / gib
     );
+    print!(
+        "upload_ns={} download_ns={} duplex_ns={} ",
+        upload.as_nanos(),
+        download.as_nanos(),
+        bidirectional.as_nanos()
+    );
     println!(
-        "connections={CONNECTIONS} warm_rss={} idle_rss={} delta_bytes={} closed_rss={} upload_MiB_s={up:.1} download_MiB_s={down:.1} duplex_MiB_s={duplex:.1} parallel_downloads={PARALLEL} parallel_MiB_s={parallel:.1}",
+        "connections={CONNECTIONS} warm_rss={} idle_rss={} delta_bytes={} closed_rss={} upload_MiB_s={up:.1} download_MiB_s={down:.1} duplex_MiB_s={duplex:.1} parallel_downloads={PARALLEL} parallel_first={first} parallel_bytes={PARALLEL_BYTES} parallel_ns={} parallel_MiB_s={parallel:.1}",
         warm.rss,
         idle.rss,
         i128::from(idle.rss) - i128::from(warm.rss),
-        closed.rss
+        closed.rss,
+        elapsed.as_nanos()
     );
 }

@@ -99,7 +99,10 @@ impl PacketSender {
         if !budget.admit(packet.len()) {
             return Ok(());
         }
-        enqueue(sender, budget, packet.as_ref().into()).map_err(|_| mpsc::SendError(packet))
+        // Vec can take over a unique allocation. Shared slices are copied by
+        // bytes, and the boxed slice caps the retained storage at the payload length.
+        let bytes = Vec::from(packet).into_boxed_slice();
+        enqueue(sender, budget, bytes).map_err(|error| mpsc::SendError(Bytes::from(error.0).into()))
     }
 
     pub(crate) fn send_owned(&self, packet: Vec<u8>) -> Result<(), mpsc::SendError<()>> {
@@ -117,7 +120,7 @@ impl PacketSender {
         if !budget.admit(packet.len()) {
             return Ok(());
         }
-        enqueue(sender, budget, packet.into_boxed_slice())
+        enqueue(sender, budget, packet.into_boxed_slice()).map_err(|_| mpsc::SendError(()))
     }
 
     /// Includes packets currently held by the writer, not only waiting packets.
@@ -139,7 +142,7 @@ fn enqueue(
     sender: &mpsc::SyncSender<QueuedPacket>,
     budget: &Arc<Budget>,
     bytes: Box<[u8]>,
-) -> Result<(), mpsc::SendError<()>> {
+) -> Result<(), mpsc::SendError<Box<[u8]>>> {
     let packet = QueuedPacket {
         bytes,
         budget: Arc::clone(budget),
@@ -150,7 +153,11 @@ fn enqueue(
             budget.dropped.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
-        Err(mpsc::TrySendError::Disconnected(_)) => Err(mpsc::SendError(())),
+        Err(mpsc::TrySendError::Disconnected(mut packet)) => {
+            let bytes = std::mem::take(&mut packet.bytes);
+            packet.budget.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+            Err(mpsc::SendError(bytes))
+        }
     }
 }
 
@@ -201,6 +208,30 @@ mod tests {
         assert_eq!(sender.retained_bytes(), Some(1400));
         drop(queued);
         assert_eq!(sender.retained_bytes(), Some(0));
+    }
+
+    #[test]
+    fn unique_bytes_are_queued_without_copying() {
+        let (sender, receiver) = channel(1);
+        let packet = BytesMut::zeroed(1400);
+        let address = packet.as_ptr();
+        sender.send(packet).unwrap();
+        let queued = receiver.recv().unwrap();
+        assert_eq!(queued.as_ptr(), address);
+        assert_eq!(sender.retained_bytes(), Some(1400));
+        drop(queued);
+        assert_eq!(sender.retained_bytes(), Some(0));
+    }
+
+    #[test]
+    fn enqueue_racing_with_receiver_close_releases_the_reservation_and_returns_bytes() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let budget = Arc::new(Budget::default());
+        let bytes: Box<[u8]> = b"packet"[..].into();
+        assert!(budget.admit(bytes.len()));
+        drop(receiver);
+        assert_eq!(&*enqueue(&sender, &budget, bytes).unwrap_err().0, b"packet");
+        assert_eq!(budget.bytes.load(Ordering::Acquire), 0);
     }
 
     #[test]

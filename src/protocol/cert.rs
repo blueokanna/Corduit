@@ -1057,7 +1057,7 @@ fn read_tlv_at<'a>(input: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
         first as usize
     } else {
         let count = (first & 0x7f) as usize;
-        if count == 0 || count > 2 {
+        if count == 0 || count > size_of::<usize>() {
             return None;
         }
         let mut len = 0usize;
@@ -1071,6 +1071,48 @@ fn read_tlv_at<'a>(input: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
     let content = input.get(*pos..end)?;
     *pos = end;
     Some((tag, content))
+}
+
+/// Report Key Usage and Extended Key Usage presence in a signed TBSCertificate.
+#[cfg(any(feature = "tls13", feature = "quic"))]
+pub(super) fn usage_extensions(tbs: &[u8]) -> Option<(bool, bool)> {
+    let (0x30, fields) = read_tlv(tbs)? else {
+        return None;
+    };
+    let mut pos = 0;
+    while pos < fields.len() {
+        let (tag, content) = read_tlv_at(fields, &mut pos)?;
+        if tag != 0xa3 {
+            continue;
+        }
+        let (0x30, extensions) = read_tlv(content)? else {
+            return None;
+        };
+        if pos != fields.len() {
+            return None;
+        }
+        let mut extended_key_usage = false;
+        let mut key_usage = false;
+        let mut offset = 0;
+        while offset < extensions.len() {
+            let (0x30, extension) = read_tlv_at(extensions, &mut offset)? else {
+                return None;
+            };
+            let (0x06, oid) = read_tlv_at(extension, &mut 0)? else {
+                return None;
+            };
+            let present = match oid {
+                [0x55, 0x1d, 0x0f] => &mut key_usage,
+                [0x55, 0x1d, 0x25] => &mut extended_key_usage,
+                _ => continue,
+            };
+            if std::mem::replace(present, true) {
+                return None;
+            }
+        }
+        return Some((key_usage, extended_key_usage));
+    }
+    Some((false, false))
 }
 
 fn der_name(common_name: &str) -> Vec<u8> {

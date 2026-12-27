@@ -4,43 +4,25 @@
 //! permit with its socket to a shared relay worker. The listener applies
 //! backpressure until a connection actually closes.
 //!
-//! # The accept loop does not poll
-//!
-//! A listener sits idle for almost all of its life, so the cost of accepting
-//! nothing has to be zero. The obvious implementation — a non-blocking
-//! listener plus a short sleep on `WouldBlock` — spends a wake-up on every idle
-//! tick forever (a 10 ms tick is a hundred a second, per listener, whether or
-//! not anyone connects), keeps the CPU out of its deep idle states, and
-//! *still* delays a connection that arrives just after a tick by the rest of
-//! the interval.
-//!
-//! This loop instead blocks in `accept` and is released by
-//! [`CancellationToken::on_cancel`]: stopping the listener connects to its own
-//! address, the kernel wakes the blocked `accept`, the loop sees the flag and
-//! leaves. Idle cost is zero and the stop is immediate, both because the event
-//! that ends the wait is the event that asked for it.
+//! Acceptance waits on socket readiness and a dedicated stop signal. The
+//! signal is allocated at startup so stopping still works under descriptor
+//! exhaustion. Resource failures back off until a descriptor becomes free.
 
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::io::{self, Read, Write};
+#[cfg(any(unix, windows))]
+use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::common::cancel::{CancelRegistration, CancellationToken};
 use crate::common::exec::BlockingWorkers;
 use crate::common::stream::StreamHandle;
 
-/// Budget for the single connect that releases a blocked `accept`.
-///
-/// Loopback handshakes complete in microseconds; the budget only exists so a
-/// listener that has already closed cannot stall the stop path.
-const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
-
-/// Pause after an `accept` that failed transiently in a way the loop cannot
-/// interpret. Unreachable on a blocking listener, and deliberately paced so a
-/// listener that somehow ends up non-blocking backs off instead of spinning.
-const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(5);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Stack budget for a connection thread.
 ///
@@ -55,6 +37,8 @@ struct Slots {
     wake: (Mutex<()>, Condvar),
     /// Connections currently withholding a response for a denied peer.
     waiting: AtomicUsize,
+    #[cfg(any(unix, windows))]
+    stop_socket: std::sync::OnceLock<std::sync::Weak<UdpSocket>>,
 }
 
 /// A permit for one live connection; releases its slot on drop.
@@ -71,6 +55,14 @@ impl Drop for SilentPermit<'_> {
 }
 
 impl Slot {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.1.is_cancelled()
+    }
+
+    pub(crate) fn cancel_session(&self, token: CancellationToken) -> Option<CancelRegistration> {
+        self.1.on_cancel_scoped(move || token.cancel())
+    }
+
     pub(crate) fn silent_permit(&self) -> Option<SilentPermit<'_>> {
         if self.1.is_cancelled() {
             return None;
@@ -93,6 +85,122 @@ impl Slot {
                 let _ = socket.shutdown_shared(Shutdown::Both);
             }
         })
+    }
+
+    pub(crate) fn handshake<'a>(
+        &'a self,
+        stream: &'a TcpStream,
+        timeout: Duration,
+    ) -> io::Result<SocketHandshake<'a>> {
+        stream.set_nonblocking(true)?;
+        Ok(SocketHandshake {
+            slot: self,
+            stream,
+            deadline: Instant::now() + timeout,
+        })
+    }
+}
+
+/// Temporary nonblocking I/O with one deadline and the listener's stop signal.
+pub(crate) struct SocketHandshake<'a> {
+    slot: &'a Slot,
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl SocketHandshake<'_> {
+    fn run<T>(
+        &self,
+        writing: bool,
+        mut operation: impl FnMut(&TcpStream) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            if self.slot.is_cancelled() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let remaining = crate::common::stream::handshake::left(self.deadline)?;
+            match operation(self.stream) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                result => return result,
+            }
+            #[cfg(any(unix, windows))]
+            {
+                use crate::common::readiness::{Events, wait};
+                let io = Events {
+                    read: !writing,
+                    write: writing,
+                };
+                let stream = socket2::SockRef::from(self.stream);
+                let result = if let Some(stop) = self
+                    .slot
+                    .0
+                    .stop_socket
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    let stop = socket2::SockRef::from(&*stop);
+                    wait::<socket2::Socket, 2>(
+                        [&stream, &stop],
+                        [
+                            io,
+                            Events {
+                                read: true,
+                                write: false,
+                            },
+                        ],
+                        remaining,
+                    )
+                    .map(|_| ())
+                } else if self.slot.is_cancelled() {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                } else {
+                    wait([self.stream], [io], remaining).map(|_| ())
+                };
+                match result {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                    result => result?,
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = writing;
+                self.slot.1.wait(remaining.min(INITIAL_BACKOFF));
+            }
+        }
+    }
+
+    pub(crate) fn peek(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.run(false, |socket| socket.peek(bytes))
+    }
+
+    pub(crate) fn wait_for_more(&self, delay: Duration) -> io::Result<()> {
+        self.slot
+            .1
+            .wait(delay.min(crate::common::stream::handshake::left(self.deadline)?));
+        Ok(())
+    }
+}
+
+impl Read for SocketHandshake<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.run(false, |mut socket| socket.read(bytes))
+    }
+}
+
+impl Write for SocketHandshake<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.run(true, |mut socket| socket.write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SocketHandshake<'_> {
+    fn drop(&mut self) {
+        let _ = self.stream.set_nonblocking(false);
     }
 }
 
@@ -126,6 +234,8 @@ impl Slots {
             active: AtomicUsize::new(0),
             wake: (Mutex::new(()), Condvar::new()),
             waiting: AtomicUsize::new(0),
+            #[cfg(any(unix, windows))]
+            stop_socket: std::sync::OnceLock::new(),
         })
     }
 
@@ -169,6 +279,12 @@ impl Slots {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FirstIo {
+    Blocking,
+    Handshake,
+}
+
 /// A listener serving connections on dedicated threads, with graceful stop.
 pub struct ConnectionListener {
     addr: SocketAddr,
@@ -186,9 +302,7 @@ impl ConnectionListener {
     /// accept loop blocks until a slot frees, so the surplus waits in the
     /// kernel's backlog instead of spawning unbounded threads.
     ///
-    /// A caller may hand over a listener in any mode — [`start`](Self::start)
-    /// switches it to blocking, because the accept loop parks in `accept` and
-    /// is released by cancellation rather than by a tick.
+    /// A caller may hand over a listener in either socket mode.
     pub fn new(listener: TcpListener, addr: SocketAddr, max_sessions: usize) -> Self {
         Self {
             addr,
@@ -230,6 +344,32 @@ impl ConnectionListener {
     where
         F: Fn(Accepted) + Send + Sync + 'static,
     {
+        self.start_handler(thread_name, FirstIo::Blocking, handler)
+    }
+
+    /// The first socket operation must go through `Slot::handshake`. That
+    /// guard sets the mode explicitly on every OS and restores blocking I/O
+    /// on drop. Skip the redundant mode change immediately after accept.
+    pub(crate) fn start_with_handshake<F>(
+        &mut self,
+        thread_name: &'static str,
+        handler: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(Accepted) + Send + Sync + 'static,
+    {
+        self.start_handler(thread_name, FirstIo::Handshake, handler)
+    }
+
+    fn start_handler<F>(
+        &mut self,
+        thread_name: &'static str,
+        first_io: FirstIo,
+        handler: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(Accepted) + Send + Sync + 'static,
+    {
         if self.accept_thread.is_some() {
             return Ok(());
         }
@@ -238,7 +378,27 @@ impl ConnectionListener {
             .take()
             .ok_or_else(|| io::Error::other("listener already consumed"))?;
 
-        listener.set_nonblocking(false)?;
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "listener already stopped",
+            ));
+        }
+        #[cfg(any(unix, windows))]
+        let wake = {
+            listener.set_nonblocking(true)?;
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+            socket.connect(socket.local_addr()?)?;
+            socket.set_nonblocking(true)?;
+            let socket = Arc::new(socket);
+            self.slots
+                .stop_socket
+                .set(Arc::downgrade(&socket))
+                .expect("listener starts once");
+            socket
+        };
+        #[cfg(not(any(unix, windows)))]
+        listener.set_nonblocking(true)?;
 
         let cancel = self.cancel.clone();
         let running = Arc::clone(&self.running);
@@ -247,42 +407,44 @@ impl ConnectionListener {
         let workers = BlockingWorkers::new(thread_name, CONNECTION_THREAD_STACK);
         let addr = self.addr;
 
-        let wake_address = wake_target(addr);
         let waking_slots = Arc::clone(&self.slots);
-        cancel.on_cancel(move || {
-            wake_accept(&wake_address);
+        #[cfg(any(unix, windows))]
+        let waking_socket = Arc::downgrade(&wake);
+        let registration = cancel.on_cancel_scoped(move || {
             waking_slots.wake_all();
+            #[cfg(any(unix, windows))]
+            if let Some(socket) = waking_socket.upgrade()
+                && socket.send(&[1]).is_err()
+            {
+                let _ = socket2::SockRef::from(&*socket).shutdown(Shutdown::Both);
+            }
         });
 
         running.store(true, Ordering::SeqCst);
-        self.accept_thread = Some(
-            std::thread::Builder::new()
-                .name(thread_name.into())
-                .spawn(move || {
-                    loop {
-                        if cancel.is_cancelled() {
-                            break;
-                        }
-                        match listener.accept() {
+        let thread = std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let _registration = registration;
+                let mut backoff = INITIAL_BACKOFF;
+                while !cancel.is_cancelled() {
+                    let result = match listener.accept() {
                             Ok((stream, peer)) => {
                                 if cancel.is_cancelled() {
                                     drop(stream);
                                     break;
                                 }
-                                if let Err(error) = stream.set_nonblocking(false) {
-                                    tracing::warn!("accepted socket keeps its mode: {error}");
-                                }
-                                let _ = stream.set_nodelay(true);
                                 let Some(slot) = Slots::acquire(&slots, &cancel) else {
-                                    drop(stream);
                                     break;
                                 };
-                                let handler = Arc::clone(&handler);
-                                if let Err(error) = workers.dispatch(move || {
-                                    handler(Accepted { stream, peer, slot });
-                                }) {
-                                    tracing::error!("failed to start a connection thread: {error}");
-                                }
+                                let prepared = match first_io {
+                                    FirstIo::Blocking => stream.set_nonblocking(false),
+                                    FirstIo::Handshake => Ok(()),
+                                };
+                                prepared.and_then(|()| {
+                                    let _ = stream.set_nodelay(true);
+                                    let handler = Arc::clone(&handler);
+                                    workers.dispatch(move || handler(Accepted { stream, peer, slot }))
+                                })
                             }
                             Err(e)
                                 if matches!(
@@ -290,22 +452,49 @@ impl ConnectionListener {
                                     io::ErrorKind::ConnectionAborted
                                         | io::ErrorKind::ConnectionReset
                                         | io::ErrorKind::Interrupted
-                                ) => {}
+                                ) => continue,
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(ACCEPT_ERROR_PAUSE);
+                                #[cfg(any(unix, windows))]
+                                let result = wait_for_connection(&listener, &wake);
+                                #[cfg(not(any(unix, windows)))]
+                                let result = { cancel.wait(INITIAL_BACKOFF); Ok(()) };
+                                result
                             }
-                            Err(e) => {
-                                if !cancel.is_cancelled() {
-                                    tracing::error!("accept error on {}: {}", addr, e);
-                                }
+                            Err(error) if terminal_accept_error(&error) => {
+                                tracing::error!(%addr, %error, "TCP listener stopped after a permanent error");
                                 break;
                             }
+                            #[cfg(all(test, target_os = "linux"))]
+                            Err(error) if error.raw_os_error() == Some(libc::EMFILE) => {
+                                if let Some(signal) = tests::ACCEPT_EXHAUSTED.get() {
+                                    let _ = signal.send(());
+                                }
+                                Err(error)
+                            }
+                            Err(e) => Err(e),
+                    };
+                    match result {
+                        Ok(()) => backoff = INITIAL_BACKOFF,
+                        Err(_) if cancel.is_cancelled() => break,
+                        Err(error) => {
+                            if backoff == INITIAL_BACKOFF {
+                                tracing::warn!(%addr, %error, "TCP listener temporarily cannot accept connections");
+                            }
+                            cancel.wait(backoff);
+                            backoff = (2 * backoff).min(MAX_BACKOFF);
                         }
                     }
-                    running.store(false, Ordering::SeqCst);
-                })
-                .map_err(|e| io::Error::other(format!("failed to spawn accept thread: {e}")))?,
-        );
+                }
+                cancel.cancel();
+                running.store(false, Ordering::SeqCst);
+            });
+        match thread {
+            Ok(thread) => self.accept_thread = Some(thread),
+            Err(error) => {
+                self.running.store(false, Ordering::SeqCst);
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -313,6 +502,7 @@ impl ConnectionListener {
     /// already running retain their permits until they finish.
     pub fn stop(&mut self) {
         self.cancel.cancel();
+        self.listener.take();
         if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
         }
@@ -325,44 +515,111 @@ impl Drop for ConnectionListener {
     }
 }
 
-/// The address a wake-up connection should be aimed at.
-///
-/// A listener bound to a wildcard address does not answer at the wildcard
-/// address, so the wake-up goes to the loopback of the same family instead.
-fn wake_target(addr: SocketAddr) -> SocketAddr {
-    match addr.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
-        }
-        IpAddr::V6(ip) if ip.is_unspecified() => {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
-        }
-        _ => addr,
+#[cfg(any(unix, windows))]
+fn wait_for_connection(listener: &TcpListener, wake: &UdpSocket) -> io::Result<()> {
+    use crate::common::readiness::{Events, wait};
+    let read = Events {
+        read: true,
+        write: false,
+    };
+    match wait::<socket2::Socket, 2>(
+        [
+            &socket2::SockRef::from(listener),
+            &socket2::SockRef::from(wake),
+        ],
+        [read; 2],
+        Duration::MAX,
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
-/// Release a worker parked in a blocking `accept` by connecting to the
-/// listener it owns. The connection is accepted and dropped; its only job is
-/// to make `accept` return so the loop can read the cancellation flag.
-///
-/// One attempt with a short budget is deliberate. Once the accept thread has
-/// already left, the port is closed — and a closed loopback port is not
-/// refused on every platform, it can sit until the connect budget expires.
-/// Paying that once, bounded, is better than retrying into a longer stall on
-/// the stop path, and it cannot lose the wake-up in the case that matters:
-/// while the thread *is* parked in `accept`, the handshake completes in
-/// microseconds.
-fn wake_accept(target: &SocketAddr) {
-    let Ok(stream) = TcpStream::connect_timeout(target, WAKE_CONNECT_TIMEOUT) else {
-        return;
-    };
-    let _ = stream.shutdown(Shutdown::Both);
+fn terminal_accept_error(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(10038) {
+        // WSAENOTSOCK
+        return true;
+    }
+    error.kind() == io::ErrorKind::InvalidInput
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn listener_stop_releases_a_partially_read_handshake() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut listener = ConnectionListener::new(socket, addr, 1);
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        listener
+            .start_with_handshake("test-handshake-stop", move |client| {
+                let mut handshake = client
+                    .slot
+                    .handshake(&client.stream, Duration::from_secs(30))
+                    .unwrap();
+                handshake.read_exact(&mut [0]).unwrap();
+                entered.send(()).unwrap();
+                let error = handshake.read_exact(&mut [0]).unwrap_err();
+                finished.send(error.kind()).unwrap();
+            })
+            .unwrap();
+        let mut peer = TcpStream::connect(addr).unwrap();
+        peer.write_all(b"\x05").unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        listener.stop();
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(2)).unwrap(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[test]
+    fn expired_handshake_restores_blocking_io_on_the_accepted_socket() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut listener = ConnectionListener::new(socket, addr, 1);
+        let (ready_tx, ready) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        listener
+            .start_with_handshake("test-handshake-timeout", move |mut client| {
+                let mut byte = [0];
+                let error = client
+                    .slot
+                    .handshake(&client.stream, Duration::from_millis(20))
+                    .unwrap()
+                    .read(&mut byte)
+                    .unwrap_err();
+                client.stream.set_read_timeout(Some(timeout)).unwrap();
+                ready_tx.send(error.kind()).unwrap();
+                let read = client.stream.read(&mut byte);
+                done.send((read, byte)).unwrap();
+            })
+            .unwrap();
+        let mut peer = TcpStream::connect(addr).unwrap();
+        assert_eq!(
+            ready.recv_timeout(timeout).unwrap(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        peer.write_all(b"x").unwrap();
+        let (read, byte) = result.recv_timeout(timeout).unwrap();
+        assert_eq!((read.unwrap(), byte), (1, *b"x"));
+        listener.stop();
+    }
 
     #[test]
     fn stopped_listener_interrupts_waiting_reads_and_refuses_late_registration() {
@@ -483,19 +740,106 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_addresses_are_woken_on_loopback() {
-        let v4: SocketAddr = "0.0.0.0:8080".parse().expect("addr");
-        assert_eq!(
-            wake_target(v4),
-            "127.0.0.1:8080".parse::<SocketAddr>().expect("addr")
-        );
-        let v6: SocketAddr = "[::]:8080".parse().expect("addr");
-        assert_eq!(
-            wake_target(v6),
-            "[::1]:8080".parse::<SocketAddr>().expect("addr")
-        );
-        let specific: SocketAddr = "10.0.0.5:8080".parse().expect("addr");
-        assert_eq!(wake_target(specific), specific);
+    fn descriptor_exhaustion_keeps_the_accept_loop_alive() {
+        #[cfg(unix)]
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(!terminal_accept_error(&io::Error::from_raw_os_error(code)));
+        }
+        #[cfg(windows)]
+        for code in [10024, 10055] {
+            // WSAEMFILE, WSAENOBUFS
+            assert!(!terminal_accept_error(&io::Error::from_raw_os_error(code)));
+        }
+    }
+
+    // Only the isolated limit-test child installs this observer.
+    #[cfg(target_os = "linux")]
+    pub(super) static ACCEPT_EXHAUSTED: std::sync::OnceLock<std::sync::mpsc::Sender<()>> =
+        std::sync::OnceLock::new();
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listener_accepts_again_after_descriptor_exhaustion() {
+        use std::io::Read;
+        use std::process::Command;
+        const CHILD: &str = "CORDUIT_TEST_DESCRIPTOR_LIMIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "common::listener::tests::listener_accepts_again_after_descriptor_exhaustion",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut listener = ConnectionListener::new(socket, addr, 8);
+        let (accepted, signal) = std::sync::mpsc::channel();
+        let (exhausted, observed) = std::sync::mpsc::channel();
+        ACCEPT_EXHAUSTED.set(exhausted).unwrap();
+        listener
+            .start("test-descriptor-limit", move |_, _| {
+                accepted.send(()).unwrap()
+            })
+            .unwrap();
+        let client =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+
+        // Keep existing sockets usable but prevent any new descriptor. Filling
+        // the table with files races transient descriptors in other threads.
+        let mut original = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        #[allow(unsafe_code)]
+        {
+            // SAFETY: The output pointer is valid and this child owns its limits.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) },
+                0
+            );
+        }
+        let set_limit = |soft| {
+            let limit = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: original.rlim_max,
+            };
+            #[allow(unsafe_code)]
+            // SAFETY: The initialized limit stays live through the syscall. Only
+            // the soft limit of the isolated child changes.
+            let status = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+            assert_eq!(status, 0);
+        };
+        // The harness owns descriptors 0..=2. Keeping the limit at three
+        // also permits poll(2) to wait on the listener and wake socket.
+        set_limit(3);
+        client
+            .connect_timeout(&addr.into(), Duration::from_secs(2))
+            .unwrap();
+        observed.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(signal.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert!(listener.is_running());
+        set_limit(original.rlim_cur);
+        signal.recv_timeout(Duration::from_secs(3)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!((&client).read(&mut [0]).unwrap(), 0);
+        set_limit(3);
+        listener.stop();
+        set_limit(original.rlim_cur);
+        assert!(!listener.is_running());
     }
 
     /// The slot gate releases waiters through a condvar that now has no

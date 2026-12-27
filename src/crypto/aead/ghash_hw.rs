@@ -44,9 +44,8 @@
 //!
 //! # Safety
 //!
-//! One of the crate's four audited `unsafe` sites (the list lives in
-//! [`crate::common`]). The unsafe surface is exactly the CPUID / HWCAP probe
-//! and one `#[target_feature(enable = …)]` `clmul64` per architecture.
+//! The unsafe operations are the CPUID / HWCAP probe and one
+//! `#[target_feature(enable = …)]` `clmul64` per architecture.
 //! Everything else is sound by construction: a [`PreparedKey`] cannot exist
 //! unless [`prepare`] saw [`available`] return `true`, and a CPU's features
 //! do not regress at runtime, so [`dot`]'s reachability of the instructions

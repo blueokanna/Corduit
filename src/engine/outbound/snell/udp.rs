@@ -11,7 +11,6 @@ use std::net::IpAddr;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
-const IDLE: Duration = Duration::from_secs(90);
 
 fn packet(target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
     encode_packet(target, data, MAX_PAYLOAD_LEN)
@@ -114,7 +113,7 @@ impl Session {
             reader.read_reply(false)?;
         }
         reader.set_read_timeout(Some(POLL))?;
-        while self.sink.active() && self.last.lock().elapsed() < IDLE {
+        while self.sink.active() && self.last.lock().elapsed() < self.sink.idle_timeout() {
             let (source, data) = match next_packet(&mut reader, &self.target) {
                 Ok(Some(data)) => data,
                 Ok(None) => continue,

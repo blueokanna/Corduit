@@ -2,7 +2,7 @@
 
 use super::{OutboundProxy, TargetAddr};
 use crate::common::CancellationToken;
-use crate::common::stream::{BoxStream, PrefixObserver, SharedStream, SyncStream};
+use crate::common::stream::{BoxStream, PrefixObserver, SharedStream, SyncStream, guard_relay};
 use crate::engine::connection_tracker::{
     ConnectionHandle, ConnectionTracker, TrackedConnection, cancellation_for,
 };
@@ -126,8 +126,13 @@ pub(super) fn dial(
     let stream = dialer.dial_tcp(cancel, target)?;
     check_cancelled(cancel)?;
     if let Some(tracked) = connection
-        && dialer.peer_is_destination()
-        && let Some(peer) = stream.peer_addr()
+        && let Some(peer) = guard_relay(|| {
+            Ok(if dialer.peer_is_destination() {
+                stream.peer_addr()
+            } else {
+                None
+            })
+        })?
     {
         tracked.set_destination_ip(Some(peer.ip().to_string()));
     }
@@ -201,6 +206,13 @@ impl Write for ClientStream {
     }
 }
 impl SyncStream for ClientStream {
+    fn relay_socket(&self) -> Option<&TcpStream> {
+        self.0
+            .replied
+            .load(Ordering::Acquire)
+            .then_some(&self.0.socket)
+    }
+
     fn on_relay_ready(&mut self) -> io::Result<()> {
         if !self.0.replied.load(Ordering::Acquire) {
             self.0.replied.store(true, Ordering::Release);
@@ -234,40 +246,86 @@ impl SyncStream for ClientStream {
 
 pub(crate) fn relay_inbound(
     outbound: &dyn OutboundProxy,
-    client: std::net::TcpStream,
-    slot: crate::common::listener::Slot,
+    accepted: crate::common::listener::Accepted,
     target: &TargetAddr,
     tracker: Arc<ConnectionTracker>,
     tracked: Arc<TrackedConnection>,
     reply: Option<Reply>,
 ) -> Result<()> {
+    let client = accepted.stream;
+    let slot = accepted.slot;
+    let token = tracked.cancellation_token();
     let _lifetime = (
         ConnectionHandle::new(tracker.clone(), tracked.clone()),
+        slot.cancel_session(token.clone()),
         slot,
     );
     #[cfg(any(unix, windows))]
     if let Some(direct) = outbound.as_direct() {
-        let token = tracked.cancellation_token();
         let opened = check_cancelled(&token)
             .and_then(|()| direct.open_tcp(target))
             .and_then(|server| check_cancelled(&token).map(|()| server));
         if let Some(reply) = reply {
             reply(
                 &client,
-                opened.as_ref().map(|server| server.local_addr().ok()),
+                opened.as_ref().map(|dial| dial.stream.local_addr().ok()),
             )?;
         }
-        let server = opened?;
-        if let Ok(peer) = server.peer_addr() {
-            tracked.set_destination_ip(Some(peer.ip().to_string()));
+        let mut dial = opened?;
+        // Some systems translate a wildcard destination into a local address.
+        // Keep an unknown peer ineligible for receive queue tuning.
+        if dial.address.ip().to_canonical().is_unspecified()
+            && let Ok(peer) = dial.stream.peer_addr()
+        {
+            dial.address = peer;
         }
+        if !dial.address.ip().to_canonical().is_unspecified() {
+            tracked.set_destination_ip(Some(dial.address.ip().to_string()));
+        }
+        // The dialer already applied the outbound keepalive policy.
+        crate::common::socket::enable_tcp_keepalive(&client);
+        let inbound = crate::common::socket::ConnectedTcp {
+            stream: client,
+            address: accepted.peer,
+        };
         return crate::common::stream::handoff_tcp(
-            [client, server],
+            [inbound, dial],
             token,
-            accounting(tracker, Some(tracked), true),
+            accounting(tracker.clone(), Some(tracked), true),
+            tracker.tcp_idle_timeout(),
             _lifetime,
         )
-        .map_err(|e| Error::network(format!("DIRECT relay failed: {e}")));
+        .map_err(|e| Error::network_io("DIRECT relay failed", e));
+    }
+    #[cfg(any(unix, windows))]
+    if matches!(outbound.tcp_hop(), Some(super::TcpHop::Shadowsocks(_)))
+        && let Some(dialer) = outbound.tcp_dialer()
+    {
+        let opened = dial(dialer, &token, target, Some(&tracked));
+        if let Some(reply) = reply {
+            reply(&client, opened.as_ref().map(|_| None))?;
+        }
+        let server = opened?;
+        if guard_relay(|| Ok(server.relay_socket().is_some()))? {
+            let idle = tracker.tcp_idle_timeout();
+            return crate::common::stream::handoff_framed(
+                [Box::new(client), server],
+                token,
+                accounting(tracker, Some(tracked), false),
+                idle,
+                _lifetime,
+            )
+            .map_err(|e| Error::network_io("Shadowsocks relay failed", e));
+        }
+        return relay_classified(
+            Box::new(client),
+            server,
+            tracker,
+            Some(tracked),
+            token,
+            false,
+            Default::default(),
+        );
     }
     let Some(reply) = reply else {
         return outbound.relay_tcp_with_connection(Box::new(client), target.clone(), Some(tracked));
@@ -317,16 +375,27 @@ fn relay_classified(
     prefixes: [PrefixObserver; 2],
 ) -> Result<()> {
     check_cancelled(&token)?;
-    a.on_relay_ready()?;
-    if direct && let (Some(tracked), Some(peer)) = (&connection, b.peer_addr()) {
+    guard_relay(|| a.on_relay_ready())?;
+    if direct
+        && let Some(tracked) = &connection
+        && let Some(peer) = guard_relay(|| Ok(b.peer_addr()))?
+    {
         tracked.set_destination_ip(Some(peer.ip().to_string()));
     }
+    let idle_timeout = tracker.tcp_idle_timeout();
     let accounting = accounting(tracker, connection, direct);
-    match crate::common::stream::relay_observed(a, b, token.clone(), accounting, prefixes) {
+    match crate::common::stream::relay_with_idle_timeout(
+        a,
+        b,
+        token.clone(),
+        accounting,
+        idle_timeout,
+        prefixes,
+    ) {
         Ok(_) => Ok(()),
         Err(_) if token.is_cancelled() => Err(Error::network("relay cancelled")),
         Err(error) if is_relay_teardown(&error) => Ok(()),
-        Err(error) => Err(Error::network(format!("Relay error: {error}"))),
+        Err(error) => Err(Error::network_io("TCP relay failed", error)),
     }
 }
 
@@ -614,8 +683,7 @@ mod relay_error_tests {
                 let id = tracked.id.clone();
                 relay_inbound(
                     direct.as_ref(),
-                    client.stream,
-                    client.slot,
+                    client,
                     &target,
                     counters.clone(),
                     tracked,
@@ -651,7 +719,10 @@ mod relay_error_tests {
         ));
         assert!(tracker.close_connection(&first));
         let third = received.recv_timeout(timeout).unwrap();
-        assert!(tracker.get(&second).is_some());
+        assert_eq!(
+            tracker.get(&second).unwrap().destination_ip().as_deref(),
+            Some("127.0.0.1")
+        );
         server.write_all(b"response").unwrap();
         server.shutdown(Shutdown::Write).unwrap();
         let mut response = Vec::new();

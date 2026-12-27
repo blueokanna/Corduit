@@ -211,14 +211,13 @@ pub trait Handler: Send + Sync + 'static {
 /// session, or any transport failure); errors are the transport's and are
 /// logged by the caller.
 pub fn serve(
-    stream: TcpStream,
-    peer: SocketAddr,
+    accepted: crate::common::listener::Accepted,
     handler: &dyn Handler,
     limits: &Limits,
 ) -> io::Result<()> {
-    // Control plane: small messages, interactive latency, so Nagle would
-    // only add delay. Writes are bounded so a stalled reader cannot park
-    // the connection thread.
+    let crate::common::listener::Accepted { stream, peer, slot } = accepted;
+    let transport = crate::common::shared_socket::SharedTcpStream::new(stream);
+    let stream = transport.socket();
     let _ = stream.set_nodelay(true);
     stream.set_write_timeout(Some(limits.write_timeout))?;
 
@@ -234,9 +233,10 @@ pub fn serve(
     let mut served = 0usize;
 
     loop {
-        // Waiting for the next request: the whole wait is the idle timeout.
-        // Bytes already in the buffer mean the client pipelined its request,
-        // so the head clock starts now instead of on the next syscall.
+        let Some(read_guard) = slot.watch_socket(&stream) else {
+            return Ok(());
+        };
+
         let mark = state.bytes();
         state.enter_idle(limits);
         if reader.buffered() > 0 {
@@ -246,13 +246,9 @@ pub fn serve(
         let line = scratch.line();
         match reader.read_until_into(b'\n', MAX_REQUEST_LINE, line) {
             Ok(()) => {}
-            // A peer that left between responses is normal keep-alive
-            // behaviour, not an error.
             Err(e) if e.kind == CourierErrorKind::UnexpectedEof => return Ok(()),
             Err(e) if e.kind == CourierErrorKind::Timeout => {
                 if state.bytes() != mark {
-                    // Mid-head: the absolute deadline (not the per-read
-                    // timeout) just fired on a client that is dribbling.
                     write_refusal(&stream, StatusCode::REQUEST_TIMEOUT, "request timeout")?;
                     linger(&stream);
                 }
@@ -289,8 +285,7 @@ pub fn serve(
                 return Ok(());
             }
         };
-        // An oversized declared body is answered before a byte of it is
-        // read: the client is told, not drained.
+
         if let h1::BodyLen::Length(len) = framed
             && len > limits.max_body
         {
@@ -360,9 +355,6 @@ pub fn serve(
                 }
                 Upgrade::Accept { headers, endpoint } => {
                     let Some(ws) = limits.ws else {
-                        // A handler accepted an upgrade a server without
-                        // WebSocket budgets cannot drive: a wiring bug, so
-                        // fail closed instead of inventing limits.
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "websocket upgrade accepted but no WebSocket limits are configured",
@@ -377,23 +369,23 @@ pub fn serve(
                     )
                     .map_err(courier_to_io)?;
                     write_all(&stream, &head)?;
-                    // Bytes the head parser already read past the request
-                    // (a pipelined first frame) belong to the session.
                     let pending = if reader.buffered() > 0 {
                         reader.fill_buf().map_err(courier_to_io)?.to_vec()
                     } else {
                         Vec::new()
                     };
                     drop(reader);
-                    return serve_websocket(stream, pending, endpoint.as_ref(), ws);
+                    return serve_websocket(transport, pending, endpoint.as_ref(), ws);
                 }
             }
         }
 
         let is_head = method == Method::HEAD;
+        drop(read_guard);
         let resp = handler.handle(req);
         served += 1;
         let keep_alive = !request_close
+            && !slot.is_cancelled()
             && h1::keep_alive_requested(resp.version, &resp.headers)
             && resp.version != Version::HTTP_10
             && served < limits.max_requests;
@@ -407,13 +399,11 @@ pub fn serve(
 
 /// Drive one accepted WebSocket session until either side closes it.
 fn serve_websocket(
-    stream: TcpStream,
+    stream: crate::common::shared_socket::SharedTcpStream,
     pending: Vec<u8>,
     endpoint: &dyn Endpoint,
     limits: WsLimits,
 ) -> io::Result<()> {
-    // Idle reads are how the keepalive notices a silent peer; a read timeout
-    // is expected, not an error.
     let poll = limits
         .ping_interval
         .min(Duration::from_secs(1))

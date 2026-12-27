@@ -1,8 +1,10 @@
 //! Shadowsocks stream framing shared by AEAD 2017 and SIP022.
+#[cfg(test)]
+mod record_tests;
 pub(crate) mod sip022;
 use crate::common::{
     error::{Error, Result},
-    stream::BoxStream,
+    stream::{BoxStream, checked_io_count},
 };
 #[cfg(test)]
 use crate::crypto::aead::Aead;
@@ -14,6 +16,16 @@ use crate::protocol::salts::SaltHistory;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const IDLE_WIRE_CAPACITY: usize = 1024;
+// Read a short record in one nonblocking receive when it is already queued.
+// Only the authenticated length can raise the allocation above this bound.
+const SHORT_RECORD_READ: usize = 128;
+const SMALL_WRITE_CAPACITY: usize = 128;
+// A nonblocking transport can repeatedly return Interrupted or make only
+// byte-at-a-time progress. Return to the poller to check other tunnels,
+// cancellation and deadlines, keeping the partially processed record intact.
+const MAX_IO_CALLS: usize = 8;
 
 /// A `std::io::Read + Write + SyncStream` adapter over the Shadowsocks
 /// chunked-encryption codec, so the bidirectional relay can drive the
@@ -37,9 +49,23 @@ pub(crate) struct ShadowsocksStream {
     eof: bool,
     stage: SsReadStage,
     wire: Vec<u8>,
+    // The current stage occupies ..required. Any additional bytes in ..filled
+    // are ciphertext for the next stage and must never reach the plaintext view.
+    required: usize,
     filled: usize,
     read_failed: bool,
     write_failed: bool,
+    socket_relay: bool,
+    pending_write: PendingWrite,
+}
+
+#[derive(Default)]
+struct PendingWrite {
+    wire: Vec<u8>,
+    written: usize,
+    plaintext_len: usize,
+    // The SIP022 response prefix must fit in the first successful write.
+    minimum_write: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,9 +98,12 @@ impl ShadowsocksStream {
             eof: false,
             stage: SsReadStage::Salt,
             wire: vec![0; cipher_spec.salt_len],
+            required: cipher_spec.salt_len,
             filled: 0,
             read_failed: false,
             write_failed: false,
+            socket_relay: false,
+            pending_write: PendingWrite::default(),
         }
     }
 
@@ -122,59 +151,103 @@ impl ShadowsocksStream {
     }
 
     fn next_stage(&mut self, stage: SsReadStage, size: usize) {
+        // The handshake may supply the first record itself. Only bytes actually
+        // read beyond a completed stage belong to the next one.
+        debug_assert!(self.filled == 0 || self.filled >= self.required);
+        let remaining = self.filled.saturating_sub(self.required);
+        if remaining != 0 {
+            self.wire.copy_within(self.required..self.filled, 0);
+        }
+        // Extending again before read() zeroes the portion that was plaintext
+        // before handing it to the underlying (potentially custom) stream.
+        self.wire.truncate(remaining);
         self.stage = stage;
-        self.wire.resize(size, 0);
-        self.filled = 0;
+        self.required = size;
+        self.filled = remaining;
     }
 
-    // Persist every framing byte and nonce across the relay's short read polls.
-    // EOF is clean only between records, never inside a salt, length or tag.
-    fn read_chunk(&mut self, deadline: Option<Instant>) -> std::io::Result<Option<usize>> {
-        loop {
-            {
-                while self.filled < self.wire.len() {
-                    // A salt, length and fragmented payload share one read
-                    // budget so a trickle cannot monopolize the UDP writer.
-                    if let Some(end) = deadline {
-                        self.inner
-                            .set_read_timeout(Some(crate::common::stream::handshake::left(end)?))?;
-                    }
-                    match self.inner.read(&mut self.wire[self.filled..]) {
-                        Ok(0) if self.stage == SsReadStage::Length && self.filled == 0 => {
-                            return Ok(None);
-                        }
-                        Ok(0) => {
-                            let message = if self.stage == SsReadStage::Salt && self.filled == 0 {
-                                "Shadowsocks peer closed before sending a response (no salt received); \
-                                 check server reachability, cipher/password and SIP003 plugin settings"
-                                    .to_string()
-                            } else {
-                                let stage = match self.stage {
-                                    SsReadStage::Salt => "salt",
-                                    SsReadStage::Length => "encrypted length",
-                                    SsReadStage::Payload => "encrypted payload",
-                                };
-                                format!(
-                                    "truncated Shadowsocks record: {stage}, received {} of {} bytes",
-                                    self.filled,
-                                    self.wire.len()
-                                )
-                            };
-                            return Err(std::io::Error::new(ErrorKind::UnexpectedEof, message));
-                        }
-                        Ok(n) => {
-                            self.filled += n;
-                            // SIP022 §3.1.3 requires the salt and fixed header
-                            // in one successful read. A poll timeout consumes none.
-                            if self.response_2022.is_some() && self.filled != self.wire.len() {
-                                return Err(ErrorKind::UnexpectedEof.into());
-                            }
-                        }
-                        Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                        Err(error) => return Err(error),
+    #[cold]
+    fn truncated(&self) -> std::io::Error {
+        let message = if self.stage == SsReadStage::Salt && self.filled == 0 {
+            "Shadowsocks peer closed before sending a response (no salt received); \
+             check server reachability, cipher/password and SIP003 plugin settings"
+                .to_string()
+        } else {
+            let stage = match self.stage {
+                SsReadStage::Salt => "salt",
+                SsReadStage::Length => "encrypted length",
+                SsReadStage::Payload => "encrypted payload",
+            };
+            format!(
+                "truncated Shadowsocks record: {stage}, received {} of {} bytes",
+                self.filled, self.required
+            )
+        };
+        std::io::Error::new(ErrorKind::UnexpectedEof, message)
+    }
+
+    // Only an empty length field can signal a clean EOF. A salt, length and
+    // fragmented payload share a deadline across all underlying reads.
+    fn fill_stage(
+        &mut self,
+        deadline: Option<Instant>,
+        calls: &mut usize,
+    ) -> std::io::Result<bool> {
+        if self.filled >= self.required {
+            return Ok(true);
+        }
+        let at_length = self.socket_relay && self.stage == SsReadStage::Length;
+        // While a bulk buffer is in use, read the length exactly and receive
+        // the payload directly into place. Resume read-ahead after an idle wait
+        // or a short exchange releases the allocation.
+        let limit = if at_length && self.wire.capacity() <= IDLE_WIRE_CAPACITY {
+            SHORT_RECORD_READ.max(self.required)
+        } else {
+            self.required
+        };
+        self.wire.resize(limit, 0);
+        while self.filled < self.required {
+            if self.socket_relay {
+                if *calls == MAX_IO_CALLS {
+                    return Err(crate::common::stream::yield_read());
+                }
+                *calls += 1;
+            }
+            if let Some(end) = deadline {
+                self.inner
+                    .set_read_timeout(Some(crate::common::stream::handshake::left(end)?))?;
+            }
+            let target = &mut self.wire[self.filled..];
+            match checked_io_count(self.inner.read(target), target.len()) {
+                Ok(0) if self.stage == SsReadStage::Length && self.filled == 0 => return Ok(false),
+                Ok(0) => return Err(self.truncated()),
+                Ok(n) => {
+                    self.filled += n;
+                    // SIP022 requires the response salt and fixed header in a
+                    // single successful read. A poll timeout consumes none.
+                    if self.response_2022.is_some() && self.filled != self.required {
+                        return Err(self.truncated());
                     }
                 }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    if at_length && error.kind() == ErrorKind::WouldBlock {
+                        self.wire.shrink_to(IDLE_WIRE_CAPACITY);
+                    }
+                    return Err(error);
+                }
             }
+        }
+        Ok(true)
+    }
+
+    // Consume a nonce only after receiving the complete authenticated stage.
+    fn read_chunk(
+        &mut self,
+        deadline: Option<Instant>,
+        calls: &mut usize,
+    ) -> std::io::Result<Option<usize>> {
+        while self.fill_stage(deadline, calls)? {
             match self.stage {
                 SsReadStage::Salt => {
                     if let Some(response) = self.response_2022.take() {
@@ -197,8 +270,8 @@ impl ShadowsocksStream {
                     self.next_stage(SsReadStage::Length, 2 + self.cipher_spec.tag_len);
                 }
                 SsReadStage::Length | SsReadStage::Payload => {
-                    let size = self.wire.len() - self.cipher_spec.tag_len;
-                    let (data, tag) = self.wire.split_at_mut(size);
+                    let size = self.required - self.cipher_spec.tag_len;
+                    let (data, tag) = self.wire[..self.required].split_at_mut(size);
                     self.dec
                         .as_mut()
                         .expect("salt initialized cipher")
@@ -227,6 +300,79 @@ impl ShadowsocksStream {
                 }
             }
         }
+        Ok(None)
+    }
+
+    fn write_frame(&mut self, buf: &[u8]) -> std::io::Result<(Vec<u8>, bool)> {
+        let mut frame = self.response_salt.take().unwrap_or_else(|| {
+            debug_assert!(self.pending_write.wire.is_empty());
+            std::mem::take(&mut self.pending_write.wire)
+        });
+        let first = !frame.is_empty() && self.chunk_limit == u16::MAX as usize;
+        if first {
+            self.first_response(&mut frame, buf)
+        } else {
+            append_payload(&mut frame, &mut self.enc, buf)
+        }
+        .map_err(std::io::Error::other)?;
+        Ok((frame, first))
+    }
+
+    fn write_ready(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.pending_write.wire.is_empty() {
+            let plaintext_len = buf.len().min(self.chunk_limit);
+            self.write_failed = true;
+            let (wire, first) = self.write_frame(&buf[..plaintext_len])?;
+            self.write_failed = false;
+            self.pending_write = PendingWrite {
+                wire,
+                written: 0,
+                plaintext_len,
+                minimum_write: if first {
+                    sip022::response_prefix_len(self.cipher_spec)
+                } else {
+                    1
+                },
+            };
+        }
+        let pending = &mut self.pending_write;
+        if pending.plaintext_len > buf.len() {
+            self.write_failed = true;
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        for _ in 0..MAX_IO_CALLS {
+            let suffix = &pending.wire[pending.written..];
+            match checked_io_count(self.inner.write(suffix), suffix.len()) {
+                Ok(n) if n < pending.minimum_write => {
+                    self.write_failed = true;
+                    return Err(ErrorKind::WriteZero.into());
+                }
+                Ok(n) => {
+                    pending.minimum_write = 1;
+                    pending.written += n;
+                    if pending.written == pending.wire.len() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.write_failed = error.kind() != ErrorKind::WouldBlock;
+                    return Err(error);
+                }
+            }
+        }
+        if pending.written < pending.wire.len() {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let len = pending.plaintext_len;
+        // A short exchange can reuse the ciphertext allocation. Never retain a
+        // bulk frame or clear a record that still has an unwritten suffix.
+        if pending.wire.capacity() <= SMALL_WRITE_CAPACITY {
+            pending.wire.clear();
+        } else {
+            pending.wire = Vec::new();
+        }
+        Ok(len)
     }
 }
 
@@ -246,12 +392,14 @@ impl std::io::Read for ShadowsocksStream {
                 .get()
                 .and_then(|t| Instant::now().checked_add(t))
         });
+        let mut empty_records = 0;
+        let mut calls = 0;
         loop {
             if self.eof {
                 return Ok(0);
             }
             if self.ready.is_empty() {
-                match self.read_chunk(deadline) {
+                match self.read_chunk(deadline, &mut calls) {
                     Ok(Some(size)) => self.ready = 0..size,
                     Ok(None) => {
                         self.eof = true;
@@ -269,9 +417,17 @@ impl std::io::Read for ShadowsocksStream {
             self.ready.start += n;
             if self.ready.is_empty() {
                 self.next_stage(SsReadStage::Length, 2 + self.cipher_spec.tag_len);
+                // The relay can yield before another read reaches WouldBlock.
+                if self.socket_relay && crate::common::stream::yield_after_read(n) {
+                    self.wire.shrink_to(IDLE_WIRE_CAPACITY);
+                }
             }
             if n != 0 {
                 return Ok(n);
+            }
+            empty_records += 1;
+            if self.socket_relay && empty_records == 8 {
+                return Err(crate::common::stream::yield_read());
             }
         }
     }
@@ -288,30 +444,34 @@ impl std::io::Write for ShadowsocksStream {
                 "Shadowsocks writer already failed",
             ));
         }
-        // Report progress one complete record at a time. Once a nonce has
-        // been consumed a partial wire write must terminate this direction.
-        let chunk = &buf[..buf.len().min(self.chunk_limit)];
-        let mut frame = self.response_salt.take().unwrap_or_default();
-        self.write_failed = true;
-        let first = !frame.is_empty() && self.chunk_limit == u16::MAX as usize;
-        if first {
-            self.first_response(&mut frame, chunk)
-        } else {
-            append_payload(&mut frame, &mut self.enc, chunk)
+        if self.socket_relay {
+            return self.write_ready(buf);
         }
-        .map_err(std::io::Error::other)?;
-        if first {
-            if self.inner.write(&frame)? != frame.len() {
-                return Err(ErrorKind::WriteZero.into());
+        // Report progress one complete record at a time. A failed blocking
+        // write leaves this direction closed even if it sent a partial record.
+        let chunk = &buf[..buf.len().min(self.chunk_limit)];
+        self.write_failed = true;
+        let (frame, first) = self.write_frame(chunk)?;
+        let send = |io: &mut dyn std::io::Write| {
+            let mut bytes = frame.as_slice();
+            if first {
+                // Only the payload may span writes. The salt and authenticated
+                // response header must both fit in the first successful call.
+                let n = checked_io_count(io.write(bytes), bytes.len())?;
+                if n < sip022::response_prefix_len(self.cipher_spec) {
+                    return Err(std::io::Error::from(ErrorKind::WriteZero));
+                }
+                bytes = &bytes[n..];
             }
-        } else if let Some(end) = self.handshake_end.get() {
-            crate::common::stream::handshake::Handshake {
+            crate::common::stream::write_all_checked(io, bytes)
+        };
+        if let Some(end) = self.handshake_end.get() {
+            send(&mut crate::common::stream::handshake::Handshake {
                 io: &mut *self.inner,
                 end,
-            }
-            .write_all(&frame)?;
+            })?;
         } else {
-            self.inner.write_all(&frame)?;
+            send(&mut *self.inner)?;
         }
         self.write_failed = false;
         Ok(chunk.len())
@@ -323,6 +483,29 @@ impl std::io::Write for ShadowsocksStream {
 }
 
 impl crate::common::stream::SyncStream for ShadowsocksStream {
+    fn relay_socket(&self) -> Option<&std::net::TcpStream> {
+        self.inner.relay_socket()
+    }
+
+    fn prepare_socket_relay(&mut self) {
+        self.handshake_end.set(None);
+        self.read_timeout.set(None);
+        self.inner.prepare_socket_relay();
+        self.socket_relay = true;
+    }
+
+    fn relay_buffered_read(&self) -> bool {
+        !self.eof
+            && !self.read_failed
+            && (!self.ready.is_empty()
+                || self.filled >= self.required
+                || self.inner.relay_buffered_read())
+    }
+
+    fn enable_tcp_keepalive(&self) {
+        self.inner.enable_tcp_keepalive();
+    }
+
     fn finish_write(&mut self) -> std::io::Result<()> {
         self.inner.finish_write()
     }
@@ -350,6 +533,176 @@ impl crate::common::stream::SyncStream for ShadowsocksStream {
 
     fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
         self.inner.set_write_timeout(timeout)
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use crate::common::stream::SyncStream;
+    use std::collections::VecDeque;
+    use std::io::{self, Read, Write};
+    use std::sync::Mutex;
+
+    struct PartialWriter {
+        input: Arc<Mutex<VecDeque<u8>>>,
+        wire: Arc<Mutex<Vec<u8>>>,
+        blocked: bool,
+    }
+
+    impl Read for PartialWriter {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            match self.input.lock().unwrap().read(bytes)? {
+                0 => Err(ErrorKind::WouldBlock.into()),
+                size => Ok(size),
+            }
+        }
+    }
+
+    impl Write for PartialWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.blocked = !self.blocked;
+            if self.blocked {
+                let count = bytes.len().min(7);
+                self.wire.lock().unwrap().extend_from_slice(&bytes[..count]);
+                Ok(count)
+            } else {
+                Err(ErrorKind::WouldBlock.into())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SyncStream for PartialWriter {
+        fn shutdown(&self, _: std::net::Shutdown) -> io::Result<()> {
+            Ok(())
+        }
+        fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+            None
+        }
+    }
+
+    #[test]
+    fn readiness_retries_resume_the_same_ciphertext_until_a_record_is_complete() {
+        let spec = CipherSpec::new("aes-128-gcm").unwrap();
+        let key = vec![3; spec.key_len];
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let mut stream = ShadowsocksStream::new(
+            Box::new(PartialWriter {
+                input: Arc::default(),
+                wire: wire.clone(),
+                blocked: false,
+            }),
+            AeadCipher::new(spec, key.clone()),
+            spec,
+            Arc::default(),
+        );
+        stream.prepare_socket_relay();
+        let mut expected = Vec::new();
+        let mut cipher = AeadCipher::new(spec, key);
+        let mut allocation = None;
+        for payload in [b"first record".as_slice(), b"next record"] {
+            let mut partial_writes = 0;
+            loop {
+                match stream.write(payload) {
+                    Ok(written) => {
+                        assert_eq!(written, payload.len());
+                        break;
+                    }
+                    Err(error) => assert_eq!(error.kind(), ErrorKind::WouldBlock),
+                }
+                partial_writes += 1;
+                assert!(partial_writes < 30);
+            }
+            assert!(partial_writes > 0);
+            assert!(stream.pending_write.wire.is_empty());
+            assert!(stream.pending_write.wire.capacity() >= payload.len() + 34);
+            let pointer = stream.pending_write.wire.as_ptr();
+            assert_eq!(*allocation.get_or_insert(pointer), pointer);
+            append_chunk(&mut expected, &mut cipher, payload).unwrap();
+        }
+        assert_eq!(*wire.lock().unwrap(), expected);
+        let large = [0x33; SMALL_WRITE_CAPACITY];
+        for attempt in 0..30 {
+            match stream.write(&large) {
+                Ok(n) => {
+                    assert_eq!(n, large.len());
+                    break;
+                }
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::WouldBlock);
+                    assert!(attempt < 29);
+                }
+            }
+        }
+        assert_eq!(stream.pending_write.wire.capacity(), 0);
+        append_chunk(&mut expected, &mut cipher, &large).unwrap();
+        assert_eq!(*wire.lock().unwrap(), expected);
+
+        assert_eq!(
+            stream.write(b"new record").unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        let before = wire.lock().unwrap().len();
+        assert_eq!(
+            stream.write(b"new").unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            stream.write(b"new record").unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert_eq!(wire.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn readiness_releases_large_read_buffers_at_record_boundaries() {
+        let spec = CipherSpec::new("aes-128-gcm").unwrap();
+        let password = "local test password";
+        let mut frames = vec![9; spec.salt_len];
+        let key = derive_subkey_for_cipher(password, &frames, &spec).unwrap();
+        let mut server = AeadCipher::new(spec, key.clone());
+        let payload = vec![0xa3; 0x3fff];
+        append_chunk(&mut frames, &mut server, &payload).unwrap();
+        let split = spec.salt_len + 2 + spec.tag_len + 17;
+        let input = Arc::new(Mutex::new(VecDeque::from(frames[..split].to_vec())));
+        let mut stream = ShadowsocksStream::new(
+            Box::new(PartialWriter {
+                input: input.clone(),
+                wire: Arc::default(),
+                blocked: false,
+            }),
+            AeadCipher::new(spec, key),
+            spec,
+            password.into(),
+        );
+        stream.prepare_socket_relay();
+        let mut received = vec![0; payload.len()];
+        assert_eq!(
+            stream.read(&mut received).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(stream.filled, 17);
+        assert!(stream.wire.capacity() >= payload.len());
+
+        input.lock().unwrap().extend(&frames[split..]);
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(received, payload);
+        assert_eq!(
+            stream.read(&mut received).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(stream.wire.capacity() <= IDLE_WIRE_CAPACITY);
+
+        frames.clear();
+        append_chunk(&mut frames, &mut server, b"again").unwrap();
+        input.lock().unwrap().extend(frames);
+        let mut resumed = [0; 5];
+        stream.read_exact(&mut resumed).unwrap();
+        assert_eq!(&resumed, b"again");
     }
 }
 

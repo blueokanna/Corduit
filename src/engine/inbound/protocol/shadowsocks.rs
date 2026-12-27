@@ -56,8 +56,10 @@ impl Service {
         })
     }
 
-    pub(super) fn accept(&self, socket: &TcpStream) -> Result<(BoxStream, Request)> {
-        let inner = Box::new(socket.try_clone()?);
+    pub(super) fn accept(&self, socket: &Arc<TcpStream>) -> Result<(BoxStream, Request)> {
+        let inner = Box::new(crate::common::shared_socket::SharedTcpStream::from_arc(
+            socket.clone(),
+        ));
         let end = Instant::now() + HANDSHAKE;
         let (mut stream, addr) = match &self.method {
             Method::Legacy {
@@ -76,7 +78,7 @@ impl Service {
                 keys.accept(inner, &replay.tcp, end).inspect_err(|_| {
                     // Drain until EOF or the listener's absolute handshake deadline,
                     // without disclosing how much of a rejected header was read.
-                    let _ = std::io::copy(&mut &*socket, &mut std::io::sink());
+                    let _ = std::io::copy(&mut &**socket, &mut std::io::sink());
                 })?
             }
         };

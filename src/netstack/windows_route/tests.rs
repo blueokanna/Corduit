@@ -2,18 +2,17 @@ use super::*;
 
 #[test]
 fn exclusions_only_suppress_fully_covered_capture_routes() {
-    let exclusions = ["128.0.0.0/1", "0.0.0.0/2", "fd00::/8"].map(|s| s.parse().unwrap());
-    assert!(excluded_half(
-        &exclusions,
-        Ipv4Addr::new(128, 0, 0, 0).into()
-    ));
-    assert!(!excluded_half(&exclusions, Ipv4Addr::UNSPECIFIED.into()));
-    let all_v6 = ["::/0".parse().unwrap()];
-    for v6 in [Ipv6Addr::UNSPECIFIED, Ipv6Addr::from(1u128 << 127)] {
-        assert!(!excluded_half(&exclusions, v6.into()));
-        assert!(excluded_half(&all_v6, v6.into()));
-    }
-    assert!(!excluded_half(&all_v6, Ipv4Addr::UNSPECIFIED.into()));
+    use crate::tun_config::capture_prefixes;
+    let exclusions = ["128.0.0.0/1", "::/0"].map(|text| text.parse().unwrap());
+    let capture: Vec<_> = capture_prefixes(&exclusions).collect();
+    let covers = |text: &str| {
+        let address: IpAddr = text.parse().unwrap();
+        capture.iter().any(|prefix| prefix.contains(&address))
+    };
+    assert!(covers("8.8.4.4"));
+    assert!(!covers("198.18.0.5"));
+    assert!(!covers("2001:db8::1"));
+    assert!(!covers("100.100.100.100"));
 }
 
 #[test]

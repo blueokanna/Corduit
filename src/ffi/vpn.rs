@@ -1,4 +1,5 @@
 //! In-process host interfaces. Packet bytes and function pointers never pass through RPC.
+use super::catch_ffi_unwind;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use crate::api::unix_tun;
 
@@ -12,7 +13,7 @@ pub unsafe extern "C" fn corduit_packet_flow_start_proxy(profile: *const u8, len
     if profile.is_null() || len == 0 || len > crate::engine::Config::MAX_PROFILE_BYTES {
         return -1;
     }
-    std::panic::catch_unwind(|| {
+    catch_ffi_unwind(|| {
         // SAFETY: The caller lends a bounded profile for this synchronous call.
         let bytes = unsafe { std::slice::from_raw_parts(profile, len) };
         if std::str::from_utf8(bytes)
@@ -30,7 +31,7 @@ pub unsafe extern "C" fn corduit_packet_flow_start_proxy(profile: *const u8, len
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn corduit_packet_flow_start(mode: i32, mtu: u16) -> u64 {
-    std::panic::catch_unwind(|| {
+    catch_ffi_unwind(|| {
         unix_tun::start_packet_flow(mode, mtu).unwrap_or_else(|error| {
             tracing::error!(%error, "Could not start packet flow");
             0
@@ -53,7 +54,7 @@ pub unsafe extern "C" fn corduit_packet_flow_submit(id: u64, data: *const u8, le
     {
         return -1;
     }
-    std::panic::catch_unwind(|| {
+    catch_ffi_unwind(|| {
         let Some(flow) = unix_tun::packet_flow(id) else {
             return -1;
         };
@@ -79,7 +80,7 @@ pub unsafe extern "C" fn corduit_packet_flow_read(
     if id == 0 || out.is_null() || capacity < crate::netstack::packet_queue::MAX_PACKET_BYTES {
         return -1;
     }
-    std::panic::catch_unwind(|| {
+    catch_ffi_unwind(|| {
         let Some(flow) = unix_tun::packet_flow(id) else {
             return -1;
         };
@@ -100,23 +101,31 @@ pub unsafe extern "C" fn corduit_packet_flow_read(
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn corduit_packet_flow_stop(id: u64) -> i32 {
-    std::panic::catch_unwind(|| unix_tun::stop_packet_flow(id).map_or(-1, |()| 0)).unwrap_or(-1)
+    catch_ffi_unwind(|| unix_tun::stop_packet_flow(id).map_or(-1, |()| 0)).unwrap_or(-1)
 }
 
 /// Report the result of the host's process-wide exemption. This does not request it.
 #[cfg(target_env = "ohos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn corduit_ohos_process_protected(protected: bool) {
-    let _ = std::panic::catch_unwind(|| crate::api::set_ohos_process_protected(protected));
+    let _ = catch_ffi_unwind(|| crate::api::set_ohos_process_protected(protected));
 }
 
 /// Register a synchronous VpnExtensionAbility socket protector or clear it with null.
-/// The host must keep the callback loaded until all calls have returned.
+///
+/// # Safety
+/// The callback must stay loaded until unregistered and all calls have returned.
+/// It may run on multiple threads. It must leave the borrowed descriptor open
+/// and must not call back into registration or unwind.
 #[cfg(target_env = "ohos")]
 #[unsafe(no_mangle)]
-pub extern "C" fn corduit_ohos_set_protector(protect: Option<extern "C" fn(i32) -> bool>) {
-    let _ = std::panic::catch_unwind(|| match protect {
-        Some(protect) => crate::netstack::set_protect_callback(move |fd| protect(fd)),
+pub unsafe extern "C" fn corduit_ohos_set_protector(
+    protect: Option<unsafe extern "C" fn(i32) -> bool>,
+) {
+    let _ = catch_ffi_unwind(|| match protect {
+        // SAFETY: Registration requires a live synchronous callback that
+        // borrows the descriptor only for the duration of this call.
+        Some(protect) => crate::netstack::set_protect_callback(move |fd| unsafe { protect(fd) }),
         None => crate::netstack::clear_protect_callback(),
     });
 }

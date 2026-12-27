@@ -16,18 +16,9 @@
 //!
 //! # Security
 //!
-//! The controller is a full remote control for the proxy: it switches the
-//! proxy mode, selects outbounds and tears down connections. It is therefore
-//! guarded twice.
-//!
-//! * When `secret` is set, every request must present it as
-//!   `Authorization: Bearer <secret>`. A bare secret in the same header is
-//!   also accepted, because that is what deployed dashboards send. The
-//!   comparison is constant-time ([`crate::crypto::util::ct_eq`]).
-//! * Binding to an address that is not loopback *without* a secret is refused
-//!   at bind time ([`ExternalControllerConfig::guard`]), so a misconfiguration
-//!   cannot publish an open controller to the local network. This is the one
-//!   incident every one of these proxies has had at least once.
+//! Every controller address requires a secret. Dashboard requests present it
+//! explicitly in `Authorization`. `OPTIONS` answers browser preflights without
+//! invoking any engine action. Credentials are read again for every request.
 //!
 //! # Deviations from the reference protocol
 //!
@@ -126,10 +117,9 @@ pub use crate::engine::config::ExternalControllerConfig;
 
 /// A bound, not yet running controller.
 pub struct ExternalController {
-    listener: Option<std::net::TcpListener>,
+    listener: std::net::TcpListener,
     addr: SocketAddr,
     secret: Arc<str>,
-    secret_required: bool,
     limits: http1::Limits,
 }
 
@@ -145,10 +135,9 @@ impl ExternalController {
         let addr = listener.local_addr()?;
 
         Ok(Self {
-            listener: Some(listener),
+            listener,
             addr,
-            secret: Arc::from(config.secret.as_str()),
-            secret_required: !config.secret.is_empty(),
+            secret: Arc::from(config.secret),
             limits: default_limits(),
         })
     }
@@ -159,37 +148,44 @@ impl ExternalController {
     }
 
     /// Start serving on a background thread.
-    pub fn spawn(mut self) -> ExternalControllerHandle {
-        let listener = self
-            .listener
-            .take()
-            .expect("controller listener consumed before spawn");
+    pub fn spawn(self) -> std::io::Result<ExternalControllerHandle> {
+        self.spawn_inner(true)
+    }
+
+    pub(crate) fn spawn_paused(self) -> std::io::Result<ExternalControllerHandle> {
+        self.spawn_inner(false)
+    }
+
+    fn spawn_inner(self, active: bool) -> std::io::Result<ExternalControllerHandle> {
+        let secret = Arc::new(parking_lot::RwLock::new(active.then_some(self.secret)));
         let handler = ControllerHandler {
-            secret: Arc::clone(&self.secret),
+            secret: Arc::clone(&secret),
         };
         let limits = self.limits;
 
-        let mut server = ConnectionListener::new(listener, self.addr, MAX_CONNECTIONS);
-        server
-            .start("corduit-controller", move |stream, peer| {
-                if let Err(e) = http1::serve(stream, peer, &handler, &limits) {
-                    tracing::debug!("external controller connection from {peer} ended: {e}");
-                }
-            })
-            .expect("start external controller accept loop");
+        let mut server = ConnectionListener::new(self.listener, self.addr, MAX_CONNECTIONS);
+        server.start_owned("corduit-controller", move |accepted| {
+            if handler.secret.read().is_none() {
+                return;
+            }
+            let peer = accepted.peer;
+            if let Err(e) = http1::serve(accepted, &handler, &limits) {
+                tracing::debug!("external controller connection from {peer} ended: {e}");
+            }
+        })?;
 
-        ExternalControllerHandle {
+        Ok(ExternalControllerHandle {
             addr: self.addr,
-            secret_required: self.secret_required,
+            secret,
             server: parking_lot::Mutex::new(Some(server)),
-        }
+        })
     }
 }
 
 /// A running controller.
 pub struct ExternalControllerHandle {
     addr: SocketAddr,
-    secret_required: bool,
+    secret: Arc<parking_lot::RwLock<Option<Arc<str>>>>,
     server: parking_lot::Mutex<Option<ConnectionListener>>,
 }
 
@@ -201,7 +197,11 @@ impl ExternalControllerHandle {
 
     /// Whether requests must present a secret.
     pub fn secret_required(&self) -> bool {
-        self.secret_required
+        true
+    }
+
+    pub(crate) fn set_secret(&self, secret: Arc<str>) {
+        *self.secret.write() = Some(secret);
     }
 
     /// Whether the accept loop is still running.
@@ -214,9 +214,9 @@ impl ExternalControllerHandle {
     }
 
     /// Request a graceful shutdown and wait for the accept loop to exit.
-    /// Idempotent. Connections already being served finish on their own
-    /// threads, bounded by the connection lifetime.
+    /// In-flight responses may finish within their write deadline.
     pub fn stop(&self) {
+        self.secret.write().take();
         let mut server = self.server.lock().take();
         if let Some(server) = server.as_mut() {
             server.stop();
@@ -241,12 +241,16 @@ impl Drop for ExternalControllerHandle {
 
 /// The HTTP handler behind the controller.
 struct ControllerHandler {
-    secret: Arc<str>,
+    secret: Arc<parking_lot::RwLock<Option<Arc<str>>>>,
 }
 
 impl http1::Handler for ControllerHandler {
     fn handle(&self, req: Request<Body>) -> Response<Body> {
-        route(req, &self.secret)
+        let secret = self.secret.read().clone();
+        match secret {
+            Some(secret) => route(req, &secret),
+            None => json_error(StatusCode::SERVICE_UNAVAILABLE, "controller unavailable"),
+        }
     }
 }
 
@@ -300,25 +304,22 @@ fn route(req: Request<Body>, secret: &str) -> Response<Body> {
 }
 
 /// Whether the request presents the shared secret.
-///
-/// With an empty secret configured, anything is accepted — the bind guard has
-/// already established that only loopback can be reached in that case.
 fn authorized(req: &Request<Body>, secret: &str) -> bool {
     if secret.is_empty() {
-        return true;
+        return false;
     }
-    let Some(presented) = req
-        .headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-    else {
+    let mut values = req.headers.get_all("authorization");
+    let Some(presented) = values.next().and_then(|value| value.to_str().ok()) else {
         return false;
     };
+    if values.next().is_some() {
+        return false;
+    }
     // Both `Bearer <secret>` and the bare secret are accepted.
-    let presented = presented
-        .strip_prefix("Bearer ")
-        .unwrap_or(presented)
-        .trim();
+    let presented = match presented.trim().split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("Bearer") => token.trim(),
+        _ => presented.trim(),
+    };
     ct_eq(presented.as_bytes(), secret.as_bytes())
 }
 
@@ -1231,7 +1232,10 @@ mod tests {
 
     fn spawn_loopback(secret: &str) -> ExternalControllerHandle {
         let config = ExternalControllerConfig::parse("127.0.0.1:0", Some(secret)).expect("parse");
-        ExternalController::bind(config).expect("bind").spawn()
+        ExternalController::bind(config)
+            .expect("bind")
+            .spawn()
+            .expect("spawn")
     }
 
     /// Raw HTTP/1.1 client (test-only, plain `std` sockets).
@@ -1308,12 +1312,12 @@ mod tests {
     }
 
     #[test]
-    fn loopback_without_a_secret_is_allowed() {
+    fn loopback_requires_a_secret() {
         let config = ExternalControllerConfig::parse("127.0.0.1:9090", None).expect("parse");
-        assert!(config.guard().is_ok());
+        assert!(config.guard().is_err());
 
         let config = ExternalControllerConfig::parse("[::1]:9090", None).expect("parse");
-        assert!(config.guard().is_ok(), "IPv6 loopback is loopback");
+        assert!(config.guard().is_err());
     }
 
     #[test]
@@ -1337,7 +1341,7 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("without a secret"), "{error}");
+        assert!(error.to_string().contains("non-empty secret"), "{error}");
     }
 
     // -- authentication ----------------------------------------------------
@@ -1383,11 +1387,11 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_secret_serves_without_a_header() {
-        let server = spawn_loopback("");
-        let (status, body) = get(server.addr(), "/version", None);
-        assert_eq!(status, 200, "{body}");
-        server.stop();
+    fn empty_or_whitespace_secrets_cannot_start_a_listener() {
+        for secret in ["", " \t"] {
+            let config = ExternalControllerConfig::parse("127.0.0.1:0", Some(secret)).unwrap();
+            assert!(ExternalController::bind(config).is_err());
+        }
     }
 
     #[test]

@@ -118,6 +118,11 @@ fn marked_sockets_reach_tun() {
     device.start().unwrap();
     let mut rx = device.take_receiver().unwrap();
     ip("-6 addr add fdfe:dcba:9876::1/128 dev marktest nodad");
+    ip("link add marklan type dummy");
+    ip("link set marklan up");
+    ip("addr add 192.168.23.1/24 dev marklan");
+    ip("route add 224.0.0.0/4 dev marklan");
+    ip("route add 100.64.0.0/10 dev marklan");
     let group = Group::create();
     let directory = File::open(&group.0).unwrap();
     let attach = |dir: &File| {
@@ -192,6 +197,10 @@ fn marked_sockets_reach_tun() {
     assert_ne!(installed, initial);
     assert!(attach(&directory).is_err());
     assert_eq!(snapshot(), installed);
+    for address in ["192.168.23.2", "224.0.0.167", "100.100.100.100"] {
+        let route = ip(&format!("route get {address} mark {BIT}"));
+        assert!(route.contains(" dev marklan "), "{route}");
+    }
     group.check(0, false);
     group.check(EXCLUDED, false);
     group.check(SELECTED, true);

@@ -1,4 +1,4 @@
-use super::{StreamHandle, SyncStream};
+use super::{StreamHandle, SyncStream, checked_io_count};
 use crate::common::CancellationToken;
 use crate::common::cancel::CancelRegistration;
 use crate::common::shared_socket::SharedTcpStream;
@@ -84,6 +84,19 @@ pub(crate) fn interrupt_shared(
     })
 }
 
+/// Interrupt both directions when one blocking handshake budget expires.
+pub(crate) fn socket_deadline(
+    socket: &Arc<TcpStream>,
+    end: Instant,
+) -> io::Result<timer::TimerHandle> {
+    let weak = Arc::downgrade(socket);
+    Ok(timer::after(left(end)?, move || {
+        if let Some(socket) = weak.upgrade() {
+            let _ = socket.shutdown_shared(Shutdown::Both);
+        }
+    }))
+}
+
 /// Re-arm each read and write from the same wall-clock budget. This wrapper
 /// only borrows the transport and is removed before payload relay starts.
 pub(crate) struct Handshake<'a> {
@@ -103,13 +116,13 @@ pub(crate) fn left(end: Instant) -> io::Result<Duration> {
 impl Read for Handshake<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.io.set_read_timeout(Some(left(self.end)?))?;
-        self.io.read(bytes)
+        checked_io_count(self.io.read(bytes), bytes.len())
     }
 }
 impl Write for Handshake<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.io.set_write_timeout(Some(left(self.end)?))?;
-        self.io.write(bytes)
+        checked_io_count(self.io.write(bytes), bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         self.io.set_write_timeout(Some(left(self.end)?))?;
@@ -140,7 +153,7 @@ impl<S: SyncStream> Read for BoundedStream<S> {
         if let Some(end) = self.read_end.get() {
             self.inner.set_read_timeout(Some(left(end)?))?;
         }
-        self.inner.read(buf)
+        checked_io_count(self.inner.read(buf), buf.len())
     }
 }
 
@@ -149,7 +162,7 @@ impl<S: SyncStream> Write for BoundedStream<S> {
         if let Some(end) = self.write_end.get() {
             self.inner.set_write_timeout(Some(left(end)?))?;
         }
-        self.inner.write(buf)
+        checked_io_count(self.inner.write(buf), buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -161,6 +174,24 @@ impl<S: SyncStream> Write for BoundedStream<S> {
 }
 
 impl<S: SyncStream> SyncStream for BoundedStream<S> {
+    fn finish_write(&mut self) -> io::Result<()> {
+        self.inner.finish_write()
+    }
+
+    fn relay_socket(&self) -> Option<&TcpStream> {
+        self.inner.relay_socket()
+    }
+
+    fn prepare_socket_relay(&mut self) {
+        self.read_end.set(None);
+        self.write_end.set(None);
+        self.inner.prepare_socket_relay();
+    }
+
+    fn relay_buffered_read(&self) -> bool {
+        self.inner.relay_buffered_read()
+    }
+
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.inner.shutdown(how)
     }

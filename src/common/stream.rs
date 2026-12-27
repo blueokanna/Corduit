@@ -12,7 +12,7 @@
 #[cfg(any(unix, windows))]
 mod tcp;
 #[cfg(any(unix, windows))]
-pub(crate) use tcp::handoff_tcp;
+pub(crate) use tcp::{handoff_framed, handoff_tcp};
 
 use crate::common::cancel::CancellationToken;
 use crate::common::exec::BlockingWorkers;
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 pub const RELAY_BUF_SIZE: usize = 16 * 1024;
 
 /// Maximum time without payload progress in either relay direction.
-const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const RELAY_CACHE_BYTES: usize = 512 * 1024;
 static RELAY_BUFFERS: RelayBuffers = RelayBuffers::new(RELAY_BUF_SIZE);
 
@@ -77,6 +77,42 @@ struct RelayBuffer<'a> {
     pool: &'a RelayBuffers,
     bytes: Box<[u8]>,
     dirty: usize,
+}
+
+// Custom streams implement safe traits. Validate their counts before using
+// them as slice bounds, pending offsets, or accounting deltas.
+pub(crate) fn checked_io_count(result: io::Result<usize>, offered: usize) -> io::Result<usize> {
+    match result {
+        Ok(n) if n > offered => Err(io::ErrorKind::InvalidData.into()),
+        other => other,
+    }
+}
+
+/// Keep a failing transport callback local to the relay that invoked it.
+/// The owner must retire that relay on error, including during setup.
+pub(crate) fn guard_relay<T>(operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).unwrap_or_else(|payload| {
+        crate::common::drop_panic_payload(payload);
+        tracing::error!("TCP relay panicked, closing both endpoints");
+        Err(io::Error::other("TCP relay panicked"))
+    })
+}
+
+/// Equivalent to `Write::write_all` for a transport whose byte counts must be
+/// checked before using them to advance the remaining slice.
+pub(crate) fn write_all_checked(
+    dst: &mut (impl Write + ?Sized),
+    mut bytes: &[u8],
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match checked_io_count(dst.write(bytes), bytes.len()) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 impl Drop for RelayBuffer<'_> {
@@ -158,6 +194,14 @@ pub(crate) fn yield_read() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, ReadBudget)
 }
 
+const SHORT_READ: usize = 4096;
+
+/// A short request often needs a reply. On Windows give the reverse direction
+/// a turn without a speculative receive, even when this ends a framed record.
+pub(crate) fn yield_after_read(bytes: usize) -> bool {
+    cfg!(windows) && bytes < SHORT_READ
+}
+
 pub(crate) mod handshake;
 
 /// A synchronous duplex byte stream with peer metadata and half-close.
@@ -178,6 +222,25 @@ pub trait SyncStream: Read + Write + Send {
     #[cfg(any(unix, windows))]
     fn poll_source(&self) -> Option<PollSource> {
         None
+    }
+
+    /// Socket for a relay that can switch to nonblocking I/O. Implementors
+    /// must keep the same socket for the lifetime of the relay and preserve
+    /// partial read and write state across `WouldBlock`.
+    #[doc(hidden)]
+    fn relay_socket(&self) -> Option<&TcpStream> {
+        None
+    }
+
+    /// Called once before nonblocking I/O begins on the relay socket.
+    #[doc(hidden)]
+    fn prepare_socket_relay(&mut self) {}
+
+    /// The codec has buffered data to process even if the socket has no input
+    /// queued. A partial frame alone must not request another polling turn.
+    #[doc(hidden)]
+    fn relay_buffered_read(&self) -> bool {
+        false
     }
 
     /// Shut down the read, write or both halves of the transport, waking
@@ -399,6 +462,18 @@ impl Write for PrefixedStream {
 }
 
 impl SyncStream for PrefixedStream {
+    fn relay_socket(&self) -> Option<&TcpStream> {
+        self.inner.relay_socket()
+    }
+
+    fn prepare_socket_relay(&mut self) {
+        self.inner.prepare_socket_relay();
+    }
+
+    fn relay_buffered_read(&self) -> bool {
+        self.offset < self.prefix.len() || self.inner.relay_buffered_read()
+    }
+
     #[cfg(any(unix, windows))]
     fn poll_source(&self) -> Option<PollSource> {
         self.inner.poll_source()
@@ -516,6 +591,10 @@ fn cancel_socket_io(socket: &TcpStream) {
 }
 
 impl SyncStream for TcpStream {
+    fn relay_socket(&self) -> Option<&TcpStream> {
+        Some(self)
+    }
+
     /// Best-effort half-close, exactly as the trait promises: a repeated
     /// `shutdown(Write)` is `ENOTCONN` on macOS and a vanished peer can answer
     /// with a reset, but neither leaves the half usable.
@@ -549,6 +628,23 @@ impl SyncStream for TcpStream {
 }
 
 impl<T: SyncStream + ?Sized> SyncStream for &mut T {
+    fn relay_socket(&self) -> Option<&TcpStream> {
+        (**self).relay_socket()
+    }
+
+    fn prepare_socket_relay(&mut self) {
+        (**self).prepare_socket_relay();
+    }
+
+    fn relay_buffered_read(&self) -> bool {
+        (**self).relay_buffered_read()
+    }
+
+    #[cfg(any(unix, windows))]
+    fn poll_source(&self) -> Option<PollSource> {
+        (**self).poll_source()
+    }
+
     fn on_relay_ready(&mut self) -> io::Result<()> {
         (**self).on_relay_ready()
     }
@@ -591,6 +687,18 @@ impl<T: SyncStream + ?Sized> SyncStream for &mut T {
 pub struct PollSource(pub(crate) Arc<TcpStream>);
 
 impl SyncStream for Box<dyn SyncStream> {
+    fn relay_socket(&self) -> Option<&TcpStream> {
+        (**self).relay_socket()
+    }
+
+    fn prepare_socket_relay(&mut self) {
+        (**self).prepare_socket_relay();
+    }
+
+    fn relay_buffered_read(&self) -> bool {
+        (**self).relay_buffered_read()
+    }
+
     fn setup_cancellation(&self) -> Option<CancellationToken> {
         (**self).setup_cancellation()
     }
@@ -665,13 +773,13 @@ fn copy_one_way(
         if token.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        match src.read(&mut buf) {
+        match checked_io_count(src.read(&mut buf), buf.len()) {
             Ok(0) => {
                 dst_shutdown();
                 return Ok(());
             }
             Ok(n) => {
-                dst.write_all(&buf[..n])?;
+                write_all_checked(dst, &buf[..n])?;
                 *stats += n as u64;
             }
             Err(e)
@@ -700,14 +808,32 @@ enum Side {
     Shared(SharedStream),
     /// Read and write go through one object behind one lock, so every
     /// operation has to be bounded by [`RELAY_READ_POLL`].
-    Serialized(Arc<Mutex<BoxStream>>),
+    Serialized {
+        stream: Mutex<BoxStream>,
+        #[cfg(any(unix, windows))]
+        socket: Option<PollSource>,
+    },
 }
 
 impl Side {
+    fn prepare(stream: BoxStream, shared: Option<SharedStream>) -> io::Result<Arc<Self>> {
+        // An unbounded serialized read could hold the codec lock indefinitely.
+        // Include poll_source in the same boundary as the timeout callbacks.
+        guard_relay(|| {
+            stream.set_read_timeout(shared.is_none().then_some(RELAY_READ_POLL))?;
+            stream.set_write_timeout(Some(RELAY_WRITE_TIMEOUT))?;
+            Ok(Arc::new(Self::new(stream, shared)))
+        })
+    }
+
     fn new(stream: BoxStream, shared: Option<SharedStream>) -> Self {
         match shared {
             Some(shared) => Side::Shared(shared),
-            None => Side::Serialized(Arc::new(Mutex::new(stream))),
+            None => Side::Serialized {
+                #[cfg(any(unix, windows))]
+                socket: stream.poll_source(),
+                stream: Mutex::new(stream),
+            },
         }
     }
 
@@ -720,40 +846,35 @@ impl Side {
 
     /// Release anything parked on this side, in both directions.
     ///
-    /// Never blocks. A serialized side's lock is taken only if it is free
-    /// right now: waiting for it would mean waiting for the write that holds
-    /// it, which is bounded by [`RELAY_WRITE_TIMEOUT`] — sixty seconds — while
-    /// this is the path `cancel()` takes, on whichever thread called it, and
-    /// the cancellation contract is that a hook releases a blocked worker
-    /// rather than waiting for one.
-    ///
-    /// Skipping is safe because nothing depends on this for liveness. A
-    /// serialized read is bounded by [`RELAY_READ_POLL`], and both directions
-    /// watch the token and the finished flag, so a partner that is not shut
-    /// down still leaves on its own within one poll interval. What the
-    /// shutdown buys is promptness, and it is given up only in the one case
-    /// where it cannot be had without waiting for a write to finish anyway.
+    /// Cancel owned socket I/O directly when the codec exposes its handle.
+    /// Other serialized transports can release their codec when its lock is free.
     fn release(&self) {
-        self.shutdown(Shutdown::Both);
+        // A failing shutdown must leave the caller free to wake the other side.
+        let _ = guard_relay(|| {
+            // The transport can supply the error payload as well as the callback.
+            let _ = match self {
+                Side::Shared(shared) => shared.shutdown(Shutdown::Both),
+                #[cfg(any(unix, windows))]
+                Side::Serialized {
+                    socket: Some(socket),
+                    ..
+                } => socket.0.shutdown_shared(Shutdown::Both),
+                Side::Serialized { stream, .. } => match stream.try_lock() {
+                    Ok(guard) => shutdown_lenient(&**guard, Shutdown::Both),
+                    Err(std::sync::TryLockError::Poisoned(error)) => {
+                        shutdown_lenient(&**error.into_inner(), Shutdown::Both)
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => Ok(()),
+                },
+            };
+            Ok(())
+        });
     }
 
-    fn shutdown(&self, how: Shutdown) {
+    fn finish_write(&self) -> io::Result<()> {
         match self {
-            Side::Shared(shared) => {
-                let _ = shared.shutdown(how);
-            }
-            Side::Serialized(stream) if how == Shutdown::Write => {
-                let _ = lock_stream(stream).finish_write();
-            }
-            Side::Serialized(stream) => match stream.try_lock() {
-                Ok(guard) => {
-                    let _ = shutdown_lenient(&**guard, how);
-                }
-                Err(std::sync::TryLockError::Poisoned(error)) => {
-                    let _ = shutdown_lenient(&**error.into_inner(), how);
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {}
-            },
+            Side::Shared(shared) => shared.shutdown(Shutdown::Write),
+            Side::Serialized { stream, .. } => lock_stream(stream).finish_write(),
         }
     }
 
@@ -761,7 +882,7 @@ impl Side {
     /// been given back" — never "spinning on an empty socket".
     fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         match self {
-            Side::Shared(shared) => match shared.read(buf) {
+            Side::Shared(shared) => match checked_io_count(shared.read(buf), buf.len()) {
                 Ok(n) => Ok(Some(n)),
                 Err(e) if is_read_interval_elapsed(&e) => {
                     std::thread::sleep(RELAY_POLL_YIELD);
@@ -769,9 +890,9 @@ impl Side {
                 }
                 Err(e) => Err(e),
             },
-            Side::Serialized(stream) => {
+            Side::Serialized { stream, .. } => {
                 let mut guard = lock_stream(stream);
-                match guard.read(buf) {
+                match checked_io_count(guard.read(buf), buf.len()) {
                     Ok(n) => Ok(Some(n)),
                     Err(e) if is_read_interval_elapsed(&e) => {
                         drop(guard);
@@ -792,13 +913,13 @@ impl Side {
                     control.check_running()?;
                     shared.write(&data[written..])
                 }
-                Side::Serialized(stream) => {
+                Side::Serialized { stream, .. } => {
                     let mut guard = lock_stream(stream);
                     control.check_running()?;
                     guard.write(&data[written..])
                 }
             };
-            match result {
+            match checked_io_count(result, data.len() - written) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -870,9 +991,7 @@ impl RelayControl {
             self.finished.store(true, Ordering::Release);
         }
         for side in self.sides.iter().filter_map(Weak::upgrade) {
-            if let Side::Shared(stream) = &*side {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
+            side.release();
         }
     }
 
@@ -928,7 +1047,7 @@ fn is_read_interval_elapsed(error: &io::Error) -> bool {
 
 /// Take a serialized side's lock, tolerating poisoning: a panic in one
 /// direction must not turn the other direction's teardown into a panic.
-fn lock_stream(stream: &Arc<Mutex<BoxStream>>) -> std::sync::MutexGuard<'_, BoxStream> {
+fn lock_stream(stream: &Mutex<BoxStream>) -> std::sync::MutexGuard<'_, BoxStream> {
     stream.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -991,7 +1110,7 @@ impl RelayAccounting {
 ///
 /// `finished` is the partner's guarantee that it will stop. It is set on every
 /// ending except a clean half-close, and it exists because releasing the other
-/// side is best effort: [`Side::shutdown`] cannot take a lock that a write is
+/// side is best effort: [`Side::release`] cannot take a lock that a write is
 /// holding, so "shut the partner down" is not something this function may
 /// depend on for its own termination.
 fn copy_direction(
@@ -1023,8 +1142,11 @@ fn copy_direction(
                         "relay cancelled",
                     ));
                 }
-                if !control.finished.load(Ordering::Acquire) {
-                    dst.shutdown(Shutdown::Write);
+                if !control.finished.load(Ordering::Acquire)
+                    && let Err(error) = dst.finish_write()
+                    && control.stop()
+                {
+                    return Err(error);
                 }
                 return Ok(());
             }
@@ -1084,8 +1206,9 @@ fn copy_direction(
 ///
 /// # Worker ownership
 ///
-/// On Unix and Windows two plain TCP sockets run on the calling thread using
-/// nonblocking I/O. A stalled write only pauses reads in its own direction.
+/// On Unix and Windows plain TCP and compatible framed streams run on the
+/// calling thread using nonblocking I/O. A stalled write only pauses reads in
+/// its own direction.
 /// Other transports run uploads on a worker and downloads on the caller. An
 /// error or panic releases both sides before the worker is joined.
 pub fn relay_with(
@@ -1094,20 +1217,17 @@ pub fn relay_with(
     token: CancellationToken,
     accounting: RelayAccounting,
 ) -> io::Result<RelayStats> {
-    relay_observed(a, b, token, accounting, Default::default())
+    relay_with_idle_timeout(
+        a,
+        b,
+        token,
+        accounting,
+        RELAY_IDLE_TIMEOUT,
+        Default::default(),
+    )
 }
 
-pub(crate) fn relay_observed(
-    a: BoxStream,
-    b: BoxStream,
-    token: CancellationToken,
-    accounting: RelayAccounting,
-    prefixes: [PrefixObserver; 2],
-) -> io::Result<RelayStats> {
-    relay_with_idle_timeout(a, b, token, accounting, RELAY_IDLE_TIMEOUT, prefixes)
-}
-
-fn relay_with_idle_timeout(
+pub(crate) fn relay_with_idle_timeout(
     a: BoxStream,
     b: BoxStream,
     token: CancellationToken,
@@ -1115,41 +1235,38 @@ fn relay_with_idle_timeout(
     idle_timeout: Duration,
     prefixes: [PrefixObserver; 2],
 ) -> io::Result<RelayStats> {
-    a.enable_tcp_keepalive();
-    b.enable_tcp_keepalive();
-    let a_shared = a.shared_handle();
-    let b_shared = b.shared_handle();
+    let (a_shared, b_shared) = guard_relay(|| {
+        a.enable_tcp_keepalive();
+        b.enable_tcp_keepalive();
+        Ok((a.shared_handle(), b.shared_handle()))
+    })?;
 
     #[cfg(any(unix, windows))]
     if let (Some(client), Some(server)) = (&a_shared, &b_shared)
-        && let (Some(left), Some(right)) = (client.0.plain_tcp(), server.0.plain_tcp())
+        && let (Some(left), Some(right)) =
+            guard_relay(|| Ok((client.0.plain_tcp(), server.0.plain_tcp())))?
     {
         drop((a, b));
         let handles = [Arc::downgrade(&client.0), Arc::downgrade(&server.0)];
-        token.on_cancel(move || {
+        let _registration = token.on_cancel_scoped(move || {
             for socket in handles.iter().filter_map(Weak::upgrade) {
-                let _ = socket.shutdown_shared(Shutdown::Both);
+                let _ = guard_relay(|| {
+                    let _ = socket.shutdown_shared(Shutdown::Both);
+                    Ok(())
+                });
             }
         });
         return tcp::relay([left, right], &token, &accounting, idle_timeout, prefixes);
     }
 
-    let [upload_prefix, download_prefix] = prefixes;
-    if a_shared.is_some() {
-        let _ = a.set_read_timeout(None);
-    } else {
-        let _ = a.set_read_timeout(Some(RELAY_READ_POLL));
+    #[cfg(any(unix, windows))]
+    if guard_relay(|| Ok(a.relay_socket().is_some() && b.relay_socket().is_some()))? {
+        return tcp::relay_framed([a, b], token, accounting, idle_timeout, prefixes);
     }
-    if b_shared.is_some() {
-        let _ = b.set_read_timeout(None);
-    } else {
-        let _ = b.set_read_timeout(Some(RELAY_READ_POLL));
-    }
-    let _ = a.set_write_timeout(Some(RELAY_WRITE_TIMEOUT));
-    let _ = b.set_write_timeout(Some(RELAY_WRITE_TIMEOUT));
 
-    let a = Arc::new(Side::new(a, a_shared));
-    let b = Arc::new(Side::new(b, b_shared));
+    let [upload_prefix, download_prefix] = prefixes;
+    let a = Side::prepare(a, a_shared)?;
+    let b = Side::prepare(b, b_shared)?;
 
     if token.is_cancelled() {
         a.release();
@@ -1163,7 +1280,7 @@ fn relay_with_idle_timeout(
     let control = Arc::new(RelayControl::new(&a, &b, token, idle_timeout));
     // The tracker can retain its token after the relay and its sockets are gone.
     let weak = Arc::downgrade(&control);
-    control.token.on_cancel(move || {
+    let _registration = control.token.on_cancel_scoped(move || {
         if let Some(control) = weak.upgrade() {
             control.stop();
         }
@@ -1179,19 +1296,14 @@ fn relay_with_idle_timeout(
         let control = Arc::clone(&control);
         let accounting = accounting.clone();
         UPLOAD_WORKERS.dispatch(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = guard_relay(|| {
                 copy_direction(src, dst, &control, stats, accounting, true, upload_prefix)
-            }));
-            match result {
-                Ok(outcome) => {
-                    drop(control);
-                    let _ = complete.send(outcome);
-                }
-                Err(payload) => {
-                    control.stop();
-                    std::panic::resume_unwind(payload);
-                }
+            });
+            if result.is_err() {
+                control.stop();
             }
+            drop(control);
+            let _ = complete.send(result);
         })
     };
 
@@ -1200,7 +1312,7 @@ fn relay_with_idle_timeout(
         return Err(error);
     }
 
-    let downstream = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let downstream = guard_relay(|| {
         copy_direction(
             Arc::clone(&b),
             Arc::clone(&a),
@@ -1210,16 +1322,16 @@ fn relay_with_idle_timeout(
             false,
             download_prefix,
         )
-    }));
+    });
     if downstream.is_err() {
         control.stop();
     }
 
     // Wait for completion before any `?`, so a panic can never return early and
     // strand the other direction.
-    let up = upstream.recv();
-    let up = up.map_err(|_| io::Error::other("upstream relay direction panicked"))?;
-    let down = downstream.map_err(|_| io::Error::other("downstream relay direction panicked"))?;
+    let up = upstream
+        .recv()
+        .map_err(|_| io::Error::other("upstream relay worker exited"))?;
 
     if control.token.is_cancelled() {
         return Err(io::Error::new(
@@ -1230,7 +1342,7 @@ fn relay_with_idle_timeout(
     if control.idle.lock().expired {
         return Err(relay_idle_error());
     }
-    up.and(down)?;
+    up.and(downstream)?;
 
     let stats = Arc::try_unwrap(stats)
         .map(|m| m.into_inner().unwrap_or_default())
@@ -1253,13 +1365,20 @@ mod tests {
     fn serialized_half_close_is_delivered_after_a_concurrent_read() {
         let (socket, mut peer) = socket_pair();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let stream = Arc::new(Mutex::new(Box::new(socket) as BoxStream));
+        let side = Arc::new(Side::Serialized {
+            stream: Mutex::new(Box::new(socket)),
+            #[cfg(any(unix, windows))]
+            socket: None,
+        });
+        let Side::Serialized { stream, .. } = &*side else {
+            unreachable!()
+        };
         let guard = stream.lock().unwrap();
-        let side = Side::Serialized(stream.clone());
+        let worker_side = side.clone();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             entered_tx.send(()).unwrap();
-            side.shutdown(Shutdown::Write);
+            worker_side.finish_write().unwrap();
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         std::thread::sleep(Duration::from_millis(50));
@@ -1663,11 +1782,11 @@ mod tests {
     #[test]
     fn quiet_socket_relays_time_out_and_close_both_peers() {
         let timeout = Duration::from_millis(160);
-        for serialized in [false, true] {
+        for prefixed in [false, true] {
             let (a, mut client) = socket_pair();
             let (b, mut server) = socket_pair();
-            let accepted = (!serialized).then(|| a.try_clone().unwrap());
-            let a: BoxStream = if serialized {
+            let accepted = (!prefixed).then(|| a.try_clone().unwrap());
+            let a: BoxStream = if prefixed {
                 Box::new(PrefixedStream::new(Vec::new(), Box::new(a)))
             } else {
                 Box::new(a)
@@ -1688,10 +1807,8 @@ mod tests {
             });
             assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
             assert_eq!(server.read(&mut [0; 1]).unwrap(), 0);
-            assert_eq!(
-                worker.join().unwrap().unwrap_err().kind(),
-                io::ErrorKind::TimedOut
-            );
+            let error = worker.join().unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
             assert!(start.elapsed() >= timeout);
             if let Some(accepted) = accepted {
                 assert!(socket2::SockRef::from(&accepted).keepalive().unwrap());
@@ -2074,13 +2191,9 @@ mod tests {
     /// has to sleep, so a silent connection costs a wake-up per poll interval
     /// rather than a saturated core.
     ///
-    /// The signal is the read-call count, not CPU time: `copy_direction`
-    /// sleeps twice per quiet cycle (`Side::read` after a bounded read,
-    /// `copy_direction` on the `Ok(None)` it returns), so a parked direction
-    /// reads once per ~4 ms — about 75 calls per direction in this window,
-    /// while a loop that lost its sleep counts into the millions. Counting is
-    /// immune to the CPU other tests are burning on the same process, which a
-    /// process-wide `utime` delta is not.
+    /// These mock reads immediately report WouldBlock. Side::read yields for
+    /// RELAY_POLL_YIELD on each call, so the count remains bounded even without
+    /// a socket timeout. Read counts exclude CPU used by other tests.
     #[test]
     fn a_silent_relay_parks_between_polls() {
         let upstream_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

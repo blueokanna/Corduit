@@ -238,6 +238,16 @@ impl DialContext {
     }
 
     pub fn connect_host(&self, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+        self.connect_host_addr(host, port, timeout)
+            .map(|dial| dial.stream)
+    }
+
+    pub(crate) fn connect_host_addr(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> io::Result<super::ConnectedTcp> {
         let settings = self.active_settings()?;
         let role = self.1;
         super::connect_host_with(

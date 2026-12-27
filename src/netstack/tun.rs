@@ -12,6 +12,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
+#[cfg(windows)]
+mod wintun_io;
+
 /// Default IP MTU for Corduit-managed TUN devices and the userspace stack.
 pub const DEFAULT_TUN_MTU: u16 = 1400;
 
@@ -530,6 +533,7 @@ impl TunDevice {
             .spawn(move || {
                 info!("TUN read task started");
                 let mut slab = PacketSlab::default();
+                let failures = crate::common::LogThrottle::new(Duration::from_secs(1));
 
                 loop {
                     if !running_read.load(Ordering::Relaxed) || shutdown_read.is_cancelled() {
@@ -545,15 +549,12 @@ impl TunDevice {
                                 break;
                             }
                         }
-                        Err(e) => {
-                            let err_str = e.to_string();
-                            if err_str.contains("shutdown") || err_str.contains("EOF") {
-                                info!("TUN adapter terminating");
-                                break;
-                            } else {
-                                warn!("TUN read error: {}", e);
-                                std::thread::sleep(Duration::from_millis(10));
+                        Err(error) if wintun_io::session_ended(&error) => break,
+                        Err(error) => {
+                            if let Some(suppressed) = failures.admit() {
+                                warn!(%error, suppressed, "Wintun receive failed");
                             }
+                            shutdown_read.wait(Duration::from_millis(10));
                         }
                     }
                 }
@@ -570,6 +571,7 @@ impl TunDevice {
             .name("tun-write".into())
             .spawn(move || {
                 info!("TUN write task started");
+                let failures = crate::common::LogThrottle::new(Duration::from_secs(1));
 
                 loop {
                     if shutdown_write.is_cancelled() {
@@ -578,6 +580,7 @@ impl TunDevice {
                     }
 
                     match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
+                        Ok(_) if shutdown_write.is_cancelled() => break,
                         Ok(packet) => {
                             let Ok(len) = u16::try_from(packet.len()) else {
                                 warn!("Discarding oversized Wintun packet");
@@ -588,9 +591,11 @@ impl TunDevice {
                                     send_packet.bytes_mut().copy_from_slice(&packet);
                                     session_write.send_packet(send_packet);
                                 }
-                                Err(e) => {
-                                    if !e.to_string().contains("ERROR_BUFFER_OVERFLOW") {
-                                        error!("Failed to allocate send packet: {}", e);
+                                Err(error) if wintun_io::session_ended(&error) => break,
+                                Err(error) if wintun_io::ring_full(&error) => (),
+                                Err(error) => {
+                                    if let Some(suppressed) = failures.admit() {
+                                        warn!(%error, suppressed, "Wintun send allocation failed");
                                     }
                                 }
                             }
@@ -726,12 +731,27 @@ impl TunDevice {
         let (mut tun_reader, mut tun_writer) = queue
             .split_with_capacity(BATCH_SIZE)
             .map_err(NetStackError::Io)?;
-        tun_reader.set_timeout(Some(TUN_POLL_TIMEOUT));
-        tun_writer.set_timeout(Some(TUN_POLL_TIMEOUT));
-
         let (tx_to_tun, rx_from_stack) = packet_queue::channel(packet_queue::MAX_QUEUED_PACKETS);
         let (tx_to_stack, rx_from_tun) = mpsc::sync_channel(TUN_RX_QUEUE_CAPACITY);
         let shutdown = CancellationToken::new();
+        let read_timeout = match fastun::Interrupt::new() {
+            Ok(interrupt) => {
+                tun_reader.set_interrupt(Some(interrupt.clone()));
+                tun_writer.set_interrupt(Some(interrupt.clone()));
+                shutdown.on_cancel(move || {
+                    if let Err(error) = interrupt.trigger() {
+                        warn!(%error, "Failed to wake the TUN packet workers");
+                    }
+                });
+                Duration::from_secs(1)
+            }
+            Err(error) => {
+                debug!(%error, "TUN interrupt unavailable, using timed reads");
+                TUN_POLL_TIMEOUT
+            }
+        };
+        tun_reader.set_timeout(Some(read_timeout));
+        tun_writer.set_timeout(Some(TUN_POLL_TIMEOUT));
 
         self.tx = Some(tx_to_tun);
         self.rx = Some(SendReceiver::new(rx_from_tun));
@@ -799,7 +819,14 @@ impl TunDevice {
             .spawn(move || {
                 let mut batch = Vec::with_capacity(BATCH_SIZE);
                 while !shutdown.is_cancelled() {
-                    match tun_writer.blocking_writable() {
+                    // A timed-out batch may already have written a prefix. Drain
+                    // its retained suffix before taking more packets from the queue.
+                    let drain = if tun_writer.pending().writes == 0 {
+                        Ok(())
+                    } else {
+                        tun_writer.blocking_writable()
+                    };
+                    match drain {
                         Ok(()) => {}
                         Err(error)
                             if matches!(
@@ -817,6 +844,7 @@ impl TunDevice {
                         }
                     }
                     let result = match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
+                        Ok(_) if shutdown.is_cancelled() => break,
                         Ok(first) => {
                             batch.push(first);
                             while batch.len() < BATCH_SIZE {

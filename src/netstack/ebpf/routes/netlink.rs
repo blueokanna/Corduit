@@ -145,6 +145,8 @@ impl Netlink {
         let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as _;
         let size = size_of_val(&addr) as libc::socklen_t;
+        let dump = short(&bytes[6..]) & DUMP == DUMP;
+        let mut buf = vec![0u8; if dump { 65536 } else { 8192 }];
         // SAFETY: both buffers are initialized and remain live for the call.
         let sent = unsafe {
             libc::sendto(
@@ -163,8 +165,6 @@ impl Netlink {
             return Err(io::ErrorKind::WriteZero.into());
         }
         let end = Instant::now() + TIMEOUT;
-        let dump = short(&bytes[6..]) & DUMP == DUMP;
-        let mut buf = vec![0u8; if dump { 65536 } else { 8192 }];
         loop {
             if Instant::now() >= end {
                 return Err(io::ErrorKind::TimedOut.into());

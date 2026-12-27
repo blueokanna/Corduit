@@ -13,7 +13,6 @@ use std::time::Instant;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
-const IDLE: Duration = Duration::from_secs(90);
 const TAG: usize = 4;
 
 struct Auth {
@@ -222,7 +221,7 @@ struct Session {
 
 impl Session {
     fn pump(self: Arc<Self>) {
-        while self.sink.active() && self.last.lock().elapsed() < IDLE {
+        while self.sink.active() && self.last.lock().elapsed() < self.sink.idle_timeout() {
             let packet = match datagram::recv(&self.socket, POLL) {
                 Ok(packet) => packet,
                 Err(e)

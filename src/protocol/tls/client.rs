@@ -174,7 +174,12 @@ impl TlsConnector {
         stream.set_read_timeout(Some(read_timeout))?;
         stream.set_write_timeout(Some(write_timeout))?;
 
-        let tls = connector.connect(&name, reader, stream.clone())?;
+        let end = std::time::Instant::now() + read_timeout;
+        let deadline = crate::common::stream::handshake::socket_deadline(&stream, end)?;
+        let tls = connector.connect(&name, reader, stream.clone());
+        drop(deadline);
+        crate::common::stream::handshake::left(end)?;
+        let tls = tls?;
         if !crate::protocol::cert::matches_spki(tls.peer_certificate(), pins) {
             return Err(super::TlsError::Certificate(
                 "TLS server public key mismatch".into(),

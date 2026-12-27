@@ -17,6 +17,8 @@ pub enum QuicError {
     Timeout,
     /// The connection was closed by the peer.
     ClosedByPeer { error_code: u64, reason: String },
+    /// A reset token for the current peer connection ID was received.
+    StatelessReset,
     /// The connection was closed locally.
     Closed,
     /// A stream was reset by the peer.
@@ -44,6 +46,7 @@ impl fmt::Display for QuicError {
                 // The peer's free-form reason can echo credentials or inject log lines.
                 write!(f, "QUIC closed by peer (code {error_code})")
             }
+            QuicError::StatelessReset => write!(f, "QUIC stateless reset from peer"),
             QuicError::Closed => write!(f, "QUIC connection closed"),
             QuicError::StreamReset { error_code } => {
                 write!(f, "QUIC stream reset by peer (code {error_code})")

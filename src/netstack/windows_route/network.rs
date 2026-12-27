@@ -1,11 +1,14 @@
 //! Read the active default routes and their resolvers before Wintun takes over.
+use super::native::Route;
+use ipnet::Ipv4Net;
+use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::{IpHelper as ip, Ndis};
 use windows::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
+    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET_ADDRESS,
 };
 use windows::core::PCWSTR;
 
@@ -44,6 +47,7 @@ pub(crate) struct Network {
     pub(super) v4: Option<(u32, Ipv4Addr)>,
     pub(super) v6: Option<u32>,
     pub(super) gateway6: Ipv6Addr,
+    pub(super) localsend: Option<Route>,
     pub(crate) dns: Vec<SocketAddr>,
 }
 
@@ -117,13 +121,19 @@ unsafe fn dns_server(address: SOCKET_ADDRESS, index: u32) -> Option<SocketAddr> 
     if ptr.is_null() || len < size_of::<SOCKADDR_IN>() {
         return None;
     }
-    let server = match unsafe { (*ptr).sa_family } {
+    let server = match unsafe { ptr.read_unaligned().sa_family } {
         AF_INET => {
-            let raw = unsafe { (*ptr.cast::<SOCKADDR_IN>()).sin_addr.S_un.S_addr };
+            let raw = unsafe {
+                ptr.cast::<SOCKADDR_IN>()
+                    .read_unaligned()
+                    .sin_addr
+                    .S_un
+                    .S_addr
+            };
             SocketAddr::from((raw.to_ne_bytes(), 53))
         }
         AF_INET6 if len >= size_of::<SOCKADDR_IN6>() => {
-            let value = unsafe { &*ptr.cast::<SOCKADDR_IN6>() };
+            let value = unsafe { ptr.cast::<SOCKADDR_IN6>().read_unaligned() };
             let addr = Ipv6Addr::from(unsafe { value.sin6_addr.u.Byte });
             let scope = unsafe { value.Anonymous.sin6_scope_id };
             let scope = if addr.is_unicast_link_local() && scope == 0 {
@@ -144,17 +154,22 @@ unsafe fn dns_server(address: SOCKET_ADDRESS, index: u32) -> Option<SocketAddr> 
 }
 
 fn adapters(tun: &str) -> Result<Vec<Adapter>, String> {
+    type Address = ip::IP_ADAPTER_ADDRESSES_LH;
+    type DnsServer = ip::IP_ADAPTER_DNS_SERVER_ADDRESS_XP;
     let flags = ip::GAA_FLAG_SKIP_UNICAST | ip::GAA_FLAG_SKIP_MULTICAST | ip::GAA_FLAG_SKIP_ANYCAST;
     let mut bytes = 15 * 1024u32;
     for _ in 0..3 {
-        if !(size_of::<ip::IP_ADAPTER_ADDRESSES_LH>()..=4 * 1024 * 1024).contains(&(bytes as usize))
-        {
+        let capacity = bytes as usize;
+        if !(size_of::<Address>()..=4 * 1024 * 1024).contains(&capacity) {
             return Err("Unexpected Windows adapter buffer size".into());
         }
-        let mut storage = vec![0u64; (bytes as usize).div_ceil(8)];
-        let mut ptr = storage.as_mut_ptr().cast::<ip::IP_ADAPTER_ADDRESSES_LH>();
-        // SAFETY: storage is eight-byte aligned and contains at least `bytes` bytes.
+        let mut storage =
+            vec![MaybeUninit::<Address>::uninit(); capacity.div_ceil(size_of::<Address>())];
+        let mut ptr = storage.as_mut_ptr().cast::<Address>();
+        let start = ptr.addr();
+        // SAFETY: storage has the alignment of Address and at least capacity bytes.
         let code = unsafe {
+            ptr.cast::<u8>().write_bytes(0, capacity);
             ip::GetAdaptersAddresses(AF_UNSPEC.0.into(), flags, None, Some(ptr), &mut bytes)
         };
         if code == ERROR_BUFFER_OVERFLOW.0 {
@@ -163,32 +178,76 @@ fn adapters(tun: &str) -> Result<Vec<Adapter>, String> {
         if code != ERROR_SUCCESS.0 {
             return Err(format!("GetAdaptersAddresses failed with code {code}"));
         }
+        let len = bytes as usize;
+        if len > capacity {
+            return Err("Windows adapter data exceeds its buffer".into());
+        }
+        let offset = |addr: usize, size: usize| {
+            let offset = addr.checked_sub(start)?;
+            (size <= len.checked_sub(offset)?).then_some(offset)
+        };
+        let mut budget = len / size_of::<DnsServer>();
         let mut result = Vec::new();
-        // SAFETY: IP Helper owns the layout of these linked lists. Copy all
-        // fields we retain before the backing allocation leaves this scope.
+        // SAFETY: IP Helper specifies the structures in the initialized buffer.
+        // Check each pointer and bound traversal before reading a foreign record.
         unsafe {
-            while let Some(adapter) = ptr.as_ref() {
+            while !ptr.is_null() {
+                if budget == 0
+                    || !ptr.is_aligned()
+                    || offset(ptr.addr(), size_of::<Address>()).is_none()
+                {
+                    return Err("Invalid Windows adapter record".into());
+                }
+                budget -= 1;
+                let adapter = &*ptr;
+                let header = adapter.Anonymous1.Anonymous;
+                if (header.Length as usize) < size_of::<Address>() {
+                    return Err("Incomplete Windows adapter record".into());
+                }
                 ptr = adapter.Next;
                 if adapter.OperStatus != Ndis::IfOperStatusUp
                     || adapter.IfType == ip::IF_TYPE_SOFTWARE_LOOPBACK
-                    || (!adapter.FriendlyName.is_null()
-                        && adapter
-                            .FriendlyName
-                            .to_string()
-                            .is_ok_and(|name| name.eq_ignore_ascii_case(tun)))
                 {
                     continue;
                 }
+                let name = adapter.FriendlyName.0;
+                if !name.is_null() {
+                    let at = offset(name.addr(), size_of::<u16>())
+                        .filter(|_| name.is_aligned())
+                        .ok_or("Invalid Windows adapter name")?;
+                    let end = (0..(len - at) / size_of::<u16>())
+                        .find(|&index| name.add(index).read() == 0)
+                        .ok_or("Unterminated Windows adapter name")?;
+                    let units = std::slice::from_raw_parts(name, end);
+                    if String::from_utf16(units).is_ok_and(|name| name.eq_ignore_ascii_case(tun)) {
+                        continue;
+                    }
+                }
                 let mut dns = Vec::new();
                 let mut entry = adapter.FirstDnsServerAddress;
-                while let Some(server) = entry.as_ref() {
-                    if let Some(addr) = dns_server(server.Address, adapter.Ipv6IfIndex) {
+                while !entry.is_null() {
+                    if budget == 0
+                        || !entry.is_aligned()
+                        || offset(entry.addr(), size_of::<DnsServer>()).is_none()
+                    {
+                        return Err("Invalid Windows DNS record".into());
+                    }
+                    budget -= 1;
+                    let server = &*entry;
+                    if (server.Anonymous.Anonymous.Length as usize) < size_of::<DnsServer>() {
+                        return Err("Incomplete Windows DNS record".into());
+                    }
+                    let socket = server.Address.lpSockaddr;
+                    if usize::try_from(server.Address.iSockaddrLength)
+                        .is_ok_and(|size| offset(socket.addr(), size).is_some())
+                        && let Some(addr) = dns_server(server.Address, adapter.Ipv6IfIndex)
+                    {
                         dns.push(addr);
                     }
                     entry = server.Next;
                 }
                 result.push(Adapter {
-                    indices: [adapter.Anonymous1.Anonymous.IfIndex, adapter.Ipv6IfIndex],
+                    indices: [header.IfIndex, adapter.Ipv6IfIndex],
                     metrics: [adapter.Ipv4Metric, adapter.Ipv6Metric],
                     dns,
                 });
@@ -200,11 +259,8 @@ fn adapters(tun: &str) -> Result<Vec<Adapter>, String> {
 }
 
 fn read_network(tun: &str, egress: Option<&str>) -> Result<Network, String> {
-    let mut adapters = adapters(tun)?;
-    if let Some(alias) = egress {
-        let index = interface_index(alias)?;
-        adapters.retain(|adapter| adapter.indices.contains(&index));
-    }
+    let adapters = adapters(tun)?;
+    let requested = egress.map(interface_index).transpose()?;
     struct Table(*mut ip::MIB_IPFORWARD_TABLE2);
     impl Drop for Table {
         fn drop(&mut self) {
@@ -221,15 +277,61 @@ fn read_network(tun: &str, egress: Option<&str>) -> Result<Network, String> {
         return Err("Missing Windows route table".into());
     }
     let table = Table(raw);
+    let count = unsafe { (*table.0).NumEntries } as usize;
+    if count > isize::MAX as usize / size_of::<ip::MIB_IPFORWARD_ROW2>() {
+        return Err("Windows route table exceeds addressable memory".into());
+    }
     // SAFETY: Table is a variable-length array with NumEntries initialized rows.
     let rows = unsafe {
         let first = std::ptr::addr_of!((*table.0).Table).cast::<ip::MIB_IPFORWARD_ROW2>();
-        std::slice::from_raw_parts(first, (*table.0).NumEntries as usize)
+        std::slice::from_raw_parts(first, count)
     };
-    select(&adapters, rows)
+    select(&adapters, rows, requested)
 }
 
-fn select(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Result<Network, String> {
+const LOCALSEND: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
+
+fn ipv4(addr: &SOCKADDR_INET) -> Option<Ipv4Addr> {
+    // SAFETY: The family field is common to all initialized variants.
+    (unsafe { addr.si_family } == AF_INET)
+        .then(|| Ipv4Addr::from(unsafe { addr.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes()))
+}
+
+fn localsend_route(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Option<Route> {
+    // Retain the winner among the system's on-link multicast routes. An exact
+    // route from an older Corduit session can still be present in this snapshot.
+    let (_, row) = rows
+        .iter()
+        .filter_map(|row| {
+            if row.Loopback != 0
+                || row.ValidLifetime == 0
+                || row.DestinationPrefix.PrefixLength != 4
+            {
+                return None;
+            }
+            let adapter = adapters
+                .iter()
+                .find(|a| a.indices[0] != 0 && a.indices[0] == row.InterfaceIndex)?;
+            let dst = ipv4(&row.DestinationPrefix.Prefix)?;
+            Ipv4Net::new(dst, 4)
+                .ok()?
+                .contains(&LOCALSEND)
+                .then_some((u64::from(row.Metric) + u64::from(adapter.metrics[0]), row))
+        })
+        .min_by_key(|(cost, _)| *cost)?;
+    Some(Route {
+        prefix: IpAddr::V4(LOCALSEND).into(),
+        // SAFETY: IP Helper fills the entire LUID on each returned row.
+        interface: unsafe { row.InterfaceLuid.Value },
+        via: ipv4(&row.NextHop)?.into(),
+    })
+}
+
+fn select(
+    adapters: &[Adapter],
+    rows: &[ip::MIB_IPFORWARD_ROW2],
+    requested: Option<u32>,
+) -> Result<Network, String> {
     let mut costs = [u64::MAX; 2];
     let mut selected = [None; 2];
     let mut gateway = Ipv4Addr::UNSPECIFIED;
@@ -248,10 +350,10 @@ fn select(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Result<Netwo
             AF_INET6 => 1,
             _ => continue,
         };
-        let Some(adapter) = adapters
-            .iter()
-            .find(|a| a.indices[family] == row.InterfaceIndex)
-        else {
+        let Some(adapter) = adapters.iter().find(|a| {
+            a.indices[family] == row.InterfaceIndex
+                && requested.is_none_or(|index| a.indices.contains(&index))
+        }) else {
             continue;
         };
         let cost = u64::from(row.Metric) + u64::from(adapter.metrics[family]);
@@ -259,12 +361,10 @@ fn select(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Result<Netwo
             continue;
         }
         if family == 0 {
-            // SAFETY: IPv4 default routes carry an IPv4 next hop, including 0.0.0.0 for on-link routes.
-            if unsafe { row.NextHop.si_family } != AF_INET {
+            let Some(next_hop) = ipv4(&row.NextHop) else {
                 continue;
-            }
-            gateway =
-                Ipv4Addr::from(unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes());
+            };
+            gateway = next_hop;
         } else {
             // SAFETY: check the address family before reading the next-hop union.
             if unsafe { row.NextHop.si_family } != AF_INET6 {
@@ -282,6 +382,7 @@ fn select(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Result<Netwo
         v4: selected[0].map(|a| (a.indices[0], gateway)),
         v6: selected[1].map(|a| a.indices[1]),
         gateway6,
+        localsend: localsend_route(adapters, rows),
         dns: Vec::new(),
     };
     for (family, adapter) in selected.into_iter().enumerate() {
@@ -364,17 +465,62 @@ mod tests {
             expired,
             tunnel,
         ];
-        let network = select(&adapters, &rows).unwrap();
+        let network = select(&adapters, &rows, None).unwrap();
         assert_eq!(network.v4, Some((7, Ipv4Addr::new(192, 0, 2, 1))));
         assert_eq!(network.v6, Some(10));
         assert_eq!(network.gateway6, "fe80::1".parse::<Ipv6Addr>().unwrap());
         let scoped = "[fe80::1%10]:53".parse().unwrap();
         assert_eq!(network.dns, [v4, v6, scoped]);
-        let only_v6 = select(&adapters, &rows[3..]).unwrap();
+        let only_v6 = select(&adapters, &rows[3..], None).unwrap();
         assert_eq!(only_v6.dns, [v6, scoped]);
         assert!(!only_v6.supports(v4.ip()));
         assert!(only_v6.supports(v6.ip()));
-        assert!(select(&adapters, &rows[4..]).is_err());
+        assert!(select(&adapters, &rows[4..], None).is_err());
+    }
+
+    #[test]
+    fn localsend_follows_the_original_multicast_egress() {
+        let adapters = [
+            Adapter {
+                indices: [7, 0],
+                metrics: [30, 0],
+                dns: Vec::new(),
+            },
+            Adapter {
+                indices: [8, 0],
+                metrics: [10, 0],
+                dns: Vec::new(),
+            },
+        ];
+        let multicast = |index| {
+            let mut row = route(index, 256, false);
+            row.InterfaceLuid.Value = u64::from(index);
+            row.DestinationPrefix.PrefixLength = 4;
+            let mut dst = SOCKADDR_IN {
+                sin_family: AF_INET,
+                ..Default::default()
+            };
+            dst.sin_addr.S_un.S_addr = u32::from_ne_bytes([224, 0, 0, 0]);
+            row.DestinationPrefix.Prefix.Ipv4 = dst;
+            row.NextHop.Ipv4 = SOCKADDR_IN {
+                sin_family: AF_INET,
+                ..Default::default()
+            };
+            row
+        };
+        let mut rows = [route(7, 1, false), multicast(7), multicast(8)];
+        let selected = select(&adapters, &rows, Some(7)).unwrap();
+        assert_eq!(selected.v4.unwrap().0, 7);
+        assert_eq!(
+            selected.localsend,
+            Some(Route {
+                interface: 8,
+                prefix: "224.0.0.167/32".parse().unwrap(),
+                via: Ipv4Addr::UNSPECIFIED.into(),
+            })
+        );
+        rows[2].DestinationPrefix.PrefixLength = 32;
+        assert_eq!(localsend_route(&adapters, &rows).unwrap().interface, 7);
     }
 
     #[test]

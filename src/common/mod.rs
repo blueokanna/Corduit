@@ -45,7 +45,8 @@
 //! `roots` (reading the Windows certificate store requires calling the
 //! Win32 API directly), the socket pin in `socket` (binding a socket to an
 //! interface needs `setsockopt`), `readiness` (`poll` and `WSAPoll`),
-//! `stream::tcp::splice` (Linux TCP transfers), and the two
+//! `stream::tcp::splice` (Linux TCP transfers), the Windows socket
+//! notification and segment-size queries in `stream::tcp::pool`, and the two
 //! instruction back ends inside [`crypto`](crate::crypto) (the AES rounds
 //! and the GHASH carry-less multiply — AES-NI / ARMv8 AES / PCLMULQDQ /
 //! PMULL have no safe form; each sits behind a safe wrapper that consults
@@ -118,3 +119,6 @@ pub use stream::{BoxStream, PrefixedStream, RelayStats, SyncStream, relay};
 #[cfg(feature = "std")]
 pub use throttle::LogThrottle;
 pub use url::{Url, UrlError};
+
+#[cfg(feature = "std")]
+pub(crate) use crate::signal::drop_panic_payload;

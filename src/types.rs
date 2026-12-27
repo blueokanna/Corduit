@@ -5,6 +5,7 @@ use crate::dns::engine_resolver::{
 use nextjson::{NsonDeserialize, NsonSerialize};
 
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
+#[njson(deny_unknown_fields)]
 pub struct CorduitConfig {
     /// General settings
     pub general: GeneralConfig,
@@ -28,6 +29,7 @@ pub struct CorduitConfig {
 
 /// General configuration for FFI
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
+#[njson(deny_unknown_fields)]
 pub struct GeneralConfig {
     #[njson(default)]
     pub sniffer: Option<crate::engine::config::SnifferSettings>,
@@ -42,6 +44,16 @@ pub struct GeneralConfig {
     pub log_level: String,
     pub ipv6: bool,
     pub tcp_concurrent: bool,
+    #[njson(
+        default = "crate::engine::config::default_tcp_idle_timeout_secs",
+        alias = "tcp-idle-timeout-secs"
+    )]
+    pub tcp_idle_timeout_secs: u32,
+    #[njson(
+        default = "crate::engine::config::default_udp_idle_timeout_secs",
+        alias = "udp-idle-timeout-secs"
+    )]
+    pub udp_idle_timeout_secs: u32,
     pub external_controller: Option<String>,
     pub external_ui: Option<String>,
     pub secret: Option<String>,
@@ -49,6 +61,7 @@ pub struct GeneralConfig {
 
 /// DNS configuration for FFI
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
+#[njson(deny_unknown_fields)]
 pub struct DnsConfig {
     #[njson(default)]
     pub ipv6: Option<bool>,
@@ -135,6 +148,7 @@ pub struct DnsConfig {
 
 /// `fallback-filter` for FFI.
 #[derive(Debug, Clone, Default, NsonSerialize, NsonDeserialize)]
+#[njson(deny_unknown_fields)]
 pub struct DnsFallbackFilterDto {
     #[njson(default)]
     pub geoip: Option<bool>,
@@ -148,6 +162,7 @@ pub struct DnsFallbackFilterDto {
 
 /// Inbound configuration for FFI
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
+#[njson(deny_unknown_fields)]
 pub struct InboundConfig {
     pub inbound_type: String,
     pub tag: String,
@@ -158,6 +173,7 @@ pub struct InboundConfig {
 
 /// Outbound configuration for FFI
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
+#[njson(deny_unknown_fields)]
 pub struct OutboundConfig {
     pub outbound_type: String,
     pub tag: String,
@@ -168,6 +184,7 @@ pub struct OutboundConfig {
 
 /// Routing rule configuration for FFI
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
+#[njson(deny_unknown_fields)]
 pub struct RuleConfig {
     pub rule_type: String,
     /// Match pattern. Empty for the logical combinators.
@@ -198,6 +215,7 @@ pub struct RuleConfig {
 
 /// Authentication configuration for FFI
 #[derive(Debug, Clone, NsonSerialize, NsonDeserialize)]
+#[njson(deny_unknown_fields)]
 pub struct AuthenticationConfig {
     pub username: String,
     pub password: String,

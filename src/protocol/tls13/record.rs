@@ -51,13 +51,18 @@ pub const ALERT_FATAL: u8 = 2;
 
 /// Build an unprotected record — used for the initial `ClientHello` and for
 /// the compatibility `change_cipher_spec` (RFC 8446 appendix D.4).
-pub fn plaintext_record(content_type: u8, payload: &[u8]) -> Vec<u8> {
+pub fn plaintext_record(content_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    if payload.len() > MAX_PLAINTEXT {
+        return Err(Tls13Error::Protocol(
+            "plaintext exceeds the record limit".into(),
+        ));
+    }
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(content_type);
     out.extend_from_slice(&[0x03, 0x03]);
     out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     out.extend_from_slice(payload);
-    out
+    Ok(out)
 }
 
 /// Parse a 5-byte record header; returns `(content_type, length)`.
@@ -66,17 +71,22 @@ pub fn parse_record_header(header: &[u8]) -> Result<(u8, usize)> {
         return Err(Tls13Error::Protocol("truncated record header".into()));
     }
 
-    if header[1] != 0x03 || header[2] > 0x04 {
-        return Err(Tls13Error::Protocol(alloc::format!(
-            "unsupported record version 0x{:02x}{:02x}",
-            header[1],
-            header[2]
-        )));
-    }
     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-    if len > MAX_CIPHERTEXT {
+    let allowed = match header[0] {
+        CONTENT_APPLICATION_DATA => TAG_LEN + 1..=MAX_CIPHERTEXT,
+        CONTENT_HANDSHAKE => 1..=MAX_PLAINTEXT,
+        CONTENT_CHANGE_CIPHER_SPEC => 1..=1,
+        CONTENT_ALERT => 2..=2,
+        other => {
+            return Err(Tls13Error::Protocol(alloc::format!(
+                "invalid record type {other}"
+            )));
+        }
+    };
+    if !allowed.contains(&len) {
         return Err(Tls13Error::Protocol(alloc::format!(
-            "record length {len} exceeds the maximum"
+            "invalid record length {len} for content type {}",
+            header[0]
         )));
     }
     Ok((header[0], len))
@@ -103,13 +113,17 @@ impl RecordProtector {
     }
 
     /// The per-record nonce: `iv XOR seq` in the last 8 bytes.
-    fn nonce(&self) -> [u8; 12] {
+    fn nonce(&mut self) -> Result<[u8; 12]> {
         let mut nonce = self.iv;
         let seq = self.seq.to_be_bytes();
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| Tls13Error::Protocol("TLS record sequence exhausted".into()))?;
         for (i, b) in seq.iter().enumerate() {
             nonce[4 + i] ^= b;
         }
-        nonce
+        Ok(nonce)
     }
 
     /// Protect `payload` as content type `content_type`; returns the complete
@@ -120,22 +134,19 @@ impl RecordProtector {
                 "plaintext exceeds the record limit".into(),
             ));
         }
+        validate_inner(content_type, payload.len())?;
         let mut inner = Vec::with_capacity(payload.len() + 1);
         inner.extend_from_slice(payload);
         inner.push(content_type);
         let ct_len = inner.len() + TAG_LEN;
-        if ct_len > u16::MAX as usize {
-            return Err(Tls13Error::Protocol("record too large to encode".into()));
-        }
         let mut aad = [0u8; 5];
         aad[0] = CONTENT_APPLICATION_DATA;
         aad[1] = 0x03;
         aad[2] = 0x03;
         aad[3..].copy_from_slice(&(ct_len as u16).to_be_bytes());
 
-        let nonce = self.nonce();
+        let nonce = self.nonce()?;
         let ciphertext = self.key.seal(&nonce, &aad, &inner)?;
-        self.seq = self.seq.wrapping_add(1);
 
         let mut out = Vec::with_capacity(5 + ciphertext.len());
         out.extend_from_slice(&aad);
@@ -143,28 +154,27 @@ impl RecordProtector {
         Ok(out)
     }
 
-    /// Unprotect a `TLSCiphertext` body (without its 5-byte header), given
-    /// the length the header declared.
+    /// Unprotect a `TLSCiphertext` body with its original header as AAD.
     ///
     /// Returns the inner content type and the application payload.
-    pub fn open(&mut self, ciphertext: &[u8]) -> Result<(u8, Vec<u8>)> {
-        if ciphertext.len() > MAX_CIPHERTEXT || ciphertext.len() < TAG_LEN + 1 {
+    pub fn open(&mut self, header: &[u8; 5], ciphertext: &[u8]) -> Result<(u8, Vec<u8>)> {
+        let (outer, length) = parse_record_header(header)?;
+        if outer != CONTENT_APPLICATION_DATA || length != ciphertext.len() {
             return Err(Tls13Error::Protocol(
-                "ciphertext length out of range".into(),
+                "TLS ciphertext does not match its header".into(),
             ));
         }
-        let mut aad = [0u8; 5];
-        aad[0] = CONTENT_APPLICATION_DATA;
-        aad[1] = 0x03;
-        aad[2] = 0x03;
-        aad[3..].copy_from_slice(&(ciphertext.len() as u16).to_be_bytes());
 
-        let nonce = self.nonce();
-        let inner = self.key.open(&nonce, &aad, ciphertext).map_err(|e| {
+        let nonce = self.nonce()?;
+        let mut inner = self.key.open(&nonce, header, ciphertext).map_err(|e| {
             // Do not distinguish tag failure from other AEAD failures.
             Tls13Error::Protocol(alloc::format!("record authentication failed: {e}"))
         })?;
-        self.seq = self.seq.wrapping_add(1);
+        if inner.len() > MAX_PLAINTEXT + 1 {
+            return Err(Tls13Error::Protocol(
+                "TLSInnerPlaintext exceeds the record limit".into(),
+            ));
+        }
 
         // Strip zero padding, then the last non-zero byte is the content type
         // (RFC 8446 §5.4: all-zero content types are illegal, so a real type
@@ -174,17 +184,24 @@ impl RecordProtector {
             .rposition(|b| *b != 0)
             .ok_or_else(|| Tls13Error::Protocol("record with only zero padding".into()))?;
         let content_type = inner[end];
-        let payload = inner[..end].to_vec();
-        match content_type {
-            CONTENT_CHANGE_CIPHER_SPEC
-            | CONTENT_ALERT
-            | CONTENT_HANDSHAKE
-            | CONTENT_APPLICATION_DATA => Ok((content_type, payload)),
-            other => Err(Tls13Error::Protocol(alloc::format!(
-                "invalid inner content type {other}"
-            ))),
-        }
+        validate_inner(content_type, end)?;
+        inner.truncate(end);
+        Ok((content_type, inner))
     }
+}
+
+fn validate_inner(content_type: u8, len: usize) -> Result<()> {
+    if match content_type {
+        CONTENT_ALERT => len == 2,
+        CONTENT_HANDSHAKE => len != 0,
+        CONTENT_APPLICATION_DATA => true,
+        _ => false,
+    } {
+        return Ok(());
+    }
+    Err(Tls13Error::Protocol(alloc::format!(
+        "invalid inner content type {content_type} or length {len}"
+    )))
 }
 
 #[cfg(test)]
@@ -202,6 +219,10 @@ mod tests {
         RecordProtector::new(key, iv)
     }
 
+    fn open(protector: &mut RecordProtector, record: &[u8]) -> Result<(u8, Vec<u8>)> {
+        protector.open(record[..5].try_into().unwrap(), &record[5..])
+    }
+
     #[test]
     fn records_round_trip_each_content_type() {
         // One protector per direction: the sequence numbers are independent.
@@ -216,7 +237,7 @@ mod tests {
             let (hdr_ty, len) = parse_record_header(&record).expect("header");
             assert_eq!(hdr_ty, CONTENT_APPLICATION_DATA, "outer type is opaque");
             assert_eq!(len, record.len() - 5);
-            let (got_ty, got) = receiver.open(&record[5..]).expect("open");
+            let (got_ty, got) = open(&mut receiver, &record).expect("open");
             assert_eq!(got_ty, ty);
             assert_eq!(got, payload);
         }
@@ -229,10 +250,10 @@ mod tests {
         let r0 = a.seal(CONTENT_APPLICATION_DATA, b"one").expect("seal");
         let r1 = a.seal(CONTENT_APPLICATION_DATA, b"one").expect("seal");
         assert_ne!(r0[5..], r1[5..], "same plaintext, different nonce");
-        assert_eq!(b.open(&r0[5..]).expect("open").1, b"one");
-        assert_eq!(b.open(&r1[5..]).expect("open").1, b"one");
+        assert_eq!(open(&mut b, &r0).expect("open").1, b"one");
+        assert_eq!(open(&mut b, &r1).expect("open").1, b"one");
         // Replaying a record (wrong sequence number) must fail authentication.
-        assert!(b.open(&r0[5..]).is_err());
+        assert!(open(&mut b, &r0).is_err());
     }
 
     #[test]
@@ -242,7 +263,19 @@ mod tests {
         let last = record.len() - 1;
         record[last] ^= 0x01;
         let mut q = protector(b"secret");
-        assert!(q.open(&record[5..]).is_err());
+        assert!(open(&mut q, &record).is_err());
+    }
+
+    #[test]
+    fn original_header_is_authenticated_and_sequence_never_wraps() {
+        let mut sender = protector(b"secret");
+        let mut receiver = protector(b"secret");
+        let mut record = sender.seal(CONTENT_APPLICATION_DATA, b"payload").unwrap();
+        record[2] ^= 1;
+        assert!(open(&mut receiver, &record).is_err());
+        sender.seq = u64::MAX;
+        assert!(sender.seal(CONTENT_APPLICATION_DATA, b"payload").is_err());
+        assert_eq!(sender.seq, u64::MAX);
     }
 
     #[test]
@@ -262,7 +295,7 @@ mod tests {
 
     #[test]
     fn plaintext_records_are_well_formed() {
-        let rec = plaintext_record(CONTENT_HANDSHAKE, b"abc");
+        let rec = plaintext_record(CONTENT_HANDSHAKE, b"abc").unwrap();
         assert_eq!(rec[0], CONTENT_HANDSHAKE);
         assert_eq!(&rec[1..3], &[0x03, 0x03]);
         assert_eq!(u16::from_be_bytes([rec[3], rec[4]]), 3);
@@ -271,13 +304,13 @@ mod tests {
         // Oversized declared length is rejected before allocation.
         let bad = [CONTENT_APPLICATION_DATA, 0x03, 0x03, 0xff, 0xff];
         assert!(parse_record_header(&bad).is_err());
-        // A TLS 1.2 version is not accepted by a 1.3-only client.
+        // The negotiated version comes from the handshake, not this field.
         let old = [CONTENT_HANDSHAKE, 0x03, 0x01, 0x00, 0x04];
         assert!(
             parse_record_header(&old).is_ok(),
             "0x0301 is tolerated on read"
         );
-        let future = [CONTENT_HANDSHAKE, 0x03, 0x07, 0x00, 0x04];
-        assert!(parse_record_header(&future).is_err());
+        let empty = [CONTENT_HANDSHAKE, 0x03, 0x03, 0, 0];
+        assert!(parse_record_header(&empty).is_err());
     }
 }

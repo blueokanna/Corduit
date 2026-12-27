@@ -104,6 +104,8 @@ pub(super) fn listeners(
             "ipv6",
             "authentication",
             "tcp-concurrent",
+            "tcp-idle-timeout-secs",
+            "udp-idle-timeout-secs",
             "external-controller",
             "secret",
         ] {
@@ -391,8 +393,7 @@ pub(super) fn clash_dns_routes(
         }
     }
     dns.fake_ip_filter = filters;
-    // Empty-answer policies must never opt a name into a whitelist. The TUN
-    // responder checks the selected resolver policy before synthesizing an A.
+
     if dns.fake_ip_filter_mode == FakeIpFilterMode::Whitelist {
         return Ok(());
     }
@@ -428,21 +429,8 @@ pub(super) fn validate(config: &Config) -> Result<()> {
             ));
         }
     }
-    if let Some(addr) = &config.general.external_controller {
-        crate::engine::config::ExternalControllerConfig::parse(
-            addr,
-            config.general.secret.as_deref(),
-        )
-        .and_then(|controller| controller.guard())
-        .map_err(|_| {
-            invalid(
-                "general.external_controller",
-                "invalid address or missing secret for remote access",
-            )
-        })?;
-    }
     validator::ConfigValidator::validate_general(&config.general)
-        .map_err(|_| invalid("general", "invalid controller, address or port"))?;
+        .map_err(|error| invalid("general", &error.to_string()))?;
     let dns = &config.dns;
     validator::ConfigValidator::validate_dns_upstreams(dns)?;
     for (i, addr) in dns.hosts.values().enumerate() {

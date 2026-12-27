@@ -96,7 +96,7 @@ impl MixedInbound {
 
         let mut server = ConnectionListener::new(listener, addr, PROXY_MAX_CONNECTIONS);
         server
-            .start_owned("corduit-mixed-conn", move |client| {
+            .start_with_handshake("corduit-mixed-conn", move |client| {
                 if !*ready.read() {
                     return;
                 }
@@ -145,13 +145,10 @@ fn dispatch(
     server_config: &Arc<ServerConfig>,
 ) -> Result<()> {
     let peer = client.peer;
-    let stream = &client.stream;
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(SNIFF_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SNIFF_TIMEOUT));
-
     let mut first = [0u8; 1];
-    let read = stream
+    let read = client
+        .slot
+        .handshake(&client.stream, SNIFF_TIMEOUT)?
         .peek(&mut first)
         .map_err(|e| Error::network(format!("Failed to read from {peer}: {e}")))?;
     if read == 0 {

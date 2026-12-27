@@ -243,31 +243,30 @@ fn close_on_cancel(token: &CancellationToken, raw: &Arc<TcpStream>) {
     let socket = Arc::downgrade(raw);
     token.on_cancel(move || {
         if let Some(socket) = socket.upgrade() {
-            let _ = socket.shutdown(Shutdown::Both);
+            let _ = crate::common::stream::StreamHandle::shutdown_shared(&*socket, Shutdown::Both);
         }
     });
 }
 
 pub(super) fn relay_socks_uot(
-    Accepted {
-        mut stream, slot, ..
-    }: Accepted,
+    Accepted { stream, slot, .. }: Accepted,
     session: Session,
     header: UotHeader,
 ) -> Result<()> {
-    let (target, framing) = header.read(&mut crate::common::stream::handshake::Handshake {
-        io: &mut stream,
-        end: std::time::Instant::now() + HANDSHAKE,
-    })?;
+    let (target, framing) = header.read(&mut slot.handshake(&stream, HANDSHAKE)?)?;
     let route = matches!(framing, wire::Framing::LengthPrefixed)
         .then(|| session.route(&target, Network::Udp));
     let tracker = session.outbounds.connection_tracker();
     let tracked = tracker.track(session.record(&target, true, route.as_ref()));
     let _handle = ConnectionHandle::new(tracker, Arc::clone(&tracked));
-    let raw = Arc::new(stream.try_clone()?);
-    close_on_cancel(&tracked.cancellation_token(), &raw);
+    let raw = Arc::new(stream);
+    let cancel = tracked.cancellation_token();
+    let _listener = slot.cancel_session(cancel.clone());
+    close_on_cancel(&cancel, &raw);
     udp::relay(
-        Box::new(stream),
+        Box::new(crate::common::shared_socket::SharedTcpStream::from_arc(
+            raw.clone(),
+        )),
         raw,
         slot,
         session,

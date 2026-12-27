@@ -54,10 +54,9 @@ jobs:
       - name: Verify published relay trials and parser checks
         if: runner.os == 'Linux'
         run: |
-          python3 scripts/test_relay_logs.py
-          python3 scripts/test_fuzz_profiles.py
-          python3 scripts/test_response_replays.py
-          python3 scripts/test_android_responses.py
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-relay-followup-tcp.txt --tcp-baseline --rounds 5
+          python3 scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-relay-followup-shadowsocks.txt --shadowsocks-idle --rounds 5
 
       - name: Report Rust file sizes against the first parent
         if: runner.os == 'Linux'
@@ -68,6 +67,17 @@ jobs:
 
       - name: Test all features
         run: cargo test --locked --workspace --all-features
+
+      - name: Link and run the C ABI contract
+        if: runner.os == 'Linux'
+        run: |
+          cargo rustc --locked --lib --crate-type cdylib
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/ffi_contract.c \
+            -Ltarget/debug -lcorduit -o target/ffi-contract
+          LD_LIBRARY_PATH="$PWD/target/debug" target/ffi-contract
+          c++ -x c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/ffi_contract.c \
+            -Ltarget/debug -lcorduit -o target/ffi-contract-cpp
+          LD_LIBRARY_PATH="$PWD/target/debug" target/ffi-contract-cpp
 
       - name: Check profile worker framing and cancellation
         shell: bash

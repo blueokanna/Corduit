@@ -4,7 +4,7 @@ use crate::common::datagram::Frame;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct BridgeSocket {
@@ -97,8 +97,13 @@ enum Pending {
     Udp(UdpHint),
 }
 
-static PENDING: LazyLock<Mutex<HashMap<BridgeSocket, Pending>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct Registrations {
+    last_id: u64,
+    entries: HashMap<BridgeSocket, (u64, Pending)>,
+}
+
+static PENDING: OnceLock<Mutex<Registrations>> = OnceLock::new();
 
 fn loopback(addr: SocketAddr) -> Option<SocketAddr> {
     let ip = addr.ip().to_canonical();
@@ -106,7 +111,10 @@ fn loopback(addr: SocketAddr) -> Option<SocketAddr> {
 }
 
 /// Keep the observation available until the local SOCKS handshake completes.
-pub(crate) struct Registration(BridgeSocket);
+pub(crate) struct Registration {
+    socket: BridgeSocket,
+    id: u64,
+}
 
 impl Registration {
     fn register(stream: &TcpStream, entry: Pending) -> Option<Self> {
@@ -114,8 +122,13 @@ impl Registration {
             client: loopback(stream.local_addr().ok()?)?,
             server: loopback(stream.peer_addr().ok()?)?,
         };
-        PENDING.lock().insert(socket, entry);
-        Some(Self(socket))
+        let mut registry = PENDING.get_or_init(Default::default).lock();
+        let id = registry.last_id.checked_add(1)?;
+        registry.last_id = id;
+        let previous = registry.entries.insert(socket, (id, entry));
+        drop(registry);
+        drop(previous);
+        Some(Self { socket, id })
     }
 
     pub(crate) fn tcp(
@@ -155,11 +168,19 @@ impl Registration {
     }
 
     fn take(stream: &TcpStream) -> Option<Pending> {
+        // Both bridge transports register before sending their SOCKS request.
+        // Ordinary proxy users need no address queries or registry allocation.
+        let pending = PENDING.get()?;
+        if pending.lock().entries.is_empty() {
+            return None;
+        }
+        // Keep socket queries outside the lock. When a hint exists both ends
+        // must still match the loopback connection that registered it.
         let socket = BridgeSocket {
             client: loopback(stream.peer_addr().ok()?)?,
             server: loopback(stream.local_addr().ok()?)?,
         };
-        PENDING.lock().remove(&socket)
+        pending.lock().entries.remove(&socket).map(|(_, hint)| hint)
     }
 
     pub(crate) fn take_tcp(
@@ -187,7 +208,17 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        PENDING.lock().remove(&self.0);
+        // A completed handshake can outlive its entry. Never tear down a
+        // later registration for the same socket pair from a stale guard.
+        let mut registry = PENDING.get().expect("registered bridge").lock();
+        if let std::collections::hash_map::Entry::Occupied(entry) =
+            registry.entries.entry(self.socket)
+            && entry.get().0 == self.id
+        {
+            let removed = entry.remove();
+            drop(registry);
+            drop(removed);
+        }
     }
 }
 
@@ -255,6 +286,44 @@ mod tests {
     }
 
     #[test]
+    fn registration_does_not_cross_loopback_connections_or_transport_types() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect = || {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (client, listener.accept().unwrap().0)
+        };
+        let (client, first) = connect();
+        let (_other, second) = connect();
+        let flow = Flow {
+            src: "10.0.0.2:1234".parse().unwrap(),
+            dst: "192.0.2.1:443".parse().unwrap(),
+            dscp: 46,
+        };
+        let take = |stream: &TcpStream| {
+            Registration::take_tcp(stream, None, Some(flow.dst.ip()), flow.dst.port())
+                .map(|hint| hint.flow)
+        };
+        let first_guard = Registration::tcp(&client, flow, None, None, None).unwrap();
+        assert_eq!(take(&second), None);
+        assert_eq!(take(&client), None);
+        assert_eq!(take(&first), Some(flow));
+
+        let peer = "127.0.0.1:4567".parse().unwrap();
+        let udp_guard = Registration::udp(&client, flow, peer, None).unwrap();
+        drop(first_guard);
+        assert!(Registration::take_udp(&second).is_none());
+        assert_eq!(take(&first), None);
+        assert!(Registration::take_udp(&first).is_none());
+        drop(udp_guard);
+        assert!(Registration::udp(&client, flow, flow.src, None).is_none());
+        assert_eq!(
+            loopback("[::ffff:127.0.0.1]:4567".parse().unwrap()),
+            Some(peer)
+        );
+        assert_eq!(loopback("[::ffff:192.0.2.1]:4567".parse().unwrap()), None);
+    }
+
+    #[test]
     fn loopback_hint_is_bound_to_one_destination_and_handshake() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -274,7 +343,10 @@ mod tests {
         let hint = register();
         assert_eq!(take(443), Some((flow, Some("site.example".into()))));
         assert_eq!(take(443), None);
+        let next = register();
         drop(hint);
+        assert_eq!(take(443), Some((flow, Some("site.example".into()))));
+        drop(next);
 
         let hint = register();
         assert_eq!(take(80), None);
@@ -283,10 +355,11 @@ mod tests {
 
         drop(register());
         assert_eq!(take(443), None);
-        let _guard = Registration::tcp(&client, flow, Some("fake.example"), None, None).unwrap();
+        let guard = Registration::tcp(&client, flow, Some("fake.example"), None, None).unwrap();
         assert!(Registration::take_tcp(&server, Some("other.example"), None, 443).is_none());
         let pinned = "127.0.0.1:1234".parse().unwrap();
         let _udp = Registration::udp(&client, flow, pinned, None).unwrap();
+        drop(guard);
         let hint = Registration::take_udp(&server).unwrap();
         assert_eq!((hint.flow, hint.peer), (flow, pinned));
         assert!(Registration::take_udp(&server).is_none());

@@ -30,7 +30,7 @@
 //! Inbound authentication is enforced on every request **and** every
 //! `CONNECT` tunnel (CWE-306) before anything is proxied.
 
-use crate::common::listener::{Accepted, ConnectionListener, Slot};
+use crate::common::listener::{Accepted, ConnectionListener, Slot, SocketHandshake};
 use crate::common::stream::SyncStream;
 use crate::engine::config::InboundConfig;
 use crate::engine::connection_tracker::{ConnectionHandle, ConnectionTracker, TrackedConnection};
@@ -51,7 +51,7 @@ use parking_lot::Mutex;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) mod h2;
 
@@ -94,11 +94,12 @@ pub(crate) fn serve_proxy_connection(
     handler: &Arc<HttpProxyHandler>,
     config: &ServerConfig,
 ) -> std::result::Result<(), String> {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(PROXY_PROLOGUE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(PROXY_PROLOGUE_TIMEOUT));
-
-    match peek_prologue(&stream)? {
+    let prologue = peek_prologue(
+        &slot
+            .handshake(&stream, PROXY_PROLOGUE_TIMEOUT)
+            .map_err(|e| e.to_string())?,
+    )?;
+    match prologue {
         Prologue::Connect(head_len) => {
             let _ = stream.set_read_timeout(Some(PROXY_READ_TIMEOUT));
             let _ = stream.set_write_timeout(Some(PROXY_READ_TIMEOUT));
@@ -197,9 +198,8 @@ enum Prologue {
 
 /// Eight bytes distinguish both special cases. The h2 driver consumes and
 /// validates the entire preface even when it arrives in fragments.
-fn peek_prologue(stream: &TcpStream) -> std::result::Result<Prologue, String> {
+fn peek_prologue(stream: &SocketHandshake<'_>) -> std::result::Result<Prologue, String> {
     let mut probe = vec![0u8; 2048];
-    let deadline = Instant::now() + PROXY_PROLOGUE_TIMEOUT;
     let mut backoff = Duration::from_millis(2);
     loop {
         let available = match stream.peek(&mut probe) {
@@ -220,16 +220,13 @@ fn peek_prologue(stream: &TcpStream) -> std::result::Result<Prologue, String> {
         if available == PROXY_MAX_HEAD {
             return Err("CONNECT request head exceeds the configured limit".to_string());
         }
-        if Instant::now() > deadline {
-            return Err("timed out waiting for the request head".to_string());
-        }
         if available == probe.len() {
             probe.resize((available * 2).min(PROXY_MAX_HEAD), 0);
             continue;
         }
         // A client that trickles its prologue must not turn this into a
         // busy loop: back off to at most one poll per 50 ms.
-        std::thread::sleep(backoff);
+        stream.wait_for_more(backoff).map_err(|e| e.to_string())?;
         backoff = (backoff * 2).min(Duration::from_millis(50));
     }
 }
@@ -393,7 +390,10 @@ pub(super) fn relay_connect(
         port,
         tag: inbound.name.unwrap_or_default(),
     }
-    .relay(stream, slot, manager.connection_tracker());
+    .relay(
+        Accepted { stream, slot, peer },
+        manager.connection_tracker(),
+    );
     Ok(())
 }
 
@@ -525,7 +525,7 @@ struct ConnectRelay<'a> {
 }
 
 impl ConnectRelay<'_> {
-    fn relay(&self, client: TcpStream, slot: Slot, tracker: Arc<ConnectionTracker>) {
+    fn relay(&self, client: Accepted, tracker: Arc<ConnectionTracker>) {
         let ip = self.host.parse::<IpAddr>().ok();
         let tracked = tracker.track(TrackedConnection::new_with_ip(
             self.tag.to_owned(),
@@ -546,7 +546,6 @@ impl ConnectRelay<'_> {
         let result = crate::engine::outbound::relay_inbound(
             self.outbound.as_ref(),
             client,
-            slot,
             &target,
             tracker,
             tracked,
@@ -862,7 +861,7 @@ impl HttpInbound {
 
         let mut server = ConnectionListener::new(listener, addr, PROXY_MAX_CONNECTIONS);
         server
-            .start_owned("corduit-http-conn", move |client| {
+            .start_with_handshake("corduit-http-conn", move |client| {
                 if !*ready.read() {
                     return;
                 }
@@ -959,6 +958,8 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     #[test]
     fn oversized_connect_head_is_rejected_without_waiting_for_timeout() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -974,7 +975,12 @@ mod tests {
             client
         });
         let started = Instant::now();
-        assert!(peek_prologue(&server).unwrap_err().contains("limit"));
+        let accepted = Accepted::for_test(server);
+        let handshake = accepted
+            .slot
+            .handshake(&accepted.stream, PROXY_PROLOGUE_TIMEOUT)
+            .unwrap();
+        assert!(peek_prologue(&handshake).unwrap_err().contains("limit"));
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(worker.join().unwrap());
     }

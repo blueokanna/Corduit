@@ -41,6 +41,7 @@ use crate::protocol::quic::{INITIAL_CWND, MAX_PACKET, MAX_UDP_PAYLOAD, MIN_CWND}
 
 mod ack;
 mod key_phase;
+mod peer_ids;
 mod receive;
 mod transmit;
 use key_phase::KeyPhase;
@@ -452,6 +453,8 @@ pub(crate) struct ConnState {
     original_dcid: Vec<u8>,
     retry_scid: Option<Vec<u8>>,
     retry_token: Vec<u8>,
+    peer_ids: Option<peer_ids::PeerIds>,
+    used_server_cid: bool,
     spaces: [Space; 3],
     phase: KeyPhase,
     pub(crate) streams: HashMap<u64, StreamState>,
@@ -487,10 +490,14 @@ pub(crate) struct ConnState {
     pub(crate) streams_notify: Arc<Notify>,
     pub(crate) handshake_complete: bool,
     handshake_confirmed: bool,
+    path_responses: VecDeque<[u8; 8]>,
+    close_packet: Option<TxPacket>,
     /// Keep-alive: a PING has been scheduled (sent on the next flush).
     ping_pending: bool,
     pub(crate) closed: Option<QuicError>,
-    last_recv: Instant,
+    handshake_started: Instant,
+    idle_since: Instant,
+    sent_since_receive: bool,
     keep_alive_next: Instant,
     // congestion / loss
     cwnd: u64,
@@ -631,6 +638,7 @@ impl QuicConn {
             max_datagram_frame_size: config.max_udp_payload_size - (1 + scid.len() as u64 + 4 + 16),
             ack_delay_exponent: ACK_DELAY_EXPONENT,
             max_ack_delay: MAX_ACK_DELAY_MS,
+            max_idle_timeout_ms: config.idle_timeout.as_millis().min((1 << 62) - 1) as u64,
             ..Default::default()
         };
 
@@ -663,6 +671,8 @@ impl QuicConn {
             original_dcid: dcid.clone(),
             retry_scid: None,
             retry_token: Vec::new(),
+            peer_ids: None,
+            used_server_cid: false,
             spaces: [Space::new(), Space::new(), Space::new()],
             phase: KeyPhase::default(),
             streams: HashMap::new(),
@@ -693,9 +703,13 @@ impl QuicConn {
             streams_notify: Arc::new(Notify::new()),
             handshake_complete: false,
             handshake_confirmed: false,
+            path_responses: VecDeque::new(),
+            close_packet: None,
             ping_pending: false,
             closed: None,
-            last_recv: Instant::now(),
+            handshake_started: Instant::now(),
+            idle_since: Instant::now(),
+            sent_since_receive: false,
             keep_alive_next: Instant::now() + Duration::from_secs(60),
             cwnd: INITIAL_CWND,
             ssthresh: u64::MAX,
@@ -742,7 +756,15 @@ impl QuicConn {
         loop {
             let (out, stamp, delay) = {
                 let mut st = self.lock();
-                if st.closed.is_some() || Arc::strong_count(&self) == 1 {
+                if st.closed.is_some() {
+                    let packet = st.close_packet.take();
+                    drop(st);
+                    if let Some(packet) = packet {
+                        let _ = self.send_all(vec![packet]);
+                    }
+                    return;
+                }
+                if Arc::strong_count(&self) == 1 {
                     return;
                 }
                 if let Some(n) = incoming.take() {
@@ -802,13 +824,14 @@ impl QuicConn {
 
     fn on_timer(&self, st: &mut ConnState) {
         st.phase.expire(Instant::now());
-        if !st.handshake_complete && st.last_recv.elapsed() > st.config.handshake_timeout {
+        if !st.handshake_complete && st.handshake_started.elapsed() >= st.config.handshake_timeout {
             self.process_fatal(st, QuicError::Timeout);
             return;
         }
         if st.handshake_complete
-            && !st.config.idle_timeout.is_zero()
-            && st.last_recv.elapsed() > st.config.idle_timeout
+            && st
+                .idle_timeout()
+                .is_some_and(|timeout| st.idle_since.elapsed() >= timeout)
         {
             self.process_fatal(st, QuicError::IdleTimeout);
             return;
@@ -888,14 +911,24 @@ impl QuicConn {
             let Some(bounds) = bounds else {
                 return Ok(());
             };
-            return self.process_packet(st, data, space, bounds.pn_offset, Some(bounds.scid));
+            return self
+                .process_packet(st, data, space, bounds.pn_offset, Some(bounds.scid))
+                .map(|_| ());
         }
 
         let pn_offset = 1 + st.scid.len();
-        if data.len() <= pn_offset || &data[1..pn_offset] != st.scid.as_slice() {
-            return Ok(());
+        let opened = data.len() > pn_offset
+            && data[1..pn_offset] == *st.scid
+            && self.process_packet(st, data, PnSpace::Application, pn_offset, None)?;
+        if !opened
+            && st
+                .peer_ids
+                .as_ref()
+                .is_some_and(|ids| ids.stateless_reset(data))
+        {
+            self.close(st, Some(QuicError::StatelessReset));
         }
-        self.process_packet(st, data, PnSpace::Application, pn_offset, None)
+        Ok(())
     }
 
     fn process_retry(&self, st: &mut ConnState, data: &[u8]) -> Result<()> {
@@ -960,20 +993,20 @@ impl QuicConn {
         space: PnSpace,
         pn_offset: usize,
         scid: Option<std::ops::Range<usize>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if packet.len() < pn_offset + 4 + 16 {
-            return Ok(());
+            return Ok(false);
         }
         let key = match &st.spaces[space.index()].key {
             Some(k) => k,
-            None => return Ok(()),
+            None => return Ok(false),
         };
 
         let long = scid.is_some();
         // The provider checks the sample, fixed bit, reserved bits and packet
         // number width. Never act on a header rejection as a peer close.
         let Ok(pn_len) = key.unprotect_header(packet, pn_offset, long) else {
-            return Ok(());
+            return Ok(false);
         };
 
         // The sample check above covers all four packet-number widths. Reuse
@@ -984,10 +1017,10 @@ impl QuicConn {
         let expected = if history.is_empty() { 0 } else { largest + 1 };
         let pn = packet::decode_pn(&packet[pn_offset..header_end], expected, pn_len);
         if pn >= 1 << 62 || (pn <= largest && history.contains(&pn)) {
-            return Ok(());
+            return Ok(false);
         }
         if history.len() >= MAX_ACK_QUEUE && history.first().is_some_and(|&first| pn < first) {
-            return Ok(()); // very old
+            return Ok(false); // very old
         }
 
         let (header, body) = packet.split_at(header_end);
@@ -999,7 +1032,7 @@ impl QuicConn {
                 .open(&mut st.spaces[space.index()], pn, header, body, pto)?
         };
         let Some(mut plain) = plain else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(range) = scid {
             let source = &header[range];
@@ -1007,10 +1040,11 @@ impl QuicConn {
                 st.dcid.clear();
                 st.dcid.extend_from_slice(source);
             } else if source != st.dcid {
-                return Ok(());
+                return Ok(false);
             }
         }
-        st.last_recv = Instant::now();
+        st.idle_since = Instant::now();
+        st.sent_since_receive = false;
         let mut ack_eliciting = !long && st.phase.ack_required();
         // A successful take consumes the entire plaintext. The normal loop
         // still validates mixed packets, invalid lengths and oversized frames.
@@ -1049,6 +1083,9 @@ impl QuicConn {
                 Frame::Ack { .. } | Frame::Padding(_) | Frame::ConnectionClose { .. }
             );
             self.process_frame(st, space, pn, frame)?;
+            if st.closed.is_some() {
+                return Ok(true);
+            }
         }
 
         if st.closed.is_none() {
@@ -1063,7 +1100,7 @@ impl QuicConn {
                 q.remove(&oldest);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn process_frame(
@@ -1170,14 +1207,16 @@ impl QuicConn {
             Frame::ConnectionClose {
                 error_code, reason, ..
             } => {
-                st.closed = Some(QuicError::ClosedByPeer {
-                    error_code,
-                    reason: String::from_utf8_lossy(&reason).into_owned(),
-                });
-                self.handshake.notify_waiters();
-                wake_all(st);
-                st.datagram_notify.notify_waiters();
-                st.streams_notify.notify_waiters();
+                if space == PnSpace::Initial {
+                    return Ok(());
+                }
+                self.close(
+                    st,
+                    Some(QuicError::ClosedByPeer {
+                        error_code,
+                        reason: String::from_utf8_lossy(&reason).into_owned(),
+                    }),
+                );
                 Ok(())
             }
             Frame::HandshakeDone => {
@@ -1199,10 +1238,36 @@ impl QuicConn {
                 st.enqueue_datagram(data.into());
                 Ok(())
             }
-            Frame::NewConnectionId { .. }
-            | Frame::RetireConnectionId(_)
-            | Frame::NewToken { .. }
-            | Frame::PathChallenge(_)
+            Frame::PathChallenge(data) => {
+                // Only authenticated 1-RTT frames reach here. The connected
+                // socket (or tunnel association) is the reply path.
+                const MAX_PENDING_RESPONSES: usize = 64;
+                if st.path_responses.len() < MAX_PENDING_RESPONSES
+                    && !st.path_responses.contains(&data)
+                {
+                    st.path_responses.push_back(data);
+                }
+                Ok(())
+            }
+            Frame::NewConnectionId {
+                sequence,
+                retire_prior_to,
+                connection_id,
+                stateless_reset_token,
+            } => st
+                .peer_ids
+                .as_mut()
+                .ok_or_else(|| QuicError::Protocol("connection ID before authentication".into()))?
+                .receive(
+                    sequence,
+                    retire_prior_to,
+                    connection_id,
+                    stateless_reset_token,
+                ),
+            Frame::RetireConnectionId(_) => Err(QuicError::Protocol(
+                "peer tried to retire the active or an unissued client connection ID".into(),
+            )),
+            Frame::NewToken { .. }
             | Frame::PathResponse(_)
             | Frame::Padding(_)
             | Frame::DataBlocked(_)
@@ -1254,6 +1319,11 @@ impl QuicConn {
                     "QUIC connection ID or ALPN mismatch".into(),
                 ));
             }
+            st.peer_ids = Some(peer_ids::PeerIds::new(
+                st.dcid.clone(),
+                tp.stateless_reset_token,
+                st.used_server_cid,
+            ));
             st.peer_bidi_limit = tp.initial_max_streams_bidi;
             st.peer_uni_limit = tp.initial_max_streams_uni;
             st.peer_max_data = tp.initial_max_data;
@@ -1500,6 +1570,11 @@ impl QuicConn {
                     sp.crypto_send.drain(..drain);
                 }
             }
+            TxFrame::Other(Frame::RetireConnectionId(sequence)) => {
+                if let Some(ids) = &mut st.peer_ids {
+                    ids.acknowledged_retirement(sequence);
+                }
+            }
             _ => {}
         }
     }
@@ -1544,6 +1619,11 @@ impl QuicConn {
                 }
             }
             TxFrame::Other(Frame::MaxData(_)) => st.pending_max_data = true,
+            TxFrame::Other(Frame::RetireConnectionId(sequence)) => {
+                if let Some(ids) = &mut st.peer_ids {
+                    ids.lost_retirement(sequence);
+                }
+            }
             TxFrame::Other(Frame::MaxStreams {
                 unidirectional: true,
                 ..
@@ -1637,6 +1717,21 @@ impl QuicConn {
                 let cwnd_avail = st.cwnd.saturating_sub(st.bytes_in_flight);
                 if cwnd_avail < 40 || st.spaces[idx].sent.len() >= MAX_IN_FLIGHT_PACKETS {
                     break;
+                }
+
+                if space == PnSpace::Application && !st.path_responses.is_empty() {
+                    if cwnd_avail < 1200 || out.len() >= MAX_BURST {
+                        break;
+                    }
+                    let challenge = st
+                        .path_responses
+                        .pop_front()
+                        .expect("pending path response");
+                    let mut frames = vec![TxFrame::Other(Frame::PathResponse(challenge))];
+                    if !self.send_one(st, space, &mut frames, true, max_datagram, &mut out) {
+                        return Vec::new();
+                    }
+                    continue;
                 }
 
                 if space == PnSpace::Application
@@ -1768,6 +1863,12 @@ impl QuicConn {
         // every client Initial datagram reaches 1200 bytes (RFC 9000 §14.1).
         const TAG_LEN: usize = 16;
         let mut wire_len = PN_LEN + payload.len() + TAG_LEN;
+        let path_response = matches!(frames.as_slice(), [TxFrame::Other(Frame::PathResponse(_))]);
+        if path_response {
+            // The connected path is available to the client without a server
+            // anti-amplification budget. Validate the full 1200-byte MTU.
+            wire_len = wire_len.max(1200 - 1 - st.application_dcid().len());
+        }
         if space == PnSpace::Initial {
             let prefix = 7
                 + st.dcid.len()
@@ -1814,6 +1915,13 @@ impl QuicConn {
             }
         };
         st.spaces[idx].next_pn += 1;
+        if let Some(ids) = &mut st.peer_ids {
+            if space == PnSpace::Application || ids.current() == st.dcid {
+                ids.mark_used();
+            }
+        } else if !st.spaces[PnSpace::Initial.index()].ack_queue.is_empty() {
+            st.used_server_cid = true;
+        }
 
         // Advance CRYPTO sent offset.
         if space != PnSpace::Application {
@@ -1826,12 +1934,16 @@ impl QuicConn {
         }
 
         if ack_eliciting {
+            if st.handshake_complete && !st.sent_since_receive {
+                st.sent_since_receive = true;
+                st.idle_since = Instant::now();
+            }
             st.bytes_in_flight = st.bytes_in_flight.saturating_add(datagram.len() as u64);
             st.spaces[idx].last_ack_eliciting = Some(Instant::now());
-            // DATAGRAM frames still participate in congestion control, but
-            // their payload is never retransmitted (RFC 9221 section 5.2).
+            // DATAGRAM and PATH_RESPONSE participate in congestion control.
+            // A lost response is replaced only by a fresh peer challenge.
             let recovery = match frames.as_slice() {
-                [TxFrame::Other(Frame::Datagram { .. })] => Vec::new(),
+                [TxFrame::Other(Frame::Datagram { .. } | Frame::PathResponse(_))] => Vec::new(),
                 _ => std::mem::take(frames),
             };
             st.spaces[idx].sent.push_back(SentPacket {
@@ -1858,6 +1970,15 @@ impl QuicConn {
         ack_eliciting: &mut bool,
     ) {
         let mut budget = max_datagram.saturating_sub(50);
+
+        if let Some(ids) = &mut st.peer_ids {
+            while budget >= 9
+                && let Some(sequence) = ids.take_retirement()
+            {
+                frames.push(TxFrame::Other(Frame::RetireConnectionId(sequence)));
+                budget -= 9;
+            }
+        }
 
         // Flow-control credit updates first.
         if std::mem::take(&mut st.pending_uni_credit) {
@@ -1971,10 +2092,7 @@ impl QuicConn {
     }
 
     fn pto_period(&self, st: &ConnState) -> Duration {
-        let base = st.smoothed_rtt
-            + (st.rttvar * 4).max(Duration::from_millis(1))
-            + Duration::from_millis(MAX_ACK_DELAY_MS);
-        base * (1u32 << st.pto_count.min(10))
+        st.base_pto() * (1u32 << st.pto_count.min(10))
     }
 
     fn send_probe(&self, st: &mut ConnState, max_datagram: u64, out: &mut Vec<TxPacket>) {
@@ -2003,13 +2121,7 @@ impl QuicConn {
     }
 
     fn process_fatal(&self, st: &mut ConnState, err: QuicError) {
-        if st.closed.is_none() {
-            st.closed = Some(err);
-        }
-        self.handshake.notify_waiters();
-        wake_all(st);
-        st.datagram_notify.notify_waiters();
-        st.streams_notify.notify_waiters();
+        self.close(st, Some(err));
     }
 
     // -------------------------------------------------------------------
@@ -2286,12 +2398,45 @@ impl QuicConn {
     pub(crate) fn close(&self, st: &mut ConnState, err: Option<QuicError>) {
         if st.closed.is_none() {
             st.closed = Some(err.unwrap_or(QuicError::Closed));
+            self.handshake.notify_waiters();
+            wake_all(st);
+            st.datagram_notify.notify_waiters();
+            st.streams_notify.notify_waiters();
+            st.datagram_tx = VecDeque::new();
+            st.datagram_rx = VecDeque::new();
+            st.path_responses = VecDeque::new();
+            st.streams = HashMap::new();
+            st.spaces = [Space::new(), Space::new(), Space::new()];
         }
-        self.handshake.notify_waiters();
-        wake_all(st);
-        st.datagram_notify.notify_waiters();
-        st.streams_notify.notify_waiters();
         self.writer.notify();
+    }
+
+    pub(crate) fn close_local(&self, st: &mut ConnState, application: Option<(u64, &str)>) {
+        if st.closed.is_some() {
+            return;
+        }
+        if st.handshake_complete {
+            let (error_code, frame_type, reason) = match application {
+                Some((code, reason)) => (code.min((1 << 62) - 1), None, reason),
+                None => (0, Some(0), ""),
+            };
+            let close = Frame::ConnectionClose {
+                error_code,
+                frame_type,
+                reason: reason.as_bytes()[..reason.floor_char_boundary(512)].to_vec(),
+            };
+            let mut out = Vec::new();
+            self.send_one(
+                st,
+                PnSpace::Application,
+                &mut vec![TxFrame::Other(close)],
+                false,
+                st.peer_max_udp_payload().min(MAX_UDP_PAYLOAD),
+                &mut out,
+            );
+            st.close_packet = out.pop();
+        }
+        self.close(st, None);
     }
 
     /// The current smoothed RTT estimate.
@@ -2305,6 +2450,37 @@ impl QuicConn {
 }
 
 impl ConnState {
+    fn application_dcid(&self) -> &[u8] {
+        self.peer_ids
+            .as_ref()
+            .map_or(&self.dcid, peer_ids::PeerIds::current)
+    }
+
+    fn base_pto(&self) -> Duration {
+        self.smoothed_rtt
+            + (self.rttvar * 4).max(Duration::from_millis(1))
+            + Duration::from_millis(
+                self.tls
+                    .peer_tp
+                    .as_ref()
+                    .map_or(MAX_ACK_DELAY_MS, |tp| tp.max_ack_delay),
+            )
+    }
+
+    fn idle_timeout(&self) -> Option<Duration> {
+        let peer = Duration::from_millis(
+            self.tls
+                .peer_tp
+                .as_ref()
+                .map_or(0, |tp| tp.max_idle_timeout_ms),
+        );
+        [self.config.idle_timeout, peer]
+            .into_iter()
+            .filter(|timeout| !timeout.is_zero())
+            .min()
+            .map(|timeout| timeout.max(3 * self.base_pto()))
+    }
+
     fn enqueue_datagram(&mut self, packet: ReceivedDatagram) {
         if self.datagram_rx.len() >= MAX_DATAGRAM_QUEUE {
             self.datagram_rx.pop_front();
@@ -2321,14 +2497,13 @@ impl ConnState {
         // Recheck owner lifetime even when the peer sends nothing and all
         // protocol timers have been disabled.
         let mut delay = Duration::from_secs(1);
-        let timeout = if self.handshake_complete {
-            self.config.idle_timeout
+        let (timeout, since) = if self.handshake_complete {
+            (self.idle_timeout(), self.idle_since)
         } else {
-            self.config.handshake_timeout
+            (Some(self.config.handshake_timeout), self.handshake_started)
         };
-        if !timeout.is_zero() {
-            delay =
-                delay.min(timeout.saturating_sub(now.saturating_duration_since(self.last_recv)));
+        if let Some(timeout) = timeout {
+            delay = delay.min(timeout.saturating_sub(now.saturating_duration_since(since)));
         }
         if let Some(due) = self.pto_due {
             delay = delay.min(due.saturating_duration_since(now));
@@ -2532,8 +2707,9 @@ fn build_packet_header(
             Ok((header, pn_offset, true))
         }
         PnSpace::Application => {
-            let header = packet::encode_short(&st.dcid, pn, PN_LEN, st.phase.write_bit())
-                .map_err(|e| QuicError::Protocol(e.to_string()))?;
+            let header =
+                packet::encode_short(st.application_dcid(), pn, PN_LEN, st.phase.write_bit())
+                    .map_err(|e| QuicError::Protocol(e.to_string()))?;
             let pn_offset = header.len() - PN_LEN;
             Ok((header, pn_offset, false))
         }
@@ -2737,17 +2913,51 @@ mod tests {
     }
 
     #[test]
+    fn path_response_uses_the_authenticated_challenge_and_minimum_datagram_size() {
+        use courierust::courierust_quic::protection::TLS_AES_128_GCM_SHA256;
+        let conn = prepared(false);
+        let mut st = conn.lock();
+        st.handshake_complete = true;
+        let app = PnSpace::Application.index();
+        st.spaces[PnSpace::Initial.index()] = Space::new();
+        let key = PacketKey::from_secret(TLS_AES_128_GCM_SHA256, &[2; 32]).unwrap();
+        st.spaces[app].write_key = Some(key.clone());
+        let challenge = [17; 8];
+        conn.process_frame(
+            &mut st,
+            PnSpace::Application,
+            0,
+            Frame::PathChallenge(challenge),
+        )
+        .unwrap();
+        let mut packets = conn.build_outbound(&mut st);
+        assert_eq!(packets.len(), 1);
+        let mut response = packets.pop().unwrap().wire();
+        assert_eq!(response.len(), 1200);
+        let offset = 1 + st.application_dcid().len();
+        let pn_len = key.unprotect_header(&mut response, offset, false).unwrap();
+        let (header, body) = response.split_at(offset + pn_len);
+        let plain = key.open(0, header, body).unwrap();
+        let (frame, used) = Frame::decode(&plain).unwrap();
+        assert!(matches!(frame, Frame::PathResponse(bytes) if bytes == challenge));
+        assert!(plain[used..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
     fn driver_wait_tracks_the_earliest_active_deadline_and_burst_limit() {
         let conn = prepared(false);
         let mut st = conn.lock();
         let now = Instant::now();
-        st.last_recv = now;
+        st.idle_since = now;
+        st.handshake_started = now;
         st.config.handshake_timeout = Duration::from_millis(400);
         assert_eq!(st.next_wait(now, 0), Duration::from_millis(400));
         st.handshake_complete = true;
         st.config.idle_timeout = Duration::ZERO;
         assert_eq!(st.next_wait(now, 0), Duration::from_secs(1));
         st.config.idle_timeout = Duration::from_millis(300);
+        st.smoothed_rtt = Duration::from_millis(10);
+        st.rttvar = Duration::from_millis(5);
         assert_eq!(
             st.next_wait(now + Duration::from_millis(50), 1),
             Duration::from_millis(250)

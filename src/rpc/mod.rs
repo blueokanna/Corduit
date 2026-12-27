@@ -38,6 +38,15 @@ pub mod server;
 struct Args<'a>(&'a nextjson::Value);
 
 impl<'a> Args<'a> {
+    fn only(&self, allowed: &[&str]) -> Result<(), String> {
+        if let Some(map) = self.0.as_object()
+            && let Some(key) = map.keys().find(|key| !allowed.contains(key))
+        {
+            return Err(format!("unknown argument {key:?}"));
+        }
+        Ok(())
+    }
+
     fn get(&self, key: &str) -> Result<&'a nextjson::Value, String> {
         self.0
             .get(key)
@@ -108,6 +117,7 @@ impl<'a> Args<'a> {
             .ok_or_else(|| format!("argument '{key}' must be an array of objects"))?;
         let mut out = Vec::with_capacity(array.len());
         for item in array {
+            Args(item).only(&["server", "port"])?;
             let server = item
                 .get("server")
                 .and_then(|v| v.as_str())
@@ -163,6 +173,20 @@ pub(crate) fn dispatch_trusted(method: &str, args: &nextjson::Value) -> HandlerR
     dispatch_with_context(method, args, true)
 }
 
+// Keep each fixed argument contract beside the route it protects. Profile
+// tools validate their action-specific argument sets inside profiles.rs.
+macro_rules! dispatch_named {
+    ($method:expr, $args:ident, { $($name:literal $([$($field:literal),*])? => $run:expr,)* }) => {
+        match $method {
+            $($name => {
+                $args.only(&[$($($field),*)?])?;
+                $run
+            })*
+            _ => Err(format!("unknown method '{}'", $method)),
+        }
+    };
+}
+
 fn dispatch_with_context(
     method: &str,
     args: &nextjson::Value,
@@ -181,151 +205,154 @@ fn dispatch_with_context(
     }
     let args = Args(args);
     match method {
-        "generate_age_key" => profiles::generate_age_key(args),
-        "age_recipient" => profiles::age_recipient(args),
-        "profile_catalog" => profiles::catalog(args),
-        "profile_module_arguments" => profiles::module_arguments(args),
-        "profile_copy" => profiles::copy(args),
-        "profile_system_proxy" => profiles::system_proxy(args),
-        "profile_tasks" => profiles::tasks(args),
-        "profile_presets" => profiles::presets(),
+        "generate_age_key" => return profiles::generate_age_key(args),
+        "age_recipient" => return profiles::age_recipient(args),
+        "profile_catalog" => return profiles::catalog(args),
+        "profile_module_arguments" => return profiles::module_arguments(args),
+        "profile_copy" => return profiles::copy(args),
+        "profile_system_proxy" => return profiles::system_proxy(args),
+        "profile_tasks" => return profiles::tasks(args),
         #[cfg(feature = "tls-mitm")]
-        "profile_http_module" => profiles::http_module(args),
+        "profile_http_module" => return profiles::http_module(args),
+        _ => (),
+    }
+    dispatch_named!(method, args, {
+        "profile_presets" => profiles::presets(),
         // ---- lifecycle ----
         "init_app" => {
             runtime::init_app();
             ok_null()
-        }
+        },
 
         // ---- proxy control ----
-        "start_proxy_from_yaml" => {
+        "start_proxy_from_yaml" ["yaml_config"] => {
             let yaml = args.string("yaml_config")?;
             call(lifecycle::start_proxy_from_yaml(yaml))
-        }
-        "start_proxy_from_toml" => call(lifecycle::start_proxy_from_toml(
+        },
+        "start_proxy_from_toml" ["toml_config"] => call(lifecycle::start_proxy_from_toml(
             args.string("toml_config")?,
         )),
-        "start_proxy_from_file" => {
+        "start_proxy_from_file" ["config_path"] => {
             let path = args.string("config_path")?;
             call(lifecycle::start_proxy_from_file(path))
-        }
+        },
         "stop_proxy" => call(lifecycle::stop_proxy()),
         "is_proxy_running" => call(lifecycle::is_proxy_running()),
-        "reload_config_from_yaml" => {
+        "reload_config_from_yaml" ["yaml_config"] => {
             let yaml = args.string("yaml_config")?;
             call(lifecycle::reload_config_from_yaml(yaml))
-        }
-        "reload_config_from_toml" => call(lifecycle::reload_config_from_toml(
+        },
+        "reload_config_from_toml" ["toml_config"] => call(lifecycle::reload_config_from_toml(
             args.string("toml_config")?,
         )),
-        "reload_config_from_file" => {
+        "reload_config_from_file" ["config_path"] => {
             let path = args.string("config_path")?;
             call(lifecycle::reload_config_from_file(path))
-        }
+        },
 
         // ---- dashboard / DTOs ----
         "get_traffic_stats_dto" => call(runtime::get_traffic_stats_dto()),
         "get_connections_dto" => call(runtime::get_connections_dto()),
-        "close_connection_by_id" => {
+        "close_connection_by_id" ["id"] => {
             let id = args.string("id")?;
             call(runtime::close_connection_by_id(id))
-        }
+        },
         "close_all_connections_dto" => call(runtime::close_all_connections_dto()),
         "get_proxies" => call(runtime::get_proxies()),
         "get_proxy_groups" => call(runtime::get_proxy_groups()),
-        "select_proxy" => {
+        "select_proxy" ["group_tag", "proxy_tag"] => {
             let group = args.string("group_tag")?;
             let proxy = args.string("proxy_tag")?;
             call(runtime::select_proxy(group, proxy))
-        }
-        "test_proxy_latency_dto" => {
+        },
+        "test_proxy_latency_dto" ["tag", "test_url", "timeout_ms"] => {
             let tag = args.string("tag")?;
             let url = args.string("test_url")?;
             let timeout = args.u64("timeout_ms")?;
             call(runtime::test_proxy_latency_dto(tag, url, timeout))
-        }
-        "test_all_proxies_latency" => {
+        },
+        "test_all_proxies_latency" ["test_url", "timeout_ms"] => {
             let url = args.string("test_url")?;
             let timeout = args.u64("timeout_ms")?;
             call(runtime::test_all_proxies_latency(url, timeout))
-        }
+        },
         "get_rules" => call(runtime::get_rules()),
         "get_dns_config" => call(runtime::get_dns_config()),
         "get_dns_stats" => value(&runtime::get_dns_stats()),
-        "notify_network_change" => {
+        "notify_network_change" ["system_dns"] => {
             runtime::notify_network_change(args.0.get("system_dns"))?;
             ok_null()
-        }
+        },
         "persist_dns_cache" => call(runtime::persist_dns_cache()),
-        "set_proxy_mode" => {
+        "set_proxy_mode" ["mode"] => {
             let mode = args.i32("mode")?;
             call(runtime::set_proxy_mode(mode))
-        }
+        },
         "get_proxy_mode" => call(runtime::get_proxy_mode()),
 
         // ---- TUN / VPN (legacy Windows entry points) ----
-        "start_tun_mode" => {
+        "start_tun_mode" ["tun_name", "tun_address", "tun_netmask"] => {
             let name = args.string("tun_name")?;
             let address = args.string("tun_address")?;
             let netmask = args.string("tun_netmask")?;
             call(runtime::start_tun_mode(name, address, netmask))
-        }
+        },
         "stop_tun_mode" => call(runtime::stop_tun_mode()),
 
         // ---- modern engine API ----
-        "initialize_corduit" => {
+        "initialize_corduit" ["config_json"] => {
             let config = args.string("config_json")?;
-            call(runtime::initialize_corduit(config))
-        }
+            call(lifecycle::initialize_corduit(config))
+        },
         "start_corduit" => call(lifecycle::start_corduit()),
         "stop_corduit" => call(lifecycle::stop_corduit()),
-        "reload_corduit" => {
+        "reload_corduit" ["config_json"] => {
             let config = args.string("config_json")?;
-            call(runtime::reload_corduit(config))
-        }
+            call(lifecycle::reload_corduit(config))
+        },
         "get_corduit_status" => call(runtime::get_corduit_status()),
         "get_traffic_stats" => call(runtime::get_traffic_stats()),
-        "test_config" => {
+        "test_config" ["config_json"] => {
             let config = args.string("config_json")?;
             call(runtime::test_config(config))
-        }
+        },
         "get_connections" => call(runtime::get_connections()),
-        "close_connection" => {
+        "close_connection" ["connection_id"] => {
             let id = args.string("connection_id")?;
             call(runtime::close_connection(id))
-        }
+        },
         "clear_logs" => call(runtime::clear_logs()),
-        "get_logs" => {
+        "get_logs" ["lines"] => {
             let lines = args.opt_u32("lines")?;
             call(runtime::get_logs(lines))
-        }
-        "set_log_level" => {
+        },
+        "set_log_level" ["level"] => {
             let level = args.string("level")?;
             call(runtime::set_log_level(level))
-        }
+        },
         "get_system_info" => call(runtime::get_system_info()),
         "get_version" => value(&runtime::get_version()),
         "get_build_info" => value(&runtime::get_build_info()),
 
         // ---- latency testing ----
-        "test_proxy_latency" => {
+        "test_proxy_latency" ["server", "port", "timeout_ms"] => {
             let server = args.string("server")?;
             let port = args.u16("port")?;
             let timeout = args.u32("timeout_ms")?;
             call(runtime::test_proxy_latency(server, port, timeout))
-        }
-        "test_outbound_latency" => {
+        },
+        "test_outbound_latency" ["outbound_name", "timeout_ms"] => {
             let name = args.string("outbound_name")?;
             let timeout = args.u32("timeout_ms")?;
             call(runtime::test_outbound_latency(name, timeout))
-        }
-        "test_tcp_connectivity" => {
+        },
+        "test_tcp_connectivity" ["server", "port", "timeout_ms"] => {
             let server = args.string("server")?;
             let port = args.u16("port")?;
             let timeout = args.u32("timeout_ms")?;
             call(runtime::test_tcp_connectivity(server, port, timeout))
-        }
-        "test_shadowsocks_latency" => {
+        },
+        "test_shadowsocks_latency" ["server", "port", "password", "cipher", "timeout_ms"] => {
             let server = args.string("server")?;
             let port = args.u16("port")?;
             let password = args.string("password")?;
@@ -334,30 +361,30 @@ fn dispatch_with_context(
             call(runtime::test_shadowsocks_latency(
                 server, port, password, cipher, timeout,
             ))
-        }
-        "test_proxies_latency" => {
+        },
+        "test_proxies_latency" ["proxies", "timeout_ms"] => {
             let proxies = args.proxies("proxies")?;
             let timeout = args.u32("timeout_ms")?;
             call(runtime::test_proxies_latency(proxies, timeout))
-        }
+        },
 
         // ---- proxy group selection ----
-        "select_proxy_in_group" => {
+        "select_proxy_in_group" ["group_name", "proxy_name"] => {
             let group = args.string("group_name")?;
             let proxy = args.string("proxy_name")?;
             call(runtime::select_proxy_in_group(group, proxy))
-        }
-        "get_selected_proxy_in_group" => {
+        },
+        "get_selected_proxy_in_group" ["group_name"] => {
             let group = args.string("group_name")?;
             call(runtime::get_selected_proxy_in_group(group))
-        }
+        },
 
         // ---- connection tracking ----
         "get_active_connections" => call(runtime::get_active_connections()),
-        "close_active_connection" => {
+        "close_active_connection" ["connection_id"] => {
             let id = args.string("connection_id")?;
             call(runtime::close_active_connection(id))
-        }
+        },
         "close_all_connections" => call(runtime::close_all_connections()),
         "get_connection_stats" => call(runtime::get_connection_stats()),
 
@@ -366,106 +393,104 @@ fn dispatch_with_context(
         "get_wintun_dll_path" => value(&runtime::get_wintun_dll_path()),
         "ensure_wintun_dll" => call(runtime::ensure_wintun_dll()),
         "enable_tun_mode" => call(runtime::enable_tun_mode()),
-        "enable_tun_mode_with_mode" => {
+        "enable_tun_mode_with_mode" ["mode"] => {
             let mode = args.string("mode")?;
             call(runtime::enable_tun_mode_with_mode(mode))
-        }
+        },
         "disable_tun_mode" => call(runtime::disable_tun_mode()),
         "get_tun_status" => call(runtime::get_tun_status()),
-        "set_windows_proxy_mode" => {
+        "set_windows_proxy_mode" ["mode"] => {
             let mode = args.string("mode")?;
             call(runtime::set_windows_proxy_mode(mode))
-        }
+        },
         "get_windows_proxy_mode_str" => value(&runtime::get_windows_proxy_mode_str()),
         "get_windows_tun_stats" => call(runtime::get_windows_tun_stats()),
         "list_uwp_loopback" => call(runtime::list_uwp_loopback()),
-        "set_uwp_loopback" => {
+        "set_uwp_loopback" ["family", "exempt"] => {
             let family = args.string("family")?;
             let exempt = args.bool("exempt")?;
             call(runtime::set_uwp_loopback(&family, exempt))
-        }
+        },
 
         // ---- Android ----
-        "set_android_vpn_fd" => {
+        "set_android_vpn_fd" ["fd"] => {
             let fd = args.i32("fd")?;
             runtime::set_android_vpn_fd(fd);
             ok_null()
-        }
+        },
         "get_android_vpn_fd" => value(&runtime::get_android_vpn_fd()),
         "clear_android_vpn_fd" => {
             runtime::clear_android_vpn_fd();
             ok_null()
-        }
-        "set_android_proxy_mode" => {
+        },
+        "set_android_proxy_mode" ["mode"] => {
             let mode = args.string("mode")?;
             runtime::set_android_proxy_mode(mode);
             ok_null()
-        }
+        },
         "get_android_proxy_mode" => value(&runtime::get_android_proxy_mode()),
         "start_android_vpn" => call(runtime::start_android_vpn()),
         "stop_android_vpn" => call(runtime::stop_android_vpn()),
 
         // ---- iOS ----
-        "set_ios_vpn_fd" => {
+        "set_ios_vpn_fd" ["fd"] => {
             let fd = args.i32("fd")?;
             runtime::set_ios_vpn_fd(fd);
             ok_null()
-        }
+        },
         "get_ios_vpn_fd" => value(&runtime::get_ios_vpn_fd()),
         "clear_ios_vpn_fd" => {
             runtime::clear_ios_vpn_fd();
             ok_null()
-        }
+        },
 
         // ---- HarmonyOS ----
-        "set_ohos_vpn_fd" => {
+        "set_ohos_vpn_fd" ["fd"] => {
             runtime::set_ohos_vpn_fd(args.i32("fd")?);
             ok_null()
-        }
+        },
         "get_ohos_vpn_fd" => value(&runtime::get_ohos_vpn_fd()),
         "clear_ohos_vpn_fd" => {
             runtime::clear_ohos_vpn_fd();
             ok_null()
-        }
+        },
         "start_ohos_vpn" => call(runtime::start_ohos_vpn()),
         "stop_ohos_vpn" => call(runtime::stop_ohos_vpn()),
 
         // ---- Host-supplied VPN descriptors ----
-        "set_vpn_fd" => {
+        "set_vpn_fd" ["fd"] => {
             let fd = args.i32("fd")?;
             runtime::set_vpn_fd(fd);
             ok_null()
-        }
+        },
         "clear_vpn_fd" => {
             runtime::clear_vpn_fd();
             ok_null()
-        }
-        "set_protect_socket_callback_enabled" => {
+        },
+        "set_protect_socket_callback_enabled" ["enabled"] => {
             let enabled = args.bool("enabled")?;
             runtime::set_protect_socket_callback_enabled(enabled);
             ok_null()
-        }
+        },
 
         // ---- local RPC server control (web dashboards) ----
-        "start_rpc_server" => {
+        "start_rpc_server" ["port", "token"] => {
             let port = args.u16("port")?;
             let token = args.opt_string("token")?;
             call(lifecycle::start_rpc_server(port, token))
-        }
+        },
         "stop_rpc_server" => call(lifecycle::stop_rpc_server()),
         "get_rpc_server_status" => call(lifecycle::get_rpc_server_status()),
 
         // ---- External controller ----
-        "start_external_controller" => {
+        "start_external_controller" ["external_controller", "secret"] => {
             let addr = args.string("external_controller")?;
             let secret = args.opt_string("secret")?;
             call(lifecycle::start_external_controller(&addr, secret))
-        }
+        },
         "stop_external_controller" => call(lifecycle::stop_external_controller()),
         "get_external_controller_status" => call(lifecycle::get_external_controller_status()),
-
-        _ => Err(format!("unknown method '{method}'")),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------

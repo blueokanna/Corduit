@@ -327,6 +327,18 @@ fn protect_socket2(sock: &socket2::Socket) -> io::Result<()> {
 /// `connect_timeout`), so a black-holed peer cannot hang the caller past
 /// the budget — the classic failure mode of a plain blocking `connect`.
 pub fn connect(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    connect_addr(addr, timeout).map(|dial| dial.stream)
+}
+
+/// Keep the selected address with its socket, including when several DNS
+/// candidates race. A caller tracking the destination need not query it again.
+#[derive(Debug)]
+pub(crate) struct ConnectedTcp {
+    pub(crate) stream: TcpStream,
+    pub(crate) address: SocketAddr,
+}
+
+pub(crate) fn connect_addr(addr: &SocketAddr, timeout: Duration) -> io::Result<ConnectedTcp> {
     let timeout = dial_timeout(timeout)?;
     #[cfg(any(
         target_os = "macos",
@@ -350,7 +362,10 @@ pub fn connect(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     let stream: TcpStream = sock.into();
     stream.set_nodelay(true)?;
     enable_tcp_keepalive(&stream);
-    Ok(stream)
+    Ok(ConnectedTcp {
+        stream,
+        address: *addr,
+    })
 }
 
 /// Start keepalive probes before the relay's idle deadline on supported sockets.
@@ -388,7 +403,7 @@ fn connect_host_with(
     timeout: Duration,
     concurrent: bool,
     resolve: impl FnOnce(&str, u16, Duration) -> io::Result<Vec<SocketAddr>>,
-) -> io::Result<TcpStream> {
+) -> io::Result<ConnectedTcp> {
     let timeout = dial_timeout(timeout)?;
     let started = Instant::now();
     let addrs = resolve(host, port, timeout)?;
@@ -423,7 +438,7 @@ fn connect_host_with(
         if per.is_zero() {
             break;
         }
-        match connect(addr, per) {
+        match connect_addr(addr, per) {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }
@@ -448,7 +463,7 @@ fn dial_order(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 
 /// Keep at most four workers per race. Each worker tries a disjoint lane of
 /// candidates under the original deadline, reserving time for later addresses.
-fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
+fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> io::Result<ConnectedTcp> {
     if addrs.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no addresses"));
     }
@@ -481,7 +496,7 @@ fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStrea
                         last = io::ErrorKind::TimedOut.into();
                         break;
                     }
-                    match connect(addr, budget) {
+                    match connect_addr(addr, budget) {
                         Ok(stream) => {
                             if !won.swap(true, Ordering::AcqRel) {
                                 let _ = result_tx.send(Ok(stream));
@@ -505,11 +520,11 @@ fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStrea
 /// Collect dial results against one shared budget. An earlier failure must not
 /// hide a later success, extend the deadline, or mask an unfinished attempt.
 fn collect_dials(
-    rx: mpsc::Receiver<io::Result<TcpStream>>,
+    rx: mpsc::Receiver<io::Result<ConnectedTcp>>,
     attempts: usize,
     started: Instant,
     timeout: Duration,
-) -> io::Result<TcpStream> {
+) -> io::Result<ConnectedTcp> {
     let mut last: Option<io::Error> = None;
     for _ in 0..attempts {
         let remaining = timeout.saturating_sub(started.elapsed());
@@ -1057,17 +1072,38 @@ mod tests {
             .expect("at least one candidate answers");
         let mut first_peer = accept_dial(&first);
         let mut second_peer = accept_dial(&second);
-        let (winner_peer, loser_peer) = if winner.peer_addr().unwrap() == first_addr {
+        assert_eq!(winner.stream.peer_addr().unwrap(), winner.address);
+        let (winner_peer, loser_peer) = if winner.address == first_addr {
             (&mut first_peer, &mut second_peer)
         } else {
             (&mut second_peer, &mut first_peer)
         };
-        assert_round_trip(&mut winner, winner_peer);
+        assert_round_trip(&mut winner.stream, winner_peer);
         assert_eq!(loser_peer.read(&mut [0]).expect("loser closes"), 0);
         drop(winner);
         assert_eq!(winner_peer.read(&mut [0]).expect("winner closes"), 0);
         assert_no_dial(&first);
         assert_no_dial(&second);
+    }
+
+    #[test]
+    fn resolved_dials_keep_the_successful_address_with_the_stream() {
+        for concurrent in [false, true] {
+            let listener = dial_listener();
+            let live = listener.local_addr().unwrap();
+            let mut unavailable = live;
+            unavailable.set_port(0);
+            let dial = connect_host_with(
+                "test.invalid",
+                live.port(),
+                DIAL_TEST_TIMEOUT,
+                concurrent,
+                |_, _, _| Ok(vec![unavailable, live]),
+            )
+            .unwrap();
+            assert_eq!(dial.address, live);
+            assert_eq!(dial.stream.peer_addr().unwrap(), live);
+        }
     }
 
     #[test]
@@ -1095,7 +1131,8 @@ mod tests {
         let mut addresses = vec![SocketAddr::from(([127, 0, 0, 1], 0)); MAX_CONCURRENT_DIALS];
         addresses.push(live);
         let winner = connect_first(&addresses, DIAL_TEST_TIMEOUT).unwrap();
-        assert_eq!(winner.peer_addr().unwrap(), live);
+        assert_eq!(winner.address, live);
+        assert_eq!(winner.stream.peer_addr().unwrap(), live);
         let v6 = "[::1]:443".parse().unwrap();
         addresses.push(v6);
         assert_eq!(dial_order(&addresses)[1], v6);
@@ -1109,7 +1146,7 @@ mod tests {
             for failure_first in [true, false] {
                 let listener = dial_listener();
                 let address = listener.local_addr().unwrap();
-                let stream = connect(&address, DIAL_TEST_TIMEOUT).unwrap();
+                let stream = connect_addr(&address, DIAL_TEST_TIMEOUT).unwrap();
                 let mut peer = accept_dial(&listener);
                 let (tx, rx) = mpsc::channel();
                 let failure = Err(io::Error::new(kind, "candidate failed"));
@@ -1123,8 +1160,9 @@ mod tests {
                 drop(tx);
                 let mut winner = collect_dials(rx, 2, Instant::now(), DIAL_TEST_TIMEOUT)
                     .expect("a failed candidate must not hide a successful one");
-                assert_eq!(winner.peer_addr().unwrap(), address);
-                assert_round_trip(&mut winner, &mut peer);
+                assert_eq!(winner.address, address);
+                assert_eq!(winner.stream.peer_addr().unwrap(), address);
+                assert_round_trip(&mut winner.stream, &mut peer);
             }
         }
     }

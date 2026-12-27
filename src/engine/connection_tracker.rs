@@ -3,7 +3,7 @@
 
 use crate::common::cancel::CancellationToken;
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ pub struct TrackedConnection {
     pub process_name: Option<String>,
     cancel: CancellationToken,
     // The table owns every active row. A strong back-reference would keep both alive.
-    owner: Option<Weak<TrackerState>>,
+    owner: Option<(Weak<TrackerState>, Arc<RelayTimeouts>)>,
 }
 
 impl TrackedConnection {
@@ -108,8 +108,9 @@ impl TrackedConnection {
     pub fn tracker(&self) -> Arc<ConnectionTracker> {
         match &self.owner {
             None => global_tracker(),
-            Some(owner) => Arc::new(ConnectionTracker {
+            Some((owner, timeouts)) => Arc::new(ConnectionTracker {
                 state: owner.upgrade().unwrap_or_default(),
+                timeouts: timeouts.clone(),
             }),
         }
     }
@@ -153,6 +154,22 @@ impl TrackedConnection {
 /// A manager's active connections, traffic totals and transfer rates.
 pub struct ConnectionTracker {
     state: Arc<TrackerState>,
+    timeouts: Arc<RelayTimeouts>,
+}
+
+#[derive(Debug)]
+struct RelayTimeouts {
+    tcp_secs: AtomicU32,
+    udp_secs: AtomicU32,
+}
+
+impl Default for RelayTimeouts {
+    fn default() -> Self {
+        Self {
+            tcp_secs: AtomicU32::new(super::config::default_tcp_idle_timeout_secs()),
+            udp_secs: AtomicU32::new(super::config::default_udp_idle_timeout_secs()),
+        }
+    }
 }
 
 struct TrackerState {
@@ -205,7 +222,32 @@ impl ConnectionTracker {
     pub fn new() -> Self {
         Self {
             state: Arc::default(),
+            timeouts: Arc::default(),
         }
+    }
+
+    pub(super) fn with_profile_timeouts(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            timeouts: Arc::default(),
+        }
+    }
+
+    pub(super) fn set_relay_timeouts(&self, general: &super::config::GeneralConfig) {
+        self.timeouts
+            .tcp_secs
+            .store(general.tcp_idle_timeout_secs, Ordering::Relaxed);
+        self.timeouts
+            .udp_secs
+            .store(general.udp_idle_timeout_secs, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tcp_idle_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(self.timeouts.tcp_secs.load(Ordering::Relaxed)))
+    }
+
+    pub(crate) fn udp_idle_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(self.timeouts.udp_secs.load(Ordering::Relaxed)))
     }
 
     /// Record bytes uploaded through a proxy on this tracker.
@@ -301,7 +343,7 @@ impl ConnectionTracker {
 
     /// Start tracking a new connection
     pub fn track(&self, mut conn: TrackedConnection) -> Arc<TrackedConnection> {
-        conn.owner = Some(Arc::downgrade(&self.state));
+        conn.owner = Some((Arc::downgrade(&self.state), self.timeouts.clone()));
         let id = conn.id.clone();
         let conn_arc = Arc::new(conn);
         self.state.connections.insert(id, Arc::clone(&conn_arc));

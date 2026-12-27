@@ -166,8 +166,24 @@ impl Options {
             .or(username)
             .unwrap_or(&config.tag);
         let (local_id_type, local_id) = parse_local_id(local_id_value);
-        let remote_id =
-            option(config, &["server-id", "remote-id", "remote-identity"]).map(parse_local_id);
+        let remote_id = option(config, &["server-id", "remote-id", "remote-identity"])
+            .or((!server_roots.is_empty()).then_some(server.as_str()))
+            .map(|name| {
+                let name = name.strip_suffix('.').unwrap_or(name);
+                if name.is_empty()
+                    || !name.is_ascii()
+                    || name
+                        .bytes()
+                        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+                    || name.contains('*')
+                {
+                    return Err(Error::config(
+                        "IKEv2 server-id must be a DNS name or IP address",
+                    ));
+                }
+                Ok(parse_local_id(name))
+            })
+            .transpose()?;
         let local_address = ikev2_address(config)?;
         let mtu = config
             .options

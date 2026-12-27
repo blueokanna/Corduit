@@ -137,7 +137,8 @@ unsafe fn read_cstr<'a>(ptr: *const c_char, limit: usize) -> Result<&'a str, Str
 /// Free a string returned by [`corduit_call`].
 ///
 /// # Safety
-/// `ptr` must be an unfreed string returned by this module (or be null).
+/// `ptr` must be an unfreed and unchanged string returned by this module (or be
+/// null). No other code may access the string during or after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corduit_string_free(ptr: *mut c_char) {
     unsafe {
@@ -150,7 +151,9 @@ pub unsafe extern "C" fn corduit_string_free(ptr: *mut c_char) {
 /// Free a binary buffer returned by [`corduit_call_binary`].
 ///
 /// # Safety
-/// `resp` must come from a previous [`corduit_call_binary`] call.
+/// `resp` must retain its original pointer and length from an unfreed
+/// [`corduit_call_binary`] response. No other code may access the buffer during
+/// or after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corduit_binary_free(resp: FfiBinaryResponse) {
     unsafe {
@@ -180,9 +183,17 @@ impl Drop for FfiValue {
 /// Initialize the bridge (logging, tracing, platform hooks).
 #[unsafe(no_mangle)]
 pub extern "C" fn corduit_init() {
-    // Nothing here is expected to panic, but an unwind across `extern "C"`
-    // would be UB; initialisation failure must not abort the host process.
-    let _ = std::panic::catch_unwind(api::init_app);
+    let _ = catch_ffi_unwind(api::init_app);
+}
+
+fn catch_ffi_unwind<T>(work: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
+    match std::panic::catch_unwind(work) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            crate::common::drop_panic_payload(payload);
+            None
+        }
+    }
 }
 
 /// Return the bridge ABI version as a C string (caller frees with
@@ -223,9 +234,7 @@ pub unsafe extern "C" fn corduit_call(
     method: *const c_char,
     args_json: *const c_char,
 ) -> FfiResponse {
-    // A panic must never unwind across the `extern "C"` boundary (UB). The
-    // whole body is fenced so any internal panic becomes a structured error.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = catch_ffi_unwind(|| {
         let method = unsafe { read_cstr(method, MAX_METHOD_BYTES) }?;
         let raw = unsafe { read_cstr(args_json, MAX_REQUEST_BYTES) }?;
         let value: nextjson::Value = if raw.is_empty() {
@@ -239,12 +248,12 @@ pub unsafe extern "C" fn corduit_call(
         let request = FfiValue(value);
         let response = FfiValue(dispatch_trusted(method, &request.0)?);
         nextjson::to_string(&response.0).map_err(|e| format!("response encode failed: {e}"))
-    }));
+    });
 
     match result {
-        Ok(Ok(s)) => FfiResponse::ok(s),
-        Ok(Err(e)) => FfiResponse::err(e),
-        Err(_) => FfiResponse::err(
+        Some(Ok(s)) => FfiResponse::ok(s),
+        Some(Err(e)) => FfiResponse::err(e),
+        None => FfiResponse::err(
             "internal error: request handler panicked (no unwind across the FFI boundary)".into(),
         ),
     }
@@ -271,8 +280,7 @@ pub unsafe extern "C" fn corduit_call_binary(
     payload: *const u8,
     len: usize,
 ) -> FfiBinaryResponse {
-    // A panic must never unwind across the `extern "C"` boundary (UB).
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = catch_ffi_unwind(|| {
         let method = unsafe { read_cstr(method, MAX_METHOD_BYTES) }?;
         check_request_size(len)?;
         let value: nextjson::Value = if len == 0 {
@@ -291,12 +299,12 @@ pub unsafe extern "C" fn corduit_call_binary(
         let request = FfiValue(value);
         let response = FfiValue(dispatch_trusted(method, &request.0)?);
         rustbinary::serialize(&response.0).map_err(|e| format!("response encode failed: {e}"))
-    }));
+    });
 
     match result {
-        Ok(Ok(bytes)) => FfiBinaryResponse::ok(bytes),
-        Ok(Err(e)) => FfiBinaryResponse::err(e),
-        Err(_) => FfiBinaryResponse::err(
+        Some(Ok(bytes)) => FfiBinaryResponse::ok(bytes),
+        Some(Err(e)) => FfiBinaryResponse::err(e),
+        None => FfiBinaryResponse::err(
             "internal error: request handler panicked (no unwind across the FFI boundary)".into(),
         ),
     }
@@ -306,6 +314,18 @@ pub unsafe extern "C" fn corduit_call_binary(
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn panic_payload_destructor_stays_inside_the_ffi_boundary() {
+        struct Payload;
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                panic!("panic while releasing payload");
+            }
+        }
+        assert!(catch_ffi_unwind(|| std::panic::panic_any(Payload)).is_none());
+        assert_eq!(catch_ffi_unwind(|| 42), Some(42));
+    }
 
     fn local_call(method: &CStr, args: &nextjson::Value, binary: bool) -> FfiValue {
         use zeroize::Zeroizing;
@@ -443,7 +463,7 @@ mod tests {
 
     #[test]
     fn binary_call_roundtrip() {
-        let params: nextjson::Value = nextjson::from_str(r#"{"mode":1}"#).unwrap();
+        let params: nextjson::Value = nextjson::from_str("{}").unwrap();
         let encoded = rustbinary::serialize(&params).unwrap();
         for input in [&encoded[..], &[]] {
             let (code, body) = binary_request(input);
@@ -451,6 +471,10 @@ mod tests {
             let value: nextjson::Value = rustbinary::deserialize(&body).unwrap();
             assert_eq!(value.as_str(), Some(api::get_version().as_str()));
         }
+        let unknown = rustbinary::serialize(&nextjson::json!({"mode": 1})).unwrap();
+        let (code, body) = binary_request(&unknown);
+        assert_eq!(code, 1);
+        assert!(String::from_utf8_lossy(&body).contains("unknown argument"));
     }
 
     #[test]
@@ -499,9 +523,10 @@ mod tests {
         repeated.splice(1..1, object[1..object.len() - 1].iter().copied());
         assert!(rustbinary::deserialize::<nextjson::Value>(&repeated).is_ok());
         let array = rustbinary::serialize(&nextjson::Value::Array(Vec::new())).unwrap();
-        for input in [repeated, array] {
-            assert_ne!(binary_request(&input).0, 0);
-        }
+        let (code, body) = binary_request(&repeated);
+        assert_ne!(code, 0);
+        assert!(String::from_utf8_lossy(&body).contains("duplicate"));
+        assert_ne!(binary_request(&array).0, 0);
     }
 
     #[test]

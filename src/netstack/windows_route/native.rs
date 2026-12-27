@@ -1,7 +1,7 @@
 //! IP Helper route keys include the interface LUID, destination and next hop.
 //! An adapter index may be reused, so never resolve it again during cleanup.
 use ipnet::IpNet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR,
 };
@@ -36,6 +36,28 @@ pub(in crate::netstack) fn alias(index: u32) -> Result<String, String> {
         .position(|&c| c == 0)
         .ok_or("Unterminated interface alias")?;
     String::from_utf16(&name[..len]).map_err(|e| e.to_string())
+}
+
+pub(super) fn multicast_uses_adapter(
+    destination: Ipv4Addr,
+    interface: u64,
+) -> Result<bool, String> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|error| error.to_string())?;
+    // UDP connect selects a source using the real multicast path without sending data.
+    socket
+        .connect((destination, 53317))
+        .map_err(|error| error.to_string())?;
+    let source = socket.local_addr().map_err(|error| error.to_string())?.ip();
+    let mut row = unicast(interface, source);
+    // SAFETY: the row supplies a valid LUID and source address for the synchronous lookup.
+    match unsafe { ip::GetUnicastIpAddressEntry(&mut row) } {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_NOT_FOUND => Ok(false),
+        error => Err(format!(
+            "Cannot query Windows multicast source ({})",
+            error.0
+        )),
+    }
 }
 
 fn address(ip: IpAddr) -> SOCKADDR_INET {
@@ -220,7 +242,8 @@ impl OwnedAddress {
     }
 }
 
-pub(super) const TUN6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
+// Match native utun/Linux addressing, outside Tailscale's fd7a:115c:a1e0::/48.
+pub(super) const TUN6: Ipv6Addr = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
 
 #[cfg(test)]
 mod tests {

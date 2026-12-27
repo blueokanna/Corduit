@@ -13,7 +13,7 @@ use flight::Pending;
 
 /// Owned by one association or ordered receive queue. Short headers alone
 /// cannot identify a connection. Remember only validated long-header flows.
-pub(crate) struct DatagramProtocols<K>(LruCache<K, Entry>);
+pub(crate) struct DatagramProtocols<K>(LruCache<K, Entry>, Duration);
 
 struct Entry {
     seen: Instant,
@@ -48,8 +48,6 @@ struct QuicName {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // A queued send can outlive its entry after eviction or a conflicting
-        // Initial. Such a send must not keep the old reply mapping usable.
         if let Some(name) = &self.name {
             name.retired.store(true, Ordering::Release);
         }
@@ -180,15 +178,14 @@ impl Entry {
         policy: &Arc<super::SniffPolicy>,
         target: &TargetAddr,
         replace: bool,
+        idle_timeout: Duration,
         result: &mut Datagram,
     ) {
         use initial::Progress;
         let network = crate::common::socket::transport::begin_dial();
         let current = Arc::downgrade(policy);
         self.connections.retain(|c| {
-            c.policy.ptr_eq(&current)
-                && c.network == network
-                && c.last.elapsed() < Duration::from_secs(90)
+            c.policy.ptr_eq(&current) && c.network == network && c.last.elapsed() < idle_timeout
         });
         let header = initial::header(packet);
         let mut matches = self
@@ -301,8 +298,19 @@ impl Entry {
 }
 
 impl<K: Eq + Hash + Clone> DatagramProtocols<K> {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self(LruCache::new(NonZeroUsize::new(128).unwrap()))
+        Self::with_idle_timeout(Duration::from_secs(u64::from(
+            crate::engine::config::default_udp_idle_timeout_secs(),
+        )))
+    }
+
+    pub(crate) fn with_idle_timeout(timeout: Duration) -> Self {
+        Self(LruCache::new(NonZeroUsize::new(128).unwrap()), timeout)
+    }
+
+    pub(crate) fn set_idle_timeout(&mut self, timeout: Duration) {
+        self.1 = timeout;
     }
 
     pub(crate) fn inspect_from(
@@ -366,7 +374,7 @@ impl<K: Eq + Hash + Clone> DatagramProtocols<K> {
         let Some(entry) = self.0.get_mut(key) else {
             return basic;
         };
-        entry.classify(packet, &policy, target, replace, &mut basic);
+        entry.classify(packet, &policy, target, replace, self.1, &mut basic);
         basic
     }
 
@@ -376,7 +384,7 @@ impl<K: Eq + Hash + Clone> DatagramProtocols<K> {
             3 if quic_long(packet) => {
                 let now = Instant::now();
                 if let Some(entry) = self.0.get_mut(key)
-                    && entry.seen.elapsed() < Duration::from_secs(90)
+                    && entry.seen.elapsed() < self.1
                 {
                     entry.seen = now;
                 } else {
@@ -392,7 +400,7 @@ impl<K: Eq + Hash + Clone> DatagramProtocols<K> {
             }
             1 if packet.len() >= 21 && !self.0.is_empty() => {
                 let last = &mut self.0.get_mut(key)?.seen;
-                if last.elapsed() >= Duration::from_secs(90) {
+                if last.elapsed() >= self.1 {
                     self.0.pop(key);
                     return None;
                 }

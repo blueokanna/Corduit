@@ -133,11 +133,10 @@ impl super::TcpDialer for ShadowsocksOutbound {
         target: &TargetAddr,
     ) -> Result<BoxStream> {
         super::tcp::check_cancelled(cancel)?;
-        let transport = self.connect_transport(Duration::from_secs(30))?;
+        let end = Instant::now() + Duration::from_secs(30);
+        let transport = self.connect_transport(left(end)?)?;
         super::tcp::check_cancelled(cancel)?;
-        Ok(Box::new(
-            self.method.handshake_stream(transport, target, None)?,
-        ))
+        self.method.open_over(transport, target, end)
     }
 }
 
@@ -172,8 +171,12 @@ impl ShadowsocksOutbound {
 
     fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
         let transport = self.plugin.wrap(&self.server, self.port, timeout)?;
-        transport.set_read_timeout(Some(timeout))?;
-        transport.set_write_timeout(Some(timeout))?;
+        // A plain dial already armed both timeouts. A plugin can install its
+        // own transport while negotiating, so apply them to the final wrapper.
+        if !matches!(self.plugin, Plugin::None) {
+            transport.set_read_timeout(Some(timeout))?;
+            transport.set_write_timeout(Some(timeout))?;
+        }
         Ok(transport)
     }
 
@@ -237,7 +240,7 @@ impl Method {
             io.write_all(&hello)?;
             io.flush()?;
         } else {
-            transport.write_all(&hello)?;
+            crate::common::stream::write_all_checked(&mut *transport, &hello)?;
             transport.flush()?;
         }
         let mut stream = ShadowsocksStream::new(transport, enc, spec, legacy.password.clone());
@@ -314,6 +317,18 @@ fn parse_address_header(data: &[u8]) -> Result<(TargetAddr, usize)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn plain_transport_keeps_the_dialer_options_before_the_handshake() {
+        let (outbound, _listener) = loopback_outbound("aes-128-gcm");
+        let timeout = Duration::from_secs(5);
+        let stream = outbound.connect_transport(timeout).unwrap();
+        let socket = stream.relay_socket().unwrap();
+        assert!(socket.nodelay().unwrap());
+        assert!(socket2::SockRef::from(socket).keepalive().unwrap());
+        assert_eq!(socket.read_timeout().unwrap(), Some(timeout));
+        assert_eq!(socket.write_timeout().unwrap(), Some(timeout));
+    }
+
     pub(super) fn loopback_outbound(cipher: &str) -> (ShadowsocksOutbound, std::net::TcpListener) {
         let (config, listener) = loopback_config(cipher);
         (ShadowsocksOutbound::new(config).unwrap(), listener)
@@ -364,6 +379,65 @@ mod tests {
         let (target, consumed) = parse_address_header(&address[..size]).unwrap();
         assert_eq!(consumed, size);
         (peer, target)
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn shared_shadowsocks_relay_delivers_both_halves_and_tracks_plaintext() {
+        use crate::common::listener::Accepted;
+        use crate::common::stream::SyncStream;
+        use crate::engine::connection_tracker::{ConnectionTracker, TrackedConnection};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let (outbound, upstream) = loopback_outbound("aes-128-gcm");
+        let peer = std::thread::spawn(move || {
+            let (mut stream, target) = accept_target(upstream, "aes-128-gcm");
+            assert_eq!(target, TargetAddr::Domain("stream.test".into(), 443));
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            assert_eq!(request, b"request");
+            stream.write_all(b"response").unwrap();
+            stream.finish_write().unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let accepted = Accepted::for_test(listener.accept().unwrap().0);
+        let tracker = Arc::new(ConnectionTracker::new());
+        let tracked = tracker.track(TrackedConnection::new(
+            "test".into(),
+            "loopback-ss".into(),
+            "stream.test".into(),
+            443,
+            "test".into(),
+            "tcp".into(),
+            String::new(),
+            String::new(),
+        ));
+        super::super::relay_inbound(
+            &outbound,
+            accepted,
+            &TargetAddr::Domain("stream.test".into(), 443),
+            tracker.clone(),
+            tracked.clone(),
+            None,
+        )
+        .unwrap();
+        client.write_all(b"request").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert_eq!(response, b"response");
+        peer.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tracker.get(&tracked.id).is_some() {
+            assert!(Instant::now() < deadline, "relay did not release tracking");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((tracked.get_upload(), tracked.get_download()), (7, 8));
     }
 
     #[test]

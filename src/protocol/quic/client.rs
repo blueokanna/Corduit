@@ -422,18 +422,12 @@ impl ClientConnection {
     /// Close the connection.
     pub fn close(&self) {
         let mut st = self.conn.lock();
-        self.conn.close(&mut st, None);
+        self.conn.close_local(&mut st, None);
     }
 
     /// Close the connection with an application error.
     pub fn close_with_error(&self, error_code: u64, reason: &str) {
         let mut st = self.conn.lock();
-        self.conn.close(
-            &mut st,
-            Some(QuicError::ClosedByPeer {
-                error_code,
-                reason: reason.to_string(),
-            }),
-        );
+        self.conn.close_local(&mut st, Some((error_code, reason)));
     }
 }

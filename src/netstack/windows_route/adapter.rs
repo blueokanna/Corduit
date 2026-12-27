@@ -126,6 +126,9 @@ impl AdapterSettings {
     }
 
     pub(super) fn apply(&mut self, mtu: Option<u16>, servers: &[Ipv4Addr]) -> Result<(), String> {
+        self.interfaces
+            .try_reserve(2)
+            .map_err(|error| error.to_string())?;
         for family in [AF_INET, AF_INET6] {
             if family == AF_INET6 && mtu.is_some_and(|n| n < 1280) {
                 continue;

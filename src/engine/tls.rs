@@ -204,11 +204,18 @@ pub(crate) fn connect_advanced_tls_shared(
             compatibility_ccs: !matches!(fingerprint, Fingerprint::Off),
             shutdown_hook,
         };
-        let tls =
-            crate::protocol::tls13::connect(reader, writer, config).map_err(|e| Error::Tls {
-                message: format!("TLS 1.3 handshake failed: {e}"),
-                source: None,
-            })?;
+        let transport = socket.socket();
+        let limit = std::time::Duration::from_secs(15);
+        let timeout = transport.read_timeout()?.unwrap_or(limit).min(limit);
+        let end = std::time::Instant::now() + timeout;
+        let deadline = crate::common::stream::handshake::socket_deadline(&transport, end)?;
+        let handshake = crate::protocol::tls13::connect(reader, writer, config);
+        drop(deadline);
+        crate::common::stream::handshake::left(end)?;
+        let tls = handshake.map_err(|e| Error::Tls {
+            message: format!("TLS 1.3 handshake failed: {e}"),
+            source: Some(Box::new(e)),
+        })?;
         control.set_read_timeout(Some(ADVANCED_RELAY_READ_TIMEOUT))?;
         return Ok(Box::new(tls.with_socket(control)) as crate::common::stream::BoxStream);
     }

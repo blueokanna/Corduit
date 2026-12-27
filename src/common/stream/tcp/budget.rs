@@ -10,6 +10,12 @@ impl Budget {
         Self(AtomicUsize::new(limit))
     }
 
+    /// Advisory only. Admission always goes through `acquire`.
+    #[cfg(windows)]
+    pub(super) fn remaining(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
     pub(super) fn acquire(&'static self) -> Option<Permit> {
         self.0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))

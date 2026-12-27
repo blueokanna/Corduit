@@ -80,7 +80,7 @@ impl Drop for Peer {
     }
 }
 
-fn start() -> (Peer, OutboundConfig) {
+fn start() -> (Peer, ShadowQuicOutbound, OutboundConfig) {
     let executable = std::env::var_os("CORDUIT_SHADOWQUIC").expect("set CORDUIT_SHADOWQUIC");
     let address = UdpSocket::bind("127.0.0.1:0")
         .unwrap()
@@ -107,16 +107,23 @@ fn start() -> (Peer, OutboundConfig) {
         })
         .unwrap();
     let mut peer = Peer(child, path);
+    let cfg = config(address.port());
+    let proxy = ShadowQuicOutbound::new(cfg.clone()).unwrap();
     let end = Instant::now() + Duration::from_secs(5);
-    while UdpSocket::bind(address).is_ok() {
+    loop {
+        // Binding the port as a readiness probe races the server's own bind.
+        let attempt = end.min(Instant::now() + Duration::from_millis(500));
+        let result = proxy.connect_until(attempt);
         assert!(
             peer.0.try_wait().unwrap().is_none(),
-            "ShadowQUIC exited before binding"
+            "ShadowQUIC exited during startup"
         );
-        assert!(Instant::now() < end, "ShadowQUIC took too long to bind");
-        std::thread::sleep(Duration::from_millis(25));
+        match result {
+            Ok(_) => return (peer, proxy, cfg),
+            Err(error) if Instant::now() >= end => panic!("ShadowQUIC startup failed: {error}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
+        }
     }
-    (peer, config(address.port()))
 }
 
 fn tcp_roundtrip(proxy: &ShadowQuicOutbound, timeout: Duration) {
@@ -154,12 +161,11 @@ fn tcp_roundtrip(proxy: &ShadowQuicOutbound, timeout: Duration) {
 #[test]
 #[ignore = "set CORDUIT_SHADOWQUIC to the ShadowQUIC 0.4.16 executable"]
 fn reference_server_tcp_udp_and_authentication() {
-    let (_peer, cfg) = start();
-    let proxy = ShadowQuicOutbound::new(cfg.clone()).unwrap();
     let timeout = Duration::from_secs(5);
     // Create the first recipient before the first DNS lookup or QUIC dial.
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_read_timeout(Some(timeout)).unwrap();
+    let (_peer, proxy, cfg) = start();
     let mut buf = [0; 4];
     let target = TargetAddr::Ip(udp.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();

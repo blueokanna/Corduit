@@ -6,6 +6,7 @@ use courierust::courierust_net::outbound::generation;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 const MAX_SESSIONS: usize = 1024;
 
@@ -41,6 +42,7 @@ pub(super) struct SessionSink {
     owner: std::sync::Weak<UdpReplySink>,
     network: u64,
     lifetime: Option<Weak<()>>,
+    idle_timeout: Duration,
 }
 
 impl SessionSink {
@@ -51,6 +53,7 @@ impl SessionSink {
             // ShadowQUIC creates the recipient before dialing its first session.
             network: crate::common::socket::transport::begin_dial(),
             lifetime: None,
+            idle_timeout: owner.tracker.udp_idle_timeout(),
         }
     }
 
@@ -64,6 +67,10 @@ impl SessionSink {
 
     pub fn active(&self) -> bool {
         self.current() && self.owner.strong_count() != 0
+    }
+
+    pub(super) fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
     }
 
     pub fn upgrade(&self) -> Option<Arc<UdpReplySink>> {
@@ -206,6 +213,7 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         // DNS and socket setup can block. Only publication and admission are
         // serialized, so concurrent first datagrams share a single reader.
         let (session, read) = open(SessionSink {
+            idle_timeout: sink.tracker.udp_idle_timeout(),
             owner: Arc::downgrade(sink),
             network: generation,
             lifetime: Some(lifetime.clone()),

@@ -9,7 +9,7 @@ use native::OwnedAddress;
 pub(super) use native::{alias, luid};
 pub(crate) use network::{Network, interface_index};
 
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net};
 use native::Route;
 use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -39,12 +39,6 @@ pub struct WindowsRouteManager {
     egress: Option<crate::common::socket::EgressGuard>,
     added_routes: Mutex<Vec<Route>>,
     ipv6_address: Option<OwnedAddress>,
-}
-
-fn excluded_half(exclusions: &[IpNet], start: IpAddr) -> bool {
-    exclusions
-        .iter()
-        .any(|net| net.prefix_len() <= 1 && net.contains(&start))
 }
 
 fn ipv4_prefix(destination: &str, mask: &str) -> Result<IpNet, String> {
@@ -176,7 +170,7 @@ impl WindowsRouteManager {
                 .chain(excluded_ips.iter().map(|ip| IpNet::from(IpAddr::V4(*ip))))
                 .collect::<Vec<_>>(),
         );
-        self.install(tun, v6, network.gateway6, &prefixes)
+        self.install(tun, v6, network.gateway6, network.localsend, &prefixes)
             .map_err(|error| match self.disable_global_mode() {
                 Ok(()) => error,
                 Err(rollback) => format!("{error}, rollback failed: {rollback}"),
@@ -188,9 +182,17 @@ impl WindowsRouteManager {
         tun: u64,
         v6: Option<u64>,
         gateway6: Ipv6Addr,
+        localsend: Option<Route>,
         exclusions: &[IpNet],
     ) -> Result<(), String> {
-        for &prefix in exclusions.iter().filter(|prefix| prefix.prefix_len() > 1) {
+        use crate::tun_config::{capture_prefixes, outside_system_bypass};
+        self.preserve_localsend(tun, localsend)?;
+        for prefix in exclusions
+            .iter()
+            .copied()
+            .filter(|prefix| prefix.prefix_len() > 1)
+            .flat_map(outside_system_bypass)
+        {
             match prefix {
                 IpNet::V4(_) => {
                     if let Some((id, gateway)) = self.physical {
@@ -204,25 +206,37 @@ impl WindowsRouteManager {
                 }
             }
         }
-        if self.physical.is_some() {
-            let gateway = native::gateway(tun, self.gateway)?;
-            for addr in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(128, 0, 0, 0)] {
-                if !excluded_half(exclusions, addr.into()) {
-                    self.add(Ipv4Net::new(addr, 1).unwrap().into(), tun, gateway.into())?;
-                }
-            }
-        }
+        let gateway4 = self
+            .physical
+            .map(|_| native::gateway(tun, self.gateway))
+            .transpose()?;
         if v6.is_some() {
             OwnedAddress::install(tun, native::TUN6.into(), 126, &mut self.ipv6_address)?;
-            for addr in [Ipv6Addr::UNSPECIFIED, Ipv6Addr::from(1u128 << 127)] {
-                if !excluded_half(exclusions, addr.into()) {
-                    self.add(
-                        Ipv6Net::new(addr, 1).unwrap().into(),
-                        tun,
-                        Ipv6Addr::UNSPECIFIED.into(),
-                    )?;
+        }
+        for prefix in capture_prefixes(exclusions) {
+            match prefix {
+                IpNet::V4(_) => {
+                    if let Some(gateway) = gateway4 {
+                        self.add(prefix, tun, gateway.into())?;
+                    }
                 }
+                IpNet::V6(_) if v6.is_some() => {
+                    self.add(prefix, tun, Ipv6Addr::UNSPECIFIED.into())?
+                }
+                IpNet::V6(_) => (),
             }
+        }
+        Ok(())
+    }
+
+    fn preserve_localsend(&mut self, tun: u64, route: Option<Route>) -> Result<(), String> {
+        // Windows adds a 224.0.0.0/4 route to Wintun. Its interface metric
+        // also sets DNS preference, so repair only the discovery destination.
+        if let Some(route) = route
+            && let IpAddr::V4(destination) = route.prefix.addr()
+            && native::multicast_uses_adapter(destination, tun).unwrap_or(true)
+        {
+            self.add(route.prefix, route.interface, route.via)?;
         }
         Ok(())
     }
@@ -233,8 +247,10 @@ impl WindowsRouteManager {
             interface,
             via,
         };
+        let journal = self.added_routes.get_mut();
+        journal.try_reserve(1).map_err(|error| error.to_string())?;
         route.install()?;
-        self.added_routes.get_mut().push(route);
+        journal.push(route);
         Ok(())
     }
 

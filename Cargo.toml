@@ -3,7 +3,7 @@ name = "corduit"
 version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
-license-file = "LICENSE"
+license = "PolyForm-Noncommercial-1.0.0"
 authors = ["blueokanna", "HyphenTeam"]
 description = "A synchronous, no_std-ready unified network proxy engine core by rust"
 repository = "https://github.com/blueokanna/Corduit"
@@ -123,7 +123,7 @@ rustbinary = { version = "0.1.10", default-features = false, features = [
 ], optional = true }
 
 # --- compression -------------------------------------------------------------
-brotli-decompressor = { version = "6.4.1", optional = true }
+brotli-decompressor = { version = "6.4.2", optional = true }
 xxhash-rust = { version = "0.8.21", default-features = false, features = [
     "xxh64",
 ], optional = true }
@@ -151,7 +151,7 @@ ipnet = { version = "2.12.3", optional = true }
 # --- crypto ------------------------------------------------------------------
 getrandom = { version = "0.4.4", features = ["std"], optional = true }
 ring = { version = "0.17.14", optional = true }
-curve25519-dalek = { version = "5.1.0", default-features = false, features = ["zeroize"], optional = true }
+curve25519-dalek = { version = "5.1.1", default-features = false, features = ["zeroize"], optional = true }
 zeroize = { version = "1.9", optional = true }
 
 # --- networking / system (std only) -----------------------------------------
@@ -182,7 +182,7 @@ mach2 = "0.8.1"
 libc = { version = "0.2.192", default-features = false, optional = true }
 
 [target.'cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "ios", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
-fastun = { version = "0.1.0", default-features = false, features = [
+fastun = { version = "0.2.0", default-features = false, features = [
     "std",
 ], optional = true }
 
@@ -205,6 +205,7 @@ windows = { version = "0.101.0", default-features = false, optional = true, feat
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_IO",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

@@ -55,24 +55,27 @@ impl Dns {
     }
 
     pub(super) fn read(&self) -> Result<Vec<Ipv4Addr>, String> {
+        struct OwnedSettings(Settings, Free);
+        impl Drop for OwnedSettings {
+            fn drop(&mut self) {
+                // SAFETY: A successful query transferred ownership of the strings.
+                unsafe { (self.1)(&mut self.0) };
+            }
+        }
         let mut settings = Settings {
             Version: ip::DNS_INTERFACE_SETTINGS_VERSION1,
             ..Default::default()
         };
-        // SAFETY: the successful call owns the returned strings until Free.
-        // Copy the UTF-16 text before releasing even on a conversion error.
-        let servers = unsafe {
-            (self.get)(self.id, &mut settings)
-                .ok()
-                .map_err(|e| format!("Cannot read TUN DNS: {e}"))?;
-            let result = if settings.NameServer.is_null() {
-                Ok(String::new())
-            } else {
-                settings.NameServer.to_string()
-            };
-            (self.free)(&mut settings);
-            result.map_err(|e| e.to_string())?
-        };
+        // SAFETY: settings is a versioned, writable output structure.
+        unsafe { (self.get)(self.id, &mut settings) }
+            .ok()
+            .map_err(|e| format!("Cannot read TUN DNS: {e}"))?;
+        let settings = OwnedSettings(settings, self.free);
+        if settings.0.NameServer.is_null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: the query supplies a terminated UTF-16 string owned by the guard.
+        let servers = unsafe { settings.0.NameServer.to_string() }.map_err(|e| e.to_string())?;
         parse(&servers)
     }
 

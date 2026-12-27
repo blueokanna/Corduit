@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(500);
-const IDLE: Duration = Duration::from_secs(90);
 const ASSOCIATE: &[u8] = &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0];
 
 fn packet(target: &TargetAddr, data: &[u8]) -> Result<Vec<u8>> {
@@ -130,7 +129,7 @@ struct Session {
 
 impl Session {
     fn active(&self) -> bool {
-        self.sink.active() && self.last.lock().elapsed() < IDLE
+        self.sink.active() && self.last.lock().elapsed() < self.sink.idle_timeout()
     }
 
     fn send(&self, mut bytes: &[u8]) -> Result<()> {

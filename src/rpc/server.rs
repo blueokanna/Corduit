@@ -120,7 +120,7 @@ fn default_limits() -> http1::Limits {
 
 /// A bound (not yet serving) RPC server.
 pub struct RpcServer {
-    listener: Option<TcpListener>,
+    listener: TcpListener,
     addr: SocketAddr,
     token: Arc<str>,
     limits: http1::Limits,
@@ -171,7 +171,7 @@ impl RpcServer {
         let addr = listener.local_addr()?;
 
         Ok(Self {
-            listener: Some(listener),
+            listener,
             addr,
             token: Arc::from(token.as_str()),
             limits,
@@ -184,30 +184,25 @@ impl RpcServer {
     }
 
     /// Start serving on a background thread and return a controller handle.
-    pub fn spawn(mut self) -> RpcServerHandle {
-        let listener = self
-            .listener
-            .take()
-            .expect("RPC server listener consumed before spawn");
+    pub fn spawn(self) -> std::io::Result<RpcServerHandle> {
         let handler = RpcHandler {
             token: Arc::clone(&self.token),
         };
         let limits = self.limits;
 
-        let mut server = ConnectionListener::new(listener, self.addr, MAX_CONNECTIONS);
-        server
-            .start("corduit-rpc-conn", move |stream, peer| {
-                if let Err(e) = http1::serve(stream, peer, &handler, &limits) {
-                    tracing::debug!("RPC connection from {peer} ended: {e}");
-                }
-            })
-            .expect("start RPC server accept loop");
+        let mut server = ConnectionListener::new(self.listener, self.addr, MAX_CONNECTIONS);
+        server.start_owned("corduit-rpc-conn", move |accepted| {
+            let peer = accepted.peer;
+            if let Err(e) = http1::serve(accepted, &handler, &limits) {
+                tracing::debug!("RPC connection from {peer} ended: {e}");
+            }
+        })?;
 
-        RpcServerHandle {
+        Ok(RpcServerHandle {
             addr: self.addr,
             token_set: true,
             server: parking_lot::Mutex::new(Some(server)),
-        }
+        })
     }
 }
 
@@ -393,6 +388,9 @@ fn process_request(
         Ok(v) => v.0,
         Err(e) => return encode_response(Err(format!("invalid request JSON: {e}"))),
     };
+    if let Err(error) = super::Args(&parsed).only(&["method", "params"]) {
+        return encode_response(Err(error));
+    }
     let method = match parsed.get("method").and_then(|v| v.as_str()) {
         Some(m) => m,
         None => return encode_response(Err("missing 'method'".to_string())),
@@ -496,7 +494,14 @@ mod tests {
                 nextjson::from_str(&process_payload(input.as_bytes())).unwrap();
             assert_eq!(reply["code"].as_i64(), Some(1), "{input}");
         }
-        let reply = process_payload(br#"{"method":"get_version","params":{"x":1,"\"x\"":2}}"#);
+        let reply = process_request(
+            br#"{"method":"get_version","params":{"x":1,"\"x\"":2}}"#,
+            |_, params| {
+                assert_eq!(params["x"].as_i64(), Some(1));
+                assert_eq!(params["\"x\""].as_i64(), Some(2));
+                Ok(nextjson::Value::Null)
+            },
+        );
         assert_eq!(
             nextjson::from_str::<nextjson::Value>(&reply).unwrap()["code"].as_i64(),
             Some(0)
@@ -508,9 +513,25 @@ mod tests {
         for (depth, expected_code) in [(126, 0), (127, 1)] {
             let data = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
             let request = format!(r#"{{"method":"get_version","params":{{"data":{data}}}}}"#);
-            let response = process_payload(request.as_bytes());
+            let response = process_request(request.as_bytes(), |_, _| Ok(nextjson::Value::Null));
             let reply: nextjson::Value = nextjson::from_str(&response).unwrap();
             assert_eq!(reply["code"].as_i64(), Some(expected_code), "{response}");
+        }
+    }
+
+    #[test]
+    fn json_rpc_rejects_unknown_fields_and_arguments() {
+        for input in [
+            br#"{"method":"get_version","extra":true}"#.as_slice(),
+            br#"{"method":"get_version","params":{"extra":true}}"#,
+        ] {
+            let reply = process_payload(input);
+            let decoded: nextjson::Value = nextjson::from_str(&reply).unwrap();
+            assert_eq!(decoded["code"].as_i64(), Some(1), "{reply}");
+            assert_eq!(
+                decoded["error"].as_str(),
+                Some("unknown argument \"extra\"")
+            );
         }
     }
 
@@ -520,7 +541,7 @@ mod tests {
             "test-token-123".to_string(),
         )
         .expect("bind");
-        server.spawn()
+        server.spawn().expect("spawn test RPC server")
     }
 
     /// Raw HTTP/1.1 client (test-only, plain `std` sockets). Sends a single
@@ -917,6 +938,7 @@ mod tests {
         )
         .expect("bind")
         .spawn()
+        .expect("spawn test RPC server")
     }
 
     /// The slowloris regression: a head dripped one byte at a time stays

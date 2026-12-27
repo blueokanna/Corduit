@@ -26,6 +26,9 @@ use std::time::Duration;
 
 #[path = "linux_tun/ebpf.rs"]
 mod ebpf;
+#[cfg(target_os = "linux")]
+#[path = "linux_tun/localsend.rs"]
+mod localsend;
 #[path = "linux_tun/tproxy.rs"]
 #[cfg(target_os = "linux")]
 mod tproxy;
@@ -192,6 +195,10 @@ fn desktop_route_options() {
     ip("route add 198.51.100.0/24 dev testwan metric 73");
     let existing = ip("route show exact 198.51.100.0/24");
     let defaults = [ip("route show default"), ip("-6 route show default")];
+    let device_routes = [
+        ip("route show dev testtun"),
+        ip("-6 route show dev testtun"),
+    ];
     let check_clean = || {
         assert_eq!(ip("route show exact 198.51.100.0/24"), existing);
         assert_eq!(
@@ -200,8 +207,13 @@ fn desktop_route_options() {
         );
         assert!(ip("route show exact 192.168.0.0/16").is_empty());
         assert!(ip("-6 route show exact fd00::/8").is_empty());
-        assert!(!ip("route show").contains("/1 dev testtun"));
-        assert!(!ip("-6 route show").contains("/1 dev testtun"));
+        assert_eq!(
+            [
+                ip("route show dev testtun"),
+                ip("-6 route show dev testtun")
+            ],
+            device_routes
+        );
     };
     let mut manager = RouteManager::new();
     manager.set_tun_interface_name(device.config().name.clone());
@@ -232,16 +244,16 @@ fn desktop_route_options() {
     ]
     .map(|net| net.parse().unwrap())
     .into();
-    ip("-6 route add 8000::/1 dev testwan6 metric 1");
+    ip("-6 route add 8000::/2 dev testwan6 metric 1");
     assert!(manager.setup_desktop_routes(&options).is_err());
-    assert!(ip("-6 route show exact 8000::/1").contains("dev testwan6"));
+    assert!(ip("-6 route show exact 8000::/2").contains("dev testwan6"));
     check_clean();
     check_route("203.0.113.100".parse().unwrap(), "testwan", false);
-    ip("-6 route del 8000::/1 dev testwan6 metric 1");
+    ip("-6 route del 8000::/2 dev testwan6 metric 1");
 
     manager.setup_desktop_routes(&options).unwrap();
-    assert!(ip("route show exact 192.168.0.0/16").contains("via 192.0.2.1 dev testwan "));
-    assert!(ip("-6 route show exact fd00::/8").contains("via 2001:db8:1::1 dev testwan6 "));
+    assert!(ip("route show exact 192.168.0.0/16").is_empty());
+    assert!(ip("-6 route show exact fd00::/8").is_empty());
     assert_eq!(ip("route show exact 198.51.100.0/24"), existing);
     for (address, expected) in [
         ("192.168.1.17", "testwan"),
@@ -249,7 +261,7 @@ fn desktop_route_options() {
         ("192.169.1.17", "testtun"),
         ("fd00::17", "testwan6"),
         ("fdff:abcd::99", "testwan6"),
-        ("fcff:abcd::99", "testtun"),
+        ("fcff:abcd::99", "testwan6"),
     ] {
         check_route(address.parse().unwrap(), expected, true);
     }
@@ -287,8 +299,9 @@ fn require_empty_namespace() {
 fn global_capture_and_teardown() {
     require_empty_namespace();
     ip("link set lo up");
-    ip("link add testwan type dummy");
+    ip("link add testwan type veth peer name testpeer");
     ip("link set testwan up");
+    ip("link set testpeer up");
     ip("addr add 192.0.2.2/24 dev testwan");
     ip("link add testwan6 type dummy");
     ip("link set testwan6 up");
@@ -301,6 +314,16 @@ fn global_capture_and_teardown() {
     ip("-6 route del default via 2001:db8:1::1 dev testwan6");
     ip("route add default dev testwan");
     ip("-6 route add default dev testwan6");
+    ip("addr add 192.168.23.1/24 dev testwan");
+    ip("link add testmesh type dummy");
+    ip("link set testmesh up");
+    ip("addr add 100.64.0.1/32 dev testmesh");
+    ip("-6 addr add fd7a:115c:a1e0::1/128 dev testmesh nodad");
+    ip("route add 100.64.0.0/10 dev testmesh table 52");
+    ip("-6 route add fd7a:115c:a1e0::/48 dev testmesh table 52");
+    ip("rule add priority 5270 lookup 52");
+    ip("-6 rule add priority 5270 lookup 52");
+    let tailnet_routes = [ip("-4 route show table 52"), ip("-6 route show table 52")];
     let targets = [
         "203.0.113.9".parse().unwrap(),
         "2001:db8:2::9".parse().unwrap(),
@@ -311,6 +334,10 @@ fn global_capture_and_teardown() {
         assert!(!ip("-o link show").contains("corduit0"));
         assert!(ip("route show exact 192.168.0.0/16").is_empty());
         assert!(ip("-6 route show exact fd00::/8").is_empty());
+        assert_eq!(
+            [ip("-4 route show table 52"), ip("-6 route show table 52")],
+            tailnet_routes
+        );
     };
     check_restored();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -330,14 +357,14 @@ fn global_capture_and_teardown() {
                  {{"type":"match","outbound":"DIRECT"}}]
     }}"#)).unwrap();
     api::set_proxy_mode(3).unwrap();
-    // A better metric can win even after all four route additions succeeded.
-    ip("-6 route add 8000::/1 dev testwan6 metric 1");
+    // An existing route can win a capture prefix even after its addition succeeds.
+    ip("-6 route add 8000::/2 dev testwan6 metric 1");
     let failed = api::enable_tun_mode_with_mode("global".into()).unwrap();
     assert!(!failed.enabled && failed.error.is_some(), "{failed:?}");
     assert_eq!(api::get_proxy_mode().unwrap(), 3);
-    assert!(ip("-6 route show exact 8000::/1").contains("dev testwan6"));
+    assert!(ip("-6 route show exact 8000::/2").contains("dev testwan6"));
     check_restored();
-    ip("-6 route del 8000::/1 dev testwan6 metric 1");
+    ip("-6 route del 8000::/2 dev testwan6 metric 1");
     let status = api::enable_tun_mode_with_mode("global".into()).unwrap();
     assert!(status.enabled && status.error.is_none(), "{status:?}");
     assert_eq!(status.mtu, Some(1400));
@@ -345,6 +372,17 @@ fn global_capture_and_teardown() {
     check_route("192.0.2.3".parse().unwrap(), "testwan", true);
     check_route("192.168.3.2".parse().unwrap(), "testwan", true);
     check_route("fdff:abcd::99".parse().unwrap(), "testwan6", true);
+    for (address, device) in [
+        ("192.168.23.2", "testwan"),
+        ("224.0.0.167", "testwan"),
+        ("100.100.100.100", "testmesh"),
+        ("fd7a:115c:a1e0::2", "testmesh"),
+    ] {
+        let route = ip(&format!("route get {address}"));
+        assert!(route.contains(&format!(" dev {device} ")), "{route}");
+    }
+    let _lan_namespace = localsend::round_trip();
+    check_route("198.18.0.9".parse().unwrap(), "corduit0", true);
     for (peer, expected) in [
         ("[::ffff:203.0.113.9]:443", Some(b"testwan".as_slice())),
         ("[::ffff:127.0.0.1]:443", None),

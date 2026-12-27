@@ -35,6 +35,14 @@ use std::time::Duration;
 /// A closure run once when the token is cancelled.
 type Hook = Box<dyn FnOnce() + Send + 'static>;
 
+// Once the token is cancelled no other thread will retry the remaining hooks.
+fn run_hook(hook: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)) {
+        super::drop_panic_payload(payload);
+        tracing::error!("cancellation hook panicked");
+    }
+}
+
 struct Inner {
     cancelled: AtomicBool,
     wake: Mutex<()>,
@@ -98,6 +106,7 @@ impl CancellationToken {
     /// non-blocking — they exist to *release* a blocked worker, not to wait
     /// for it — so they run outside the internal locks and a hook that calls
     /// back into the token cannot deadlock.
+    /// An unwinding hook is isolated so all remaining hooks can run.
     ///
     /// [`on_cancel`]: Self::on_cancel
     pub fn cancel(&self) {
@@ -113,7 +122,7 @@ impl CancellationToken {
             std::mem::take(&mut *guard)
         };
         for (_, hook) in hooks {
-            hook();
+            run_hook(hook);
         }
     }
 
@@ -149,7 +158,7 @@ impl CancellationToken {
 
     fn register(&self, hook: impl FnOnce() + Send + 'static) -> Option<u64> {
         if self.is_cancelled() {
-            hook();
+            run_hook(hook);
             return None;
         }
         {
@@ -160,7 +169,7 @@ impl CancellationToken {
                 return Some(id);
             }
         }
-        hook();
+        run_hook(hook);
         None
     }
 

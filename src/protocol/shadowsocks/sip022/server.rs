@@ -89,6 +89,11 @@ impl Keys {
         stream.handshake_end.set(Some(end));
         stream.response_salt = Some(response);
         if start < size {
+            // The variable header has already been authenticated. Its early
+            // bytes share the normal payload drain path, with no ciphertext
+            // left over for the next record.
+            stream.next_stage(SsReadStage::Payload, wire.len());
+            stream.filled = wire.len();
             stream.wire = wire;
             stream.ready = start..size;
         } else {

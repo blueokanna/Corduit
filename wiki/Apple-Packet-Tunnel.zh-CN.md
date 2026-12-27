@@ -26,6 +26,7 @@ MACOSX_DEPLOYMENT_TARGET=12.0 cargo rustc --locked --release --lib --target aarc
 宿主通过 `NETunnelProviderManager.loadAllFromPreferences()` 选择与扩展 ID 匹配的目的地址路由配置，首次使用时创建 `NETunnelProviderManager()`。保持 `perApp` 为空。调用 `settings.makeProtocol(providerBundleIdentifier:profileReference:)` 设置 `protocolConfiguration`，启用后依次保存、重新加载和启动。首次保存需要用户同意。监听 `NEVPNStatusDidChange`，停止后等待 `.disconnected` 再更新配置。
 
 - `remoteAddress` 必须是数字 IP，自动排除在隧道外。其余需要直连的上游和引导地址写入 `excludedRoutes`，支持单个地址或网络对齐的 CIDR。禁止排除默认路由、覆盖隧道 DNS 的地址段和 IPv4 映射 IPv6 字面量。
+- 随附的宿主保留回环、私网、链路本地、组播和 Tailscale 地址段的系统路由。LocalSend 使用系统局域网路径。隧道 DNS 地址应位于排除段之外。[路由规则](Configuration.md#localsend-与-tailscale)
 - 默认接口地址为 `198.18.0.1/32` 和 `fd00:198:18::1/128`，两族均安装默认路由。DNS 覆盖全部域名，服务器必须可达。默认 MTU 为 1400，最低 1280。模式 `0/1/2/3` 分别对应配置、全局、直连和规则。
 - `corduit_packet_flow_start_proxy` 在内存中关闭配置内的桌面 TUN 开关，保留 DNS 策略。路由和 MTU 由扩展设置。同一进程不要同时启动其他 TUN 或路由管理器。
 

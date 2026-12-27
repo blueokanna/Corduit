@@ -62,6 +62,8 @@ pub(crate) struct TransportParameters {
     pub max_udp_payload_size: u64,
     pub ack_delay_exponent: u64,
     pub max_ack_delay: u64,
+    pub max_idle_timeout_ms: u64,
+    pub stateless_reset_token: Option<[u8; 16]>,
     pub initial_source_connection_id: Vec<u8>,
     pub original_destination_connection_id: Option<Vec<u8>>,
     pub retry_source_connection_id: Option<Vec<u8>>,
@@ -92,6 +94,8 @@ impl TransportParameters {
             max_udp_payload_size: 0,
             ack_delay_exponent: 0,
             max_ack_delay: 0,
+            max_idle_timeout_ms: 0,
+            stateless_reset_token: None,
             initial_source_connection_id: Vec::new(),
             original_destination_connection_id: None,
             retry_source_connection_id: None,
@@ -119,6 +123,9 @@ const TP_MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
 /// the 2-byte extension type/length).
 pub(crate) fn encode_client_tp(tp: &TransportParameters, scid: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
+    if tp.max_idle_timeout_ms != 0 {
+        push_tp(&mut out, 0x01, &varint(tp.max_idle_timeout_ms));
+    }
     push_tp(&mut out, TP_INITIAL_MAX_DATA, &varint(tp.initial_max_data));
     push_tp(
         &mut out,
@@ -250,6 +257,12 @@ pub(crate) fn parse_tp(data: &[u8]) -> Result<TransportParameters> {
         pos += len;
         match id {
             0x00 => tp.original_destination_connection_id = Some(value.to_vec()),
+            0x01 => tp.max_idle_timeout_ms = parse_tp_u64(value)?,
+            0x02 => {
+                tp.stateless_reset_token = Some(value.try_into().map_err(|_| {
+                    QuicError::Protocol("invalid stateless reset token length".into())
+                })?);
+            }
             0x10 => tp.retry_source_connection_id = Some(value.to_vec()),
             TP_MAX_DATAGRAM_FRAME_SIZE => tp.max_datagram_frame_size = parse_tp_u64(value)?,
             TP_INITIAL_MAX_DATA => tp.initial_max_data = parse_tp_u64(value)?,
@@ -280,6 +293,7 @@ pub(crate) fn parse_tp(data: &[u8]) -> Result<TransportParameters> {
     }
     if !seen.contains(&TP_INITIAL_SOURCE_CONNECTION_ID)
         || tp.initial_source_connection_id.len() > 20
+        || (tp.initial_source_connection_id.is_empty() && tp.stateless_reset_token.is_some())
         || tp.max_udp_payload_size < 1200
         || tp.ack_delay_exponent > 20
         || tp.max_ack_delay >= 16384
@@ -804,8 +818,10 @@ impl Tls13Client {
             .ok_or_else(|| QuicError::Protocol("truncated Certificate".into()))?
             as usize;
         pos += 1;
-        if body.len() < pos + ctx_len {
-            return Err(QuicError::Protocol("truncated Certificate".into()));
+        if ctx_len != 0 {
+            return Err(QuicError::Protocol(
+                "server certificate context must be empty".into(),
+            ));
         }
         pos += ctx_len;
         // certificate_list
@@ -815,8 +831,10 @@ impl Tls13Client {
         let list_len =
             ((body[pos] as usize) << 16) | ((body[pos + 1] as usize) << 8) | body[pos + 2] as usize;
         pos += 3;
-        if body.len() - pos < list_len {
-            return Err(QuicError::Protocol("truncated Certificate".into()));
+        if body.len() - pos != list_len {
+            return Err(QuicError::Protocol(
+                "invalid Certificate list length".into(),
+            ));
         }
         let list_end = pos + list_len;
         let mut chain: Vec<Vec<u8>> = Vec::new();
@@ -828,7 +846,7 @@ impl Tls13Client {
                 | ((body[pos + 1] as usize) << 8)
                 | body[pos + 2] as usize;
             pos += 3;
-            if list_end - pos < cert_len {
+            if cert_len == 0 || list_end - pos < cert_len || chain.len() >= 16 {
                 return Err(QuicError::Protocol("truncated certificate data".into()));
             }
             chain.push(body[pos..pos + cert_len].to_vec());
@@ -861,14 +879,14 @@ impl Tls13Client {
             return Err(QuicError::Tls("missing authenticated ServerHello".into()));
         }
         if self.hello_auth.is_none() && !self.skip_cert_verify {
-            x509::validate_chain(&self.roots, &chain, self.now)
-                .map_err(|e| QuicError::Certificate(e.to_string()))?;
-            if !x509::hostname_matches(&self.server_name, &leaf.dns_names, &leaf.ip_names) {
-                return Err(QuicError::Certificate(format!(
-                    "server name '{}' does not match the certificate",
-                    self.server_name
-                )));
-            }
+            crate::protocol::tls13::server_cert::verify(
+                &self.roots,
+                &self.server_name,
+                self.now,
+                &leaf,
+                &chain,
+            )
+            .map_err(|e| QuicError::Certificate(e.to_string()))?;
         }
 
         self.leaf = Some(leaf);
@@ -899,8 +917,6 @@ impl Tls13Client {
         // RFC 8446 §4.4.3 context string.
         let content = cert_verify_content(&self.transcript_hash(), false);
 
-        // Signers must have the digitalSignature key usage (checked in
-        // validate_chain for non-skip mode; here we verify the signature).
         let ok = verify_signature(&leaf.spki, scheme, &content, signature);
         if !ok {
             return Err(QuicError::Certificate(
@@ -1037,4 +1053,37 @@ fn rand32(rng: &mut rng::ChaChaRng) -> [u8; 32] {
     let mut out = [0u8; 32];
     rng.fill(&mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::quic::ClientConfig;
+
+    #[test]
+    fn quic_rejects_a_trusted_client_auth_only_certificate() {
+        let mut roots = RootStore::new();
+        roots.add_der(include_bytes!("../tls13/testdata/client_auth_ca.der").to_vec());
+        let mut config = ClientConfig::new("127.0.0.1:443".parse().unwrap(), "localhost".into());
+        config.alpn = vec!["h3".into()];
+        let now = crate::protocol::tls13::server_cert::CLIENT_AUTH_FIXTURE_TIME;
+        let mut client = Tls13Client::new(
+            &config,
+            roots,
+            now,
+            &TransportParameters::default(),
+            &[0; 8],
+            None,
+        )
+        .unwrap();
+        let cert = include_bytes!("../tls13/testdata/client_auth_cert.der");
+        let mut body = vec![0];
+        body.extend_from_slice(&((cert.len() + 5) as u32).to_be_bytes()[1..]);
+        body.extend_from_slice(&(cert.len() as u32).to_be_bytes()[1..]);
+        body.extend_from_slice(cert);
+        body.extend_from_slice(&[0, 0]);
+        assert!(
+            matches!(client.on_certificate(&body), Err(QuicError::Certificate(message)) if message.contains("extended key usage"))
+        );
+    }
 }

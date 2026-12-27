@@ -90,7 +90,7 @@ fn load(code: &[Insn]) -> io::Result<OwnedFd> {
     attr[0..4].copy_from_slice(&BPF_PROG_TYPE_CGROUP_SOCK.to_ne_bytes());
     attr[4..8].copy_from_slice(&(code.len() as u32).to_ne_bytes());
     attr[8..16].copy_from_slice(&(code.as_ptr() as u64).to_ne_bytes());
-    attr[16..24].copy_from_slice(&(c"PolyForm-Strict-1.0.0".as_ptr() as u64).to_ne_bytes());
+    attr[16..24].copy_from_slice(&(c"PolyForm-Noncommercial-1.0.0".as_ptr() as u64).to_ne_bytes());
     attr[68..72].copy_from_slice(&BPF_CGROUP_INET_SOCK_CREATE.to_ne_bytes());
     let fd = unsafe { libc::syscall(libc::SYS_bpf, BPF_PROG_LOAD, attr.as_ptr(), attr.len()) };
     owned(fd)

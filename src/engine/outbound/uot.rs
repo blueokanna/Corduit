@@ -1,7 +1,7 @@
 //! sing-box UDP over TCP and the stream association shared with native Trojan UDP.
 //! <https://sing-box.sagernet.org/en/docs/configuration/shared/udp-over-tcp/>
 
-use super::stream_udp::{BUDGET, DatagramStream, IDLE, Reply, Sessions, remaining};
+use super::stream_udp::{BUDGET, DatagramStream, Reply, Sessions, remaining};
 use super::udp_sessions::{matches_source, validate};
 use super::{TargetAddr, UdpReplySink};
 use crate::common::stream::handshake::Handshake;
@@ -247,9 +247,7 @@ impl DatagramStream for Tunnel {
     // Poll only once under the codec lock. A partial frame has an absolute
     // deadline independent of other sends and the association idle timeout.
     fn receive(&mut self, target: &TargetAddr, end: Instant) -> Result<Option<Reply>> {
-        let end = end
-            .min(self.active + IDLE)
-            .min(self.frame_end.unwrap_or(end));
+        let end = end.min(self.frame_end.unwrap_or(end));
         let left = remaining(end)?;
         let mut packet = self.wire.decode(&mut self.incoming, target)?;
         if packet.is_none() {

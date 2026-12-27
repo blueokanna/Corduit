@@ -25,6 +25,10 @@ const FIXED: usize = 1 + 8 + 2;
 const SESSION_KEY: &[u8] = b"shadowsocks 2022 session subkey";
 const IDENTITY_KEY: &[u8] = b"shadowsocks 2022 identity subkey";
 
+pub(super) fn response_prefix_len(spec: CipherSpec) -> usize {
+    spec.salt_len * 2 + FIXED + TAG
+}
+
 fn now() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -172,7 +176,9 @@ impl Keys {
         random(&mut salt[..spec.salt_len])?;
         let (enc, hello) = self.request(address, &salt[..spec.salt_len])?;
         let send = |io: &mut dyn Write| -> Result<()> {
-            if io.write(&hello)? != hello.len() {
+            if crate::common::stream::checked_io_count(io.write(&hello), hello.len())?
+                != hello.len()
+            {
                 return Err(std::io::Error::new(
                     ErrorKind::WriteZero,
                     "Short SIP022 request write",
@@ -196,7 +202,7 @@ impl Keys {
             salt,
         }));
         stream.chunk_limit = u16::MAX as usize;
-        stream.wire.resize(spec.salt_len * 2 + FIXED + TAG, 0);
+        stream.next_stage(super::SsReadStage::Salt, response_prefix_len(spec));
         stream.handshake_end.set(end);
         Ok(stream)
     }
@@ -210,7 +216,7 @@ pub(super) struct Response {
 impl Response {
     pub(super) fn open(&self, wire: &mut [u8]) -> Result<(AeadCipher, usize)> {
         let len = self.keys.spec.salt_len;
-        if wire.len() != len * 2 + FIXED + TAG {
+        if wire.len() != response_prefix_len(self.keys.spec) {
             return Err(Error::protocol("Invalid SIP022 response header length"));
         }
         let (salt, body) = wire.split_at_mut(len);

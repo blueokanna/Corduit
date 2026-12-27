@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(super) const BUDGET: Duration = Duration::from_secs(30);
-pub(super) const IDLE: Duration = Duration::from_secs(90);
 
 /// Length-only transports do not carry an address. For other transports the
 /// decoder verifies the source against the association before returning it.
@@ -142,7 +141,7 @@ impl<T: DatagramStream> Association<T> {
         let State::Open(tunnel) = &mut *state else {
             return Err(Error::network("UDP stream closed"));
         };
-        if !self.sink.active() || tunnel.last_activity().elapsed() >= IDLE {
+        if !self.sink.active() || tunnel.last_activity().elapsed() >= self.sink.idle_timeout() {
             *state = State::Closed;
             return Err(Error::network("UDP association expired"));
         }
@@ -164,7 +163,10 @@ impl<T: DatagramStream> Association<T> {
             let State::Open(tunnel) = &mut *state else {
                 return;
             };
-            let reply = match tunnel.receive(&self.target, tunnel.last_activity() + IDLE) {
+            let reply = match tunnel.receive(
+                &self.target,
+                tunnel.last_activity() + self.sink.idle_timeout(),
+            ) {
                 Ok(reply) => reply,
                 Err(e) => {
                     tracing::debug!("UDP stream to {} ended: {e}", self.target);

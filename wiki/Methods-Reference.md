@@ -159,7 +159,7 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 
 | method | params | 返回 data | 说明 |
 |---|---|---|---|
-| `start_external_controller` | `external_controller: string, secret?: string` | `null` | 按 `host:port` 起外部控制器；**非回环地址必须给非空 `secret`**，否则拒绝绑定（profile 的 `general.external_controller` 会在启动时自动走这条路） |
+| `start_external_controller` | `external_controller: string, secret: string` | `null` | 在配置地址启动外部控制器，所有地址均须提供非空密钥 |
 | `stop_external_controller` | — | `null` | 停外部控制器（幂等） |
 | `get_external_controller_status` | — | `ExternalControllerStatus` | `{running,addr,secret_required}` |
 

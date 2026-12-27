@@ -36,7 +36,9 @@ NextJson 原生解码 JSON、TOML 和 YAML。JSON 与 YAML 均按转义还原后
     "mode": "rule",
     "log_level": "info",
     "ipv6": false,
-    "tcp_concurrent": true
+    "tcp_concurrent": true,
+    "tcp_idle_timeout_secs": 120,
+    "udp_idle_timeout_secs": 90
   },
   "dns": {
     "enable": true,
@@ -89,9 +91,13 @@ NextJson 原生解码 JSON、TOML 和 YAML。JSON 与 YAML 均按转义还原后
 | `log_level` | string | `info` | `silent`、`error`、`warning`（或 `warn`）、`info`、`debug`。运行中可通过 `set_log_level` 调整。以 `silent` 启动时不安装日志订阅器，动态调整会返回错误 |
 | `ipv6` | bool | `false` | 启用 IPv6 |
 | `tcp_concurrent` | bool | `false` | 并发拨号。沿用首选地址族，交错尝试 IPv4 和 IPv6，每次拨号最多 4 个工作线程。后续地址和 DNS 解析共用本次连接时限 |
+| `tcp_idle_timeout_secs` | u32 | `90` | TCP 双向中继连续无有效载荷写入时的超时，范围 1–86400 秒 |
+| `udp_idle_timeout_secs` | u32 | `90` | 原生 UDP 入站、UDP-over-TCP 及使用通用预算的出站会话的空闲时限，范围 1–86400 秒 |
 | `external_controller` | string? | — | 外部控制器地址 |
 | `external_ui` | string? | — | 当前构建不提供静态面板文件，严格导入拒绝此设置 |
-| `secret` | string? | — | 控制器密钥 |
+| `secret` | string? | — | 设置 `external_controller` 时必填，包括回环地址 |
+
+Clash 风格配置在顶层使用 `tcp-idle-timeout-secs` 和 `udp-idle-timeout-secs`。新建中继和会话在建立时取得空闲时限。SOCKS5 UDP 控制连接有自己的 300 秒空闲时限，QUIC 传输按双方通告协商。[控制面鉴权](RPC-API.md#外部控制器)
 
 ## sniffer
 
@@ -133,13 +139,21 @@ Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.
 | `strict-route` | `false` | 启动时要求 IPv4 和 IPv6 均有可用物理默认出口。该检查不提供断网时的系统级流量阻断 |
 | `auto-detect-interface` | `true` | 自动选取物理出口。关闭后必须指定 `interface` |
 | `interface` | 未指定 | 限定物理出口，不能与 `device` 相同 |
-| `route-exclude-address` | `[]` | 最多 1024 个网络地址对齐的 IPv4 或 IPv6 CIDR。注册排除路由后再接管其他流量 |
+| `route-exclude-address` | `[]` | 最多 1024 个网络地址对齐的 IPv4 或 IPv6 CIDR。内置排除段保留系统路由，其他排除项按物理出口处理 |
 | `dns-mode` | `auto` | 决定本地 DNS 应答策略，与独立监听器开关无关 |
 | `dns-hijack` | `[]` | 最多 256 个目标。`any:53` 同时匹配 TCP 与 UDP，也可指定 `udp://192.0.2.53:53` 或 `tcp://[2001:db8::53]:5353` |
 
 `auto` 默认拦截 UDP 53 的 IN 类 A 和 AAAA，其他查询走普通 UDP 出站。`disabled` 关闭拦截。`native` 和 `hijack` 默认拦截 TCP 与 UDP 53。显式选择器替换默认匹配范围。`native` 始终返回真实地址，有引擎解析器时将其他 IN 查询交给 RecurseX，沿用分域策略和 DNSSEC 校验。`hijack` 遵循 `dns.enhanced-mode`。显式拦截且无法处理的类型返回 `NOTIMP`，不会转发给原始目标。TUN 合成地址应答清除 AD 位。
 
 拦截器每次接收一条问题，查询长度上限为 4096 字节。TCP 支持分段及流水线，最多 16 条连接，空闲超时为 15 秒。修改已生效的设备、路由、拦截策略或入站凭据前需停用 TUN。Android、HarmonyOS 和 [Apple Packet Tunnel](Apple-Packet-Tunnel.md) 由宿主安装系统路由，桌面设备名、排除路由和出口接口应从共享配置中移除。
+
+### LocalSend 与 Tailscale
+
+Windows、macOS 和 Linux 自动接管保留现有局域网与 Tailscale 路由。默认排除 `0.0.0.0/8`、`10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.168.0.0/16`、`224.0.0.0/3`、`fc00::/7`、`fe80::/10` 和 `ff00::/8`。IPv6 回环仍由系统处理。Linux UID 标记接管也将这些目标交回系统路由。
+
+LocalSend 默认通过 `224.0.0.167:53317/UDP` 发现设备，并在局域网地址间用 TCP 53317 传输。若 Windows 将发现组播选到 Wintun，Corduit 为该组播地址恢复原接口的路由，并在停机时清理。宿主 Tailscale 保留 `100.64.0.0/10` 和 `fd7a:115c:a1e0::/48` 的路由，后者与 Corduit 的 TUN 地址分开。Corduit 内置的 `tailscale` 节点可用于显式代理规则。[LocalSend 协议](https://github.com/localsend/protocol) · [组网出站](#ikev2anyconnectglobalprotectsstptailscale-与-easytier)
+
+`auto-route: false` 及 Android、HarmonyOS 的宿主 VPN 由调用方配置路由。宿主可使用系统排除路由，或将捕获范围拆成避开上述网段的前缀。随附的 Apple 宿主配置已添加这些例外。开启自动接管或 Linux UID 标记时，Fake-IP 地址池需避开排除路由，默认池为 `198.18.0.0/16`。
 
 ## dns（DNS）
 
@@ -527,7 +541,7 @@ VMess 与 VLESS 出站的 `packet-encoding` 支持 `plain`、`packetaddr` 和 `x
 
 普通 VLESS UDP 在初始请求写入目标地址，后续每帧使用两字节大端长度。Vision 不能与 WebSocket、gRPC 或 XHTTP 叠加。`xtls-rprx-vision` 拒绝 UDP 443，`xtls-rprx-vision-udp443` 允许该端口。XHTTP 不支持 XMUX、独立下载配置或 HTTP/1.1、HTTP/3。
 
-VMess 的 `udp_submit` 按回包接收端、目标和网络代次复用连接。每个出站最多保留 1,024 个关联，空闲 90 秒后回收，未收完整的帧最多保留 30 秒。普通 UDP 和 PacketAddr 每包占一个分块。空分块表示流结束，因此只有普通 UDP 拒绝空载荷。XUDP 可跨分块传输，同一分块也可承载多帧。读写失败或计数器耗尽时关闭流。阻塞接口对相同目标串行执行，每次独立建流，仅读取第一份回复。需要保持端口映射或接收多次回复时，应复用同一个 `UdpReplySink`。
+VMess 的 `udp_submit` 按回包接收端、目标和网络代次复用连接。每个出站最多保留 1,024 个关联，空闲时限取 `general.udp_idle_timeout_secs`，未收完整的帧最多保留 30 秒。普通 UDP 和 PacketAddr 每包占一个分块。空分块表示流结束，因此只有普通 UDP 拒绝空载荷。XUDP 可跨分块传输，同一分块也可承载多帧。读写失败或计数器耗尽时关闭流。阻塞接口对相同目标串行执行，每次独立建流，仅读取第一份回复。需要保持端口映射或接收多次回复时，应复用同一个 `UdpReplySink`。
 
 ### 策略组
 

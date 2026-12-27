@@ -25,6 +25,10 @@ impl SharedTcpStream {
         Self(Arc::new(stream))
     }
 
+    pub(crate) fn from_arc(stream: Arc<TcpStream>) -> Self {
+        Self(stream)
+    }
+
     /// Keep TLS I/O on the socket watched by the handshake cancellation hook.
     pub(crate) fn socket(&self) -> Arc<TcpStream> {
         Arc::clone(&self.0)
@@ -74,6 +78,10 @@ impl Write for SharedTcpStream {
 }
 
 impl SyncStream for SharedTcpStream {
+    fn relay_socket(&self) -> Option<&TcpStream> {
+        Some(&self.0)
+    }
+
     #[cfg(any(unix, windows))]
     fn poll_source(&self) -> Option<crate::common::stream::PollSource> {
         Some(crate::common::stream::PollSource(self.0.clone()))

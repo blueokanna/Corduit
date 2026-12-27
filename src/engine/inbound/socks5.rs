@@ -100,18 +100,16 @@ enum Socks5Addr {
 /// The configured listener tag and bound port remain available to routing
 /// rules for both SOCKS datagram transports and ordinary CONNECT requests.
 pub(crate) fn serve_connection(
-    mut client: Accepted,
+    client: Accepted,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
     access: Arc<ProxyAccess>,
     tag: &str,
     listen_port: u16,
 ) -> Result<()> {
-    let stream = &mut client.stream;
-    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+    let mut handshake = client.slot.handshake(&client.stream, HANDSHAKE_TIMEOUT)?;
 
-    let user = match perform_handshake(stream, &access.auth)? {
+    let user = match perform_handshake(&mut handshake, &access.auth)? {
         Greeting::Accepted { user } => user,
         Greeting::Rejected => {
             return Err(Error::protocol_with_info(
@@ -120,12 +118,13 @@ pub(crate) fn serve_connection(
             ));
         }
     };
-    let (target_addr, target_port, command) = read_request(stream)?;
+    let (target_addr, target_port, command) = read_request(&mut handshake)?;
 
     if command == SOCKS5_CMD_CONNECT
         && let Some(header) = uot_header(&target_addr, target_port)
     {
-        send_reply(stream, SOCKS5_REPLY_SUCCESS)?;
+        send_reply(&mut handshake, SOCKS5_REPLY_SUCCESS)?;
+        drop(handshake);
         let session = super::session::Session {
             label: "SOCKS5",
             tag: tag.to_owned(),
@@ -146,28 +145,34 @@ pub(crate) fn serve_connection(
     };
 
     match command {
-        SOCKS5_CMD_CONNECT => handle_connect(
-            client,
-            target_addr,
-            target_port,
-            router,
-            outbound_manager,
-            inbound,
-            #[cfg(feature = "tls-mitm")]
-            &access,
-        ),
-        SOCKS5_CMD_UDP_ASSOCIATE => handle_udp_associate(
-            client.stream,
-            client.peer,
-            declared_udp_peer(&target_addr, target_port, client.peer.ip()),
-            router,
-            outbound_manager,
-            tag,
-            listen_port,
-            user,
-        ),
+        SOCKS5_CMD_CONNECT => {
+            drop(handshake);
+            handle_connect(
+                client,
+                target_addr,
+                target_port,
+                router,
+                outbound_manager,
+                inbound,
+                #[cfg(feature = "tls-mitm")]
+                &access,
+            )
+        }
+        SOCKS5_CMD_UDP_ASSOCIATE => {
+            let declared = declared_udp_peer(&target_addr, target_port, client.peer.ip());
+            drop(handshake);
+            handle_udp_associate(
+                client,
+                declared,
+                router,
+                outbound_manager,
+                tag,
+                listen_port,
+                user,
+            )
+        }
         _ => {
-            send_reply(stream, SOCKS5_REPLY_UNSUPPORTED)?;
+            send_reply(&mut handshake, SOCKS5_REPLY_UNSUPPORTED)?;
             Err(Error::protocol_with_info(
                 "Unsupported SOCKS5 command",
                 "SOCKS5",
@@ -185,24 +190,46 @@ enum Greeting {
     Rejected,
 }
 
+/// Fill the fixed part of a field and accept any following bytes that already
+/// fit. Callers cap the slice at the shortest valid message for this stage.
+fn read_prefix(stream: &mut impl Read, bytes: &mut [u8], minimum: usize) -> std::io::Result<usize> {
+    use std::io::ErrorKind;
+
+    let mut filled = 0;
+    while filled < minimum {
+        let suffix = &mut bytes[filled..];
+        match crate::common::stream::checked_io_count(stream.read(suffix), suffix.len()) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
 /// RFC 1928 §3: greeting, method selection, optional RFC 1929 credentials.
 ///
 /// Returns [`Greeting::Rejected`] when the connection is not (or cannot be) a
 /// SOCKS5 session; the caller closes it.
-fn perform_handshake(stream: &mut TcpStream, auth: &InboundAuth) -> Result<Greeting> {
-    let mut header = [0u8; 2];
-    stream
-        .read_exact(&mut header)
+fn perform_handshake(stream: &mut (impl Read + Write), auth: &InboundAuth) -> Result<Greeting> {
+    let mut greeting = [0; 2 + u8::MAX as usize];
+    // The usual greeting offers one method. Never read the first byte of
+    // authentication or of a pipelined request on a valid handshake.
+    let filled = read_prefix(stream, &mut greeting[..3], 2)
         .map_err(|e| Error::network(format!("Failed to read SOCKS5 greeting: {e}")))?;
-    if header[0] != SOCKS5_VERSION {
+    if greeting[0] != SOCKS5_VERSION {
         return Ok(Greeting::Rejected);
     }
-
-    let mut methods = [0; u8::MAX as usize];
-    let methods = &mut methods[..usize::from(header[1])];
+    if greeting[1] == 0 {
+        let _ = stream.write_all(&[SOCKS5_VERSION, 0xFF]);
+        return Ok(Greeting::Rejected);
+    }
+    let end = 2 + usize::from(greeting[1]);
     stream
-        .read_exact(methods)
+        .read_exact(&mut greeting[filled..end])
         .map_err(|e| Error::network(format!("Failed to read SOCKS5 methods: {e}")))?;
+    let methods = &greeting[2..end];
 
     if auth.required() {
         if !methods.contains(&SOCKS5_AUTH_USERPASS) {
@@ -232,66 +259,56 @@ fn perform_handshake(stream: &mut TcpStream, auth: &InboundAuth) -> Result<Greet
 ///
 /// Every field is length-prefixed or fixed-width, so a request is read with a
 /// bounded number of bytes and no allocation the client can steer.
-fn read_request(stream: &mut TcpStream) -> Result<(Socks5Addr, u16, u8)> {
-    let mut head = [0u8; 4];
-    stream
-        .read_exact(&mut head)
+fn read_request(stream: &mut (impl Read + Write)) -> Result<(Socks5Addr, u16, u8)> {
+    // Include the first address byte when available. For a domain it gives
+    // the exact size of the remaining endpoint, including the two-byte port.
+    let mut request = [0; 5 + u8::MAX as usize + 2];
+    let mut filled = read_prefix(stream, &mut request[..5], 4)
         .map_err(|e| Error::network(format!("Failed to read SOCKS5 request: {e}")))?;
-    if head[0] != SOCKS5_VERSION {
+    if request[0] != SOCKS5_VERSION {
         return Err(Error::protocol("Invalid SOCKS5 version in request"));
     }
-    if head[2] != 0x00 {
+    if request[2] != 0x00 {
         return Err(Error::protocol("Non-zero reserved byte in SOCKS5 request"));
     }
-    let command = head[1];
-    let (addr, port) = match head[3] {
-        0x01 => {
-            let mut endpoint = [0; 6];
-            stream
-                .read_exact(&mut endpoint)
-                .map_err(|e| Error::network(format!("Failed to read IPv4 endpoint: {e}")))?;
-            let (addr, port) = endpoint.split_first_chunk::<4>().unwrap();
-            (
-                Socks5Addr::Ipv4(Ipv4Addr::from(*addr)),
-                u16::from_be_bytes(port.try_into().unwrap()),
-            )
-        }
+    let command = request[1];
+    let port_at = match request[3] {
+        0x01 => 4 + 4,
+        0x04 => 4 + 16,
         0x03 => {
-            let mut len = [0u8; 1];
             stream
-                .read_exact(&mut len)
+                .read_exact(&mut request[filled..5])
                 .map_err(|e| Error::network(format!("Failed to read domain length: {e}")))?;
-            let mut domain = vec![0u8; len[0] as usize];
-            stream
-                .read_exact(&mut domain)
-                .map_err(|e| Error::network(format!("Failed to read domain: {e}")))?;
-            let domain = String::from_utf8(domain)
-                .map_err(|_| Error::protocol("Invalid domain encoding"))?;
-            // Outbounds can embed the destination in HTTP request lines and authorities.
-            if domain.is_empty() || crate::common::text::has_line_breaking_byte(&domain) {
-                send_reply(stream, SOCKS5_REPLY_BAD_ADDRESS)?;
-                return Err(Error::protocol(
-                    "Illegal byte in the SOCKS5 destination name",
-                ));
-            }
-            (Socks5Addr::Domain(domain), read_port(stream)?)
-        }
-        0x04 => {
-            let mut endpoint = [0; 18];
-            stream
-                .read_exact(&mut endpoint)
-                .map_err(|e| Error::network(format!("Failed to read IPv6 endpoint: {e}")))?;
-            let (addr, port) = endpoint.split_first_chunk::<16>().unwrap();
-            (
-                Socks5Addr::Ipv6(Ipv6Addr::from(*addr)),
-                u16::from_be_bytes(port.try_into().unwrap()),
-            )
+            filled = 5;
+            5 + usize::from(request[4])
         }
         _ => {
             send_reply(stream, SOCKS5_REPLY_BAD_ADDRESS)?;
             return Err(Error::protocol("Unsupported SOCKS5 address type"));
         }
     };
+    filled += read_prefix(stream, &mut request[filled..port_at + 2], port_at - filled)
+        .map_err(|e| Error::network(format!("Failed to read SOCKS5 endpoint: {e}")))?;
+    let addr = match request[3] {
+        0x01 => Socks5Addr::Ipv4(Ipv4Addr::from(*request[4..].first_chunk::<4>().unwrap())),
+        0x04 => Socks5Addr::Ipv6(Ipv6Addr::from(*request[4..].first_chunk::<16>().unwrap())),
+        _ => {
+            let domain = std::str::from_utf8(&request[5..port_at])
+                .map_err(|_| Error::protocol("Invalid domain encoding"))?;
+            // Outbounds can embed the destination in HTTP request lines and authorities.
+            if domain.is_empty() || crate::common::text::has_line_breaking_byte(domain) {
+                send_reply(stream, SOCKS5_REPLY_BAD_ADDRESS)?;
+                return Err(Error::protocol(
+                    "Illegal byte in the SOCKS5 destination name",
+                ));
+            }
+            Socks5Addr::Domain(domain.to_owned())
+        }
+    };
+    stream
+        .read_exact(&mut request[filled..port_at + 2])
+        .map_err(|e| Error::network(format!("Failed to read port: {e}")))?;
+    let port = u16::from_be_bytes([request[port_at], request[port_at + 1]]);
     if command == SOCKS5_CMD_CONNECT && port == 0 && uot_header(&addr, port).is_none() {
         send_reply(stream, SOCKS5_REPLY_BAD_ADDRESS)?;
         return Err(Error::protocol(
@@ -306,15 +323,6 @@ fn uot_header(addr: &Socks5Addr, port: u16) -> Option<super::protocol::UotHeader
         return None;
     };
     super::protocol::UotHeader::for_host(host, port)
-}
-
-/// The two-byte big-endian port of a SOCKS5 request.
-fn read_port(stream: &mut TcpStream) -> Result<u16> {
-    let mut port = [0u8; 2];
-    stream
-        .read_exact(&mut port)
-        .map_err(|e| Error::network(format!("Failed to read port: {e}")))?;
-    Ok(u16::from_be_bytes(port))
 }
 
 /// Relay a `CONNECT` request through the matched outbound.
@@ -564,8 +572,11 @@ fn handle_connect(
 
     let result = crate::engine::outbound::relay_inbound(
         outbound.as_ref(),
-        stream,
-        slot,
+        Accepted {
+            stream,
+            peer: peer_addr,
+            slot,
+        },
         &target,
         tracker,
         tracked,
@@ -614,10 +625,8 @@ fn handle_connect(
 
 /// `UDP ASSOCIATE`: bind a relay socket, tell the client where it is, and
 /// keep the association alive for as long as the TCP control connection is.
-#[allow(clippy::too_many_arguments)]
 fn handle_udp_associate(
-    mut stream: TcpStream,
-    peer_addr: SocketAddr,
+    mut client: Accepted,
     declared_peer: Option<SocketAddr>,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
@@ -625,8 +634,9 @@ fn handle_udp_associate(
     listen_port: u16,
     user: Option<String>,
 ) -> Result<()> {
+    let peer_addr = client.peer;
     tracing::info!("SOCKS5 UDP ASSOCIATE from {peer_addr}");
-    let bridge = Registration::take_udp(&stream);
+    let bridge = Registration::take_udp(&client.stream);
     let declared_peer = bridge.as_ref().map(|hint| hint.peer).or(declared_peer);
     let flow = bridge.as_ref().map(|hint| hint.flow);
 
@@ -641,7 +651,7 @@ fn handle_udp_associate(
         user: user.map(Arc::from),
     };
 
-    let mut bind_addr = stream.local_addr().map_err(Error::from)?;
+    let mut bind_addr = client.stream.local_addr().map_err(Error::from)?;
     bind_addr.set_port(0);
     let udp_socket = crate::common::socket::udp_bind(bind_addr, UDP_SESSION_TIMEOUT)
         .map_err(|e| Error::network(format!("Failed to bind UDP relay socket: {e}")))?;
@@ -650,15 +660,15 @@ fn handle_udp_associate(
         .map_err(|e| Error::network(format!("Failed to read UDP relay address: {e}")))?;
 
     tracing::info!("UDP relay listening on {local_addr} for {peer_addr}");
-    send_reply_with_addr(&mut stream, SOCKS5_REPLY_SUCCESS, local_addr)?;
+    client.stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    send_reply_with_addr(&mut client.stream, SOCKS5_REPLY_SUCCESS, local_addr)?;
 
     run_udp_relay(
         udp_socket,
-        peer_addr,
         declared_peer,
         router,
         outbound_manager,
-        stream,
+        client,
         inbound,
     )
 }
@@ -718,14 +728,19 @@ fn declared_udp_peer(addr: &Socks5Addr, port: u16, control_peer: IpAddr) -> Opti
 /// from its own reader thread, through the reply sink built here.
 fn run_udp_relay(
     udp_socket: UdpSocket,
-    client_addr: SocketAddr,
     declared_peer: Option<SocketAddr>,
     router: Arc<Router>,
     outbound_manager: Arc<OutboundManager>,
-    mut control: TcpStream,
+    accepted: Accepted,
     inbound: UdpInboundIdentity,
 ) -> Result<()> {
     use std::io::ErrorKind;
+    let Accepted {
+        stream: control,
+        peer: client_addr,
+        slot,
+    } = accepted;
+    let control = Arc::new(control);
     control.set_nonblocking(true)?;
     udp_socket.set_nonblocking(true)?;
     #[cfg(any(unix, windows))]
@@ -736,7 +751,7 @@ fn run_udp_relay(
             read: true,
             write: false,
         };
-        let stream = poll.watch(&control, read);
+        let stream = poll.watch(&*control, read);
         let data = if inbound.bridge.is_some() {
             None
         } else {
@@ -760,27 +775,28 @@ fn run_udp_relay(
     ));
     let _handle = ConnectionHandle::new(tracker.clone(), tracked.clone());
     let cancel = tracked.cancellation_token();
+    let _stop = slot.cancel_session(cancel.clone());
     // Wake the socket poll immediately, even when the control stream is idle.
     let _wake_control = if inbound.bridge.is_some() {
-        let socket = Arc::new(control.try_clone()?);
-        let wake = Arc::downgrade(&socket);
-        cancel.on_cancel(move || {
+        let wake = Arc::downgrade(&control);
+        cancel.on_cancel_scoped(move || {
             if let Some(socket) = wake.upgrade() {
-                let _ = socket.shutdown(std::net::Shutdown::Both);
+                let _ = crate::common::stream::StreamHandle::shutdown_shared(
+                    &*socket,
+                    std::net::Shutdown::Both,
+                );
             }
-        });
-        Some(socket)
+        })
     } else {
         let wake = Arc::downgrade(&udp_socket);
-        cancel.on_cancel(move || {
+        cancel.on_cancel_scoped(move || {
             if let Some(socket) = wake.upgrade() {
                 let _ = socket.send_to(&[], bound);
             }
-        });
-        None
+        })
     };
     let mut pool = None;
-    let mut protocols = DatagramProtocols::new();
+    let mut protocols = DatagramProtocols::with_idle_timeout(tracker.udp_idle_timeout());
     let mut batch = std::collections::VecDeque::new();
     let mut consecutive_errors = 0u32;
     let mut pinned_peer = declared_peer;
@@ -801,7 +817,7 @@ fn run_udp_relay(
             break;
         }
         if control_ready {
-            match control.read(&mut [0; 256]) {
+            match (&*control).read(&mut [0; 256]) {
                 Ok(0) => break,
                 Ok(_) => {
                     if let Some(bridge) = &inbound.bridge {
@@ -1240,7 +1256,7 @@ fn connect_failure(error: &Error) -> u8 {
 }
 
 /// Send a reply with the unspecified IPv4 address.
-fn send_reply(stream: &mut TcpStream, reply: u8) -> Result<()> {
+fn send_reply(stream: &mut impl Write, reply: u8) -> Result<()> {
     let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     send_reply_with_addr(stream, reply, unspecified)
 }
@@ -1326,7 +1342,7 @@ impl Socks5Inbound {
 
         let mut server = ConnectionListener::new(listener, addr, MAX_CONNECTIONS);
         server
-            .start_owned("corduit-socks5-conn", move |client| {
+            .start_with_handshake("corduit-socks5-conn", move |client| {
                 if !*ready.read() {
                     return;
                 }
@@ -1655,6 +1671,147 @@ rules:
         let mut reply = [0u8; 2];
         client.read_exact(&mut reply).unwrap();
         assert_eq!(reply, [0x05, 0x00]);
+    }
+
+    #[test]
+    fn handshake_reads_only_the_advertised_fields_even_with_pipelined_payload() {
+        struct Input<'a> {
+            data: &'a [u8],
+            max_read: usize,
+            reads: usize,
+            reply: Vec<u8>,
+        }
+
+        impl Read for Input<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                let size = self.max_read.min(bytes.len());
+                self.data.read(&mut bytes[..size])
+            }
+        }
+
+        impl Write for Input<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.reply.write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut ipv6 = vec![4];
+        ipv6.extend(Ipv6Addr::LOCALHOST.octets());
+        let mut long = vec![3, 255];
+        long.extend([b'a'; 255]);
+        for address in [vec![1, 127, 0, 0, 1], ipv6, vec![3, 1, b'x'], long] {
+            let mut message = vec![5, 1, 0, 5, SOCKS5_CMD_CONNECT, 0];
+            message.extend(&address);
+            message.extend(443u16.to_be_bytes());
+            message.extend(b"early");
+            for max_read in [1, 2, 3, 4, 5, 17, usize::MAX] {
+                let mut input = Input {
+                    data: &message,
+                    max_read,
+                    reads: 0,
+                    reply: Vec::new(),
+                };
+                assert!(matches!(
+                    perform_handshake(&mut input, &InboundAuth::default()).unwrap(),
+                    Greeting::Accepted { user: None }
+                ));
+                let (host, port, command) = read_request(&mut input).unwrap();
+                assert_eq!(input.data, b"early");
+                assert_eq!(input.reply, [5, 0]);
+                assert_eq!((port, command), (443, SOCKS5_CMD_CONNECT));
+                match host {
+                    Socks5Addr::Ipv4(ip) => assert_eq!(address[1..], ip.octets()),
+                    Socks5Addr::Ipv6(ip) => assert_eq!(address[1..], ip.octets()),
+                    Socks5Addr::Domain(name) => assert_eq!(&address[2..], name.as_bytes()),
+                }
+                if max_read == usize::MAX {
+                    assert_eq!(input.reads, 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pipelined_connect_cannot_skip_username_password_authentication() {
+        let auth = auth_with("alice", "pass");
+        let request = b"\x05\x01\0\x03\x01x\x01\xbbearly";
+        for (password, allowed) in [(b"fail", false), (b"pass", true)] {
+            let (mut server, mut client) = socket_pair();
+            for socket in [&server, &client] {
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+            }
+            // Offer both methods and send the credentials, request and payload
+            // without waiting for any of the intermediate responses.
+            client
+                .write_all(
+                    &[
+                        b"\x05\x02\0\x02\x01\x05alice\x04".as_slice(),
+                        password,
+                        request,
+                    ]
+                    .concat(),
+                )
+                .unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let greeting = perform_handshake(&mut server, &auth).unwrap();
+            let mut reply = [0; 4];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, [5, SOCKS5_AUTH_USERPASS, 1, u8::from(!allowed)]);
+            if allowed {
+                assert!(
+                    matches!(greeting, Greeting::Accepted { user: Some(name) } if name == "alice")
+                );
+                assert!(
+                    matches!(read_request(&mut server).unwrap(), (Socks5Addr::Domain(name), 443, SOCKS5_CMD_CONNECT) if name == "x")
+                );
+            } else {
+                assert!(matches!(greeting, Greeting::Rejected));
+            }
+            let mut untouched = vec![];
+            server.read_to_end(&mut untouched).unwrap();
+            assert_eq!(
+                untouched,
+                if allowed {
+                    b"early".as_slice()
+                } else {
+                    request
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn empty_method_offer_is_rejected_and_late_methods_are_considered() {
+        let (mut server, mut client) = socket_pair();
+        client.write_all(&[5, 0]).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(matches!(
+            perform_handshake(&mut server, &InboundAuth::default()).unwrap(),
+            Greeting::Rejected
+        ));
+        let mut response = [0; 2];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(response, [5, 0xff]);
+
+        let (mut server, mut client) = socket_pair();
+        let mut methods = [0x80; 257];
+        methods[..2].copy_from_slice(&[5, 255]);
+        methods[256] = SOCKS5_AUTH_NONE;
+        client.write_all(&methods).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(matches!(
+            perform_handshake(&mut server, &InboundAuth::default()).unwrap(),
+            Greeting::Accepted { user: None }
+        ));
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(response, [5, 0]);
     }
 
     #[test]
@@ -2062,13 +2219,14 @@ rules:
         let (stream, client_control) = socket_pair();
         let (done, closed) = mpsc::channel();
         let worker = std::thread::spawn(move || {
+            let mut accepted = Accepted::for_test(stream);
+            accepted.peer = control_addr;
             let result = run_udp_relay(
                 relay,
-                control_addr,
                 None,
                 router,
                 manager,
-                stream,
+                accepted,
                 UdpInboundIdentity {
                     name: "test".into(),
                     flow: None,

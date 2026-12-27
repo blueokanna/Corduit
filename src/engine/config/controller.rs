@@ -1,13 +1,20 @@
 use std::net::SocketAddr;
 
 /// Where the controller listens and what protects it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExternalControllerConfig {
     /// The address to bind. Port `0` asks the OS for one.
     pub addr: SocketAddr,
-    /// The shared secret. Empty means "no authentication", which is only
-    /// allowed on loopback.
+    /// Shared secret required for every controller address.
     pub secret: String,
+}
+
+impl std::fmt::Debug for ExternalControllerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalControllerConfig")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ExternalControllerConfig {
@@ -15,9 +22,7 @@ impl ExternalControllerConfig {
     /// together with `general.secret`.
     ///
     /// A missing host (`:9090`) means "every interface", and a bare port is
-    /// accepted as the same for convenience. Both parse to an unspecified
-    /// address, which [`Self::guard`] then holds to the same secret requirement
-    /// as any other non-loopback bind.
+    /// accepted as the same for convenience.
     pub fn parse(external_controller: &str, secret: Option<&str>) -> Result<Self, String> {
         let raw = external_controller.trim();
         if raw.is_empty() {
@@ -48,19 +53,31 @@ impl ExternalControllerConfig {
         !self.secret.is_empty()
     }
 
-    /// Reject a configuration that would expose an unauthenticated remote
-    /// control.
-    ///
-    /// A secret is required for any listener that is not loopback, because an
-    /// open controller can select outbounds and drop connections for anyone
-    /// who can reach the port.
+    pub(crate) fn from_general(general: &super::GeneralConfig) -> Result<Option<Self>, String> {
+        general
+            .external_controller
+            .as_deref()
+            .map(|address| {
+                let config = Self::parse(address, general.secret.as_deref())?;
+                config.guard()?;
+                Ok(config)
+            })
+            .transpose()
+    }
+
+    /// Validate that the secret can be sent as an HTTP credential.
     pub fn guard(&self) -> Result<(), String> {
-        if !self.addr.ip().is_loopback() && self.secret.is_empty() {
-            return Err(format!(
-                "refusing to expose the external controller on {} without a secret: \
-                 set `secret`, or bind to 127.0.0.1",
-                self.addr
-            ));
+        if self.secret.trim().is_empty() {
+            return Err("external-controller requires a non-empty secret on every address".into());
+        }
+        if self
+            .secret
+            .bytes()
+            .any(|byte| !(0x21..=0x7e).contains(&byte))
+        {
+            return Err(
+                "external-controller secret must contain visible ASCII without whitespace".into(),
+            );
         }
         Ok(())
     }

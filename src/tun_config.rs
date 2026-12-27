@@ -1,7 +1,90 @@
-//! Pure TUN DNS configuration shared by profile validation and packet processing.
+//! Shared TUN network policy and DNS configuration.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
+
+use ipnet::IpNet;
+
+/// Keep LAN discovery, on-link traffic and Tailnet routes outside native capture.
+#[cfg(any(
+    test,
+    windows,
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub(crate) fn system_bypass() -> &'static [IpNet] {
+    static PREFIXES: std::sync::LazyLock<[IpNet; 11]> = std::sync::LazyLock::new(|| {
+        [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "224.0.0.0/3",
+            "fc00::/7",
+            "fe80::/10",
+            "ff00::/8",
+        ]
+        .map(|text| text.parse().expect("system CIDR"))
+    });
+    &*PREFIXES
+}
+
+/// Remove host-managed networks from one prefix by splitting only the branches
+/// that intersect them. The output is disjoint and retains network addresses.
+#[cfg(any(
+    test,
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub(crate) fn outside_system_bypass(network: IpNet) -> Vec<IpNet> {
+    fn cover(network: IpNet, result: &mut Vec<IpNet>) {
+        if system_bypass()
+            .iter()
+            .any(|prefix| prefix.contains(&network))
+        {
+            return;
+        }
+        if system_bypass()
+            .iter()
+            .any(|prefix| network.contains(prefix))
+        {
+            for subnet in network
+                .subnets(network.prefix_len() + 1)
+                .expect("strict subprefix")
+            {
+                cover(subnet, result);
+            }
+        } else {
+            result.push(network);
+        }
+    }
+    let mut result = Vec::new();
+    cover(network.trunc(), &mut result);
+    result
+}
+
+#[cfg(any(
+    test,
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub(crate) fn capture_prefixes(exclusions: &[IpNet]) -> impl Iterator<Item = IpNet> + '_ {
+    ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
+        .into_iter()
+        .flat_map(|text| outside_system_bypass(text.parse().expect("split default")))
+        .filter(|prefix| {
+            !exclusions
+                .iter()
+                .any(|exclusion| exclusion.contains(prefix))
+        })
+}
 
 /// Whether matching DNS names bypass or opt into synthetic answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,9 +117,9 @@ impl FakeIpConfig {
     pub fn from_cidr(cidr: &str) -> Result<Self, String> {
         let network = cidr
             .trim()
-            .parse::<ipnet::IpNet>()
+            .parse::<IpNet>()
             .map_err(|error| format!("invalid fake-ip-range '{cidr}': {error}"))?;
-        let ipnet::IpNet::V4(network) = network else {
+        let IpNet::V4(network) = network else {
             return Err(format!(
                 "fake-ip-range '{cidr}' is IPv6; the client pool hands out IPv4 \
                  addresses and holds no IPv6 range"

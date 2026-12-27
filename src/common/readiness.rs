@@ -13,12 +13,26 @@ pub(crate) struct Events {
     pub write: bool,
 }
 
+pub(crate) fn temporarily_unavailable(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::ENOBUFS))
+    }
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(windows::Win32::Networking::WinSock::WSAENOBUFS.0)
+    }
+}
+
 pub(crate) fn wait<S: SocketHandle, const N: usize>(
     sockets: [&S; N],
     interests: [Events; N],
     timeout: Duration,
 ) -> io::Result<[Events; N]> {
-    let millis = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+    let millis = timeout_ms(timeout);
     let mut entries = std::array::from_fn::<_, N, _>(|i| platform::entry(sockets[i], interests[i]));
     let mut count = 0;
     // Omit disabled sockets entirely. A closed peer can report HUP even with
@@ -39,6 +53,10 @@ pub(crate) fn wait<S: SocketHandle, const N: usize>(
             Events::default()
         }
     }))
+}
+
+pub(crate) fn timeout_ms(timeout: Duration) -> i32 {
+    timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
 }
 
 #[cfg(unix)]
@@ -64,8 +82,16 @@ impl PollSet {
     }
 
     pub(crate) fn poll(&mut self, timeout: Duration) -> io::Result<()> {
-        let millis = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
-        platform::poll(&mut self.0, millis)
+        platform::poll(&mut self.0, timeout_ms(timeout))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn readers(&mut self) -> Option<&mut [Entry]> {
+        use windows::Win32::Networking::WinSock::POLLRDNORM;
+        self.0
+            .iter()
+            .all(|entry| entry.events == POLLRDNORM)
+            .then_some(&mut self.0)
     }
 
     pub(crate) fn ready(&self, index: Option<usize>) -> Events {

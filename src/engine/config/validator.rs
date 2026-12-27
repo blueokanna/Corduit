@@ -40,6 +40,16 @@ impl ConfigValidator {
     /// Validate general configuration
     pub(super) fn validate_general(general: &GeneralConfig) -> Result<()> {
         general.tun.validate()?;
+        if !(1..=86400).contains(&general.tcp_idle_timeout_secs) {
+            return Err(Error::config(
+                "general.tcp_idle_timeout_secs must be between 1 and 86400",
+            ));
+        }
+        if !(1..=86400).contains(&general.udp_idle_timeout_secs) {
+            return Err(Error::config(
+                "general.udp_idle_timeout_secs must be between 1 and 86400",
+            ));
+        }
         if let Some(settings) = &general.sniffer {
             settings.compile()?;
         }
@@ -58,18 +68,8 @@ impl ConfigValidator {
             return Err(Error::config("bind_address cannot be empty"));
         }
 
-        if let Some(external_controller) = general
-            .external_controller
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            crate::engine::config::ExternalControllerConfig::parse(
-                external_controller,
-                general.secret.as_deref(),
-            )
+        crate::engine::config::ExternalControllerConfig::from_general(general)
             .map_err(Error::config)?;
-        }
 
         if general.external_ui.is_some() {
             tracing::warn!(
@@ -156,8 +156,6 @@ impl ConfigValidator {
                 }
                 needs_bootstrap |= upstream.needs_bootstrap();
                 has_bootstrap |= !policy && !routed && !follows && upstream.is_literal();
-                // An endpoint that follows rules cannot bootstrap itself, even
-                // when a sibling in the same routed group uses an IP literal.
                 if follows
                     && upstream.needs_bootstrap()
                     && !has_bootstrap

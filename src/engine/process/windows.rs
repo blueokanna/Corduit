@@ -2,7 +2,8 @@
 //! endpoint. UDP only exposes a binding, so shared ports must agree on the PID.
 use super::Identity;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::Threading::{
@@ -12,14 +13,16 @@ use windows::core::PWSTR;
 
 fn image(pid: u32) -> Option<String> {
     let mut path = vec![0u16; 512];
-    // SAFETY: OpenProcess returns an owned handle. QueryFullProcessImageNameW
-    // receives the writable capacity in wide characters, including space for NUL.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let result = loop {
+    // SAFETY: OpenProcess returns a handle that the caller must close.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let process = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    loop {
         let mut len = path.len() as u32;
+        // SAFETY: The live handle and buffer are borrowed for the call. The
+        // capacity is in wide characters and includes room for the terminator.
         let status = unsafe {
             QueryFullProcessImageNameW(
-                process,
+                HANDLE(process.as_raw_handle()),
                 PROCESS_NAME_WIN32,
                 PWSTR(path.as_mut_ptr()),
                 &mut len,
@@ -36,10 +39,7 @@ fn image(pid: u32) -> Option<String> {
             }
             Err(_) => break None,
         }
-    };
-    // SAFETY: No caller retains a copy of this handle.
-    let _ = unsafe { CloseHandle(process) };
-    result
+    }
 }
 
 fn table(udp: bool, ipv6: bool) -> Option<Vec<u32>> {
@@ -74,6 +74,10 @@ fn table(udp: bool, ipv6: bool) -> Option<Vec<u32>> {
             }
         };
         if status == 0 {
+            if size as usize > size_of_val(words.as_slice()) {
+                return None;
+            }
+            words.truncate(size as usize / size_of::<u32>());
             return Some(words);
         }
         if status != ERROR_INSUFFICIENT_BUFFER.0 || size > (16 << 20) {

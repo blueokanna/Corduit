@@ -14,6 +14,11 @@ struct CorduitTunnelConfiguration: Codable, Sendable {
     var mode: Int32 = 0
     var perApp: CorduitAppScope? = nil
 
+    private static let hostRoutes = [
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+        "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"
+    ]
+
     #if os(macOS)
     private static let requiresSignature = true
     #else
@@ -95,7 +100,7 @@ struct CorduitTunnelConfiguration: Codable, Sendable {
         var bypass4 = [NEIPv4Route]()
         var bypass6 = [NEIPv6Route]()
         var seen = Set<Data>()
-        for route in [remoteAddress] + excludedRoutes {
+        for route in [remoteAddress] + excludedRoutes + Self.hostRoutes {
             let parts = route.split(separator: "/", omittingEmptySubsequences: false)
             guard let first = parts.first, !first.isEmpty else { throw Failure.invalidRoute }
             let destination = String(first)

@@ -12,7 +12,9 @@ Corduit 是可嵌入应用进程的同步 Rust 网络引擎。宿主可以离线
 
 ## 合法使用
 
-仅在适用法律允许且取得网络和设备所有者授权的范围内使用。部分司法辖区，包括中国大陆，对提供或使用代理、VPN 和隧道规避国家网络管控有法律限制。维护者不授权或支持违法用途，相关议题和合并请求将予以关闭。[许可证](LICENSE) 将合法使用列为授权前提，软件按现状提供，不附带担保。对适用法律有疑问时，请先咨询当地专业人士。
+请在取得网络和设备所有者授权后使用 Corduit，并遵守适用的电信、网络接入、出口管制和制裁法规。部分司法辖区，对提供或使用代理、VPN 和隧道规避国家网络管控有法律限制。维护者可关闭涉及违法用途的议题和合并请求。
+
+Corduit 采用 PolyForm Noncommercial 1.0.0 许可证。[许可证全文](LICENSE)
 
 ## 本地自检
 
@@ -170,6 +172,6 @@ Ubuntu 24.04 作业在隔离的 Linux 网络命名空间内启动 OpenSSH 和 Op
 
 只需本机访问时，监听地址应限制在回环接口。控制令牌、CA 私钥、订阅地址和提供器缓存均需限制访问。[TLS 检查](wiki/Profile-Workflows.zh-CN.md#授权范围内的-tls-检查)要求客户端授权、独立签发 CA 和上游证书校验。CONNECT 和显式关联的 TUN 流量可使用 HTTP/1.1 或按完整消息处理的 HTTP/2。检查范围不含 HTTP/3、协议升级和双向流式 RPC。
 
-[SOCKS5 回环测试](wiki/Verification.zh-CN.md#socks5-回环测量)在 Windows 上对比 Corduit 0.4.9 与 Concord v0.1.1+3、v0.1.0+3，测量 TCP 吞吐、每批 16 份 UDP 应答的校验耗时，以及原生规则和脚本规则的建连延迟。驱动单独采样代理进程的 CPU 和内存，构建摘要与测试条件见[性能记录](wiki/Performance.md)。TUN、移动网络、加密出站和 DNS 需要分别测量。
+在 Windows 回环的五轮对照中，SOCKS5 DIRECT 和 400 条空闲 Shadowsocks 隧道两项负载中，Corduit 的内存占用均低于 Concord、mihomo 和 sing-box。DIRECT 八路下载吞吐与 RTT P99 的中位数落后三个对端。性能记录附有程序摘要、CPU 绑定条件及复测命令。[验收与原始数据](wiki/Verification.zh-CN.md#socks5-回环测量)
 
 可复现的缺陷请提交至 [GitHub Issues](https://github.com/blueokanna/Corduit/issues)，附上源码版本、编译特性、目标平台、地址族和脱敏配置。请移除令牌、密码、订阅地址和私钥。分发条款见 [LICENSE](LICENSE)。

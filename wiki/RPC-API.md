@@ -46,7 +46,15 @@ fn listen() -> Result<(), Box<dyn std::error::Error>> {
 { "code": 1, "error": "unknown method 'unknown'" }
 ```
 
-HTTP 和 WebSocket 使用相同的请求格式。`params` 应为命名参数对象，无参数时可以省略、传 `null` 或传 `{}`。数组和非空标量会被拒绝。请求内每个对象的键名在 JSON 转义解码后必须唯一，例如同时传 `"method"` 和 `"m\u0065thod"` 会在分发前返回 `code: 1`。
+HTTP 和 WebSocket 使用相同的请求格式。请求只接受 `method` 和 `params`，`params` 仅接受该方法声明的命名参数。无参数时可以省略 `params`、传 `null` 或传 `{}`。请求内每个对象的键名在 JSON 转义解码后必须唯一。未知字段、数组、非空标量和重复键在分发前返回 `code: 1`。
+
+## 外部控制器
+
+原生配置在 `general` 内设置 `external_controller` 和 `secret`。Clash 风格配置在顶层设置 `external-controller` 和 `secret`。所有监听地址都要求非空密钥。每次实际请求均使用当前密钥鉴权，请在 `Authorization: Bearer <secret>` 中发送密钥。浏览器可从任意源发起 `OPTIONS` 预检，预检响应声明允许的方法及 `Authorization`、`Content-Type` 请求头。
+
+配置热重载在同一地址上轮换密钥。地址变化时，内核先绑定新地址，配置生效后启用新控制器并关闭旧监听器。绑定或配置应用失败时，旧地址和密钥继续使用。删除配置中的地址会关闭由该配置启动的控制器。
+
+嵌入 Rust 宿主时，`ExternalController::spawn()` 和 `RpcServer::spawn()` 的返回类型是 `std::io::Result`。调用方可用 `?` 处理线程或唤醒套接字的启动错误。
 
 ## curl 示例
 

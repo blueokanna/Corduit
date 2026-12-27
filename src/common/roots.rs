@@ -71,33 +71,59 @@ fn load() -> RootStore {
 }
 
 #[cfg(windows)]
-// SAFETY: the only `unsafe` in this module (and, by extension, in `common`)
-// is the Win32 certificate-store enumeration below. Every pointer handed
-// back by `CertEnumCertificatesInStore` is owned by the store and must NOT
-// be freed individually; the store itself is closed exactly once. The DER
-// slices are copied out before the store is closed.
 #[allow(unsafe_code)]
 fn collect_root_der() -> Vec<Vec<u8>> {
     use windows::Win32::Security::Cryptography::{
-        CERT_CONTEXT, CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW,
+        CERT_CONTEXT, CertCloseStore, CertEnumCertificatesInStore, CertFreeCertificateContext,
+        CertOpenSystemStoreW, HCERTSTORE,
     };
     use windows::core::PCWSTR;
 
-    let mut certs = Vec::new();
-    let store = unsafe { CertOpenSystemStoreW(None, PCWSTR(windows::core::w!("ROOT").as_ptr())) };
-    let Ok(store) = store else {
-        return certs;
-    };
-    unsafe {
-        let mut current: *const CERT_CONTEXT = CertEnumCertificatesInStore(store, None);
-        while !current.is_null() {
-            let ctx = &*current;
-            let der = std::slice::from_raw_parts(ctx.pbCertEncoded, ctx.cbCertEncoded as usize);
-            certs.push(der.to_vec());
-            current = CertEnumCertificatesInStore(store, Some(current));
+    struct Enumeration {
+        store: HCERTSTORE,
+        current: *const CERT_CONTEXT,
+    }
+    impl Drop for Enumeration {
+        fn drop(&mut self) {
+            // SAFETY: The enumeration holds exactly one reference to the current
+            // context and an owned store handle. Release the context first.
+            unsafe {
+                if !self.current.is_null() {
+                    let _ = CertFreeCertificateContext(Some(self.current));
+                }
+                let _ = CertCloseStore(Some(self.store), 0);
+            }
         }
     }
-    let _ = unsafe { CertCloseStore(Some(store), 0) };
+
+    // SAFETY: w! provides a static, terminated UTF-16 name.
+    let store = unsafe { CertOpenSystemStoreW(None, PCWSTR(windows::core::w!("ROOT").as_ptr())) };
+    let Ok(store) = store else {
+        return Vec::new();
+    };
+    let mut enumeration = Enumeration {
+        store,
+        current: std::ptr::null(),
+    };
+    let mut certs = Vec::new();
+    loop {
+        let previous = std::mem::replace(&mut enumeration.current, std::ptr::null());
+        // SAFETY: CertEnumCertificatesInStore consumes the previous reference
+        // even when it returns null. The guard owns the returned reference.
+        enumeration.current = unsafe {
+            CertEnumCertificatesInStore(store, (!previous.is_null()).then_some(previous))
+        };
+        let Some(ctx) = (unsafe { enumeration.current.as_ref() }) else {
+            break;
+        };
+        let len = ctx.cbCertEncoded as usize;
+        if ctx.pbCertEncoded.is_null() || len == 0 || len > isize::MAX as usize {
+            continue;
+        }
+        // SAFETY: The context keeps its encoded bytes alive until the next call.
+        let der = unsafe { std::slice::from_raw_parts(ctx.pbCertEncoded, len) };
+        certs.push(der.to_vec());
+    }
     certs
 }
 

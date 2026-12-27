@@ -8,6 +8,23 @@
 
 在 Corduit 根目录执行以下命令。测试使用本地监听和临时目录。依赖外部二进制或系统权限的项目单独运行。
 
+接收缓冲区候选在 Windows x86-64 通过 2,427 项全特性工作区测试，另有 167 项标记为忽略。45 项转发定向回归全部通过，覆盖 Windows 接收缓冲区预算和已有大缓冲区的保留。单独执行的 32 项 sing-box、3 项 Concord、mihomo 和 GOST 互通测试及 6 项 QUIC 对端测试均通过。此前加固构建在 Ubuntu 通过 2,421 项全特性工作区测试。两端均实际链接并运行了 C11 和 C++17 ABI 合约。[C ABI 测试](../tests/ffi_contract.c) · [转发实测](Performance.md#共享转发线程的配对复测)
+
+撤销接收缓冲区实验及其两项 Windows 专用测试后，Windows 全特性工作区复测通过 2,425 项，失败 0 项，忽略 167 项。全目标 Clippy 将警告视为错误，检查通过。[撤销调整的依据](Performance.md#windows-八路下载十轮复核)
+
+有一次分段诊断复用了共享 Cargo 构建目录中的实验程序。核对程序摘要发现不匹配后，已单独归档该批次，重新编译库和驱动，并核验全部八条新样本。第二轮 Corduit 有七路在 35.03 ms 内完成，最后一路到 90.36 ms 才写完，90.84 ms 完成校验。四轮诊断中位数为 Corduit 3,248.60 MiB/s、Concord 4,203.55 MiB/s。[最终逐路计时](../benches/relay/windows-x64-2026-12-27-parallel-reviewed-trace.txt)
+
+八路复核期间，Linux 描述符耗尽测试出现过一次提前接入。原测试靠打开文件填满描述符表，其他线程释放临时描述符时可能提前腾出名额。新版在独立子进程中预先打开套接字，把 `RLIMIT_NOFILE` 软上限降到 3，等待 `accept` 实际返回 `EMFILE`，再恢复额度、验证排队连接并在低上限下停机。Ubuntu 的 40 项定向测试、额外 30 次耗尽复测及三项特权 TUN 验收均通过。[监听器回归用例](../src/common/listener.rs)
+
+Corduit 自带 TLS 1.3 和 QUIC 均拒绝由测试 CA 签发且仅允许客户端认证的叶证书。同一证书用 OpenSSL 按 `sslserver` 校验返回错误 26，按 `sslclient` 校验通过。IKEv2 用例核对配置的网关身份、签名覆盖的 `IDr` 与证书 SAN。QUIC 固定路径用例核对应答携带已认证的探测值，并将数据报填充到 1,200 字节。[证书与路径校验](Security.md)
+
+控制器用例在已建立的 HTTP 连接上确认密钥轮换后下一次请求拒绝旧密钥。它还覆盖绑定失败、配置更新失败后的回滚，以及成功换址和停机。[控制器回归](../tests/controller_reload.rs)
+
+```sh
+cargo test --locked --all-features --lib -- rejects_a_trusted_client_auth_only_certificate gateway_identity_uses_the_certificate_san path_response_uses_the_authenticated_challenge_and_minimum_datagram_size
+cargo test --locked --all-features --test controller_reload
+```
+
 在 Windows 或 Linux 上运行 `python scripts/ci_local.py --list` 可列出本地 CI 检查。用 `python scripts/ci_local.py --filter module_layers` 单独检查模块依赖边界，省略筛选则串行执行当前平台列出的项目。运行结束会显示完整日志的路径。[本地 CI 工具](../scripts/ci_local.py)
 
 ```sh
@@ -88,7 +105,7 @@ Fake-IP 回归测试涵盖提供器引用校验、GeoSite 匹配与规则集热�
 python3 scripts/check_sing_box.py
 ```
 
-[验收脚本](../scripts/check_sing_box.py)按名称核对三个测试程序中的 32 项测试。Linux 和 Windows CI 均先校验发行包再启动对端。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。其他用例覆盖 Snell v6 双向互通、TUIC v5 和两个版本的 Hysteria。
+验收脚本按名称核对三个测试程序中的 32 项测试。2026-12-27 在 Ubuntu 24.04.5 x86_64 和 Windows x64 上使用 sing-box 1.14.11 执行，32 项均通过。CI 先校验发行包，再启动对端。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。其他用例覆盖 Snell v6 双向互通、TUIC v5 和两个版本的 Hysteria。[验收脚本](../scripts/check_sing_box.py)
 
 [VLESS 测试](../src/engine/outbound/vless/interop.rs)使用独立的本地 TLS 1.3 服务作为 REALITY 握手目标，覆盖 TCP、Vision、gRPC、HTTP/2、WebSocket 和 HTTPUpgrade 搭配 XUDP。TCP 和 Vision 还会分别验证错误公钥及错误 short ID 被拒绝。Vision 在隧道内建立 TLS 连接，逐字节核验三轮 12,000 字节的往返传输。其余用例覆盖显式关闭 TLS 的 VLESS 以及 VMess、Trojan 共用的 HTTP/2 传输。
 
@@ -144,6 +161,8 @@ Windows CI 校验发行文件摘要，在回环上分别运行 [TUIC v4](https:/
 核对 [ShadowQUIC 0.4.16](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16) 对应平台的发布文件摘要，将 `CORDUIT_SHADOWQUIC` 指向可执行文件。执行 `cargo test --locked --all-features --lib -- --ignored --exact engine::outbound::shadowquic::tests::reference_server_tcp_udp_and_authentication`，确认实际运行一项测试。[该用例](../src/engine/outbound/shadowquic/tests.rs)检查 TCP 双向收发、访问同一目标的两条独立 UDP 映射、每次请求的两份应答及错误口令拒绝。认证失败后缓存应为空。
 
 在 `f13b8e2` 上，Hysteria2 `v2.9.0` 和 ShadowQUIC `v0.4.16` 的 Windows x64 独立服务端均通过各自的精确测试用例。复测 Hysteria2 时，将 `CORDUIT_HYSTERIA_V2` 指向服务端，并选择 `engine::outbound::quic_interop::tcp::reference_server_v2_roundtrip`。Concord `v0.1.1+3` 也通过了 `concord_shadowsocks`。[Hysteria2 发行版](https://github.com/HyNetworks/hysteria/releases/tag/app%2Fv2.9.0) · [ShadowQUIC 发行版](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.16)
+
+更新依赖后的 Windows 构建通过了 sing-box、Concord、mihomo、GOST、TUIC v4 和 v5、Hysteria v1 和 v2 的独立对端检查。ShadowQUIC 首次因 `WSAEADDRINUSE` 退出，旧就绪探针可能在启动期间短暂占用服务端 UDP 端口。改用认证握手确认就绪后，TCP、UDP 和错误口令拒绝用例连续通过四次。[ShadowQUIC 用例](../src/engine/outbound/shadowquic/tests.rs)
 
 [本地入站测试](../src/engine/inbound/protocol/tests.rs)在一条 TLS 连接上打开两个访问同一目标的 XUDP 会话，检查独立源端口、交错回包、单个会话关闭和会话号复用。Shadowsocks 测试在启动前同时预留每个端口的 TCP 和 UDP 套接字，使用单字符域名收发空报文，核对跨监听器、跨重载的重放拒绝及不同实例间的隔离。回滚测试只释放 TCP，确认失败来自 UDP 端口冲突。另有 IPv4 和 IPv6 用例检查 TCP 监听器与单播 UDP 套接字拒绝重复绑定，关闭后可重新绑定。
 
@@ -386,6 +405,112 @@ Hysteria v1 直接借用域名，在栈上格式化 IP。v2 发送 UDP 时用 26
 
 ### SOCKS5 回环测量
 
+2026-12-27 在同一台 Windows x64 主机上，调优版和加固基线与 Concord 0.1.1+3、mihomo 1.19.36、sing-box 1.14.11 共用驱动，每项负载均完成五轮均衡顺位对照。128 条 DIRECT 隧道空闲时，Corduit 的私有提交中位数为 2.73 MiB，三个对端分别为 5.63、64.04 和 60.30 MiB。代理 CPU 中位数为 550.40 ms/GiB，低于三个对端。上传和 RTT P95 落后 Concord 与 mihomo，下载及双向吞吐落后 mihomo。八路下载为 1,951.60 MiB/s，RTT P99 为 162.20 µs，均落后三个对端。[DIRECT 原始数据](../benches/relay/windows-x64-2026-12-27-relay-followup-tcp.txt)
+
+与 Concord 单独执行四轮分段复测。第四轮 Corduit 有六路在 42.15 ms 内完成，余下两路分别耗时 96.13 和 100.33 ms。Corduit 在该批次赢三轮。[逐路完成时间](../benches/relay/windows-x64-2026-12-27-relay-followup-parallel-trace.txt)
+
+原五轮速率依次为 1,951.6、3,110.6、1,542.8、1,367.6 和 5,597.1 MiB/s。16 个收发线程共用一个计时起点，每路接收并校验 32 MiB。按中位速率反推，最后一路约在 131.17 ms 后完成。原驱动复用了一条已传输 1 GiB 的隧道。新版默认选取八条仅做过连通校验的隧道。加 `-ReuseFirstTunnel` 可复现原来的选择，两种负载分开记录。[计时和复核方法](Performance.md#windows-八路下载分段复测)
+
+新版驱动十轮均衡复测中，同一原版程序的八路中位数为 3,581.60 MiB/s，Concord、mihomo 和 sing-box 分别为 5,035.45、5,233.90 和 3,064.50 MiB/s。Windows 512 KiB 接收缓冲区候选的中位数为 5,040.70 MiB/s，对原版只赢五轮。每个代理共传输 2,560 MiB，候选合计速率为 2,949.98 MiB/s，低于原版的 3,111.64 MiB/s。CPU 从每 GiB 593.60 增至 756.00 ms，RTT P99 从 130.55 增至 156.50 µs。已撤销该调整。日志中的 `corduit` 为实验候选，`baseline` 为原版。[十轮原始数据](../benches/relay/windows-x64-2026-12-27-parallel-tcp.txt) · [逐路诊断](../benches/relay/windows-x64-2026-12-27-parallel-trace.txt) · [原连接选择](../benches/relay/windows-x64-2026-12-27-parallel-reuse-trace.txt)
+
+400 条 Shadowsocks AES-128-GCM 隧道空闲时，Corduit 相对加固基线的线程数从 20 降至 11，私有提交中位数从 4.29 降至 3.82 MiB。空闲 RSS、私有提交和线程数在五轮中均低于三个对端。恢复后 RTT P99 中位数为 279.10 µs，低于加固基线的 324.60 µs，高于 Concord 的 243.40 µs 和 mihomo 的 254.50 µs。恢复后 P95 中位数高于三个对端。[Shadowsocks 原始数据](../benches/relay/windows-x64-2026-12-27-relay-followup-shadowsocks.txt) · [实测条件与复测命令](Performance.md#共享转发线程的配对复测)
+
+在 Ubuntu 虚拟机中用同一 Shadowsocks 负载配对四轮。Corduit 相对加固基线的空闲线程数从 16 降至 7，空闲 RSS 中位数从 13.43 降至 13.21 MiB。两版每个 8 秒空闲窗口的 CPU 增量、上下文切换和调度唤醒均为零。恢复后 RTT P99 中位数从 302.60 升至 479.55 µs。[Ubuntu 原始数据](../benches/relay/linux-x64-2026-12-27-relay-followup-shadowsocks.txt) · [Linux 复测命令](Performance.md#ubuntu-空闲线程复测)
+
+更新依赖后的构建、Winsock 复核前的基线和三个对端共用驱动，在 Windows 完成十轮均衡 TCP 测量。Corduit 八路下载中位数为 2,860.60 MiB/s，基线、Concord 和 mihomo 分别为 1,595.50、5,505.70 和 4,219.50 MiB/s。Corduit 十轮合计速率为 2,330.81 MiB/s，最慢一轮耗时 315.18 ms。代理 CPU 和空闲私有提交中位数分别为 606.40 ms/GiB 和 2.74 MiB，均低于 Concord 和 mihomo。四项吞吐及 RTT P99 的中位数落后于这两个对端。表格保留单路结果和同轮胜场。[TCP 测量记录](../benches/relay/windows-x64-2026-12-27-socket-tcp.txt) · [中位数与合计速率](Performance.md#windows-更新后构建的十轮-tcp-对照)
+
+同组五份构建还完成 25 次 AES-128-GCM 测量，每次核对 400 条空闲 Shadowsocks 隧道。Corduit 的线程数和私有提交量每轮均低于三个对端。私有提交中位数为 3.82 MiB，恢复后 RTT P99 中位数为 283.70 µs。三个对端的 P50、P95 和 P99 中位数均较低。[Shadowsocks 测量记录](../benches/relay/windows-x64-2026-12-27-socket-shadowsocks.txt)
+
+用 `2022-blake3-aes-128-gcm` 运行相同负载，25 次测量共验证 10,000 条隧道。Corduit 的空闲私有提交中位数为 3.79 MiB，恢复后 P99 中位数为 320.80 µs。Concord、mihomo、sing-box 和 Corduit 基线的对应 P99 分别为 253.80、243.90、231.70 和 284.90 µs。该组测量使用无插件连接。[Shadowsocks 2022 测量记录](../benches/relay/windows-x64-2026-12-27-socket-shadowsocks-2022.txt)
+
+Windows 完成入队候选的八轮配对将八路合计速率从 3,021.76 提到 3,842.02 MiB/s，空闲内存增加且单路下载下降。每方向预挂下一次读的候选分别配对八轮，合计速率从 4,588.67 降到 3,571.47 MiB/s，CPU 和最慢一轮耗时均上升。两项实验均未采纳。[完成入队配对](../benches/relay/windows-x64-2026-12-27-socket-completion-queue-full.txt) · [预挂读取配对](../benches/relay/windows-x64-2026-12-27-socket-completion-queue-pipeline-full.txt)
+
+零字节接收通知搭配背压时的重叠发送，短测合计速率从 4,110.20 降到 3,528.48 MiB/s。只限制上传方向读取长度的完整复测中，上传中位数从 803.70 升到 1,005.60 MiB/s，单路下载下降，CPU 增加。[零字节接收实验](../benches/relay/windows-x64-2026-12-27-socket-completion-queue-hybrid.txt) · [上传读取上限实验](../benches/relay/windows-x64-2026-12-27-socket-upload-32-full.txt)
+
+Windows 恢复诊断在 25 次试验中验证了 800 次上游重置后重连和 200 次客户端半关闭后回包。Corduit 两份构建都在标准输入关闭后五轮正常退出。Corduit 重连回显中位数为 567.25 µs，最慢为 15.437 ms，Concord 和 mihomo 各自的最慢值为 1.218 和 2.171 ms。首批因 PowerShell 变量同名导致采集失败，修正后完成全部 25 次对照。[恢复试验](../benches/relay/windows-x64-2026-12-27-socket-recovery.txt) · [首次采集失败记录](../benches/relay/windows-x64-2026-12-27-socket-recovery-runner-failed.txt)
+
+```powershell
+python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-relay-followup-tcp.txt --tcp-baseline --rounds 5
+python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-relay-followup-parallel-trace.txt --parallel-trace --rounds 4
+python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-parallel-tcp.txt --tcp-baseline --rounds 10
+python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-parallel-trace.txt --parallel-trace --rounds 4
+python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-parallel-reuse-trace.txt --parallel-trace --rounds 4
+python scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-relay-followup-shadowsocks.txt --shadowsocks-idle --rounds 5
+```
+
+### Windows TCP 接收队列和就绪通知
+
+在提供 `ProcessSocketNotifications` 的 Windows 版本上，整组隧道两端都只等待读取时，工作线程使用单次、水平触发的通知。连续处理单个读端的通知最多 32 次，随后检查整组。存在待写数据、半关闭或已缓冲的明文，或接口不可用、通知失败时，使用 `WSAPoll`。测试覆盖过期事件键、取消唤醒、处理 32 次后的重新注册和收到 FIN 后的回包。[线程测试](../src/common/stream/tcp/pool/notifications.rs) · [队列额度](../src/common/stream/tcp/pool/window.rs)
+
+按需增大回环接收队列的首版 `F7449116` 在十轮 Windows 测量中，四项吞吐中位数均高于 Concord。八路下载中位数为 5,508.40 MiB/s，Concord 为 4,620.95，mihomo 为 5,692.90。Corduit 十轮合计速率为 5,622.84 MiB/s。50 次测量中有两次在结束时发现编译进程。报告保留全部记录，另列剔除这两整轮后的对照。最慢重连耗时 22.780 ms。[TCP 测量](../benches/relay/windows-x64-2026-12-27-flow-burst-tcp.txt) · [进程采样](../benches/relay/windows-x64-2026-12-27-flow-burst-tcp-processes.txt) · [恢复测量](../benches/relay/windows-x64-2026-12-27-flow-burst-recovery.txt)
+
+独立诊断用六组不同的八条隧道依次下载，前面各组保持连接。首版的空闲连接可能占满队列额度。双向都没有写入进展 32 ms 后，工作线程尝试恢复没有待写数据的方向的原始接收缓冲区。恢复成功或关闭套接字后才归还额度。四轮配对的后四批中，2 MiB 回收版出现 6 段超过 3.5 ms 的停顿，对照为 43 段。另一次四轮配对中，1.5 MiB 回收版为 2 段，对照为 54 段。计时包含采样开销。[诊断数据](Performance.md#持续使用和更换八条连接)
+
+双端分段计时中，195 次超过 5 ms 的重连都在记录目标地址时出现延迟。DIRECT 现将成功拨号的地址与套接字一起传递，域名并发拨号时保留实际胜出的地址。目标地址未指定时仍向系统查询对端。关闭代理计时后，首版 1,920 次重连中有 107 次超过 5 ms，`2AC28B4E` 的 1,920 次均低于 5 ms，重连 P99 从 16.171 降至 0.728 ms。[分段计时](../benches/relay/windows-x64-2026-12-27-flow-firstbyte-1536-4-96-8-stages.txt) · [重连配对](../benches/relay/windows-x64-2026-12-27-flow-selected-stages.txt)
+
+同一构建 `2AC28B4E` 与三个对端及 Corduit 旧版完成十轮 TCP 和五轮恢复对照。上传、下载和 RTT P99 中位数均优于 Concord 和 mihomo。八路下载为 5,395.65 MiB/s，低于 Concord 的 6,460.80 和 mihomo 的 6,095.65。双向吞吐比 mihomo 低 7.59%。重连最慢为 891.70 µs，中位数仍比 Concord 高 21.90 µs。75 次测量结束时的进程采样均未发现编译工具或测试虚拟机。[TCP 对照](Performance.md#windows-空闲回收与地址复用的十轮对照) · [恢复记录](../benches/relay/windows-x64-2026-12-27-flow-selected-recovery.txt)
+
+当前工作线程根据 `accept` 返回的对端地址和实际拨通的地址，分别判断两个方向能否扩容。测试覆盖 IPv4、IPv6、IPv4 映射地址、未指定地址、非回环流量，以及写入受阻时推迟回收。通知注册失败后，工作线程会先重建轮询集合并重算期限，再使用 `WSAPoll`。[队列测试](../src/common/stream/tcp/pool/window.rs) · [通知测试](../src/common/stream/tcp/pool/notifications.rs)
+
+两端均为回环时，转发线程在接收队列成功扩容后查询写入端的 `TCP_MAXSEG`。进程至少占用三个方向的额度时，持续传输按这个值限制单次读取量。只有一条双向隧道占用额度、查询失败或返回值不在 32,769 至 65,535 字节之间时，保留 128 KiB 的读取上限。每轮最多四次操作和短写处理逻辑保持不变。独立实验程序的十轮配对中，八路合计速率从 4,997.69 提至 6,892.15 MiB/s，赢 8 轮。[读取上限实验](Performance.md#按并发量调整读取上限的实验) · [配对记录](../benches/relay/windows-x64-2026-12-27-flow-crowded.txt)
+
+`A154603C` 的两组十轮对照各有 50 次测量，结束采样分别有 25 次和 31 次发现编译工具。第二组八路对 Concord、mihomo 各赢 8 轮。只看五份代理均未检测到编译工具的两轮，mihomo 的双向吞吐更高，RTT P99 更低。两组均保留全部原始数据、进程采样和停机记录。[首组对照](Performance.md#windows-分段读取首轮测量与编译干扰) · [第二组对照](Performance.md#同一份分段读取程序的第二组十轮)
+
+转发器在使用缓冲区下标或累计流量前检查自定义流返回的读写长度。封装层可能先改写整个切片，再返回短读、错误或触发 panic。调用前先记录交给封装层的切片范围，归还缓冲区时清零这部分内容。原生 TCP 路径只记录套接字实际写入的最大前缀。测试重新借用同一块内存检查清理结果，并验证超出传入切片的长度会触发 `InvalidData`。[缓冲池](../src/common/stream.rs) · [读写测试](../src/common/stream/tcp.rs)
+
+### Fastun 0.2.0
+
+主工程和 fuzz 已锁定 Fastun 0.2.0。其他依赖按 Rust 1.95 和现有特性约束更新。Rust 1.95 在 Windows 通过全目标全特性及无默认特性检查，在 Android arm64 通过全目标全特性交叉检查。Rust 1.95 使用 NDK 的 Android API 24 工具链实际链接了全特性的 AArch64 ELF 动态库。对五份锁文件中的 158 个不同仓库依赖版本执行 OSV 查询，未返回已知安全公告。
+
+Fastun 用于支持的 Unix TUN 后端，Windows TUN 使用 Wintun。首次更新依赖后，Ubuntu 定向测试通过 72 项，忽略 1 项，Windows 工作区测试通过 2,429 项，忽略 167 项。[依赖清单](../Cargo.toml) · [OSV](https://osv.dev/) · [TUN 后端](../src/netstack/tun.rs)
+
+### `A693DAE2` 对应源码的全量回归
+
+两端对 Windows 基准程序对应的源码执行 `cargo test --locked --workspace --all-features`。[公开 API 测试](../tests/public_api.rs)通过混合入口建立十条回环 SOCKS5 隧道，每个方向传输 37 个 65,543 字节的数据块，逐块核对连接、方向、序号和内容。空闲后，各客户端关闭写端，接收最后一个反向回包并确认 EOF。工作区测试还覆盖两个 README 的配置导入、热重载时的控制器鉴权和自定义流出错后的缓冲区清理。
+
+| 平台 | Rust | 通过 | 失败 | 忽略 |
+|---|---|---:|---:|---:|
+| Windows x64，系统构建 26300 | 1.100.1 | 2,446 | 0 | 167 |
+| Ubuntu 24.04.5 虚拟机，Linux 6.8.0-155 | 1.97.0 | 2,428 | 0 | 174 |
+
+Windows 全目标全特性 Clippy 以警告为错误运行并通过。两端均实际链接并运行 [C11 和 C++17 合约](../tests/ffi_contract.c)，另行通过 32 项 [sing-box 互通](../scripts/check_sing_box.py)。Windows 还通过 3 项 Concord、mihomo、GOST 互通及 6 项 TUIC v4/v5、Hysteria v1/v2、ShadowQUIC 互通。三项 [Linux 特权测试](../tests/linux_tun.rs)通过，覆盖跨命名空间的 LocalSend、已有 Tailnet 路由保留和按 UID 路由的清理。eBPF 用例另启动的 14 次套接字辅助进程不计入三项验收。Windows 主机的系统 Tailscale 服务正在运行，测试进程没有管理员权限，Wintun 与该服务并用仍缺实机验收。
+
+Windows 上配置策略和流量面板分别通过 5 项和 1 项单元测试。响应过滤器在默认特性下通过 91 项，关闭默认特性后通过 84 项。两个 `wasm32-unknown-unknown` 优化构建的摘要均与已记录的响应过滤器摘要一致。Corduit 实际加载编译后的模块，另行通过 12 项响应处理、1 项绑定授权、2 项面板、5 项配置策略和 1 项 FFI 保留订阅提供者的测试。这 21 项宿主测试单独计数。
+
+### `A693DAE2` 的 Windows 回环实测
+
+首次运行完成 44 次测量后中断。用同一程序重新开始十轮对照，保留第 4 轮耗时 3.797 秒的双向传输。按上传、下载、双向、八路的顺序，Corduit 对 Concord 分别赢 8、9、8、9 轮，对 mihomo 分别赢 9、10、7、8 轮。Corduit、Concord、mihomo 的八路中位数为 4,424.45、2,234.40、1,852.80 MiB/s。按十轮总字节数和总耗时计算，Corduit 双向速率为 493.36 MiB/s，低于 Concord 的 558.07 MiB/s。各轮 RTT P99 的中位数为 146.20 µs，Concord、mihomo 和 Corduit 基线分别为 158.10、6,563.10 和 140.35 µs。
+
+五轮恢复测试共验证 800 次重连和 200 次半关闭后的 400 MiB 回包。Corduit、Concord、mihomo 的重连回显中位数为 909.50、825.80 和 2,397.95 µs。TCP 和恢复共 75 次测量，每次在启动或结束时都观察到编译工具，无法据此判定空闲主机上的稳定排名。仅两份 Corduit 构建接收驱动的正常停机信号。[结果、进程采样与停机记录](Performance.md#缓冲区清理版的五方复测) · [中断记录](Performance.md#缓冲区清理版的首次运行中断)
+
+两种 Shadowsocks 负载在五份代理上各校验 10,000 条隧道。每次空闲后先逐条检查 400 条隧道，再在第一条隧道预热 32 次，测量 512 次单字节往返。Corduit 在 AES-128-GCM 和 2022-blake3-aes-128-gcm 下的 P99 中位数分别为 500.20 和 1,698.80 µs。两种方法对 mihomo 均只赢 2/5 轮。2022 的最高单轮 P99 为 11,690.30 µs，高于 Concord 的 8,747.40 µs。全部 50 次测量都观察到编译工具。[AES-128-GCM 记录](../benches/relay/windows-x64-2026-12-28-flow-guarded-repeat-ss.txt) · [2022 记录](../benches/relay/windows-x64-2026-12-28-flow-guarded-repeat-ss22.txt)
+
+### 短消息读取候选 `2208A8EB` 的 Windows 对照
+
+125 次测量全部完成。候选对 Concord 的上传和下载各赢 9/10 轮，双向和八路各赢 4/10 轮，双向对 mihomo 赢 3/10 轮。八路中位数为 3,648.55 MiB/s，低于 Concord 的 4,075.40 和上一版的 4,469.20。重连回显中位数从 648.70 增至 712.50 µs。两份 Corduit 构建各正常退出 25 次。
+
+预热后的单条 Shadowsocks 隧道在 AES-128-GCM 和 2022-blake3-aes-128-gcm 下的 P99 中位数为 268.00 和 212.30 µs，同轮上一版分别为 262.40 和 205.10 µs。每次测量至少有一次采样观察到编译工具，另有 17 次观察到 QEMU。只保留未观察到 QEMU 的八轮完整 TCP 对照，候选双向和八路中位数均低于 Concord。[全部记录和干扰复算](Performance.md#合并短消息读取的五方对照)
+
+### 转发回调异常隔离与依赖更新
+
+6 项公开 API 回归在修复前全部失败，修复后全部通过。测试覆盖设置超时、查询就绪源、拒绝设置超时、关闭异常、读取 panic 载荷、延迟握手和取消回调。一侧关闭异常时，转发器继续释放另一侧。Windows 隔离构建另通过 65 项定向单元测试、9 项公开 API 和模块层级检查，以及全目标全特性 Clippy。[故障回归](../tests/relay_faults.rs) · [转发关闭](../src/common/stream.rs) · [取消回调](../src/signal/cancel.rs)
+
+主工程和 fuzz 保留 Fastun 0.2.0，更新 flate2 至 1.2.0、proc-macro2 至 1.0.113、syn 至 3.0.11。Cargo 1.95 检查五份锁文件时没有其他兼容更新。OSV 对其中 158 个不同的仓库依赖版本未返回已知安全公告。[主锁文件](../Cargo.lock) · [fuzz 锁文件](../fuzz/Cargo.lock)
+
+Windows Release 驱动 `30458159` 使用 Rust 1.100.1 和默认特性构建。620 份构建输入均与通过定向验收的隔离副本一致，输入清单 SHA-256 为 `685ca87ca81cdb2cb7ca98e9b90bd42d1e10910a0bf5986333cf3f55dc7c6fec`。
+
+五方 TCP 对照完成十轮，校验 62.5 GiB。单路下载中位数为 932.75 MiB/s，双向为 769.10 MiB/s，低于 Concord 的 871.30 和 mihomo 的 970.25。八路合计为 3,925.20 MiB/s，旧 Corduit 为 4,768.32 MiB/s，逐一去除任一配对轮后仍然落后。RTT P99 中位数为 133.25 µs，最慢正常停机用时 292.323 ms。50 次测量均观察到编译工具，26 次观察到 QEMU。[十轮记录和逐轮复算](Performance.md#回调隔离与依赖更新后的五方复测)
+
+五轮恢复测试校验了 800 次重连和 200 次半关闭回包。Corduit 的重连回显中位数为 528.95 µs，Concord 和 mihomo 分别为 584.65 和 1,895.20 µs。Corduit 最慢重置为 495.00 µs，高于 Concord 的 179.30 和 mihomo 的 220.80 µs。Shadowsocks 2017 首批完成六次测量，随后 mihomo 启动时遇到 UDP 端口占用。脚本选取端口时已加入 TCP 与 UDP 的可用性检查。[恢复记录](../benches/relay/windows-x64-2026-12-28-flow-bounded-safe-recovery.txt) · [中断批次](../benches/relay/windows-x64-2026-12-28-flow-bounded-safe-ss-interrupted.txt)
+
+### Windows 集成版 `3C28D67D`
+
+五份代理在十轮 TCP 测量中共传输并校验 62.5 GiB。Corduit 四项吞吐对 Concord 各赢八轮。八路中位数为 4,863.50 MiB/s，Concord 和 mihomo 分别为 4,666.70 和 3,287.20 MiB/s。双向中位数比 mihomo 低 1.79%。计入第 10 轮耗时 1.070 秒的双向传输，双向合计速率比 Concord 低 0.28%。RTT P99 中位数为 139.20 µs，对 Concord 只赢四轮。50 次测量均观察到 QEMU 和编译工具。[完整记录及逐轮复算](Performance.md#短消息与套接字通知集成版的五方复测)
+
+五轮恢复测试中，800 次重连和 200 次半关闭后的回包均通过校验。Corduit 的重连回显中位数为 612.00 µs，最慢重置为 688.50 µs，Concord 最慢重置为 678.70 µs。所有边界采样均观察到 QEMU。[恢复记录](../benches/relay/windows-x64-2026-12-28-flow-bounded-recovery.txt)
+
+### Windows 上的历史转发测量
+
 `b0fa3a8` 与 Concord `v0.1.1+3` 在 Windows x64 上完成了 [64 次测量](../benches/relay/windows-x64-2026-12-25-owned.txt)。Corduit 的 TCP 下载和全双工吞吐中位数分别高 28.55% 和 16.21%，上传低 3.41%，八路下载低 1.62%，其中八路下载各赢四轮。TCP 代理 CPU 八轮均较低，中位数为 687.60 对 912.80 ms/GiB。UDP 吞吐中位数为每秒 31,065.50 对 29,898.80 次请求。脚本建连回显 P50 中位数为 474.50 对 1,142.90 µs。默认特性的 IPv4 回环测试不经过 QUIC、Linux `splice` 或系统 TUN。[配对差范围](Performance.md#转发缓冲区调整后的回环对照)
 
 ```powershell
@@ -471,7 +596,7 @@ Corduit 支持 Snell v3–v6、带 AmneziaWG 1.x 和 2.x 报文选项的 WireGua
 
 Mieru 使用 TCP 作为外层传输。SSH 支持 TCP 转发和可选的 OpenSSH 点对点 UDP 隧道。SSTP 支持 IPCP 和可选的 IPv6CP。SolidTCP 在 TUN 入口重组 IPv4 和 IPv6 报文，之后再校验传输层并分发 DNS。每个协议栈同时保留最多 64 组分片，每组从首个收到的分片起保留 60 秒。存在重叠的报文整组丢弃，其标识保留到超时。`rule-set:` 和 `geosite:` 已支持实时选择 DNS 上游和排除 Fake-IP。[重组实现](../src/netstack/solidtcp/fragment.rs) · [传输协议](Transports.zh-CN.md) · [DNS 配置](Configuration.md)
 
-五项隔离 tailnet 用例均在 Windows 上通过，覆盖 TCP 半关闭、UDP 来源身份、多回包和撤销现有流量的权限。真实入网及 ACL 验证需要获授权的 tailnet。Windows 验收环境中，Tailscale 返回 `NoState`，`adb devices -l` 未列出设备。Apple Packet Tunnel 的实际运行及按应用分流仍需在符合条件的设备上使用签名构建验证。[Tailnet 用例](../src/engine/outbound/tailscale/tests/mesh_tests.rs) · [Packet Tunnel](Apple-Packet-Tunnel.zh-CN.md)
+五项[隔离 Tailnet 用例](../src/engine/outbound/tailscale/tests/mesh_tests.rs)均在 Windows 上通过，覆盖 TCP 半关闭、UDP 来源身份、多回包和撤销现有流量的权限。12 月 28 日检查时，Windows 的 Tailscale 服务正在运行，网卡已启用。后端报告 `NoState`，没有分配 Tailnet 地址，网卡上的三条 IPv4 路由均在链路本地范围 `169.254.0.0/16` 内。Wintun 与系统 Tailscale 并用的实测仍需管理员权限、已连接的后端和获授权的 Tailnet 对端。[Apple Packet Tunnel](Apple-Packet-Tunnel.zh-CN.md) 的实际运行及按应用分流仍需在符合条件的设备上使用签名构建验证。
 
 ## 系统流量策略
 
@@ -492,6 +617,8 @@ Mieru 使用 TCP 作为外层传输。SSH 支持 TCP 转发和可选的 OpenSSH 
 
 x86_64 Alpine 隔离虚拟机在 Linux 6.12.123 上通过了 1,874 项全特性库测试、六项 DNS 联调、两项 HTTP 转发测试和 TUN、eBPF、透明 UDP 特权测试。Android 验收需使用对应 ABI 的 NDK 编译器链接 `linux_tun` 测试。在提供可写 cgroup v2 和 `/dev/net/tun` 的专用设备上，以 root 在 `unshare -n` 内运行 `--ignored --exact ebpf::runtime_uid_policy_forwards_dns_and_cleans_up_on_stop`。测试核对有标记与无标记的路由查询、双栈 DNS 回复、卸载，以及单独关闭 TUN 或停止内核后的清理结果。[测试源码](../tests/linux_tun/ebpf.rs)
 
+在 Ubuntu 24.04.5 x86_64、Linux 6.8.0-155 上，`global_capture_and_teardown` 在 TUN 运行期间通过 veth 向另一个网络命名空间发送 LocalSend 发现报文，并验证 TCP 53317 的双向传输。测试核对表 52 的双栈 Tailnet 路由在启动、启动失败回滚及停止后仍在。普通 TCP、DNS 和默认 Fake-IP 地址池仍进入 TUN。两项 UID 标记特权测试同样通过。[Linux 测试](../tests/linux_tun.rs) · [CI 调用](../.github/workflows/ci.yml)
+
 Android 全特性交叉检查覆盖 arm64、armv7、x86_64 和 i686。独立运行时测试使用内核为 6.6.50 的 x86_64 Android 15 模拟器，通过了 `ebpf::rooted_tun_forwards_host_routed_dns_and_stops`。该测试用宿主添加的路由验证了 fastun 双栈 DNS 转发，并确认停止内核后接口已移除。同一内核加载了 BPF 程序并通过策略路由校验，随后以 `EPERM` 拒绝 `BPF_LINK_CREATE`。Android 的 UID 接管仍需在允许挂载的设备上验证。[Android CI 矩阵](../.github/workflows/ci.yml)
 
 **Windows** 启动 Wintun 后，通过 `api::get_windows_route_manager()` 获取当前路由管理器并调用 `guard_applications(&paths)`。立即释放管理器的读锁，保留返回的 [WFP 句柄](../src/netstack/wfp.rs)。宿主可传入 1 至 256 个可执行文件的绝对路径，不能包含内核进程本身。WFP 阻止指定程序通过其他下一跳接口建立非回环连接，也会阻止走物理接口的排除路由。下一跳仍由路由表决定。系统 DNS 等独立服务代发的连接需要单独配置策略。
@@ -500,7 +627,7 @@ Android 全特性交叉检查覆盖 arm64、armv7、x86_64 和 i686。独立运�
 
 Wintun 通过 IP Helper 配置，需要 Windows 10 内部版本 18362 起提供的接口 DNS API。运行时按接口 LUID、目标前缀和下一跳记录路由。正常停止时只移除自行添加的地址，并逐项核对 MTU、接口跃点数和静态 IPv4 DNS，保留外部修改。清理失败时先重试停止。Windows 不支持对属性完全相同的重建路由进行原子比较和删除，应协调其他路由管理器，进程崩溃后复查适配器。
 
-特权测试覆盖 [BFE 会话隔离](../src/netstack/wfp/tests.rs)和[临时 Wintun 流量](../src/netstack/windows_route/adapter/integration.rs)。后者创建临时适配器，只为两个文档保留地址添加主机路由，用独立程序检查回环、双栈收发与拦截，再核对清理结果。仅在可丢弃的管理员测试环境执行。
+特权测试覆盖 BFE 会话隔离和临时 Wintun 流量。宿主有可用局域网路由时，后者检查 LocalSend 的组播出口，并使用独立程序核对回环、双栈收发、拦截和清理。请在可丢弃的管理员测试环境执行。[BFE 测试](../src/netstack/wfp/tests.rs) · [Wintun 测试](../src/netstack/windows_route/adapter/integration.rs)
 
 Windows 当前入口使用系统 WFP 与 Wintun。签名原生 BPF 驱动属于独立部署路径，需要专用构建、签名和设备验收。[eBPF for Windows 原生编译说明](https://github.com/microsoft/ebpf-for-windows/blob/main/docs/NativeCodeGeneration.md)
 

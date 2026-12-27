@@ -1,13 +1,17 @@
 //! Coordinate the process engine, TUN capture and its optional control servers.
-use crate::engine::Config;
+use crate::engine::{Config, Corduit, proxy::ProxyManager};
 use crate::error::{CorduitError, Result};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use crate::runtime::{CORDUIT_INSTANCE, tun_proxy_addr};
+use crate::runtime::tun_proxy_addr;
 use crate::runtime::{
-    ProfileProviders, enable_tun_mode_locked, install_instance_locked, reload_with, with_instance,
+    self, CORDUIT_INSTANCE, ProfileProviders, enable_tun_mode_locked, with_instance,
     with_instance_legacy, with_instance_or,
 };
 use crate::types::RpcServerStatus;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use super::controller::{ExternalController, ExternalControllerConfig, ExternalControllerHandle};
 
 // ============== Proxy Control API (Design Document Compliant) ==============
 fn apply_profile(
@@ -20,12 +24,71 @@ fn apply_profile(
         proxy_providers: profile.proxy_providers,
     };
     if reload {
-        reload_with(profile.config, providers)
+        reload_profile(profile.config, providers)
     } else {
         let _lifecycle = crate::runtime::TUN_LIFECYCLE_LOCK.lock();
-        install_instance_locked(profile.config, providers).and_then(|()| start_corduit_locked())
+        install_profile_locked(profile.config, providers).and_then(|()| start_corduit_locked())
     }
     .map_err(|e| e.to_string())
+}
+
+fn install_profile_locked(config: Config, providers: ProfileProviders) -> Result<()> {
+    runtime::install_instance_locked(config, providers, stop_profile_controller, reload_dashboard)
+}
+
+fn reload_with_controller(
+    engine: &mut Corduit,
+    config: Config,
+    reload: impl FnOnce(&mut Corduit, Config) -> Result<()>,
+) -> Result<()> {
+    let controller = engine
+        .is_running()?
+        .then(|| PreparedController::for_profile(&config.general))
+        .transpose()?;
+    reload(engine, config)?;
+    if let Some(controller) = controller {
+        controller.commit();
+    }
+    Ok(())
+}
+
+fn reload_profile(config: Config, providers: ProfileProviders) -> Result<()> {
+    runtime::reload_with(config, |engine, config| {
+        reload_with_controller(engine, config, |engine, config| {
+            engine
+                .reload_with_providers(config, providers.rule_providers, providers.proxy_providers)
+                .map_err(CorduitError::from)
+        })
+    })
+}
+
+fn reload_dashboard(manager: &Arc<ProxyManager>, config: Config) -> crate::engine::Result<()> {
+    runtime::reload_dashboard_for(
+        &CORDUIT_INSTANCE,
+        runtime::tun_attached,
+        manager,
+        config,
+        |engine, config| {
+            reload_with_controller(engine, config, |engine, config| {
+                engine.reload(config).map_err(CorduitError::from)
+            })
+        },
+    )
+    .map_err(|error| crate::engine::Error::config(error.to_string()))
+}
+
+pub fn initialize_corduit(config_json: String) -> Result<()> {
+    tracing::info!("Initializing corduit...");
+    let (config, providers) = runtime::parse_ffi_profile(&config_json)?;
+    let _lifecycle = runtime::TUN_LIFECYCLE_LOCK.lock();
+    install_profile_locked(config, providers)?;
+    tracing::info!("Corduit initialized successfully");
+    Ok(())
+}
+
+pub fn reload_corduit(config_json: String) -> Result<()> {
+    let (config, providers) = runtime::parse_ffi_profile(&config_json)?;
+    reload_profile(config, providers)
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -37,7 +100,7 @@ pub(crate) fn start_packet_flow_proxy(text: &str) -> Result<()> {
     if CORDUIT_INSTANCE.read().is_some() {
         return Err(CorduitError::Config("Proxy already initialized".into()));
     }
-    install_instance_locked(
+    install_profile_locked(
         profile.config,
         ProfileProviders {
             rule_providers: profile.rule_providers,
@@ -98,7 +161,7 @@ pub fn start_corduit() -> Result<()> {
 }
 
 fn start_corduit_locked() -> Result<()> {
-    let capture = with_instance(|corduit| {
+    let (capture, controller) = with_instance(|corduit| {
         if corduit.is_running()? {
             return Err(CorduitError::Config(
                 "Proxy service is already running".into(),
@@ -116,10 +179,14 @@ fn start_corduit_locked() -> Result<()> {
                 "tun.enable requires native desktop routing. Use the host VPN API on mobile".into(),
             ));
         }
-        Ok(general.tun.enable.then(|| general.mode.as_str().to_owned()))
+        Ok((
+            general.tun.enable.then(|| general.mode.as_str().to_owned()),
+            ExternalControllerConfig::from_general(general).map_err(CorduitError::Config)?,
+        ))
     })?;
     // Release the instance guard before TUN and the controller read the profile again.
     let startup = || -> Result<()> {
+        let controller = PreparedController::new(EXTERNAL_CONTROLLER.lock(), controller)?;
         with_instance(|corduit| corduit.start().map_err(CorduitError::from))?;
         if let Some(mode) = capture {
             let status = enable_tun_mode_locked(mode)?;
@@ -129,7 +196,8 @@ fn start_corduit_locked() -> Result<()> {
                 ));
             }
         }
-        start_external_controller_from_config().map_err(CorduitError::Internal)
+        controller.commit();
+        Ok(())
     };
     if let Err(error) = startup() {
         if let Err(rollback) = stop_corduit_locked() {
@@ -183,7 +251,9 @@ pub fn start_rpc_server(port: u16, token: Option<String>) -> std::result::Result
     let server = super::server::RpcServer::bind(addr, token)
         .map_err(|e| format!("Failed to bind RPC server on {addr}: {e}"))?;
     let bound = server.addr();
-    let handle = server.spawn();
+    let handle = server
+        .spawn()
+        .map_err(|e| format!("Failed to start RPC server on {bound}: {e}"))?;
 
     tracing::info!("RPC server listening on {bound} (token required)");
     *guard = Some(handle);
@@ -222,47 +292,123 @@ pub fn get_rpc_server_status() -> std::result::Result<RpcServerStatus, String> {
 // ==================== External controller (REST API) ====================
 
 /// Handle of the running external controller, if any.
-static EXTERNAL_CONTROLLER: std::sync::LazyLock<
-    parking_lot::Mutex<Option<super::controller::ExternalControllerHandle>>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
+struct RunningController {
+    requested: SocketAddr,
+    from_profile: bool,
+    handle: ExternalControllerHandle,
+}
+
+static EXTERNAL_CONTROLLER: parking_lot::Mutex<Option<RunningController>> =
+    parking_lot::Mutex::new(None);
+
+enum ControllerChange {
+    Keep,
+    Disable,
+    Update(SocketAddr, Arc<str>),
+    Replace(RunningController, Arc<str>),
+}
+
+/// A replacement listener accepts no authenticated requests until commit.
+/// Dropping the transaction after a failed start or reload releases its port.
+struct PreparedController<'a> {
+    current: parking_lot::MutexGuard<'a, Option<RunningController>>,
+    change: ControllerChange,
+}
+
+impl<'a> PreparedController<'a> {
+    fn new(
+        current: parking_lot::MutexGuard<'a, Option<RunningController>>,
+        config: Option<ExternalControllerConfig>,
+    ) -> Result<Self> {
+        let change = match config {
+            None if current.as_ref().is_some_and(|state| state.from_profile) => {
+                ControllerChange::Disable
+            }
+            None => ControllerChange::Keep,
+            Some(config) => {
+                let requested = config.addr;
+                let secret = Arc::from(config.secret.as_str());
+                if current.as_ref().is_some_and(|state| {
+                    state.handle.is_running()
+                        && (state.requested == requested || state.handle.addr() == requested)
+                }) {
+                    ControllerChange::Update(requested, secret)
+                } else {
+                    let handle = ExternalController::bind(config)
+                        .and_then(ExternalController::spawn_paused)
+                        .map_err(|error| {
+                            CorduitError::Config(format!(
+                                "Failed to start external controller on {requested}: {error}"
+                            ))
+                        })?;
+                    ControllerChange::Replace(
+                        RunningController {
+                            requested,
+                            from_profile: true,
+                            handle,
+                        },
+                        secret,
+                    )
+                }
+            }
+        };
+        Ok(Self { current, change })
+    }
+
+    fn for_profile(general: &crate::engine::config::GeneralConfig) -> Result<Self> {
+        let config =
+            ExternalControllerConfig::from_general(general).map_err(CorduitError::Config)?;
+        Self::new(EXTERNAL_CONTROLLER.lock(), config)
+    }
+
+    fn commit(mut self) {
+        match self.change {
+            ControllerChange::Keep => (),
+            ControllerChange::Disable => {
+                self.current.take();
+            }
+            ControllerChange::Update(requested, secret) => {
+                if let Some(active) = self.current.as_mut() {
+                    active.handle.set_secret(secret);
+                    active.requested = requested;
+                    active.from_profile = true;
+                }
+            }
+            ControllerChange::Replace(replacement, secret) => {
+                drop(self.current.take());
+                replacement.handle.set_secret(secret);
+                tracing::info!(addr = %replacement.handle.addr(), "external controller listening");
+                *self.current = Some(replacement);
+            }
+        }
+    }
+}
 
 /// Start the external controller.
 ///
-/// `external_controller` is a `host:port` address (see
-/// [`crate::engine::config::ExternalControllerConfig::parse`]). A non-loopback
-/// address requires a non-empty `secret`: the controller can select outbounds,
-/// switch the proxy mode and drop connections, so an unauthenticated public
-/// listener is refused rather than warned about.
+/// Every address requires an explicit secret. See [`ExternalControllerConfig::parse`].
 pub fn start_external_controller(
     external_controller: &str,
     secret: Option<String>,
 ) -> std::result::Result<(), String> {
     let mut guard = EXTERNAL_CONTROLLER.lock();
     if let Some(handle) = guard.as_ref()
-        && handle.is_running()
+        && handle.handle.is_running()
     {
         return Err("external controller is already running".to_string());
     }
 
-    let config = crate::engine::config::ExternalControllerConfig::parse(
-        external_controller,
-        secret.as_deref(),
-    )?;
-    let controller = super::controller::ExternalController::bind(config).map_err(|e| {
-        format!(
-            "Failed to bind the external controller on {}: {e}",
-            external_controller.trim()
-        )
-    })?;
-
-    let bound = controller.addr();
-    let handle = controller.spawn();
-    if handle.secret_required() {
-        tracing::info!("external controller listening on {bound} (secret required)");
-    } else {
-        tracing::info!("external controller listening on {bound} (loopback, no secret)");
-    }
-    *guard = Some(handle);
+    let config = ExternalControllerConfig::parse(external_controller, secret.as_deref())?;
+    let requested = config.addr;
+    let handle = ExternalController::bind(config)
+        .and_then(ExternalController::spawn)
+        .map_err(|e| format!("Failed to start external controller on {requested}: {e}"))?;
+    tracing::info!(addr = %handle.addr(), "external controller listening");
+    *guard = Some(RunningController {
+        requested,
+        from_profile: false,
+        handle,
+    });
     Ok(())
 }
 
@@ -273,31 +419,18 @@ pub fn start_external_controller(
 /// request to serve the dashboard API, so the engine honours it when it starts
 /// and says so when it cannot.
 pub fn start_external_controller_from_config() -> std::result::Result<(), String> {
-    let (requested, secret) = with_instance_legacy(|corduit| {
-        let config = corduit.config();
-        let general = &config.general;
-        Ok((general.external_controller.clone(), general.secret.clone()))
-    })?;
-
-    let Some(requested) = requested.filter(|value| !value.trim().is_empty()) else {
-        tracing::debug!("external-controller is not configured; the controller stays off");
-        return Ok(());
-    };
-
-    match start_external_controller(&requested, secret) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            tracing::warn!("external controller not started: {error}");
-            Ok(())
-        }
-    }
+    let _lifecycle = crate::runtime::TUN_LIFECYCLE_LOCK.lock();
+    with_instance_legacy(|corduit| {
+        PreparedController::for_profile(&corduit.config().general)
+            .map(|controller| controller.commit())
+            .map_err(|error| error.to_string())
+    })
 }
 
 /// Stop the external controller if it is running. Idempotent.
 pub fn stop_external_controller() -> std::result::Result<(), String> {
-    let mut guard = EXTERNAL_CONTROLLER.lock();
-    if let Some(handle) = guard.take() {
-        handle.stop();
+    if let Some(controller) = EXTERNAL_CONTROLLER.lock().take() {
+        controller.handle.stop();
         tracing::info!("external controller stopped");
     } else {
         tracing::debug!("external controller was not running");
@@ -305,11 +438,18 @@ pub fn stop_external_controller() -> std::result::Result<(), String> {
     Ok(())
 }
 
+fn stop_profile_controller() {
+    let mut controller = EXTERNAL_CONTROLLER.lock();
+    if controller.as_ref().is_some_and(|state| state.from_profile) {
+        controller.take();
+    }
+}
+
 /// Report whether the external controller is running and where.
 pub fn get_external_controller_status()
 -> std::result::Result<crate::types::ExternalControllerStatus, String> {
     let guard = EXTERNAL_CONTROLLER.lock();
-    Ok(match guard.as_ref() {
+    Ok(match guard.as_ref().map(|state| &state.handle) {
         Some(handle) if handle.is_running() => crate::types::ExternalControllerStatus {
             running: true,
             addr: Some(handle.addr().to_string()),

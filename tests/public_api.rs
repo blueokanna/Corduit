@@ -26,6 +26,9 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
+#[path = "public_api/relay.rs"]
+mod relay;
+
 /// A port that is free *now*.
 ///
 /// Binding port `0` and dropping the listener leaves the OS free to hand the
@@ -95,15 +98,18 @@ fn spawn_echo_server() -> SocketAddr {
     addr
 }
 
-/// One SOCKS5 round trip through the engine's mixed inbound to `target`.
+/// Open a SOCKS5 tunnel through the engine's mixed inbound to `target`.
 ///
 /// The client is hand-written on purpose: a test that borrowed the crate's own
 /// SOCKS5 code would agree with a bug in it.
-fn socks5_round_trip(proxy_port: u16, target: SocketAddr, payload: &[u8]) -> (TcpStream, Vec<u8>) {
+fn socks5_connect(proxy_port: u16, target: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("connect to the inbound");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("a read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .expect("a write timeout");
 
     stream.write_all(&[0x05, 0x01, 0x00]).expect("greeting");
     let mut greeting = [0u8; 2];
@@ -129,7 +135,11 @@ fn socks5_round_trip(proxy_port: u16, target: SocketAddr, payload: &[u8]) -> (Tc
         &[0x05, 0x00],
         "CONNECT must succeed: {reply:?}"
     );
+    stream
+}
 
+fn socks5_round_trip(proxy_port: u16, target: SocketAddr, payload: &[u8]) -> (TcpStream, Vec<u8>) {
+    let mut stream = socks5_connect(proxy_port, target);
     stream.write_all(payload).expect("payload");
     let mut echoed = vec![0u8; payload.len()];
     stream.read_exact(&mut echoed).expect("echo");
@@ -263,6 +273,7 @@ fn the_public_facade_drives_a_full_lifecycle() {
     assert!(set_proxy_mode(99).is_err());
     assert_eq!(corduit::api::get_proxy_mode().unwrap(), before);
     set_proxy_mode(2).expect("direct");
+    relay::verify_duplex_tunnels(port);
     set_proxy_mode(0).expect("back to the profile's mode");
 
     let version = corduit::rpc::dispatch("get_version", &nextjson::Value::Null)

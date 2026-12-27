@@ -33,7 +33,7 @@ use crate::common::stream::BoxStream;
 use crate::engine::config::shadowsocks_options::Plugin;
 use crate::engine::error::{Error, Result};
 use crate::protocol::obfs::{HttpObfsStream, TlsObfsStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 impl Plugin {
@@ -69,7 +69,9 @@ impl Plugin {
                 skip_cert_verify,
                 headers,
             } => {
-                let tcp = dial(server, port, timeout)?;
+                let end = Instant::now() + timeout;
+                let tcp = std::sync::Arc::new(dial(server, port, timeout)?);
+                let clock = crate::common::stream::handshake::socket_deadline(&tcp, end)?;
                 let stream: BoxStream = if *tls {
                     let connector =
                         crate::engine::tls::TlsConnector::new(crate::engine::tls::ClientConfig {
@@ -83,15 +85,21 @@ impl Plugin {
                             source: None,
                         })?;
                     connector
-                        .connect(tcp, sni)
+                        .connect_shared(tcp.clone(), sni, &[])
+                        .map(|(stream, _)| stream)
                         .map_err(crate::engine::tls::handshake_error)?
                 } else {
-                    Box::new(tcp)
+                    Box::new(crate::common::shared_socket::SharedTcpStream::from_arc(
+                        tcp.clone(),
+                    ))
                 };
-                let ws = crate::protocol::ws::WebSocket::connect(stream, host, path, headers)
-                    .map_err(|e| {
-                        Error::network(format!("v2ray-plugin WebSocket handshake failed: {e}"))
-                    })?;
+                let handshake =
+                    crate::protocol::ws::WebSocket::connect(stream, host, path, headers);
+                drop(clock);
+                crate::common::stream::handshake::left(end)?;
+                let ws = handshake.map_err(|e| {
+                    Error::network(format!("v2ray-plugin WebSocket handshake failed: {e}"))
+                })?;
                 debug!("v2ray-plugin: websocket transport up (tls={tls}, mux={mux})");
                 if *mux {
                     Ok(Box::new(super::v2ray_mux::MuxStream::new(ws)))
@@ -123,7 +131,6 @@ fn dial(server: &str, port: u16, timeout: Duration) -> Result<std::net::TcpStrea
         .map_err(|e| Error::network(format!("set read timeout: {e}")))?;
     tcp.set_write_timeout(Some(timeout))
         .map_err(|e| Error::network(format!("set write timeout: {e}")))?;
-    tcp.set_nodelay(true).ok();
     Ok(tcp)
 }
 

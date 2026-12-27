@@ -917,8 +917,13 @@ impl OutboundManager {
         policy: Option<crate::dns::engine_resolver::PolicyLookup>,
     ) -> Result<Self> {
         let isolated = local.is_some();
-        let (tracker, dial) =
-            local.unwrap_or_else(|| (global_tracker(), DialContext::process_default()));
+        let (tracker, dial) = local.unwrap_or_else(|| {
+            (
+                Arc::new(global_tracker().with_profile_timeouts()),
+                DialContext::process_default(),
+            )
+        });
+        tracker.set_relay_timeouts(&config.read().general);
         let manager = Self {
             config,
             proxy_providers: Arc::new(ProxyProviderManager::new_isolated(

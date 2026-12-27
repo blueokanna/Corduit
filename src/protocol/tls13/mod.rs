@@ -46,6 +46,8 @@ pub(crate) mod record;
 
 #[cfg(feature = "tls13")]
 pub(crate) mod client;
+#[cfg(any(feature = "tls13", feature = "quic"))]
+pub(crate) mod server_cert;
 
 use alloc::string::{String, ToString};
 use core::fmt;

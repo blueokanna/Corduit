@@ -218,8 +218,7 @@ fn serve_connection(
     let _ = stream.set_write_timeout(Some(RELAY_TIMEOUT));
     crate::engine::outbound::relay_inbound(
         outbound.as_ref(),
-        stream,
-        slot,
+        Accepted { stream, peer, slot },
         &target,
         tracker,
         tracked,

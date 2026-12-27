@@ -1,5 +1,5 @@
-//! Split defaults preserve more specific LAN routes. Only successful additions
-//! enter the journal, including when startup fails halfway through a family.
+//! Capture prefixes leave LAN and mesh routes outside TUN. Only successful
+//! additions enter the journal, including when startup fails halfway through a family.
 use super::{IpAddr, NetStackError, Result};
 use ipnet::IpNet;
 
@@ -7,7 +7,7 @@ use ipnet::IpNet;
 /// separately on [`crate::netstack::TunConfig`] before opening the device.
 #[derive(Debug, Clone)]
 pub struct DesktopRouteOptions {
-    /// Install split defaults and physical bypass routes for available families.
+    /// Install automatic capture and physical bypass routes for available families.
     pub auto_route: bool,
     /// Require both IPv4 and IPv6 egress before enabling automatic routing.
     pub strict_route: bool,
@@ -256,7 +256,13 @@ fn plan(
         .filter(|net| !(net.addr().is_loopback() && net.broadcast().is_loopback()))
         .collect();
     let prefixes = IpNet::aggregate(&prefixes);
-    for network in prefixes.iter().copied().filter(|net| net.prefix_len() > 1) {
+    use crate::tun_config::{capture_prefixes, outside_system_bypass};
+    for network in prefixes
+        .iter()
+        .copied()
+        .filter(|net| net.prefix_len() > 1)
+        .flat_map(outside_system_bypass)
+    {
         if let Some(default) = &defaults[usize::from(network.addr().is_ipv6())] {
             routes.push(Route {
                 network,
@@ -266,35 +272,16 @@ fn plan(
             });
         }
     }
-    for (family, networks) in [["0.0.0.0/1", "128.0.0.0/1"], ["::/1", "8000::/1"]]
-        .iter()
-        .enumerate()
-    {
-        let Some(default) = &defaults[family] else {
-            continue;
-        };
-        for network in networks {
-            let network: IpNet = network.parse().expect("split default prefix");
-            // A /0 or /1 bypass takes the place of a capture half. Never
-            // replace the system default or compete with it at the same prefix.
-            let bypass = prefixes.iter().any(|net| net.contains(&network));
+    for network in capture_prefixes(&prefixes) {
+        if defaults[usize::from(network.addr().is_ipv6())].is_some() {
             routes.push(Route {
                 network,
-                interface: if bypass {
-                    default.interface.clone()
-                } else {
-                    tun.into()
-                },
-                gateway: if bypass {
-                    default.gateway.clone()
-                } else {
-                    None
-                },
-                capture: !bypass,
+                interface: tun.into(),
+                gateway: None,
+                capture: true,
             });
         }
     }
-    routes.sort_by_key(|route| route.capture);
     Ok(routes)
 }
 
@@ -302,41 +289,30 @@ fn plan(
 // ranges. Iterating one address at a time can hang even on a single IPv6 /64.
 fn probe(route: &Route, routes: &[Route]) -> Result<IpAddr> {
     let net = route.network;
-    if net.prefix_len() != 1 {
-        return Ok(net
-            .hosts()
+    let interior = || {
+        net.hosts()
             .nth(137)
             .or_else(|| net.hosts().next())
-            .unwrap_or(net.addr()));
-    }
-    let preferred = match (net.addr().is_ipv6(), net.addr().is_unspecified()) {
-        (false, true) => ["64.6.64.6", "1.1.1.1"],
-        (false, false) => ["203.0.113.137", "198.51.100.137"],
-        (true, true) => ["2001:db8:ffff::137", "2606:4700:4700::1111"],
-        (true, false) => ["fd12:3456:789a::137", "fc12:3456:789a::137"],
+            .unwrap_or(net.addr())
     };
-    for ip in preferred {
-        let ip = ip.parse::<IpAddr>()?;
-        if !route.capture || !routes.iter().any(|r| !r.capture && r.network.contains(&ip)) {
-            return Ok(ip);
-        }
+    if !route.capture {
+        return Ok(interior());
     }
     let mut blocked: Vec<IpNet> = routes
         .iter()
         .filter(|r| !r.capture)
         .map(|r| r.network)
         .collect();
-    blocked.extend(
-        [
-            "0.0.0.0/8",
-            "127.0.0.0/8",
-            "224.0.0.0/3",
-            "::/127",
-            "fe80::/10",
-            "ff00::/8",
-        ]
-        .map(|s| s.parse::<IpNet>().expect("reserved network")),
-    );
+    blocked.push("::/127".parse().expect("local IPv6 addresses"));
+    let preferred = ["64.6.64.6", "203.0.113.137", "2001:db8:ffff::137"]
+        .map(|text| text.parse::<IpAddr>().expect("probe address"));
+    if let Some(ip) = preferred
+        .into_iter()
+        .chain([interior()])
+        .find(|ip| net.contains(ip) && !blocked.iter().any(|prefix| prefix.contains(ip)))
+    {
+        return Ok(ip);
+    }
     blocked.sort_unstable_by_key(IpNet::network);
     let mut ip = net.network();
     for prefix in blocked {
@@ -356,8 +332,8 @@ fn probe(route: &Route, routes: &[Route]) -> Result<IpAddr> {
     Ok(ip)
 }
 
-// Query the kernel without sending packets. Check both halves of each family
-// and repeat with a physical scope to catch a bypass that still selects TUN.
+// Query the kernel without sending packets. Repeat with a physical scope to
+// verify that protected sockets can still use the original egress.
 fn verify_routes(
     routes: &[Route],
     defaults: &[Option<DefaultRoute>; 2],
@@ -414,10 +390,14 @@ impl Journal {
         mut apply: impl FnMut(&Route, bool) -> Result<bool>,
         verify: impl FnOnce(&[Route]) -> Result<()>,
     ) -> Result<()> {
+        self.0
+            .try_reserve(routes.len())
+            .map_err(|error| NetStackError::RoutingError(error.to_string()))?;
         let installed = routes.iter().try_for_each(|route| {
             // Reused physical routes must be verified but never deleted.
-            if apply(route, true)? {
-                self.0.push(route.clone());
+            let owned = route.clone();
+            if apply(&owned, true)? {
+                self.0.push(owned);
             }
             Ok(())
         });

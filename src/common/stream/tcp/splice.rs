@@ -258,14 +258,15 @@ mod tests {
         cancelled.cancel();
         let mut pump = Pump::default();
         let mut dir = bulk();
-        dir.pump(&src, &dst, &cancelled, &mut pump).unwrap();
+        dir.pump(&mut &src, &mut &dst, &cancelled, &mut pump)
+            .unwrap();
         assert!(!dir.eof && dir.pending.is_none());
         assert_eq!(dir.transferred, 0);
         let live = CancellationToken::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !dir.eof {
             assert!(Instant::now() < deadline);
-            dir.pump(&src, &dst, &live, &mut pump).unwrap();
+            dir.pump(&mut &src, &mut &dst, &live, &mut pump).unwrap();
         }
         let mut received = Vec::new();
         reader.read_to_end(&mut received).unwrap();
@@ -290,7 +291,7 @@ mod tests {
             })),
             downstream: None,
         };
-        let mut duplex = Duplex::new(Duration::from_secs(10));
+        let mut duplex = Duplex::new(Duration::from_secs(10), Default::default());
         let mut pump = Pump::default();
         let token = CancellationToken::new();
         let mut buf = vec![0; 16 * 1024];
@@ -316,7 +317,7 @@ mod tests {
                 }; 2];
                 assert!(
                     duplex
-                        .advance([&src, &dst], ready, &token, &accounting, &mut pump)
+                        .advance(&mut [&src, &dst], ready, &token, &accounting, &mut pump)
                         .unwrap()
                 );
             }
@@ -342,7 +343,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !dir.eof {
                 assert!(Instant::now() < deadline);
-                dir.pump(&src, &dst, &token, &mut pump).unwrap();
+                dir.pump(&mut &src, &mut &dst, &token, &mut pump).unwrap();
                 let fd = pump
                     .splice
                     .empty
@@ -400,7 +401,7 @@ mod tests {
             });
             while !dir.eof {
                 assert!(Instant::now() < deadline);
-                dir.pump(&src, &dst, &token, &mut pump).unwrap();
+                dir.pump(&mut &src, &mut &dst, &token, &mut pump).unwrap();
                 std::thread::yield_now();
             }
             assert_eq!(drain.join().unwrap(), data);
@@ -483,7 +484,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !dir.eof {
                 assert!(Instant::now() < deadline);
-                dir.pump(&src, &dst, &token, &mut pump).unwrap();
+                dir.pump(&mut &src, &mut &dst, &token, &mut pump).unwrap();
             }
             let mut received = Vec::new();
             reader.read_to_end(&mut received).unwrap();

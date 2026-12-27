@@ -302,7 +302,12 @@ pub(crate) fn connect_shared(
         ..options.tls_config(alpn, unix_now_i64())
     };
 
-    let tls = tls13_connect(reader, writer, config).map_err(|e| match e {
+    let end = std::time::Instant::now() + read;
+    let deadline = crate::common::stream::handshake::socket_deadline(&stream, end).map_err(wire)?;
+    let handshake = tls13_connect(reader, writer, config);
+    drop(deadline);
+    crate::common::stream::handshake::left(end).map_err(wire)?;
+    let tls = handshake.map_err(|e| match e {
         Tls13Error::Certificate(m) => RealityError::Fallback(m),
         other => RealityError::Wire(other.to_string()),
     })?;

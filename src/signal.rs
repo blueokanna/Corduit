@@ -7,6 +7,14 @@ use cancel::{CancelRegistration, CancellationToken};
 use parking_lot::Mutex;
 use std::sync::OnceLock;
 
+/// Release a caught panic without letting a custom payload's destructor unwind
+/// across the same boundary.
+pub(crate) fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(payload);
+    }
+}
+
 /// Generation checks protect buffered data. In-flight socket reads and full
 /// queues also need an event to release them when there is no more traffic.
 #[derive(Default)]

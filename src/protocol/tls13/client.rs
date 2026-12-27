@@ -29,7 +29,7 @@
 
 use super::codec::{
     self, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_KEY_UPDATE, HS_NEW_SESSION_TICKET,
-    HS_SERVER_HELLO, read_hs_message, take_hs_message,
+    HS_SERVER_HELLO, read_hs_message,
 };
 use super::fingerprint::{self, ClientHelloSpec, Fingerprint};
 use super::key_schedule::{HandshakeSecrets, SuiteHash, TrafficKey};
@@ -47,8 +47,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use courierust::courierust_tls::x509::{self, Certificate, RootStore};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
+
+const MAX_HANDSHAKE_BUFFER: usize = 1024 * 1024;
+const MAX_POST_HANDSHAKE_BUFFER: usize = 128 * 1024 + 32;
 
 /// How the server is authenticated.
 pub trait ServerAuth: Send {
@@ -70,8 +73,7 @@ pub trait ServerAuth: Send {
     ) -> Result<()>;
 }
 
-/// The default authentication: x509 chain validation against a root store
-/// plus hostname matching (RFC 8446 §4.4.2.4).
+/// The default authentication: X.509 trust chain, certificate usage and server name.
 pub struct X509ServerAuth {
     roots: RootStore,
     server_name: String,
@@ -101,15 +103,8 @@ impl ServerAuth for X509ServerAuth {
         if !self.verify {
             return Ok(());
         }
-        x509::validate_chain(&self.roots, chain, self.now)
-            .map_err(|e| Tls13Error::Certificate(e.to_string()))?;
-        if !x509::hostname_matches(&self.server_name, &leaf.dns_names, &leaf.ip_names) {
-            return Err(Tls13Error::Certificate(format!(
-                "server name '{}' does not match the certificate",
-                self.server_name
-            )));
-        }
-        Ok(())
+        super::server_cert::verify(&self.roots, &self.server_name, self.now, leaf, chain)
+            .map_err(|e| Tls13Error::Certificate(e.to_string()))
     }
 }
 
@@ -271,12 +266,12 @@ pub fn connect<R: Read, W: Write>(
 
     write_all(
         &mut writer,
-        &plaintext_record(CONTENT_HANDSHAKE, &client_hello),
+        &plaintext_record(CONTENT_HANDSHAKE, &client_hello)?,
     )?;
     if config.compatibility_ccs && !matches!(config.fingerprint, Fingerprint::Off) {
         write_all(
             &mut writer,
-            &plaintext_record(CONTENT_CHANGE_CIPHER_SPEC, &[0x01]),
+            &plaintext_record(CONTENT_CHANGE_CIPHER_SPEC, &[0x01])?,
         )?;
     }
 
@@ -327,17 +322,16 @@ pub fn connect<R: Read, W: Write>(
     let mut pending: Vec<u8> = Vec::new();
 
     while server_finished_msg.is_none() {
-        let (outer, payload) = read_record(&mut reader)?;
-        let plaintext = match outer {
-            CONTENT_CHANGE_CIPHER_SPEC => continue,
-            CONTENT_ALERT => return Err(alert_error(&payload)),
+        let (header, payload) = read_record(&mut reader)?;
+        let plaintext = match header[0] {
+            CONTENT_CHANGE_CIPHER_SPEC if payload == [1] && pending.is_empty() => continue,
             CONTENT_HANDSHAKE => {
                 return Err(Tls13Error::Protocol(
                     "unprotected handshake record after ServerHello".into(),
                 ));
             }
             CONTENT_APPLICATION_DATA => {
-                let (inner, data) = read_protector.open(&payload)?;
+                let (inner, data) = read_protector.open(&header, &payload)?;
                 match inner {
                     CONTENT_HANDSHAKE => data,
                     CONTENT_ALERT => return Err(alert_error(&data)),
@@ -354,6 +348,11 @@ pub fn connect<R: Read, W: Write>(
                 )));
             }
         };
+        if pending.len() + plaintext.len() > MAX_HANDSHAKE_BUFFER {
+            return Err(Tls13Error::Protocol(
+                "TLS handshake message exceeds the buffer limit".into(),
+            ));
+        }
         pending.extend_from_slice(&plaintext);
 
         while let Some((ty, _body, used)) = read_hs_message(&pending) {
@@ -378,8 +377,10 @@ pub fn connect<R: Read, W: Write>(
                     transcript.extend_from_slice(&msg);
                 }
                 HS_CERTIFICATE => {
-                    if leaf.is_some() {
-                        return Err(Tls13Error::Protocol("duplicate Certificate".into()));
+                    if !saw_ee || leaf.is_some() {
+                        return Err(Tls13Error::Protocol(
+                            "unexpected Certificate in server flight".into(),
+                        ));
                     }
                     let chain = parse_certificate_message(body)?;
                     let der = chain
@@ -433,6 +434,12 @@ pub fn connect<R: Read, W: Write>(
                     transcript.extend_from_slice(&msg);
                 }
                 codec::HS_FINISHED => {
+                    require_certificate_verify(leaf.is_some(), saw_cert_verify)?;
+                    if used != pending.len() {
+                        return Err(Tls13Error::Protocol(
+                            "trailing handshake bytes after Finished".into(),
+                        ));
+                    }
                     if body.len() != hash.len() {
                         return Err(Tls13Error::Protocol("invalid Finished length".into()));
                     }
@@ -444,10 +451,6 @@ pub fn connect<R: Read, W: Write>(
                         ));
                     }
                     server_finished_msg = Some(msg.clone());
-                }
-                HS_NEW_SESSION_TICKET => {
-                    // Post-handshake and not part of the transcript. No PSK
-                    // resumption is offered, so the ticket is discarded.
                 }
                 HS_KEY_UPDATE => {
                     return Err(Tls13Error::Protocol(
@@ -464,7 +467,6 @@ pub fn connect<R: Read, W: Write>(
         }
     }
 
-    require_certificate_verify(leaf.is_some(), saw_cert_verify)?;
     let server_finished_msg = server_finished_msg.expect("loop exits only on Finished");
 
     // Transcript through the server Finished → application secrets and the
@@ -503,8 +505,10 @@ pub fn connect<R: Read, W: Write>(
         consumed: 0,
         socket: None,
         read_buf: Vec::new(),
+        post_handshake: Vec::new(),
         closed: false,
         peer_closed: false,
+        failed: false,
         key_update_response: false,
         shutdown_hook: config.shutdown_hook,
     })
@@ -529,8 +533,11 @@ pub struct Tls13Stream<R, W> {
     socket: Option<crate::common::shared_socket::SharedTcpStream>,
     /// Raw socket bytes of an incomplete record.
     read_buf: Vec<u8>,
+    /// Post-handshake messages may span several protected records.
+    post_handshake: Vec<u8>,
     closed: bool,
     peer_closed: bool,
+    failed: bool,
     key_update_response: bool,
     /// Half-close hook supplied by the caller (see `Tls13ClientConfig`).
     shutdown_hook: Option<Arc<dyn Fn(std::net::Shutdown) -> std::io::Result<()> + Send + Sync>>,
@@ -577,27 +584,43 @@ impl<R: Read, W: Write> Tls13Stream<R, W> {
 
     /// Send `close_notify` and close the write side (RFC 8446 §6.1).
     pub fn close_notify(&mut self) -> std::io::Result<()> {
+        self.check_failed()?;
         if self.closed {
             return Ok(());
         }
         self.closed = true;
         let alert = [ALERT_WARNING, 0 /* close_notify */];
-        let record = self
-            .write
-            .seal(CONTENT_ALERT, &alert)
-            .map_err(to_io_error)?;
-        self.writer.write_all(&record)?;
-        self.writer.flush()
+        self.write_record(CONTENT_ALERT, &alert)?;
+        self.flush()
     }
 
     /// Send a `KeyUpdate` and roll the write key (RFC 8446 §4.6.3).
-    fn key_update(&mut self, request_peer_update: bool) -> Result<()> {
+    fn key_update(&mut self, request_peer_update: bool) -> io::Result<()> {
         let msg = codec::hs_message(HS_KEY_UPDATE, &[request_peer_update as u8]);
-        let record = self.write.seal(CONTENT_HANDSHAKE, &msg)?;
-        write_all(&mut self.writer, &record)?;
-        self.write_secret = self.hash.next_traffic_secret(&self.write_secret);
-        let (key, iv) = TrafficKey::derive(self.suite, self.hash, &self.write_secret)?;
+        let next = self.hash.next_traffic_secret(&self.write_secret);
+        let (key, iv) = TrafficKey::derive(self.suite, self.hash, &next).map_err(to_io_error)?;
+        self.write_record(CONTENT_HANDSHAKE, &msg)?;
+        self.write_secret = next;
         self.write.rekey(key, iv);
+        Ok(())
+    }
+
+    fn check_failed(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS record stream failed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_record(&mut self, ty: u8, data: &[u8]) -> io::Result<()> {
+        // A partial wire write cannot be retried with a new record sequence.
+        self.failed = true;
+        let record = self.write.seal(ty, data).map_err(to_io_error)?;
+        self.writer.write_all(&record)?;
+        self.failed = false;
         Ok(())
     }
 
@@ -622,30 +645,52 @@ impl<R: Read, W: Write> Tls13Stream<R, W> {
         }
     }
 
+    fn read_post_handshake(&mut self, mut data: Vec<u8>) -> Result<()> {
+        if !self.post_handshake.is_empty() {
+            self.post_handshake.append(&mut data);
+            data = std::mem::take(&mut self.post_handshake);
+        }
+        let mut pos = 0;
+        while let Some((ty, body, len)) = read_hs_message(&data[pos..]) {
+            pos += len;
+            if ty == HS_KEY_UPDATE && pos != data.len() {
+                return Err(Tls13Error::Protocol("KeyUpdate must end its record".into()));
+            }
+            self.on_post_handshake(body, ty)?;
+        }
+        let suffix = &data[pos..];
+        if suffix.len() > MAX_POST_HANDSHAKE_BUFFER {
+            return Err(Tls13Error::Protocol(
+                "post-handshake TLS message exceeds the buffer limit".into(),
+            ));
+        }
+        self.post_handshake.extend_from_slice(suffix);
+        Ok(())
+    }
+
     /// Decrypt the next application-data run into `self.plaintext`.
     ///
     /// `Ok(false)` means the peer closed cleanly (`close_notify`).
     fn fill_plaintext(&mut self) -> std::io::Result<bool> {
         loop {
+            let mut needed = 5;
             if self.read_buf.len() >= 5 {
                 let (outer, len) = parse_record_header(&self.read_buf).map_err(to_io_error)?;
-                if self.read_buf.len() >= 5 + len {
-                    let body = &self.read_buf[5..5 + len];
-                    let opened = match outer {
-                        CONTENT_CHANGE_CIPHER_SPEC if body == [1] => None,
-                        CONTENT_APPLICATION_DATA => {
-                            Some(self.read.open(body).map_err(to_io_error)?)
-                        }
-                        other => {
-                            return Err(to_io_error(Tls13Error::Protocol(format!(
-                                "unprotected post-handshake record type {other}"
-                            ))));
-                        }
-                    };
-                    self.read_buf.drain(..5 + len);
-                    let Some((inner, data)) = opened else {
-                        continue;
-                    };
+                if outer != CONTENT_APPLICATION_DATA {
+                    return Err(to_io_error(Tls13Error::Protocol(format!(
+                        "unprotected post-handshake record type {outer}"
+                    ))));
+                }
+                needed += len;
+                if self.read_buf.len() == needed {
+                    let (header, body) = self.read_buf.split_first_chunk::<5>().unwrap();
+                    let (inner, data) = self.read.open(header, body).map_err(to_io_error)?;
+                    self.read_buf.clear();
+                    if inner != CONTENT_HANDSHAKE && !self.post_handshake.is_empty() {
+                        return Err(to_io_error(Tls13Error::Protocol(
+                            "interleaved post-handshake records".into(),
+                        )));
+                    }
                     match inner {
                         CONTENT_APPLICATION_DATA => {
                             if !data.is_empty() {
@@ -656,25 +701,19 @@ impl<R: Read, W: Write> Tls13Stream<R, W> {
                             continue;
                         }
                         CONTENT_HANDSHAKE => {
-                            let mut pos = 0usize;
-                            while let Some((ty, msg_body)) = take_hs_message(&data, &mut pos) {
-                                self.on_post_handshake(msg_body, ty).map_err(to_io_error)?;
-                            }
+                            self.read_post_handshake(data).map_err(to_io_error)?;
                             continue;
                         }
                         CONTENT_ALERT => {
-                            let (level, desc) = alert_parts(&data);
-                            if desc == 0 {
+                            let (level, desc) = (data[0], data[1]);
+                            if level == ALERT_WARNING && desc == 0 {
                                 self.peer_closed = true;
                                 return Ok(false);
                             }
-                            if level == ALERT_FATAL {
-                                return Err(to_io_error(Tls13Error::Alert {
-                                    level,
-                                    description: desc,
-                                }));
-                            }
-                            continue;
+                            return Err(to_io_error(Tls13Error::Alert {
+                                level,
+                                description: desc,
+                            }));
                         }
                         other => {
                             return Err(to_io_error(Tls13Error::Protocol(format!(
@@ -686,15 +725,16 @@ impl<R: Read, W: Write> Tls13Stream<R, W> {
             }
 
             let mut chunk = [0u8; 4096];
-            match self.reader.read(&mut chunk) {
+            let limit = chunk.len().min(needed - self.read_buf.len());
+            match self.reader.read(&mut chunk[..limit]) {
                 Ok(0) => {
-                    if self.read_buf.is_empty() {
-                        self.peer_closed = true;
-                        return Ok(false);
-                    }
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
-                        "connection closed in the middle of a record",
+                        if self.read_buf.is_empty() && self.post_handshake.is_empty() {
+                            "TLS transport closed without close_notify"
+                        } else {
+                            "TLS transport closed during a record or handshake message"
+                        },
                     ));
                 }
                 Ok(n) => self.read_buf.extend_from_slice(&chunk[..n]),
@@ -707,11 +747,25 @@ impl<R: Read, W: Write> Tls13Stream<R, W> {
 
 impl<R: Read, W: Write> Read for Tls13Stream<R, W> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty()
-            || (self.consumed == self.plaintext.len()
-                && (self.peer_closed || !self.fill_plaintext()?))
-        {
+        if buf.is_empty() {
             return Ok(0);
+        }
+        self.check_failed()?;
+        if self.consumed == self.plaintext.len() {
+            if self.peer_closed {
+                return Ok(0);
+            }
+            match self.fill_plaintext() {
+                Ok(false) => return Ok(0),
+                Ok(true) => (),
+                Err(error) => {
+                    self.failed = !matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    );
+                    return Err(error);
+                }
+            }
         }
         let remaining = &self.plaintext[self.consumed..];
         let n = buf.len().min(remaining.len());
@@ -723,6 +777,10 @@ impl<R: Read, W: Write> Read for Tls13Stream<R, W> {
 
 impl<R: Read, W: Write> Write for Tls13Stream<R, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.check_failed()?;
         if self.closed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -730,21 +788,21 @@ impl<R: Read, W: Write> Write for Tls13Stream<R, W> {
             ));
         }
         if self.key_update_response {
+            self.key_update(false)?;
             self.key_update_response = false;
-            self.key_update(false).map_err(to_io_error)?;
         }
-        for chunk in buf.chunks(MAX_PLAINTEXT) {
-            let record = self
-                .write
-                .seal(CONTENT_APPLICATION_DATA, chunk)
-                .map_err(to_io_error)?;
-            self.writer.write_all(&record)?;
-        }
-        Ok(buf.len())
+        let len = buf.len().min(MAX_PLAINTEXT);
+        self.write_record(CONTENT_APPLICATION_DATA, &buf[..len])?;
+        Ok(len)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
+        self.check_failed()?;
+        if let Err(error) = self.writer.flush() {
+            self.failed = true;
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -752,6 +810,11 @@ impl<R: Read, W: Write> Write for Tls13Stream<R, W> {
 /// any socket handles the caller can move into a relay thread. Half-close goes
 /// through the caller-supplied hook.
 impl<R: Read + Send, W: Write + Send> crate::common::stream::SyncStream for Tls13Stream<R, W> {
+    fn finish_write(&mut self) -> io::Result<()> {
+        let alert = self.close_notify();
+        alert.and(self.shutdown(std::net::Shutdown::Write))
+    }
+
     #[cfg(any(unix, windows))]
     fn poll_source(&self) -> Option<crate::common::stream::PollSource> {
         self.socket
@@ -805,9 +868,9 @@ fn read_server_hello<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
     const MAX_SERVER_HELLO: usize = 4 + 2 + 32 + 1 + 32 + 2 + 1 + 2 + 6 + 40;
     let mut pending = Vec::new();
     loop {
-        let (outer, payload) = read_record(reader)?;
-        match outer {
-            CONTENT_CHANGE_CIPHER_SPEC => continue,
+        let (header, payload) = read_record(reader)?;
+        match header[0] {
+            CONTENT_CHANGE_CIPHER_SPEC if payload == [1] && pending.is_empty() => continue,
             CONTENT_ALERT => return Err(alert_error(&payload)),
             CONTENT_HANDSHAKE => {
                 if payload.is_empty() || pending.len() + payload.len() > MAX_SERVER_HELLO {
@@ -840,13 +903,13 @@ fn read_server_hello<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
     }
 }
 
-fn read_record<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
+fn read_record<R: Read>(reader: &mut R) -> Result<([u8; 5], Vec<u8>)> {
     let mut header = [0u8; 5];
     read_exact(reader, &mut header)?;
-    let (content_type, len) = parse_record_header(&header)?;
+    let (_, len) = parse_record_header(&header)?;
     let mut body = vec![0u8; len];
     read_exact(reader, &mut body)?;
-    Ok((content_type, body))
+    Ok((header, body))
 }
 
 fn read_exact<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
@@ -867,18 +930,12 @@ fn read_exact<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
 }
 
 fn alert_error(payload: &[u8]) -> Tls13Error {
-    let (level, description) = alert_parts(payload);
-    Tls13Error::Alert { level, description }
-}
-
-fn alert_parts(payload: &[u8]) -> (u8, u8) {
-    if payload.len() >= 2 {
-        (payload[0], payload[1])
-    } else {
-        (
-            ALERT_FATAL,
-            80, // internal_error
-        )
+    match payload {
+        [level @ (ALERT_WARNING | ALERT_FATAL), description] => Tls13Error::Alert {
+            level: *level,
+            description: *description,
+        },
+        _ => Tls13Error::Protocol("invalid TLS alert".into()),
     }
 }
 
@@ -886,23 +943,29 @@ fn alert_parts(payload: &[u8]) -> (u8, u8) {
 fn parse_alpn_extension(body: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut pos = 0usize;
     let exts = codec::parse_extensions(body, &mut pos)?;
+    if pos != body.len() {
+        return Err(Tls13Error::Protocol(
+            "trailing EncryptedExtensions data".into(),
+        ));
+    }
+    let mut alpn = None;
     for (t, d) in exts {
         if t == codec::EXT_ALPN {
             if d.len() < 3 {
                 return Err(Tls13Error::Protocol("truncated ALPN extension".into()));
             }
             let list_len = u16::from_be_bytes([d[0], d[1]]) as usize;
-            if list_len == 0 || d.len() < 2 + list_len {
-                return Err(Tls13Error::Protocol("truncated ALPN extension".into()));
+            if list_len != d.len() - 2 || alpn.is_some() {
+                return Err(Tls13Error::Protocol("invalid server ALPN list".into()));
             }
             let plen = d[2] as usize;
-            if 3 + plen > d.len() {
-                return Err(Tls13Error::Protocol("truncated ALPN protocol".into()));
+            if plen == 0 || 3 + plen != d.len() {
+                return Err(Tls13Error::Protocol("invalid server ALPN protocol".into()));
             }
-            return Ok(Some(d[3..3 + plen].to_vec()));
+            alpn = Some(d[3..].to_vec());
         }
     }
-    Ok(None)
+    Ok(alpn)
 }
 
 /// Parse a `Certificate` message body into the DER chain.
@@ -927,8 +990,10 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>> {
     let list_len =
         ((body[pos] as usize) << 16) | ((body[pos + 1] as usize) << 8) | body[pos + 2] as usize;
     pos += 3;
-    if body.len() - pos < list_len {
-        return Err(Tls13Error::Protocol("truncated Certificate".into()));
+    if body.len() - pos != list_len {
+        return Err(Tls13Error::Protocol(
+            "invalid Certificate list length".into(),
+        ));
     }
     let list_end = pos + list_len;
     let mut chain = Vec::new();
@@ -939,7 +1004,7 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>> {
         let cert_len =
             ((body[pos] as usize) << 16) | ((body[pos + 1] as usize) << 8) | body[pos + 2] as usize;
         pos += 3;
-        if list_end - pos < cert_len {
+        if cert_len == 0 || list_end - pos < cert_len {
             return Err(Tls13Error::Protocol("truncated certificate data".into()));
         }
         chain.push(body[pos..pos + cert_len].to_vec());
@@ -960,7 +1025,12 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>> {
         // is a protocol violation, not something to ignore.
         let entry_exts = &body[pos..pos + ext_len];
         let mut epos = 0usize;
-        while epos + 4 <= entry_exts.len() {
+        while epos < entry_exts.len() {
+            if entry_exts.len() - epos < 4 {
+                return Err(Tls13Error::Protocol(
+                    "truncated certificate entry extension header".into(),
+                ));
+            }
             let t = u16::from_be_bytes([entry_exts[epos], entry_exts[epos + 1]]);
             let l = u16::from_be_bytes([entry_exts[epos + 2], entry_exts[epos + 3]]) as usize;
             if epos + 4 + l > entry_exts.len() {
@@ -1003,7 +1073,7 @@ mod tests {
         let message = codec::hs_message(HS_SERVER_HELLO, &[0; 64]);
         let mut records = Vec::new();
         for fragment in message.chunks(3) {
-            records.extend_from_slice(&plaintext_record(CONTENT_HANDSHAKE, fragment));
+            records.extend_from_slice(&plaintext_record(CONTENT_HANDSHAKE, fragment).unwrap());
         }
         assert_eq!(read_server_hello(&mut records.as_slice()).unwrap(), message);
     }
@@ -1019,6 +1089,51 @@ mod tests {
         let mut roots = RootStore::new();
         roots.add_der(cert.to_vec());
         roots
+    }
+
+    #[test]
+    fn tls13_rejects_a_trusted_client_auth_only_certificate() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let server = thread::spawn(move || {
+            let (peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let cert = include_bytes!("testdata/client_auth_cert.der");
+            let key = include_bytes!("testdata/client_auth_key.der");
+            let acceptor = TlsAcceptor::new(ServerConfig {
+                identity: Identity::from_der(vec![cert.to_vec()], key.to_vec()).unwrap(),
+                alpn: Vec::new(),
+                min_version: TlsVersion::Tls13,
+                max_version: TlsVersion::Tls13,
+                session_ticket_key: None,
+                client_auth: None,
+            });
+            assert!(acceptor.accept(&peer, &peer).is_err());
+        });
+        let result = connect(
+            &socket,
+            &socket,
+            Tls13ClientConfig {
+                server_name: "localhost".into(),
+                now: super::super::server_cert::CLIENT_AUTH_FIXTURE_TIME,
+                roots: Some(root_with(include_bytes!("testdata/client_auth_ca.der"))),
+                ..Tls13ClientConfig::default()
+            },
+        );
+        match result {
+            Err(Tls13Error::Certificate(message)) => {
+                assert!(message.contains("extended key usage"), "{message}")
+            }
+            Err(error) => panic!("unexpected error: {error}"),
+            Ok(_) => panic!("TLS accepted a client-only certificate"),
+        }
+        drop(socket);
+        server.join().unwrap();
     }
 
     /// Spawn a courierust TLS 1.3 server on loopback that echoes one message.

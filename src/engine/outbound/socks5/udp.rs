@@ -11,7 +11,6 @@ use std::time::Instant;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
-const IDLE: Duration = Duration::from_secs(90);
 
 struct Association {
     control: TcpStream,
@@ -25,7 +24,6 @@ impl Association {
         control.set_write_timeout(Some(TIMEOUT))?;
         proxy.perform_handshake(&mut control)?;
         let peer = control.peer_addr()?;
-        // The public client endpoint is not known in advance (NAT).
         if peer.is_ipv4() {
             control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])?;
         } else {
@@ -35,7 +33,6 @@ impl Association {
         }
         let bound = proxy.read_connect_response(&mut control)?;
         let port = bound.port();
-        // Do not let a proxy redirect the client's UDP payload to another host.
         let same_host = match bound {
             TargetAddr::Ip(addr) => {
                 addr.ip().is_unspecified() || addr.ip().to_canonical() == peer.ip().to_canonical()
@@ -106,7 +103,10 @@ pub(super) struct Session {
 
 impl Session {
     fn pump(self: Arc<Self>) {
-        while self.sink.active() && self.relay.active() && self.last.lock().elapsed() < IDLE {
+        while self.sink.active()
+            && self.relay.active()
+            && self.last.lock().elapsed() < self.sink.idle_timeout()
+        {
             let (source, packet, offset) = match self.relay.receive(&self.target, POLL) {
                 Ok(Some(reply)) => reply,
                 Ok(None) => continue,

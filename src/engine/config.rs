@@ -165,6 +165,20 @@ pub struct GeneralConfig {
     #[njson(default)]
     pub tcp_concurrent: bool,
 
+    /// Close TCP relays after this many seconds without payload progress.
+    #[njson(
+        default = "default_tcp_idle_timeout_secs",
+        alias = "tcp-idle-timeout-secs"
+    )]
+    pub tcp_idle_timeout_secs: u32,
+
+    /// Close UDP sessions that use the general inactivity budget after this many seconds.
+    #[njson(
+        default = "default_udp_idle_timeout_secs",
+        alias = "udp-idle-timeout-secs"
+    )]
+    pub udp_idle_timeout_secs: u32,
+
     /// External controller settings
     pub external_controller: Option<String>,
 
@@ -189,11 +203,21 @@ impl Default for GeneralConfig {
             log_level: LogLevel::default(),
             ipv6: false,
             tcp_concurrent: false,
+            tcp_idle_timeout_secs: default_tcp_idle_timeout_secs(),
+            udp_idle_timeout_secs: default_udp_idle_timeout_secs(),
             external_controller: None,
             external_ui: None,
             secret: None,
         }
     }
+}
+
+pub(crate) fn default_tcp_idle_timeout_secs() -> u32 {
+    crate::common::stream::RELAY_IDLE_TIMEOUT.as_secs() as u32
+}
+
+pub(crate) const fn default_udp_idle_timeout_secs() -> u32 {
+    90
 }
 
 /// When an answer is suspect enough to re-resolve through the fallback set.

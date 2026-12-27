@@ -2,25 +2,11 @@
 #define CORDUIT_VPN_H
 
 #include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "corduit.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Initialize the in-process bridge once before starting the engine. */
-void corduit_init(void);
-
-/* Invoke engine and descriptor methods with NUL-terminated UTF-8 strings.
- * args_json can be NULL for methods without parameters. Free data exactly once
- * on both success (code 0, JSON) and failure (nonzero code, plain text). */
-typedef struct {
-    int32_t code;
-    char *data;
-} CorduitResponse;
-CorduitResponse corduit_call(const char *method, const char *args_json);
-void corduit_string_free(char *data);
 
 #ifdef __APPLE__
 #define CORDUIT_PACKET_FLOW_BUFFER_SIZE 65535

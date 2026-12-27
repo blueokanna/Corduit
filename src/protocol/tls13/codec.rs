@@ -148,13 +148,6 @@ pub(crate) fn read_hs_message(buf: &[u8]) -> Option<(u8, &[u8], usize)> {
     Some((buf[0], &buf[4..4 + len], 4 + len))
 }
 
-/// Decode the next handshake message in `buf` at `*pos`, advancing `*pos`.
-pub(crate) fn take_hs_message<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
-    let (msg_type, body, consumed) = read_hs_message(&buf[*pos..])?;
-    *pos += consumed;
-    Some((msg_type, body))
-}
-
 // ---------------------------------------------------------------------------
 // Extension framing
 // ---------------------------------------------------------------------------

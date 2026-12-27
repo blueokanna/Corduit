@@ -111,6 +111,7 @@ pub fn attach_tun_uid_policy(
             "TUN UID policy already installed".into(),
         ));
     }
+    with_instance(|engine| super::validate_fake_ip_routes(engine.config()))?;
     let tun = &state.device.as_ref().expect("healthy device").config().name;
     let policy = SocketMarkRoutes::attach(cgroup, tun, table, priority, bit, users)
         .map_err(|e| CorduitError::Routing(e.to_string()))?;

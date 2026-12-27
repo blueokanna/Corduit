@@ -13,7 +13,7 @@ use crate::engine::rule_provider::RuleProviderConfig;
 use parking_lot::RwLock;
 use std::sync::Arc;
 
-type DashboardReload = fn(&Arc<ProxyManager>, Config) -> Result<()>;
+pub(crate) type DashboardReload = fn(&Arc<ProxyManager>, Config) -> Result<()>;
 
 /// Proxy manager that coordinates inbound and outbound connections
 pub struct ProxyManager {
@@ -158,13 +158,20 @@ impl ProxyManager {
 
     /// Stop all proxy services
     pub fn stop(&self) -> Result<()> {
-        self.stop_providers()?;
-        self.inbound_manager.stop()?;
+        let providers = self.stop_providers();
+        let inbounds = self.inbound_manager.stop();
         if self.router.is_isolated() {
             self.connection_tracker().close_all();
         }
-        self.outbound_manager.stop()?;
-        Ok(())
+        let outbounds = self.outbound_manager.stop();
+        let mut errors = [providers, inbounds, outbounds]
+            .into_iter()
+            .filter_map(Result::err);
+        let first = errors.next();
+        for error in errors {
+            tracing::warn!(%error, "additional proxy shutdown failure");
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Reload configuration.
@@ -212,6 +219,8 @@ impl ProxyManager {
         self.inbound_manager.install_listeners(listeners, || {
             self.outbound_manager.install_outbounds(built, || {
                 self.router.install_rules(routes);
+                self.connection_tracker()
+                    .set_relay_timeouts(&new_config.general);
                 *self.config.write() = new_config;
                 network();
             })

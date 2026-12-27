@@ -2,7 +2,7 @@
 //! supplies the destination and the wire format of replies.
 use super::session::Session;
 use crate::common::{CancellationToken, datagram::Frame, stream::RELAY_THREAD_STACK};
-use crate::engine::connection_tracker::ConnectionHandle;
+use crate::engine::connection_tracker::{ConnectionHandle, ConnectionTracker};
 use crate::engine::error::Result;
 use crate::engine::outbound::{ReplyAddress, TargetAddr, UdpReplySink};
 use crate::engine::routing::{DatagramProtocols, Network, RouteDecision};
@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 const WORKERS: usize = 4;
 const QUEUE: usize = 16;
 const FLOWS: usize = 128;
-const IDLE: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(100);
 
 // Transport address is routing metadata. A validated protocol session can
@@ -64,6 +63,7 @@ pub(super) trait Protocol: Send + Sync + 'static {
 
 struct Flow {
     active: Arc<Mutex<Instant>>,
+    idle_timeout: Duration,
     handle: ConnectionHandle,
     cancel: CancellationToken,
     sink: Arc<UdpReplySink>,
@@ -114,6 +114,7 @@ impl<P: Protocol> Datagrams<P> {
             tables: Vec::with_capacity(WORKERS),
         };
         let mut queues = Vec::with_capacity(WORKERS);
+        let tracker = session.outbounds.connection_tracker();
         for _ in 0..WORKERS {
             let (tx, rx) = mpsc::sync_channel(QUEUE);
             let worker = Worker {
@@ -121,7 +122,8 @@ impl<P: Protocol> Datagrams<P> {
                 session: session.clone(),
                 stop: runtime.stop.clone(),
                 flows: Arc::default(),
-                protocols: DatagramProtocols::new(),
+                protocols: DatagramProtocols::with_idle_timeout(tracker.udp_idle_timeout()),
+                tracker: tracker.clone(),
             };
             runtime.tables.push(worker.flows.clone());
             thread::Builder::new()
@@ -182,6 +184,7 @@ struct Worker<P> {
     stop: CancellationToken,
     flows: Flows,
     protocols: DatagramProtocols<(Client, TargetAddr)>,
+    tracker: Arc<ConnectionTracker>,
 }
 
 impl<P: Protocol> Worker<P> {
@@ -189,8 +192,10 @@ impl<P: Protocol> Worker<P> {
         let mut sweep = Instant::now();
         while !self.stop.is_cancelled() {
             if sweep.elapsed() >= Duration::from_secs(1) {
+                self.protocols
+                    .set_idle_timeout(self.tracker.udp_idle_timeout());
                 self.flows.lock().retain(|_, flow| {
-                    !flow.cancel.is_cancelled() && flow.active.lock().elapsed() < IDLE
+                    !flow.cancel.is_cancelled() && flow.active.lock().elapsed() < flow.idle_timeout
                 });
                 sweep = Instant::now();
             }
@@ -243,7 +248,7 @@ impl<P: Protocol> Worker<P> {
             if flows.get(&key).is_some_and(|f| {
                 f.cancel.is_cancelled()
                     || f.handle.connection().outbound_tag != decision.outbound
-                    || f.active.lock().elapsed() >= IDLE
+                    || f.active.lock().elapsed() >= f.idle_timeout
             }) {
                 flows.remove(&key);
             }
@@ -275,7 +280,8 @@ impl<P: Protocol> Worker<P> {
     }
 
     fn open(&self, client: Client, target: &TargetAddr, decision: &RouteDecision) -> Flow {
-        let tracker = self.session.outbounds.connection_tracker();
+        let tracker = self.tracker.clone();
+        let idle_timeout = tracker.udp_idle_timeout();
         let tracked = tracker.track(self.session.record(target, true, Some(decision)));
         let handle = ConnectionHandle::new(tracker.clone(), tracked.clone());
         let cancel = tracked.cancellation_token();
@@ -299,6 +305,7 @@ impl<P: Protocol> Worker<P> {
             }
         });
         Flow {
+            idle_timeout,
             active,
             handle,
             cancel,

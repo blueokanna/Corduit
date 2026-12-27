@@ -1,6 +1,6 @@
 # 安全（Security）
 
-Corduit 同时做**依赖图审计**与**源码级加固**。
+Corduit 同时做**依赖图审计**与**源码加固**。
 
 ## 依赖面
 
@@ -38,6 +38,14 @@ Shadowsocks 2017 监听器应使用单独生成的高熵密码。同一实例内
 
 Smart 仅用每个方向的前 6 字节识别 TLS 首响应，不解密连接。该信号用于后续选路，不能判定服务器身份或握手是否最终成功。
 
+自带 TLS 1.3 和 QUIC 出站共用证书用途与名称校验。叶证书声明 EKU 时须允许服务端认证，声明 Key Usage 时须允许数字签名。校验使用签名覆盖的证书字段区分省略的扩展和空扩展，并拒绝重复的用途扩展。常规 TLS 连接器使用 Courierust 的服务端证书校验。
+
+仓库中的 `client_auth_cert.der` 由测试 CA 签发，只允许客户端认证。OpenSSL 对同一张证书执行 `verify -purpose sslserver` 返回错误 26，`verify -purpose sslclient` 通过。`cargo test --locked --all-features rejects_a_trusted_client_auth_only_certificate` 验证 Corduit 的两条出站路径均拒绝该证书。
+
+IKEv2 证书认证要求配置的网关身份、签名覆盖的 `IDr` 和叶证书 SAN 一致。配置 CA 后，网关身份取 `server-id`，缺省时取 `server`。DNS 名按不区分大小写的精确 SAN 匹配，IP 地址使用对应的 IP SAN。旧实现的风险前提是对方持有配置 CA 签发的证书及其对应私钥。
+
+自带 QUIC 客户端在已认证的固定路径上响应 `PATH_CHALLENGE`，并将应答数据报填充到 1,200 字节。它接受对端连接 ID 轮换，核对近期使用的当前连接 ID 对应的无状态重置令牌。网络接口或代理路径变更后由上层重连。[RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html)
+
 [端口映射](Transports.zh-CN.md)会将原本仅监听回环地址的服务提供给获授权的 tailnet 对端。本机服务看到的连接来自回环地址，不能据此推断远端身份。应同时限制 tailnet ACL 和应用权限，尤其要检查依赖本机来源免认证的管理端口。停用映射时，确认新连接被拒绝并核查原有会话是否已关闭。
 
 ## 远程控制面
@@ -47,6 +55,7 @@ Smart 仅用每个方向的前 6 字节识别 TLS 首响应，不解密连接。
 | FFI（C ABI） | 仅同进程可调 | 进程身份 |
 | HTTP RPC | 回环地址 | `Authorization: Bearer <token>`，`GET /health` 无需认证 |
 | WebSocket RPC | 回环地址 | `?token=<token>`，禁止在日志中记录完整 URL |
+| 外部 REST 控制器 | 按配置绑定 | 所有地址要求显式密钥。每次实际请求携带 `Authorization: Bearer <secret>` |
 | 入站代理（HTTP/SOCKS5） | 按配置绑定 | 可选 `authentication`（覆盖 HTTP 请求/CONNECT、SOCKS5 TCP/UDP，以及 TUN 栈自己的 SOCKS5 客户端） |
 
 `api::start_rpc_server` 使用 `127.0.0.1`。令牌缺失或为空时，服务生成 256 位随机值。底层 `RpcServer::bind` 接受 IPv4 或 IPv6 回环地址，拒绝空令牌。`get_rpc_server_status` 只返回 `running`、`addr` 和 `token_set`。需要让客户端连接时，由宿主生成随机令牌，通过私有通道传给客户端。
@@ -67,10 +76,16 @@ Smart 仅用每个方向的前 6 字节识别 TLS 首响应，不解密连接。
 | CWE-345 DNS 应答 | RecurseX 校验上游响应，物理 DNS 的 UDP 截断应答向同一端点重试 TCP。切换物理网络后丢弃旧快照的迟到结果。仅配置分域上游时，未命中策略的查询不会发往根服务器。 |
 | CWE-532 DNS 上游日志 | 上游地址解析错误和引导解析告警按字段和下标定位，省略 DoH 路径、查询参数和原始地址。`Upstream` 的 `Debug` 仅显示协议和端口。`Display`、`render`、配置导出和 `get_dns_config` 仍包含完整地址，分享前须移除凭据。 |
 | CWE-400 资源耗尽 | RecurseX 校验 DNS 压缩指针和报文边界。MMDB 读取检查偏移与长度。HTTP 响应体最大 64 MiB，RPC 请求体和 WebSocket 消息最大 16 MiB。重定向最多 8 次。DIRECT 和 Shadowsocks 的 UDP 会话并发上限为 1,024，QUIC 流表最多 1,024 条，datagram 队列最多 64 条。Hysteria2 和 TUIC 分片重组上限为 4 MiB、64 条。 |
-| CWE-306 缺少鉴权 | RPC 必须 token |
+| CWE-306 缺少鉴权 | RPC 和外部 REST 控制器要求凭据 |
 | CWE-502 反序列化 | FFI 请求上限为 64 MiB。FFI、RPC 和外部控制器拒绝请求对象中的重复键，包括嵌套对象。JSON 解码限制为 128 层，RustBinary 另有限制集合大小和嵌套深度的检查，并拒绝尾随字节 |
 | 开放代理 | SOCKS5 UDP ASSOCIATE 仅中继来自关联客户端 IP 和端口的数据报 |
 | panic 安全 | FFI 调用在请求解码、分发与响应编码阶段捕获可展开的 panic |
+
+## 原生边界
+
+- Panic 与回滚。Windows 的证书引用、证书存储、进程句柄及 DNS 字符串由所有权守卫释放。路由管理器在系统调用前预留回滚记录，只登记确认成功的操作。C ABI 和 TCP 转发边界捕获可展开的 panic。释放自定义 panic 载荷时也在边界内捕获析构异常。
+- 调用方契约。C ABI 验证空指针、长度上限、编码和命名字段。宿主负责缓冲区的有效性及回调的生存期，并用配对函数释放原始响应。轮询接口只把调用方返回的描述符作为系统调用的整数参数。硬件密码路径用固定数组和特性检测约束指令调用。[C ABI 约定](FFI-API.md)
+- 系统边界。读取 Windows IP Helper 数据时检查对齐、记录长度、遍历上限和地址族。Unix VPN 通过系统复制描述符后接管其副本。Linux 报文接收先检查截断标记及返回长度，再读取控制消息。[FORGE Lab 审计参考](https://microsoft.github.io/forge-lab/posts/rust-std-memory-safety/)
 
 ## 加密实现
 

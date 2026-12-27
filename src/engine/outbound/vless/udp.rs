@@ -10,7 +10,6 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const IDLE: Duration = Duration::from_secs(90);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct Association {
@@ -202,7 +201,7 @@ impl Frame {
     ) -> Progress {
         if state.closed
             || !session.sink.active()
-            || state.last_active.elapsed() >= IDLE
+            || state.last_active.elapsed() >= session.sink.idle_timeout()
             || self.started.is_some_and(|t| t.elapsed() >= FRAME_TIMEOUT)
         {
             state.closed = true;

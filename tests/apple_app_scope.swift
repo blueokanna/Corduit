@@ -58,6 +58,13 @@ struct AppScopeTest {
         let full = try config.makeProtocol(providerBundleIdentifier: bundle, profileReference: reference)
         let decoded = try CorduitTunnelConfiguration.decode(full)
         precondition(decoded.perApp == nil)
+        let routes = try decoded.networkSettings()
+        let v4 = routes.ipv4Settings?.excludedRoutes ?? []
+        let v6 = routes.ipv6Settings?.excludedRoutes ?? []
+        precondition(v4.contains { $0.destinationAddress == "192.168.0.0" && $0.destinationSubnetMask == "255.255.0.0" })
+        precondition(v4.contains { $0.destinationAddress == "224.0.0.0" && $0.destinationSubnetMask == "224.0.0.0" })
+        precondition(v4.contains { $0.destinationAddress == "100.64.0.0" && $0.destinationSubnetMask == "255.192.0.0" })
+        precondition(v6.contains { $0.destinationAddress == "fc00::" && $0.destinationNetworkPrefixLength.intValue == 7 })
         try decoded.verifyRouting(.destinationIP, rules: nil)
         config.perApp = mac
         let proto = try config.makeProtocol(providerBundleIdentifier: bundle, profileReference: reference)

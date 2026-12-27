@@ -6,24 +6,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Accept one loopback SOCKS5 CONNECT and verify the original TUN destination.
 pub fn accept(listener: &TcpListener, destination: SocketAddr) -> TcpStream {
-    listener.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + TIMEOUT;
-    let (mut stream, remote) = loop {
-        match listener.accept() {
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    Instant::now() < deadline,
-                    "no upstream SOCKS connection for {destination}"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            result => break result.unwrap(),
-        }
-    };
-    assert!(remote.ip().is_loopback());
-    stream.set_nonblocking(false).unwrap();
-    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    let mut stream = accept_connection(listener);
+    assert!(stream.peer_addr().unwrap().ip().is_loopback());
     let mut hello = [0; 3];
     stream.read_exact(&mut hello).unwrap();
     assert_eq!(hello, [5, 1, 0]);
@@ -44,5 +28,26 @@ pub fn accept(listener: &TcpListener, destination: SocketAddr) -> TcpStream {
     stream.read_exact(&mut received).unwrap();
     assert_eq!(received, request);
     stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+    stream
+}
+
+pub fn accept_connection(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let stream = loop {
+        match listener.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "no TCP connection on {listener:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => break result.unwrap().0,
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
     stream
 }

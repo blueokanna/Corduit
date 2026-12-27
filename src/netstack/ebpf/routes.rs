@@ -3,6 +3,7 @@
 mod netlink;
 
 use super::{SocketMarkLink, UidSelection, native::SocketMarkProgram};
+use ipnet::IpNet;
 use netlink::{DELROUTE, DELRULE, GETROUTE, GETRULE, NEWROUTE, NEWRULE, Netlink, Request};
 use std::ffi::CString;
 use std::fs::File;
@@ -21,7 +22,24 @@ const FRA_TABLE: u16 = 15;
 const FRA_FWMASK: u16 = 16;
 const FRA_PROTOCOL: u16 = 21;
 const STATIC: u8 = 4;
-const ENTRIES: [(u16, u8); 4] = [(NEWROUTE, V4), (NEWROUTE, V6), (NEWRULE, V4), (NEWRULE, V6)];
+const THROW: u8 = 9;
+
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    Bypass(IpNet),
+    Default(u8),
+    Rule(u8),
+}
+
+impl Entry {
+    fn family(self) -> u8 {
+        match self {
+            Self::Bypass(IpNet::V4(_)) => V4,
+            Self::Bypass(IpNet::V6(_)) => V6,
+            Self::Default(family) | Self::Rule(family) => family,
+        }
+    }
+}
 
 /// A private IPv4 and IPv6 routing table, masked rules and socket marker.
 ///
@@ -41,7 +59,7 @@ pub struct SocketMarkRoutes {
     priority: u32,
     bit: u32,
     index: u32,
-    installed: usize,
+    installed: Vec<Entry>,
 }
 
 impl SocketMarkRoutes {
@@ -71,6 +89,7 @@ impl SocketMarkRoutes {
             return Err(io::Error::last_os_error());
         }
         let marker = SocketMarkProgram::load(cgroup, bit, users)?;
+        let bypass = crate::tun_config::system_bypass();
         let mut guard = Self {
             socket: Netlink::open()?,
             link: None,
@@ -78,7 +97,7 @@ impl SocketMarkRoutes {
             priority,
             bit,
             index,
-            installed: 0,
+            installed: Vec::with_capacity(bypass.len() + 4),
         };
         for family in [V4, V6] {
             guard.socket.dump(GETRULE, family, |msg| {
@@ -117,9 +136,15 @@ impl SocketMarkRoutes {
             })?;
         }
         let install = (|| {
-            for (kind, family) in ENTRIES {
-                guard.change(kind, family)?;
-                guard.installed += 1;
+            let entries = bypass.iter().copied().map(Entry::Bypass).chain([
+                Entry::Default(V4),
+                Entry::Default(V6),
+                Entry::Rule(V4),
+                Entry::Rule(V6),
+            ]);
+            for entry in entries {
+                guard.change(entry, true)?;
+                guard.installed.push(entry);
             }
             guard.verify(V4, &[203, 0, 113, 17])?;
             guard.verify(
@@ -160,23 +185,45 @@ impl SocketMarkRoutes {
         Ok(())
     }
 
-    fn change(&mut self, kind: u16, family: u8) -> io::Result<()> {
+    fn change(&mut self, entry: Entry, add: bool) -> io::Result<()> {
+        let family = entry.family();
+        let kind = match (entry, add) {
+            (Entry::Rule(_), true) => NEWRULE,
+            (Entry::Rule(_), false) => DELRULE,
+            (_, true) => NEWROUTE,
+            (_, false) => DELROUTE,
+        };
         let mut request = Request::new(kind, family);
         let header = request.header();
         header[4] = u8::try_from(self.table).unwrap_or(0);
         header[7] = 1; // RTN_UNICAST or FR_ACT_TO_TBL
-        if matches!(kind, NEWROUTE | DELROUTE) {
-            header[5] = STATIC;
-            header[6] = if family == V4 { 253 } else { 0 }; // link / universe
-            request.number(RTA_TABLE, self.table);
-            request.number(RTA_OIF, self.index);
-            request.number(RTA_PRIORITY, self.priority);
-        } else {
-            request.number(FRA_TABLE, self.table);
-            request.number(FRA_PRIORITY, self.priority);
-            request.number(FRA_FWMARK, self.bit);
-            request.number(FRA_FWMASK, self.bit);
-            request.attr(FRA_PROTOCOL, &[STATIC]);
+        match entry {
+            Entry::Default(_) => {
+                header[5] = STATIC;
+                header[6] = if family == V4 { 253 } else { 0 }; // link / universe
+                request.number(RTA_TABLE, self.table);
+                request.number(RTA_OIF, self.index);
+                request.number(RTA_PRIORITY, self.priority);
+            }
+            Entry::Bypass(prefix) => {
+                // Let later rules and the ordinary OS routes handle this destination.
+                header[1] = prefix.prefix_len();
+                header[5] = STATIC;
+                header[7] = THROW;
+                match prefix {
+                    IpNet::V4(net) => request.attr(RTA_DST, &net.addr().octets()),
+                    IpNet::V6(net) => request.attr(RTA_DST, &net.addr().octets()),
+                }
+                request.number(RTA_TABLE, self.table);
+                request.number(RTA_PRIORITY, self.priority);
+            }
+            Entry::Rule(_) => {
+                request.number(FRA_TABLE, self.table);
+                request.number(FRA_PRIORITY, self.priority);
+                request.number(FRA_FWMARK, self.bit);
+                request.number(FRA_FWMASK, self.bit);
+                request.attr(FRA_PROTOCOL, &[STATIC]);
+            }
         }
         self.socket.run(request, |_| {
             Err(io::Error::other("Expected a netlink acknowledgement"))
@@ -192,10 +239,8 @@ impl SocketMarkRoutes {
     /// retains its position for a later retry on the same network namespace.
     pub fn stop(&mut self) -> io::Result<()> {
         self.detach();
-        while self.installed != 0 {
-            let (kind, family) = ENTRIES[self.installed - 1];
-            let remove = if kind == NEWRULE { DELRULE } else { DELROUTE };
-            if let Err(error) = self.change(remove, family)
+        while let Some(&entry) = self.installed.last() {
+            if let Err(error) = self.change(entry, false)
                 && !matches!(
                     error.raw_os_error(),
                     Some(libc::ESRCH | libc::ENOENT | libc::ENODEV)
@@ -203,7 +248,7 @@ impl SocketMarkRoutes {
             {
                 return Err(error);
             }
-            self.installed -= 1;
+            self.installed.pop();
         }
         Ok(())
     }
