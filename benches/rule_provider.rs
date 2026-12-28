@@ -9,12 +9,17 @@ use corduit::engine::rule_provider::{
 use std::fs::File;
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().any(|arg| arg == "--inline-domains") {
-        return inline_domains();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--inline-domains" => return inline_domains(),
+            "--inline-cidrs" => return inline_cidrs(),
+            _ => {}
+        }
     }
     let count =
         std::env::var("CORDUIT_BENCH_RULES").map_or(Ok(300_000), |value| value.parse::<usize>())?;
@@ -114,6 +119,62 @@ fn inline_domains() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!(
             "inline_domains={count} lookups={lookups} lookup_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    Ok(())
+}
+
+fn inline_cidrs() -> Result<(), Box<dyn std::error::Error>> {
+    const LOOKUPS: usize = 200_000;
+
+    for per_family in [1u32, 50_000] {
+        let mut rules = Vec::new();
+        let mut hits = Vec::new();
+        for index in 0..per_family {
+            let v4 = Ipv4Addr::from(0x0b00_0000 | index << 8);
+            let v6 = Ipv6Addr::from(0x2001_0db8_u128 << 96 | u128::from(index) << 32);
+            for (ip, length) in [
+                (IpAddr::V4(v4), 24 + index % 9),
+                (IpAddr::V6(v6), 96 + index % 33),
+            ] {
+                hits.push((ip, rules.len()));
+                rules.push(RuleConfig {
+                    rule_type: RuleType::IpCidr,
+                    payload: format!("{ip}/{length}"),
+                    outbound: "DIRECT".into(),
+                    no_resolve: true,
+                    ..Default::default()
+                });
+            }
+        }
+        let fallback = rules.len();
+        rules.push(RuleConfig {
+            rule_type: RuleType::Match,
+            outbound: "DIRECT".into(),
+            ..Default::default()
+        });
+        let router = Router::new(Arc::new(parking_lot::RwLock::new(Config {
+            rules,
+            ..Default::default()
+        })))?;
+        let misses = ["12.0.0.1".parse()?, "2001:db9::1".parse()?];
+        let start = Instant::now();
+        for index in 0..LOOKUPS {
+            let (ip, expected) = if index % 4 < 2 {
+                hits[(index / 4 * 101 * 2 + index % 2) % hits.len()]
+            } else {
+                (misses[index % 2], fallback)
+            };
+            let result = router.route(black_box(&RouteRequest {
+                dst_ip: Some(ip),
+                ..Default::default()
+            }));
+            assert_eq!(result.rule_index, Some(expected));
+            assert_eq!(result.outbound, "DIRECT");
+        }
+        println!(
+            "inline_cidrs={fallback} lookups={LOOKUPS} lookup_ms={:.3}",
             start.elapsed().as_secs_f64() * 1000.0
         );
     }

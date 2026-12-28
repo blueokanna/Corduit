@@ -1,0 +1,133 @@
+--- a/src/common/stream/tcp/pool/notifications.rs
++++ b/src/common/stream/tcp/pool/notifications.rs
+@@ -158,7 +158,7 @@
+         // the worker still sweeps cancellation flags under continuous load.
+         for turn in 1..=MAX_SINGLE_READS {
+             let delay = deadline.saturating_duration_since(Instant::now());
+-            let Some(index) = self.wait(entries, active, delay)? else {
++            let Some((index, pair)) = self.wait(entries, active, delay)? else {
+                 break;
+             };
+             let i = (index - 1) / 2;
+@@ -166,6 +166,7 @@
+             let tunnel = &mut active[i];
+             let mut ready = [Events::default(); 2];
+             ready[side].read = true;
++            ready[1 - side].read = pair;
+             if !tunnel.service(ready, pump) {
+                 active.remove(i);
+                 break;
+@@ -187,6 +188,10 @@
+             self.changes.clear();
+             self.arm(entries[index].fd, tunnel.subscription.key + side);
+             tunnel.subscription.armed[side] = true;
++            if pair {
++                self.arm(entries[index + 1].fd, tunnel.subscription.key + 1);
++                tunnel.subscription.armed[1] = true;
++            }
+         }
+         Ok(())
+     }
+@@ -198,9 +203,26 @@
+         entries: &mut [WSAPOLLFD],
+         active: &mut [Tunnel],
+         delay: Duration,
+-    ) -> io::Result<Option<usize>> {
++    ) -> io::Result<Option<(usize, bool)>> {
+         let mut events = [OVERLAPPED_ENTRY::default(); 32];
+         let received = self.dequeue(delay, &mut events)?;
++        if received == 2 && super::super::DUPLEX_TEST[2] == 1 {
++            let left = events[0].lpCompletionKey;
++            let right = events[1].lpCompletionKey;
++            if left != 0
++                && right != 0
++                && (left ^ right) == 1
++                && let Ok(i) = active.binary_search_by_key(&(left & !1), |t| t.subscription.key)
++                && active[i]
++                    .duplex
++                    .directions
++                    .iter()
++                    .all(|d| d.bulk && d.loopback_mss.is_some())
++            {
++                active[i].subscription.armed = [false, false];
++                return Ok(Some((1 + 2 * i, true)));
++            }
++        }
+         for event in &events[..received] {
+             let key = event.lpCompletionKey;
+             let index = if key == 0 {
+@@ -219,7 +241,7 @@
+             // A hangup or reset also requires a read. Drain any final bytes
+             // before propagating EOF or the actual Winsock error.
+             if received == 1 && index != 0 {
+-                return Ok(Some(index));
++                return Ok(Some((index, false)));
+             }
+             entries[index].revents = POLLRDNORM;
+         }
+--- a/src/common/stream/tcp.rs
++++ b/src/common/stream/tcp.rs
+@@ -24,6 +24,12 @@
+ const BULK_LIMIT: usize = 8;
+ static BULK_BUFFERS: RelayBuffers = RelayBuffers::new(BULK_SIZE);
+ const BURST: usize = 512 * 1024 / BULK_SIZE;
++// Lab only. The same executable drives both halves of the comparison.
++static DUPLEX_TEST: std::sync::LazyLock<[usize; 3]> = std::sync::LazyLock::new(|| {
++    let env = std::env::var("CORDUIT_RELAY_EXPERIMENT").unwrap();
++    let parts: Vec<_> = env.split('-').map(|x| x.parse().unwrap()).collect();
++    parts.try_into().unwrap()
++});
+ const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(5);
+ const MAX_POLL_BACKOFF: Duration = Duration::from_millis(100);
+ 
+@@ -71,6 +77,7 @@
+ /// Scratch state belongs to the polling loop, never to an idle connection.
+ #[derive(Default)]
+ struct Pump {
++    paired: bool,
+     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+     splice: splice::Cache,
+ }
+@@ -148,10 +155,26 @@
+             return Ok(());
+         }
+         #[cfg(windows)]
+-        let limit = pool::read_limit(self.bulk, self.loopback_mss);
++        let (limit, turns) = {
++            let original = pool::read_limit(self.bulk, self.loopback_mss);
++            if _pump.paired
++                && let Some(mss) = self.loopback_mss
++            {
++                let mss = usize::from(mss.get());
++                let bound = match DUPLEX_TEST[0] {
++                    1 => mss,
++                    2 => 2 * mss,
++                    3 => 2 * mss / 128 * 128,
++                    _ => original,
++                };
++                (original.min(bound), DUPLEX_TEST[1].clamp(1, BURST))
++            } else {
++                (original, BURST)
++            }
++        };
+         let mut scratch: Option<RelayBuffer<'static>> = None;
+         // Cap the burst so other tunnels and the reverse direction get a turn.
+-        for _ in 0..BURST {
++        for _ in 0..turns {
+             if token.is_cancelled() {
+                 break;
+             }
+@@ -384,6 +407,13 @@
+             });
+         }
+         let interests = self.interests();
++        pump.paired = S::BULK_TCP
++            && self
++                .directions
++                .iter()
++                .all(|d| d.bulk && d.loopback_mss.is_some())
++            && ready[0].read
++            && ready[1].read;
+         let [left, right] = sockets;
+         for (i, direction) in self.directions.iter_mut().enumerate() {
+             let other = 1 - i;

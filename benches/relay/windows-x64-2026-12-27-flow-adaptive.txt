@@ -1,0 +1,360 @@
+file=adaptive-2-1-0.txt sha256=151EDBA6227A9388DCA589630F47FF6BE090BAFB3078B93A9887626EFA4572BD
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=0-0-0 candidate_mode=2-1-0
+reference SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+candidate SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+driver SHA-256: 8C0070F25F2B445051C5E8EFC5BD6C5D1120E425D7CFC1DF5C2421FB44B56330
+round=1 name=reference stream=0 up_ns=122878800 dn_ns=126107800 dx_ns=241423500 up_gap=0 up_wait=0 dn_gap=2 dn_wait=29468800 dx_gap=0 dx_wait=0
+round=1 name=reference batch=0 parallel_MiB_s=5353.0 ns=47823300 slow=0
+round=1 name=reference batch=1 parallel_MiB_s=4365.4 ns=58642400 slow=1
+round=1 name=reference batch=2 parallel_MiB_s=4759.7 ns=53784400 slow=4
+round=1 name=candidate stream=0 up_ns=110011600 dn_ns=159797200 dx_ns=231620000 up_gap=2 up_wait=23039700 dn_gap=5 dn_wait=67055700 dx_gap=0 dx_wait=0
+round=1 name=candidate batch=0 parallel_MiB_s=5149.1 ns=49717200 slow=0
+round=1 name=candidate batch=1 parallel_MiB_s=5429.2 ns=47152600 slow=0
+round=1 name=candidate batch=2 parallel_MiB_s=5771.1 ns=44358900 slow=1
+round=2 name=candidate stream=0 up_ns=125145300 dn_ns=178714300 dx_ns=246896700 up_gap=2 up_wait=28294900 dn_gap=6 dn_wait=73265900 dx_gap=0 dx_wait=0
+round=2 name=candidate batch=0 parallel_MiB_s=8197.1 ns=31230600 slow=0
+round=2 name=candidate batch=1 parallel_MiB_s=5579.1 ns=45885500 slow=0
+round=2 name=candidate batch=2 parallel_MiB_s=5884.2 ns=43506200 slow=2
+round=2 name=reference stream=0 up_ns=161475800 dn_ns=109714300 dx_ns=238670700 up_gap=3 up_wait=51656800 dn_gap=1 dn_wait=13011800 dx_gap=0 dx_wait=0
+round=2 name=reference batch=0 parallel_MiB_s=5669.7 ns=45152500 slow=0
+round=2 name=reference batch=1 parallel_MiB_s=5353.4 ns=47819800 slow=0
+round=2 name=reference batch=2 parallel_MiB_s=5282.2 ns=48464500 slow=0
+round=3 name=reference stream=0 up_ns=144051500 dn_ns=101445800 dx_ns=251841800 up_gap=2 up_wait=37372700 dn_gap=0 dn_wait=0 dx_gap=1 dx_wait=15307000
+round=3 name=reference batch=0 parallel_MiB_s=5250.3 ns=48759400 slow=1
+round=3 name=reference batch=1 parallel_MiB_s=4894.5 ns=52303800 slow=0
+round=3 name=reference batch=2 parallel_MiB_s=5792.9 ns=44192000 slow=1
+round=3 name=candidate stream=0 up_ns=91944400 dn_ns=113947500 dx_ns=227952300 up_gap=0 up_wait=0 dn_gap=2 dn_wait=27922200 dx_gap=0 dx_wait=0
+round=3 name=candidate batch=0 parallel_MiB_s=4925.0 ns=51979500 slow=2
+round=3 name=candidate batch=1 parallel_MiB_s=5824.9 ns=43949400 slow=1
+round=3 name=candidate batch=2 parallel_MiB_s=7573.9 ns=33800200 slow=0
+round=4 name=candidate stream=0 up_ns=103879100 dn_ns=214870400 dx_ns=244507800 up_gap=0 up_wait=0 dn_gap=9 dn_wait=126114200 dx_gap=0 dx_wait=0
+round=4 name=candidate batch=0 parallel_MiB_s=4888.2 ns=52370700 slow=0
+round=4 name=candidate batch=1 parallel_MiB_s=5142.7 ns=49779100 slow=1
+round=4 name=candidate batch=2 parallel_MiB_s=7043.6 ns=36345300 slow=0
+round=4 name=reference stream=0 up_ns=190442900 dn_ns=92716600 dx_ns=281491900 up_gap=6 up_wait=90775400 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=4 name=reference batch=0 parallel_MiB_s=4997.5 ns=51225400 slow=0
+round=4 name=reference batch=1 parallel_MiB_s=5944.1 ns=43067600 slow=0
+round=4 name=reference batch=2 parallel_MiB_s=5741.7 ns=44586000 slow=1
+round=5 name=reference stream=0 up_ns=132723100 dn_ns=164241900 dx_ns=265458900 up_gap=3 up_wait=39287700 dn_gap=4 dn_wait=65197400 dx_gap=2 dx_wait=34208800
+round=5 name=reference batch=0 parallel_MiB_s=5758.8 ns=44453500 slow=0
+round=5 name=reference batch=1 parallel_MiB_s=5892.1 ns=43448200 slow=0
+round=5 name=reference batch=2 parallel_MiB_s=4878.6 ns=52473800 slow=0
+round=5 name=candidate stream=0 up_ns=99480900 dn_ns=117897200 dx_ns=230037100 up_gap=0 up_wait=0 dn_gap=2 dn_wait=28951200 dx_gap=0 dx_wait=0
+round=5 name=candidate batch=0 parallel_MiB_s=5397.0 ns=47433800 slow=2
+round=5 name=candidate batch=1 parallel_MiB_s=5748.6 ns=44532400 slow=0
+round=5 name=candidate batch=2 parallel_MiB_s=9199.8 ns=27826700 slow=0
+file=adaptive-0-1-0.txt sha256=A0CEFA7E74FFA912DEFA0CA24EA74CD21181A9DA632FEFB40CC364D9D32DE496
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=0-0-0 candidate_mode=0-1-0
+reference SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+candidate SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+driver SHA-256: 8C0070F25F2B445051C5E8EFC5BD6C5D1120E425D7CFC1DF5C2421FB44B56330
+round=1 name=reference stream=0 up_ns=132569800 dn_ns=118233500 dx_ns=384274500 up_gap=2 up_wait=22766900 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=1 name=reference batch=0 parallel_MiB_s=4406.8 ns=58092100 slow=1
+round=1 name=reference batch=1 parallel_MiB_s=4729.3 ns=54131100 slow=1
+round=1 name=reference batch=2 parallel_MiB_s=3829.2 ns=66854000 slow=1
+round=1 name=candidate stream=0 up_ns=140762800 dn_ns=115565700 dx_ns=300509400 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=1 dx_wait=23247000
+round=1 name=candidate batch=0 parallel_MiB_s=4498.6 ns=56906700 slow=1
+round=1 name=candidate batch=1 parallel_MiB_s=6929.0 ns=36946100 slow=0
+round=1 name=candidate batch=2 parallel_MiB_s=4920.8 ns=52024400 slow=2
+round=2 name=candidate stream=0 up_ns=131210700 dn_ns=107522700 dx_ns=275661400 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=2 name=candidate batch=0 parallel_MiB_s=5880.8 ns=43531400 slow=0
+round=2 name=candidate batch=1 parallel_MiB_s=5786.6 ns=44240300 slow=1
+round=2 name=candidate batch=2 parallel_MiB_s=4657.3 ns=54967500 slow=0
+round=2 name=reference stream=0 up_ns=136347800 dn_ns=176945200 dx_ns=252419800 up_gap=3 up_wait=39398500 dn_gap=6 dn_wait=79259000 dx_gap=0 dx_wait=0
+round=2 name=reference batch=0 parallel_MiB_s=4614.5 ns=55476700 slow=0
+round=2 name=reference batch=1 parallel_MiB_s=8027.4 ns=31890900 slow=0
+round=2 name=reference batch=2 parallel_MiB_s=5055.9 ns=50633800 slow=0
+round=3 name=reference stream=0 up_ns=136080300 dn_ns=128347300 dx_ns=295592600 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=3 name=reference batch=0 parallel_MiB_s=4578.0 ns=55920100 slow=0
+round=3 name=reference batch=1 parallel_MiB_s=4785.2 ns=53498600 slow=1
+round=3 name=reference batch=2 parallel_MiB_s=4774.7 ns=53616100 slow=0
+round=3 name=candidate stream=0 up_ns=100297200 dn_ns=111126000 dx_ns=259255800 up_gap=0 up_wait=0 dn_gap=1 dn_wait=10114100 dx_gap=0 dx_wait=0
+round=3 name=candidate batch=0 parallel_MiB_s=5201.6 ns=49215300 slow=0
+round=3 name=candidate batch=1 parallel_MiB_s=5150.0 ns=49708500 slow=0
+round=3 name=candidate batch=2 parallel_MiB_s=5053.8 ns=50655000 slow=4
+round=4 name=candidate stream=0 up_ns=115635600 dn_ns=108643400 dx_ns=265714400 up_gap=1 up_wait=16583700 dn_gap=1 dn_wait=6330200 dx_gap=0 dx_wait=0
+round=4 name=candidate batch=0 parallel_MiB_s=7770.2 ns=32946300 slow=0
+round=4 name=candidate batch=1 parallel_MiB_s=5177.5 ns=49444800 slow=0
+round=4 name=candidate batch=2 parallel_MiB_s=7957.2 ns=32172200 slow=0
+round=4 name=reference stream=0 up_ns=204024700 dn_ns=191839100 dx_ns=409362700 up_gap=1 up_wait=20335000 dn_gap=6 dn_wait=69524700 dx_gap=2 dx_wait=22460600
+round=4 name=reference batch=0 parallel_MiB_s=4399.9 ns=58183400 slow=0
+round=4 name=reference batch=1 parallel_MiB_s=5096.9 ns=50226500 slow=0
+round=4 name=reference batch=2 parallel_MiB_s=4574.5 ns=55962000 slow=0
+round=5 name=reference stream=0 up_ns=140319300 dn_ns=186786000 dx_ns=263967000 up_gap=3 up_wait=41630100 dn_gap=5 dn_wait=73234600 dx_gap=0 dx_wait=0
+round=5 name=reference batch=0 parallel_MiB_s=4812.5 ns=53194700 slow=1
+round=5 name=reference batch=1 parallel_MiB_s=4604.6 ns=55597000 slow=0
+round=5 name=reference batch=2 parallel_MiB_s=6649.2 ns=38500900 slow=0
+round=5 name=candidate stream=0 up_ns=117052800 dn_ns=112699500 dx_ns=266062200 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=2 dx_wait=22208200
+round=5 name=candidate batch=0 parallel_MiB_s=5020.7 ns=50988900 slow=4
+round=5 name=candidate batch=1 parallel_MiB_s=5019.6 ns=51000300 slow=1
+round=5 name=candidate batch=2 parallel_MiB_s=8557.0 ns=29917000 slow=0
+file=adaptive-2-2-1.txt sha256=4125FB124DD652DAFC8FFD108C654601E7AE8B09114277E61DB8ED57D4CACE5E
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=0-0-0 candidate_mode=2-2-1
+reference SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+candidate SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+driver SHA-256: 8C0070F25F2B445051C5E8EFC5BD6C5D1120E425D7CFC1DF5C2421FB44B56330
+round=1 name=reference stream=0 up_ns=153644800 dn_ns=186119800 dx_ns=324335300 up_gap=3 up_wait=30728000 dn_gap=6 dn_wait=89880000 dx_gap=1 dx_wait=19245700
+round=1 name=reference batch=0 parallel_MiB_s=4181.7 ns=61218700 slow=1
+round=1 name=reference batch=1 parallel_MiB_s=5833.0 ns=43888500 slow=0
+round=1 name=reference batch=2 parallel_MiB_s=4880.0 ns=52459400 slow=1
+round=1 name=candidate stream=0 up_ns=169072800 dn_ns=115754300 dx_ns=263182900 up_gap=5 up_wait=66601400 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=1 name=candidate batch=0 parallel_MiB_s=4503.1 ns=56850000 slow=1
+round=1 name=candidate batch=1 parallel_MiB_s=4809.8 ns=53224800 slow=2
+round=1 name=candidate batch=2 parallel_MiB_s=5516.9 ns=46402500 slow=0
+round=2 name=candidate stream=0 up_ns=110055700 dn_ns=103027900 dx_ns=229929500 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=2 name=candidate batch=0 parallel_MiB_s=5433.8 ns=47112700 slow=1
+round=2 name=candidate batch=1 parallel_MiB_s=5298.7 ns=48314000 slow=1
+round=2 name=candidate batch=2 parallel_MiB_s=4882.0 ns=52438000 slow=0
+round=2 name=reference stream=0 up_ns=179798800 dn_ns=105976400 dx_ns=273587300 up_gap=6 up_wait=81846800 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=2 name=reference batch=0 parallel_MiB_s=4686.9 ns=54620200 slow=0
+round=2 name=reference batch=1 parallel_MiB_s=5061.8 ns=50575300 slow=3
+round=2 name=reference batch=2 parallel_MiB_s=5830.3 ns=43908400 slow=0
+round=3 name=reference stream=0 up_ns=103320800 dn_ns=105873200 dx_ns=261881700 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=3 name=reference batch=0 parallel_MiB_s=4393.3 ns=58270700 slow=3
+round=3 name=reference batch=1 parallel_MiB_s=5265.1 ns=48621800 slow=0
+round=3 name=reference batch=2 parallel_MiB_s=4857.9 ns=52697300 slow=2
+round=3 name=candidate stream=0 up_ns=106177200 dn_ns=96595000 dx_ns=235913900 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=3 name=candidate batch=0 parallel_MiB_s=5419.1 ns=47240300 slow=0
+round=3 name=candidate batch=1 parallel_MiB_s=4951.8 ns=51698100 slow=0
+round=3 name=candidate batch=2 parallel_MiB_s=4188.1 ns=61125700 slow=3
+round=4 name=candidate stream=0 up_ns=138997900 dn_ns=101717300 dx_ns=257900000 up_gap=1 up_wait=20690000 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=4 name=candidate batch=0 parallel_MiB_s=4835.2 ns=52944600 slow=0
+round=4 name=candidate batch=1 parallel_MiB_s=7770.7 ns=32944100 slow=2
+round=4 name=candidate batch=2 parallel_MiB_s=8102.4 ns=31595500 slow=0
+round=4 name=reference stream=0 up_ns=93917900 dn_ns=116442200 dx_ns=242867300 up_gap=0 up_wait=0 dn_gap=1 dn_wait=14948800 dx_gap=0 dx_wait=0
+round=4 name=reference batch=0 parallel_MiB_s=4850.8 ns=52775200 slow=2
+round=4 name=reference batch=1 parallel_MiB_s=6129.2 ns=41767300 slow=0
+round=4 name=reference batch=2 parallel_MiB_s=6156.9 ns=41579200 slow=1
+round=5 name=reference stream=0 up_ns=117219900 dn_ns=109184600 dx_ns=244663800 up_gap=1 up_wait=7118100 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=5 name=reference batch=0 parallel_MiB_s=6026.3 ns=42480600 slow=1
+round=5 name=reference batch=1 parallel_MiB_s=8646.1 ns=29608700 slow=0
+round=5 name=reference batch=2 parallel_MiB_s=5917.3 ns=43263200 slow=0
+round=5 name=candidate stream=0 up_ns=116799900 dn_ns=115007000 dx_ns=223824300 up_gap=1 up_wait=19253000 dn_gap=2 dn_wait=24572300 dx_gap=0 dx_wait=0
+round=5 name=candidate batch=0 parallel_MiB_s=7326.0 ns=34943900 slow=0
+round=5 name=candidate batch=1 parallel_MiB_s=6795.6 ns=37671500 slow=0
+round=5 name=candidate batch=2 parallel_MiB_s=5546.5 ns=46154900 slow=0
+file=adaptive-0-0-1.txt sha256=4FE17C14B0030F4EC65C2128AD72E2423CC5ABE8CB644C1FB15A0B5099A589E6
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=0-0-0 candidate_mode=0-0-1
+reference SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+candidate SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+driver SHA-256: 8C0070F25F2B445051C5E8EFC5BD6C5D1120E425D7CFC1DF5C2421FB44B56330
+round=1 name=reference stream=0 up_ns=215336200 dn_ns=126576400 dx_ns=320040500 up_gap=6 up_wait=72041500 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=1 name=reference batch=0 parallel_MiB_s=5348.1 ns=47867700 slow=0
+round=1 name=reference batch=1 parallel_MiB_s=4535.1 ns=56448500 slow=0
+round=1 name=reference batch=2 parallel_MiB_s=5198.0 ns=49249800 slow=2
+round=1 name=candidate stream=0 up_ns=162780200 dn_ns=126473300 dx_ns=298446700 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=1 name=candidate batch=0 parallel_MiB_s=5913.4 ns=43291300 slow=0
+round=1 name=candidate batch=1 parallel_MiB_s=5209.3 ns=49143200 slow=1
+round=1 name=candidate batch=2 parallel_MiB_s=7178.8 ns=35660800 slow=0
+round=2 name=candidate stream=0 up_ns=131134200 dn_ns=109703200 dx_ns=290977600 up_gap=1 up_wait=21247100 dn_gap=0 dn_wait=0 dx_gap=1 dx_wait=12756100
+round=2 name=candidate batch=0 parallel_MiB_s=3739.8 ns=68452800 slow=3
+round=2 name=candidate batch=1 parallel_MiB_s=5173.1 ns=49486300 slow=0
+round=2 name=candidate batch=2 parallel_MiB_s=7835.7 ns=32670900 slow=0
+round=2 name=reference stream=0 up_ns=123159500 dn_ns=126973900 dx_ns=260002200 up_gap=1 up_wait=14096100 dn_gap=3 dn_wait=28217600 dx_gap=0 dx_wait=0
+round=2 name=reference batch=0 parallel_MiB_s=5422.6 ns=47209800 slow=0
+round=2 name=reference batch=1 parallel_MiB_s=4875.8 ns=52503800 slow=1
+round=2 name=reference batch=2 parallel_MiB_s=7216.7 ns=35473300 slow=0
+round=3 name=reference stream=0 up_ns=117371300 dn_ns=105403300 dx_ns=281026500 up_gap=1 up_wait=5072900 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=3 name=reference batch=0 parallel_MiB_s=4202.5 ns=60916400 slow=2
+round=3 name=reference batch=1 parallel_MiB_s=4800.5 ns=53327900 slow=1
+round=3 name=reference batch=2 parallel_MiB_s=4479.2 ns=57153000 slow=1
+round=3 name=candidate stream=0 up_ns=202249900 dn_ns=125767200 dx_ns=253197200 up_gap=6 up_wait=81187100 dn_gap=1 dn_wait=19054400 dx_gap=0 dx_wait=0
+round=3 name=candidate batch=0 parallel_MiB_s=4587.7 ns=55801700 slow=1
+round=3 name=candidate batch=1 parallel_MiB_s=7300.5 ns=35066200 slow=0
+round=3 name=candidate batch=2 parallel_MiB_s=5081.8 ns=50376300 slow=2
+round=4 name=candidate stream=0 up_ns=197349700 dn_ns=103925500 dx_ns=260376100 up_gap=8 up_wait=101130400 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=4 name=candidate batch=0 parallel_MiB_s=4138.7 ns=61854800 slow=1
+round=4 name=candidate batch=1 parallel_MiB_s=5140.4 ns=49801600 slow=0
+round=4 name=candidate batch=2 parallel_MiB_s=4681.8 ns=54679900 slow=2
+round=4 name=reference stream=0 up_ns=178708200 dn_ns=179842200 dx_ns=294460600 up_gap=4 up_wait=59304700 dn_gap=5 dn_wait=67554000 dx_gap=0 dx_wait=0
+round=4 name=reference batch=0 parallel_MiB_s=4815.8 ns=53158800 slow=1
+round=4 name=reference batch=1 parallel_MiB_s=4844.3 ns=52845400 slow=2
+round=4 name=reference batch=2 parallel_MiB_s=7524.9 ns=34020600 slow=0
+round=5 name=reference stream=0 up_ns=154558100 dn_ns=239290000 dx_ns=391406800 up_gap=0 up_wait=0 dn_gap=6 dn_wait=71800000 dx_gap=0 dx_wait=0
+round=5 name=reference batch=0 parallel_MiB_s=4081.2 ns=62726400 slow=2
+round=5 name=reference batch=1 parallel_MiB_s=4261.1 ns=60078300 slow=4
+round=5 name=reference batch=2 parallel_MiB_s=4247.1 ns=60275900 slow=1
+round=5 name=candidate stream=0 up_ns=135283700 dn_ns=128702000 dx_ns=379624500 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=1 dx_wait=13775400
+round=5 name=candidate batch=0 parallel_MiB_s=5005.6 ns=51142900 slow=1
+round=5 name=candidate batch=1 parallel_MiB_s=4578.3 ns=55916200 slow=1
+round=5 name=candidate batch=2 parallel_MiB_s=4359.8 ns=58718200 slow=0
+file=adaptive-2-2-4.txt sha256=CA3DBF48A9FDDCC239BF2526BEACA17D46AA0A127048E9E2F98E6D0C70DDDF01
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=0-0-0 candidate_mode=2-2-4
+reference SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+candidate SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+driver SHA-256: 8C0070F25F2B445051C5E8EFC5BD6C5D1120E425D7CFC1DF5C2421FB44B56330
+round=1 name=reference stream=0 up_ns=186270800 dn_ns=117119200 dx_ns=266792600 up_gap=6 up_wait=89091800 dn_gap=1 dn_wait=17119400 dx_gap=0 dx_wait=0
+round=1 name=reference batch=0 parallel_MiB_s=4299.4 ns=59543500 slow=1
+round=1 name=reference batch=1 parallel_MiB_s=4830.2 ns=52999800 slow=1
+round=1 name=reference batch=2 parallel_MiB_s=4744.2 ns=53960100 slow=1
+round=1 name=candidate stream=0 up_ns=118908600 dn_ns=104070400 dx_ns=258609500 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=1 dx_wait=12905500
+round=1 name=candidate batch=0 parallel_MiB_s=3714.6 ns=68917100 slow=2
+round=1 name=candidate batch=1 parallel_MiB_s=8843.9 ns=28946500 slow=0
+round=1 name=candidate batch=2 parallel_MiB_s=5351.6 ns=47836000 slow=0
+round=2 name=candidate stream=0 up_ns=117864000 dn_ns=131412500 dx_ns=234021000 up_gap=1 up_wait=23640800 dn_gap=4 dn_wait=46120000 dx_gap=0 dx_wait=0
+round=2 name=candidate batch=0 parallel_MiB_s=5330.8 ns=48022900 slow=0
+round=2 name=candidate batch=1 parallel_MiB_s=5194.7 ns=49280600 slow=3
+round=2 name=candidate batch=2 parallel_MiB_s=4941.5 ns=51806200 slow=1
+round=2 name=reference stream=0 up_ns=116251300 dn_ns=113206200 dx_ns=271794300 up_gap=1 up_wait=14961500 dn_gap=1 dn_wait=7806300 dx_gap=1 dx_wait=10371000
+round=2 name=reference batch=0 parallel_MiB_s=4386.7 ns=58358500 slow=0
+round=2 name=reference batch=1 parallel_MiB_s=4788.5 ns=53461200 slow=0
+round=2 name=reference batch=2 parallel_MiB_s=8300.2 ns=30842600 slow=0
+round=3 name=reference stream=0 up_ns=131606400 dn_ns=111866700 dx_ns=271971900 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=3 name=reference batch=0 parallel_MiB_s=4772.3 ns=53642500 slow=0
+round=3 name=reference batch=1 parallel_MiB_s=4657.9 ns=54960800 slow=2
+round=3 name=reference batch=2 parallel_MiB_s=7833.3 ns=32681000 slow=0
+round=3 name=candidate stream=0 up_ns=110725800 dn_ns=112814100 dx_ns=256734700 up_gap=1 up_wait=8309000 dn_gap=2 dn_wait=18120600 dx_gap=0 dx_wait=0
+round=3 name=candidate batch=0 parallel_MiB_s=4468.8 ns=57285700 slow=1
+round=3 name=candidate batch=1 parallel_MiB_s=5182.5 ns=49397200 slow=0
+round=3 name=candidate batch=2 parallel_MiB_s=9427.9 ns=27153400 slow=0
+round=4 name=candidate stream=0 up_ns=119315700 dn_ns=118222700 dx_ns=236667900 up_gap=1 up_wait=14477800 dn_gap=1 dn_wait=21618500 dx_gap=0 dx_wait=0
+round=4 name=candidate batch=0 parallel_MiB_s=4722.4 ns=54210100 slow=0
+round=4 name=candidate batch=1 parallel_MiB_s=3646.3 ns=70208000 slow=5
+round=4 name=candidate batch=2 parallel_MiB_s=6751.7 ns=37916500 slow=1
+round=4 name=reference stream=0 up_ns=127764600 dn_ns=135176800 dx_ns=254101200 up_gap=0 up_wait=0 dn_gap=2 dn_wait=27596100 dx_gap=0 dx_wait=0
+round=4 name=reference batch=0 parallel_MiB_s=4619.5 ns=55416900 slow=1
+round=4 name=reference batch=1 parallel_MiB_s=7050.3 ns=36310500 slow=0
+round=4 name=reference batch=2 parallel_MiB_s=5411.7 ns=47304900 slow=0
+round=5 name=reference stream=0 up_ns=120504100 dn_ns=161828900 dx_ns=271093700 up_gap=1 up_wait=16337500 dn_gap=4 dn_wait=59168300 dx_gap=0 dx_wait=0
+round=5 name=reference batch=0 parallel_MiB_s=4433.0 ns=57748400 slow=2
+round=5 name=reference batch=1 parallel_MiB_s=3862.9 ns=66271600 slow=2
+round=5 name=reference batch=2 parallel_MiB_s=4901.7 ns=52226600 slow=0
+round=5 name=candidate stream=0 up_ns=164654600 dn_ns=107639100 dx_ns=241304300 up_gap=4 up_wait=59164700 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=5 name=candidate batch=0 parallel_MiB_s=6499.3 ns=39388900 slow=0
+round=5 name=candidate batch=1 parallel_MiB_s=4982.0 ns=51385000 slow=0
+round=5 name=candidate batch=2 parallel_MiB_s=5090.3 ns=50292200 slow=1
+file=adaptive-2-2-0-2.txt sha256=A8C2252C9AF9C9EFECAE61FDDA43F73481B8D6830C99A56A5640716C74261F1C
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=0-0-0 candidate_mode=2-2-0-2
+reference SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+candidate SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+driver SHA-256: 8C0070F25F2B445051C5E8EFC5BD6C5D1120E425D7CFC1DF5C2421FB44B56330
+round=1 name=reference stream=0 up_ns=105788300 dn_ns=103311500 dx_ns=237226900 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=1 name=reference batch=0 parallel_MiB_s=4875.8 ns=52504700 slow=3
+round=1 name=reference batch=1 parallel_MiB_s=5246.1 ns=48797800 slow=0
+round=1 name=reference batch=2 parallel_MiB_s=5029.8 ns=50897000 slow=0
+round=1 name=candidate stream=0 up_ns=118503200 dn_ns=104588000 dx_ns=220355400 up_gap=2 up_wait=18548600 dn_gap=1 dn_wait=12295600 dx_gap=0 dx_wait=0
+round=1 name=candidate batch=0 parallel_MiB_s=5211.8 ns=49119600 slow=1
+round=1 name=candidate batch=1 parallel_MiB_s=5148.1 ns=49726900 slow=0
+round=1 name=candidate batch=2 parallel_MiB_s=5062.4 ns=50568700 slow=1
+round=2 name=candidate stream=0 up_ns=150801900 dn_ns=82605500 dx_ns=257151100 up_gap=5 up_wait=66795700 dn_gap=0 dn_wait=0 dx_gap=1 dx_wait=16293900
+round=2 name=candidate batch=0 parallel_MiB_s=5802.4 ns=44119400 slow=0
+round=2 name=candidate batch=1 parallel_MiB_s=6008.3 ns=42607500 slow=1
+round=2 name=candidate batch=2 parallel_MiB_s=5398.9 ns=47417000 slow=1
+round=2 name=reference stream=0 up_ns=205745900 dn_ns=101372700 dx_ns=232061000 up_gap=9 up_wait=101534200 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=2 name=reference batch=0 parallel_MiB_s=5001.3 ns=51187000 slow=0
+round=2 name=reference batch=1 parallel_MiB_s=5409.1 ns=47327600 slow=1
+round=2 name=reference batch=2 parallel_MiB_s=5132.7 ns=49876500 slow=0
+round=3 name=reference stream=0 up_ns=159283300 dn_ns=107609300 dx_ns=215139700 up_gap=4 up_wait=59198200 dn_gap=2 dn_wait=14410900 dx_gap=0 dx_wait=0
+round=3 name=reference batch=0 parallel_MiB_s=9000.0 ns=28444500 slow=0
+round=3 name=reference batch=1 parallel_MiB_s=5399.3 ns=47413500 slow=0
+round=3 name=reference batch=2 parallel_MiB_s=5187.1 ns=49353100 slow=3
+round=3 name=candidate stream=0 up_ns=226948700 dn_ns=105174000 dx_ns=202889700 up_gap=10 up_wait=140744200 dn_gap=1 dn_wait=20881500 dx_gap=0 dx_wait=0
+round=3 name=candidate batch=0 parallel_MiB_s=8578.9 ns=29840600 slow=0
+round=3 name=candidate batch=1 parallel_MiB_s=5731.2 ns=44667600 slow=2
+round=3 name=candidate batch=2 parallel_MiB_s=5747.3 ns=44542400 slow=2
+round=4 name=candidate stream=0 up_ns=82626100 dn_ns=94137100 dx_ns=222682900 up_gap=0 up_wait=0 dn_gap=1 dn_wait=16005600 dx_gap=0 dx_wait=0
+round=4 name=candidate batch=0 parallel_MiB_s=5033.8 ns=50856000 slow=0
+round=4 name=candidate batch=1 parallel_MiB_s=5225.9 ns=48986500 slow=3
+round=4 name=candidate batch=2 parallel_MiB_s=5939.2 ns=43103400 slow=2
+round=4 name=reference stream=0 up_ns=338779400 dn_ns=92754800 dx_ns=228068100 up_gap=19 up_wait=245825900 dn_gap=0 dn_wait=0 dx_gap=1 dx_wait=11350300
+round=4 name=reference batch=0 parallel_MiB_s=5915.9 ns=43273300 slow=0
+round=4 name=reference batch=1 parallel_MiB_s=5208.6 ns=49149300 slow=0
+round=4 name=reference batch=2 parallel_MiB_s=5726.4 ns=44705100 slow=1
+round=5 name=reference stream=0 up_ns=93675700 dn_ns=97005400 dx_ns=232880000 up_gap=0 up_wait=0 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=5 name=reference batch=0 parallel_MiB_s=3035.7 ns=84328700 slow=2
+round=5 name=reference batch=1 parallel_MiB_s=4992.2 ns=51280400 slow=1
+round=5 name=reference batch=2 parallel_MiB_s=5103.5 ns=50162100 slow=1
+round=5 name=candidate stream=0 up_ns=86095000 dn_ns=133154400 dx_ns=225164300 up_gap=0 up_wait=0 dn_gap=4 dn_wait=51448500 dx_gap=0 dx_wait=0
+round=5 name=candidate batch=0 parallel_MiB_s=6913.8 ns=37027600 slow=0
+round=5 name=candidate batch=1 parallel_MiB_s=6054.9 ns=42280100 slow=0
+round=5 name=candidate batch=2 parallel_MiB_s=5518.2 ns=46392200 slow=1
+file=adaptive-3-3-0.txt sha256=66723E56C60CE64E8513C82E5616CE336DFBBCB4B494408C98919FEB6C21A8AF
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=0-0-0 candidate_mode=3-3-0
+reference SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+candidate SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+driver SHA-256: 8C0070F25F2B445051C5E8EFC5BD6C5D1120E425D7CFC1DF5C2421FB44B56330
+round=1 name=reference stream=0 up_ns=148463400 dn_ns=99482600 dx_ns=214154000 up_gap=4 up_wait=53482900 dn_gap=1 dn_wait=7182800 dx_gap=0 dx_wait=0
+round=1 name=reference batch=0 parallel_MiB_s=6049.7 ns=42315900 slow=0
+round=1 name=reference batch=1 parallel_MiB_s=5674.8 ns=45111500 slow=0
+round=1 name=reference batch=2 parallel_MiB_s=5502.3 ns=46526100 slow=0
+round=1 name=candidate stream=0 up_ns=192029800 dn_ns=141030100 dx_ns=207498400 up_gap=7 up_wait=101443300 dn_gap=5 dn_wait=59414700 dx_gap=0 dx_wait=0
+round=1 name=candidate batch=0 parallel_MiB_s=6246.9 ns=40980600 slow=0
+round=1 name=candidate batch=1 parallel_MiB_s=5922.4 ns=43226000 slow=1
+round=1 name=candidate batch=2 parallel_MiB_s=5497.4 ns=46567200 slow=2
+round=2 name=candidate stream=0 up_ns=158231700 dn_ns=101590600 dx_ns=221234100 up_gap=6 up_wait=68966900 dn_gap=2 dn_wait=13889400 dx_gap=0 dx_wait=0
+round=2 name=candidate batch=0 parallel_MiB_s=6255.1 ns=40926300 slow=0
+round=2 name=candidate batch=1 parallel_MiB_s=5668.1 ns=45165000 slow=0
+round=2 name=candidate batch=2 parallel_MiB_s=5238.8 ns=48865800 slow=0
+round=2 name=reference stream=0 up_ns=99111400 dn_ns=230682500 dx_ns=234779100 up_gap=0 up_wait=0 dn_gap=11 dn_wait=142573200 dx_gap=1 dx_wait=21585000
+round=2 name=reference batch=0 parallel_MiB_s=5162.5 ns=49588000 slow=2
+round=2 name=reference batch=1 parallel_MiB_s=5738.6 ns=44610500 slow=4
+round=2 name=reference batch=2 parallel_MiB_s=5528.9 ns=46302200 slow=3
+round=3 name=reference stream=0 up_ns=223772600 dn_ns=108829100 dx_ns=219164400 up_gap=10 up_wait=136178300 dn_gap=2 dn_wait=19284400 dx_gap=0 dx_wait=0
+round=3 name=reference batch=0 parallel_MiB_s=5081.9 ns=50375000 slow=0
+round=3 name=reference batch=1 parallel_MiB_s=5230.6 ns=48942400 slow=0
+round=3 name=reference batch=2 parallel_MiB_s=4301.0 ns=59521400 slow=4
+round=3 name=candidate stream=0 up_ns=139890700 dn_ns=123951200 dx_ns=214984800 up_gap=2 up_wait=31008400 dn_gap=3 dn_wait=35605700 dx_gap=0 dx_wait=0
+round=3 name=candidate batch=0 parallel_MiB_s=6947.0 ns=36850700 slow=1
+round=3 name=candidate batch=1 parallel_MiB_s=6268.4 ns=40839900 slow=0
+round=3 name=candidate batch=2 parallel_MiB_s=8844.0 ns=28946200 slow=0
+round=4 name=candidate stream=0 up_ns=111850200 dn_ns=93236300 dx_ns=201466500 up_gap=2 up_wait=12979800 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=4 name=candidate batch=0 parallel_MiB_s=5508.9 ns=46470500 slow=0
+round=4 name=candidate batch=1 parallel_MiB_s=4782.2 ns=53531500 slow=5
+round=4 name=candidate batch=2 parallel_MiB_s=5716.7 ns=44781100 slow=0
+round=4 name=reference stream=0 up_ns=110464700 dn_ns=106271400 dx_ns=230438200 up_gap=1 up_wait=17681500 dn_gap=1 dn_wait=18196200 dx_gap=0 dx_wait=0
+round=4 name=reference batch=0 parallel_MiB_s=5089.3 ns=50301400 slow=0
+round=4 name=reference batch=1 parallel_MiB_s=5464.1 ns=46851600 slow=0
+round=4 name=reference batch=2 parallel_MiB_s=5398.6 ns=47420100 slow=0
+round=5 name=reference stream=0 up_ns=113618600 dn_ns=145351700 dx_ns=218060400 up_gap=2 up_wait=24650500 dn_gap=4 dn_wait=57159500 dx_gap=0 dx_wait=0
+round=5 name=reference batch=0 parallel_MiB_s=5259.7 ns=48672000 slow=0
+round=5 name=reference batch=1 parallel_MiB_s=5340.6 ns=47934500 slow=4
+round=5 name=reference batch=2 parallel_MiB_s=5471.3 ns=46789500 slow=0
+round=5 name=candidate stream=0 up_ns=164893900 dn_ns=119047500 dx_ns=213748800 up_gap=7 up_wait=76079300 dn_gap=2 dn_wait=33482000 dx_gap=1 dx_wait=6200500
+round=5 name=candidate batch=0 parallel_MiB_s=7240.7 ns=35355700 slow=1
+round=5 name=candidate batch=1 parallel_MiB_s=5175.3 ns=49465300 slow=1
+round=5 name=candidate batch=2 parallel_MiB_s=9765.1 ns=26215700 slow=0
+file=adaptive-4-4-0.txt sha256=54D8BB0489CE6D6044D0F5A278EABEA6807E529DBECE6B4845F579F90802C5A1
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=0-0-0 candidate_mode=4-4-0
+reference SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+candidate SHA-256: 2469D29120BDF8AC555894D5C610A10B419902002F1EB78E036CBD4B535DB4AE
+driver SHA-256: 8C0070F25F2B445051C5E8EFC5BD6C5D1120E425D7CFC1DF5C2421FB44B56330
+round=1 name=reference stream=0 up_ns=90811900 dn_ns=99996300 dx_ns=240693700 up_gap=0 up_wait=0 dn_gap=1 dn_wait=7933600 dx_gap=1 dx_wait=19009400
+round=1 name=reference batch=0 parallel_MiB_s=5259.3 ns=48675900 slow=1
+round=1 name=reference batch=1 parallel_MiB_s=5260.4 ns=48665200 slow=2
+round=1 name=reference batch=2 parallel_MiB_s=5320.7 ns=48113600 slow=4
+round=1 name=candidate stream=0 up_ns=126877700 dn_ns=203064100 dx_ns=212803700 up_gap=2 up_wait=29564800 dn_gap=9 dn_wait=114006900 dx_gap=1 dx_wait=9808600
+round=1 name=candidate batch=0 parallel_MiB_s=5474.4 ns=46763200 slow=0
+round=1 name=candidate batch=1 parallel_MiB_s=8502.5 ns=30108700 slow=0
+round=1 name=candidate batch=2 parallel_MiB_s=5792.2 ns=44197300 slow=0
+round=2 name=candidate stream=0 up_ns=174999700 dn_ns=111380600 dx_ns=212511600 up_gap=6 up_wait=84748000 dn_gap=3 dn_wait=19731200 dx_gap=0 dx_wait=0
+round=2 name=candidate batch=0 parallel_MiB_s=5453.1 ns=46946200 slow=0
+round=2 name=candidate batch=1 parallel_MiB_s=5731.1 ns=44668400 slow=0
+round=2 name=candidate batch=2 parallel_MiB_s=5660.7 ns=45223900 slow=0
+round=2 name=reference stream=0 up_ns=135600900 dn_ns=115059200 dx_ns=231961300 up_gap=4 up_wait=51258400 dn_gap=2 dn_wait=22776300 dx_gap=1 dx_wait=19848000
+round=2 name=reference batch=0 parallel_MiB_s=5134.4 ns=49859600 slow=0
+round=2 name=reference batch=1 parallel_MiB_s=5882.4 ns=43519700 slow=0
+round=2 name=reference batch=2 parallel_MiB_s=5158.6 ns=49626200 slow=0
+round=3 name=reference stream=0 up_ns=238018200 dn_ns=101850000 dx_ns=222139900 up_gap=11 up_wait=144760600 dn_gap=1 dn_wait=17156200 dx_gap=0 dx_wait=0
+round=3 name=reference batch=0 parallel_MiB_s=5117.1 ns=50028000 slow=1
+round=3 name=reference batch=1 parallel_MiB_s=5417.3 ns=47255800 slow=2
+round=3 name=reference batch=2 parallel_MiB_s=5316.2 ns=48155000 slow=0
+round=3 name=candidate stream=0 up_ns=145915200 dn_ns=98900600 dx_ns=207507800 up_gap=4 up_wait=54856400 dn_gap=1 dn_wait=13503600 dx_gap=0 dx_wait=0
+round=3 name=candidate batch=0 parallel_MiB_s=5202.1 ns=49210500 slow=1
+round=3 name=candidate batch=1 parallel_MiB_s=5636.2 ns=45420800 slow=3
+round=3 name=candidate batch=2 parallel_MiB_s=5327.9 ns=48049300 slow=2
+round=4 name=candidate stream=0 up_ns=158769900 dn_ns=88727200 dx_ns=209911000 up_gap=6 up_wait=69655000 dn_gap=0 dn_wait=0 dx_gap=0 dx_wait=0
+round=4 name=candidate batch=0 parallel_MiB_s=5249.8 ns=48764200 slow=1
+round=4 name=candidate batch=1 parallel_MiB_s=5453.8 ns=46940100 slow=0
+round=4 name=candidate batch=2 parallel_MiB_s=5058.5 ns=50607500 slow=3
+round=4 name=reference stream=0 up_ns=104133500 dn_ns=141910600 dx_ns=229791900 up_gap=0 up_wait=0 dn_gap=3 dn_wait=45620900 dx_gap=0 dx_wait=0
+round=4 name=reference batch=0 parallel_MiB_s=4945.1 ns=51768200 slow=1
+round=4 name=reference batch=1 parallel_MiB_s=5188.7 ns=49337800 slow=1
+round=4 name=reference batch=2 parallel_MiB_s=9439.7 ns=27119600 slow=0
+round=5 name=reference stream=0 up_ns=109750000 dn_ns=135307100 dx_ns=234156800 up_gap=1 up_wait=15236500 dn_gap=3 dn_wait=44511400 dx_gap=0 dx_wait=0
+round=5 name=reference batch=0 parallel_MiB_s=5359.8 ns=47763000 slow=0
+round=5 name=reference batch=1 parallel_MiB_s=5056.6 ns=50626600 slow=2
+round=5 name=reference batch=2 parallel_MiB_s=4851.4 ns=52768300 slow=5
+round=5 name=candidate stream=0 up_ns=144363200 dn_ns=113545800 dx_ns=222556600 up_gap=4 up_wait=50788000 dn_gap=2 dn_wait=22077800 dx_gap=1 dx_wait=11918300
+round=5 name=candidate batch=0 parallel_MiB_s=4712.1 ns=54327700 slow=5
+round=5 name=candidate batch=1 parallel_MiB_s=4979.6 ns=51409900 slow=1
+round=5 name=candidate batch=2 parallel_MiB_s=4786.4 ns=53484700 slow=2

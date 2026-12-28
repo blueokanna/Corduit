@@ -81,6 +81,53 @@ Corduit 的八路下载与 Concord、mihomo 各胜四轮。相比 Concord，吞�
 | TCP 代理 CPU（ms/GiB） | 625.20 | 812.40 | 844.00 | 550.00 |
 | 128 条空闲隧道私有提交量（MiB） | 2.70 | 6.02 | 65.69 | 60.83 |
 
+## 内联 CIDR 路由
+
+2026-12-28 在 Windows 11 x64、Core i7-11850H 上，用 Rust 1.100.1 构建 `fed9520` 和按地址族及掩码分组的索引。两份程序使用同一负载，绑定到同一逻辑处理器，交替先后顺序运行八轮。每次校验 20 万次查询，IPv4 与 IPv6 各占一半，命中与未命中各占一半。计时从配置加载完成后开始，包含路由调用和结果校验。[基准源码](../benches/rule_provider.rs) · [逐轮记录与程序摘要](../benches/inline-cidrs-windows-x64-2026-12-28.txt)
+
+| CIDR 数 | 基线中位数（范围），ms | 更新后中位数（范围），ms | 更新后较快的轮次 |
+| ---: | ---: | ---: | ---: |
+| 2 | 104.282（55.644–167.706） | 90.875（52.579–194.314） | 5/8 |
+| 100,000 | 1,291.181（809.683–1,776.586） | 812.691（474.192–1,517.997） | 7/8 |
+
+10 万条规则的耗时中位数下降 37.1%。这批测量期间主机有并行编译任务，逐轮结果保留了候选较慢的第二轮。两条规则的结果波动较大。复测时在 `fed9520` 的工作树中使用当前的 `benches/rule_provider.rs`，然后在两个工作树中分别运行 `cargo bench --locked --bench rule_provider -- --inline-cidrs`。
+
+## 12 月 28 日 Windows 回环复测
+
+### TCP
+
+同一主机上，更新前后的 Corduit、Concord 0.1.1+3、mihomo 1.19.36 和 sing-box 1.14.11 共用同一个 Release 驱动。五轮按顺位均衡，共校验 31.25 GiB TCP 数据。代理与驱动的处理器掩码分别为 `255` 和 `65280`，监听端点在计时前由 `netstat` 核验。以下为五轮中位数。[原始记录和程序摘要](../benches/relay/windows-x64-2026-12-28-prefix-index-tcp.txt)
+
+| SOCKS5 DIRECT 指标 | 更新后 | `fed9520` | Concord | mihomo | sing-box |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 上传（MiB/s） | 891.80 | 875.90 | 1,018.90 | 786.90 | 87.10 |
+| 单路下载（MiB/s） | 564.50 | 884.40 | 841.30 | 632.60 | 88.80 |
+| 全双工（MiB/s） | 751.60 | 831.20 | 833.70 | 810.60 | 185.40 |
+| 八路下载（MiB/s） | 4,707.10 | 3,490.30 | 3,425.70 | 2,780.30 | 1,343.30 |
+| 已建连接 RTT P99（µs） | 164.10 | 134.90 | 154.30 | 991.30 | 172.00 |
+| 代理 CPU（ms/GiB） | 1,062.40 | 1,049.60 | 1,137.60 | 1,337.60 | 912.00 |
+| 128 条空闲隧道私有提交量（MiB） | 2.68 | 2.68 | 5.54 | 63.83 | 60.09 |
+
+八路下载有四轮快于 Concord、mihomo 和 `fed9520`。单路下载和全双工的中位数均低于这三者。两版 Corduit 共完成十次正常退出，更新前后的退出耗时中位数分别为 5.707 和 18.478 ms。25 次测量的启动或结束时都观测到编译进程，其中 14 次也观测到虚拟机进程。[启动采样](../benches/relay/windows-x64-2026-12-28-prefix-index-tcp-starts.txt) · [结束采样](../benches/relay/windows-x64-2026-12-28-prefix-index-tcp-processes.txt) · [停机记录](../benches/relay/windows-x64-2026-12-28-prefix-index-tcp-shutdown.txt)
+
+### UDP
+
+沿用 TCP 测量的 Corduit 和 Concord 构建与处理器掩码，按六种启动顺序各跑一轮。每次由八个客户端向两个回环目的端发送 4,096 份 256 字节请求并校验 8,192 份回复。以下为六轮中位数。[18 次原始样本和程序摘要](../benches/relay/windows-x64-2026-12-28-prefix-index-udp.txt)
+
+| SOCKS5 UDP 指标 | 更新后 | `fed9520` | Concord |
+| --- | ---: | ---: | ---: |
+| 请求（次/秒） | 24,866.15 | 24,896.40 | 21,373.45 |
+| 批次 P50（µs） | 318.65 | 315.00 | 365.05 |
+| 批次 P95（µs） | 403.45 | 392.90 | 454.75 |
+| 批次 P99（µs） | 526.40 | 499.20 | 552.90 |
+| 代理 CPU（ms） | 265.00 | 242.50 | 367.00 |
+| 负载结束工作集（MiB） | 11.27 | 11.22 | 18.85 |
+| 负载结束私有提交量（MiB） | 3.23 | 3.23 | 5.69 |
+
+更新后的请求速率有四轮快于 Concord，有一轮快于 `fed9520`。与 `fed9520` 相比，批次 P99 和代理 CPU 中位数均上升。这批 UDP 测量覆盖两个 Corduit 构建和 Concord。
+
+复测时在 `fed9520` 和当前源码上分别执行 `cargo bench --locked --bench relay --no-run`。将当前程序、基线程序和对端发行包目录传给对照脚本，分别使用 `-Driver`、`-TcpBaseline` 或 `-UdpBaseline`、`-Assets`。两项都使用 `-ConcordVersion 0.1.1+3 -ProcessorMask 255 -DriverProcessorMask 65280`。TCP 使用 `-Rounds 5 -MihomoVersion 1.19.36 -SingBoxVersion 1.14.11`，并通过 `-StartProcessLog`、`-ProcessLog` 和 `-ShutdownLog` 记录进程与停机。UDP 使用 `-Socks5Udp -Rounds 6`。[对照脚本](../scripts/compare-relay.ps1) · [结果校验](../scripts/summarize_relay.py)
+
 ## 内联域名路由
 
 2026-12-25 在 Windows 11 x64 10.0.26300、Intel Core i7-11850H 上，用 Rust 1.100.1 和 Cargo 默认特性分别编译 `d720763` 与本轮审计后的代码。两份构建均运行 `cargo bench --locked --bench rule_provider -- --inline-domains` 对应的驱动，每组 8 个独立进程，按 `ABBAABBA` 顺序重复两次。合成规则交替使用精确域名与域名后缀，每次都验证第一条命中规则和 `DIRECT` 出站。[基准源码](../benches/rule_provider.rs)

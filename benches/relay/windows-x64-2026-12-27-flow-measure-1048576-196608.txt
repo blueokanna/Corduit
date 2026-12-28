@@ -1,0 +1,222 @@
+﻿mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode= candidate_mode=1048576-196608
+reference SHA-256: F04BF43CCED39E67567FD122E18C9D24330C7AE342368929BFE1DBC7258C4F30
+candidate SHA-256: F04BF43CCED39E67567FD122E18C9D24330C7AE342368929BFE1DBC7258C4F30
+driver SHA-256: DBA7A8B143D9DBC5413D948CEA788E2101359C57138EF0CFF3FBAD398DBB64BB
+round=1 name=reference test=up lane=0 stalls=0 blocked_us=0 speed=1852.4 wall_us=136797
+round=1 name=reference test=down lane=0 stall_us=9112 at_us=11163 from=65409 to=65410 sent=65280 got=65280 flight=65280 swnd=65280 cwnd=654950 rwnd=33023 buf=65535 rtt=107 retrans=0 mss=65495 src_delta=0 elapsed_us=10110
+round=1 name=reference test=down lane=0 stall_us=15020 at_us=31904 from=65409 to=65410 sent=7602176 got=7602176 flight=0 swnd=130816 cwnd=654950 rwnd=253692 buf=262140 rtt=18 retrans=0 mss=65495 src_delta=130816 elapsed_us=16441
+round=1 name=reference test=down lane=0 stall_us=13745 at_us=46707 from=65409 to=65410 sent=7798784 got=7798784 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=55 retrans=0 mss=65495 src_delta=130816 elapsed_us=14803
+round=1 name=reference test=down lane=0 stall_us=14386 at_us=62480 from=65409 to=65410 sent=8060928 got=8060928 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=55 retrans=0 mss=65495 src_delta=130816 elapsed_us=15773
+round=1 name=reference test=down lane=0 stall_us=14488 at_us=78519 from=65409 to=65410 sent=8323072 got=8323072 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=67 retrans=0 mss=65495 src_delta=130816 elapsed_us=16039
+round=1 name=reference test=down lane=0 stall_us=13759 at_us=93975 from=65409 to=65410 sent=8585216 got=8585216 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=69 retrans=0 mss=65495 src_delta=130816 elapsed_us=15456
+round=1 name=reference test=down lane=0 stall_us=14615 at_us=110124 from=65409 to=65410 sent=8847360 got=8847360 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=68 retrans=0 mss=65495 src_delta=130816 elapsed_us=16149
+round=1 name=reference test=down lane=0 stall_us=13878 at_us=125551 from=65409 to=65410 sent=9109504 got=9109504 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=69 retrans=0 mss=65495 src_delta=130816 elapsed_us=15427
+round=1 name=reference test=down lane=0 stalls=8 blocked_us=109003 speed=1008.9 wall_us=253343
+round=1 name=reference test=duplex lane=0 stall_us=6204 at_us=8824 from=65410 to=65409 sent=327680 got=327680 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=29 retrans=0 mss=65495 src_delta=0 elapsed_us=7753
+round=1 name=reference test=duplex lane=0 stall_us=11781 at_us=55581 from=65410 to=65409 sent=38498304 got=38010880 flight=0 swnd=0 cwnd=654950 rwnd=131068 buf=262140 rtt=26 retrans=0 mss=65495 src_delta=0 elapsed_us=13446
+round=1 name=reference test=duplex lane=0 stall_us=13429 at_us=70911 from=65410 to=65409 sent=38760192 got=38141952 flight=0 swnd=0 cwnd=654950 rwnd=131068 buf=262140 rtt=31 retrans=0 mss=65495 src_delta=0 elapsed_us=15330
+round=1 name=reference test=duplex lane=0 stall_us=22999 at_us=255736 from=65410 to=65409 sent=203620352 got=203620352 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=33 retrans=0 mss=65495 src_delta=0 elapsed_us=24016
+round=1 name=reference test=duplex lane=0 stall_us=13722 at_us=272013 from=65410 to=65409 sent=204079104 got=204079104 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=54 retrans=0 mss=65495 src_delta=261888 elapsed_us=15278
+round=1 name=reference test=duplex lane=0 stall_us=13623 at_us=287215 from=65410 to=65409 sent=204537856 got=204537856 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=74 retrans=0 mss=65495 src_delta=261888 elapsed_us=15202
+round=1 name=reference test=duplex lane=0 stall_us=14553 at_us=302709 from=65410 to=65409 sent=205258496 got=205258496 flight=0 swnd=261888 cwnd=654950 rwnd=196860 buf=262140 rtt=75 retrans=0 mss=65495 src_delta=261888 elapsed_us=15494
+round=1 name=reference test=duplex lane=0 stall_us=13595 at_us=318847 from=65410 to=65409 sent=205979392 got=205979392 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=85 retrans=0 mss=65495 src_delta=261888 elapsed_us=15135
+round=1 name=reference test=duplex lane=0 stall_us=13057 at_us=332912 from=65410 to=65409 sent=206896896 got=206896896 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=47 retrans=0 mss=65495 src_delta=0 elapsed_us=14065
+round=1 name=reference test=duplex lane=0 stall_us=13436 at_us=348372 from=65410 to=65409 sent=207618048 got=207618048 flight=0 swnd=261888 cwnd=654950 rwnd=261884 buf=262140 rtt=55 retrans=0 mss=65495 src_delta=0 elapsed_us=14454
+round=1 name=reference test=duplex lane=0 stall_us=13229 at_us=364303 from=65410 to=65409 sent=208076800 got=208076800 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=79 retrans=0 mss=65495 src_delta=261888 elapsed_us=14310
+round=1 name=reference test=duplex lane=0 stall_us=14214 at_us=380060 from=65410 to=65409 sent=208994304 got=208994304 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=86 retrans=0 mss=65495 src_delta=261888 elapsed_us=15757
+round=1 name=reference test=duplex lane=0 stall_us=13746 at_us=395367 from=65410 to=65409 sent=210041856 got=210041856 flight=0 swnd=261888 cwnd=654950 rwnd=197628 buf=262140 rtt=68 retrans=0 mss=65495 src_delta=261888 elapsed_us=15307
+round=1 name=reference test=duplex lane=0 stall_us=13219 at_us=409720 from=65410 to=65409 sent=210763520 got=210763520 flight=0 swnd=261888 cwnd=654950 rwnd=261372 buf=262140 rtt=69 retrans=0 mss=65495 src_delta=0 elapsed_us=14353
+round=1 name=reference test=duplex lane=0 stall_us=21306 at_us=456606 from=65410 to=65409 sent=236298496 got=235601664 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=39 retrans=0 mss=65495 src_delta=0 elapsed_us=22997
+round=1 name=reference test=duplex lane=0 stall_us=16995 at_us=491931 from=65410 to=65409 sent=253689856 got=253689856 flight=0 swnd=261888 cwnd=654950 rwnd=259068 buf=262140 rtt=34 retrans=0 mss=65495 src_delta=0 elapsed_us=17986
+round=1 name=reference test=duplex lane=0 stalls=16 blocked_us=229108 speed=994.4 wall_us=514407
+round=1 name=reference test=duplex lane=1 stall_us=6204 at_us=8824 from=65409 to=65410 sent=786176 got=393216 flight=0 swnd=0 cwnd=654950 rwnd=131068 buf=262140 rtt=27 retrans=0 mss=65495 src_delta=0 elapsed_us=7753
+round=1 name=reference test=duplex lane=1 stall_us=11781 at_us=55581 from=65409 to=65410 sent=35389440 got=35389440 flight=0 swnd=261888 cwnd=654950 rwnd=261884 buf=262140 rtt=42 retrans=0 mss=65495 src_delta=261888 elapsed_us=13446
+round=1 name=reference test=duplex lane=1 stall_us=13429 at_us=70911 from=65409 to=65410 sent=35913216 got=35913216 flight=0 swnd=261888 cwnd=654950 rwnd=197116 buf=262140 rtt=49 retrans=0 mss=65495 src_delta=261888 elapsed_us=15330
+round=1 name=reference test=duplex lane=1 stall_us=22999 at_us=255736 from=65409 to=65410 sent=191162368 got=190578688 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=27 retrans=0 mss=65495 src_delta=0 elapsed_us=24016
+round=1 name=reference test=duplex lane=1 stall_us=13722 at_us=272013 from=65409 to=65410 sent=191424256 got=190840832 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=34 retrans=0 mss=65495 src_delta=0 elapsed_us=15278
+round=1 name=reference test=duplex lane=1 stall_us=13623 at_us=287215 from=65409 to=65410 sent=191686144 got=191102976 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=38 retrans=0 mss=65495 src_delta=0 elapsed_us=15202
+round=1 name=reference test=duplex lane=1 stall_us=14553 at_us=302709 from=65409 to=65410 sent=191948032 got=191365120 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=41 retrans=0 mss=65495 src_delta=0 elapsed_us=15494
+round=1 name=reference test=duplex lane=1 stall_us=13595 at_us=318847 from=65409 to=65410 sent=192209920 got=191627264 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=45 retrans=0 mss=65495 src_delta=0 elapsed_us=15135
+round=1 name=reference test=duplex lane=1 stall_us=13057 at_us=332912 from=65409 to=65410 sent=192471808 got=191889408 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=45 retrans=0 mss=65495 src_delta=0 elapsed_us=14065
+round=1 name=reference test=duplex lane=1 stall_us=13436 at_us=348372 from=65409 to=65410 sent=192733696 got=192151552 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=49 retrans=0 mss=65495 src_delta=0 elapsed_us=14454
+round=1 name=reference test=duplex lane=1 stall_us=13229 at_us=364303 from=65409 to=65410 sent=192995584 got=192413696 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=53 retrans=0 mss=65495 src_delta=0 elapsed_us=14310
+round=1 name=reference test=duplex lane=1 stall_us=14214 at_us=380060 from=65409 to=65410 sent=193257472 got=192675840 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=54 retrans=0 mss=65495 src_delta=0 elapsed_us=15757
+round=1 name=reference test=duplex lane=1 stall_us=13746 at_us=395367 from=65409 to=65410 sent=193519360 got=192937984 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=54 retrans=0 mss=65495 src_delta=0 elapsed_us=15307
+round=1 name=reference test=duplex lane=1 stall_us=13219 at_us=409720 from=65409 to=65410 sent=193781248 got=193200128 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=55 retrans=0 mss=65495 src_delta=0 elapsed_us=14353
+round=1 name=reference test=duplex lane=1 stall_us=21956 at_us=458167 from=65409 to=65410 sent=216662016 got=216662016 flight=0 swnd=65024 cwnd=654950 rwnd=262140 buf=262140 rtt=51 retrans=0 mss=65495 src_delta=261888 elapsed_us=23517
+round=1 name=reference test=duplex lane=1 stall_us=16995 at_us=491931 from=65409 to=65410 sent=234143488 got=233635840 flight=0 swnd=0 cwnd=654950 rwnd=65532 buf=262140 rtt=34 retrans=0 mss=65495 src_delta=0 elapsed_us=17986
+round=1 name=reference test=duplex lane=1 stalls=16 blocked_us=229758 speed=994.4 wall_us=514407
+round=1 name=reference batch=0 parallel_MiB_s=6347.9
+round=1 name=reference test=multi0 lane=0 stalls=0 blocked_us=0 speed=6347.9 wall_us=41091
+round=1 name=reference test=multi0 lane=1 stalls=0 blocked_us=0 speed=6347.9 wall_us=41091
+round=1 name=reference test=multi0 lane=2 stalls=0 blocked_us=0 speed=6347.9 wall_us=41091
+round=1 name=reference test=multi0 lane=3 stall_us=10855 at_us=18151 from=65409 to=65418 sent=3931904 got=3931904 flight=0 swnd=261888 cwnd=654950 rwnd=65790 buf=131070 rtt=30 retrans=0 mss=65495 src_delta=0 elapsed_us=13136
+round=1 name=reference test=multi0 lane=3 stalls=1 blocked_us=10855 speed=6347.9 wall_us=41091
+round=1 name=reference test=multi0 lane=4 stall_us=7279 at_us=14452 from=65409 to=65420 sent=1048576 got=1048576 flight=0 swnd=261888 cwnd=654950 rwnd=131070 buf=131070 rtt=32 retrans=0 mss=65495 src_delta=0 elapsed_us=8412
+round=1 name=reference test=multi0 lane=4 stalls=1 blocked_us=7279 speed=6347.9 wall_us=41091
+round=1 name=reference test=multi0 lane=5 stalls=0 blocked_us=0 speed=6347.9 wall_us=41091
+round=1 name=reference test=multi0 lane=6 stall_us=12918 at_us=32816 from=65409 to=65424 sent=19267584 got=19267584 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=26 retrans=0 mss=65495 src_delta=130816 elapsed_us=14665
+round=1 name=reference test=multi0 lane=6 stalls=1 blocked_us=12918 speed=6347.9 wall_us=41091
+round=1 name=reference test=multi0 lane=7 stalls=0 blocked_us=0 speed=6347.9 wall_us=41091
+round=1 name=reference batch=1 parallel_MiB_s=2917.2
+round=1 name=reference test=multi1 lane=0 stalls=0 blocked_us=0 speed=2917.2 wall_us=88449
+round=1 name=reference test=multi1 lane=1 stalls=0 blocked_us=0 speed=2917.2 wall_us=88449
+round=1 name=reference test=multi1 lane=2 stall_us=19166 at_us=24917 from=65409 to=65434 sent=1900288 got=1900288 flight=0 swnd=261888 cwnd=654950 rwnd=196860 buf=262140 rtt=30 retrans=0 mss=65495 src_delta=261888 elapsed_us=20752
+round=1 name=reference test=multi1 lane=2 stall_us=14012 at_us=40301 from=65409 to=65434 sent=2817792 got=2817792 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=35 retrans=0 mss=65495 src_delta=261888 elapsed_us=15384
+round=1 name=reference test=multi1 lane=2 stalls=2 blocked_us=33178 speed=2917.2 wall_us=88449
+round=1 name=reference test=multi1 lane=3 stalls=0 blocked_us=0 speed=2917.2 wall_us=88449
+round=1 name=reference test=multi1 lane=4 stalls=0 blocked_us=0 speed=2917.2 wall_us=88449
+round=1 name=reference test=multi1 lane=5 stall_us=13156 at_us=24917 from=65409 to=65440 sent=7602176 got=7602176 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=25 retrans=0 mss=65495 src_delta=261888 elapsed_us=14742
+round=1 name=reference test=multi1 lane=5 stalls=1 blocked_us=13156 speed=2917.2 wall_us=88449
+round=1 name=reference test=multi1 lane=6 stalls=0 blocked_us=0 speed=2917.2 wall_us=88449
+round=1 name=reference test=multi1 lane=7 stall_us=15301 at_us=42926 from=65409 to=65444 sent=26607616 got=26607616 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=30 retrans=0 mss=65495 src_delta=0 elapsed_us=16312
+round=1 name=reference test=multi1 lane=7 stall_us=11763 at_us=56277 from=65409 to=65444 sent=27066368 got=27066368 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=35 retrans=0 mss=65495 src_delta=261888 elapsed_us=13351
+round=1 name=reference test=multi1 lane=7 stall_us=13696 at_us=71396 from=65409 to=65444 sent=27590144 got=27590144 flight=0 swnd=261888 cwnd=654950 rwnd=197116 buf=262140 rtt=38 retrans=0 mss=65495 src_delta=261888 elapsed_us=15119
+round=1 name=reference test=multi1 lane=7 stall_us=14388 at_us=87434 from=65409 to=65444 sent=28246016 got=28246016 flight=0 swnd=261888 cwnd=654950 rwnd=261628 buf=262140 rtt=38 retrans=0 mss=65495 src_delta=261888 elapsed_us=16038
+round=1 name=reference test=multi1 lane=7 stalls=4 blocked_us=55148 speed=2917.2 wall_us=88449
+round=1 name=reference batch=2 parallel_MiB_s=3214.7
+round=1 name=reference test=multi2 lane=0 stall_us=6382 at_us=12227 from=65409 to=65446 sent=458752 got=458752 flight=0 swnd=130816 cwnd=654950 rwnd=98302 buf=131070 rtt=35 retrans=0 mss=65495 src_delta=0 elapsed_us=7749
+round=1 name=reference test=multi2 lane=0 stall_us=14402 at_us=27939 from=65409 to=65446 sent=1310464 got=1310464 flight=0 swnd=261888 cwnd=654950 rwnd=65790 buf=131070 rtt=38 retrans=0 mss=65495 src_delta=261888 elapsed_us=15712
+round=1 name=reference test=multi2 lane=0 stalls=2 blocked_us=20784 speed=3214.7 wall_us=79709
+round=1 name=reference test=multi2 lane=1 stalls=0 blocked_us=0 speed=3214.7 wall_us=79709
+round=1 name=reference test=multi2 lane=2 stall_us=8407 at_us=22246 from=65409 to=65450 sent=11665152 got=11665152 flight=0 swnd=261888 cwnd=654950 rwnd=196860 buf=262140 rtt=30 retrans=0 mss=65495 src_delta=0 elapsed_us=10019
+round=1 name=reference test=multi2 lane=2 stalls=1 blocked_us=8407 speed=3214.7 wall_us=79709
+round=1 name=reference test=multi2 lane=3 stall_us=16727 at_us=29961 from=65409 to=65452 sent=11992832 got=11992832 flight=0 swnd=261888 cwnd=654950 rwnd=196860 buf=262140 rtt=41 retrans=0 mss=65495 src_delta=0 elapsed_us=17734
+round=1 name=reference test=multi2 lane=3 stall_us=9886 at_us=43034 from=65409 to=65452 sent=13106944 got=13106944 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=31 retrans=0 mss=65495 src_delta=261888 elapsed_us=11452
+round=1 name=reference test=multi2 lane=3 stall_us=14334 at_us=58479 from=65409 to=65452 sent=13565952 got=13565952 flight=0 swnd=261888 cwnd=654950 rwnd=261884 buf=262140 rtt=33 retrans=0 mss=65495 src_delta=261888 elapsed_us=15445
+round=1 name=reference test=multi2 lane=3 stall_us=13017 at_us=72537 from=65409 to=65452 sent=14089728 got=14089728 flight=0 swnd=261888 cwnd=654950 rwnd=197116 buf=262140 rtt=53 retrans=0 mss=65495 src_delta=0 elapsed_us=14058
+round=1 name=reference test=multi2 lane=3 stalls=4 blocked_us=53964 speed=3214.7 wall_us=79709
+round=1 name=reference test=multi2 lane=4 stalls=0 blocked_us=0 speed=3214.7 wall_us=79709
+round=1 name=reference test=multi2 lane=5 stalls=0 blocked_us=0 speed=3214.7 wall_us=79709
+round=1 name=reference test=multi2 lane=6 stalls=0 blocked_us=0 speed=3214.7 wall_us=79709
+round=1 name=reference test=multi2 lane=7 stall_us=6382 at_us=12227 from=65409 to=65460 sent=1900544 got=1900544 flight=0 swnd=130816 cwnd=654950 rwnd=131070 buf=131070 rtt=34 retrans=0 mss=65495 src_delta=130816 elapsed_us=7749
+round=1 name=reference test=multi2 lane=7 stall_us=13134 at_us=26629 from=65409 to=65460 sent=2097152 got=2097152 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=60 retrans=0 mss=65495 src_delta=0 elapsed_us=14402
+round=1 name=reference test=multi2 lane=7 stalls=2 blocked_us=19516 speed=3214.7 wall_us=79709
+round=1 name=reference batch=3 parallel_MiB_s=1271.2
+round=1 name=reference test=multi3 lane=0 stalls=0 blocked_us=0 speed=1271.2 wall_us=202171
+round=1 name=reference test=multi3 lane=1 stall_us=23567 at_us=55334 from=65409 to=65464 sent=31522816 got=31522816 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=26 retrans=0 mss=65495 src_delta=261888 elapsed_us=25166
+round=1 name=reference test=multi3 lane=1 stall_us=13602 at_us=71254 from=65409 to=65464 sent=32243712 got=32243712 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=44 retrans=0 mss=65495 src_delta=0 elapsed_us=15920
+round=1 name=reference test=multi3 lane=1 stall_us=13484 at_us=86357 from=65409 to=65464 sent=32964352 got=32964352 flight=0 swnd=261888 cwnd=654950 rwnd=196860 buf=262140 rtt=62 retrans=0 mss=65495 src_delta=261888 elapsed_us=15103
+round=1 name=reference test=multi3 lane=1 stalls=3 blocked_us=50653 speed=1271.2 wall_us=202171
+round=1 name=reference test=multi3 lane=2 stall_us=12892 at_us=22659 from=65409 to=65466 sent=2686720 got=2686720 flight=0 swnd=261888 cwnd=654950 rwnd=196860 buf=262140 rtt=41 retrans=0 mss=65495 src_delta=0 elapsed_us=14687
+round=1 name=reference test=multi3 lane=2 stall_us=13312 at_us=38151 from=65409 to=65466 sent=3473408 got=3473408 flight=0 swnd=261888 cwnd=654950 rwnd=261884 buf=262140 rtt=36 retrans=0 mss=65495 src_delta=0 elapsed_us=14341
+round=1 name=reference test=multi3 lane=2 stall_us=14568 at_us=55334 from=65409 to=65466 sent=3932160 got=3932160 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=49 retrans=0 mss=65495 src_delta=261888 elapsed_us=16167
+round=1 name=reference test=multi3 lane=2 stall_us=13602 at_us=71254 from=65409 to=65466 sent=4653056 got=4653056 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=59 retrans=0 mss=65495 src_delta=0 elapsed_us=15920
+round=1 name=reference test=multi3 lane=2 stall_us=13484 at_us=86357 from=65409 to=65466 sent=5111808 got=5111808 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=70 retrans=0 mss=65495 src_delta=261888 elapsed_us=15103
+round=1 name=reference test=multi3 lane=2 stall_us=19287 at_us=106678 from=65409 to=65466 sent=5570560 got=5570560 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=63 retrans=0 mss=65495 src_delta=0 elapsed_us=20321
+round=1 name=reference test=multi3 lane=2 stall_us=23347 at_us=131054 from=65409 to=65466 sent=6094336 got=6094336 flight=0 swnd=261888 cwnd=654950 rwnd=197116 buf=262140 rtt=58 retrans=0 mss=65495 src_delta=0 elapsed_us=24376
+round=1 name=reference test=multi3 lane=2 stall_us=13934 at_us=148264 from=65409 to=65466 sent=6815488 got=6815488 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=57 retrans=0 mss=65495 src_delta=0 elapsed_us=15620
+round=1 name=reference test=multi3 lane=2 stall_us=12237 at_us=162538 from=65409 to=65466 sent=10092544 got=10092544 flight=0 swnd=261888 cwnd=654950 rwnd=261884 buf=262140 rtt=35 retrans=0 mss=65495 src_delta=0 elapsed_us=13255
+round=1 name=reference test=multi3 lane=2 stalls=9 blocked_us=136663 speed=1271.2 wall_us=202171
+round=1 name=reference test=multi3 lane=3 stalls=0 blocked_us=0 speed=1271.2 wall_us=202171
+round=1 name=reference test=multi3 lane=4 stalls=0 blocked_us=0 speed=1271.2 wall_us=202171
+round=1 name=reference test=multi3 lane=5 stalls=0 blocked_us=0 speed=1271.2 wall_us=202171
+round=1 name=reference test=multi3 lane=6 stalls=0 blocked_us=0 speed=1271.2 wall_us=202171
+round=1 name=reference test=multi3 lane=7 stall_us=14060 at_us=22659 from=65409 to=65476 sent=5701632 got=5701632 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=27 retrans=0 mss=65495 src_delta=0 elapsed_us=15855
+round=1 name=reference test=multi3 lane=7 stall_us=13312 at_us=38151 from=65409 to=65476 sent=5963776 got=5963776 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=32 retrans=0 mss=65495 src_delta=0 elapsed_us=14341
+round=1 name=reference test=multi3 lane=7 stall_us=15584 at_us=55334 from=65409 to=65476 sent=6225920 got=6225920 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=43 retrans=0 mss=65495 src_delta=130816 elapsed_us=17183
+round=1 name=reference test=multi3 lane=7 stall_us=13602 at_us=71254 from=65409 to=65476 sent=6488064 got=6488064 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=54 retrans=0 mss=65495 src_delta=0 elapsed_us=15920
+round=1 name=reference test=multi3 lane=7 stall_us=13484 at_us=86357 from=65409 to=65476 sent=6750208 got=6750208 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=71 retrans=0 mss=65495 src_delta=130816 elapsed_us=15103
+round=1 name=reference test=multi3 lane=7 stall_us=13069 at_us=100428 from=65409 to=65476 sent=7012352 got=7012352 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=70 retrans=0 mss=65495 src_delta=0 elapsed_us=14071
+round=1 name=reference test=multi3 lane=7 stall_us=15068 at_us=117179 from=65409 to=65476 sent=7274496 got=7274496 flight=0 swnd=130816 cwnd=654950 rwnd=262140 buf=262140 rtt=67 retrans=0 mss=65495 src_delta=130816 elapsed_us=16751
+round=1 name=reference test=multi3 lane=7 stall_us=12846 at_us=131054 from=65409 to=65476 sent=8060928 got=8060928 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=48 retrans=0 mss=65495 src_delta=0 elapsed_us=13875
+round=1 name=reference test=multi3 lane=7 stall_us=11344 at_us=148264 from=65409 to=65476 sent=12582912 got=12582912 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=32 retrans=0 mss=65495 src_delta=261888 elapsed_us=13030
+round=1 name=reference test=multi3 lane=7 stall_us=13256 at_us=162538 from=65409 to=65476 sent=13041664 got=13041664 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=41 retrans=0 mss=65495 src_delta=0 elapsed_us=14274
+round=1 name=reference test=multi3 lane=7 stall_us=13114 at_us=177705 from=65409 to=65476 sent=13500416 got=13500416 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=64 retrans=0 mss=65495 src_delta=0 elapsed_us=14135
+round=1 name=reference test=multi3 lane=7 stall_us=14644 at_us=194970 from=65409 to=65476 sent=14155776 got=14155776 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=63 retrans=0 mss=65495 src_delta=261888 elapsed_us=16249
+round=1 name=reference test=multi3 lane=7 stalls=12 blocked_us=163383 speed=1271.2 wall_us=202171
+round=1 name=reference batch=4 parallel_MiB_s=5004.1
+round=1 name=reference test=multi4 lane=0 stalls=0 blocked_us=0 speed=5004.1 wall_us=51536
+round=1 name=reference test=multi4 lane=1 stall_us=17454 at_us=21625 from=65409 to=65480 sent=2490112 got=2490112 flight=0 swnd=261888 cwnd=654950 rwnd=196860 buf=262140 rtt=23 retrans=0 mss=65495 src_delta=261888 elapsed_us=18864
+round=1 name=reference test=multi4 lane=1 stalls=1 blocked_us=17454 speed=5004.1 wall_us=51536
+round=1 name=reference test=multi4 lane=2 stalls=0 blocked_us=0 speed=5004.1 wall_us=51536
+round=1 name=reference test=multi4 lane=3 stalls=0 blocked_us=0 speed=5004.1 wall_us=51536
+round=1 name=reference test=multi4 lane=4 stalls=0 blocked_us=0 speed=5004.1 wall_us=51536
+round=1 name=reference test=multi4 lane=5 stall_us=4723 at_us=8493 from=65409 to=65488 sent=1048576 got=1048576 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=32 retrans=0 mss=65495 src_delta=0 elapsed_us=5732
+round=1 name=reference test=multi4 lane=5 stall_us=11722 at_us=21625 from=65409 to=65488 sent=1507328 got=1507328 flight=0 swnd=261888 cwnd=654950 rwnd=262140 buf=262140 rtt=41 retrans=0 mss=65495 src_delta=261888 elapsed_us=13132
+round=1 name=reference test=multi4 lane=5 stalls=2 blocked_us=16445 speed=5004.1 wall_us=51536
+round=1 name=reference test=multi4 lane=6 stall_us=19121 at_us=21625 from=65409 to=65490 sent=262144 got=262144 flight=0 swnd=130816 cwnd=654950 rwnd=98302 buf=131070 rtt=41 retrans=0 mss=65495 src_delta=130816 elapsed_us=20531
+round=1 name=reference test=multi4 lane=6 stall_us=13235 at_us=35872 from=65409 to=65490 sent=524288 got=524288 flight=0 swnd=130816 cwnd=654950 rwnd=131070 buf=131070 rtt=60 retrans=0 mss=65495 src_delta=0 elapsed_us=14247
+round=1 name=reference test=multi4 lane=6 stalls=2 blocked_us=32356 speed=5004.1 wall_us=51536
+round=1 name=reference test=multi4 lane=7 stall_us=4723 at_us=8493 from=65409 to=65492 sent=392960 got=392960 flight=0 swnd=130816 cwnd=654950 rwnd=65279 buf=65535 rtt=42 retrans=0 mss=65495 src_delta=0 elapsed_us=5732
+round=1 name=reference test=multi4 lane=7 stalls=1 blocked_us=4723 speed=5004.1 wall_us=51536
+round=1 name=reference batch=5 parallel_MiB_s=4317.5
+round=1 name=reference test=multi5 lane=0 stalls=0 blocked_us=0 speed=4317.5 wall_us=59579
+round=1 name=reference test=multi5 lane=1 stalls=0 blocked_us=0 speed=4317.5 wall_us=59579
+round=1 name=reference test=multi5 lane=2 stalls=0 blocked_us=0 speed=4317.5 wall_us=59579
+round=1 name=reference test=multi5 lane=3 stalls=0 blocked_us=0 speed=4317.5 wall_us=59579
+round=1 name=reference test=multi5 lane=4 stall_us=11912 at_us=45203 from=65409 to=65503 sent=25165568 got=25165568 flight=0 swnd=261888 cwnd=654950 rwnd=65790 buf=131070 rtt=33 retrans=0 mss=65495 src_delta=261888 elapsed_us=12945
+round=1 name=reference test=multi5 lane=4 stalls=1 blocked_us=11912 speed=4317.5 wall_us=59579
+round=1 name=reference test=multi5 lane=5 stalls=0 blocked_us=0 speed=4317.5 wall_us=59579
+round=1 name=reference test=multi5 lane=6 stalls=0 blocked_us=0 speed=4317.5 wall_us=59579
+round=1 name=reference test=multi5 lane=7 stall_us=9838 at_us=45203 from=65409 to=65517 sent=31850240 got=31850240 flight=0 swnd=261888 cwnd=654950 rwnd=196860 buf=262140 rtt=25 retrans=0 mss=65495 src_delta=261888 elapsed_us=10871
+round=1 name=reference test=multi5 lane=7 stalls=1 blocked_us=9838 speed=4317.5 wall_us=59579
+round=1 name=candidate test=up lane=0 stall_us=11608 at_us=17799 from=57922 to=57920 sent=7274496 got=7274496 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=46 retrans=0 mss=65495 src_delta=0 elapsed_us=12989
+round=1 name=candidate test=up lane=0 stall_us=12526 at_us=33392 from=57922 to=57920 sent=11468800 got=11468800 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=50 retrans=0 mss=65495 src_delta=1048576 elapsed_us=13545
+round=1 name=candidate test=up lane=0 stall_us=11807 at_us=48813 from=57922 to=57920 sent=15663104 got=15663104 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=162 retrans=0 mss=65495 src_delta=0 elapsed_us=13364
+round=1 name=candidate test=up lane=0 stall_us=12824 at_us=64761 from=57922 to=57920 sent=18808832 got=18808832 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=198 retrans=0 mss=65495 src_delta=1048576 elapsed_us=14415
+round=1 name=candidate test=up lane=0 stall_us=12304 at_us=79028 from=57922 to=57920 sent=23003136 got=23003136 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=259 retrans=0 mss=65495 src_delta=1048576 elapsed_us=13242
+round=1 name=candidate test=up lane=0 stall_us=12436 at_us=95075 from=57922 to=57920 sent=26148864 got=26148864 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=263 retrans=0 mss=65495 src_delta=1048576 elapsed_us=13982
+round=1 name=candidate test=up lane=0 stalls=6 blocked_us=73505 speed=1109.5 wall_us=229973
+round=1 name=candidate test=down lane=0 stall_us=11778 at_us=19815 from=57920 to=57922 sent=8847360 got=8847360 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=35 retrans=0 mss=65495 src_delta=1048576 elapsed_us=13211
+round=1 name=candidate test=down lane=0 stall_us=11718 at_us=34624 from=57920 to=57922 sent=14090240 got=14090240 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=184 retrans=0 mss=65495 src_delta=0 elapsed_us=12742
+round=1 name=candidate test=down lane=0 stall_us=13217 at_us=49899 from=57920 to=57922 sent=17235968 got=17235968 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=219 retrans=0 mss=65495 src_delta=1048576 elapsed_us=14261
+round=1 name=candidate test=down lane=0 stalls=3 blocked_us=36713 speed=1276.9 wall_us=199854
+round=1 name=candidate test=duplex lane=0 stall_us=15344 at_us=18525 from=57922 to=57920 sent=4063232 got=1114112 flight=0 swnd=0 cwnd=1048576 rwnd=65532 buf=262140 rtt=62 retrans=0 mss=65495 src_delta=0 elapsed_us=16360
+round=1 name=candidate test=duplex lane=0 stalls=1 blocked_us=15344 speed=1116.4 wall_us=458138
+round=1 name=candidate test=duplex lane=1 stall_us=13989 at_us=18525 from=57920 to=57922 sent=3342336 got=3342336 flight=0 swnd=1048576 cwnd=1048576 rwnd=262140 buf=262140 rtt=33 retrans=0 mss=65495 src_delta=1048576 elapsed_us=15005
+round=1 name=candidate test=duplex lane=1 stalls=1 blocked_us=13989 speed=1116.4 wall_us=458138
+round=1 name=candidate batch=0 parallel_MiB_s=6019.0
+round=1 name=candidate test=multi0 lane=0 stalls=0 blocked_us=0 speed=6019.0 wall_us=42633
+round=1 name=candidate test=multi0 lane=1 stalls=0 blocked_us=0 speed=6019.0 wall_us=42633
+round=1 name=candidate test=multi0 lane=2 stalls=0 blocked_us=0 speed=6019.0 wall_us=42633
+round=1 name=candidate test=multi0 lane=3 stalls=0 blocked_us=0 speed=6019.0 wall_us=42633
+round=1 name=candidate test=multi0 lane=4 stalls=0 blocked_us=0 speed=6019.0 wall_us=42633
+round=1 name=candidate test=multi0 lane=5 stalls=0 blocked_us=0 speed=6019.0 wall_us=42633
+round=1 name=candidate test=multi0 lane=6 stalls=0 blocked_us=0 speed=6019.0 wall_us=42633
+round=1 name=candidate test=multi0 lane=7 stalls=0 blocked_us=0 speed=6019.0 wall_us=42633
+round=1 name=candidate batch=1 parallel_MiB_s=7299.9
+round=1 name=candidate test=multi1 lane=0 stalls=0 blocked_us=0 speed=7299.9 wall_us=35221
+round=1 name=candidate test=multi1 lane=1 stalls=0 blocked_us=0 speed=7299.9 wall_us=35221
+round=1 name=candidate test=multi1 lane=2 stalls=0 blocked_us=0 speed=7299.9 wall_us=35221
+round=1 name=candidate test=multi1 lane=3 stalls=0 blocked_us=0 speed=7299.9 wall_us=35221
+round=1 name=candidate test=multi1 lane=4 stalls=0 blocked_us=0 speed=7299.9 wall_us=35221
+round=1 name=candidate test=multi1 lane=5 stalls=0 blocked_us=0 speed=7299.9 wall_us=35221
+round=1 name=candidate test=multi1 lane=6 stalls=0 blocked_us=0 speed=7299.9 wall_us=35221
+round=1 name=candidate test=multi1 lane=7 stalls=0 blocked_us=0 speed=7299.9 wall_us=35221
+round=1 name=candidate batch=2 parallel_MiB_s=5909.6
+round=1 name=candidate test=multi2 lane=0 stalls=0 blocked_us=0 speed=5909.6 wall_us=44025
+round=1 name=candidate test=multi2 lane=1 stalls=0 blocked_us=0 speed=5909.6 wall_us=44025
+round=1 name=candidate test=multi2 lane=2 stalls=0 blocked_us=0 speed=5909.6 wall_us=44025
+round=1 name=candidate test=multi2 lane=3 stalls=0 blocked_us=0 speed=5909.6 wall_us=44025
+round=1 name=candidate test=multi2 lane=4 stalls=0 blocked_us=0 speed=5909.6 wall_us=44025
+round=1 name=candidate test=multi2 lane=5 stalls=0 blocked_us=0 speed=5909.6 wall_us=44025
+round=1 name=candidate test=multi2 lane=6 stalls=0 blocked_us=0 speed=5909.6 wall_us=44025
+round=1 name=candidate test=multi2 lane=7 stalls=0 blocked_us=0 speed=5909.6 wall_us=44025
+round=1 name=candidate batch=3 parallel_MiB_s=7080.9
+round=1 name=candidate test=multi3 lane=0 stalls=0 blocked_us=0 speed=7080.9 wall_us=36102
+round=1 name=candidate test=multi3 lane=1 stalls=0 blocked_us=0 speed=7080.9 wall_us=36102
+round=1 name=candidate test=multi3 lane=2 stalls=0 blocked_us=0 speed=7080.9 wall_us=36102
+round=1 name=candidate test=multi3 lane=3 stalls=0 blocked_us=0 speed=7080.9 wall_us=36102
+round=1 name=candidate test=multi3 lane=4 stalls=0 blocked_us=0 speed=7080.9 wall_us=36102
+round=1 name=candidate test=multi3 lane=5 stalls=0 blocked_us=0 speed=7080.9 wall_us=36102
+round=1 name=candidate test=multi3 lane=6 stalls=0 blocked_us=0 speed=7080.9 wall_us=36102
+round=1 name=candidate test=multi3 lane=7 stalls=0 blocked_us=0 speed=7080.9 wall_us=36102
+round=1 name=candidate batch=4 parallel_MiB_s=6117.3
+round=1 name=candidate test=multi4 lane=0 stalls=0 blocked_us=0 speed=6117.3 wall_us=41695
+round=1 name=candidate test=multi4 lane=1 stalls=0 blocked_us=0 speed=6117.3 wall_us=41695
+round=1 name=candidate test=multi4 lane=2 stalls=0 blocked_us=0 speed=6117.3 wall_us=41695
+round=1 name=candidate test=multi4 lane=3 stalls=0 blocked_us=0 speed=6117.3 wall_us=41695
+round=1 name=candidate test=multi4 lane=4 stalls=0 blocked_us=0 speed=6117.3 wall_us=41695
+round=1 name=candidate test=multi4 lane=5 stalls=0 blocked_us=0 speed=6117.3 wall_us=41695
+round=1 name=candidate test=multi4 lane=6 stalls=0 blocked_us=0 speed=6117.3 wall_us=41695
+round=1 name=candidate test=multi4 lane=7 stalls=0 blocked_us=0 speed=6117.3 wall_us=41695
+round=1 name=candidate batch=5 parallel_MiB_s=7446.8
+round=1 name=candidate test=multi5 lane=0 stalls=0 blocked_us=0 speed=7446.8 wall_us=34839
+round=1 name=candidate test=multi5 lane=1 stalls=0 blocked_us=0 speed=7446.8 wall_us=34839
+round=1 name=candidate test=multi5 lane=2 stalls=0 blocked_us=0 speed=7446.8 wall_us=34839
+round=1 name=candidate test=multi5 lane=3 stalls=0 blocked_us=0 speed=7446.8 wall_us=34839
+round=1 name=candidate test=multi5 lane=4 stalls=0 blocked_us=0 speed=7446.8 wall_us=34839
+round=1 name=candidate test=multi5 lane=5 stalls=0 blocked_us=0 speed=7446.8 wall_us=34839
+round=1 name=candidate test=multi5 lane=6 stalls=0 blocked_us=0 speed=7446.8 wall_us=34839
+round=1 name=candidate test=multi5 lane=7 stalls=0 blocked_us=0 speed=7446.8 wall_us=34839

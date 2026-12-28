@@ -1,0 +1,406 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -234,7 +234,7 @@
+  "defmt-parser",
+  "proc-macro2",
+  "quote",
+- "syn 3.0.11",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -287,9 +287,9 @@
+ 
+ [[package]]
+ name = "flate2"
+-version = "1.2.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7"
++version = "1.1.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+ dependencies = [
+  "zlib-rs",
+ ]
+@@ -380,7 +380,7 @@
+  "quote",
+  "rustc_version",
+  "simd_cesu8",
+- "syn 3.0.11",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -591,9 +591,9 @@
+ 
+ [[package]]
+ name = "proc-macro2"
+-version = "1.0.113"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
++version = "1.0.112"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
+ dependencies = [
+  "unicode-ident",
+ ]
+@@ -885,9 +885,9 @@
+ 
+ [[package]]
+ name = "syn"
+-version = "3.0.11"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5a94fe7f87ab77057b1672484e386eb8645b0b9b59db4ee8caca9ee41997aef2"
++version = "3.0.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+@@ -938,7 +938,7 @@
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.11",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -980,7 +980,7 @@
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.11",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+--- a/src/common/mod.rs
++++ b/src/common/mod.rs
+@@ -120,5 +120,11 @@
+ pub use throttle::LogThrottle;
+ pub use url::{Url, UrlError};
+ 
++/// Release a caught panic without letting a custom payload's destructor unwind
++/// across the same boundary.
+ #[cfg(feature = "std")]
+-pub(crate) use crate::signal::drop_panic_payload;
++pub(crate) fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
++    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
++        std::mem::forget(payload);
++    }
++}
+--- a/src/common/stream.rs
++++ b/src/common/stream.rs
+@@ -816,16 +816,6 @@
+ }
+ 
+ impl Side {
+-    fn prepare(stream: BoxStream, shared: Option<SharedStream>) -> io::Result<Arc<Self>> {
+-        // An unbounded serialized read could hold the codec lock indefinitely.
+-        // Include poll_source in the same boundary as the timeout callbacks.
+-        guard_relay(|| {
+-            stream.set_read_timeout(shared.is_none().then_some(RELAY_READ_POLL))?;
+-            stream.set_write_timeout(Some(RELAY_WRITE_TIMEOUT))?;
+-            Ok(Arc::new(Self::new(stream, shared)))
+-        })
+-    }
+-
+     fn new(stream: BoxStream, shared: Option<SharedStream>) -> Self {
+         match shared {
+             Some(shared) => Side::Shared(shared),
+@@ -849,26 +839,27 @@
+     /// Cancel owned socket I/O directly when the codec exposes its handle.
+     /// Other serialized transports can release their codec when its lock is free.
+     fn release(&self) {
+-        // A failing shutdown must leave the caller free to wake the other side.
+-        let _ = guard_relay(|| {
+-            // The transport can supply the error payload as well as the callback.
+-            let _ = match self {
+-                Side::Shared(shared) => shared.shutdown(Shutdown::Both),
+-                #[cfg(any(unix, windows))]
+-                Side::Serialized {
+-                    socket: Some(socket),
+-                    ..
+-                } => socket.0.shutdown_shared(Shutdown::Both),
+-                Side::Serialized { stream, .. } => match stream.try_lock() {
+-                    Ok(guard) => shutdown_lenient(&**guard, Shutdown::Both),
+-                    Err(std::sync::TryLockError::Poisoned(error)) => {
+-                        shutdown_lenient(&**error.into_inner(), Shutdown::Both)
+-                    }
+-                    Err(std::sync::TryLockError::WouldBlock) => Ok(()),
+-                },
+-            };
+-            Ok(())
+-        });
++        match self {
++            Side::Shared(shared) => {
++                let _ = shared.shutdown(Shutdown::Both);
++            }
++            #[cfg(any(unix, windows))]
++            Side::Serialized {
++                socket: Some(socket),
++                ..
++            } => {
++                let _ = socket.0.shutdown_shared(Shutdown::Both);
++            }
++            Side::Serialized { stream, .. } => match stream.try_lock() {
++                Ok(guard) => {
++                    let _ = shutdown_lenient(&**guard, Shutdown::Both);
++                }
++                Err(std::sync::TryLockError::Poisoned(error)) => {
++                    let _ = shutdown_lenient(&**error.into_inner(), Shutdown::Both);
++                }
++                Err(std::sync::TryLockError::WouldBlock) => {}
++            },
++        }
+     }
+ 
+     fn finish_write(&self) -> io::Result<()> {
+@@ -1110,7 +1101,7 @@
+ ///
+ /// `finished` is the partner's guarantee that it will stop. It is set on every
+ /// ending except a clean half-close, and it exists because releasing the other
+-/// side is best effort: [`Side::release`] cannot take a lock that a write is
++/// side is best effort: [`Side::shutdown`] cannot take a lock that a write is
+ /// holding, so "shut the partner down" is not something this function may
+ /// depend on for its own termination.
+ fn copy_direction(
+@@ -1250,10 +1241,7 @@
+         let handles = [Arc::downgrade(&client.0), Arc::downgrade(&server.0)];
+         let _registration = token.on_cancel_scoped(move || {
+             for socket in handles.iter().filter_map(Weak::upgrade) {
+-                let _ = guard_relay(|| {
+-                    let _ = socket.shutdown_shared(Shutdown::Both);
+-                    Ok(())
+-                });
++                let _ = socket.shutdown_shared(Shutdown::Both);
+             }
+         });
+         return tcp::relay([left, right], &token, &accounting, idle_timeout, prefixes);
+@@ -1265,8 +1253,21 @@
+     }
+ 
+     let [upload_prefix, download_prefix] = prefixes;
+-    let a = Side::prepare(a, a_shared)?;
+-    let b = Side::prepare(b, b_shared)?;
++    if a_shared.is_some() {
++        let _ = a.set_read_timeout(None);
++    } else {
++        let _ = a.set_read_timeout(Some(RELAY_READ_POLL));
++    }
++    if b_shared.is_some() {
++        let _ = b.set_read_timeout(None);
++    } else {
++        let _ = b.set_read_timeout(Some(RELAY_READ_POLL));
++    }
++    let _ = a.set_write_timeout(Some(RELAY_WRITE_TIMEOUT));
++    let _ = b.set_write_timeout(Some(RELAY_WRITE_TIMEOUT));
++
++    let a = Arc::new(Side::new(a, a_shared));
++    let b = Arc::new(Side::new(b, b_shared));
+ 
+     if token.is_cancelled() {
+         a.release();
+@@ -1296,14 +1297,19 @@
+         let control = Arc::clone(&control);
+         let accounting = accounting.clone();
+         UPLOAD_WORKERS.dispatch(move || {
+-            let result = guard_relay(|| {
++            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                 copy_direction(src, dst, &control, stats, accounting, true, upload_prefix)
+-            });
+-            if result.is_err() {
+-                control.stop();
+-            }
+-            drop(control);
+-            let _ = complete.send(result);
++            }));
++            match result {
++                Ok(outcome) => {
++                    drop(control);
++                    let _ = complete.send(outcome);
++                }
++                Err(payload) => {
++                    control.stop();
++                    std::panic::resume_unwind(payload);
++                }
++            }
+         })
+     };
+ 
+@@ -1312,7 +1318,7 @@
+         return Err(error);
+     }
+ 
+-    let downstream = guard_relay(|| {
++    let downstream = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         copy_direction(
+             Arc::clone(&b),
+             Arc::clone(&a),
+@@ -1322,16 +1328,16 @@
+             false,
+             download_prefix,
+         )
+-    });
++    }));
+     if downstream.is_err() {
+         control.stop();
+     }
+ 
+     // Wait for completion before any `?`, so a panic can never return early and
+     // strand the other direction.
+-    let up = upstream
+-        .recv()
+-        .map_err(|_| io::Error::other("upstream relay worker exited"))?;
++    let up = upstream.recv();
++    let up = up.map_err(|_| io::Error::other("upstream relay direction panicked"))?;
++    let down = downstream.map_err(|_| io::Error::other("downstream relay direction panicked"))?;
+ 
+     if control.token.is_cancelled() {
+         return Err(io::Error::new(
+@@ -1342,7 +1348,7 @@
+     if control.idle.lock().expired {
+         return Err(relay_idle_error());
+     }
+-    up.and(downstream)?;
++    up.and(down)?;
+ 
+     let stats = Arc::try_unwrap(stats)
+         .map(|m| m.into_inner().unwrap_or_default())
+@@ -2191,9 +2197,13 @@
+     /// has to sleep, so a silent connection costs a wake-up per poll interval
+     /// rather than a saturated core.
+     ///
+-    /// These mock reads immediately report WouldBlock. Side::read yields for
+-    /// RELAY_POLL_YIELD on each call, so the count remains bounded even without
+-    /// a socket timeout. Read counts exclude CPU used by other tests.
++    /// The signal is the read-call count, not CPU time: `copy_direction`
++    /// sleeps twice per quiet cycle (`Side::read` after a bounded read,
++    /// `copy_direction` on the `Ok(None)` it returns), so a parked direction
++    /// reads once per ~4 ms — about 75 calls per direction in this window,
++    /// while a loop that lost its sleep counts into the millions. Counting is
++    /// immune to the CPU other tests are burning on the same process, which a
++    /// process-wide `utime` delta is not.
+     #[test]
+     fn a_silent_relay_parks_between_polls() {
+         let upstream_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+--- a/src/engine/outbound/tcp.rs
++++ b/src/engine/outbound/tcp.rs
+@@ -2,7 +2,7 @@
+ 
+ use super::{OutboundProxy, TargetAddr};
+ use crate::common::CancellationToken;
+-use crate::common::stream::{BoxStream, PrefixObserver, SharedStream, SyncStream, guard_relay};
++use crate::common::stream::{BoxStream, PrefixObserver, SharedStream, SyncStream};
+ use crate::engine::connection_tracker::{
+     ConnectionHandle, ConnectionTracker, TrackedConnection, cancellation_for,
+ };
+@@ -126,13 +126,8 @@
+     let stream = dialer.dial_tcp(cancel, target)?;
+     check_cancelled(cancel)?;
+     if let Some(tracked) = connection
+-        && let Some(peer) = guard_relay(|| {
+-            Ok(if dialer.peer_is_destination() {
+-                stream.peer_addr()
+-            } else {
+-                None
+-            })
+-        })?
++        && dialer.peer_is_destination()
++        && let Some(peer) = stream.peer_addr()
+     {
+         tracked.set_destination_ip(Some(peer.ip().to_string()));
+     }
+@@ -306,7 +301,7 @@
+             reply(&client, opened.as_ref().map(|_| None))?;
+         }
+         let server = opened?;
+-        if guard_relay(|| Ok(server.relay_socket().is_some()))? {
++        if crate::common::stream::guard_relay(|| Ok(server.relay_socket().is_some()))? {
+             let idle = tracker.tcp_idle_timeout();
+             return crate::common::stream::handoff_framed(
+                 [Box::new(client), server],
+@@ -375,11 +370,8 @@
+     prefixes: [PrefixObserver; 2],
+ ) -> Result<()> {
+     check_cancelled(&token)?;
+-    guard_relay(|| a.on_relay_ready())?;
+-    if direct
+-        && let Some(tracked) = &connection
+-        && let Some(peer) = guard_relay(|| Ok(b.peer_addr()))?
+-    {
++    a.on_relay_ready()?;
++    if direct && let (Some(tracked), Some(peer)) = (&connection, b.peer_addr()) {
+         tracked.set_destination_ip(Some(peer.ip().to_string()));
+     }
+     let idle_timeout = tracker.tcp_idle_timeout();
+--- a/src/signal.rs
++++ b/src/signal.rs
+@@ -6,14 +6,6 @@
+ use cancel::{CancelRegistration, CancellationToken};
+ use parking_lot::Mutex;
+ use std::sync::OnceLock;
+-
+-/// Release a caught panic without letting a custom payload's destructor unwind
+-/// across the same boundary.
+-pub(crate) fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+-        std::mem::forget(payload);
+-    }
+-}
+ 
+ /// Generation checks protect buffered data. In-flight socket reads and full
+ /// queues also need an event to release them when there is no more traffic.
+--- a/src/signal/cancel.rs
++++ b/src/signal/cancel.rs
+@@ -35,14 +35,6 @@
+ /// A closure run once when the token is cancelled.
+ type Hook = Box<dyn FnOnce() + Send + 'static>;
+ 
+-// Once the token is cancelled no other thread will retry the remaining hooks.
+-fn run_hook(hook: impl FnOnce()) {
+-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)) {
+-        super::drop_panic_payload(payload);
+-        tracing::error!("cancellation hook panicked");
+-    }
+-}
+-
+ struct Inner {
+     cancelled: AtomicBool,
+     wake: Mutex<()>,
+@@ -106,7 +98,6 @@
+     /// non-blocking — they exist to *release* a blocked worker, not to wait
+     /// for it — so they run outside the internal locks and a hook that calls
+     /// back into the token cannot deadlock.
+-    /// An unwinding hook is isolated so all remaining hooks can run.
+     ///
+     /// [`on_cancel`]: Self::on_cancel
+     pub fn cancel(&self) {
+@@ -122,7 +113,7 @@
+             std::mem::take(&mut *guard)
+         };
+         for (_, hook) in hooks {
+-            run_hook(hook);
++            hook();
+         }
+     }
+ 
+@@ -158,7 +149,7 @@
+ 
+     fn register(&self, hook: impl FnOnce() + Send + 'static) -> Option<u64> {
+         if self.is_cancelled() {
+-            run_hook(hook);
++            hook();
+             return None;
+         }
+         {
+@@ -169,7 +160,7 @@
+                 return Some(id);
+             }
+         }
+-        run_hook(hook);
++        hook();
+         None
+     }
+ 

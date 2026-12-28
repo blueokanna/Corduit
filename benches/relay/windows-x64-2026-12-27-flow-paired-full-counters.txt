@@ -1,0 +1,10 @@
+Duplex bursts on helper: 271
+Duplex bursts on helper: 291
+Duplex bursts on helper: 305
+Duplex bursts on helper: 232
+Duplex bursts on helper: 213
+Duplex bursts on helper: 324
+Duplex bursts on helper: 326
+Duplex bursts on helper: 390
+Duplex bursts on helper: 321
+Duplex bursts on helper: 322

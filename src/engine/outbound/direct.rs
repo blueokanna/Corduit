@@ -17,8 +17,6 @@ use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long a DIRECT UDP session may stay silent before it folds.
-const DIRECT_UDP_SESSION_IDLE: Duration = Duration::from_secs(120);
 /// Read timeout of the session reader between liveness checks.
 const DIRECT_UDP_POLL: Duration = Duration::from_millis(500);
 const READER_NAME: &str = "corduit-direct-udp";
@@ -312,7 +310,7 @@ impl DirectUdpSession {
     }
 
     fn live(&self) -> bool {
-        self.sink.active() && self.last_active.lock().elapsed() < DIRECT_UDP_SESSION_IDLE
+        self.sink.active() && self.last_active.lock().elapsed() < self.sink.idle_timeout()
     }
 
     fn try_send(&self, data: &[u8]) -> Result<bool> {

@@ -78,6 +78,8 @@ RecurseX 0.2.7 的监听器直接调用解析器，分域表只接收固定域�
 
 原生配置校验、严格导入和路由表构建共用[规则编译器](../src/engine/config/rule_compiler.rs)。严格导入保留条件所在的字段路径。主表、命名子表及嵌套逻辑条件共享 WebAssembly 模块数量和字节预算。运行时路由器为[结构化动作](Rules.md#结构化路由动作)和字符串规则建立有序索引，生成新表失败时保留正在使用的表。
 
+内联 `no-resolve` 目的 CIDR 按地址族和掩码分组。每组以网络地址和规则位置排序，查询时在对应地址族内做二分，再将最早位置与域名及其他候选合并。遇到 UDP 出站限制时，游标可继续查找后续匹配。已知地址可来自连接或此前规则触发的 DNS 查询。[CIDR 索引](../src/engine/routing/prefixes.rs)
+
 [WebAssembly 条件](../src/engine/predicate.rs)通过[路由输入适配器](../src/engine/routing/wasm_input.rs)读取连接的数值元数据。短整数条件使用固定栈，其他模块由[内核解释器](../src/engine/wasm_vm.rs)在独立实例中执行。[配置转换器](../src/engine/script.rs)只在宿主主动调用时运行，输出经过完整导入校验。
 
 [Geo 数据库](../src/geodata/geoip.rs)由路由器按需初始化。非空规则表若只含 `MATCH`、域名、CIDR 或本地 `GEOIP,LAN`、`GEOIP,PRIVATE` 等条件，路由器会跳过默认数据库的文件读取和索引构建。空规则表仍为 CN 自动直连准备数据库。启动和重载会递归检查逻辑规则中的外部 `GEOIP`、`GEOSITE` 引用，缺少资源时拒绝激活新表。宿主显式安装和 DNS 应答过滤有各自的加载路径。
@@ -98,7 +100,7 @@ RecurseX 0.2.7 的监听器直接调用解析器，分域表只接收固定域�
 
 DIRECT、SOCKS5、Shadowsocks 和 ShadowsocksR 共用[数据报收发](../src/common/datagram.rs)。在 Unix 和 Windows 上，套接字可读后才借用接收缓冲区，空闲时最多缓存 16 块。发送前按实际对端检查封装后的报文长度，IPv4 映射地址按 IPv4 处理。Socks5 的认证控制连接关闭时，读取线程丢弃已到达的迟到回复。
 
-SOCKS5 的非阻塞回包路径使用每个 DIRECT 出站各自的[读取线程池](../src/engine/outbound/direct/replies.rs)。在 Unix 和 Windows 上，每个线程最多管理 4 个套接字，每轮每个套接字最多读取 16 份应答。客户端、目的地址和网络代次仍分别决定映射。断开出站时，旧映射失效并唤醒读取线程。自定义回调和无法创建回环通知套接字的环境使用独立读取线程。
+SOCKS5 的非阻塞回包路径使用每个 DIRECT 出站各自的读取线程池。在 Unix 和 Windows 上，每个线程最多管理 4 个套接字，每轮每个套接字最多读取 16 份应答。轮询列表在分配或清理会话时更新，活跃转发期间可直接复用。出站断开会唤醒读取线程并撤销旧映射，空闲映射按建立时的 `udp-idle-timeout-secs` 回收。可能阻塞的回调和无法创建回环通知套接字的环境使用独立读取线程。[回包调度](../src/engine/outbound/direct/replies.rs)
 
 [Snell 记录层](../src/protocol/snell.rs)处理双向密钥派生、认证和记录边界。入站负责鉴权与选路，出站负责拨号和握手。Snell 与 Shadowsocks 复用[盐值窗口](../src/protocol/salts.rs)，由[监听器注册表](../src/engine/inbound/protocol/psk.rs)按内核实例、协议和凭据摘要隔离。同一凭据在重载期间沿用原窗口。接收端先验证完整记录，再登记盐值，最后交付明文。
 

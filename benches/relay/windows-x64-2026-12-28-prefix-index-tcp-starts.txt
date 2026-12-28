@@ -1,0 +1,25 @@
+2026-12-28T04:56:38.5074644+08:00,1,corduit,5,cargo cargo qemu-system-x86_64 rustc rustc
+2026-12-28T04:56:48.6932586+08:00,1,concord,5,cargo cargo qemu-system-x86_64 rustc rustc
+2026-12-28T04:56:59.4367863+08:00,1,baseline,4,cargo cargo qemu-system-x86_64 rustc
+2026-12-28T04:57:10.2887708+08:00,1,mihomo,3,cargo qemu-system-x86_64 rustc
+2026-12-28T04:57:20.1205808+08:00,1,sing-box,4,cargo cargo qemu-system-x86_64 rustc
+2026-12-28T04:57:36.7125060+08:00,2,concord,6,cargo cargo link qemu-system-x86_64 rustc rustc
+2026-12-28T04:57:44.8952620+08:00,2,mihomo,6,cargo cargo cl qemu-system-x86_64 rustc rustc
+2026-12-28T04:57:53.3021070+08:00,2,corduit,7,cargo cargo cargo cl qemu-system-x86_64 rustc rustc
+2026-12-28T04:58:01.4901415+08:00,2,sing-box,7,cargo cargo cargo cl qemu-system-x86_64 rustc rustc
+2026-12-28T04:58:17.3377370+08:00,2,baseline,6,cargo cargo cargo cargo qemu-system-x86_64 rustc
+2026-12-28T04:58:25.5688650+08:00,3,mihomo,10,cargo cargo cargo cargo cargo qemu-system-x86_64 rustc rustc rustc rustc
+2026-12-28T04:58:34.2958810+08:00,3,sing-box,10,cargo cargo cargo cargo cargo qemu-system-x86_64 rustc rustc rustc rustc
+2026-12-28T04:58:48.8448218+08:00,3,concord,6,cargo cargo cargo qemu-system-x86_64 rustc rustc
+2026-12-28T04:58:56.8507496+08:00,3,baseline,6,cargo cargo cargo qemu-system-x86_64 rustc rustc
+2026-12-28T04:59:04.8456224+08:00,3,corduit,5,cargo cargo cargo rustc rustc
+2026-12-28T04:59:13.0171960+08:00,4,sing-box,5,cargo cargo cargo cl rustc
+2026-12-28T04:59:32.1137260+08:00,4,baseline,4,cargo cargo cl rustc
+2026-12-28T04:59:47.4814959+08:00,4,mihomo,6,cargo cargo cargo cl rustc rustc
+2026-12-28T05:00:00.2240313+08:00,4,corduit,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T05:00:11.6107044+08:00,4,concord,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T05:00:22.8470163+08:00,5,baseline,9,cargo cargo cargo cargo cargo rustc rustc rustc rustc
+2026-12-28T05:00:31.0609479+08:00,5,corduit,9,cargo cargo cargo cargo cargo rustc rustc rustc rustc
+2026-12-28T05:00:40.1468124+08:00,5,sing-box,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T05:00:55.7801993+08:00,5,concord,8,cargo cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T05:01:04.0994930+08:00,5,mihomo,8,cargo cargo cargo cargo cargo rustc rustc rustc

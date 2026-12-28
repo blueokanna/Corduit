@@ -1,0 +1,140 @@
+--- a/benches/relay.rs
++++ b/benches/relay.rs
+@@ -34,6 +34,7 @@
+     engine.start().unwrap();
+     let _ = io::stdin().read(&mut [0]);
+     engine.stop().unwrap();
++    corduit::common::stream::report_duplex_events();
+ }
+ 
+ struct Proxy(Child);
+--- a/src/common/stream.rs
++++ b/src/common/stream.rs
+@@ -30,6 +30,19 @@
+ pub(crate) const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+ const RELAY_CACHE_BYTES: usize = 512 * 1024;
+ static RELAY_BUFFERS: RelayBuffers = RelayBuffers::new(RELAY_BUF_SIZE);
++
++static BOTH: std::sync::LazyLock<bool> =
++    std::sync::LazyLock::new(|| std::env::var("CORDUIT_RELAY_EXPERIMENT").as_deref() == Ok("1"));
++static DOUBLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static DIRECT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++pub fn report_duplex_events() {
++    println!(
++        "paired_events={} direct_events={}",
++        DOUBLE.load(Ordering::Relaxed),
++        DIRECT.load(Ordering::Relaxed)
++    );
++}
+ 
+ struct BufferCache {
+     free: Vec<Box<[u8]>>,
+--- a/src/common/stream/tcp/pool/notifications.rs
++++ b/src/common/stream/tcp/pool/notifications.rs
+@@ -160,15 +160,14 @@
+         // A lone reader can run without walking all idle tunnels again. Every
+         // wait includes the wake socket and all other readers. Limit reuse so
+         // the worker still sweeps cancellation flags under continuous load.
+-        for turn in 1..=MAX_SINGLE_READS {
+-            let Some(index) = self.wait(entries, active, deadline, added && turn == 1)? else {
++        let mut turn = 0;
++        while turn < MAX_SINGLE_READS {
++            let Some((i, reads)) = self.wait(entries, active, deadline, added && turn == 0)? else {
+                 break;
+             };
+-            let i = (index - 1) / 2;
+-            let side = (index - 1) % 2;
++            turn += usize::from(reads[0]) + usize::from(reads[1]);
+             let tunnel = &mut active[i];
+-            let mut ready = [Events::default(); 2];
+-            ready[side].read = true;
++            let ready = reads.map(|read| Events { read, write: false });
+             if !tunnel.service(ready, pump) {
+                 active.remove(i);
+                 break;
+@@ -176,7 +175,7 @@
+             // This read may have enlarged a receive queue. Wake in time to
+             // shrink it even if no other socket becomes readable.
+             deadline = deadline.min(tunnel.poll_deadline());
+-            if turn == MAX_SINGLE_READS
++            if turn >= MAX_SINGLE_READS
+                 || tunnel
+                     .duplex
+                     .directions
+@@ -197,8 +196,12 @@
+                 }
+             }
+             self.changes.clear();
+-            self.arm(entries[index].fd, tunnel.subscription.key + side);
+-            tunnel.subscription.armed[side] = true;
++            for (side, read) in reads.into_iter().enumerate() {
++                if read {
++                    self.arm(entries[1 + 2 * i + side].fd, tunnel.subscription.key + side);
++                    tunnel.subscription.armed[side] = true;
++                }
++            }
+         }
+         Ok(())
+     }
+@@ -211,7 +214,7 @@
+         active: &mut [Tunnel],
+         deadline: Instant,
+         added: bool,
+-    ) -> io::Result<Option<usize>> {
++    ) -> io::Result<Option<(usize, [bool; 2])>> {
+         let mut events = [OVERLAPPED_ENTRY::default(); 32];
+         // A socket associated with a different port can fail registration
+         // while the call still sleeps until timeout. Check new associations
+@@ -228,6 +231,23 @@
+         {
+             self.changes.clear();
+             received = self.dequeue(left, &mut events)?;
++        }
++        if received == 2
++            && events[0].lpCompletionKey >= 2
++            && events[0].lpCompletionKey ^ events[1].lpCompletionKey == 1
++        {
++            use super::super::super::{BOTH, DIRECT, DOUBLE};
++            use std::sync::atomic::Ordering;
++            DOUBLE.fetch_add(1, Ordering::Relaxed);
++            if *BOTH {
++                let key = events[0].lpCompletionKey & !1;
++                if let Ok(i) = active.binary_search_by_key(&key, |t| t.subscription.key) {
++                    DIRECT.fetch_add(1, Ordering::Relaxed);
++                    active[i].subscription.armed = [false; 2];
++                    return Ok(Some((i, [true; 2])));
++                }
++                return Ok(None);
++            }
+         }
+         for event in &events[..received] {
+             let key = event.lpCompletionKey;
+@@ -247,7 +267,8 @@
+             // A hangup or reset also requires a read. Drain any final bytes
+             // before propagating EOF or the actual Winsock error.
+             if received == 1 && index != 0 {
+-                return Ok(Some(index));
++                let side = key & 1;
++                return Ok(Some(((index - 1) / 2, [side == 0, side == 1])));
+             }
+             entries[index].revents = POLLRDNORM;
+         }
+@@ -347,11 +368,15 @@
+             && entries.len() == 1 + 2 * tunnels.len()
+         {
+             let added = port.prepare(entries, tunnels).unwrap();
+-            if let Some(i) = port
++            if let Some((i, reads)) = port
+                 .wait(entries, tunnels, Instant::now() + delay, added)
+                 .unwrap()
+             {
+-                entries[i].revents = POLLRDNORM;
++                for (side, read) in reads.into_iter().enumerate() {
++                    if read {
++                        entries[1 + 2 * i + side].revents = POLLRDNORM;
++                    }
++                }
+             }
+         } else {
+             poll.poll(delay).unwrap();

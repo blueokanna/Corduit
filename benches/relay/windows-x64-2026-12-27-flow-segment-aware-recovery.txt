@@ -1,0 +1,51 @@
+Corduit baseline SHA-256: A1E438C20E46332E2579A158DE25C052FFC6B3DFF2CD759ECBEF6A4A7D4D1EA7
+Processor masks proxy=255 driver=65280
+Corduit driver SHA-256: A154603CF513F4805223C8DEE43E25C106CD6730769901F3D068273444DECE17
+Concord v0.1.1+3 SHA-256: f1f4bdc92fa0b06cf4cd639998fe8493a400c2288c431529c981d642d58d674b
+mihomo v1.19.36 SHA-256: f57bb7a7989c0a47aa48d397d0a7bd389e04780a1d2021afb34ad84da851d9aa
+sing-box v1.14.11 SHA-256: 221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6
+round=1 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=66000 reset_max_ns=559100 reconnect_median_ns=704150 reconnect_max_ns=1293600
+round=1 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=64400 reset_max_ns=140700 reconnect_median_ns=701950 reconnect_max_ns=1299500
+round=1 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=58800 reset_max_ns=533100 reconnect_median_ns=715250 reconnect_max_ns=5287200
+time="2026-12-27T22:45:10.191087300+08:00" level=info msg="Start initial configuration in progress"
+time="2026-12-27T22:45:10.364228400+08:00" level=info msg="Geodata Loader mode: memconservative"
+time="2026-12-27T22:45:10.364228400+08:00" level=info msg="Geosite Matcher implementation: succinct"
+time="2026-12-27T22:45:10.365242100+08:00" level=info msg="Initial configuration complete, total time: 174ms"
+round=1 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=93500 reset_max_ns=47397100 reconnect_median_ns=5756950 reconnect_max_ns=100902700
+round=1 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=4425100 reset_max_ns=50352600 reconnect_median_ns=46023050 reconnect_max_ns=137543800
+round=2 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=70850 reset_max_ns=137400 reconnect_median_ns=682000 reconnect_max_ns=1710800
+time="2026-12-27T22:45:39.892949400+08:00" level=info msg="Start initial configuration in progress"
+time="2026-12-27T22:45:39.892949400+08:00" level=info msg="Geodata Loader mode: memconservative"
+time="2026-12-27T22:45:39.892949400+08:00" level=info msg="Geosite Matcher implementation: succinct"
+time="2026-12-27T22:45:39.892949400+08:00" level=info msg="Initial configuration complete, total time: 0ms"
+round=2 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=106700 reset_max_ns=4345000 reconnect_median_ns=3175300 reconnect_max_ns=9098300
+round=2 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=70350 reset_max_ns=567600 reconnect_median_ns=735550 reconnect_max_ns=992500
+round=2 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=102400 reset_max_ns=319000 reconnect_median_ns=907800 reconnect_max_ns=1803500
+round=2 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=63950 reset_max_ns=553800 reconnect_median_ns=692100 reconnect_max_ns=1047800
+time="2026-12-27T22:45:55.620883500+08:00" level=info msg="Start initial configuration in progress"
+time="2026-12-27T22:45:55.620883500+08:00" level=info msg="Geodata Loader mode: memconservative"
+time="2026-12-27T22:45:55.620883500+08:00" level=info msg="Geosite Matcher implementation: succinct"
+time="2026-12-27T22:45:55.620883500+08:00" level=info msg="Initial configuration complete, total time: 0ms"
+round=3 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=326900 reset_max_ns=6131100 reconnect_median_ns=4110250 reconnect_max_ns=25242500
+round=3 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=134800 reset_max_ns=32209400 reconnect_median_ns=1462700 reconnect_max_ns=51476400
+round=3 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=68450 reset_max_ns=132400 reconnect_median_ns=693500 reconnect_max_ns=1109300
+round=3 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=50300 reset_max_ns=508900 reconnect_median_ns=565950 reconnect_max_ns=856100
+round=3 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=48950 reset_max_ns=475600 reconnect_median_ns=544000 reconnect_max_ns=733700
+round=4 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=79600 reset_max_ns=226200 reconnect_median_ns=724050 reconnect_max_ns=2338400
+round=4 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=71950 reset_max_ns=626500 reconnect_median_ns=741200 reconnect_max_ns=1199100
+time="2026-12-27T22:46:23.468923000+08:00" level=info msg="Start initial configuration in progress"
+time="2026-12-27T22:46:23.468923000+08:00" level=info msg="Geodata Loader mode: memconservative"
+time="2026-12-27T22:46:23.469455000+08:00" level=info msg="Geosite Matcher implementation: succinct"
+time="2026-12-27T22:46:23.469455000+08:00" level=info msg="Initial configuration complete, total time: 0ms"
+round=4 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=5259850 reset_max_ns=34450000 reconnect_median_ns=32541950 reconnect_max_ns=143725900
+round=4 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=58550 reset_max_ns=617100 reconnect_median_ns=666950 reconnect_max_ns=1256300
+round=4 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=59000 reset_max_ns=459700 reconnect_median_ns=523800 reconnect_max_ns=1361100
+round=5 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=37900 reset_max_ns=459200 reconnect_median_ns=418050 reconnect_max_ns=17141400
+round=5 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=34650 reset_max_ns=429600 reconnect_median_ns=404200 reconnect_max_ns=803600
+round=5 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=49800 reset_max_ns=167300 reconnect_median_ns=466450 reconnect_max_ns=1155300
+round=5 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=52350 reset_max_ns=90600 reconnect_median_ns=497300 reconnect_max_ns=1123100
+time="2026-12-27T22:46:52.855889500+08:00" level=info msg="Start initial configuration in progress"
+time="2026-12-27T22:46:52.855889500+08:00" level=info msg="Geodata Loader mode: memconservative"
+time="2026-12-27T22:46:52.855889500+08:00" level=info msg="Geosite Matcher implementation: succinct"
+time="2026-12-27T22:46:52.856894400+08:00" level=info msg="Initial configuration complete, total time: 1ms"
+round=5 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=39150 reset_max_ns=113600 reconnect_median_ns=1592800 reconnect_max_ns=2010900

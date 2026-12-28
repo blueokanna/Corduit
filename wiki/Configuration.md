@@ -92,7 +92,7 @@ NextJson 原生解码 JSON、TOML 和 YAML。JSON 与 YAML 均按转义还原后
 | `ipv6` | bool | `false` | 启用 IPv6 |
 | `tcp_concurrent` | bool | `false` | 并发拨号。沿用首选地址族，交错尝试 IPv4 和 IPv6，每次拨号最多 4 个工作线程。后续地址和 DNS 解析共用本次连接时限 |
 | `tcp_idle_timeout_secs` | u32 | `90` | TCP 双向中继连续无有效载荷写入时的超时，范围 1–86400 秒 |
-| `udp_idle_timeout_secs` | u32 | `90` | 原生 UDP 入站、UDP-over-TCP 及使用通用预算的出站会话的空闲时限，范围 1–86400 秒 |
+| `udp_idle_timeout_secs` | u32 | `90` | 原生 UDP 入站、DIRECT、UDP-over-TCP 及使用通用预算的出站会话的空闲时限，范围 1–86400 秒 |
 | `external_controller` | string? | — | 外部控制器地址 |
 | `external_ui` | string? | — | 当前构建不提供静态面板文件，严格导入拒绝此设置 |
 | `secret` | string? | — | 设置 `external_controller` 时必填，包括回环地址 |

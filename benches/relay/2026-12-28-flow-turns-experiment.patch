@@ -1,0 +1,117 @@
+--- a/src/common/stream/tcp.rs
++++ b/src/common/stream/tcp.rs
+@@ -24,6 +24,16 @@
+ const BULK_LIMIT: usize = 8;
+ static BULK_BUFFERS: RelayBuffers = RelayBuffers::new(BULK_SIZE);
+ const BURST: usize = 512 * 1024 / BULK_SIZE;
++static MODES: std::sync::LazyLock<[usize; 2]> = std::sync::LazyLock::new(|| {
++    let mut values = [0, BURST];
++    let raw = std::env::var("CORDUIT_RELAY_EXPERIMENT").unwrap_or_default();
++    for (field, value) in values.iter_mut().zip(raw.split('-')) {
++        if let Ok(value) = value.parse() {
++            *field = value;
++        }
++    }
++    values
++});
+ const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(5);
+ const MAX_POLL_BACKOFF: Duration = Duration::from_millis(100);
+ 
+@@ -158,6 +168,8 @@
+         dst: &mut S,
+         token: &CancellationToken,
+         _pump: &mut Pump,
++        loan: &mut Option<RelayBuffer<'static>>,
++        turns: usize,
+     ) -> io::Result<()> {
+         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+         if self.bulk
+@@ -170,9 +182,14 @@
+         }
+         #[cfg(windows)]
+         let limit = pool::read_limit(self.bulk, self.loopback_mss);
+-        let mut scratch: Option<RelayBuffer<'static>> = None;
++        let mut scratch = loan.take();
++        let turns = if limit <= u16::MAX as usize && turns == BURST {
++            MODES[1].clamp(BURST, 8)
++        } else {
++            turns
++        };
+         // Cap the burst so other tunnels and the reverse direction get a turn.
+-        for _ in 0..BURST {
++        for _ in 0..turns {
+             if token.is_cancelled() {
+                 break;
+             }
+@@ -266,6 +283,7 @@
+                 Err(e) => return Err(e),
+             }
+         }
++        *loan = scratch;
+         Ok(())
+     }
+ }
+@@ -415,18 +433,42 @@
+         }
+         let interests = self.interests();
+         let [left, right] = sockets;
+-        for (i, direction) in self.directions.iter_mut().enumerate() {
+-            let other = 1 - i;
+-            if (interests[i].read && ready[i].read)
+-                || (interests[other].write && ready[other].write)
+-            {
++        let mode = if S::PLAIN_TCP
++            && ready.iter().all(|e| e.read)
++            && self
++                .directions
++                .iter()
++                .all(|d| d.bulk && d.loopback_mss.is_some() && d.pending.is_none())
++        {
++            MODES[0]
++        } else {
++            0
++        };
++        let turns = match mode {
++            2 => 1,
++            3 => 2,
++            _ => BURST,
++        };
++        let mut proceed = [0, 1].map(|i| {
++            (interests[i].read && ready[i].read) || (interests[1 - i].write && ready[1 - i].write)
++        });
++        let mut loan = None;
++        for _ in 0..BURST / turns {
++            for (i, direction) in self.directions.iter_mut().enumerate() {
++                if !proceed[i] {
++                    continue;
++                }
+                 let before = direction.transferred;
+                 let (src, dst) = if i == 0 {
+                     (&mut *left, &mut *right)
+                 } else {
+                     (&mut *right, &mut *left)
+                 };
+-                let result = direction.pump(src, dst, token, pump);
++                let result = direction.pump(src, dst, token, pump, &mut loan, turns);
++                proceed[i] = loan.is_some() && direction.bulk;
++                if mode == 0 || !proceed[i] {
++                    loan = None;
++                }
+                 // Publish successful writes even if the last syscall in the burst failed.
+                 let written = direction.transferred - before;
+                 if written != 0 {
+@@ -555,10 +597,12 @@
+         let mut dir = Direction::default();
+         let mut pump = Pump::default();
+         let token = CancellationToken::new();
+-        dir.pump(&mut src, &mut dst, &token, &mut pump).unwrap();
++        dir.pump(&mut src, &mut dst, &token, &mut pump, &mut None, BURST)
++            .unwrap();
+         assert_eq!(src.offered, [TCP_BUFFERS.size]);
+         assert_eq!(dst.output, [1]);
+-        dir.pump(&mut src, &mut dst, &token, &mut pump).unwrap();
++        dir.pump(&mut src, &mut dst, &token, &mut pump, &mut None, BURST)
++            .unwrap();
+         let size = TCP_BUFFERS.size;
+         let short = super::super::SHORT_READ;
+         assert_eq!(src.offered, [size, short, size, size]);

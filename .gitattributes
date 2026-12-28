@@ -12,6 +12,7 @@ src/protocol/tls13/testdata/** -text
 tests/data/zstd/** -text -diff
 
 # Preserve the published SHA-256 of each raw benchmark run across checkouts.
+benches/relay/linux-x64-*.txt -text
 benches/relay/windows-x64-*.txt -text
 benches/relay/windows-x64-*.jsonl -text
 benches/relay/*.patch text eol=lf

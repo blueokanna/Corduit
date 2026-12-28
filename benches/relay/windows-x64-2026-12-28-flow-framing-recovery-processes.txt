@@ -1,0 +1,25 @@
+2026-12-28T01:32:16.3909458+08:00,1,corduit,4,cargo cargo rustc rustc
+2026-12-28T01:32:37.3243072+08:00,1,concord,4,cargo cargo rustc rustc
+2026-12-28T01:32:46.5678499+08:00,1,baseline,4,cargo cargo rustc rustc
+2026-12-28T01:32:57.4922752+08:00,1,mihomo,4,cargo cargo rustc rustc
+2026-12-28T01:33:06.6718894+08:00,1,sing-box,4,cargo cargo rustc rustc
+2026-12-28T01:33:14.3813368+08:00,2,concord,4,cargo cargo rustc rustc
+2026-12-28T01:33:22.3698595+08:00,2,mihomo,5,cargo cargo cargo rustc rustc
+2026-12-28T01:33:29.9680778+08:00,2,corduit,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:33:37.7911108+08:00,2,sing-box,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:33:45.4570760+08:00,2,baseline,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:33:53.2249530+08:00,3,mihomo,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:34:00.9326448+08:00,3,sing-box,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:34:08.6255864+08:00,3,concord,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:34:16.5513159+08:00,3,baseline,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:34:24.6005431+08:00,3,corduit,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:34:32.8681509+08:00,4,sing-box,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:34:41.0148060+08:00,4,baseline,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:34:49.3027747+08:00,4,mihomo,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:34:57.8933057+08:00,4,corduit,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:35:07.0870517+08:00,4,concord,5,cargo cargo cargo rustc rustc
+2026-12-28T01:35:15.6541741+08:00,5,baseline,4,cargo cargo rustc rustc
+2026-12-28T01:35:24.3967586+08:00,5,corduit,4,cargo cargo rustc rustc
+2026-12-28T01:35:33.1480674+08:00,5,sing-box,3,cargo qemu-system-x86_64 rustc
+2026-12-28T01:35:41.5826205+08:00,5,concord,3,cargo qemu-system-x86_64 rustc
+2026-12-28T01:35:49.9417324+08:00,5,mihomo,3,cargo qemu-system-x86_64 rustc

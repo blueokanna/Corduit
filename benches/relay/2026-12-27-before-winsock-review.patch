@@ -1,0 +1,489 @@
+--- a/src/common/stream/tcp.rs
++++ b/src/common/stream/tcp.rs
+@@ -22,49 +22,6 @@
+ const BULK_LIMIT: usize = super::RELAY_CACHE_BYTES / BULK_SIZE;
+ static BULK_BUFFERS: RelayBuffers = RelayBuffers::new(BULK_SIZE);
+ const BURST: usize = 8;
+-const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(5);
+-const MAX_POLL_BACKOFF: Duration = Duration::from_millis(100);
+-
+-struct PollBackoff(Duration);
+-
+-impl PollBackoff {
+-    fn new() -> Self {
+-        Self(INITIAL_POLL_BACKOFF)
+-    }
+-
+-    fn waiting_for_resources(&self) -> bool {
+-        self.0 > INITIAL_POLL_BACKOFF
+-    }
+-
+-    fn complete<T>(
+-        &mut self,
+-        result: io::Result<T>,
+-        deadline: Instant,
+-        wait: impl FnOnce(Duration),
+-    ) -> io::Result<Option<T>> {
+-        match result {
+-            Ok(value) => {
+-                self.0 = INITIAL_POLL_BACKOFF;
+-                Ok(Some(value))
+-            }
+-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
+-            Err(error) if readiness::temporarily_unavailable(&error) => {
+-                if !self.waiting_for_resources() {
+-                    tracing::warn!(%error, "TCP relay waiting for polling resources");
+-                }
+-                let delay = self
+-                    .0
+-                    .min(deadline.saturating_duration_since(Instant::now()));
+-                self.0 = (2 * self.0).min(MAX_POLL_BACKOFF);
+-                if !delay.is_zero() {
+-                    wait(delay);
+-                }
+-                Ok(None)
+-            }
+-            Err(error) => Err(error),
+-        }
+-    }
+-}
+ 
+ /// Scratch state belongs to the polling loop, never to an idle connection.
+ #[derive(Default)]
+@@ -295,19 +252,13 @@
+     let mut duplex = Duplex::new(idle_timeout, prefixes);
+     let mut pump = Pump::default();
+     let mut sockets = sockets;
+-    let mut backoff = PollBackoff::new();
+     while !token.is_cancelled() {
+-        let deadline = duplex.deadline();
+-        let timeout = deadline.saturating_duration_since(Instant::now());
+-        let ready = backoff
+-            .complete(
+-                readiness::wait(sockets, duplex.interests(), timeout),
+-                deadline,
+-                |delay| {
+-                    token.wait(delay);
+-                },
+-            )?
+-            .unwrap_or_default();
++        let timeout = duplex.deadline().saturating_duration_since(Instant::now());
++        let ready = match readiness::wait(sockets, duplex.interests(), timeout) {
++            Ok(ready) => ready,
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++            Err(e) => return Err(e),
++        };
+         if !duplex.advance(&mut sockets, ready, token, accounting, &mut pump)? {
+             break;
+         }
+@@ -397,59 +348,3 @@
+         Ok(!self.directions.iter().all(|d| d.eof))
+     }
+ }
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn poll_resource_exhaustion_retries_with_a_bounded_delay() {
+-        let mut backoff = PollBackoff::new();
+-        let deadline = Instant::now() + Duration::from_secs(5);
+-        let mut delays = Vec::new();
+-        for _ in 0..8 {
+-            let result = Err::<(), _>(io::ErrorKind::OutOfMemory.into());
+-            assert_eq!(
+-                backoff
+-                    .complete(result, deadline, |d| delays.push(d))
+-                    .unwrap(),
+-                None
+-            );
+-        }
+-        assert_eq!(
+-            delays,
+-            [5, 10, 20, 40, 80, 100, 100, 100].map(Duration::from_millis)
+-        );
+-        let result = Err::<(), _>(io::ErrorKind::Interrupted.into());
+-        assert_eq!(
+-            backoff
+-                .complete(result, deadline, |_| panic!("interruption must not sleep"))
+-                .unwrap(),
+-            None
+-        );
+-        assert_eq!(
+-            backoff
+-                .complete(Ok(true), deadline, |_| unreachable!())
+-                .unwrap(),
+-            Some(true)
+-        );
+-        assert!(!backoff.waiting_for_resources());
+-        let result = Err::<(), _>(io::ErrorKind::InvalidInput.into());
+-        assert_eq!(
+-            backoff
+-                .complete(result, deadline, |_| unreachable!())
+-                .unwrap_err()
+-                .kind(),
+-            io::ErrorKind::InvalidInput
+-        );
+-        let result = Err::<(), _>(io::ErrorKind::OutOfMemory.into());
+-        assert_eq!(
+-            backoff
+-                .complete(result, Instant::now(), |_| panic!(
+-                    "deadline already reached"
+-                ))
+-                .unwrap(),
+-            None
+-        );
+-    }
+-}
+--- a/src/common/stream/tcp/pool.rs
++++ b/src/common/stream/tcp/pool.rs
+@@ -2,8 +2,7 @@
+ //! framing state. DNS, dialing and negotiation finish before admission.
+ 
+ use super::{
+-    BoxStream, CancellationToken, Duplex, Events, PollBackoff, Pump, RelayAccounting, RelayStats,
+-    prepare_framed,
++    BoxStream, CancellationToken, Duplex, Events, Pump, RelayAccounting, RelayStats, prepare_framed,
+ };
+ use crate::common::cancel::CancelRegistration;
+ use crate::common::readiness::PollSet;
+@@ -20,6 +19,8 @@
+ const TCP_WORKERS: usize = 8;
+ const IDLE_WORKER: Duration = Duration::from_secs(1);
+ const WAKE_RECHECK: Duration = Duration::from_secs(30);
++const POLL_RETRY: Duration = Duration::from_millis(5);
++const MAX_POLL_RETRY: Duration = Duration::from_millis(100);
+ static WORKERS: Mutex<Vec<Mailbox>> = Mutex::new(Vec::new());
+ static PARALLELISM: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+     std::thread::available_parallelism().map_or(1, |n| n.get().min(TCP_WORKERS))
+@@ -135,7 +136,6 @@
+     Ok(Arc::new(wake))
+ }
+ 
+-/// Hand over connected TCP sockets after admission and socket options are set.
+ pub(crate) fn handoff_tcp(
+     sockets: [TcpStream; 2],
+     token: CancellationToken,
+@@ -144,6 +144,7 @@
+     lifetime: impl Send + 'static,
+ ) -> io::Result<()> {
+     for socket in &sockets {
++        socket.enable_tcp_keepalive();
+         socket.set_nonblocking(true)?;
+     }
+     handoff(Tunnel {
+@@ -202,7 +203,6 @@
+     }
+     let mut poll = PollSet::default();
+     let mut pump = Pump::default();
+-    let mut backoff = PollBackoff::new();
+     loop {
+         if tunnel.token.is_cancelled() {
+             return Err(io::Error::new(
+@@ -220,7 +220,6 @@
+                 },
+             );
+         }
+-        let deadline = tunnel.duplex.deadline();
+         let delay = if tunnel.watch(&mut poll) {
+             Duration::ZERO
+         } else {
+@@ -229,20 +228,18 @@
+             } else {
+                 Duration::from_millis(250)
+             };
+-            deadline
++            tunnel
++                .duplex
++                .deadline()
+                 .saturating_duration_since(Instant::now())
+                 .min(recheck)
+         };
+-        let polled = backoff
+-            .complete(poll.poll(delay), deadline, |delay| {
+-                tunnel.token.wait(delay);
+-            })?
+-            .is_some();
+-        let ready = if polled {
+-            tunnel.ready(&poll)
+-        } else {
+-            [Events::default(); 2]
+-        };
++        match poll.poll(delay) {
++            Ok(()) => (),
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++            Err(e) => return Err(e),
++        }
++        let ready = tunnel.ready(&poll);
+         if !advance(&mut tunnel, ready, &mut pump)? {
+             if tunnel.token.is_cancelled() {
+                 return Err(io::Error::new(
+@@ -341,12 +338,11 @@
+         let mut poll = PollSet::default();
+         let mut next_check = Instant::now();
+         let mut collect = true;
+-        let mut backoff = PollBackoff::new();
++        let mut retry = POLL_RETRY;
+         loop {
+             // A lost notification cannot strand a queued tunnel indefinitely.
+             if collect || Instant::now() >= next_check {
+-                let retire_idle =
+-                    active.is_empty() && (!collect || backoff.waiting_for_resources());
++                let retire_idle = active.is_empty() && (!collect || retry > POLL_RETRY);
+                 if !self.collect(&mut active, retire_idle) {
+                     return Ok(());
+                 }
+@@ -366,19 +362,28 @@
+                 },
+             );
+             let mut deadline = next_check;
+-            let mut buffered = false;
+             for tunnel in &mut active {
+                 deadline = deadline.min(tunnel.duplex.deadline());
+-                buffered |= tunnel.watch(&mut poll);
+-            }
+-            let delay = if buffered {
+-                Duration::ZERO
+-            } else {
+-                deadline.saturating_duration_since(Instant::now())
++                if tunnel.watch(&mut poll) {
++                    deadline = Instant::now();
++                }
++            }
++            let polled = match poll.poll(deadline.saturating_duration_since(Instant::now())) {
++                Ok(()) => {
++                    retry = POLL_RETRY;
++                    true
++                }
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                Err(e) if crate::common::readiness::temporarily_unavailable(&e) => {
++                    if retry == POLL_RETRY {
++                        tracing::warn!(error = %e, "TCP relay waiting for polling resources");
++                    }
++                    std::thread::sleep(retry);
++                    retry = (2 * retry).min(MAX_POLL_RETRY);
++                    false
++                }
++                Err(e) => return Err(e),
+             };
+-            let polled = backoff
+-                .complete(poll.poll(delay), deadline, std::thread::sleep)?
+-                .is_some();
+             let woke = polled && poll.ready(wake).read;
+             collect = woke || !polled;
+             if woke {
+--- a/src/engine/outbound/tcp.rs
++++ b/src/engine/outbound/tcp.rs
+@@ -269,8 +269,6 @@
+         if let Ok(peer) = server.peer_addr() {
+             tracked.set_destination_ip(Some(peer.ip().to_string()));
+         }
+-        // The dialer already applied the outbound keepalive policy.
+-        crate::common::socket::enable_tcp_keepalive(&client);
+         return crate::common::stream::handoff_tcp(
+             [client, server],
+             token,
+--- a/src/netstack/tun.rs
++++ b/src/netstack/tun.rs
+@@ -11,9 +11,6 @@
+ use std::sync::mpsc::{self, RecvTimeoutError};
+ use std::time::Duration;
+ use tracing::{debug, error, info, warn};
+-
+-#[cfg(windows)]
+-mod wintun_io;
+ 
+ /// Default IP MTU for Corduit-managed TUN devices and the userspace stack.
+ pub const DEFAULT_TUN_MTU: u16 = 1400;
+@@ -533,7 +530,6 @@
+             .spawn(move || {
+                 info!("TUN read task started");
+                 let mut slab = PacketSlab::default();
+-                let failures = crate::common::LogThrottle::new(Duration::from_secs(1));
+ 
+                 loop {
+                     if !running_read.load(Ordering::Relaxed) || shutdown_read.is_cancelled() {
+@@ -549,12 +545,15 @@
+                                 break;
+                             }
+                         }
+-                        Err(error) if wintun_io::session_ended(&error) => break,
+-                        Err(error) => {
+-                            if let Some(suppressed) = failures.admit() {
+-                                warn!(%error, suppressed, "Wintun receive failed");
++                        Err(e) => {
++                            let err_str = e.to_string();
++                            if err_str.contains("shutdown") || err_str.contains("EOF") {
++                                info!("TUN adapter terminating");
++                                break;
++                            } else {
++                                warn!("TUN read error: {}", e);
++                                std::thread::sleep(Duration::from_millis(10));
+                             }
+-                            shutdown_read.wait(Duration::from_millis(10));
+                         }
+                     }
+                 }
+@@ -571,7 +570,6 @@
+             .name("tun-write".into())
+             .spawn(move || {
+                 info!("TUN write task started");
+-                let failures = crate::common::LogThrottle::new(Duration::from_secs(1));
+ 
+                 loop {
+                     if shutdown_write.is_cancelled() {
+@@ -580,7 +578,6 @@
+                     }
+ 
+                     match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
+-                        Ok(_) if shutdown_write.is_cancelled() => break,
+                         Ok(packet) => {
+                             let Ok(len) = u16::try_from(packet.len()) else {
+                                 warn!("Discarding oversized Wintun packet");
+@@ -591,11 +588,9 @@
+                                     send_packet.bytes_mut().copy_from_slice(&packet);
+                                     session_write.send_packet(send_packet);
+                                 }
+-                                Err(error) if wintun_io::session_ended(&error) => break,
+-                                Err(error) if wintun_io::ring_full(&error) => (),
+-                                Err(error) => {
+-                                    if let Some(suppressed) = failures.admit() {
+-                                        warn!(%error, suppressed, "Wintun send allocation failed");
++                                Err(e) => {
++                                    if !e.to_string().contains("ERROR_BUFFER_OVERFLOW") {
++                                        error!("Failed to allocate send packet: {}", e);
+                                     }
+                                 }
+                             }
+@@ -731,27 +726,12 @@
+         let (mut tun_reader, mut tun_writer) = queue
+             .split_with_capacity(BATCH_SIZE)
+             .map_err(NetStackError::Io)?;
++        tun_reader.set_timeout(Some(TUN_POLL_TIMEOUT));
++        tun_writer.set_timeout(Some(TUN_POLL_TIMEOUT));
++
+         let (tx_to_tun, rx_from_stack) = packet_queue::channel(packet_queue::MAX_QUEUED_PACKETS);
+         let (tx_to_stack, rx_from_tun) = mpsc::sync_channel(TUN_RX_QUEUE_CAPACITY);
+         let shutdown = CancellationToken::new();
+-        let read_timeout = match fastun::Interrupt::new() {
+-            Ok(interrupt) => {
+-                tun_reader.set_interrupt(Some(interrupt.clone()));
+-                tun_writer.set_interrupt(Some(interrupt.clone()));
+-                shutdown.on_cancel(move || {
+-                    if let Err(error) = interrupt.trigger() {
+-                        warn!(%error, "Failed to wake the TUN packet workers");
+-                    }
+-                });
+-                Duration::from_secs(1)
+-            }
+-            Err(error) => {
+-                debug!(%error, "TUN interrupt unavailable, using timed reads");
+-                TUN_POLL_TIMEOUT
+-            }
+-        };
+-        tun_reader.set_timeout(Some(read_timeout));
+-        tun_writer.set_timeout(Some(TUN_POLL_TIMEOUT));
+ 
+         self.tx = Some(tx_to_tun);
+         self.rx = Some(SendReceiver::new(rx_from_tun));
+@@ -819,14 +799,7 @@
+             .spawn(move || {
+                 let mut batch = Vec::with_capacity(BATCH_SIZE);
+                 while !shutdown.is_cancelled() {
+-                    // A timed-out batch may already have written a prefix. Drain
+-                    // its retained suffix before taking more packets from the queue.
+-                    let drain = if tun_writer.pending().writes == 0 {
+-                        Ok(())
+-                    } else {
+-                        tun_writer.blocking_writable()
+-                    };
+-                    match drain {
++                    match tun_writer.blocking_writable() {
+                         Ok(()) => {}
+                         Err(error)
+                             if matches!(
+@@ -844,7 +817,6 @@
+                         }
+                     }
+                     let result = match rx_from_stack.recv_timeout(TUN_POLL_TIMEOUT) {
+-                        Ok(_) if shutdown.is_cancelled() => break,
+                         Ok(first) => {
+                             batch.push(first);
+                             while batch.len() < BATCH_SIZE {
+--- a/src/netstack/packet_queue.rs
++++ b/src/netstack/packet_queue.rs
+@@ -99,10 +99,7 @@
+         if !budget.admit(packet.len()) {
+             return Ok(());
+         }
+-        // Vec can take over a unique allocation. Shared slices are copied by
+-        // bytes, and the boxed slice caps the retained storage at the payload length.
+-        let bytes = Vec::from(packet).into_boxed_slice();
+-        enqueue(sender, budget, bytes).map_err(|error| mpsc::SendError(Bytes::from(error.0).into()))
++        enqueue(sender, budget, packet.as_ref().into()).map_err(|_| mpsc::SendError(packet))
+     }
+ 
+     pub(crate) fn send_owned(&self, packet: Vec<u8>) -> Result<(), mpsc::SendError<()>> {
+@@ -120,7 +117,7 @@
+         if !budget.admit(packet.len()) {
+             return Ok(());
+         }
+-        enqueue(sender, budget, packet.into_boxed_slice()).map_err(|_| mpsc::SendError(()))
++        enqueue(sender, budget, packet.into_boxed_slice())
+     }
+ 
+     /// Includes packets currently held by the writer, not only waiting packets.
+@@ -142,7 +139,7 @@
+     sender: &mpsc::SyncSender<QueuedPacket>,
+     budget: &Arc<Budget>,
+     bytes: Box<[u8]>,
+-) -> Result<(), mpsc::SendError<Box<[u8]>>> {
++) -> Result<(), mpsc::SendError<()>> {
+     let packet = QueuedPacket {
+         bytes,
+         budget: Arc::clone(budget),
+@@ -153,11 +150,7 @@
+             budget.dropped.fetch_add(1, Ordering::Relaxed);
+             Ok(())
+         }
+-        Err(mpsc::TrySendError::Disconnected(mut packet)) => {
+-            let bytes = std::mem::take(&mut packet.bytes);
+-            packet.budget.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+-            Err(mpsc::SendError(bytes))
+-        }
++        Err(mpsc::TrySendError::Disconnected(_)) => Err(mpsc::SendError(())),
+     }
+ }
+ 
+@@ -208,30 +201,6 @@
+         assert_eq!(sender.retained_bytes(), Some(1400));
+         drop(queued);
+         assert_eq!(sender.retained_bytes(), Some(0));
+-    }
+-
+-    #[test]
+-    fn unique_bytes_are_queued_without_copying() {
+-        let (sender, receiver) = channel(1);
+-        let packet = BytesMut::zeroed(1400);
+-        let address = packet.as_ptr();
+-        sender.send(packet).unwrap();
+-        let queued = receiver.recv().unwrap();
+-        assert_eq!(queued.as_ptr(), address);
+-        assert_eq!(sender.retained_bytes(), Some(1400));
+-        drop(queued);
+-        assert_eq!(sender.retained_bytes(), Some(0));
+-    }
+-
+-    #[test]
+-    fn enqueue_racing_with_receiver_close_releases_the_reservation_and_returns_bytes() {
+-        let (sender, receiver) = mpsc::sync_channel(1);
+-        let budget = Arc::new(Budget::default());
+-        let bytes: Box<[u8]> = b"packet"[..].into();
+-        assert!(budget.admit(bytes.len()));
+-        drop(receiver);
+-        assert_eq!(&*enqueue(&sender, &budget, bytes).unwrap_err().0, b"packet");
+-        assert_eq!(budget.bytes.load(Ordering::Acquire), 0);
+     }
+ 
+     #[test]

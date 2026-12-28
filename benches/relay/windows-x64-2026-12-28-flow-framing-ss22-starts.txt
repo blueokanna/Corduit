@@ -1,0 +1,25 @@
+2026-12-28T01:47:52.2767651+08:00,1,corduit,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:48:24.6425670+08:00,1,concord,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:48:55.6931611+08:00,1,mihomo,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:49:23.8712357+08:00,1,sing-box,8,cargo cargo cargo cargo link rustc rustc rustc
+2026-12-28T01:49:51.2054253+08:00,1,baseline,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:50:20.7930352+08:00,2,concord,8,cargo cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:50:49.4149078+08:00,2,mihomo,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:51:17.3750373+08:00,2,sing-box,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:51:45.2586071+08:00,2,baseline,6,cargo cargo cargo cargo rustc rustc
+2026-12-28T01:52:14.0704446+08:00,2,corduit,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:52:42.3127794+08:00,3,mihomo,7,cargo cargo cargo cargo rustc rustc rustc
+2026-12-28T01:53:09.6189122+08:00,3,sing-box,5,cargo cargo cargo rustc rustc
+2026-12-28T01:53:36.8536262+08:00,3,baseline,5,cargo cargo cargo qemu-system-x86_64 rustc
+2026-12-28T01:54:04.4694657+08:00,3,corduit,5,cargo cargo qemu-system-x86_64 rustc rustc
+2026-12-28T01:54:32.6387325+08:00,3,concord,4,cargo cargo rustc rustc
+2026-12-28T01:55:01.7372167+08:00,4,sing-box,6,cargo cargo cargo rustc rustc rustc
+2026-12-28T01:55:29.7477834+08:00,4,baseline,4,cargo cargo rustc rustc
+2026-12-28T01:55:56.9772863+08:00,4,corduit,4,cargo cargo rustc rustc
+2026-12-28T01:56:24.6042614+08:00,4,concord,5,cargo cargo qemu-system-x86_64 rustc rustc
+2026-12-28T01:56:52.0444865+08:00,4,mihomo,5,cargo cargo qemu-system-x86_64 rustc rustc
+2026-12-28T01:57:18.6615299+08:00,5,baseline,5,cargo cargo qemu-system-x86_64 rustc rustc
+2026-12-28T01:57:46.6510648+08:00,5,corduit,4,cargo cargo rustc rustc
+2026-12-28T01:58:13.2834339+08:00,5,concord,4,cargo cargo rustc rustc
+2026-12-28T01:58:40.9244070+08:00,5,mihomo,4,cargo cargo rustc rustc
+2026-12-28T01:59:08.7041042+08:00,5,sing-box,4,cargo cargo rustc rustc

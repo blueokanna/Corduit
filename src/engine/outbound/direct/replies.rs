@@ -127,14 +127,17 @@ impl Worker {
         let mut poll = PollSet::default();
         let mut sweep = Instant::now();
         let mut collect = true;
+        let mut wake = None;
         loop {
-            if collect && !self.collect(&mut readers) {
-                return Ok(());
-            }
-            poll.clear();
-            let wake = poll.watch(self.signal.as_ref(), READ);
-            for reader in &mut readers {
-                reader.index = poll.watch(&reader.session.socket, READ);
+            if collect {
+                if !self.collect(&mut readers) {
+                    return Ok(());
+                }
+                poll.clear();
+                wake = poll.watch(self.signal.as_ref(), READ);
+                for reader in &mut readers {
+                    reader.index = poll.watch(&reader.session.socket, READ);
+                }
             }
             match poll.poll(DIRECT_UDP_POLL.saturating_sub(sweep.elapsed())) {
                 Ok(()) => (),
@@ -158,7 +161,8 @@ impl Worker {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     r.session.receive(datagram::recv_ready(&r.session.socket))
                 }))
-                .unwrap_or_else(|_| {
+                .unwrap_or_else(|payload| {
+                    crate::common::drop_panic_payload(payload);
                     tracing::error!("DIRECT UDP reply callback panicked, retiring session");
                     false
                 })
@@ -268,7 +272,12 @@ mod tests {
         server.set_read_timeout(Some(TIMEOUT)).unwrap();
         let target = TargetAddr::Ip(server.local_addr().unwrap());
         let (tx, rx) = mpsc::channel();
-        let sink = UdpReplySink::nonblocking(Arc::default(), move |_, data| {
+        let tracker = Arc::new(ConnectionTracker::new());
+        tracker.set_relay_timeouts(&crate::engine::config::GeneralConfig {
+            udp_idle_timeout_secs: 1,
+            ..Default::default()
+        });
+        let sink = UdpReplySink::nonblocking(tracker, move |_, data| {
             tx.send(data.to_vec()).unwrap();
         });
         let open = || {
@@ -306,7 +315,7 @@ mod tests {
         assert_eq!(open().0, peer);
         assert!(rx.try_recv().is_err());
         // Force an idle sweep without waiting for the production timeout.
-        if let Some(then) = Instant::now().checked_sub(super::super::DIRECT_UDP_SESSION_IDLE) {
+        if let Some(then) = Instant::now().checked_sub(Duration::from_secs(1)) {
             *current.last_active.lock() = then;
             outbound.readers.wake();
         } else {
@@ -319,11 +328,21 @@ mod tests {
 
     #[test]
     fn shared_direct_reader_keeps_other_sessions_after_a_callback_panics() {
+        struct ReplyPanic;
+
+        impl Drop for ReplyPanic {
+            fn drop(&mut self) {
+                panic!("fixture payload destructor");
+            }
+        }
+
         let outbound = direct();
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server.set_read_timeout(Some(TIMEOUT)).unwrap();
         let target = TargetAddr::Ip(server.local_addr().unwrap());
-        let failed = UdpReplySink::nonblocking(Arc::default(), |_, _| panic!("fixture"));
+        let failed = UdpReplySink::nonblocking(Arc::default(), |_, _| {
+            std::panic::panic_any(ReplyPanic);
+        });
         let (tx, rx) = mpsc::channel();
         let healthy = UdpReplySink::nonblocking(Arc::default(), move |_, bytes| {
             tx.send(bytes.to_vec()).unwrap();

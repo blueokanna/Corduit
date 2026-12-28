@@ -14,6 +14,7 @@ use crate::engine::rule_provider::{
     ProviderUsage, RuleProviderConfig, RuleProviderManager, RuleProviders,
 };
 use crate::engine::ruleset::{Traffic, lowercase_mihomo_hostname};
+#[cfg(test)]
 use ipnet::IpNet;
 use parking_lot::RwLock;
 use std::cmp::Reverse;
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 mod datagram;
+mod prefixes;
 mod rejection;
 pub(crate) use crate::flow::ObservedProtocol;
 use crate::tun_config::{PreRejection, REJECT_ADDRESS};
@@ -242,8 +244,7 @@ struct RuleTable {
     rematches: HashMap<String, subrules::Rematch>,
     exact: HashMap<String, Vec<usize>>,
     suffix: HashMap<String, Vec<usize>>,
-    known_networks: Vec<(IpNet, usize)>,
-    prefix_lengths: [Vec<u8>; 2],
+    networks: prefixes::PrefixIndex,
     residual: Vec<usize>,
     uses_domain: bool,
     uses_extended: bool,
@@ -279,13 +280,27 @@ impl From<Vec<CompiledRule>> for RuleTable {
             providers: ProviderUsage::default(),
             uses_datagram_protocol: rules.iter().any(|r| r.uses_protocol(Network::Udp)),
             uses_web_protocol: rules.iter().any(|r| r.uses_protocol(Network::Tcp)),
+            networks: rules
+                .iter()
+                .enumerate()
+                .filter_map(|(position, rule)| {
+                    // Retain duplicate positions. A later rule with the same
+                    // prefix can use a different outbound.
+                    if rule.rule_type == RuleType::IpCidr
+                        && rule.no_resolve
+                        && let Matcher::Ip(network) = rule.matcher
+                    {
+                        Some((network, position))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
             rules,
             named: HashMap::new(),
             rematches: HashMap::new(),
             exact: HashMap::new(),
             suffix: HashMap::new(),
-            known_networks: Vec::new(),
-            prefix_lengths: Default::default(),
             residual: Vec::new(),
         };
         for (position, rule) in table.rules.iter().enumerate() {
@@ -303,24 +318,12 @@ impl From<Vec<CompiledRule>> for RuleTable {
                     .entry(rule.pattern.trim_start_matches('.').to_string())
                     .or_default()
                     .push(position),
-                // Retain duplicate positions. A DNS lookup between two equal
-                // prefixes can change the result of the later one.
-                RuleType::IpCidr if rule.no_resolve => {
-                    if let Matcher::Ip(network) = rule.matcher {
-                        let lengths =
-                            &mut table.prefix_lengths[usize::from(network.addr().is_ipv6())];
-                        if !lengths.contains(&network.prefix_len()) {
-                            lengths.push(network.prefix_len());
-                        }
-                        table.known_networks.push((network.trunc(), position));
-                    }
-                }
+                RuleType::IpCidr if rule.no_resolve => {}
                 _ => {
                     table.residual.push(position);
                 }
             }
         }
-        table.known_networks.sort_unstable();
         table
     }
 }
@@ -343,20 +346,6 @@ impl RuleTable {
             }
         }
         names
-    }
-
-    fn first_network(&self, ip: IpAddr, start: usize) -> Option<usize> {
-        self.prefix_lengths[usize::from(ip.is_ipv6())]
-            .iter()
-            .filter_map(|&length| {
-                let key = IpNet::new(ip, length).ok()?.trunc();
-                let pos = self
-                    .known_networks
-                    .partition_point(|entry| *entry < (key, start));
-                let &(network, index) = self.known_networks.get(pos)?;
-                (network == key).then_some(index)
-            })
-            .min()
     }
 
     fn cursor(
@@ -394,7 +383,7 @@ impl RuleTable {
         let mut order = self
             .domain_candidates(context.domain, context.observed)
             .peekable();
-        let mut checked = self.known_networks.is_empty();
+        let mut checked = self.networks.is_empty();
         let mut pending = None;
         let mut start = 0;
         move |context| {
@@ -406,7 +395,7 @@ impl RuleTable {
                 checked = true;
                 pending = context
                     .dst_candidates()
-                    .filter_map(|ip| self.first_network(ip, start))
+                    .filter_map(|ip| self.networks.first(ip, start))
                     .min();
             }
             let index = if pending.is_some_and(|p| order.peek().is_none_or(|&next| p < next)) {
@@ -4980,11 +4969,14 @@ mod domain_index_tests {
         let table = RuleTable::from(rules);
         let v4 = "10.2.3.4".parse().unwrap();
         let v6 = "::1".parse().unwrap();
-        assert_eq!(table.first_network(v4, 0), Some(0));
-        assert_eq!(table.first_network(v4, 1), Some(2));
-        assert_eq!(table.first_network(v4, 3), Some(3));
-        assert_eq!(table.first_network(v6, 0), Some(4));
-        assert_eq!(table.first_network(v6, 5), Some(5));
+        for address in [v4, v6, "::ffff:10.2.3.4".parse().unwrap()] {
+            for start in 0..=table.len() {
+                let expected = table.iter().enumerate().skip(start).find_map(|(i, rule)| {
+                    (rule.no_resolve && rule.matches_ip(address)).then_some(i)
+                });
+                assert_eq!(table.networks.first(address, start), expected);
+            }
+        }
         assert!(table.candidates(Some("example.test")).eq([1]));
     }
     #[test]

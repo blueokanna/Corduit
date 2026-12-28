@@ -1,0 +1,25 @@
+2026-12-28T00:27:24.3101164+08:00,1,corduit,18,cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo clang++ rustc rustc rustc rustc rustc
+2026-12-28T00:27:57.1689433+08:00,1,concord,14,cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo clang++ rustc rustc rustc
+2026-12-28T00:28:27.4489949+08:00,1,mihomo,15,cargo cargo cargo cargo cargo cargo cargo cargo cargo clang++ rustc rustc rustc rustc rustc
+2026-12-28T00:28:57.2272309+08:00,1,sing-box,18,cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo clang++ rustc rustc rustc rustc rustc
+2026-12-28T00:29:28.6409940+08:00,1,baseline,20,cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo cl cl clang++ link rustc rustc rustc rustc rustc rustc
+2026-12-28T00:30:05.0939570+08:00,2,concord,21,cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo cl cl clang clang++ ld.lld rustc rustc rustc rustc rustc
+2026-12-28T00:30:36.3521714+08:00,2,mihomo,14,cargo cargo cargo cargo cargo cargo cargo cargo cl clang++ rustc rustc rustc rustc
+2026-12-28T00:31:05.4947000+08:00,2,sing-box,16,cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo cl clang++ rustc rustc rustc rustc
+2026-12-28T00:31:34.9812769+08:00,2,baseline,18,cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo cargo clang++ link rustc rustc rustc rustc rustc
+2026-12-28T00:32:04.4291237+08:00,2,corduit,16,cargo cargo cargo cargo cargo cargo cargo cargo cargo clang++ link rustc rustc rustc rustc rustc
+2026-12-28T00:32:32.2970912+08:00,3,mihomo,14,cargo cargo cargo cargo cargo cargo cargo cargo cargo clang++ rustc rustc rustc rustc
+2026-12-28T00:33:00.7722938+08:00,3,sing-box,12,cargo cargo cargo cargo cargo cargo cargo cargo clang++ rustc rustc rustc
+2026-12-28T00:33:29.7142942+08:00,3,baseline,11,cargo cargo cargo cargo cargo cargo cargo cargo clang++ rustc rustc
+2026-12-28T00:33:57.2874308+08:00,3,corduit,13,cargo cargo cargo cargo cargo cargo cargo cargo cargo clang++ rustc rustc rustc
+2026-12-28T00:34:26.7539371+08:00,3,concord,11,cargo cargo cargo cargo cargo cargo cargo cargo clang++ rustc rustc
+2026-12-28T00:34:57.0726708+08:00,4,sing-box,8,cargo cargo cargo cargo clang++ rustc rustc rustc
+2026-12-28T00:35:25.8900258+08:00,4,baseline,8,cargo cargo cl clang++ clang++ clang++ rustc rustc
+2026-12-28T00:35:54.8410853+08:00,4,corduit,8,cargo cargo clang++ clang++ clang++ clang++ rustc rustc
+2026-12-28T00:36:23.6218169+08:00,4,concord,8,cargo cargo clang++ clang++ clang++ clang++ rustc rustc
+2026-12-28T00:36:52.3079880+08:00,4,mihomo,8,cargo cargo clang clang++ clang++ clang++ rustc rustc
+2026-12-28T00:37:22.5152752+08:00,5,baseline,7,cargo cargo clang++ clang++ clang++ rustc rustc
+2026-12-28T00:37:51.3746707+08:00,5,corduit,7,cargo cargo clang++ clang++ clang++ rustc rustc
+2026-12-28T00:38:20.9514818+08:00,5,concord,6,cargo cargo clang++ clang++ clang++ rustc
+2026-12-28T00:38:50.5611501+08:00,5,mihomo,8,cargo cargo cargo clang++ clang++ clang++ rustc rustc
+2026-12-28T00:39:18.7945641+08:00,5,sing-box,8,cargo cargo cargo clang++ clang++ clang++ rustc rustc

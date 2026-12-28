@@ -1,0 +1,231 @@
+--- a/benches/relay.rs
++++ b/benches/relay.rs
+@@ -10,9 +10,6 @@
+ const CHUNK: usize = 64 * 1024;
+ const CHUNKS: usize = 4096;
+ const PARALLEL: usize = 8;
+-const CHUNKS_PER_STREAM: usize = CHUNKS / PARALLEL;
+-const PARALLEL_BYTES: usize = CHUNK * CHUNKS_PER_STREAM * PARALLEL;
+-const _: () = assert!(CHUNKS.is_multiple_of(PARALLEL));
+ 
+ fn serve(port: u16, policy: Option<&str>) {
+     let profile = format!(
+@@ -239,59 +236,19 @@
+     std::thread::scope(|scope| {
+         scope.spawn(move || {
+             let mut data = vec![0; CHUNK];
+-            send_chunks(from, &mut data, marker, chunks, None);
++            send_chunks(from, &mut data, marker, chunks);
+         });
+         let mut data = vec![0; CHUNK];
+         let mut expected = vec![0; CHUNK];
+-        check_chunks(to, &mut data, &mut expected, marker, chunks, None);
++        check_chunks(to, &mut data, &mut expected, marker, chunks);
+     });
+     (CHUNK * chunks) as f64 / 1048576.0 / started.elapsed().as_secs_f64()
+ }
+ 
+-#[derive(Default)]
+-struct IoTiming {
+-    start: Duration,
+-    done: Duration,
+-    longest: Duration,
+-    chunk: usize,
+-}
+-
+-impl IoTiming {
+-    fn record(&mut self, chunk: usize, elapsed: Duration) {
+-        if elapsed > self.longest {
+-            self.longest = elapsed;
+-            self.chunk = chunk;
+-        }
+-    }
+-}
+-
+-#[derive(Default)]
+-struct Download {
+-    send: IoTiming,
+-    receive: IoTiming,
+-}
+-
+-fn fill_chunk(data: &mut [u8], marker: u8, index: usize) {
+-    data.fill(index as u8 ^ marker);
+-    // Preserve stream identity and distinguish chunks 256 positions apart.
+-    data[0] = marker;
+-    data[1..5].copy_from_slice(&(index as u32).to_le_bytes());
+-}
+-
+-fn send_chunks(
+-    mut to: &TcpStream,
+-    data: &mut [u8],
+-    marker: u8,
+-    chunks: usize,
+-    mut timing: Option<&mut IoTiming>,
+-) {
++fn send_chunks(mut to: &TcpStream, data: &mut [u8], marker: u8, chunks: usize) {
+     for index in 0..chunks {
+-        fill_chunk(data, marker, index);
+-        let start = timing.as_ref().map(|_| Instant::now());
++        data.fill(index as u8 ^ marker);
+         to.write_all(data).unwrap();
+-        if let (Some(timing), Some(start)) = (timing.as_deref_mut(), start) {
+-            timing.record(index, start.elapsed());
+-        }
+     }
+ }
+ 
+@@ -301,23 +258,15 @@
+     expected: &mut [u8],
+     marker: u8,
+     chunks: usize,
+-    mut timing: Option<&mut IoTiming>,
+ ) {
+     for index in 0..chunks {
+-        let start = timing.as_ref().map(|_| Instant::now());
+         from.read_exact(data).unwrap();
+-        if let (Some(timing), Some(start)) = (timing.as_deref_mut(), start) {
+-            timing.record(index, start.elapsed());
+-        }
+-        fill_chunk(expected, marker, index);
++        expected.fill(index as u8 ^ marker);
+         assert!(data == expected, "corrupt payload in chunk {index}");
+     }
+ }
+ 
+-fn parallel_download(
+-    connections: &[(TcpStream, TcpStream); PARALLEL],
+-    trace: bool,
+-) -> [Download; PARALLEL] {
++fn parallel_download(connections: &[(TcpStream, TcpStream); PARALLEL]) -> [Duration; PARALLEL] {
+     use std::sync::{OnceLock, mpsc};
+ 
+     // Publishing None on unwind releases already spawned threads if setup fails.
+@@ -330,13 +279,12 @@
+ 
+     let start = OnceLock::new();
+     let (ready, setup) = mpsc::channel();
+-    let mut finished: [Download; PARALLEL] = Default::default();
++    let mut finished = [Duration::ZERO; PARALLEL];
+     std::thread::scope(|scope| {
+         let _guard = StartGuard(&start);
+-        for (i, ((client, server), Download { send, receive })) in
+-            connections.iter().zip(&mut finished).enumerate()
+-        {
++        for (i, ((client, server), end)) in connections.iter().zip(&mut finished).enumerate() {
+             let marker = i as u8;
++            let chunks = CHUNKS / PARALLEL;
+             let mut outgoing = vec![0; CHUNK];
+             let mut incoming = vec![0; CHUNK];
+             let mut expected = vec![0; CHUNK];
+@@ -344,38 +292,16 @@
+             let send_ready = ready.clone();
+             scope.spawn(move || {
+                 send_ready.send(()).unwrap();
+-                if let Some(started) = start.wait() {
+-                    if trace {
+-                        send.start = started.elapsed();
+-                    }
+-                    send_chunks(
+-                        server,
+-                        &mut outgoing,
+-                        marker,
+-                        CHUNKS_PER_STREAM,
+-                        trace.then_some(&mut *send),
+-                    );
+-                    if trace {
+-                        send.done = started.elapsed();
+-                    }
++                if start.wait().is_some() {
++                    send_chunks(server, &mut outgoing, marker, chunks);
+                 }
+             });
+             let receive_ready = ready.clone();
+             scope.spawn(move || {
+                 receive_ready.send(()).unwrap();
+                 if let Some(started) = start.wait() {
+-                    if trace {
+-                        receive.start = started.elapsed();
+-                    }
+-                    check_chunks(
+-                        client,
+-                        &mut incoming,
+-                        &mut expected,
+-                        marker,
+-                        CHUNKS_PER_STREAM,
+-                        trace.then_some(&mut *receive),
+-                    );
+-                    receive.done = started.elapsed();
++                    check_chunks(client, &mut incoming, &mut expected, marker, chunks);
++                    *end = started.elapsed();
+                 }
+             });
+         }
+@@ -475,8 +401,6 @@
+         Some("--socks5-udp") => return relay::udp::run(),
+         _ => (),
+     }
+-    // Tunnel zero carries 1 GiB before the parallel phase. Reuse it only for historical comparisons.
+-    let first = usize::from(!std::env::args().any(|arg| arg == "--reuse-first-tunnel"));
+     let (addr, pid, _proxy) = start_proxy();
+     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+     target.set_nonblocking(true).unwrap();
+@@ -495,36 +419,24 @@
+         transfer(server, client, 255, CHUNKS);
+     });
+     let duplex = (2 * CHUNK * CHUNKS) as f64 / 1048576.0 / start.elapsed().as_secs_f64();
+-    let finished = parallel_download(connections[first..].first_chunk().unwrap(), trace);
+-    let elapsed = finished.iter().map(|lane| lane.receive.done).max().unwrap();
+-    let parallel = PARALLEL_BYTES as f64 / 1_048_576.0 / elapsed.as_secs_f64();
++    let finished = parallel_download(connections.first_chunk().unwrap());
++    let elapsed = finished.iter().max().unwrap().as_secs_f64();
++    let parallel = (CHUNK * CHUNKS) as f64 / 1048576.0 / elapsed;
+     let loaded = sample(pid);
+     let cpu_ms = loaded
+         .cpu_ms
+         .checked_sub(idle.cpu_ms)
+         .expect("proxy CPU clock regressed");
+-    let gib = (CHUNK * CHUNKS * 4 + PARALLEL_BYTES) as f64 / 1_073_741_824.0;
++    let gib = (CHUNK * CHUNKS * 5) as f64 / 1_073_741_824.0;
+     // Keep latency probes outside the CPU interval, on a tunnel unused by bulk transfers.
+-    let (client, server) = &connections[first + PARALLEL];
++    let (client, server) = &connections[PARALLEL];
+     let [p50, p95, p99] = round_trip_us(client, server);
+     drop(connections);
+     std::thread::sleep(Duration::from_secs(4));
+     let closed = sample(pid);
+     if trace {
+-        for (i, Download { send, receive }) in finished.iter().enumerate() {
+-            print!(
+-                "stream_{i}_ns={} stream_{i}_write_ns={} ",
+-                receive.done.as_nanos(),
+-                send.done.as_nanos()
+-            );
+-            for (op, timing) in [("read", receive), ("write", send)] {
+-                print!(
+-                    "stream_{i}_{op}_start_ns={} stream_{i}_{op}_max_ns={} stream_{i}_{op}_max_chunk={} ",
+-                    timing.start.as_nanos(),
+-                    timing.longest.as_nanos(),
+-                    timing.chunk
+-                );
+-            }
++        for (i, elapsed) in finished.iter().enumerate() {
++            print!("stream_{i}_ns={} ", elapsed.as_nanos());
+         }
+     }
+     #[cfg(windows)]
+@@ -542,11 +454,10 @@
+         cpu_ms as f64 / gib
+     );
+     println!(
+-        "connections={CONNECTIONS} warm_rss={} idle_rss={} delta_bytes={} closed_rss={} upload_MiB_s={up:.1} download_MiB_s={down:.1} duplex_MiB_s={duplex:.1} parallel_downloads={PARALLEL} parallel_first={first} parallel_bytes={PARALLEL_BYTES} parallel_ns={} parallel_MiB_s={parallel:.1}",
++        "connections={CONNECTIONS} warm_rss={} idle_rss={} delta_bytes={} closed_rss={} upload_MiB_s={up:.1} download_MiB_s={down:.1} duplex_MiB_s={duplex:.1} parallel_downloads={PARALLEL} parallel_MiB_s={parallel:.1}",
+         warm.rss,
+         idle.rss,
+         i128::from(idle.rss) - i128::from(warm.rss),
+-        closed.rss,
+-        elapsed.as_nanos()
+-    );
+-}
++        closed.rss
++    );
++}

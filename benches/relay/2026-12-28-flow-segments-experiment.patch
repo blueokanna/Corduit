@@ -1,0 +1,133 @@
+--- a/benches/relay.rs
++++ b/benches/relay.rs
+@@ -34,6 +34,7 @@
+     engine.start().unwrap();
+     let _ = io::stdin().read(&mut [0]);
+     engine.stop().unwrap();
++    corduit::common::stream::print_bulk_stats();
+ }
+ 
+ struct Proxy(Child);
+--- a/src/common/stream/tcp.rs
++++ b/src/common/stream/tcp.rs
+@@ -22,7 +22,9 @@
+ // fewer calls per burst, with at most eight leased buffers across all workers.
+ const BULK_SIZE: usize = if cfg!(windows) { 128 * 1024 } else { 64 * 1024 };
+ const BULK_LIMIT: usize = 8;
+-static BULK_BUFFERS: RelayBuffers = RelayBuffers::new(BULK_SIZE);
++pub(super) static BULK_BUFFERS: RelayBuffers = RelayBuffers::new(BULK_SIZE);
++static SEGMENTS: std::sync::LazyLock<bool> =
++    std::sync::LazyLock::new(|| std::env::var("CORDUIT_RELAY_EXPERIMENT").as_deref() == Ok("1"));
+ const BURST: usize = 512 * 1024 / BULK_SIZE;
+ const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(5);
+ const MAX_POLL_BACKOFF: Duration = Duration::from_millis(100);
+@@ -180,7 +182,8 @@
+                 let mut buf = scratch.take().unwrap_or_else(|| {
+                     // Backpressured downloads cannot grow the bulk pool.
+                     if self.bulk
+-                        && let Some(buf) = BULK_BUFFERS.try_borrow(BULK_LIMIT)
++                        && let Some(buf) = BULK_BUFFERS
++                            .try_borrow_sized(BULK_LIMIT, limit <= BULK_SIZE / 2 && *SEGMENTS)
+                     {
+                         return buf;
+                     }
+--- a/src/common/stream.rs
++++ b/src/common/stream.rs
+@@ -33,7 +33,25 @@
+ 
+ struct BufferCache {
+     free: Vec<Box<[u8]>>,
++    half: Vec<Box<[u8]>>,
++    borrowed: [usize; 2],
++    allocated: [usize; 2],
+     in_use: usize,
++}
++
++#[doc(hidden)]
++pub fn print_bulk_stats() {
++    let cache = tcp::BULK_BUFFERS.cache.lock();
++    println!(
++        "full={} half={} new_full={} new_half={} kept_full={} kept_half={} outstanding={}",
++        cache.borrowed[0],
++        cache.borrowed[1],
++        cache.allocated[0],
++        cache.allocated[1],
++        cache.free.len(),
++        cache.half.len(),
++        cache.in_use
++    );
+ }
+ 
+ struct RelayBuffers {
+@@ -46,6 +64,9 @@
+         Self {
+             cache: parking_lot::Mutex::new(BufferCache {
+                 free: Vec::new(),
++                half: Vec::new(),
++                borrowed: [0; 2],
++                allocated: [0; 2],
+                 in_use: 0,
+             }),
+             size,
+@@ -58,17 +79,28 @@
+     }
+ 
+     fn try_borrow(&self, limit: usize) -> Option<RelayBuffer<'_>> {
++        self.try_borrow_sized(limit, false)
++    }
++
++    fn try_borrow_sized(&self, limit: usize, half: bool) -> Option<RelayBuffer<'_>> {
+         let mut cache = self.cache.lock();
+         if cache.in_use >= limit {
+             return None;
+         }
+         cache.in_use += 1;
+-        let bytes = cache.free.pop();
++        let bytes = if half {
++            cache.half.pop()
++        } else {
++            cache.free.pop()
++        };
++        cache.borrowed[usize::from(half)] += 1;
++        cache.allocated[usize::from(half)] += usize::from(bytes.is_none());
+         drop(cache);
+         Some(RelayBuffer {
+             pool: self,
+             dirty: 0,
+-            bytes: bytes.unwrap_or_else(|| vec![0; self.size].into_boxed_slice()),
++            bytes: bytes
++                .unwrap_or_else(|| vec![0; self.size >> usize::from(half)].into_boxed_slice()),
+         })
+     }
+ }
+@@ -108,11 +140,29 @@
+ impl Drop for RelayBuffer<'_> {
+     fn drop(&mut self) {
+         self.bytes[..self.dirty].fill(0);
++        let mut retire = [None, None];
+         let mut cache = self.pool.cache.lock();
+         cache.in_use -= 1;
+-        if cache.free.len() < RELAY_CACHE_BYTES / self.pool.size {
++        let room = 2 * (RELAY_CACHE_BYTES / self.pool.size - cache.free.len()) - cache.half.len();
++        if self.bytes.len() < self.pool.size {
++            if room == 0 {
++                retire[0] = cache.free.pop();
++                if retire[0].is_none() {
++                    return;
++                }
++            }
++            cache.half.push(std::mem::take(&mut self.bytes));
++        } else if room + cache.half.len() >= 2 {
++            if room < 2 {
++                retire[0] = cache.half.pop();
++                if room == 0 {
++                    retire[1] = cache.half.pop();
++                }
++            }
+             cache.free.push(std::mem::take(&mut self.bytes));
+         }
++        drop(cache);
++        drop(retire);
+     }
+ }
+ 

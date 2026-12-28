@@ -1,0 +1,130 @@
+--- a/src/common/stream/tcp.rs
++++ b/src/common/stream/tcp.rs
+@@ -1,7 +1,7 @@
+ //! Readiness-driven TCP for blocking callers and shared relay workers. Only unsent
+ //! bytes pin a buffer across readiness waits.
+ 
+-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
++#[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
+ mod budget;
+ mod pool;
+ #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+@@ -39,6 +39,8 @@
+ 
+ #[derive(Default)]
+ struct Direction {
++    #[cfg(windows)]
++    _window: Option<budget::Permit>,
+     pending: Option<Pending>,
+     prefix: super::PrefixObserver,
+     eof: bool,
+--- a/src/common/stream/tcp/pool.rs
++++ b/src/common/stream/tcp/pool.rs
+@@ -78,13 +78,31 @@
+ 
+     fn advance(&mut self, ready: [Events; 2], pump: &mut Pump) -> io::Result<bool> {
+         match &mut self.io {
+-            TunnelIo::Plain(sockets) => self.duplex.advance(
+-                &mut sockets.each_ref(),
+-                ready,
+-                &self.token,
+-                &self.accounting,
+-                pump,
+-            ),
++            TunnelIo::Plain(sockets) => {
++                #[cfg(windows)]
++                let before = self.duplex.directions.each_ref().map(|d| d.transferred);
++                let running = self.duplex.advance(
++                    &mut sockets.each_ref(),
++                    ready,
++                    &self.token,
++                    &self.accounting,
++                    pump,
++                )?;
++                #[cfg(windows)]
++                if running {
++                    for ((direction, socket), previous) in
++                        self.duplex.directions.iter_mut().zip(sockets).zip(before)
++                    {
++                        if previous < WINDOW_THRESHOLD
++                            && direction.transferred >= WINDOW_THRESHOLD
++                            && !direction.eof
++                        {
++                            direction._window = loopback_window(socket, &WINDOW_BUDGET);
++                        }
++                    }
++                }
++                Ok(running)
++            }
+             TunnelIo::Framed(streams) => {
+                 self.duplex
+                     .advance(streams, ready, &self.token, &self.accounting, pump)
+@@ -100,6 +118,32 @@
+             }
+         });
+     }
++}
++
++// Keep Windows receive autotuning on network paths. Only owned loopback
++// sockets with sustained traffic can reserve a larger kernel receive queue.
++#[cfg(windows)]
++const WINDOW_THRESHOLD: u64 = 256 * 1024;
++#[cfg(windows)]
++const WINDOW_SIZE: usize = 512 * 1024;
++#[cfg(windows)]
++static WINDOW_BUDGET: super::budget::Budget = super::budget::Budget::new(16);
++
++#[cfg(windows)]
++fn loopback_window(
++    socket: &TcpStream,
++    budget: &'static super::budget::Budget,
++) -> Option<super::budget::Permit> {
++    let permit = budget.acquire()?;
++    if !socket.peer_addr().ok()?.ip().to_canonical().is_loopback() {
++        return None;
++    }
++    let socket = socket2::SockRef::from(socket);
++    if socket.recv_buffer_size().ok()? >= WINDOW_SIZE {
++        return None;
++    }
++    socket.set_recv_buffer_size(WINDOW_SIZE).ok()?;
++    Some(permit)
+ }
+ 
+ struct Mailbox {
+@@ -430,3 +474,35 @@
+         }
+     }
+ }
++
++#[cfg(all(test, windows))]
++mod tests {
++    use super::*;
++    use crate::common::stream::tcp::budget::Budget;
++    use socket2::SockRef;
++    use std::net::TcpListener;
++
++    #[test]
++    fn loopback_window_respects_budget_and_existing_larger_buffers() {
++        static BUDGET: Budget = Budget::new(1);
++        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
++        let first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++        let (second, _) = listener.accept().unwrap();
++        let a = SockRef::from(&first);
++        let b = SockRef::from(&second);
++        a.set_recv_buffer_size(64 * 1024).unwrap();
++        b.set_recv_buffer_size(64 * 1024).unwrap();
++        let original = b.recv_buffer_size().unwrap();
++        let permit = loopback_window(&first, &BUDGET).unwrap();
++        assert!(a.recv_buffer_size().unwrap() >= WINDOW_SIZE);
++        assert!(loopback_window(&second, &BUDGET).is_none());
++        assert_eq!(b.recv_buffer_size().unwrap(), original);
++        drop(first);
++        drop(permit);
++        b.set_recv_buffer_size(2 * WINDOW_SIZE).unwrap();
++        let large = b.recv_buffer_size().unwrap();
++        assert!(loopback_window(&second, &BUDGET).is_none());
++        assert_eq!(b.recv_buffer_size().unwrap(), large);
++        assert!(BUDGET.acquire().is_some());
++    }
++}
