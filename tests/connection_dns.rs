@@ -540,6 +540,30 @@ fn role_failure_never_retries_through_the_general_upstream() {
 }
 
 #[test]
+fn an_explicit_dns_proxy_group_cannot_turn_a_query_into_a_direct_dial() {
+    use corduit::engine::Config;
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let endpoint = upstream.local_addr().unwrap();
+    for strategy in ["select", "fallback"] {
+        let profile = format!(
+            "mixed-port: 7890\nproxy-groups: [{{name: exit, type: {strategy}, proxies: [DIRECT]}}]\n\
+             dns: {{nameserver: ['tcp://{endpoint}#exit'], proxy-server-nameserver: ['127.0.0.1:9'], query-budget-ms: 300}}\n\
+             rules: ['MATCH,DIRECT']"
+        );
+        let engine = corduit::Corduit::new(Config::import_yaml(&profile).unwrap().config).unwrap();
+        assert!(
+            engine
+                .dial_context()
+                .resolve_host_all("private.test", TIMEOUT)
+                .is_err()
+        );
+        assert_eq!(upstream.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+}
+
+#[test]
 fn direct_udp_and_proxy_policy_misses_use_their_own_upstreams() {
     use corduit::common::socket::DnsRole;
     use corduit::engine::outbound::TargetAddr;

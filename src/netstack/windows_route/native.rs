@@ -22,6 +22,16 @@ pub(in crate::netstack) fn luid(index: u32) -> Result<u64, String> {
     }
 }
 
+pub(super) fn index(interface: u64) -> Result<u32, String> {
+    let luid = NET_LUID_LH { Value: interface };
+    let mut index = 0;
+    // SAFETY: the initialized LUID and writable index live throughout the call.
+    unsafe { ip::ConvertInterfaceLuidToIndex(&luid, &mut index) }
+        .ok()
+        .map_err(|e| format!("Cannot get Windows adapter index: {e}"))?;
+    Ok(index)
+}
+
 pub(in crate::netstack) fn alias(index: u32) -> Result<String, String> {
     let id = NET_LUID_LH {
         Value: luid(index)?,
@@ -58,6 +68,16 @@ pub(super) fn multicast_uses_adapter(
             error.0
         )),
     }
+}
+
+pub(super) fn best_ipv4_interface(destination: Ipv4Addr) -> Result<u32, String> {
+    let mut index = 0;
+    let address = u32::from_ne_bytes(destination.octets());
+    // SAFETY: GetBestInterface takes an IPv4 address in network byte order and a writable index.
+    WIN32_ERROR(unsafe { ip::GetBestInterface(address, &mut index) })
+        .ok()
+        .map_err(|e| format!("Cannot find Windows route to {destination}: {e}"))?;
+    Ok(index)
 }
 
 fn address(ip: IpAddr) -> SOCKADDR_INET {

@@ -26,14 +26,8 @@ pub(super) fn interface_luid(name: &str) -> Result<Ndis::NET_LUID_LH, String> {
 
 pub(crate) fn interface_index(name: &str) -> Result<u32, String> {
     let luid = interface_luid(name)?;
-    let mut index = 0;
-    // SAFETY: both input and output values live throughout the call.
-    unsafe {
-        ip::ConvertInterfaceLuidToIndex(&luid, &mut index)
-            .ok()
-            .map_err(|e| format!("Cannot get adapter index for {name}: {e}"))?;
-    }
-    Ok(index)
+    // SAFETY: the alias lookup initializes the entire LUID.
+    super::native::index(unsafe { luid.Value })
 }
 
 struct Adapter {

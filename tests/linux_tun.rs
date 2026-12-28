@@ -24,6 +24,9 @@ use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+#[path = "linux_tun/dns.rs"]
+mod dns;
 #[path = "linux_tun/ebpf.rs"]
 mod ebpf;
 #[cfg(target_os = "linux")]

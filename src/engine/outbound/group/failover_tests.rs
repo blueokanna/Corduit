@@ -53,7 +53,7 @@ fn replacement_cycles_stop_tcp_probes_and_endpoint_queries() {
         assert_eq!(pool.server_addr(), None);
         assert!(!pool.supports_http_probe());
         assert!(
-            pool.dial_selected_tcp(&CancellationToken::new(), &target())
+            pool.dial_selected_tcp(&CancellationToken::new(), &target(), false)
                 .is_err()
         );
         let (_client, inbound) = pair();
@@ -196,7 +196,7 @@ fn engine_tunnel_dial_follows_nested_group_selections_without_bypass() {
             .insert("pool".into(), selected.into());
         assert!(
             parent
-                .dial_selected_tcp(&CancellationToken::new(), &target())
+                .dial_selected_tcp(&CancellationToken::new(), &target(), false)
                 .is_err()
         );
     }

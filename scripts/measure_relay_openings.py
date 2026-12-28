@@ -4,7 +4,6 @@
 import argparse
 from contextlib import ExitStack
 from datetime import datetime
-import errno
 from hashlib import sha256
 import json
 import os
@@ -16,8 +15,8 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
-from measure_relay_io import (CONNECTIONS, HOST, TRIAL_PROCESSES, Windows, launch, listener,
-                              observe, receive, require, unique)
+from measure_relay_io import (CONNECTIONS, CONNECT_PENDING, HOST, TRIAL_PROCESSES, Windows,
+                              connect_loopback, launch, listener, observe, receive, require, unique)
 
 
 ORDER = ('tcp', 'guarded', 'framing')
@@ -25,7 +24,7 @@ STAGES = ['connect', 'greeting', 'request', 'send', 'accept', 'receive', 'reply'
 SPLIT = ['resolve', 'socket', *STAGES]
 NONBLOCKING = ['resolve', 'socket', 'connect_ex', 'writable', 'status', *STAGES[1:]]
 COMPLETION_SPLIT = [*NONBLOCKING[:4], 'so_error', 'getpeername', 'settimeout', *STAGES[1:]]
-IN_PROGRESS = {errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, 'WSAEWOULDBLOCK', 10035)}
+WINSOCK_SELECT = ['winsock_connect', *STAGES[1:]]
 
 
 def order():
@@ -37,7 +36,7 @@ def order():
 def finish_connect(client, address, times, split_status=False):
     result = client.connect_ex(address)
     times.append(perf_counter_ns())
-    if result in IN_PROGRESS:
+    if result in CONNECT_PENDING:
         _, writable, failed = select.select([], [client], [client], 10)
         if not writable and not failed:
             raise TimeoutError('loopback connect timed out')
@@ -60,7 +59,9 @@ def opening(stack, proxy, target, marker, columns):
     request = b'\x05\x01\0\x01\x7f\0\0\x01' + port.to_bytes(2, 'big')
     endpoint = (HOST, proxy or port)
     times = [perf_counter_ns()]
-    if columns != STAGES:
+    if columns == WINSOCK_SELECT:
+        client = stack.enter_context(connect_loopback(endpoint[1]))
+    elif columns != STAGES:
         nonblocking = columns in (NONBLOCKING, COMPLETION_SPLIT)
         # The same path as create_connection for a single numeric IPv4 destination.
         [(family, kind, proto, _, address)] = socket.getaddrinfo(*endpoint, 0, socket.SOCK_STREAM)
@@ -134,7 +135,7 @@ def parse(lines):
     require(len(lines) == 1 + 2 * len(ORDER), 'incomplete opening trials')
     header, *rows = (json.loads(line, object_pairs_hook=unique) for line in lines)
     require(isinstance(header, dict) and set(header) == {'programs', 'proxy_mask', 'driver_mask', 'columns'}
-            and header['columns'] in (STAGES, SPLIT, NONBLOCKING, COMPLETION_SPLIT)
+            and header['columns'] in (STAGES, SPLIT, NONBLOCKING, COMPLETION_SPLIT, WINSOCK_SELECT)
             and (header['proxy_mask'], header['driver_mask']) == (255, 65280)
             and isinstance(header['programs'], dict) and set(header['programs']) == set(ORDER[1:])
             and all(isinstance(v, str) and re.fullmatch('[a-f0-9]{64}', v) for v in header['programs'].values())
@@ -169,6 +170,8 @@ def main():
                       help='separate connect_ex, select and completion checks')
     mode.add_argument('--split-completion', action='store_const', dest='columns', const=COMPLETION_SPLIT,
                       help='also time SO_ERROR, getpeername and timeout setup individually')
+    mode.add_argument('--winsock-select', action='store_const', dest='columns', const=WINSOCK_SELECT,
+                      help='open with the Windows relay driver and query SO_ERROR on failure')
     for name in ORDER[1:]:
         parser.add_argument('--' + name, type=Path)
     args = parser.parse_args()

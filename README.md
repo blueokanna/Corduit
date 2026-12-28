@@ -106,7 +106,9 @@ tun:
 rules: ["MATCH,DIRECT"]
 ```
 
-`native` returns real addresses. `hijack` follows `dns.enhanced-mode`. `auto` handles UDP port 53 A and AAAA queries by default. `disabled` routes DNS like other traffic. Explicit interception selectors replace the defaults. See [platform requirements](wiki/Home.en.md#packet-capture).
+`native` returns real addresses. `hijack` follows `dns.enhanced-mode`. With Fake-IP, `auto` captures TCP and UDP port 53. Queries that need real records use the configured resolver, with client ECS removed. `disabled` routes DNS like other traffic. Explicit interception selectors replace the defaults. [Platform requirements](wiki/Home.en.md#packet-capture)
+
+Desktop hosts can use TUN capture with the system proxy switched off. Keep a loopback SOCKS5 or mixed listener for SolidTCP. [TUN and proxied DoH configuration](wiki/Configuration.md#仅使用-tun)
 
 Use `nameserver-policy` for client queries and `proxy-server-nameserver-policy` for node hostnames. Both accept domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. A comma-separated key shares one upstream group across selectors. Use `direct-nameserver` for direct dials. [Split DNS configuration](wiki/Configuration.md#节点和直连分流)
 

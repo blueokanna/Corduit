@@ -57,6 +57,15 @@ NaiveProxy 仍会校验证书链和服务器名称。启用固定后，缺少证
 
 Snell v4、v5 的 TCP 客户端可以先发送业务数据。服务端可能将隧道状态与首段下行数据合并发送。Corduit 在首次读取时校验状态，丢弃诊断文本，收到拒绝后终止该流，不重放业务数据。v4、v5 的 UDP 会等待服务端确认后才发送首个数据报。
 
+## Tsubasa 与 Nowhere
+
+Corduit 通过官方客户端的回环 SOCKS5 监听接入这两种隧道。出站设置 `type: socks5`、`server: 127.0.0.1`、客户端的监听 `port` 和 `udp: true`。先启动官方客户端，再选用该出站。认证、协议协商和重连由官方客户端负责。
+
+- Tsubasa 313.05 使用 yamabiko 的 `mode = "proxy"`，将 `socks-listen` 绑定在回环地址。服务端 `tsubasa-tun` 启用 `-streams` 后可使用 TCP 流模式。[yamabiko 配置](https://github.com/AFK-in-RL/yamabiko/tree/v313.05) · [Tsubasa 313.05](https://github.com/AFK-in-RL/tsubasa/tree/v313.05)
+- Nowhere 3.7.1 使用 Vector，把 `in` 绑定在回环地址。TLS 或 QUIC 与 Portal 配置对应，同时使用系统信任根或核验过的证书指纹。[Nowhere 配置](https://github.com/NodePassProject/Nowhere/blob/v3.7.1/docs/configuration.md)
+
+Corduit 开启 TUN 时，可将官方客户端的远端传输地址以 IPv4 `/32` 或 IPv6 `/128` 加入 `tun.route-exclude-address`，经物理出口连接。Linux 互通测试使用 `morph=0` 的 Nowhere。[互通验收](Verification.zh-CN.md#tsubasa-与-nowhere-互通)
+
 ## VMess 与 VLESS 数据报编码
 
 出站的 `packet-encoding` 可设为 `plain`、`packetaddr` 或 `xudp`。普通节点默认使用 `plain`，Vision 只允许 `xudp`。三种模式都按回包接收端和目标复用流。阻塞调用独立建流，只返回第一份应答。

@@ -214,7 +214,7 @@ struct Selector {
 }
 
 /// A validated TUN interception policy. Use `ClientDnsSettings::with_interception`
-/// to select a mode and destinations. The default captures UDP port 53 only.
+/// to select a mode and destinations. Automatic Fake-IP capture includes TCP and UDP port 53.
 #[derive(Clone, Debug, Default)]
 pub struct DnsInterception {
     mode: Mode,
@@ -285,6 +285,13 @@ impl DnsInterception {
 
     pub(crate) fn automatic(&self) -> bool {
         self.mode == Mode::Auto && self.selectors.is_empty()
+    }
+
+    pub(crate) fn for_fake_ip(mut self) -> Self {
+        if self.automatic() {
+            self.mode = Mode::Hijack;
+        }
+        self
     }
 
     pub(crate) fn native(&self) -> bool {

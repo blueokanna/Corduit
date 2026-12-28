@@ -128,6 +128,42 @@ Corduit 的八路下载与 Concord、mihomo 各胜四轮。相比 Concord，吞�
 
 复测时在 `fed9520` 和当前源码上分别执行 `cargo bench --locked --bench relay --no-run`。将当前程序、基线程序和对端发行包目录传给对照脚本，分别使用 `-Driver`、`-TcpBaseline` 或 `-UdpBaseline`、`-Assets`。两项都使用 `-ConcordVersion 0.1.1+3 -ProcessorMask 255 -DriverProcessorMask 65280`。TCP 使用 `-Rounds 5 -MihomoVersion 1.19.36 -SingBoxVersion 1.14.11`，并通过 `-StartProcessLog`、`-ProcessLog` 和 `-ShutdownLog` 记录进程与停机。UDP 使用 `-Socks5Udp -Rounds 6`。[对照脚本](../scripts/compare-relay.ps1) · [结果校验](../scripts/summarize_relay.py)
 
+### Fake-IP 更新后的 TCP
+
+哈希索引构建与 `e955f22`、Concord 0.1.1+3、mihomo 1.19.36、sing-box 1.14.11 在同一台 Windows 主机上完成五轮回环校验，共传输 31.25 GiB。沿用前述处理器掩码，两个 Corduit 程序均以 Rust 1.100.1 的默认特性构建。以下为各轮中位数。[TCP 原始记录](../benches/relay/windows-x64-2026-12-28-tun-dns-tcp.txt) · [启动采样](../benches/relay/windows-x64-2026-12-28-tun-dns-tcp-starts.txt) · [结束采样](../benches/relay/windows-x64-2026-12-28-tun-dns-tcp-processes.txt) · [正常停机](../benches/relay/windows-x64-2026-12-28-tun-dns-tcp-shutdown.txt)
+
+| SOCKS5 DIRECT 指标 | Corduit | `e955f22` | Concord | mihomo | sing-box |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 上传（MiB/s） | 1,510.80 | 2,235.30 | 1,140.70 | 1,336.20 | 215.80 |
+| 单路下载（MiB/s） | 1,824.40 | 1,726.10 | 636.70 | 746.30 | 212.60 |
+| 全双工（MiB/s） | 1,363.20 | 1,424.60 | 1,581.20 | 1,815.80 | 291.00 |
+| 八路下载（MiB/s） | 7,556.90 | 8,533.80 | 6,056.70 | 5,018.70 | 2,356.80 |
+| 已建连接 RTT P99（µs） | 155.40 | 152.00 | 142.50 | 172.90 | 163.10 |
+| 代理 CPU（ms/GiB） | 650.40 | 600.00 | 800.00 | 962.40 | 549.60 |
+
+25 次测量的边界均观察到另一虚拟机，其中 11 次观察到编译进程。仅看边界未发现编译的前两轮，Corduit、Concord、mihomo 的八路中位数分别为 5,626.65、6,090.20、5,406.30 MiB/s。Corduit 的单路下载两轮均快于两者，全双工的中位数低于两者。复测时沿用 TCP 命令，以 `e955f22` 的程序作为 `-TcpBaseline`，可用 `-BuildWaitSeconds` 在每次启动前等待编译进程退出。
+
+五轮复测使用相同程序、处理器掩码和轮换顺序。25 次测量的启动与结束采样均观察到一台虚拟机，均未发现编译进程。八路下载五轮均快于 Concord 和 mihomo，配对差值中位数分别为 +1,574.40 和 +1,908.70 MiB/s。单路下载对两者各赢四轮，全双工对 Concord 赢四轮，五轮均慢于 mihomo。[TCP 复测原始记录](../benches/relay/windows-x64-2026-12-28-tun-dns-tcp-repeat.txt) · [启动采样](../benches/relay/windows-x64-2026-12-28-tun-dns-tcp-repeat-starts.txt) · [结束采样](../benches/relay/windows-x64-2026-12-28-tun-dns-tcp-repeat-processes.txt) · [正常停机](../benches/relay/windows-x64-2026-12-28-tun-dns-tcp-repeat-shutdown.txt)
+
+| TCP 复测中位数 | Corduit | `e955f22` | Concord | mihomo | sing-box |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 上传（MiB/s） | 1,302.10 | 974.50 | 1,382.40 | 1,433.50 | 144.20 |
+| 单路下载（MiB/s） | 2,044.20 | 1,806.40 | 1,062.30 | 1,125.40 | 139.50 |
+| 全双工（MiB/s） | 1,772.40 | 1,673.50 | 1,324.00 | 1,849.90 | 253.00 |
+| 八路下载（MiB/s） | 7,564.30 | 5,540.80 | 5,643.20 | 5,655.60 | 1,855.90 |
+| 已建连接 RTT P99（µs） | 122.50 | 131.70 | 89.40 | 129.70 | 133.20 |
+| 代理 CPU（ms/GiB） | 562.40 | 612.00 | 874.40 | 924.80 | 788.00 |
+
+### Fake-IP 更新后的 UDP
+
+同一驱动与 `e955f22`、Concord 0.1.1+3 各跑六轮，每轮校验 4,096 次请求和 8,192 份回包。18 次测量的边界均未发现编译进程，另一虚拟机持续运行。Corduit 六轮请求速率均高于 Concord，五轮高于 `e955f22`。复测使用 `-Socks5Udp -UdpBaseline $baseline -Rounds 6`，并通过 `-StartProcessLog`、`-ProcessLog` 保留每轮的两次采样。[UDP 原始记录](../benches/relay/windows-x64-2026-12-28-tun-dns-udp.txt) · [启动采样](../benches/relay/windows-x64-2026-12-28-tun-dns-udp-starts.txt) · [结束采样](../benches/relay/windows-x64-2026-12-28-tun-dns-udp-processes.txt)
+
+| SOCKS5 UDP 中位数 | Corduit | `e955f22` | Concord |
+| --- | ---: | ---: | ---: |
+| 请求数/秒 | 42,006.65 | 39,950.45 | 37,669.95 |
+| 批次 P99（µs） | 336.50 | 387.10 | 396.85 |
+| 代理 CPU 时间（ms） | 117.50 | 117.00 | 227.00 |
+
 ## 内联域名路由
 
 2026-12-25 在 Windows 11 x64 10.0.26300、Intel Core i7-11850H 上，用 Rust 1.100.1 和 Cargo 默认特性分别编译 `d720763` 与本轮审计后的代码。两份构建均运行 `cargo bench --locked --bench rule_provider -- --inline-domains` 对应的驱动，每组 8 个独立进程，按 `ABBAABBA` 顺序重复两次。合成规则交替使用精确域名与域名后缀，每次都验证第一条命中规则和 `DIRECT` 出站。[基准源码](../benches/rule_provider.rs)
@@ -936,6 +972,19 @@ $records = foreach ($round in 1..6) {
 }
 $records
 ```
+
+### Fake-IP 域名索引
+
+2026-12-28 在 Windows 11 x64、Core i7-11850H 上，以 Rust 1.100.1 和默认特性对照 `BTreeMap` 与 `HashMap`。八组配对交替先后顺序，进程掩码为 `255`。两版各校验 524,288 次查询。每次启动前和退出后均未观察到编译进程，主机同时运行另一个虚拟机。[逐轮记录和程序摘要](../benches/relay/windows-x64-2026-12-28-tun-dns-index.txt)
+
+| 八轮中位数 | `BTreeMap` | `HashMap` |
+| --- | ---: | ---: |
+| 查询数/秒 | 1,080,873 | 1,227,949 |
+| 进程 CPU 时间（ms） | 312 | 171 |
+| 负载结束私有提交量（MiB） | 5.93 | 5.74 |
+| 清空地址池后私有提交量（MiB） | 5.07 | 5.45 |
+
+哈希索引八轮均提高吞吐，配对提高幅度的中位数为 13.73%。复测时在独立源码副本中将 `Leases.names` 恢复为 `BTreeMap<Arc<str>, Ipv4Addr>`，用 `BTreeMap::new()` 初始化，用 `self.names.clear()` 清空。两份源码均执行 `cargo +1.100.1 bench --locked --bench relay --no-run`，交替运行生成程序的 `--tun-dns`。[域名索引源码](../src/netstack/solidtcp/dns.rs)
 
 ### 初始构建
 
@@ -1919,6 +1968,22 @@ Shadowsocks 2017 在第 2 轮启动 mihomo 时失败。mihomo 报告 UDP 回环�
 | `2208A8EB` | 922.25 | 1,477.40 | 61.90 | 17.50 | 1/256 |
 
 裸 TCP 的 45 个慢样本都发生在可写之后的完成检查。`A693DAE2` 有 3 次完成检查和 8 次目标端首字节接收超过 10 ms。其中一次总耗时 204.363 ms，SOCKS5 问候与目标端接收分别占 129.295 和 73.278 ms。`2208A8EB` 唯一超过 10 ms 的样本包含 8.521 ms 的问候，两轮没有单个阶段超过 10 ms。每个阶段的时间都包含调用线程的调度，当前记录只能定位到调用区间。
+
+#### Windows 建连完成检查复测
+
+用 Python 3.15.2 在同一台 Windows 主机上复测裸 TCP、`fed9520` 和 `e955f22`。两种客户端各跑两轮，第二轮反转三条路径的先后顺序，每条路径每轮校验 128 次首字节双向回显。24 次边界采样均未发现编译进程或虚拟机。`--split-completion` 组有 479 个超过 10 ms 的样本，每个样本都在套接字可写后的 Python `getsockopt(SO_ERROR)` 调用中耗时超过 10 ms。[分段记录](../benches/relay/windows-x64-2026-12-28-connect-completion.jsonl)
+
+Windows 测量驱动改用有期限的 `connect_ex` 和 `select`。Winsock 用可写集合报告建连成功，用异常集合报告失败。失败时读取 `SO_ERROR`，成功后设置读写超时并校验后续回显。下表为两轮端到端 P99 的中位数，单位 ms。修订后的 768 次测量均低于 10 ms。[修订后原始记录](../benches/relay/windows-x64-2026-12-28-connect-winsock-select.jsonl) · [Winsock `select`](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-select)
+
+| 路径 | `--split-completion` | `--winsock-select` |
+|---|---:|---:|
+| 裸 TCP | 16.491 | 0.537 |
+| `fed9520` | 17.695 | 1.036 |
+| `e955f22` | 24.282 | 1.291 |
+
+`measure_relay_io.py` 的新记录包含 `client_connect=winsock-select`，用来区分两个客户端口径。两轮完整复测通过 DIRECT 和两种 Shadowsocks 的双向校验。另用 Rust 驱动跑四轮原生规则，Corduit 和 Concord 的建连回显 P99 中位数分别为 0.642 和 0.607 ms。Rust 对照已避开 Python 的完成检查，使用 `--trace-stages` 可查看同一条连接的 TCP、SOCKS5 问候、CONNECT 应答和回显耗时。[完整分阶段记录](../benches/relay/windows-x64-2026-12-28-connect-relay-io.jsonl) · [Rust 分段记录](../benches/relay/windows-x64-2026-12-28-connect-rust-stages.txt)
+
+复测时运行 `python scripts/measure_relay_openings.py <新日志> --winsock-select --guarded <基线程序> --framing <当前程序>`。另用新日志运行 `--split-completion` 可诊断完成检查。两种模式均将代理和驱动分别绑定到掩码 `255` 和 `65280`。[测量脚本](../scripts/measure_relay_openings.py)
 
 #### 双向缓冲复用和换向间隔
 

@@ -44,6 +44,14 @@ jobs:
             --start-process-log "${relay_trials}-tcp-starts.txt" --process-log "${relay_trials}-tcp-processes.txt" \
             --shutdown-log "${relay_trials}-tcp-shutdown.txt"
           python3 scripts/summarize_relay.py "${relay_trials}-udp.txt" --udp-baseline --rounds 6
+          relay_trials=benches/relay/windows-x64-2026-12-28-tun-dns
+          for tcp_trials in "${relay_trials}-tcp" "${relay_trials}-tcp-repeat"; do
+            python3 scripts/summarize_relay.py "${tcp_trials}.txt" --tcp-baseline --rounds 5 \
+              --start-process-log "${tcp_trials}-starts.txt" --process-log "${tcp_trials}-processes.txt" \
+              --shutdown-log "${tcp_trials}-shutdown.txt"
+          done
+          python3 scripts/summarize_relay.py "${relay_trials}-udp.txt" --udp-baseline --rounds 6 \
+            --start-process-log "${relay_trials}-udp-starts.txt" --process-log "${relay_trials}-udp-processes.txt"
 
       - name: Report Rust file sizes against the first parent
         run: python3 scripts/source_sizes.py --base HEAD^ >> "$GITHUB_STEP_SUMMARY"
@@ -290,6 +298,15 @@ jobs:
             "$binary" --ignored --exact "$test_name" --list | grep -Fx "$test_name: test"
             sudo -n timeout 60s unshare --net -- "$binary" --ignored --exact "$test_name" --nocapture
           done
+          test_name=dns::fake_ip_doh_uses_only_the_selected_proxy
+          "$binary" --ignored --exact "$test_name" --list | grep -Fx "$test_name: test"
+          cert="$RUNNER_TEMP/corduit-doh-test-ca.pem"
+          openssl x509 -inform DER -in src/protocol/tls13/testdata/ec_cert.der -out "$cert"
+          sudo -n timeout 60s unshare --net --mount --propagation private -- sh -ec '
+            mount --bind "$1" /etc/ssl/certs/ca-certificates.crt
+            shift
+            exec "$@"
+          ' sh "$cert" "$binary" --ignored --exact "$test_name" --nocapture
           library=$(cargo test --locked --all-features --lib --no-run --message-format=json |
             jq -ser 'map(select(.reason == "compiler-artifact" and .target.name == "corduit" and .executable != null)) | select(length == 1) | .[0].executable')
           test_name=engine::inbound::transparent::udp::tests::replies_use_the_original_source_and_release_the_socket
@@ -310,6 +327,18 @@ jobs:
           sudo -n install -d -m 0755 /run/sshd
           sudo -n env CORDUIT_TEST_SSH_PAM=yes unshare --net -- \
             sh scripts/check_native_peers.sh "$TEST_LIBRARY" "$(id -un)"
+
+      - name: Verify Tsubasa and Nowhere through their official SOCKS5 clients
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          assets="$RUNNER_TEMP/corduit-tunnel-peers"
+          python3 scripts/check_tunnel_peers.py --prepare --assets "$assets"
+          sudo -n unshare --net -- sh -ec '
+            ip link set lo up
+            ip addr add 192.0.2.91/32 dev lo
+            exec python3 scripts/check_tunnel_peers.py --assets "$1" --library "$2"
+          ' sh "$assets" "$PWD/target/debug/libcorduit.so"
 
       - name: Verify Windows WFP sessions and dual-stack traffic on a disposable Wintun
         if: runner.os == 'Windows'

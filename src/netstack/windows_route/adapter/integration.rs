@@ -102,8 +102,13 @@ fn wintun_egress_and_restoration() {
         let IpAddr::V4(group) = route.prefix.addr() else {
             unreachable!()
         };
+        // Exercise a cached Winsock path as well as the current routing table.
+        let _ = native::multicast_uses_adapter(group, id);
         routes.preserve_localsend(id, Some(route)).unwrap();
-        assert!(!native::multicast_uses_adapter(group, id).unwrap());
+        assert!(
+            !native::multicast_uses_adapter(group, id).unwrap(),
+            "LocalSend still selects Wintun after restoring the multicast egress"
+        );
     }
     OwnedAddress::install(id, V6.into(), 126, &mut routes.ipv6_address).unwrap();
     routes.add_route("192.0.2.117", "255.255.255.255").unwrap();

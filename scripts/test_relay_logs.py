@@ -561,7 +561,9 @@ class RelayLogs(unittest.TestCase):
         lines = ['round=1 name=corduit resets=32', 'round=1 name=concord resets=32',
                  'round=1 name=baseline resets=32']
         samples = ['round=1 name=corduit elapsed_ns=1000000 exit=0', 'round=1 name=baseline elapsed_ns=2000000 exit=0']
-        self.assertEqual(check_shutdown_samples(lines, samples), {'corduit': [1_000_000], 'baseline': [2_000_000]})
+        for prefix in ('', 'protocol=udp '):
+            self.assertEqual(check_shutdown_samples([prefix + line for line in lines], samples),
+                             {'corduit': [1_000_000], 'baseline': [2_000_000]})
         for invalid in [[], samples[:-1], samples[::-1], samples * 2]:
             with self.assertRaises(ValueError):
                 check_shutdown_samples(lines, invalid)
@@ -574,7 +576,9 @@ class RelayLogs(unittest.TestCase):
         lines = ['round=1 name=corduit resets=32', 'round=1 name=concord resets=32']
         first = '2026-12-27T22:35:22.1009494+08:00,1,corduit,0,'
         second = '2026-12-27T22:35:31.1078531+08:00,1,concord,3,cargo rustc rustc'
-        self.assertEqual(check_process_samples(lines, [first, second]), [(1, 'concord', 'cargo rustc rustc')])
+        for prefix in ('', 'protocol=udp '):
+            self.assertEqual(check_process_samples([prefix + line for line in lines], [first, second]),
+                             [(1, 'concord', 'cargo rustc rustc')])
         for old, new in (('31.107', '21.107'), ('+08:00', ''), (',3,', ',2,'), ('concord', 'corduit'),
                          ('rustc', 'rustcrustc')):
             with self.subTest(field=old), self.assertRaises(ValueError):

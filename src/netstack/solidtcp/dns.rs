@@ -19,12 +19,13 @@ pub use crate::tun_config::{
 };
 use crate::tun_config::{FakeIpFilterMode, REJECT_ADDRESS};
 use alloc::borrow::Cow;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeSet, VecDeque};
 use parking_lot::{Mutex, RwLock};
 use recurse_x::hosts::HostsTable;
 use recurse_x::pattern::DomainPattern;
 use recurse_x::wire::WireBytes;
 use recurse_x::{Rcode, RrClass};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -71,7 +72,7 @@ struct Lease {
 }
 
 struct Leases {
-    names: BTreeMap<Arc<str>, Ipv4Addr>,
+    names: HashMap<Arc<str>, Ipv4Addr>,
     addresses: LruCache<Ipv4Addr, Lease>,
     next: u32,
     unused: u32,
@@ -89,7 +90,7 @@ impl Leases {
             .is_some_and(|n| (FIRST_FAKE_IP_OFFSET..config.pool_size).contains(&n));
         let unused = config.pool_size.saturating_sub(FIRST_FAKE_IP_OFFSET) - u32::from(reserved);
         Self {
-            names: BTreeMap::new(),
+            names: HashMap::new(),
             addresses: LruCache::new(
                 NonZeroUsize::new(unused as usize).unwrap_or(NonZeroUsize::MIN),
             ),
@@ -117,7 +118,7 @@ impl Leases {
     }
 
     fn clear(&mut self, now: Instant) {
-        self.names.clear();
+        self.names = HashMap::new();
         while let Some((ip, lease)) = self.addresses.pop_lru() {
             if lease.advertised_until > now {
                 self.held.insert((lease.advertised_until, ip));
@@ -463,7 +464,8 @@ impl ClientDnsSettings {
         })
     }
 
-    /// `auto` defaults to UDP/53. `native` and `hijack` default to UDP and TCP/53.
+    /// `auto` defaults to UDP/53 and includes TCP/53 with Fake-IP.
+    /// `native` and `hijack` both default to UDP and TCP/53.
     /// Explicit destinations replace those defaults. A bare destination matches both
     /// transports. `disabled` bypasses the local responder even with selectors.
     pub fn with_interception(
@@ -554,14 +556,19 @@ impl AnswerPolicy {
         }
         filter.sort_unstable();
         filter.dedup();
+        let interception = if settings.mode == ClientDnsMode::FakeIp {
+            settings.interception.for_fake_ip()
+        } else {
+            settings.interception
+        };
         Self {
             pre_match: settings.pre_match,
-            mode: if settings.interception.native() {
+            mode: if interception.native() {
                 ClientDnsMode::Normal
             } else {
                 settings.mode
             },
-            interception: settings.interception,
+            interception,
             filter,
             filter_mode: settings.filter_mode,
             always_real_ip: settings
@@ -653,9 +660,7 @@ pub enum DnsVerdict {
         bytes: Vec<u8>,
         faked_domain: Option<String>,
     },
-    /// The query is not something the pool can answer. Letting it take the
-    /// normal UDP path reaches a real resolver and supports every record type,
-    /// which is strictly better than inventing a wrong answer for it.
+    /// Use ordinary UDP routing for the unconfigured normal-mode responder.
     Forward,
 }
 
@@ -818,29 +823,12 @@ impl DnsHandler {
         }
         let supported = query.qclass == RrClass::IN.to_u16()
             && matches!(query.qtype, DnsQueryType::A | DnsQueryType::AAAA);
-        // Only the legacy UDP responder forwards other record types. Explicitly
-        // intercepted queries must not escape to the original destination.
         let alias = self.policy.aliases.contains(request.name());
-        if !supported
-            && !alias
-            && transport == Transport::Udp
-            && self.policy.interception.automatic()
-        {
-            return Ok(DnsVerdict::Forward);
-        }
         let want_v6 = query.qtype == DnsQueryType::AAAA;
         let bytes = if request.unsupported_edns() {
             request.answer(Rcode::BADVERS, &[], 0)?
         } else if !supported {
-            if query.qclass == RrClass::IN.to_u16()
-                && (self.policy.interception.native() || alias)
-                && let Some(engine) =
-                    resolver().filter(|engine| !alias || engine.has_alias(request.name()))
-            {
-                request.native_record(&engine)?
-            } else {
-                request.answer(Rcode::NOTIMP, &[], 0)?
-            }
+            return self.handle_record(&request, alias, resolver().as_deref());
         } else if query.domain.is_empty() || (want_v6 && !self.policy.ipv6) {
             request.answer(Rcode::NOERROR, &[], 0)?
         } else if let Some(addresses) = self.policy.hosts.lookup(request.name()) {
@@ -854,6 +842,36 @@ impl DnsHandler {
             request.answer(Rcode::NOERROR, &[], 0)?
         } else {
             return self.synthetic_answer(request, resolver().as_deref());
+        };
+        Ok(DnsVerdict::Answer {
+            bytes,
+            faked_domain: None,
+        })
+    }
+
+    fn handle_record(
+        &self,
+        request: &Request,
+        alias: bool,
+        engine: Option<&EngineResolver>,
+    ) -> Result<DnsVerdict> {
+        let internet = request.query.qclass == RrClass::IN.to_u16();
+        let bytes = match engine {
+            Some(engine) if internet && (!alias || engine.has_alias(request.name())) => {
+                request.native_record(engine)?
+            }
+            // Only the unconfigured, normal-mode automatic responder can
+            // leave a datagram to ordinary UDP routing.
+            None if !alias
+                && request.transport == Transport::Udp
+                && self.policy.interception.automatic() =>
+            {
+                return Ok(DnsVerdict::Forward);
+            }
+            _ if internet && (alias || self.policy.mode == ClientDnsMode::FakeIp) => {
+                request.answer(Rcode::SERVFAIL, &[], 0)?
+            }
+            _ => request.answer(Rcode::NOTIMP, &[], 0)?,
         };
         Ok(DnsVerdict::Answer {
             bytes,
@@ -1062,7 +1080,7 @@ fn system_lookup(domain: &str, want_v6: bool) -> std::result::Result<Vec<IpAddr>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use recurse_x::{Message, RData};
+    use recurse_x::{Message, RData, RrType};
 
     /// A query in wire form, which is what the handler is handed.
     fn query_bytes(id: u16, domain: &str, qtype: u16) -> Vec<u8> {
@@ -1758,7 +1776,14 @@ mod tests {
                     panic!("explicitly intercepted DNS must stay local")
                 };
                 let reply = Message::parse(&bytes).unwrap();
-                assert_eq!(reply.rcode(), u16::from(Rcode::NOTIMP.to_u8()));
+                assert_eq!(
+                    reply.flags.rcode,
+                    if native {
+                        Rcode::NOTIMP
+                    } else {
+                        Rcode::SERVFAIL
+                    }
+                );
                 assert_eq!(reply.questions[0].qtype.to_u16(), 65);
             }
             assert_eq!(pool.size(), usize::from(!native));
@@ -1785,15 +1810,19 @@ mod tests {
         }
         let mut chaos = query_bytes(1, "z.test", 1);
         *chaos.last_mut().unwrap() = 3;
-        for packet in [
-            chaos,
-            query_bytes(1, "z.test", 65),
-            query_bytes(1, "z.test", 5),
+        for (packet, expected) in [
+            (chaos, Rcode::NOTIMP),
+            (query_bytes(1, "z.test", 65), Rcode::SERVFAIL),
+            (query_bytes(1, "z.test", 5), Rcode::SERVFAIL),
         ] {
-            assert!(matches!(
-                handler.handle_query(&packet).unwrap(),
-                DnsVerdict::Forward
-            ));
+            let DnsVerdict::Answer {
+                bytes,
+                faked_domain: None,
+            } = handler.handle_query(&packet).unwrap()
+            else {
+                panic!("expected a local DNS response")
+            };
+            assert_eq!(Message::parse(&bytes).unwrap().flags.rcode, expected);
         }
         assert_eq!(pool.size(), 0);
     }
@@ -2079,25 +2108,128 @@ mod tests {
         assert_eq!(offset, bytes.len(), "no trailing bytes");
     }
 
-    /// NXDOMAIN for these used to make clients abandon hosts that resolve
-    /// perfectly well, because `HTTPS` and `SVCB` probes are routine now.
     #[test]
-    fn records_the_pool_cannot_fake_are_forwarded() {
+    fn automatic_fake_ip_captures_both_transports_and_fails_without_an_upstream() {
         let (handler, pool) = handler(fake_ip_mode());
-        for qtype in [28u16, 2, 6, 15, 33, 65] {
-            let verdict = handler
-                .handle_query(&query_bytes(0x0004, "node.example.com", qtype))
-                .expect("query");
-            if qtype == 28 {
-                assert!(matches!(verdict, DnsVerdict::Answer { .. }));
-            } else {
-                assert!(
-                    matches!(verdict, DnsVerdict::Forward),
-                    "qtype {qtype} must be forwarded, not answered"
-                );
+        let destination = "192.0.2.53:53".parse().unwrap();
+        for transport in [Transport::Udp, Transport::Tcp] {
+            assert!(handler.intercepts(transport, destination));
+            for qtype in [2, 15, 16, 64, 65] {
+                let DnsVerdict::Answer {
+                    bytes,
+                    faked_domain: None,
+                } = handler
+                    .handle_query_for(&query_bytes(4, "node.example.com", qtype), transport)
+                    .unwrap()
+                else {
+                    panic!("qtype {qtype} escaped to the original destination");
+                };
+                let response = Message::parse(&bytes).unwrap();
+                assert_eq!(response.flags.rcode, Rcode::SERVFAIL);
+                assert_eq!(response.questions[0].qtype, RrType(qtype));
             }
         }
-        assert_eq!(pool.size(), 0, "forwarding must not allocate");
+        assert_eq!(pool.size(), 0, "non-address queries must not allocate");
+    }
+
+    #[test]
+    fn fake_ip_resolves_other_records_without_exporting_client_subnets() {
+        use crate::dns::engine_resolver::EngineDnsSettings;
+        use recurse_x::edns::{Ecs, Edns, EdnsOption};
+        use recurse_x::{Name, Record};
+        use std::net::UdpSocket;
+
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let engine = EngineResolver::from_settings(EngineDnsSettings {
+            policy: [(
+                "+.example.test".into(),
+                vec![upstream.local_addr().unwrap().to_string()],
+            )]
+            .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let service = Name::from_ascii("service.example.test").unwrap();
+        let records = [
+            (RrType::NS, RData::Ns(service.clone())),
+            (
+                RrType::MX,
+                RData::Mx {
+                    preference: 10,
+                    exchange: service.clone(),
+                },
+            ),
+            (RrType::TXT, RData::Txt(vec![b"fixture".to_vec()])),
+            (
+                RrType::HTTPS,
+                RData::Svcb {
+                    priority: 1,
+                    target: service,
+                    params: vec![],
+                },
+            ),
+        ];
+        let (handler, pool) = handler(fake_ip_mode());
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut buffer = [0; 4096];
+                for _ in 0..2 {
+                    for (kind, data) in &records {
+                        let (n, client) = upstream.recv_from(&mut buffer).unwrap();
+                        let query = Message::parse(&buffer[..n]).unwrap();
+                        let question = query.question().unwrap();
+                        assert_eq!(question.qtype, *kind);
+                        assert!(query.edns.as_ref().and_then(Edns::ecs).is_none());
+                        let mut reply = query.error_response(Rcode::NOERROR);
+                        reply.answers.push(Record {
+                            name: question.qname.clone(),
+                            rr_type: *kind,
+                            class: RrClass::IN,
+                            ttl: 30,
+                            rdata: data.clone(),
+                        });
+                        upstream
+                            .send_to(&reply.to_bytes().unwrap(), client)
+                            .unwrap();
+                    }
+                }
+            });
+            for (transport, name) in [
+                (Transport::Udp, "udp.example.test"),
+                (Transport::Tcp, "tcp.example.test"),
+            ] {
+                for (kind, data) in &records {
+                    let mut query =
+                        Message::query(44, Name::from_ascii(name).unwrap(), *kind, true);
+                    let mut edns = Edns::new(1232);
+                    edns.dnssec_ok = true;
+                    edns.options.push(EdnsOption::Ecs(
+                        Ecs::ipv4([192, 0, 2, 0].into(), 24).unwrap(),
+                    ));
+                    query.edns = Some(edns);
+                    let wire = query.to_bytes().unwrap();
+                    let request = Request::parse_for(&wire, transport).unwrap();
+                    let DnsVerdict::Answer {
+                        bytes,
+                        faked_domain: None,
+                    } = handler
+                        .handle_record(&request, false, Some(&engine))
+                        .unwrap()
+                    else {
+                        panic!("expected an answer through the configured resolver")
+                    };
+                    let reply = Message::parse(&bytes).unwrap();
+                    assert_eq!(reply.id, query.id);
+                    assert_eq!(reply.questions, query.questions);
+                    assert_eq!(reply.answers[0].rdata, *data);
+                }
+            }
+            worker.join().unwrap();
+        });
+        assert_eq!(pool.size(), 0);
     }
 
     #[test]

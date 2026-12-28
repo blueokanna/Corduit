@@ -353,6 +353,21 @@ sudo env CORDUIT_TEST_SSH_PAM=yes unshare --net -- \
     sh scripts/check_native_peers.sh "$binary" "$(id -un)"
 ```
 
+### Tsubasa 与 Nowhere 互通
+
+在具备 `/dev/net/tun`、Python 3.11 或更新版本、OpenSSL 和 `iproute2` 的 Ubuntu 24.04 x64 测试主机上，构建 C ABI 并校验固定版本的发行包。测试覆盖 Tsubasa 和 yamabiko v313.05 的 TCP 流模式，以及 Nowhere v3.7.1 的 TLS 和 QUIC。Corduit 连接官方客户端的 SOCKS5 端口，校验 TCP 双向传输及两处目的端的 UDP 回包。[验收脚本](../scripts/check_tunnel_peers.py)
+
+```bash
+cargo rustc --locked --lib --crate-type cdylib
+assets="$PWD/target/tunnel-peers"
+python3 scripts/check_tunnel_peers.py --prepare --assets "$assets"
+sudo -n unshare --net -- sh -ec '
+    ip link set lo up
+    ip addr add 192.0.2.91/32 dev lo
+    exec python3 scripts/check_tunnel_peers.py --assets "$1" --library "$2"
+' sh "$assets" "$PWD/target/debug/libcorduit.so"
+```
+
 ### 转发路径的复制边界
 
 Linux [明文 TCP](../src/common/stream/tcp.rs) 单向累计转发达到 256 KiB、最近一次完整写入至少 16 KiB，且前缀检查完成后，才尝试使用 [splice](../src/common/stream/tcp/splice.rs)。每个轮询循环最多缓存一条空管道，全进程上限为 32 条。短写时只有未发送的尾部进入有界缓冲区。内核不支持或调用方的信号掩码不允许时，继续使用普通套接字读写。符合条件的数据无需经过用户态，内核内部仍可能复制页面。
@@ -627,7 +642,7 @@ Android 全特性交叉检查覆盖 arm64、armv7、x86_64 和 i686。独立运�
 
 Wintun 通过 IP Helper 配置，需要 Windows 10 内部版本 18362 起提供的接口 DNS API。运行时按接口 LUID、目标前缀和下一跳记录路由。正常停止时只移除自行添加的地址，并逐项核对 MTU、接口跃点数和静态 IPv4 DNS，保留外部修改。清理失败时先重试停止。Windows 不支持对属性完全相同的重建路由进行原子比较和删除，应协调其他路由管理器，进程崩溃后复查适配器。
 
-特权测试覆盖 BFE 会话隔离和临时 Wintun 流量。宿主有可用局域网路由时，后者检查 LocalSend 的组播出口，并使用独立程序核对回环、双栈收发、拦截和清理。请在可丢弃的管理员测试环境执行。[BFE 测试](../src/netstack/wfp/tests.rs) · [Wintun 测试](../src/netstack/windows_route/adapter/integration.rs)
+特权测试覆盖 BFE 会话隔离和临时 Wintun 流量。宿主有可用局域网路由时，Wintun 用例先用 Winsock 建立 LocalSend 的缓存路径，再验证配置路由后的实际组播出口。回环与双栈流量由独立程序验证。用例也核对 DNS、接口设置和自建路由的恢复。两项测试已在提权的 Windows Server 2025（内部版本 26100）来宾机通过。[BFE 测试](../src/netstack/wfp/tests.rs) · [Wintun 测试](../src/netstack/windows_route/adapter/integration.rs)
 
 Windows 当前入口使用系统 WFP 与 Wintun。签名原生 BPF 驱动属于独立部署路径，需要专用构建、签名和设备验收。[eBPF for Windows 原生编译说明](https://github.com/microsoft/ebpf-for-windows/blob/main/docs/NativeCodeGeneration.md)
 

@@ -42,6 +42,11 @@ class RelayIo(unittest.TestCase):
         self.assertEqual([r['engine'] for r in rows[::2]], ['reference'] * 3 + ['candidate'] * 3)
         self.assertEqual(relay.percentile(rows[0]['stages']['resume'], 99), 127)
         self.assertEqual(relay.percentile(rows[0]['stages']['echo'], 99), 1014)
+        new_header = dict(json.loads(lines[0]), client_connect=relay.CLIENT_CONNECT)
+        self.assertEqual(relay.parse([json.dumps(new_header), *lines[1:]], 2)[0], new_header)
+        new_header['client_connect'] = 'unknown'
+        with self.assertRaises(ValueError):
+            relay.parse([json.dumps(new_header), *lines[1:]], 2)
         with patch('builtins.print') as output:
             relay.report(rows)
         output.assert_any_call('direct with compiler or VM observations in 4/4 trials')
@@ -184,7 +189,7 @@ class RelayIo(unittest.TestCase):
 
     def test_socket_setup_breakdown_still_verifies_both_bytes(self):
         for columns, count in ((openings.STAGES, 7), (openings.SPLIT, 9), (openings.NONBLOCKING, 11),
-                               (openings.COMPLETION_SPLIT, 13)):
+                               (openings.COMPLETION_SPLIT, 13), (openings.WINSOCK_SELECT, 7)):
             with ExitStack() as stack:
                 target = stack.enter_context(relay.listener())
                 times = openings.opening(stack, None, target, 31, columns)
@@ -215,6 +220,39 @@ class RelayIo(unittest.TestCase):
             self.assertEqual(times, [1, 2, 3, 4])
             wait.assert_not_called()
             sock.settimeout.assert_called_once_with(10)
+
+    def test_windows_driver_opens_writable_socket_without_reading_socket_error(self):
+        client = Mock()
+        client.connect_ex.return_value = 10035  # WSAEWOULDBLOCK
+        with (
+            patch.object(relay.socket, 'socket', return_value=client),
+            patch.object(relay.os, 'name', 'nt'),
+            patch.object(relay.select, 'select', return_value=([], [client], [])),
+        ):
+            self.assertIs(relay.connect_loopback(12345), client)
+        client.connect_ex.assert_called_once_with((relay.HOST, 12345))
+        client.settimeout.assert_called_once_with(10)
+        client.getsockopt.assert_not_called()
+        client.close.assert_not_called()
+
+    def test_windows_driver_closes_socket_after_failed_or_timed_out_connect(self):
+        client = Mock()
+        client.connect_ex.return_value = 10035
+        client.getsockopt.return_value = errno.ECONNREFUSED
+        with (
+            patch.object(relay.socket, 'socket', return_value=client),
+            patch.object(relay.os, 'name', 'nt'),
+            patch.object(relay.select, 'select', return_value=([], [], [client])) as readiness,
+        ):
+            with self.assertRaises(ConnectionRefusedError):
+                relay.connect_loopback(12345)
+            client.getsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_ERROR)
+            client.close.assert_called_once()
+            readiness.return_value = ([], [], [])
+            with self.assertRaises(TimeoutError):
+                relay.connect_loopback(12345)
+        self.assertEqual(client.close.call_count, 2)
+        client.settimeout.assert_not_called()
 
     def test_read_counter_rejects_mixed_or_incomplete_sources_and_paths(self):
         lines = [f'module_sha256={sha256(reads.module()).hexdigest()}']

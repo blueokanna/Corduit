@@ -33,8 +33,8 @@ $ErrorActionPreference = 'Stop'
 if (($StartProcessLog -and !$ProcessLog) -or ($BuildWaitSeconds -and !$StartProcessLog)) {
     throw 'Use -StartProcessLog with -ProcessLog to record both boundaries when waiting for build tools.'
 }
-if (($ProcessLog -or $ShutdownLog) -and ($Record -or $RouteRules -or $Socks5Udp -or $ConcordOnly -or ($V2RayVersion -and !$AllTcpPeers))) {
-    throw 'Use trial logs with the standard TCP, recovery or Shadowsocks idle comparisons.'
+if (($ProcessLog -or $ShutdownLog) -and ($Record -or $RouteRules -or ($Socks5Udp -and !$UdpBaseline) -or $ConcordOnly -or ($V2RayVersion -and !$AllTcpPeers))) {
+    throw 'Use trial logs with the standard TCP, recovery, Shadowsocks idle or UDP baseline comparisons.'
 }
 if ($ReuseFirstTunnel -and ($Record -or $Socks5Udp -or $RouteRules -or $ShadowsocksIdle)) {
     throw 'Use -ReuseFirstTunnel with a standalone TCP workload.'
@@ -510,7 +510,7 @@ try {
                  'concord corduit baseline','baseline concord corduit','corduit baseline concord'
         $samples = @(for ($round = 1; $round -le $Rounds; $round++) {
             foreach ($name in $order[($round - 1) % $order.Count].Split(' ')) {
-                "protocol=udp $(Invoke-RelayTrial $name $round)"
+                "protocol=udp $(Invoke-MeasuredTrial $name $round)"
             }
         })
         if ($samples.Count -ne 3 * $Rounds) { throw 'Incomplete UDP measurements' }

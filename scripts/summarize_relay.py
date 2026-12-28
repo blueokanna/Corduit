@@ -299,7 +299,7 @@ def check_masks(lines, driver):
 
 def check_process_samples(lines, samples, starts=None):
     """Match ordered boundary observations without excluding any trials."""
-    trials = [line for line in lines if line.startswith('round=')]
+    trials = [trial for line in lines if (trial := line.removeprefix('protocol=udp ')).startswith('round=')]
     if not trials or len(samples) != len(trials) or starts is not None and len(starts) != len(trials):
         raise ValueError('expected one process sample per trial at each recorded boundary')
     busy = []
@@ -327,7 +327,8 @@ def check_process_samples(lines, samples, starts=None):
 
 def check_shutdown_samples(lines, samples):
     """Match successful stdin-driven exits to the measured Corduit processes."""
-    trials = [m.groups() for line in lines if (m := re.match(r'round=(\d+) name=(corduit|baseline) ', line))]
+    trials = [m.groups() for line in lines
+              if (m := re.match(r'round=(\d+) name=(corduit|baseline) ', line.removeprefix('protocol=udp ')))]
     if not trials or len(samples) != len(trials):
         raise ValueError('expected one shutdown per Corduit trial')
     results = {}

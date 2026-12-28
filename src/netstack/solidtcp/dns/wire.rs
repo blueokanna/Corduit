@@ -1,7 +1,7 @@
 //! RecurseX wire adapter for the single-question UDP and TCP responder.
 
 use super::{DnsQuery, DnsQueryType, Result, SolidTcpError, Transport};
-use recurse_x::query::QueryKey;
+use recurse_x::edns::EdnsOption;
 use recurse_x::wire::WireBytes;
 use recurse_x::{Error, Message, Name, Opcode, Question, RData, Rcode, Record, RrClass, RrType};
 use std::net::IpAddr;
@@ -15,7 +15,7 @@ pub(super) struct Request {
     pub(super) query: DnsQuery,
     pub(super) network: u64,
     message: Message,
-    transport: Transport,
+    pub(super) transport: Transport,
 }
 
 fn dns_error(error: Error) -> SolidTcpError {
@@ -40,7 +40,7 @@ impl Request {
         {
             return Err(Error::wire("expected one DNS question and at most one OPT"));
         }
-        let message = Message::parse(data)?;
+        let mut message = Message::parse(data)?;
         let flags = message.flags;
         if flags.qr
             || flags.opcode != Opcode::QUERY
@@ -53,12 +53,18 @@ impl Request {
         {
             return Err(Error::wire("expected a standard DNS query"));
         }
-        let key =
-            QueryKey::from_message(&message).ok_or_else(|| Error::wire("missing question"))?;
+        if let Some(edns) = &mut message.edns {
+            // A TUN client's subnet must not leave through the configured resolver.
+            edns.options
+                .retain(|option| !matches!(option, EdnsOption::Ecs(_)));
+        }
+        let question = message
+            .question()
+            .ok_or_else(|| Error::wire("missing question"))?;
         // The first name cannot point to a prior label. RecurseX checks pointers and
         // canonicalizes ASCII, so recover the spelling from its validated label spans.
-        let name = data.slice_at(HEADER, key.name.wire_len())?;
-        if !name.eq_ignore_ascii_case(key.name.as_bytes()) {
+        let name = data.slice_at(HEADER, question.qname.wire_len())?;
+        if !name.eq_ignore_ascii_case(question.qname.as_bytes()) {
             return Err(Error::wire("invalid first question name"));
         }
         // Message::parse permits a trailing suffix. TUN accepts only the declared
@@ -75,7 +81,7 @@ impl Request {
         }
         let mut domain = String::with_capacity(name.len());
         let mut offset = 1;
-        for label in key.name.labels() {
+        for label in question.qname.labels() {
             let text = std::str::from_utf8(name.slice_at(offset, label.len())?)
                 .map_err(|_| Error::wire("invalid DNS label encoding"))?;
             // The policy and resolver accept plain dotted names. In particular,
@@ -92,8 +98,8 @@ impl Request {
         let query = DnsQuery {
             id: message.id,
             domain,
-            qtype: DnsQueryType::from_u16(key.rr_type.to_u16()),
-            qclass: key.class.to_u16(),
+            qtype: DnsQueryType::from_u16(question.qtype.to_u16()),
+            qclass: question.qclass.to_u16(),
         };
         Ok(Self {
             network: courierust::courierust_net::outbound::generation(),

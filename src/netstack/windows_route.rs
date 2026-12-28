@@ -5,15 +5,16 @@ mod dns;
 mod native;
 mod network;
 pub(super) use adapter::AdapterSettings;
-use native::OwnedAddress;
+use native::{OwnedAddress, Route};
 pub(super) use native::{alias, luid};
 pub(crate) use network::{Network, interface_index};
 
 use ipnet::{IpNet, Ipv4Net};
-use native::Route;
 use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::windows::process::CommandExt;
 use std::process::Command;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub(crate) fn sanitize_interface_name(name: &str) -> Result<&str, String> {
     if name.is_empty() || name.len() > 128 {
@@ -230,13 +231,33 @@ impl WindowsRouteManager {
     }
 
     fn preserve_localsend(&mut self, tun: u64, route: Option<Route>) -> Result<(), String> {
-        // Windows adds a 224.0.0.0/4 route to Wintun. Its interface metric
-        // also sets DNS preference, so repair only the discovery destination.
-        if let Some(route) = route
-            && let IpAddr::V4(destination) = route.prefix.addr()
-            && native::multicast_uses_adapter(destination, tun).unwrap_or(true)
-        {
+        let Some(route) = route else {
+            return Ok(());
+        };
+        let IpAddr::V4(destination) = route.prefix.addr() else {
+            return Ok(());
+        };
+        let index = native::index(tun)?;
+        // Winsock can reuse a path whose interface differs from the route table.
+        // Keep Wintun's DNS preference and route only the discovery group to the LAN.
+        if native::best_ipv4_interface(destination)? == index {
             self.add(route.prefix, route.interface, route.via)?;
+        }
+        if native::multicast_uses_adapter(destination, tun).unwrap_or(false) {
+            // IP Helper can flush an entire address family. netsh can drop this single path.
+            let output = system_command("netsh.exe")?
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .args(["interface", "ipv4", "delete", "destinationcache"])
+                .arg(format!("interface={index}"))
+                .arg(format!("address={destination}"))
+                .output()
+                .map_err(|e| format!("Cannot refresh TUN multicast path: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "Cannot refresh TUN multicast path: {}",
+                    output.status
+                ));
+            }
         }
         Ok(())
     }
@@ -321,8 +342,7 @@ pub fn set_tun_dns(interface_name: &str, dns_servers: &[Ipv4Addr]) -> Result<(),
         })
 }
 
-/// Flush the Windows DNS cache.
-pub fn flush_dns_cache() -> Result<(), String> {
+fn system_command(executable: &str) -> Result<Command, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut dir = [0u16; 512];
@@ -332,7 +352,12 @@ pub fn flush_dns_cache() -> Result<(), String> {
         return Err("Cannot locate the Windows system directory".into());
     }
     let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&dir[..len]));
-    let result = Command::new(system.join("ipconfig.exe"))
+    Ok(Command::new(system.join(executable)))
+}
+
+/// Flush the Windows DNS cache.
+pub fn flush_dns_cache() -> Result<(), String> {
+    let result = system_command("ipconfig.exe")?
         .arg("/flushdns")
         .output()
         .map_err(|e| format!("ipconfig command failed: {e}"))?;

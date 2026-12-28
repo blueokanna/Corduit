@@ -461,6 +461,7 @@ impl GroupOutbound {
         &self,
         cancel: &CancellationToken,
         target: &TargetAddr,
+        proxy_only: bool,
     ) -> Result<BoxStream> {
         let _guard = DispatchGuard::enter(self)?;
         if let Some(dialer) = self.tcp_dialer() {
@@ -468,7 +469,14 @@ impl GroupOutbound {
         }
         let proxy = self.resolved_for(Some(target))?;
         if let Some(group) = proxy.as_group() {
-            return group.dial_selected_tcp(cancel, target);
+            return group.dial_selected_tcp(cancel, target, proxy_only);
+        }
+        if proxy_only && proxy.as_direct().is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Explicit DNS proxy group selected DIRECT",
+            )
+            .into());
         }
         self.dial.try_scope(|| {
             proxy

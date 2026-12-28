@@ -353,6 +353,21 @@ sudo env CORDUIT_TEST_SSH_PAM=yes unshare --net -- \
     sh scripts/check_native_peers.sh "$binary" "$(id -un)"
 ```
 
+### Tsubasa and Nowhere interoperability
+
+On Ubuntu 24.04 x64 with `/dev/net/tun`, Python 3.11 or later, OpenSSL and `iproute2`, build the C ABI and verify the pinned release assets. The test exercises Tsubasa and yamabiko v313.05 in TCP stream mode and Nowhere v3.7.1 over TLS and QUIC. Corduit connects to each official client's SOCKS5 port and verifies both TCP directions and UDP replies from two destinations. [Peer runner](../scripts/check_tunnel_peers.py)
+
+```bash
+cargo rustc --locked --lib --crate-type cdylib
+assets="$PWD/target/tunnel-peers"
+python3 scripts/check_tunnel_peers.py --prepare --assets "$assets"
+sudo -n unshare --net -- sh -ec '
+    ip link set lo up
+    ip addr add 192.0.2.91/32 dev lo
+    exec python3 scripts/check_tunnel_peers.py --assets "$1" --library "$2"
+' sh "$assets" "$PWD/target/debug/libcorduit.so"
+```
+
 ### Where the relay avoids copies
 
 On Linux, [plain TCP](../src/common/stream/tcp.rs) becomes eligible for [splice](../src/common/stream/tcp/splice.rs) after 256 KiB in one direction and a complete write of at least 16 KiB. Prefix inspection must finish first. Each polling loop can hold one empty pipe, with 32 pipes per process. A short write moves only the remaining bytes into the bounded pending buffer. If the kernel or the caller's signal mask prevents this path, regular socket I/O continues. This avoids moving eligible bytes through user space. The kernel may still copy pages.
@@ -625,7 +640,7 @@ Keep the guard through route teardown if applications must remain blocked. Dropp
 
 Wintun setup uses IP Helper and requires interface DNS APIs available from Windows 10 build 18362. The runtime records routes by interface LUID, prefix and next hop. Normal shutdown removes owned addresses and restores MTU, metric and static IPv4 DNS only where the installed values remain in place. Retry failed shutdown before restarting. Windows has no atomic compare-and-delete for a route recreated with identical attributes. Coordinate other route managers and inspect the adapter after a crash.
 
-The elevated tests cover BFE session isolation and disposable Wintun traffic. The latter verifies the LocalSend multicast interface when the host has an eligible LAN route. It also checks loopback and dual-stack traffic from a separate executable and verifies cleanup. Run on a disposable elevated host. [BFE test](../src/netstack/wfp/tests.rs) · [Wintun test](../src/netstack/windows_route/adapter/integration.rs)
+The elevated tests cover BFE session isolation and disposable Wintun traffic. With an eligible LAN route, the Wintun test opens a Winsock socket to exercise a cached LocalSend path and then checks the multicast egress after route setup. A separate executable verifies loopback and dual-stack traffic. The test also checks restoration of DNS, interface settings and owned routes. Both tests passed on an elevated Windows Server 2025 guest (build 26100). [BFE test](../src/netstack/wfp/tests.rs) · [Wintun test](../src/netstack/windows_route/adapter/integration.rs)
 
 The current Windows entry point uses WFP and Wintun. A native eBPF driver requires its own build, signing and device validation. [eBPF for Windows native code generation](https://github.com/microsoft/ebpf-for-windows/blob/main/docs/NativeCodeGeneration.md)
 

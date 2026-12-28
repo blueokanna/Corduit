@@ -36,6 +36,7 @@ pub(super) fn dns_dial(
             .ok_or_else(|| io::Error::other("DNS outbound manager retired"))?;
         let index = destination.index;
         let address = destination.address;
+        let proxy_only = destination.group.is_some();
         let proxy = match destination.group {
             Some(group) => manager.get_proxy(group),
             None if destination.direct => manager
@@ -68,6 +69,12 @@ pub(super) fn dns_dial(
         };
         if leaf.as_ref().is_some_and(|leaf| leaf.is_reject()) {
             return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if proxy_only && leaf.as_ref().is_some_and(|leaf| leaf.as_direct().is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Explicit DNS proxy group selected DIRECT",
+            ));
         }
         let node = Arc::downgrade(leaf.as_ref().unwrap_or(&proxy));
         let mut current = selected.lock();
@@ -116,7 +123,7 @@ pub(super) fn dns_dial(
                 })));
             }
             if let Some(group) = proxy.as_group() {
-                group.dial_selected_tcp(cancel, &target)
+                group.dial_selected_tcp(cancel, &target, proxy_only)
             } else {
                 proxy
                     .tcp_dialer()

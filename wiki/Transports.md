@@ -57,6 +57,15 @@ The optional [`try_udp_submit`](../src/engine/outbound.rs) method may reuse an e
 
 Snell v4 and v5 TCP clients can send application data before the first response. A server may combine the tunnel status with its first downstream bytes. Corduit validates the status on the first read, discards any diagnostic text and closes a refused stream without replay. For UDP, v4 and v5 wait for acceptance before sending the first datagram.
 
+## Tsubasa and Nowhere
+
+Corduit connects to these tunnels through the official client's loopback SOCKS5 listener. Use a `type: socks5` outbound with `server: 127.0.0.1`, the client's listener `port`, and `udp: true`. Start the client before selecting its outbound. The official client owns authentication, transport negotiation and reconnects.
+
+- Tsubasa 313.05 uses yamabiko in `mode = "proxy"` with `socks-listen` on loopback. Enable `-streams` on `tsubasa-tun` for the TCP stream path. [yamabiko setup](https://github.com/AFK-in-RL/yamabiko/tree/v313.05) · [Tsubasa 313.05](https://github.com/AFK-in-RL/tsubasa/tree/v313.05)
+- Nowhere 3.7.1 uses Vector with a loopback `in` endpoint. Choose TLS or QUIC to match Portal and verify the server certificate through the system roots or a verified certificate pin. [Nowhere configuration](https://github.com/NodePassProject/Nowhere/blob/v3.7.1/docs/configuration.md)
+
+With Corduit TUN capture, add the official client's remote transport address to `tun.route-exclude-address` as an IPv4 `/32` or IPv6 `/128`. The Linux suite uses Nowhere with `morph=0`. [Interop verification](Verification.md#tsubasa-and-nowhere-interoperability)
+
 ## Sudoku
 
 Use `type: sudoku` with `server`, `port` and the client's hexadecimal `key` (64 digits for a master private key or 128 for a split key). Set `aead` to `chacha20-poly1305` or `aes-128-gcm`. Match the peer's `ascii` setting and `enable-pure-downlink` flag. The default uses `prefer_entropy` and packed downlink. The alternatives are `prefer_ascii`, `up_ascii_down_entropy` and `up_entropy_down_ascii`.

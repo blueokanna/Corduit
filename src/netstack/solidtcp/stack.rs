@@ -1016,9 +1016,7 @@ impl SolidStack {
                     }
                 }
             }
-            // Not a record the pool can stand in for. Letting it travel as
-            // ordinary UDP reaches a real resolver and supports every record
-            // type, which beats inventing an answer the client would act on.
+            // Legacy automatic UDP capture without a configured resolver.
             Ok(DnsVerdict::Forward) => {
                 debug!(
                     "DNS query {} -> {} is not pool-answerable; forwarding as UDP",

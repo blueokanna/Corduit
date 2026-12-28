@@ -143,15 +143,19 @@ Clash 配置使用顶层 `tun`。原生配置可使用顶层 `tun` 或 `general.
 | `dns-mode` | `auto` | 决定本地 DNS 应答策略，与独立监听器开关无关 |
 | `dns-hijack` | `[]` | 最多 256 个目标。`any:53` 同时匹配 TCP 与 UDP，也可指定 `udp://192.0.2.53:53` 或 `tcp://[2001:db8::53]:5353` |
 
-`auto` 默认拦截 UDP 53 的 IN 类 A 和 AAAA，其他查询走普通 UDP 出站。`disabled` 关闭拦截。`native` 和 `hijack` 默认拦截 TCP 与 UDP 53。显式选择器替换默认匹配范围。`native` 始终返回真实地址，有引擎解析器时将其他 IN 查询交给 RecurseX，沿用分域策略和 DNSSEC 校验。`hijack` 遵循 `dns.enhanced-mode`。显式拦截且无法处理的类型返回 `NOTIMP`，不会转发给原始目标。TUN 合成地址应答清除 AD 位。
+`auto` 在普通模式拦截 UDP 53，在 Fake-IP 模式拦截 TCP 与 UDP 53。`native` 和 `hijack` 默认拦截 TCP 与 UDP 53。显式选择器替换默认匹配范围，`disabled` 关闭拦截。`native` 始终返回真实地址，`hijack` 遵循 `dns.enhanced-mode`。需要真实记录的 IN 查询沿用配置的分域和出站策略。Fake-IP 模式下，无法交给解析器的非地址查询返回 `SERVFAIL`。只有普通模式的 `auto` 在未配置解析器时保留普通 UDP 转发。TUN 将问题交给解析器前清除客户端 ECS，合成地址应答清除 AD 位。
 
 拦截器每次接收一条问题，查询长度上限为 4096 字节。TCP 支持分段及流水线，最多 16 条连接，空闲超时为 15 秒。修改已生效的设备、路由、拦截策略或入站凭据前需停用 TUN。Android、HarmonyOS 和 [Apple Packet Tunnel](Apple-Packet-Tunnel.md) 由宿主安装系统路由，桌面设备名、排除路由和出口接口应从共享配置中移除。
+
+### 仅使用 TUN
+
+桌面宿主可以关闭系统代理开关，用 `tun.enable: true` 和 `tun.auto-route: true` 接管流量。保留一个可经回环访问的 SOCKS5 或混合入站，例如 `socks-port: 17890`，供 SolidTCP 转发数据。Corduit 管理虚拟网卡、路由和 TUN DNS。`profile_system_proxy` 返回供宿主使用的系统代理例外规则。[宿主集成](Profile-Workflows.zh-CN.md#模块规则与本地副本)
 
 ### LocalSend 与 Tailscale
 
 Windows、macOS 和 Linux 自动接管保留现有局域网与 Tailscale 路由。默认排除 `0.0.0.0/8`、`10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.168.0.0/16`、`224.0.0.0/3`、`fc00::/7`、`fe80::/10` 和 `ff00::/8`。IPv6 回环仍由系统处理。Linux UID 标记接管也将这些目标交回系统路由。
 
-LocalSend 默认通过 `224.0.0.167:53317/UDP` 发现设备，并在局域网地址间用 TCP 53317 传输。若 Windows 将发现组播选到 Wintun，Corduit 为该组播地址恢复原接口的路由，并在停机时清理。宿主 Tailscale 保留 `100.64.0.0/10` 和 `fd7a:115c:a1e0::/48` 的路由，后者与 Corduit 的 TUN 地址分开。Corduit 内置的 `tailscale` 节点可用于显式代理规则。[LocalSend 协议](https://github.com/localsend/protocol) · [组网出站](#ikev2anyconnectglobalprotectsstptailscale-与-easytier)
+LocalSend 默认通过 `224.0.0.167:53317/UDP` 发现设备，并在局域网地址间用 TCP 53317 传输。若 Windows 将发现组播选到 Wintun，Corduit 为该组播地址恢复原接口的路由，并清理 Wintun 上该地址的旧目标缓存。停机时移除本次添加的路由。宿主 Tailscale 保留 `100.64.0.0/10` 和 `fd7a:115c:a1e0::/48` 的路由，后者与 Corduit 的 TUN 地址分开。Corduit 内置的 `tailscale` 节点可用于显式代理规则。[LocalSend 协议](https://github.com/localsend/protocol) · [组网出站](#ikev2anyconnectglobalprotectsstptailscale-与-easytier)
 
 `auto-route: false` 及 Android、HarmonyOS 的宿主 VPN 由调用方配置路由。宿主可使用系统排除路由，或将捕获范围拆成避开上述网段的前缀。随附的 Apple 宿主配置已添加这些例外。开启自动接管或 Linux UID 标记时，Fake-IP 地址池需避开排除路由，默认池为 `198.18.0.0/16`。
 
@@ -166,8 +170,6 @@ LocalSend 默认通过 `224.0.0.167:53317/UDP` 发现设备，并在局域网地
 | `concurrent_encrypted_dns` | bool | `false` | 对最多 16 个加密主上游并发查询。未启用跟随出站模式时要求 `DIRECT` 是直连出站。与回退列表、显式代理组及本地 DNSSEC 校验互斥 |
 | `listen` | string | `127.0.0.1:53` | 监听地址；`enable` 为真时解析失败就算配置错误 |
 | `nameservers` | string[] | `8.8.8.8, 1.1.1.1` | 主上游。写法见下 |
-| `ipv6` | bool | `true` | 关闭后地址解析只查询 A，AAAA 问题返回空答案。仍允许 IPv6 上游传输和显式 IPv6 连接 |
-| `concurrent_encrypted_dns` | bool | `false` | 并发查询默认加密组，最多 16 个端点。未启用出站选路时需要真实的 `DIRECT` 出站 |
 | `encrypted_dns_follow_outbound_mode` | bool | `false` | 让 TCP DNS、DoT、DoH、DoQ 和 DoH3 跟随实例出站模式。另接受 `encrypted-dns-follow-outbound-mode` |
 | `fallback` | string[] | `[]` | 配置回退上游后，符合过滤条件的主上游应答才会触发复查 |
 | `default_nameserver` | string[] | `[]` | 解析上游主机名，需要 IP 字面量。未设置时优先使用直连 `nameservers` 或 `fallback` 中的 IP。普通直连上游可继续使用物理 DNS 快照或系统解析器，跟随出站模式的端点禁止此回退 |
@@ -205,12 +207,32 @@ LocalSend 默认通过 `224.0.0.167:53317/UDP` 发现设备，并在局域网地
 
 TCP DNS、DoT、DoH、DoQ 和 DoH3 支持两种互斥的选路方式。DoQ 和 DoH3 需要 `quic` 特性和支持 UDP 的出站。每条 QUIC 连接固定使用同一节点和 UDP 关联。
 
-- **显式策略组**。Clash 使用 `https://1.1.1.1/dns-query#出口`，原生配置使用 `https://1.1.1.1/dns-query#proxy=出口`。主上游最多 16 个端点，须使用 IP 字面量、指定同一已声明的组，并配置独立的 `proxy-server-nameserver`。按配置顺序重试。
+- **显式策略组**。Clash 使用 `https://1.1.1.1/dns-query#出口`，原生配置使用 `https://1.1.1.1/dns-query#proxy=出口`。主上游最多 16 个端点，须使用 IP 字面量、指定同一已声明的组，并配置独立的 `proxy-server-nameserver`。按配置顺序重试。若选中的成员为 `DIRECT`，该查询失败。
 - **跟随出站模式**。设置 `dns.encrypted-dns-follow-outbound-mode: true` 后，主上游及分域上游跟随实例的直连、全局或规则模式。规则匹配解析器的原始域名、实际 IP、端口和[协议](Rules.md)。普通 UDP DNS 保持直连。域名端点优先使用静态映射，其次使用 `default-nameserver` 或直连主组的 UDP 地址。缺少引导地址或发生代理节点解析递归时，相关连接失败，内核不会自动改走系统解析或直连。多端点并发查询取首个通过协议校验的应答。
 
 离线校验会拒绝缺少静态映射和独立引导地址的自动选路域名端点。同组的其他代理上游 IP 和节点专用的 `proxy-server-nameserver` 都不能作为引导地址。并发查询优先采用 `NOERROR` 或 `NXDOMAIN`，先到的 `SERVFAIL`、`REFUSED` 不会中断其他查询。清理内存缓存会同时更换拨号使用的引导解析器，独立监听器保留自己的缓存。
 
 两种方式均禁止同组明文与加密上游混用、额外的 `fallback` 和本地 DNSSEC 验证。每个解析器同时最多执行 32 次代理交换，`query_budget_ms` 包含上游引导、拨号和重试。详见[代理缓存与端点限制](Profile-Workflows.zh-CN.md#导入与启用)。
+
+如果已有专用代理组 `DNS-EXIT`，可将 TUN 截获的公开 DNS 查询送往该组。选择有可用远端节点的组，局域网域名可单独配置分域策略。
+
+```yaml
+tun:
+  enable: true
+  auto-route: true
+  dns-mode: hijack
+  dns-hijack: [any:53]
+dns:
+  enable: false
+  enhanced-mode: fake-ip
+  default-nameserver: [1.1.1.1, 8.8.8.8]
+  proxy-server-nameserver: [1.1.1.1, 8.8.8.8]
+  nameserver: ['https://1.1.1.1/dns-query#DNS-EXIT', 'https://1.0.0.1/dns-query#DNS-EXIT']
+```
+
+`default-nameserver` 用于引导解析，`proxy-server-nameserver` 用于代理节点域名。应用的 TXT、MX、NS、HTTPS 等记录经主上游解析。移除客户端 ECS 后，解析服务仍可看到实际连接的来源地址，代理组决定该连接的出口。
+
+Ubuntu 验收在独立网络命名空间启用 TUN，分别从 TCP 和 UDP 查询 TXT 记录，经指定 SOCKS5 出站访问 DoH。关闭代理后，两种查询均返回 `SERVFAIL`。[验证用例](../tests/linux_tun/dns.rs)
 
 以下 Clash 配置分别指定普通查询、代理节点和直连目标的上游。文档地址需替换为实际可达的解析器。
 

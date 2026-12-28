@@ -7,11 +7,13 @@ from contextlib import ExitStack, contextmanager
 import csv
 import ctypes as ct
 from datetime import datetime
+import errno
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+import select
 import socket
 from statistics import median
 import subprocess
@@ -23,6 +25,8 @@ from summarize_relay import TRIAL_PROCESSES
 
 
 HOST = '127.0.0.1'
+CONNECT_PENDING = {errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, 'WSAEWOULDBLOCK', 10035)}
+CLIENT_CONNECT = 'winsock-select'
 TARGET = 'corduit-relay-bench.invalid'
 METHODS = {'direct': None, 'aes-128-gcm': 'corduit-bench-local',
            '2022-blake3-aes-128-gcm': 'AAECAwQFBgcICQoLDA0ODw=='}
@@ -41,6 +45,34 @@ COUNTERS = ('cycles', 'cpu_ns')
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def connect_loopback(port, timeout=10):
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        client.setblocking(False)
+        deadline = time.monotonic() + timeout
+        error = client.connect_ex((HOST, port))
+        if error in CONNECT_PENDING:
+            remaining = max(0, deadline - time.monotonic())
+            _, writable, failed = select.select([], [client], [client], remaining)
+            if not (writable or failed):
+                raise TimeoutError('loopback connect timed out')
+            # Winsock reports a successful connect in writefds and a failure
+            # in exceptfds. POSIX also reports failed connects as writable.
+            if failed or os.name != 'nt':
+                error = client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if failed and not error:
+                    raise OSError('loopback connect failed without a socket error')
+            else:
+                error = 0
+        if error:
+            raise OSError(error, 'loopback connect failed')
+        client.settimeout(timeout)
+        return client
+    except BaseException:
+        client.close()
+        raise
 
 
 class Windows:
@@ -189,7 +221,7 @@ def tunnel(stack, proxy, destination, method):
     address = b'\x01\x7f\0\0\x01' if method == 'direct' else bytes([3, len(TARGET)]) + TARGET.encode('ascii')
     request = b'\x05\x01\0' + address + destination.getsockname()[1].to_bytes(2, 'big')
     begin = time.perf_counter_ns()
-    client = stack.enter_context(socket.create_connection((HOST, proxy), timeout=10))
+    client = stack.enter_context(connect_loopback(proxy))
     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     client.sendall(b'\x05\x01\0')
     require(receive(client, 2) == b'\x05\0', 'SOCKS5 negotiation failed')
@@ -301,7 +333,8 @@ def record(args):
                 peer.write_bytes(z.read(SERVER + '/sing-box.exe'))
         require(sha256(peer.read_bytes()).hexdigest() == SERVER_HASH, 'unexpected server executable')
         write(dict(**hashes, server=SERVER_HASH, proxy_mask=args.proxy_mask, driver_mask=args.driver_mask,
-                   connections=CONNECTIONS, echoes=ECHOES, bulk_bytes=BLOCK * BLOCKS))
+                    connections=CONNECTIONS, echoes=ECHOES, bulk_bytes=BLOCK * BLOCKS,
+                    client_connect=CLIENT_CONNECT))
         with win.affinity(args.driver_mask):
             for n, method, engine in order(args.rounds):
                 trial = dict(round=n, method=method, engine=engine, start=observe())
@@ -337,8 +370,9 @@ def unique(pairs):
 def parse(lines, rounds):
     require(rounds >= 1 and len(lines) == 1 + 2 * len(METHODS) * rounds, 'incomplete comparison')
     header, *trials = [json.loads(line, object_pairs_hook=unique) for line in lines]
-    require(isinstance(header, dict)
-            and set(header) == {*ENGINES, 'server', 'proxy_mask', 'driver_mask', 'connections', 'echoes', 'bulk_bytes'}
+    fields = {*ENGINES, 'server', 'proxy_mask', 'driver_mask', 'connections', 'echoes', 'bulk_bytes'}
+    require(isinstance(header, dict) and set(header) - {'client_connect'} == fields
+            and ('client_connect' not in header or header['client_connect'] == CLIENT_CONNECT)
             and all(isinstance(header[k], str) and re.fullmatch('[0-9a-f]{64}', header[k]) for k in ENGINES)
             and header['reference'] != header['candidate'] and header['server'] == SERVER_HASH
             and header['connections'] == CONNECTIONS and header['echoes'] == ECHOES
@@ -418,7 +452,8 @@ def main():
         if not (0 < args.proxy_mask < 2**64 and 0 < args.driver_mask < 2**64 and not args.proxy_mask & args.driver_mask):
             parser.error('use disjoint non-zero processor masks')
         record(args)
-    _, trials = parse(args.log.read_text(encoding='utf-8').splitlines(), args.rounds)
+    header, trials = parse(args.log.read_text(encoding='utf-8').splitlines(), args.rounds)
+    print(f"Client connect method {header.get('client_connect', 'socket.create_connection')}")
     report(trials)
 
 
