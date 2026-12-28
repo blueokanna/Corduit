@@ -965,7 +965,8 @@ fn tunnel_to(proxy: std::net::SocketAddr, addr: std::net::SocketAddr, socks: boo
     client
 }
 
-fn accept_origin(origin: &TcpListener) -> TcpStream {
+#[track_caller]
+fn accept_origin(origin: &TcpListener, request: &str) -> TcpStream {
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
     let socket = loop {
         match origin.accept() {
@@ -976,7 +977,7 @@ fn accept_origin(origin: &TcpListener) -> TcpStream {
             {
                 std::thread::sleep(Duration::from_millis(1))
             }
-            Err(e) => panic!("no request at origin: {e}"),
+            Err(e) => panic!("no {request} at origin: {e}"),
         }
     };
     socket.set_nonblocking(false).unwrap();
@@ -1071,7 +1072,7 @@ fn qx_amdc_binary_filter_runs_through_the_local_api_and_http_listener() {
     ] {
         let mut client = open(proxy);
         write!(client,"GET http://{addr}/{path}?x=1 HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: {agent}\r\nConnection: close\r\n\r\n").unwrap();
-        let mut server = accept_origin(&origin);
+        let mut server = accept_origin(&origin, "binary filter request");
         let head = String::from_utf8(read_head(&mut server)).unwrap();
         assert!(head.starts_with(&format!("GET /{path}?x=1 ")));
         assert!(head.contains(agent));
@@ -1135,7 +1136,7 @@ fn cleartext_origin_metadata_compressed_bodies_and_limits() {
     for path in ["content", "untouched"] {
         for length in ["Content-Length: 4000000000\r\n", ""] {
             let client = start("HEAD", path, "", &[]);
-            let mut server = accept_origin(&origin);
+            let mut server = accept_origin(&origin, "HEAD request");
             assert!(read_head(&mut server).starts_with(b"HEAD "));
             write!(server, "HTTP/1.1 200 OK\r\n{length}ETag: keep\r\n\r\n").unwrap();
             let reply = finish(client);
@@ -1163,7 +1164,7 @@ fn cleartext_origin_metadata_compressed_bodies_and_limits() {
             "Content-Encoding: gzip\r\n",
             &gzip(b"small"),
         );
-        let mut server = accept_origin(&origin);
+        let mut server = accept_origin(&origin, "compressed POST request");
         let mut request = String::new();
         server.read_to_string(&mut request).unwrap();
         let request = request.to_ascii_lowercase();
@@ -1212,7 +1213,7 @@ fn cleartext_origin_metadata_compressed_bodies_and_limits() {
         ),
     ] {
         let client = start("GET", "content", "", &[]);
-        let mut server = accept_origin(&origin);
+        let mut server = accept_origin(&origin, "response limit probe");
         read_head(&mut server);
         write!(server, "HTTP/1.1 200 OK\r\n{headers}\r\n").unwrap();
         server.write_all(payload).unwrap();
@@ -1412,24 +1413,33 @@ http-response /changed$ source transformed
         origin.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    for kind in 0..3 {
+    for (protocol, tunnel_socks) in [
+        ("HTTP proxy", None),
+        ("HTTP CONNECT", Some(false)),
+        ("SOCKS5", Some(true)),
+    ] {
         bind("http", "127.0.0.1", &module).unwrap();
-        let (mut client, prefix, credentials) = if kind == 0 {
-            (open(proxy), format!("http://{addr}"), auth)
+        let (mut client, prefix, credentials) = if let Some(socks) = tunnel_socks {
+            (tunnel(socks), String::new(), "")
         } else {
-            (tunnel(kind == 2), String::new(), "")
+            (open(proxy), format!("http://{addr}"), auth)
         };
-        write!(client, "POST {prefix}/before HTTP/1.1\r\nHost: {addr}\r\n{credentials}Connection: close\r\nContent-Length: 3\r\n\r\nold").unwrap();
-        let mut socket = accept_origin(&origin);
+        // Send the full head together so TCP delayed ACKs between formatted
+        // writes do not consume the tunnel's inspection window.
+        let request = format!(
+            "POST {prefix}/before HTTP/1.1\r\nHost: {addr}\r\n{credentials}Connection: close\r\nContent-Length: 3\r\n\r\nold"
+        );
+        client.write_all(request.as_bytes()).unwrap();
+        let mut socket = accept_origin(&origin, protocol);
         let mut request = String::new();
         socket.read_to_string(&mut request).unwrap();
         assert!(
             request.starts_with("POST /changed HTTP/1.1\r\n"),
-            "{request}"
+            "{protocol}: {request}"
         );
         assert!(
             request.ends_with("Content-Length: 7\r\n\r\nrevised"),
-            "{request}"
+            "{protocol}: {request}"
         );
         assert!(!request.to_ascii_lowercase().contains("proxy-authorization"));
         bind(
@@ -1442,7 +1452,10 @@ http-response /changed$ source transformed
         drop(socket);
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
-        assert!(reply.ends_with("\r\n\r\ntransformed"), "{reply}");
+        assert!(
+            reply.starts_with("HTTP/1.1 200 ") && reply.ends_with("\r\n\r\ntransformed"),
+            "{protocol}: {reply}"
+        );
         assert!(!reply.to_ascii_lowercase().contains("etag:"));
     }
     assert_eq!(
@@ -1510,11 +1523,9 @@ rules:
         } else {
             "Proxy-Authorization: Basic dTpw\r\n"
         };
-        write!(
-            socket,
-            "GET {target} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n"
-        )
-        .unwrap();
+        let request =
+            format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
+        socket.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         response
@@ -1573,7 +1584,12 @@ rules:
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin";
         std::thread::scope(|scope| {
             let peer = scope.spawn(|| {
-                let socket = accept_origin(&origin);
+                let protocol = if tcp {
+                    "SOCKS5 TLS"
+                } else {
+                    "HTTP CONNECT TLS"
+                };
+                let socket = accept_origin(&origin, protocol);
                 let mut tls = server.accept(&socket, &socket).unwrap();
                 assert_eq!(
                     BufReader::new(&mut tls, 1024)

@@ -440,6 +440,8 @@ pub(crate) mod tests {
     #[test]
     fn sniff_leaves_fragmented_header_and_pipelined_body_for_relay() {
         let (mut server, mut client) = socket_pair();
+        // Let the test control the interval between fragments without Nagle's delay.
+        client.set_nodelay(true).unwrap();
         let first = b"POST / HTTP/1.1\r\nHost: app.ex";
         let last = b"ample\r\nContent-Length: 4\r\n\r\nbody";
         client.write_all(first).unwrap();
