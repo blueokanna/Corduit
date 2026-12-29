@@ -2,16 +2,22 @@
 
 from datetime import datetime
 from hashlib import sha256
+from itertools import permutations
 import json
+from math import isfinite
 from pathlib import Path
+import re
 from statistics import median
 import unittest
 from unittest.mock import patch
 
+import check_android_runtime
 import compare_quic_datagrams
 import compare_quic_receive
 import compare_solidtcp
-from summarize_relay import (RECOVERY_TIMES, check_process_samples, check_samples, check_shutdown_samples, parse, parse_five_tcp,
+import check_sing_box
+from summarize_relay import (BUILD_PROCESSES, RECOVERY_TIMES, TCP_MIB, TRIAL_PROCESSES, check_process_samples,
+                             check_recovery, check_samples, check_shutdown_samples, parse, parse_five_tcp,
                              parse_four_tcp, parse_parallel_trace, parse_shadowsocks_idle, parse_tcp_pair,
                              report_launch_order, report_process_sensitivity, report_round_sensitivity, winning_rounds)
 
@@ -28,7 +34,1875 @@ def driver(name):
     return next(line.split()[-1] for line in log(name) if line.startswith('Corduit server and'))
 
 
+DIRECT = log_path('').parent / '2026-12-29-direct'
+ROUTING_DLL = '0b26808feece1b59e8cbf5bc79091117c9f8c81bc196ec197b73c836b9f0f869 corduit-052-routing.dll'
+IPV6_DLL = '69bb232366556ea0a27ecc55eb9197f76657b38317df05a62ea0146e7ec903a7 corduit-052-v6.dll'
+CANCEL_DLL = '852d184539c851a056e02cfb0737e58736a6bb2046e6268bcacc4467af314ff6 corduit-052-cancel.dll'
+RACE_DLL = '6ee7b7ac3221301762bc181dacb5226d49956fa9ee836ef15c46d892e6ec2d3b corduit-052-race.dll'
+ACK_DLL = '2d04d91684404b99e48298e2037f23dc068b7cacc636fd6d7fa458d530ce1f3c corduit-052-ack.dll'
+NATIVE_DLL = 'a874308d36bc0e3037db39c373e9599762b721beca486de25adce5eecd745477 corduit-052-native.dll'
+DIAL_BUILDS = {'cancel': CANCEL_DLL, 'race': RACE_DLL, 'ack': ACK_DLL, 'native': NATIVE_DLL}
+LAN_SO = 'dadaa8938bc1b357b6f44c852c26d521300d5b84471c355cf8b5dd19abfdd669'
+LAN_BUNDLE = '222de04c31f0155fd08122960708f43bd5502180ba1c159c151e5a9df223cada  guest-052-lan.tar.gz'
+ACK_SO = '36fce8f2a97285a92bc16bd596ee1395d1318c8a89441df79b1513fcff51c242'
+ACK_BUNDLE = '9e73003c6e5cbb3e5897c4772b715b82b1ba968a209e890fcf43ec0f058b6e77  guest-052-ack.tar.gz'
+SING_BOX = '221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6 sing-box.exe'
+DERPER = '56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65 derper-1.104.4.exe'
+DUAL_SO = 'e2b9283f8f01339ed1b9d00555965afa83a442e6aac9c30cb1e45dd3e028d46c libcorduit.so'
+DUAL_SUITE = 'cc6e4506997c1cbe331b60b14271936f357651b959c01436029fe155cc709dce dual-suite'
+LINUX_DERPER = '2148bed57d13d6c5445966ac9b1a731db84baed7094916c5a8b97e0276a187fc derper-1.104.4-linux-amd64'
+LINUX_SING_BOX = '3e061edbe5b44c1d6fcaa56858ed68bd3dec500151c2d183f7788dbc130b04a5 sing-box-1.14.11-linux-amd64'
+BASELINE = 'ba0d3b14141ee8b1cf63c3cd23d98b1f7246786c5f6c4537ef053fe48a8e94b0'
+LOAD_BUILDS = {
+    'ice': '9ce5865c4cd06c4e9f841101891fdcdcf06fd62d3cc55565f387e60bc96435e9',
+    'routing': '7f038ef839c4d6efeb99888576f57f3cf6448aaf0307c55b00730f302324adf1',
+    'hosts': 'e899391ae0899803abfa6ff74423cc977a700445178521543fa6e8385a7909fb',
+    'default': 'cd63ccaf851ce4a24aa9fd6acf2ebd348fe930c08264f713efcf1659868031a3',
+    'race': 'a14aea66c37b89fa5d20fdabbe08107ddbed9cf003731cf8ea2e2620c5a42bd4',
+    'ack': 'd3a21563e14d0f575227be53507d7d59032f4c6d34099bc5d90ac98764846a44',
+    'native': 'c9e7f155832050e1050dd5a267d8078d1c52c2291247cbea55e22a05fe8ff835',
+}
+
+
 class RelayLogs(unittest.TestCase):
+    def check_profile_trials(self, platform, trials, programs, build='routing'):
+        header, *runs = (DIRECT / f'{platform}-052-profile-{build}.txt').read_text(encoding='utf-8').split('trial=')
+        script = Path(__file__).with_name('check_profile_paths.py')
+        self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest() + '  scripts/' + script.name, header)
+        self.assertEqual(len(runs), trials)
+        for i, run in enumerate(runs, 1):
+            trial, *lines = run.splitlines()
+            self.assertEqual(trial, str(i))
+            self.check_profile_results(lines, programs)
+
+    def check_profile_results(self, lines, programs):
+        self.assertEqual(lines[:len(programs)], programs)
+        checks = list(map(json.loads, lines[len(programs):]))
+        self.assertEqual(checks[:3], [
+            dict(formats=['json', 'yaml', 'toml', 'csv', 'ndjson', 'json5', 'hjson'],
+                 applications=['airlane', 'openai', 'claude', 'github', 'telegram', 'discord', 'steam', 'youtube',
+                               'netflix', 'spotify'], domains=44, processes=24),
+            dict(process_rule='PROCESS-NAME', fallback='REJECT', socks=1, connect=1, get=1, udp=2,
+                 denied_socks=2, denied_connect=403, other_process_rule='DIRECT', keep_alive=[200, 502, 502, 200]),
+            dict(udp_control_matches=False, udp_sender_matches=True, malformed_first=True, echo=128),
+        ])
+        hops = dict(chain=['primary', 'middle', 'exit'], after_stop=['backup', 'middle', 'exit'],
+                    transfers=3, bytes_each_direction=32771, checked_hops=9)
+        self.assertEqual(checks[3:], [hops] if SING_BOX in programs or LINUX_SING_BOX in programs else [])
+
+    def test_profile_import_local_ownership_and_fixed_hops(self):
+        self.check_profile_trials('windows', 6, [ROUTING_DLL, SING_BOX])
+        for build, dll in DIAL_BUILDS.items():
+            self.check_profile_trials('windows', 1, [dll, SING_BOX], build)
+        so = '9160aa0899a618907788141a4f84934834edc9705b9bed2f3827b286415a31ea'
+        self.check_profile_trials('linux', 3, [so + ' libcorduit.so'])
+        self.check_profile_trials('linux', 3, [LAN_SO + ' libcorduit.so'], 'lan')
+        self.check_profile_trials('linux', 3, [ACK_SO + ' libcorduit.so'], 'ack')
+        self.assertIn(so + '  target/debug/libcorduit.so', (DIRECT / 'linux-052-mesh-routing.txt').read_text())
+
+    def test_default_feature_build_records_non_quic_clippy_failure_and_retest(self):
+        text = (DIRECT / 'windows-052-checks-default.txt').read_text(encoding='ascii')
+        before, after = text.split('Clippy retest')
+        self.assertIn('exit=101', before)
+        for location in ('dns/proxied.rs:675:13', 'engine/outbound/naive.rs:1039:9'):
+            self.assertIn(location, before)
+        self.assertEqual(after.splitlines().count('exit=0'), 2)
+        self.assertEqual(after.count('suites=24 passed=2554 failed=0 ignored=193'), 2)
+        self.assertIn('suites=24 passed=2409 failed=0 ignored=171', after)
+        self.assertIn('suites=15 passed=65 failed=0 ignored=5', after)
+
+    def test_routing_workspace_and_slow_doh_retest(self):
+        text = (DIRECT / 'windows-052-checks-routing.txt').read_text(encoding='ascii')
+        self.assertEqual(text.count('cargo check --locked -j 1 --no-default-features'), 4)
+        self.assertIn('--target thumbv6m-none-eabi\nexit=0', text)
+        self.assertEqual(text.count('--all-targets --quiet --message-format short -- -D warnings\nexit=0'), 2)
+        self.assertEqual(text.splitlines().count('exit=0'), 10)
+        for name, times, drain in [('routing', [51, 52, 75, 76], 1501), ('streams', [63, 43, 53, 44], 1507)]:
+            part = text.split(f'  workspace-052-{name}.log\n')[1]
+            workspace, pressure = part.split(f'  dns-052-{name}.log\n')
+            results = [line.split() for line in workspace.splitlines() if line.startswith('test result: ok.')]
+            self.assertEqual(len(results), 24)
+            self.assertEqual([sum(int(r[i]) for r in results) for i in (3, 5, 7)], [2548, 0, 192])
+            self.assertIn('suites=24 passed=2548 failed=0 ignored=192', workspace)
+            self.assertEqual([int(x.split('=')[1]) for x in pressure.splitlines()[2].split()], times)
+            self.assertEqual(pressure.splitlines()[3], f'upstream_budget_ms=1500 answers_drained_ms={drain} '
+                             'upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1')
+            self.assertTrue(pressure.splitlines()[5].startswith('test result: ok. 1 passed; 0 failed; 0 ignored;'))
+
+    def test_registration_order_reproductions_and_joint_retest(self):
+        text = (DIRECT / 'windows-052-routing.txt').read_text(encoding='ascii')
+        before, after = text.split('After waiting for authenticated registration')
+        self.assertEqual(before.count('live_publisher_disconnect ... FAILED'), 2)
+        self.assertEqual(before.count('test result: FAILED. 0 passed; 1 failed;'), 1)
+        self.assertEqual(before.count('test result: ok. 1 passed;'), 11)
+        self.assertNotIn('FAILED', after)
+        self.assertIn('146f5555fd2e71a314a6ede755df470919a426a3e0cb42b6a6f81032067e3178  suite-052-streams.exe', after)
+        setup, joint = after.split('Joint suite with --include-ignored')
+        self.assertEqual(setup.count('test result: ok. 5 passed; 0 failed; 0 ignored;'), 12)
+        self.assertEqual(setup.count('test result: ok. 11 passed; 0 failed; 0 ignored;'), 12)
+        subset, all_tests = [re.findall(r'^\w+(?:::\w+)+$', section, re.MULTILINE) for section in (setup, joint)]
+        self.assertEqual((len(set(subset)), len(all_tests), len(set(all_tests))), (16, 118, 118))
+        self.assertLessEqual(set(subset), set(all_tests))
+        for case in ('private_mesh_derp_first_datagram_while_publisher_primary_is_registering',
+                     'proxy_owner_h2_rechecks_rules_between_authenticated_streams',
+                     'declared_chain_passive_health_retries_without_background_requests'):
+            self.assertIn('::' + case + '\n', setup)
+        self.assertIn('test result: ok. 118 passed; 0 failed; 0 ignored;', joint)
+
+    def test_hosts_joint_run_and_workspace(self):
+        joint, profile = (DIRECT / 'windows-052-hosts.txt').read_text(encoding='ascii').split('\n\n')
+        cases = re.findall(r'^\w+(?:::\w+)+$', joint, re.MULTILINE)
+        self.assertEqual((len(cases), len(set(cases))), (123, 123))
+        self.assertIn('test result: ok. 123 passed; 0 failed; 0 ignored;', joint)
+        for case in ('private_mesh_derp_first_datagram_while_publisher_primary_is_registering',
+                     'udp_server_preference_is_scoped_to_dns_network_and_time',
+                     'sing_box_hysteria_v2_falls_back_from_silent_ipv4_to_ipv6',
+                     'system_proxy_merges_and_restores_original_exceptions_once'):
+            self.assertIn('::' + case + '\n', joint)
+        script, *lines = profile.splitlines()
+        self.assertTrue(script.endswith('  scripts/check_profile_paths.py'))
+        self.check_profile_results(lines, [IPV6_DLL, SING_BOX])
+        checks = (DIRECT / 'windows-052-checks-hosts.txt').read_text(encoding='ascii')
+        workspace, slow = checks.split('  dns-052-hosts.log\n')
+        self.assertEqual(workspace.splitlines().count('exit=0'), 5)
+        self.assertIn('--target thumbv6m-none-eabi\nexit=0', workspace)
+        self.assertIn('--all-targets --quiet --message-format short -- -D warnings\nexit=0', workspace)
+        results = [s.split() for s in workspace.splitlines() if s.startswith('test result: ok.')]
+        self.assertEqual(len(results), 24)
+        self.assertEqual([sum(int(r[i]) for r in results) for i in (3, 5, 7)], [2554, 0, 193])
+        self.assertIn('suites=24 passed=2554 failed=0 ignored=193', workspace)
+        self.assertIn('local_a_idle_p99_us=179 local_aaaa_idle_p99_us=115 '
+                      'local_a_saturated_p99_us=116 local_aaaa_saturated_p99_us=62', slow)
+        self.assertIn('upstream_budget_ms=1500 answers_drained_ms=1505 upstream_rejected=1 '
+                      'upstream_deadlines=68 tcp_dns_flow_limit=1', slow)
+        self.assertIn('test result: ok. 1 passed; 0 failed; 0 ignored;', slow)
+
+    def test_discovery_build_workspace_and_saturated_dns(self):
+        path = log_path('').parent / '2026-12-29-direct' / 'windows-052-checks.txt'
+        log = path.read_text(encoding='ascii')
+        self.assertEqual(log.count('cargo check --locked -j 1 --no-default-features'), 4)
+        self.assertIn('--target thumbv6m-none-eabi\nexit=0', log)
+        self.assertIn('--all-targets --quiet --message-format short -- -D warnings\nexit=0', log)
+        self.assertEqual(log.splitlines().count('exit=0'), 7)
+        workspace, pressure = log.split('  dns-052-ice.log\n')
+        results = [line.split() for line in workspace.splitlines() if line.startswith('test result: ok.')]
+        self.assertEqual(len(results), 24)
+        self.assertEqual([sum(int(r[i]) for r in results) for i in (3, 5, 7)], [2543, 0, 191])
+        self.assertIn('suites=24 passed=2543 failed=0 ignored=191', workspace)
+        self.assertIn('local_a_idle_p99_us=96 local_aaaa_idle_p99_us=99 '
+                      'local_a_saturated_p99_us=83 local_aaaa_saturated_p99_us=85', pressure)
+        self.assertIn('upstream_budget_ms=1500 answers_drained_ms=1502 upstream_rejected=1 '
+                      'upstream_deadlines=68 tcp_dns_flow_limit=1', pressure)
+        self.assertIn('test result: ok. 1 passed; 0 failed; 0 ignored;', pressure)
+
+    def test_cancellable_dial_workspace_and_targeted_repetitions(self):
+        self.check_dial_workspace('cancel', CANCEL_DLL, 2562, 2417, 47)
+        selected = self.check_dial_workspace('ack', ACK_DLL, 2569, 2424, 56)
+        native = self.check_dial_workspace('native', NATIVE_DLL, 2570, 2425, 59)
+        before = set(re.findall(r'^test (.*) \.\.\. ok$', selected, re.M))
+        after = set(re.findall(r'^test (.*) \.\.\. ok$', native, re.M))
+        self.assertLess(before, after)
+        self.assertEqual({name.split('::')[-1] for name in after - before}, {
+            'mobile_roots_load_hashed_pem_files_without_merging_stores',
+            'tls_snapshots_follow_verification_time_in_both_directions',
+            'fragmented_tls_retry_accepts_optional_dummy_ccs_and_rejects_malformed_records',
+        })
+        for case in ('racing_refills_after_asynchronous_refusals_and_reports_the_socket_error',
+                     'mesh_tcp_sender_lives_until_detached_socket_is_released',
+                     'mesh_tcp_ack_wrap_and_tuple_reuse_do_not_change_data_or_other_connections',
+                     'mesh_tcp_ipv4_recovers_when_both_acknowledgements_are_lost',
+                     'mesh_tcp_ipv6_recovers_when_both_acknowledgements_are_lost'):
+            self.assertIn('::' + case + ' ... ok\n', selected)
+
+    def test_final_workspace_and_ohos_cross_check(self):
+        text = (DIRECT / 'windows-052-checks-final.txt').read_text(encoding='ascii')
+        checks, default, full = text.split('cargo test --locked --workspace -j 1 --quiet')
+        self.assertEqual(checks.splitlines().count('exit=0'), 7)
+        self.assertEqual(checks.count('--no-default-features'), 4)
+        self.assertEqual(checks.count('--all-targets -- -D warnings'), 2)
+        self.assertIn('--target thumbv6m-none-eabi\n', checks)
+        self.assertIn('cargo fmt --all -- --check\n', checks)
+        self.assertTrue(full.startswith(' --all-features\n'))
+        full, cross = full.split('RUSTFLAGS=-D warnings\n')
+        for part, passed, ignored in ((default, 2425, 171), (full, 2570, 193)):
+            results = re.findall(r'^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;', part, re.M)
+            self.assertEqual(len(results), 24)
+            self.assertEqual([sum(map(int, column)) for column in zip(*results)], [passed, ignored])
+            self.assertIn(f'suites=24 passed={passed} failed=0 ignored={ignored}', part)
+        self.assertIn('cargo check --locked --all-features --lib --tests --target aarch64-unknown-linux-ohos', cross)
+        self.assertIn('Finished `dev` profile', cross)
+        self.assertTrue(cross.endswith('exit=0\n'))
+
+    def test_native_preserves_resource_failures_separately_from_completed_checks(self):
+        initial = (DIRECT / 'windows-052-native-initial.txt').read_text(encoding='ascii')
+        self.assertIn('FreeVirtualMemory was 53240 KiB', initial)
+        self.assertIn('process exit status was 3221225773', initial)
+        self.assertIn('rustc-LLVM ERROR: out of memory', initial)
+        self.assertEqual(re.findall(r'memory allocation of (\d+) bytes failed', initial), ['294912', '28672'])
+        self.assertNotIn('test result:', initial)
+        checks = (DIRECT / 'windows-052-checks-native.txt').read_text(encoding='ascii')
+        joint = (DIRECT / 'windows-052-joint-native.txt').read_text(encoding='ascii')
+        derp = (DIRECT / 'windows-052-derper-native.txt').read_text(encoding='ascii')
+        suite, = re.findall(r'^[0-9a-f]{64}  suite-052-native\.exe$', checks, re.M)
+        self.assertIn(suite, joint)
+        self.assertIn(suite.replace('  ', ' '), derp)
+
+    def test_native_abi_and_official_sing_box_cover_all_selected_cases(self):
+        text = (DIRECT / 'windows-052-interop-native.txt').read_text(encoding='ascii')
+        abi, peer = text.split('Official sing-box 1.14.11.')
+        self.assertIn(NATIVE_DLL.split()[0] + ' corduit.dll', abi)
+        self.assertIn('-Wall -Wextra -Werror', abi)
+        for name in ('c11.exe', 'cpp17.exe'):
+            self.assertRegex(abi, rf'(?m)^[0-9a-f]{{64}} {re.escape(name)} exit=0$')
+        self.assertIn(SING_BOX.replace(' ', '  '), peer)
+        self.assertIn(sha256(Path(check_sing_box.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest(), peer)
+        self.assertCountEqual(re.findall(r'^[\w:]+$', peer, re.M), check_sing_box.TESTS)
+        self.assertEqual(re.findall(r'^test result: ok\. (\d+) passed; 0 failed; 0 ignored;', peer, re.M),
+                         ['25', '1', '7'])
+        self.assertIn('suites=3 passed=33 failed=0 ignored=0', peer)
+
+    def test_openssl_retry_with_and_without_vision_before_and_after_tls_change(self):
+        text = (DIRECT / 'windows-052-tls-native.txt').read_text(encoding='ascii')
+        header, *trials = text.strip().split('\n\n')
+        script = Path(__file__).with_name('check_tls_retry.py')
+        self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest(), header)
+        order = [('ack', ACK_DLL), ('native', NATIVE_DLL)]
+        expected = [dict(vision=vision, hello_retry=retry, tls='TLSv1.3', group='x25519', bytes_each_direction=4099)
+                    for vision in (False, True) for retry in (False, True)]
+        for index, (trial, (build, dll)) in enumerate(zip(trials, order + order[::-1] + order, strict=True)):
+            stamp, library, version, *records = trial.splitlines()
+            self.assertEqual(library, dll.replace(' ', '  '))
+            self.assertTrue(version.startswith('OpenSSL 3.5.9 '))
+            self.assertEqual(list(map(json.loads, records)), expected)
+            raw = '\r\n'.join([dll, version, *records]) + '\r\n'
+            self.assertEqual(stamp, f'{sha256(raw.encode()).hexdigest()}  openssl-{build}-{1 + index // 2}.log')
+
+    def test_http_port_collision_and_two_thread_retests(self):
+        text = (DIRECT / 'windows-052-http-ack.txt').read_text(encoding='ascii')
+        initial, runs = text.split('Direct runs of that executable with --test-threads=2 --color=never.')
+        self.assertIn('literal_cidr_forwards_large_response_without_waiting_for_origin_eof', initial)
+        self.assertIn('Failed to bind Mixed listener to 127.0.0.1:60571 (os error 10048)', initial)
+        self.assertIn('test result: FAILED. 1 passed; 1 failed;', initial)
+        self.assertEqual(re.findall(r'  http-ack-(\d+)\.log\n', runs), [str(n) for n in range(1, 13)])
+        self.assertEqual(runs.count('test result: ok. 2 passed; 0 failed; 0 ignored;'), 12)
+        self.assertEqual(runs.count('suites=1 passed=2 failed=0 ignored=0'), 12)
+        self.assertEqual(runs.splitlines().count('exit=0'), 2)
+        self.assertNotIn('FAILED', runs)
+
+    def test_tunnel_retests_native_abi_and_embedded_policy(self):
+        text = (DIRECT / 'windows-052-interop-ack.txt').read_text(encoding='ascii')
+        abi, rest = text.split('\ntunnels-ack-1\n')
+        self.assertIn(ACK_DLL.split()[0] + ' corduit.dll', abi)
+        self.assertIn('c11.exe exit=0', abi)
+        self.assertIn('cpp17.exe exit=0', abi)
+        tunnels, rest = rest.split('\nsing-box-ack-1\n')
+        self.assertEqual(len(re.findall(r'^engine::.* \.\.\. ok$', tunnels, re.M)), 65)
+        self.assertEqual(len(re.findall(r'^engine::.* \.\.\. ignored$', tunnels, re.M)), 18)
+        self.assertIn('::connect_ip_upgrade_carries_both_families_full_mtu_multi_reply_and_tcp_fin ... ok', tunnels)
+        self.assertIn('::encrypted_tunnel_demultiplexes_concurrent_udp_and_tcp_half_close_in_both_families ... ok', tunnels)
+        self.assertIn(SING_BOX.replace(' ', '  '), tunnels)
+        peer, policy = rest.split('Profile policy module,')
+        self.assertCountEqual(re.findall(r'^[\w:]+$', peer, re.M), check_sing_box.TESTS)
+        self.assertIn('suites=3 passed=33 failed=0 ignored=0', peer)
+        bridge = (DIRECT / 'windows-052-bridge-ack.txt').read_text(encoding='ascii')
+        wasm, = re.findall(r'^[\da-f]{64}  corduit_profile_policy\.wasm$', bridge, re.M)
+        self.assertIn(wasm, policy)
+        self.assertIn('compiled_policy_handles_a_subscription_with_512_endpoints', policy)
+        self.assertIn('local_ffi_applies_real_wasm_and_preserves_providers', policy)
+        self.assertEqual(re.findall(r'^suites=1 passed=(\d+) failed=0 ignored=0$', policy, re.M), ['5', '5', '1'])
+
+    def check_dial_workspace(self, build, dll, full_count, default_count, focused_count):
+        text = (DIRECT / f'windows-052-checks-{build}.txt').read_text(encoding='ascii')
+        checks, all_features, default = text.split('cargo test --locked --workspace -j 1 --quiet')
+        self.assertEqual(checks.splitlines().count('exit=0'), 7)
+        self.assertEqual(checks.count('--no-default-features'), 4)
+        self.assertEqual(checks.count('--all-targets -- -D warnings'), 2)
+        self.assertIn('--target thumbv6m-none-eabi\nexit=0', checks)
+        self.assertTrue(all_features.startswith(' --all-features\n'))
+        default, selected = default.split('All features test executable')
+        for run, passed, ignored in [(all_features, full_count, 193), (default, default_count, 171)]:
+            rows = [s.split() for s in run.splitlines() if s.startswith('test result:')]
+            self.assertEqual(len(rows), 24)
+            self.assertEqual([sum(int(r[i]) for r in rows) for i in (3, 5, 7)], [passed, 0, ignored])
+        self.assertIn(dll.replace(' ', '  '), default)
+        self.assertEqual(selected.count(f'test result: ok. {focused_count} passed; 0 failed; 0 ignored;'), 3)
+        self.assertEqual(len(set(re.findall(r'^test (.*) \.\.\. ok$', selected, re.M))), focused_count)
+        for case in ('derp_region_cancellation_during_dns_discards_the_late_answer',
+                     'speed_path_cancellation_follows_the_proxy_dial_but_not_the_next_request',
+                     'cancelled_lookup_keeps_its_permit_until_the_worker_finishes',
+                     'cancellable_connect_checks_socket_errors_and_returns_a_blocking_stream'):
+            self.assertIn('::' + case + ' ... ok\n', selected)
+        return selected
+
+    def test_concurrent_proxy_dial_closes_losing_sockets_before_return(self):
+        text = (DIRECT / 'windows-052-tcp-race.txt').read_text(encoding='ascii')
+        old, current = text.split('Allow up to two seconds')
+        script = Path(__file__).with_name('check_tcp_race.py')
+        self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest(), current)
+        self.assertEqual(old.count('could not observe the control SYNs'), 1)
+        self.assertNotIn('could not observe the control SYNs', current)
+        self.assertEqual(text.count('losing IPv4 sockets remained open'), 9)
+        for part, first, stop in [(old, 1, 4), (current, 5, 11)]:
+            runs = re.findall(r'  backlog-(\w+)-(\d+)\.log\n(.*)\n(.*)\n(\{.*\})$', part, re.M)
+            order = [(name, str(n)) for n in range(first, stop)
+                     for name in (('cancel', 'race') if n % 2 else ('race', 'cancel'))]
+            if first == 5:
+                order.extend(('ack', str(n)) for n in range(1, 4))
+            self.assertEqual([(row[0], row[1]) for row in runs], order)
+            for name, _, dll, peer, data in runs:
+                self.assertEqual(dll, DIAL_BUILDS[name])
+                self.assertEqual(peer, SING_BOX)
+                row = json.loads(data)
+                if first == 5:
+                    self.assertEqual(row['control'], [1, 1])
+                self.assertEqual((row['transfers'], row['bytes_each_direction']), (24, 32771))
+                self.assertEqual(row['before']['syn_sent'], [0, 0])
+                self.assertEqual(row['after']['syn_sent'], [24, 24] if name == 'cancel' else [0, 0])
+                for sample in [row['before'], row['after']]:
+                    self.assertGreater(sample['private_bytes'], 0)
+                    self.assertGreater(sample['threads'], 0)
+
+    def test_linux_derp_stop_and_winner_cleanup(self):
+        initial = (DIRECT / 'linux-052-ack-initial.txt').read_text(encoding='ascii')
+        self.assertIn("ModuleNotFoundError: No module named 'check_profile_paths'", initial)
+        self.assertIn(ACK_SO + '  target/debug/libcorduit.so', initial)
+        self.assertNotIn('alias_discovery', initial)
+        for build in ('race', 'ack', 'native'):
+            log = (DIRECT / f'linux-052-dial-{build}.txt').read_text(encoding='ascii')
+            before, rest = log.split('\nafter\n')
+            if build == 'race':
+                self.assertIn('"stop_ms": 4998', before)
+                self.assertIn('"syn_during_tls": [0, 1], "remaining": [0, 1]', before)
+                self.assertIn('before_exit=1', before)
+                self.assertIn('race_exit=1', before)
+            checks, peers = rest.split('\ninterop\n')
+            script = Path(__file__).with_name('check_derp_cancel.py')
+            self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest(), checks)
+            for filename in ('target/debug/libcorduit.so', f'guest-052-{"cancel" if build == "race" else build}.tar.gz'):
+                hashes = re.findall(r'^([0-9a-f]{64})  ' + re.escape(filename) + '$', rest, re.M)
+                self.assertEqual(len(hashes), 2)
+                self.assertEqual(hashes[0], hashes[1])
+            rows = [json.loads(s) for s in checks.splitlines() if s.startswith('{')]
+            self.assertEqual(len(rows), 15)
+            self.assertEqual([r['syn_sent'] for r in rows if 'stop_ms' in r], [[1, 0], [0, 1], [1, 1]] * 3)
+            self.assertEqual([r['winner'] for r in rows if 'winner' in r], [4, 6] * 3)
+            if build == 'native':
+                self.assertEqual([r['stop_ms'] for r in rows if 'stop_ms' in r], [93, 94, 92, 93, 93, 93, 93, 96, 97])
+                self.assertIn('test result: ok. 106 passed; 0 failed; 23 ignored;', peers)
+                self.assertIn('::mobile_roots_load_hashed_pem_files_without_merging_stores ... ok', peers)
+                self.assertIn('::tls_snapshots_follow_verification_time_in_both_directions ... ok', peers)
+                self.assertIn('::fragmented_tls_retry_accepts_optional_dummy_ccs_and_rejects_malformed_records ... ok', peers)
+                self.assertEqual(peers.count('dual_stack_capture=ok ipv6_multicast=ok ula_tcp=ok'), 2)
+                self.assertNotIn(ACK_SO, checks)
+            if build == 'ack':
+                self.assertIn(ACK_BUNDLE, checks)
+                self.assertIn(ACK_SO + '  target/debug/libcorduit.so', checks)
+                self.assertEqual([r['stop_ms'] for r in rows if 'stop_ms' in r], [97, 94, 94, 94, 96, 97, 95, 97, 95])
+                self.assertIn('test result: ok. 103 passed; 0 failed; 23 ignored;', peers)
+            if build in ('ack', 'native'):
+                self.assertEqual(peers.count('::tcp_recovery::tests::mesh_tcp_'), 4)
+                self.assertIn('::racing_refills_after_asynchronous_refusals_and_reports_the_socket_error ... ok', peers)
+            for row in rows:
+                self.assertEqual(row['remaining'], [0, 0])
+                if 'winner' in row:
+                    self.assertEqual(row['syn_during_tls'], [0, 0])
+                else:
+                    self.assertLess(row['stop_ms'], 1000)
+            self.assertEqual(peers.count('Headscale passed with three registrations, verified clients and direct UDP blocked'), 3)
+            self.assertEqual(peers.count('test result: ok. 2 passed; 0 failed; 0 ignored;'), 3)
+            self.assertEqual(peers.count('routes_restored=ok'), 2)
+            self.assertEqual(peers.count('dns_before_and_after=A+AAAA'), 2)
+            rows = [json.loads(s) for s in peers.splitlines() if s.startswith('{')]
+            self.assertEqual([r['direction'] for r in rows], ['normal-out', 'normal-in', 'strict-out', 'strict-in'])
+            self.assertTrue(all(r['bytes'] == 1048579 and r['alias_discovery'] for r in rows))
+            self.assertEqual(len({r['sha256'] for r in rows}), 4)
+
+    def test_native_dial_rechecks_both_queues_after_verified_transfers(self):
+        text = (DIRECT / 'windows-052-tcp-native.txt').read_text(encoding='ascii')
+        header, *trials = text.strip().split('\n\n')
+        script = Path(__file__).with_name('check_tcp_race.py')
+        self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest(), header)
+        self.assertEqual(len(trials), 3)
+        for n, trial in enumerate(trials, 1):
+            stamp, dll, peer, data = trial.splitlines()
+            self.assertEqual((dll, peer), (NATIVE_DLL, SING_BOX))
+            raw = '\r\n'.join([dll, peer, data]) + '\r\n'
+            self.assertEqual(stamp, f'{sha256(raw.encode()).hexdigest()}  backlog-native-{n}.log')
+            row = json.loads(data)
+            self.assertEqual(row['control'], [1, 1])
+            self.assertEqual((row['transfers'], row['bytes_each_direction']), (24, 32771))
+            self.assertEqual(row['before']['syn_sent'], [0, 0])
+            self.assertEqual(row['after']['syn_sent'], [0, 0])
+            self.assertEqual(row['after']['threads'], 14)
+
+    def test_documented_publisher_and_client_exchange_data_with_one_fixed_endpoint(self):
+        text = (DIRECT / 'windows-052-mesh-guide.txt').read_text(encoding='ascii')
+        prefix, records = text.split(NATIVE_DLL + '\n')
+        script = Path(__file__).with_name('check_mesh_guide.py')
+        self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest(), prefix)
+        guides = ['Paths-and-Mesh.md', 'Paths-and-Mesh.zh-CN.md']
+        for name in guides:
+            doc = (script.parents[1] / 'wiki' / name).read_text(encoding='utf-8')
+            templates = re.findall(r'^```yaml\n(socks-port: .*?)^```$', doc, re.M | re.S)
+            self.assertEqual(len(templates), 2)
+            self.assertIn(sha256(''.join(templates).encode()).hexdigest() + '  ' + name, prefix)
+        raw = (NATIVE_DLL + '\n' + records).replace('\n', '\r\n').encode()
+        for n in range(1, 4):
+            self.assertIn(f'{sha256(raw).hexdigest()}  native-guide-{n}.log', prefix)
+        self.assertEqual(list(map(json.loads, records.splitlines())), [
+            dict(guide=name, udp_family=family, tcp_targets=['office.mesh', '100.64.7.1', 'fd01:7::1'],
+                 bytes_each_way=32771, server_fin=True) for name in guides for family in (4, 6)])
+
+    def test_standalone_slow_doh_records_every_reply_and_process_boundary(self):
+        text = (DIRECT / 'windows-052-dns-standalone.txt').read_text(encoding='ascii')
+        self.assertEqual(text.count('sha256=4ABEFC7354C2E97F6BE96FBBC3182AE1F37B10AEABB5A0269EFEA42ECA9A6B8F'), 2)
+        self.assertEqual(re.findall(r'^trial=(\d+)$', text, re.M), ['1', '2', '3'] * 2)
+        self.assertEqual(text.count('test result: ok. 1 passed; 0 failed; 0 ignored;'), 6)
+        samples = re.findall(r'^local_a_idle_p99_us=(\d+) local_aaaa_idle_p99_us=(\d+) '
+                             r'local_a_saturated_p99_us=(\d+) local_aaaa_saturated_p99_us=(\d+)$', text, re.M)
+        self.assertEqual([tuple(map(int, sample)) for sample in samples], [
+            (91, 67, 61, 44), (83, 74, 61, 53), (84, 70, 41, 38),
+            (169, 71, 77, 55), (458, 84, 65, 49), (43, 64, 56, 49)])
+        drains = re.findall(r'^upstream_budget_ms=1500 answers_drained_ms=(\d+) upstream_rejected=1 '
+                            r'upstream_deadlines=68 tcp_dns_flow_limit=1$', text, re.M)
+        self.assertEqual(list(map(int, drains)), [1508, 1515, 1510, 1502, 1509, 1503])
+        boundaries = re.findall(r'^(start|end)=(\S+) (.+)$', text, re.M)
+        self.assertEqual([row[0] for row in boundaries], ['start', 'end'] * 6)
+        self.assertEqual([row[2] for row in boundaries], ['processes=java'] * 6 + ['cpu_ticks=java=162343750'] * 6)
+        times = [datetime.fromisoformat(row[1]) for row in boundaries]
+        self.assertEqual(times, sorted(set(times)))
+
+    def test_slow_doh_after_tcp_recovery(self):
+        text = (DIRECT / 'windows-052-dns-ack.txt').read_text(encoding='ascii')
+        self.assertIn('NativeCommandError', text)
+        self.assertIn('sha256=49E0E77EDEFA8392903F1CB9A90DD6BFCDAA690208B93619919B07C5B6BF11CF', text)
+        expected = [(43, 68, 57, 53, 1513), (51, 45, 68, 61, 1513), (57, 52, 60, 41, 1502),
+                    (47, 51, 53, 49, 1504), (53, 57, 54, 48, 1515), (49, 54, 57, 44, 1511)]
+        self.check_pressure_trials(text, expected, 'cpu_ticks=java=131406250,java=209687500')
+
+    def test_slow_doh_after_tls_and_system_ca_changes(self):
+        text = (DIRECT / 'windows-052-dns-native.txt').read_text(encoding='ascii')
+        self.assertIn('sha256=2DC4DB0D9E8156CF72AED290044FA7066EF15814DA26EA12BA1D0A80A5880035', text)
+        expected = [(88, 60, 70, 73, 1501), (137, 63, 50, 41, 1501), (67, 39, 48, 44, 1512),
+                    (45, 39, 44, 38, 1512), (113, 37, 42, 40, 1508), (47, 38, 58, 52, 1511)]
+        self.check_pressure_trials(text, expected, 'cpu_ticks=java=126250000,java=232968750')
+
+    def check_pressure_trials(self, text, expected, cpu_ticks):
+        _, *runs = text.split('trial=')
+        times = []
+        for n, (run, (a, aaaa, busy_a, busy_aaaa, elapsed)) in enumerate(zip(runs, expected, strict=True), 1):
+            trial, start, local, pressure, result, end = run.strip().splitlines()
+            self.assertEqual(trial, str(n))
+            self.assertEqual(local, f'local_a_idle_p99_us={a} local_aaaa_idle_p99_us={aaaa} '
+                             f'local_a_saturated_p99_us={busy_a} local_aaaa_saturated_p99_us={busy_aaaa}')
+            self.assertEqual(pressure, f'upstream_budget_ms=1500 answers_drained_ms={elapsed} upstream_rejected=1 '
+                             'upstream_deadlines=68 tcp_dns_flow_limit=1')
+            self.assertTrue(result.startswith('test result: ok. 1 passed; 0 failed; 0 ignored;'))
+            for key, boundary in [('start', start), ('end', end)]:
+                stamp, ticks = boundary.split()
+                times.append(datetime.fromisoformat(stamp.removeprefix(key + '=')))
+                self.assertEqual(ticks, cpu_ticks)
+        self.assertEqual(times, sorted(set(times)))
+
+    def test_mesh_roaming_trials(self):
+        folder = log_path('').parent / '2026-12-29-direct'
+        for build, times in [('wake', [7244, 7225, 7245]), ('ice', [7233, 7247, 7247]),
+                             ('routing', [7235, 7250, 7250]), ('lan', [7274, 7261, 7277]),
+                             ('ack', [7992, 7994, 7238])]:
+            mesh = (folder / f'linux-052-mesh-{build}.txt').read_text(encoding='utf-8')
+            _, *runs = mesh.split('trial=')
+            for i, (run, elapsed) in enumerate(zip(runs, times, strict=True), 1):
+                self.assertEqual(run.splitlines()[0], str(i))
+                for name in ['port-preserving', 'remapped', 'ipv6', 'roaming']:
+                    self.assertEqual(run.count(f'{name} passed, bidirectional ICE, 12 dual-stack UDP '
+                                               'exchanges and 6 TCP streams via IPv4, IPv6 and .mesh'), 1)
+                self.assertIn(f'authenticated SNAT port change 42000 -> 42011 in {elapsed} ms', run)
+
+    def linux_tun_rows(self, build, bundle, driver):
+        source = 'ack' if build == 'clean' else build
+        groups = ['dial' if source == 'ack' else 'headscale', 'mesh', 'tun']
+        if source in ('routing', 'lan', 'ack'):
+            groups.append('profile')
+        for group in groups:
+            text = (DIRECT / f'linux-052-{group}-{source}.txt').read_text(encoding='utf-8')
+            self.assertIn(bundle, text)
+        tun = (DIRECT / f'linux-052-tun-{build}.txt').read_text(encoding='utf-8')
+        header, *runs = tun.split('trial=')
+        self.assertIn(bundle, header)
+        self.assertIn(driver, header)
+        self.assertEqual(len(runs), 3)
+        rows = []
+        for i, run in enumerate(runs, 1):
+            lines = run.strip().splitlines()
+            self.assertEqual(lines[0], str(i))
+            self.assertEqual([line.split()[1] for line in lines[1:5]], [f'lane={n}' for n in range(4)])
+            row = {k: int(v) for line in lines[5:] for k, v in (item.split('=') for item in line.split()) if v.isdigit()}
+            self.assertEqual((row['lanes'], row['workload_ms'], row['tun_tcp_opened']), (4, 15000, 5))
+            self.assertEqual(row['tun_dns_queries'], row['dns_ok'] + 1)
+            self.assertEqual(row['tun_dns_responses'], row['tun_dns_queries'])
+            for field in ('short_tcp_failed', 'dns_failed', 'fastun_ingress_dns_drops', 'tun_stack_drops',
+                          'tun_egress_drops', 'linux_tun_rx_dropped', 'linux_tun_tx_dropped', 'tun_udp_admission_drops'):
+                self.assertEqual(row[field], 0)
+            rows.append(row)
+        return rows
+
+    def test_linux_tun_and_mesh_use_the_same_source_bundle(self):
+        rows = self.linux_tun_rows('ice', '0ff1ffb32d3acd0d005a208ca950ec99380490f7ec00b2a4fd517ac67fac1550  guest-052-ice.tar.gz',
+                                  'b63157d71a9b0adc94fd9b7be524c0711054fde2282f01e61c3705c9babee0a3')
+        self.assertEqual([r['fastun_ingress_drops'] for r in rows], [204, 476, 98])
+        self.assertEqual([round(r['bytes'] * 1000 / r['elapsed_ms'] / 2**20, 2) for r in rows],
+                         [371.67, 400.64, 406.62])
+        self.assertEqual([sum(r[key] for r in rows) for key in ('bytes', 'short_tcp_ok', 'dns_ok',
+                                                                'origin_retransmitted_segments')],
+                         [18_687_328_256, 7442, 7755, 2592])
+        self.assertEqual([median(r[key] for r in rows) for key in ('short_tcp_p99_us', 'dns_p99_us', 'rss')],
+                         [2435, 2060, 16_039_936])
+
+    def test_linux_application_routing_and_tun(self):
+        rows = self.linux_tun_rows('routing', '41851000ecc8c4a85e6af4cac82d303982b01ae8543cebd03dcfa585cae68da1  guest-052-registered.tar.gz',
+                                  '779ec88b3eca38491bb46746b277979a036ca7de0ada8488749c32678db113a2')
+        self.assertEqual([r['fastun_ingress_drops'] for r in rows], [763, 410, 646])
+        self.assertEqual([round(r['bytes'] * 1000 / r['elapsed_ms'] / 2**20, 2) for r in rows],
+                         [392.27, 420.02, 421.48])
+        self.assertEqual([sum(r[key] for r in rows) for key in ('bytes', 'short_tcp_ok', 'dns_ok',
+                                                                'origin_retransmitted_segments')],
+                         [19_529_007_104, 7432, 7790, 2313])
+        self.assertEqual([median(r[key] for r in rows) for key in ('short_tcp_p99_us', 'dns_p99_us', 'rss')],
+                         [2338, 1941, 16_433_152])
+        before = (DIRECT / 'linux-052-h2-before.txt').read_text()
+        self.assertIn('  left: 1\n right: 3\n', before)
+        self.assertIn('test result: FAILED. 52 passed; 1 failed;', before)
+        after = (DIRECT / 'linux-052-headscale-routing.txt').read_text()
+        self.assertEqual(after.count('::proxy_owner_h2_rechecks_rules_between_authenticated_streams ... '), 6)
+        self.assertEqual(after.count('test result: ok. 1 passed; 0 failed; 0 ignored;'), 5)
+        self.assertIn('::live_local_endpoints_identify_the_owner ... ok', after)
+        self.assertIn('test result: ok. 53 passed; 0 failed; 22 ignored;', after)
+
+    def test_linux_tun_on_duplex_recovery_build(self):
+        driver = '9ecb46da669a068f508c56ce0624b2fb7a2e17de7e2ad799de91a17a8099447a'
+        rows = self.linux_tun_rows('ack', ACK_BUNDLE, driver)
+        self.assertEqual([r['fastun_ingress_drops'] for r in rows], [263, 280, 486])
+        self.assertEqual([round(r['bytes'] * 1000 / r['elapsed_ms'] / 2**20, 2) for r in rows],
+                         [242.36, 261.01, 270.07])
+        self.assertEqual([sum(r[key] for r in rows) for key in ('bytes', 'short_tcp_ok', 'dns_ok',
+                                                                'origin_retransmitted_segments')],
+                         [12_320_636_928, 6511, 6974, 1395])
+        self.assertEqual([median(r[key] for r in rows) for key in ('short_tcp_p99_us', 'dns_p99_us', 'rss')],
+                         [7314, 4405, 16_211_968])
+        rows = self.linux_tun_rows('clean', ACK_BUNDLE, driver)
+        self.assertEqual([r['fastun_ingress_drops'] for r in rows], [964, 467, 1043])
+        self.assertEqual([round(r['bytes'] * 1000 / r['elapsed_ms'] / 2**20, 2) for r in rows],
+                         [424.80, 385.31, 397.68])
+        self.assertEqual([sum(r[key] for r in rows) for key in ('bytes', 'short_tcp_ok', 'dns_ok',
+                                                                'origin_retransmitted_segments')],
+                         [19_144_638_464, 7448, 7768, 2462])
+        self.assertEqual([median(r[key] for r in rows) for key in ('short_tcp_p99_us', 'dns_p99_us', 'rss')],
+                         [2317, 2021, 16_199_680])
+        for build in ('ack', 'clean'):
+            text = (DIRECT / f'linux-052-tun-{build}.txt').read_text(encoding='ascii')
+            original = text[text.index(ACK_BUNDLE):].replace('  target/release/', '  /home/runner/corduit-tun-load/target/release/')
+            self.assertEqual(sha256(original.encode()).hexdigest(), text.split()[0])
+        start, end = re.findall(r'^(?:start|end) (\S+) java=\d+,java=\d+,qemu-system-x86_64=\d+$', text, re.M)
+        self.assertGreater((datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds(), 45)
+
+    def test_dual_stack_tun_and_localsend(self):
+        rows = self.linux_tun_rows('lan', LAN_BUNDLE, '61c515fb23c60f3a455946acf224ed2e4ed60ac6ebfc6ace961c49f868784a26')
+        self.assertEqual([r['fastun_ingress_drops'] for r in rows], [191, 88, 482])
+        self.assertEqual([sum(r[key] for r in rows) for key in ('bytes', 'short_tcp_ok', 'dns_ok',
+                                                                'origin_retransmitted_segments')],
+                         [17_506_107_392, 7322, 7652, 2431])
+        self.assertEqual([median(r[key] for r in rows) for key in ('short_tcp_p99_us', 'dns_p99_us', 'rss')],
+                         [2745, 2320, 15_835_136])
+        text = (DIRECT / 'linux-052-localsend.txt').read_text(encoding='ascii')
+        header, *runs = text.split('trial=')
+        self.assertIn('invalid DNS response for type 28', header)
+        self.assertEqual(len(runs), 3)
+        files = set()
+        for i, run in enumerate(runs, 1):
+            self.assertEqual(run.splitlines()[0], str(i))
+            self.assertIn(LAN_SO + '  target/debug/libcorduit.so', run)
+            self.assertIn(LAN_BUNDLE, run)
+            self.assertIn('70149052a0b17f8a93d309d9caae1a0a89e6daebab53544ce348fb53159ab9d3  localsend-cli', run)
+            transfers = [json.loads(line) for line in run.splitlines() if line.startswith('{')]
+            self.assertEqual([r['direction'] for r in transfers], ['normal-out', 'normal-in', 'strict-out', 'strict-in'])
+            for mode in ('normal', 'strict'):
+                for event in ('dual_stack_capture=ok ipv6_multicast=ok ula_tcp=ok',
+                              'dns_before_and_after=A+AAAA', 'routes_restored=ok'):
+                    self.assertEqual(run.splitlines().count(f'{mode} {event}'), 1)
+            for item in transfers:
+                self.assertIs(item['alias_discovery'], True)
+                self.assertGreater(item['receiver_announcements'], 0)
+                self.assertEqual(item['bytes'], 1048579)
+                self.assertRegex(item['sha256'], r'^[a-f0-9]{64}$')
+                files.add(item['sha256'])
+        self.assertEqual(len(files), 12)
+
+    def test_ipv6_proxy_combinations_and_pinned_cold_udp(self):
+        text = (DIRECT / 'windows-052-ipv6.txt').read_text(encoding='utf-8')
+        before, *trials = text.split('trial=')
+        self.assertIn('TimeoutError: timed out', before)
+        self.assertIn('sing_box_hysteria_v2_falls_back_from_silent_ipv4_to_ipv6 ... ok', before)
+        self.assertEqual(len(trials), 3)
+        for i, trial in enumerate(trials, 1):
+            self.assertEqual(trial.splitlines()[:3], [str(i), IPV6_DLL, SING_BOX])
+            rows = [json.loads(line) for line in trial.splitlines() if line.startswith('{')]
+            expected = []
+            for proxy in ('http', 'socks5', 'ss'):
+                for server, concurrent, pinned in [('::1', False, False), ('[::1]', False, False),
+                                                   ('only.test', False, False), ('dual.test', False, False),
+                                                   ('dual.test', True, False), ('dual.test', False, True)]:
+                    expected.append(dict(proxy=proxy, server=server, concurrent=concurrent, pinned=pinned,
+                                         dns=[1, 28] if server.endswith('.test') and not pinned else [],
+                                         tcp=2, udp=0 if proxy == 'http' else 2,
+                                         udp_first=proxy != 'http' and not (proxy == 'ss' and
+                                                                            server == 'dual.test' and not pinned)))
+            self.assertEqual(rows, expected)
+
+        for build, dll in DIAL_BUILDS.items():
+            repeated = (DIRECT / f'windows-052-ipv6-{build}.txt').read_text(encoding='ascii').splitlines()
+            self.assertEqual(repeated[5:7], [dll, SING_BOX])
+            self.assertEqual(list(map(json.loads, repeated[7:])), expected)
+            log_hash = sha256(('\r\n'.join(repeated[5:]) + '\r\n').encode()).hexdigest()
+            self.assertEqual(repeated[2:5], [f'{log_hash}  {build}-ipv6-{n}.log' for n in range(1, 4)])
+
+    def test_wininet_and_wintun_discovery(self):
+        before, final = (DIRECT / 'windows-052-lan.txt').read_text().split('Lease, WFP and Wintun verification')
+        self.assertIn('0x80070057', before)
+        self.assertIn('bypass=::1 set=87', before)
+        self.assertIn('bypass=[fd*] v4=P ula=D', before)
+        self.assertEqual(final.splitlines().count('exit=0'), 3)
+        for version in (4, 6):
+            self.assertIn(f'CORDUIT_WININET_LAN_V{version} default_client=direct', final)
+        for group in ('224.0.0.167', '224.0.0.251', '224.0.0.252', '239.255.255.250'):
+            self.assertIn(f'discovery={group} multicast=received unicast=received', final)
+        _, *trials = (DIRECT / 'windows-052-wintun-lan.txt').read_text().split('trial=')
+        self.assertEqual(len(trials), 8)
+        for i, trial in enumerate(trials):
+            name = 'relay' if i % 4 in (0, 3) else 'updated'
+            self.assertTrue(trial.startswith(f'{1+i//2} driver={name}.exe\n'))
+            self.assertIn('exit=0', trial.splitlines())
+            values = dict(re.findall(r'(\w+)=(\d+)', trial))
+            self.assertEqual(values['tun_stack_drops'], values['tun_udp_non_unicast_drops'])
+            for key in ('short_tcp_failed', 'dns_failed', 'tun_udp_opened', 'tun_udp_admission_drops', 'tun_egress_drops'):
+                self.assertEqual(values[key], '0')
+
+    def test_isolated_headscale_trials(self):
+        folder = log_path('').parent / '2026-12-29-direct'
+        for suffix, suite in [('', '5b78348dd3c62e416b331cb1d9452c8dd11c5b7a3fae61beae3d006f64f33c79'),
+                              ('-link', '89b6594f9afa1b5f689c57148628f1bf4315699502f1bb703bee6da140b22d9d'),
+                              ('-state', '7e549da79e8d59578991354c24ffbed0bed7f6694f6e536a280691d54c72d379'),
+                              ('-ice', '3209e7a8dc608c2fe19f653fe61b5ad5f416e87058514fed54bf35b0be6dd878'),
+                              ('-routing', '0f9d46af744f6547dd3e46a3fc79b3ada33fd03ddf143151f022409328bce2fa'),
+                              ('-lan', 'a08d346e2af6de1554e45f149f506bc94afdb0382ef3a4d9d5391574f6bc3584')]:
+            hs = (folder / f'linux-052-headscale{suffix}.txt').read_text(encoding='utf-8')
+            self.assertNotRegex(hs, r'(?i)authkey=|hskey-|privkey:|BEGIN .*PRIVATE KEY|test result: failed')
+            header, *runs = hs.split('trial=')
+            self.assertIn('headscale version v0.29.9', header)
+            self.assertEqual(len(runs), 3)
+            for i, run in enumerate(runs, 1):
+                self.assertEqual(run.splitlines()[0], str(i))
+                self.assertIn('b40becb5d94675a05fa7ec11a5ccd0c5c92ecaf03aee80afd3b0c05ef1cfe746', run)
+                self.assertIn(suite + ' corduit-', run)
+                self.assertEqual(run.count('::control_plane_interop_with_headscale ... ok'), 1)
+                self.assertEqual(run.count('::derp_relay_interop_with_headscale ... ok'), 1)
+                self.assertEqual(run.count('test result: ok. 2 passed; 0 failed; 0 ignored;'), 1)
+                self.assertIn('Headscale passed with three registrations, verified clients and direct UDP blocked', run)
+        self.assertIn('test result: ok. 32 passed; 0 failed; 16 ignored;', (folder / 'linux-052-headscale-link.txt').read_text())
+        ice = (folder / 'linux-052-headscale-ice.txt').read_text(encoding='utf-8')
+        self.assertIn('test result: ok. 43 passed; 0 failed; 21 ignored;', ice)
+        self.assertIn('::mesh_upgrade_bounds_dual_stack_probes_and_discards_expired_pairs ... ok', ice)
+        state = (folder / 'linux-052-headscale-state.txt').read_text(encoding='utf-8')
+        self.assertIn('test result: ok. 39 passed; 0 failed; 19 ignored;', state)
+        self.assertIn('f6fca420f957ebe2d36c1ca74f20c516cec4728aa22a59bb4f7cf8a2dbfcb0c1  guest-052-state.tar.gz', state)
+        for name in ('tailscale_state_preserves_keys_and_rejects_invalid_files_before_dial',
+                     'typed_keys_reject_public_private_substitution', 'private_file_keeps_the_original_until_a_complete_write'):
+            self.assertIn(f'::{name} ... ok', state)
+
+    def test_derp_link_recovery_and_resource_limits(self):
+        folder = log_path('').parent / '2026-12-29-direct'
+        log = (folder / 'windows-052-derp.txt').read_text(encoding='utf-8')
+        def section(suffix):
+            block = log.split('  suite-052-' + suffix + '.exe\n')[1].split('\n\n')[0]
+            return block.splitlines()
+
+        before = section('link-before')
+        self.assertIn('IPv6 UDP request timed out', before[0])
+        self.assertTrue(before[-1].startswith('test result: FAILED. 1 passed; 1 failed;'))
+        for build, repeats, count in [('link', 6, 8), ('limits', 12, 3), ('state', 6, 18)]:
+            lines = section(build)
+            if build == 'state':
+                boundary = lines.index('Added tests in the 104-test joint run')
+                added = lines[boundary + 1:-1]
+                self.assertEqual(len(set(added)), 12)
+                self.assertTrue(set(added).issubset(lines[:boundary]))
+                self.assertTrue(lines[-1].startswith('test result: ok. 104 passed; 0 failed; 0 ignored;'))
+                lines = lines[:boundary]
+                self.assertEqual(sum('private_mesh_derp_first_datagram_after_' in test for test in added), 4)
+                for name in ('live_publisher_disconnect', 'same_region_publisher_reconnect',
+                             'derp_official_two_workers_sustain_simultaneous_traffic'):
+                    self.assertTrue(any(test.endswith(name) for test in added))
+            tests = [line for line in lines if '::' in line]
+            self.assertEqual(len(tests), count)
+            self.assertEqual(len(set(tests)), count)
+            results = [line for line in lines if line.startswith('test result: ')]
+            self.assertEqual(len(results), repeats)
+            for result in results:
+                self.assertTrue(result.startswith(f'test result: ok. {count} passed; 0 failed; 0 ignored;'))
+            if build == 'link':
+                self.assertTrue(set(before[1:-1]).issubset(tests))
+                self.assertTrue(any(test.endswith('after_same_region_reconnect') for test in tests))
+
+    def test_standalone_derper_failover_and_return(self):
+        self.check_derper(DIRECT / 'windows-052-derper.txt', 6, 18)
+        self.check_derper(DIRECT / 'windows-052-derper-routing.txt', 3, 19)
+        self.check_derper(DIRECT / 'windows-052-derper-hosts.txt', 3, 19, IPV6_DLL)
+        for build, dll in DIAL_BUILDS.items():
+            self.check_derper(DIRECT / f'windows-052-derper-{build}.txt', 3, 19, dll)
+
+    def test_idle_derp_client_reopens_only_the_retired_region(self):
+        text = (DIRECT / 'windows-052-derp-idle.txt').read_text(encoding='ascii')
+        header, *trials = text.strip().split('\n\n')
+        for name in ('check_derp_idle.py', 'check_derper.py', 'check_mesh_upgrade.py'):
+            raw = Path(__file__).with_name(name).read_bytes().replace(b'\r\n', b'\n')
+            self.assertIn(f'{sha256(raw).hexdigest()}  scripts/{name}', header)
+        self.assertEqual(len(trials), 3)
+        for index, trial in enumerate(trials, 1):
+            stamp, dll, peer, data = trial.splitlines()
+            self.assertEqual((dll, peer), (NATIVE_DLL, DERPER))
+            raw = '\r\n'.join([dll, peer, data, '']).encode()
+            self.assertEqual(stamp, f'{sha256(raw).hexdigest()}  native-idle-{index}.log')
+            self.check_idle_regions(json.loads(data))
+
+    def check_idle_regions(self, row):
+        self.assertTrue(89000 <= row.pop('idle_ms') <= 115000)
+        initial, resumed = row.pop('exchange_ms')
+        self.assertTrue(0 < initial < 10000 and 0 < resumed < 10000)
+        self.assertEqual(row, dict(client_regions=[[1, 2], [1], [1, 2]], publisher_regions=[1, 2],
+                                   selected=[2, 2], pings=[3, 3, 3], udp_echoes=[2, 2]))
+
+    def test_joint_suite_keeps_prior_interop_and_duplex_regressions(self):
+        def cases(name, count):
+            text = (DIRECT / f'windows-052-{name}.txt').read_text(encoding='ascii')
+            tests = re.findall(r'^\w+(?:::\w+)+$', text, re.M)
+            self.assertEqual(len(tests), count)
+            self.assertEqual(len(set(tests)), count)
+            self.assertIn(f'test result: ok. {count} passed; 0 failed; 0 ignored;', text)
+            return set(tests)
+
+        old = cases('hosts', 123)
+        new = cases('joint-ack', 132)
+        native = cases('joint-native', 135)
+        self.assertLess(new, native)
+        self.assertEqual({name.split('::')[-1] for name in native - new}, {
+            'mobile_roots_load_hashed_pem_files_without_merging_stores',
+            'tls_snapshots_follow_verification_time_in_both_directions',
+            'fragmented_tls_retry_accepts_optional_dummy_ccs_and_rejects_malformed_records',
+        })
+        self.assertLess(old, new)
+        self.assertEqual(sum('::tcp_recovery::tests::mesh_tcp_' in test for test in new - old), 4)
+        for case in ('sing_box_hysteria_v1_tcp_and_udp', 'sing_box_hysteria_v2_tcp_and_udp',
+                     'sing_box_tuic_v5_tcp_and_udp', 'private_mesh_two_devices_turn_dual_stack',
+                     'private_mesh_go_peer_checks_ice_and_encrypted_lookup'):
+            self.assertTrue(any(t.endswith('::' + case) for t in new))
+
+    def test_duplex_ack_stalls_and_in_flight_retests(self):
+        repro = (DIRECT / 'windows-052-ack-reproduction.txt').read_text(encoding='ascii')
+        self.assertEqual(re.findall(r'  left: (\d+)\n right: 32768', repro), ['4528', '4488'])
+        self.assertIn('test result: FAILED. 0 passed; 2 failed;', repro)
+        self.assertIn('test result: ok. 5 passed; 0 failed;', repro)
+        before = (DIRECT / 'windows-052-duplex-race.txt').read_text(encoding='ascii')
+        self.assertIn(RACE_DLL.replace(' ', '  '), before)
+        self.assertEqual(re.findall(r'live TCP transfer stalled at \[(\d+), \1\]', before),
+                         ['4528', '4488', '5768', '4488'])
+        self.assertEqual(before.count('  trace-race-'), 10)
+        snapshots = [json.loads(s[s.index('[['):]) for s in before.splitlines() if s.startswith('diagnose ')]
+        self.assertEqual(len(snapshots), 6)
+        for pair in snapshots:
+            self.assertEqual(len(pair), 2)
+            self.assertEqual(pair[0][0], pair[1][0])
+            for selected, valid, regions in pair:
+                self.assertTrue(valid)
+                self.assertEqual([region['id'] for region in regions if region['state'] == 'connected'], [selected])
+
+        after = (DIRECT / 'windows-052-duplex-ack.txt').read_text(encoding='ascii')
+        self.assertIn(ACK_DLL.replace(' ', '  '), after)
+        self.assertNotIn('RuntimeError', after)
+        streams, *trials = re.split(r'  ack-cut-\d+.log\n', after)
+        rows = [json.loads(s) for s in streams.splitlines() if s.startswith('{')]
+        self.assertEqual([r.pop('finish_ms') for r in rows], [[3197, 1199], [3201, 1169], [3183, 1200]])
+        self.assertEqual([r.pop('regional_drops') for r in rows], [[0, 2, 8], [0, 0, 4], [0, 0, 4]])
+        self.assertEqual(rows, [dict(families=[4, 6], selected=[1, 2, 1], tcp_connections=2,
+                                     bytes_each_way_per_cut=262175, client_tail_bytes=97, both_fins=True)] * 3)
+        self.assertEqual(len(trials), 16)
+        cuts = []
+        for trial in trials:
+            rows = [json.loads(s) for s in trial.splitlines() if s.startswith('{')]
+            self.assertEqual(len(rows), 5)
+            self.assertEqual([r['selected'] for r in rows[::2]], [1, 2, 1])
+            self.assertEqual([r['udp_echoes'] for r in rows[::2]], [2, 2, 2])
+            self.assertEqual([r['stopped'] for r in rows[1::2]], [1, 2])
+            self.assertEqual([r['host'] for r in rows[1::2]], ['100.64.7.2', 'fd01:7::2'])
+            cuts.extend(rows[1::2])
+        for r in cuts:
+            self.assertEqual(r['tcp_bytes_each'], 524319)
+            self.assertEqual(r['udp_sent'], [8, 8])
+            for echoed, delivered in zip(r['udp_echoed'], r['udp_delivered'], strict=True):
+                self.assertTrue(0 <= echoed <= delivered <= 8)
+        times = [r['tcp_finish_ms'] for r in cuts]
+        self.assertEqual((min(times), median(times), max(times)), (1152, 1212.5, 1815))
+        self.assertEqual([sum(r['udp_delivered'][i] for r in cuts) for i in range(2)], [30, 238])
+        self.assertEqual([sum(r['udp_echoed'][i] for r in cuts) for i in range(2)], [30, 233])
+
+    def test_native_derp_recovery_records_udp_loss_on_both_sides_of_shutdown(self):
+        text = (DIRECT / 'windows-052-duplex-native.txt').read_text(encoding='ascii')
+        streams, single = text.split('Separate --in-flight trials.')
+        self.assertIn(NATIVE_DLL.replace(' ', '  '), streams)
+        self.assertNotIn('RuntimeError', text)
+        rows = [json.loads(line) for line in streams.splitlines() if line.startswith('{')]
+        self.assertEqual([r.pop('regional_drops') for r in rows], [[0, 0, 3], [0, 2, 7], [0, 0, 4]])
+        self.assertEqual([r.pop('finish_ms') for r in rows], [[3212, 1188], [3214, 1243], [3253, 1179]])
+        self.assertEqual(rows, [dict(families=[4, 6], selected=[1, 2, 1], tcp_connections=2,
+                                     bytes_each_way_per_cut=262175, client_tail_bytes=97, both_fins=True)] * 3)
+        rows = [json.loads(line) for line in single.splitlines() if line.startswith('{')]
+        self.assertEqual(len(rows), 15)
+        stable = [row for row in rows if 'selected' in row]
+        self.assertEqual([r['selected'] for r in stable], [1, 2, 1] * 3)
+        self.assertEqual([r['udp_echoes'] for r in stable], [2] * 9)
+        self.assertEqual([r['drops'] for r in stable], [0, 0, 3, 0, 2, 7, 0, 1, 5])
+        cuts = [row for row in rows if 'stopped' in row]
+        self.assertEqual([r['stopped'] for r in cuts], [1, 2] * 3)
+        self.assertEqual([r['host'] for r in cuts], ['100.64.7.2', 'fd01:7::2'] * 3)
+        self.assertEqual([r['tcp_bytes_each'] for r in cuts], [524319] * 6)
+        self.assertEqual([r['tcp_finish_ms'] for r in cuts], [1184, 1182, 1149, 1158, 1183, 1132])
+        self.assertEqual([r['udp_sent'] for r in cuts], [[8, 8]] * 6)
+        for key in ('udp_delivered', 'udp_echoed'):
+            self.assertEqual([r[key] for r in cuts], [[0, 8], [2, 8]] + [[0, 8]] * 4)
+
+    def test_dual_stack_streams_survive_two_outages_and_half_close(self):
+        text = (DIRECT / 'windows-052-derper-stream.txt').read_text(encoding='ascii')
+        streams, single = text.split('Separate --in-flight trials')
+        self.assertIn(CANCEL_DLL.replace(' ', '  '), streams)
+        for name in ('check_derp_stream.py', 'check_derper.py', 'check_mesh_upgrade.py'):
+            raw = Path(__file__).with_name(name).read_bytes().replace(b'\r\n', b'\n')
+            self.assertIn(f'{sha256(raw).hexdigest()}  scripts/{name}', streams)
+        rows = [json.loads(s) for s in streams.splitlines() if s.startswith('{')]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual([r.pop('regional_drops') for r in rows], [[0, 1, 5], [0, 0, 4]] * 2)
+        first, second = zip(*(r.pop('finish_ms') for r in rows), strict=True)
+        self.assertEqual((min(first), median(first), max(first)), (3178, 3197, 3211))
+        self.assertEqual((min(second), median(second), max(second)), (1146, 1201.5, 1241))
+        self.assertEqual(rows, [dict(families=[4, 6], selected=[1, 2, 1], tcp_connections=2,
+                                     bytes_each_way_per_cut=262175, client_tail_bytes=97, both_fins=True)] * 4)
+        rows = [json.loads(s) for s in single.splitlines() if s.startswith('{')]
+        self.assertEqual(len(rows), 15)
+        self.assertEqual([r['drops'] for r in rows[4::5]], [0, 4, 3])
+        cuts = [r for r in rows if 'stopped' in r]
+        self.assertEqual([r['stopped'] for r in cuts], [1, 2] * 3)
+        self.assertEqual([r['tcp_bytes_each'] for r in cuts], [524319] * 6)
+        self.assertEqual([r['udp_sent'] for r in cuts], [[8, 8]] * 6)
+        for key in ('udp_delivered', 'udp_echoed'):
+            self.assertEqual([sum(r[key][group] for r in cuts) for group in range(2)], [8, 48])
+
+    def test_derper_loss_during_duplex_transfer_keeps_udp_outcomes_separate(self):
+        text = (DIRECT / 'windows-052-derper-transfer.txt').read_text(encoding='ascii')
+        active, steady = text.split('Without --in-flight.')
+        header, *runs = active.split('trial=')
+        self.assertIn(IPV6_DLL.replace(' ', '  '), header)
+        for name in ('check_derper.py', 'check_mesh_upgrade.py'):
+            source = Path(__file__).with_name(name).read_bytes().replace(b'\r\n', b'\n')
+            self.assertIn(f'{sha256(source).hexdigest()}  scripts/{name}', header)
+        self.assertEqual(len(runs), 4)
+
+        def records(section):
+            return [json.loads(line) for line in section.splitlines() if line.startswith('{')]
+
+        stable = records(steady)
+        self.assertEqual(stable, [dict(connected=regions, selected=selected, udp_echoes=2, drops=0)
+                                  for regions, selected in [({'1': 1, '2': 1}, 1), ({'2': 1}, 2), ({'1': 2}, 1)]])
+        transfers = []
+        for i, (run, drops) in enumerate(zip(runs, [[0, 0, 1], [0, 2, 2], [0, 0, 0], [0, 1, 6]], strict=True), 1):
+            self.assertEqual(run.splitlines()[0], str(i))
+            rows = records(run)
+            self.assertEqual(rows[::2], [dict(row, drops=d) for row, d in zip(stable, drops, strict=True)])
+            self.assertEqual([(row['stopped'], row['host']) for row in rows[1::2]], [(1, '100.64.7.2'), (2, 'fd01:7::2')])
+            transfers.extend(rows[1::2])
+        self.assertEqual([row['tcp_bytes_each'] for row in transfers], [524319] * 8)
+        self.assertEqual([row['tcp_finish_ms'] for row in transfers], [1198, 1185, 1196, 1185, 1160, 1181, 1181, 1196])
+        self.assertEqual([row['udp_sent'] for row in transfers], [[8, 8]] * 8)
+        for field in ('udp_delivered', 'udp_echoed'):
+            self.assertEqual([row[field] for row in transfers], [[0, 8]] * 2 + [[6, 8]] + [[0, 8]] * 5)
+
+    def check_derper(self, path, trials, count, dll=ROUTING_DLL):
+        text = path.read_text(encoding='utf-8')
+        self.assertNotRegex(text, r'(?i)privkey:|nodekey:|BEGIN .*PRIVATE KEY|test result: failed')
+        header, *runs = text.split('trial=')
+        self.assertIn(DERPER, header)
+        self.assertIn('tailscale.com@v1.104.4', header)
+        self.assertEqual(len(runs), trials)
+        self.check_derper_suite(runs[0], count)
+        if count == 19:
+            self.assertIn(dll, header)
+        for i, run in enumerate(runs, 1):
+            self.assertEqual(run.splitlines()[0], str(i))
+            rows = [json.loads(line) for line in run.splitlines() if line.startswith('{')]
+            self.check_derper_round(rows, upgrades=i <= 3)
+
+    def check_derper_suite(self, output, count):
+        self.assertIn(f'test result: ok. {count} passed; 0 failed; 0 ignored;', output)
+        tests = {line for line in output.splitlines() if line.startswith('test ') and line.endswith(' ... ok')}
+        self.assertEqual(len(tests), count)
+        if count == 19:
+            self.assertTrue(any('while_publisher_primary_is_registering' in t for t in tests))
+        return tests
+
+    def check_derper_round(self, rows, *, upgrades, drops=(0, 0, 0)):
+        direct, changes = rows[:-3], rows[-3:]
+        self.assertEqual([r['scenario'] for r in direct], ['reply', 'request', 'ipv6'] if upgrades else [])
+        for row in direct:
+            self.assertEqual(row['udp_echoes'], 2)
+            self.assertTrue(0 < row['elapsed_ms'] < 24000)
+            expected = (4, 2, 6) if row['scenario'] == 'ipv6' else (2, 0, 4)
+            self.assertEqual((row['mapped'], row['blocked_v4'], row['direct_family']), expected)
+        regions = [({'1': 1, '2': 1}, 1), ({'2': 1}, 2), ({'1': 2}, 1)]
+        self.assertEqual(changes, [dict(connected=connected, selected=selected, udp_echoes=2, drops=count)
+                                   for (connected, selected), count in zip(regions, drops, strict=True)])
+
+    def linux_dual_logs(self):
+        text = (DIRECT / 'linux-052-dual.txt').read_text(encoding='ascii')
+        self.assertNotRegex(text, r'(?i)privkey:|nodekey:|BEGIN .*PRIVATE KEY|test result: failed|Traceback')
+        header, *chunks = re.split(r'\n\[([\w-]+)\]\n', text)
+        self.assertIn('7f903c2f2a5125b83481d3cd8b9610e50ca8afcc0a8c9137b56729bfcb5bf331  guest-052-dual.tar.gz', header)
+        self.assertIn('tailscale.com@v1.104.4 h1:3UXjZjDdD3o3FTYcdFARD1ZLyHOHdhQYqdYOjvbHSpk=', header)
+        for program in (DUAL_SO, DUAL_SUITE, LINUX_DERPER, LINUX_SING_BOX):
+            digest, name = program.split()
+            path = 'target/debug/' + name if program == DUAL_SO else name
+            self.assertIn(f'{digest}  {path}', header)
+        for name in ('derper', 'derp_stream', 'derp_idle', 'mesh_upgrade', 'mesh_guide', 'profile_paths',
+                     'ipv6_proxies', 'tunnel_peers'):
+            script = Path(__file__).with_name(f'check_{name}.py')
+            digest = sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+            self.assertIn(f'{digest}  scripts/{script.name}', header)
+        logs = {}
+        for name, contents in zip(chunks[::2], chunks[1::2], strict=True):
+            self.assertNotIn(name, logs)
+            files = [f'{name}-{i}' for i in (1, 2, 3)] if name in ('profile', 'ipv6', 'guide') else [name]
+            *stamps, raw = contents.split('\n', len(files))
+            digest = sha256(raw.encode()).hexdigest()
+            self.assertEqual(stamps, [f'{digest}  linux-052-dual-{f}.log' for f in files])
+            logs[name] = raw
+        self.assertEqual(len(logs), 16)
+        return header, logs
+
+    def test_linux_dual_stack_profiles_and_documented_mesh_match_windows(self):
+        header, logs = self.linux_dual_logs()
+        self.check_profile_results(logs['profile'].splitlines(), [DUAL_SO, LINUX_SING_BOX])
+        ipv6 = (DIRECT / 'windows-052-ipv6-native.txt').read_text(encoding='ascii')
+        self.assertEqual(logs['ipv6'].splitlines(), [DUAL_SO, LINUX_SING_BOX, *ipv6.splitlines()[7:]])
+        guide = (DIRECT / 'windows-052-mesh-guide.txt').read_text(encoding='ascii')
+        for line in guide.splitlines():
+            if line.endswith('(publisher and client YAML)'):
+                self.assertIn(line, header)
+        self.assertEqual(logs['guide'], DUAL_SO + '\n' + guide.split(NATIVE_DLL + '\n')[1])
+
+    def test_linux_official_derp_suite_in_guest_and_private_namespace(self):
+        _, logs = self.linux_dual_logs()
+        original = (DIRECT / 'windows-052-derper-native.txt').read_text(encoding='ascii')
+        expected = self.check_derper_suite(original, 19)
+        upgrades = []
+        for name in ('relay-1', 'relay-2', 'relay-3', 'ci-net'):
+            section = logs[name]
+            self.assertEqual(section.splitlines()[:2], [LINUX_DERPER, DUAL_SO])
+            if name in ('relay-1', 'ci-net'):
+                self.assertEqual(section.splitlines()[2], DUAL_SUITE)
+                self.assertEqual(self.check_derper_suite(section, 19), expected)
+            rows = [json.loads(line) for line in section.splitlines() if line.startswith('{')]
+            self.check_derper_round(rows, upgrades=True)
+            if name != 'ci-net':
+                upgrades.append([r['elapsed_ms'] for r in rows[:3]])
+        self.assertEqual(list(map(median, zip(*upgrades, strict=True))), [532, 6553, 1297])
+        idle = []
+        for n in (1, 2, 3):
+            library, peer, row = logs[f'idle-{n}'].splitlines()
+            self.assertEqual((library, peer), (DUAL_SO, LINUX_DERPER))
+            status = json.loads(row)
+            idle.append((status['idle_ms'], status['exchange_ms'][1]))
+            self.check_idle_regions(status)
+        self.assertEqual(idle, [(100399, 18), (100264, 19), (100233, 20)])
+
+    def test_linux_relay_preserves_duplex_tcp_and_records_udp_loss(self):
+        _, logs = self.linux_dual_logs()
+        cuts, streams = [], []
+        for n, drops in enumerate([(0, 1, 11), (0, 1, 5), (0, 1, 2)], 1):
+            library, peer, data = logs[f'stream-{n}'].splitlines()
+            self.assertEqual((library, peer), (DUAL_SO, LINUX_DERPER))
+            streams.append(json.loads(data))
+            peer, library, *data = logs[f'cut-{n}'].splitlines()
+            self.assertEqual((library, peer), (DUAL_SO, LINUX_DERPER))
+            rows = list(map(json.loads, data))
+            self.check_derper_round(rows[::2], upgrades=False, drops=drops)
+            self.assertEqual([(r['stopped'], r['host']) for r in rows[1::2]], [(1, '100.64.7.2'), (2, 'fd01:7::2')])
+            cuts.extend(rows[1::2])
+        self.assertEqual([r.pop('finish_ms') for r in streams], [[1107, 1161], [2092, 1161], [3115, 3105]])
+        self.assertEqual([r.pop('regional_drops') for r in streams], [[0, 0, 2], [0, 1, 2], [0, 1, 11]])
+        self.assertEqual(streams, [dict(families=[4, 6], selected=[1, 2, 1], tcp_connections=2,
+                                        bytes_each_way_per_cut=262175, client_tail_bytes=97, both_fins=True)] * 3)
+        self.assertEqual([r['tcp_bytes_each'] for r in cuts], [524319] * 6)
+        times = [r['tcp_finish_ms'] for r in cuts]
+        self.assertEqual(times, [1174, 1171, 1127, 1136, 1164, 1177])
+        self.assertEqual((min(times), median(times), max(times)), (1127, 1167.5, 1177))
+        self.assertEqual([r['udp_sent'] for r in cuts], [[8, 8]] * 6)
+        self.assertEqual([r['udp_delivered'] for r in cuts], [[0, 8], [0, 8], [1, 7], [0, 8], [0, 8], [1, 8]])
+        self.assertEqual([r['udp_echoed'] for r in cuts], [[0, 8], [0, 8], [1, 7], [0, 8], [0, 8], [0, 8]])
+        for r in cuts:
+            for delivered, echoed in zip(r['udp_delivered'], r['udp_echoed'], strict=True):
+                self.assertTrue(0 <= echoed <= delivered <= 8)
+        self.assertEqual([sum(r['udp_delivered'][i] for r in cuts) for i in range(2)], [2, 47])
+        self.assertEqual([sum(r['udp_echoed'][i] for r in cuts) for i in range(2)], [1, 47])
+
+    def test_derp_direct_upgrade_trials(self):
+        folder = log_path('').parent / '2026-12-29-direct'
+        log = (folder / 'windows-052-ice.txt').read_text(encoding='utf-8')
+        before, *runs = log.split('trial=')
+        self.assertIn('test result: FAILED. 1 passed; 1 failed;', before)
+        self.assertEqual(before.count('"verified_direct": [false, false]'), 2)
+        self.assertIn('ipv6 timed out, mappings=4, blocked_v4=2', before)
+        self.assertEqual(before.count('test result: ok. 7 passed; 0 failed; 0 ignored;'), 6)
+        self.assertEqual(before.count('test result: ok. 9 passed; 0 failed; 0 ignored;'), 6)
+        self.assertIn('test result: ok. 109 passed; 0 failed; 0 ignored;', before)
+        self.assertIn('9ecef96886758c799908c33bf7947f51dabfa2b9b02c5dea024773b52031b3fa  suite-052-ice.exe', before)
+        addition = before.split('Added tests relative to the 104-test joint run in windows-052-derp.txt\n')[1]
+        added = addition.split('test result:')[0].splitlines()
+        self.assertEqual(len(set(added)), 5)
+        for name in added:
+            self.assertTrue('::private_mesh_' in name or '::mesh_upgrade_' in name)
+            self.assertGreaterEqual(before.splitlines().count(name), 2)
+        self.assertIn('3d4a69d0009d532af58f2b237d64c141def60990e0c5e9cef7b00b15c7450e1e corduit-052-ice.dll', before)
+        self.assertEqual(len(runs), 3)
+        elapsed = []
+        for i, run in enumerate(runs, 1):
+            number, *data = run.strip().splitlines()
+            self.assertEqual(number, str(i))
+            cases = list(map(json.loads, data))
+            self.assertEqual([r['scenario'] for r in cases], ['reply', 'request', 'ipv6'])
+            elapsed.append([r.pop('elapsed_ms') for r in cases])
+            for row in cases:
+                name = row.pop('scenario')
+                if name == 'ipv6':
+                    self.assertEqual(row, dict(mapped=4, blocked_v4=2, regions=[[2], [2]], direct_family=6, udp_echoes=2))
+                else:
+                    self.assertEqual(row, dict(mapped=2, blocked_v4=0, regions=[[2], [1, 2]], direct_family=4, udp_echoes=2))
+        self.assertEqual(elapsed, [[543, 6577, 1306], [578, 6605, 1370], [571, 6625, 1324]])
+
+    def test_public_speed_results_are_complete_and_redacted(self):
+        path = log_path('').parent / '2026-12-29-direct' / 'windows-052-speed.txt'
+        lines = path.read_text(encoding='utf-8').splitlines()
+        rpc, flutter = (DIRECT / 'windows-052-speed-hosts.txt').read_text(encoding='utf-8').split('ArcadiaPlus Flutter')
+        lines.extend(rpc.splitlines())
+        lines.extend((DIRECT / 'windows-052-speed-cancel.txt').read_text(encoding='utf-8').splitlines())
+        rows = [i for i, line in enumerate(lines) if line.startswith('{')]
+        self.assertEqual([lines[i-2] for i in rows], [
+            '39d46e7c7a45635b6f8742feed1c6260d033eddd899da964c8a14e87ccb30215 speed-test-host.dll',
+            '3d4a69d0009d532af58f2b237d64c141def60990e0c5e9cef7b00b15c7450e1e corduit-052-ice.dll', ROUTING_DLL,
+            IPV6_DLL, CANCEL_DLL])
+        self.assertEqual([json.loads(lines[i])['same_exit'] for i in rows], [False, True, True, False, False])
+        self.assertEqual([[r['colo'] for r in json.loads(lines[i])['results']] for i in rows],
+                         [['HKG', 'LAX'], ['HKG', 'HKG'], ['HKG', 'HKG'], ['LAX', 'HKG'], ['HKG', 'LAX']])
+        for i in rows:
+            self.assertRegex(lines[i - 2], r'^[a-f0-9]{64} [\w-]+\.dll$')
+            self.assertEqual(lines[i - 1], SING_BOX)
+            row = json.loads(lines[i])
+            self.assertEqual(set(row), {'results', 'same_exit', 'direct_connects', 'proxy_connects'})
+            self.assertIs(type(row['same_exit']), bool)
+            self.assertEqual((row['direct_connects'], row['proxy_connects']), (0, 1))
+            self.assertEqual([r['path'] for r in row['results']], ['direct', 'proxy'])
+            for result in row['results']:
+                self.assertEqual(set(result), {'path', 'server_operator', 'server_city', 'colo', 'download_bytes',
+                                 'upload_bytes', 'download_mbps', 'upload_mbps', 'latency_ms', 'exit_family',
+                                 'exit_isp_present', 'exit_city_present'})
+                self.assertEqual(result['server_operator'], 'Cloudflare')
+                self.assertTrue(result['server_city'].strip())
+                self.assertRegex(result['colo'], '^[A-Z]{3}$')
+                self.assertIn(result['exit_family'], (4, 6))
+                self.assertIs(result['exit_isp_present'], True)
+                self.assertIs(result['exit_city_present'], True)
+                self.assertEqual((result['download_bytes'], result['upload_bytes']), (8 << 20, 2 << 20))
+                for metric in ('download_mbps', 'upload_mbps', 'latency_ms'):
+                    self.assertTrue(isfinite(result[metric]) and result[metric] > 0)
+        app = (DIRECT / 'windows-052-arcadia.txt').read_text(encoding='utf-8')
+        failed, retried = app.split('Isolated public retest')
+        self.assertIn('Actual: SpeedTestPhase:<SpeedTestPhase.unavailable>', failed)
+        self.assertIn('+56 -1: Some tests failed.', failed)
+        self.assertNotIn('"isp_present"', failed)
+        flutter += retried + (DIRECT / 'windows-052-arcadia-pinned.txt').read_text(encoding='utf-8')
+        readings = [json.loads(line) for line in flutter.splitlines() if line.startswith('{')]
+        self.assertEqual(flutter.count('+1: All tests passed!'), 5)
+        self.assertEqual([(r['path'], r['connects']) for r in readings], [('direct', 0), ('proxy', 1)] * 5)
+        for row in readings:
+            self.assertEqual(set(row), {'path', 'connects', 'site', 'family', 'isp_present', 'city_present',
+                                        'down_mbps', 'up_mbps', 'latency_us'})
+            self.assertIn(row['site'], ('Cloudflare · Hong Kong · HKG', 'Cloudflare · Los Angeles · LAX'))
+            self.assertEqual(row['family'], 'IPv6')
+            self.assertIs(row['isp_present'], True)
+            self.assertIs(row['city_present'], True)
+            for key in ('down_mbps', 'up_mbps', 'latency_us'):
+                self.assertTrue(isfinite(row[key]) and row[key] > 0)
+
+    def test_public_speed_preserves_failures_and_separate_ipv4_retests(self):
+        text = (DIRECT / 'windows-052-speed-ack.txt').read_text(encoding='utf-8')
+        self.assertNotRegex(text, r'"(ip|isp|city|organization|location)"\s*:')
+        self.assertEqual(text.count('fixture_dns=https://223.5.5.5/dns-query family=IPv4'), 3)
+        self.assertIn(SING_BOX.replace(' ', '  '), text)
+        self.assertIn(sha256(Path(__file__).with_name('check_speed.py').read_bytes().replace(b'\r\n', b'\n')).hexdigest(), text)
+        rpc, app = text.split('ArcadiaPlus tests use the Rust bridge.')
+        for dll in [RACE_DLL, ACK_DLL]:
+            self.assertIn(dll.replace(' ', '  '), rpc)
+        self.assertIn('RuntimeError: direct failed, direct connect: timed out', rpc)
+        rows = [json.loads(s) for s in rpc.splitlines() if s.startswith('{')]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([(r['direct_connects'], r['proxy_connects']) for r in rows], [(0, 1)] * 3)
+        failed = [r for row in rows[:2] for r in row['results']]
+        self.assertTrue(rows[2]['same_exit'])
+        self.assertEqual([r['path'] for r in rows[2]['results']], ['direct', 'proxy'])
+        for r in rows[2]['results']:
+            self.assertEqual((r['server_operator'], r['server_city'], r['colo']), ('Cloudflare', 'Hong Kong', 'HKG'))
+            self.assertEqual((r['download_bytes'], r['upload_bytes'], r['exit_family']), (8 << 20, 2 << 20, 4))
+            self.assertTrue(r['exit_isp_present'] and r['exit_city_present'])
+            for k in ('download_mbps', 'upload_mbps', 'latency_ms'):
+                self.assertTrue(isfinite(r[k]) and r[k] > 0)
+        attempts = [json.loads(s) for s in app.splitlines() if s.startswith('{')]
+        self.assertEqual(app.count('Some tests failed.'), 3)
+        self.assertEqual(app.count('+1: All tests passed!'), 2)
+        failed.extend(attempts[:5])
+        pair = [('direct', 'connect'), ('proxy', 'tls')]
+        self.assertEqual([(r['path'], r['failure']) for r in failed], pair * 2 + pair[:1] + pair * 2)
+        for r in failed:
+            self.assertEqual(set(r), {'path', 'failure', 'elapsed_ms'})
+            self.assertGreater(r['elapsed_ms'], 0)
+        self.assertEqual([(r['path'], r['connects']) for r in attempts[5:]], [('direct', 0), ('proxy', 1)] * 2)
+        self.assertEqual([r['site'].split(' · ')[-1] for r in attempts[5:]], ['HKG', 'HKG', 'LHR', 'HKG'])
+        for r in attempts[5:]:
+            self.assertEqual(r['family'], 'IPv4')
+            self.assertTrue(r['isp_present'] and r['city_present'])
+            for k in ('down_mbps', 'up_mbps', 'latency_us'):
+                self.assertTrue(isfinite(r[k]) and r[k] > 0)
+
+    def test_native_public_speed_separates_system_dns_and_explicit_ipv4(self):
+        text = (DIRECT / 'windows-052-speed-native.txt').read_text(encoding='utf-8')
+        self.assertNotRegex(text, r'"(ip|isp|city|organization|location)"\s*:')
+        header, rpc, default, full = re.split(r'\n(?:rpc|default|all)\n', text)
+        self.assertIn(SING_BOX.replace(' ', '  '), header)
+        script = Path(__file__).with_name('check_speed.py')
+        self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest(), header)
+        self.assertIn(NATIVE_DLL.replace(' ', '  '), rpc)
+        fixture = 'fixture_dns=https://223.5.5.5/dns-query family=IPv4\n'
+
+        def records(section):
+            return [json.loads(line) for line in section.splitlines() if line.startswith('{')]
+
+        def check_failure(pair):
+            self.assertEqual([(r['path'], r['failure']) for r in pair], [('direct', 'connect'), ('proxy', 'tls')])
+            for row in pair:
+                self.assertEqual(set(row), {'path', 'failure', 'elapsed_ms'})
+                self.assertGreater(row['elapsed_ms'], 0)
+
+        system, ali = rpc.split(fixture)
+        failed, = records(system)
+        passed, = records(ali)
+        check_failure(failed['results'])
+        self.assertIn('RuntimeError: one or more speed paths failed', system)
+        for result in (failed, passed):
+            self.assertEqual((result['direct_connects'], result['proxy_connects']), (0, 1))
+        self.assertIs(passed['same_exit'], True)
+        self.assertEqual([r['path'] for r in passed['results']], ['direct', 'proxy'])
+        for row in passed['results']:
+            self.assertEqual((row['server_operator'], row['server_city'], row['colo']), ('Cloudflare', 'Hong Kong', 'HKG'))
+            self.assertEqual((row['download_bytes'], row['upload_bytes'], row['exit_family']), (8 << 20, 2 << 20, 4))
+            self.assertTrue(row['exit_isp_present'] and row['exit_city_present'])
+            for key in ('download_mbps', 'upload_mbps', 'latency_ms'):
+                self.assertTrue(isfinite(row[key]) and row[key] > 0)
+        for name, section, sites in [('default', default, ['LHR', 'HKG']), ('all', full, ['HKG', 'LHR'])]:
+            system, ali = section.split(f'arcadia-native-{name}-ali-1.log\n')
+            self.assertIn(f'arcadia-native-{name}-live-1.log', system)
+            self.assertNotIn(fixture, system)
+            self.assertTrue(ali.startswith(fixture))
+            self.assertIn('Some tests failed.', system)
+            check_failure(records(system))
+            self.assertIn('+1: All tests passed!', ali)
+            rows = records(ali)
+            self.assertEqual([(r['path'], r['connects']) for r in rows], [('direct', 0), ('proxy', 1)])
+            self.assertEqual([r['site'].split(' · ')[-1] for r in rows], sites)
+            for row in rows:
+                self.assertEqual(set(row), {'path', 'site', 'connects', 'family', 'isp_present', 'city_present',
+                                            'down_mbps', 'up_mbps', 'latency_us'})
+                self.assertEqual(row['family'], 'IPv4')
+                self.assertTrue(row['isp_present'] and row['city_present'])
+                for key in ('down_mbps', 'up_mbps', 'latency_us'):
+                    self.assertTrue(isfinite(row[key]) and row[key] > 0)
+
+    def test_arcadia_pinned_dll_matches_native_and_public_trials(self):
+        checks = (DIRECT / 'windows-052-arcadia-ack.txt').read_text(encoding='ascii')
+        self.assertIn('No issues found!', checks)
+        self.assertIn('+761 ~14: All tests passed!', checks)
+        self.assertIn('courierust 1.1.4: one checksummed crates.io package', checks)
+        checks = (DIRECT / 'windows-052-arcadia-native.txt').read_text(encoding='ascii')
+        self.assertIn('courierust 1.1.4: one checksummed crates.io package', checks)
+        self.assertIn('cargo fmt --manifest-path rust/Cargo.toml --all -- --check', checks)
+        self.assertRegex(checks, r'exit=0\n[0-9a-f]{64}  arcadia-native-python.log\nRan 111 tests in [\d.]+s\nOK\n$')
+        for build in ('race', 'ack', 'native'):
+            record = 'native' if build == 'native' else 'ack'
+            public = (DIRECT / f'windows-052-speed-{record}.txt').read_text(encoding='utf-8')
+            text = (DIRECT / f'windows-052-bridge-{build}.txt').read_text(encoding='ascii')
+            self.assertIn('rustc 1.97.0 ', text)
+            self.assertIn('--all-targets --all-features --quiet --message-format short -- -D warnings', text)
+            header, default, full = re.split(r'\n(?:default|all)\n', text)
+            self.assertIn('exit=0', header)
+            digests = set()
+            for kind, section, count in [('default', default, 14), ('all', full, 15)]:
+                digest, = re.findall(r'^([a-f0-9]{64})  rust_lib_arcadiaplus.dll$', section, re.M)
+                digests.add(digest)
+                self.assertIn(f'suites={count} passed=65 failed=0 ignored=5', section)
+                self.assertIn('+56: All tests passed!', section)
+                if kind == 'default' or build != 'race':
+                    label = kind if build == 'native' else f'{build}-{kind}'
+                    self.assertIn(f'\n{label}\n{digest}  rust_lib_arcadiaplus.dll', public)
+            self.assertEqual(len(digests), 2)
+
+    def test_arcadia_routes_on_both_saved_dlls_before_and_after_reload(self):
+        bridge = (DIRECT / 'windows-052-bridge-native.txt').read_text(encoding='ascii')
+        text = (DIRECT / 'windows-052-arcadia-routes.txt').read_text(encoding='utf-8')
+        self.assertIn('744a06c3e080e5938966e07306900ff3cd682b33b3bdf3f3e77928eb2867f9da'
+                      '  ArcadiaPlus/test/ordered_routes_test.dart', text)
+        wasm, = re.findall(r'^\w{64}  corduit_profile_policy\.wasm$', bridge, re.M)
+        self.assertIn(wasm, text)
+        integrations, workspace = text.split('Separate Flutter workspace run')
+        _, default, full = re.split(r'\n(?:default|all)\n', integrations)
+        for mode, section in [('default', default), ('all', full)]:
+            library, = re.findall(r'^[a-f0-9]{64}  rust_lib_arcadiaplus\.dll$', section, re.M)
+            self.assertIn(library, bridge.split(f'\n{mode}\n', 1)[1].split('\nall\n')[0])
+            self.assertEqual([json.loads(s) for s in section.splitlines() if s.startswith('{')], [
+                {'request': 'ss', 'routes': ['front/ss-local', 'ss-in/DIRECT']},
+                {'request': 'snell', 'routes': ['front/snell-local', 'snell-in/DIRECT']},
+                {'request': 'local', 'routes': ['front/DIRECT']},
+            ])
+            self.assertIn('+56: All tests passed!', section)
+            self.assertIn('packaged WASM policy and native transport validation', section)
+            self.assertIn('+1: All tests passed!', section)
+        self.assertIn('courierust 1.1.4: one checksummed crates.io package', workspace)
+        self.assertIn('No issues found!', workspace)
+        self.assertIn('+761 ~14: All tests passed!', workspace)
+
+    def test_android_runtime_mesh_and_both_official_derp_regions(self):
+        text = (DIRECT / 'android-052-runtime.txt').read_text(encoding='utf-8')
+        self.assertNotRegex(text, r'(?i)privkey:|nodekey:|BEGIN .*PRIVATE KEY|\x1b|[A-Z]:\\Users\\')
+        history, final = text.split('Android retest on a fresh emulator using a separate ADB server.')
+        for issue in ('PermissionDenied', 'DNS cache directory must be owned', 'failed discovery via Gossip',
+                      'handle_packet disallowed connect'):
+            self.assertIn(issue, history)
+        self.assertEqual(history.count('exited with status 255'), 2)
+        self.assertEqual(history.count('test result: ok. 1 passed;'), 5)
+        self.assertIn('API 35 abi x86_64 network wlan0', final)
+        self.assertIn('Snapshot fixture: shell UID 2000, only ln used su', final)
+        binary, = re.findall(r'^([0-9a-f]{64} corduit-[0-9a-f]+)$', final, re.M)
+        self.assertGreaterEqual(history.count(binary), 3)
+        self.assertNotRegex(final, r'FAILED|panicked|Traceback|not found')
+        suite, derp = final.split(DERPER)
+        first, main = re.split(r'(?=^(?:\w+::)+\w+$)', suite, maxsplit=1, flags=re.M)
+        self.assertEqual([name.split('::')[-1] for name in check_android_runtime.checked_tests(first)],
+                         [check_android_runtime.FIRST_HANDOVER])
+        tests = re.findall(r'^(?:\w+::)+\w+$', main, re.M)
+        self.assertEqual(len(tests), 66)
+        self.assertEqual(len(set(tests)), len(tests))
+        self.assertIn('test result: ok. 66 passed; 0 failed; 0 ignored;', main)
+        for required in check_android_runtime.TESTS + check_android_runtime.MESH_TESTS:
+            self.assertTrue(any(required in name for name in tests), required)
+        official, repeats = derp.split('Discovery repetitions on the same guest')
+        windows = (DIRECT / 'windows-052-derper-native.txt').read_text(encoding='ascii')
+        self.assertCountEqual(check_android_runtime.checked_tests(official), check_android_runtime.checked_tests(windows))
+        self.assertEqual(re.findall(r'^repeat (\d+) elapsed_ms \d+', repeats, re.M), list('12345'))
+        for run in repeats.split('\nrepeat ')[1:]:
+            name, = check_android_runtime.checked_tests(run)
+            self.assertTrue(name.endswith('::private_mesh_three_devices_discover_each_other_over_udp'))
+        self.assertTrue(repeats.strip().endswith('ADB reverse mappings restored'))
+
+    def check_android_probes(self, probes, apk, network):
+        for row in probes:
+            self.assertEqual((row['model'], row['sdk'], row['rounds']), ('sdk_gphone64_x86_64', '35', 2))
+            self.assertEqual(row['apk_sha256'], apk)
+            self.assertTrue(row['passed'] and row['vpn_owner_confirmed'])
+            self.assertFalse(row['timed_out'])
+            self.assertTrue(row['output'].endswith('RESULT failures=0'))
+            checks = re.findall(r'^VPN uid=(\d+) network=(\d+) interface=(\w+) OK$', row['output'], re.M)
+            self.assertEqual(len(checks), 3)
+            self.assertEqual(len(set(checks)), 1)
+            self.assertEqual(checks[0][1:], (network, 'tun0'))
+        targets = ['224.0.0.167', '224.0.0.251', '224.0.0.252', '239.255.255.250', '255.255.255.255']
+        discovery = [row for row in probes if 'lan_discovery' in row]
+        for row, interface in zip(discovery, ['wlan0', 'eth0'], strict=True):
+            self.assertEqual(row['lan_discovery'], {'tun': 0, **dict.fromkeys(targets, 2)})
+            expected = ['192.0.2.7 captured', '2001:db8::7 captured', 'ff02::fb excluded',
+                        *(f'{ip} excluded sent={interface}' for ip in targets)]
+            self.assertEqual(re.findall(r'^ROUTE (.*) OK$', row['output'], re.M), expected * 2)
+
+    def test_android_apk_dual_stack_fake_ip_and_discovery_across_handover(self):
+        text = (DIRECT / 'android-052-arcadia.txt').read_text(encoding='ascii')
+        apk, = re.findall(r'^([0-9a-f]{64})  app-debug.apk$', text, re.M)
+        self.assertIn('bytes=389028815', text)
+        self.assertIn('Verified using v2 scheme (APK Signature Scheme v2): true', text)
+        for abi in ('arm64-v8a', 'x86_64', 'armeabi-v7a'):
+            self.assertRegex(text, rf'(?m)^[a-f0-9]{{64}}  lib/{abi}/librust_lib_arcadiaplus.so$')
+            self.assertIn(f'PASS {abi}: classifier, VPN service JNI, profile and speed test exports verified', text)
+        libs = re.findall(r'^PASS app-debug.apk: (lib/.*\.so)$', text, re.M)
+        self.assertEqual(len(set(libs)), 19)
+        self.assertEqual({path.split('/')[1] for path in libs}, {'arm64-v8a', 'x86_64'})
+        network, = re.findall(r'preserved the Fake-IP lease on VPN network (\d+) and released the VPN on stop\.', text)
+        *probes, fixture = [json.loads(line) for line in text.splitlines() if line.startswith('{')]
+        self.check_android_probes(probes, apk, network)
+        before, _, after, _ = probes
+        self.assertIsNone(before['previous_fake_ip'])
+        lease = before['fake_ip']
+        self.assertRegex(lease, r'^198\.18\.\d+\.\d+$')
+        self.assertEqual((after['previous_fake_ip'], after['fake_ip']), (lease, lease))
+        for row, retained in [(before, 1), (after, 2)]:
+            output = row['output']
+            self.assertEqual(output.count(f'RETAINED address={lease} OK'), retained)
+            self.assertEqual(output.count(f'TCP host={lease} result=ViaRule OK'), 2 + retained)
+            for host in ['192.0.2.7', '2001:db8::7']:
+                self.assertEqual(output.count(f'TCP host={host} result=ViaRule OK'), 2)
+            self.assertEqual(output.count('TCP host=198.51.100.77 result=RST OK'), 2)
+            for transport in ['UDP', 'TCP']:
+                self.assertEqual(output.count(f'DNS {transport} server=198.18.0.2 host=handover.example.org rcode=0 OK'), 2)
+        self.assertLess(after['output'].index('RETAINED '), after['output'].index('DNS '))
+        targets = {'handover.example.org:8443': 7, '192.0.2.7:8443': 4, '[2001:db8::7]:8443': 4}
+        self.assertEqual(fixture, {'connect': targets, 'echo': targets})
+
+    def test_android_strict_dns_captures_unicast_but_keeps_discovery_on_the_lan(self):
+        text = (DIRECT / 'android-052-strict.txt').read_text(encoding='utf-8')
+        normal = (DIRECT / 'android-052-arcadia.txt').read_text(encoding='ascii')
+        apk, = re.findall(r'^([0-9a-f]{64})  app-debug\.apk$', normal, re.M)
+        self.assertIn(apk + '  app-debug.apk', text)
+        self.assertIn("Cannot find ('Import from URL'", text)
+        self.assertIn('UI saved requireEncryptedDns=true', text)
+        settings, = re.findall(r'^VPN (\{.*\})$', text, re.M)
+        self.assertEqual(json.loads(settings), {'protectDns': 'true', 'allowLan': 'false', 'interceptDns': 'true'})
+        network, = re.findall(r'preserved strict VPN network (\d+), stopped the VPN and removed counter chains '
+                              r'and ADB reverse mappings\.', text)
+        probes = [json.loads(line) for line in text.splitlines() if line.startswith('{')]
+        self.check_android_probes(probes, apk, network)
+        dns, _, _ = probes
+        self.assertTrue(dns['dns_boundary'])
+        expected = [f'DNS {transport} server={ip} host={name} rcode={code} OK'
+                    for ip in ('10.0.2.2', 'fd00::53') for transport in ('UDP', 'TCP')
+                    for name, code in [('vpn-dns-check.test', 0), ('failed-vpn-check.test', 2)]]
+        self.assertEqual(re.findall(r'^DNS .*$', dns['output'], re.M), expected * 2)
+        self.assertEqual(dns['guard_received'], {'tcp_control': 2, 'udp_control': 2, 'tcp_853': 0, 'udp_853': 0})
+        counters = dns['dns_wire_outside_tun']
+        self.assertEqual(set(counters), {'ipv4', 'ipv6'})
+        for counts in counters.values():
+            self.assertEqual(len(counts), 14)
+            required = {'tcp_53_packets', 'udp_53_packets', 'vpn-dns-check.test', 'failed-vpn-check.test'}
+            self.assertTrue(required <= counts.keys())
+            self.assertFalse(any(counts.values()))
+        self.assertEqual(re.findall(r'^throw (\S+) (?:dev lo )?table tun0 ', text, re.M),
+                         ['224.0.0.0/4', '255.255.255.255', 'ff00::/8'] * 2)
+        self.assertEqual(text.count('default dev tun0 table tun0 '), 4)
+
+    def test_arcadia_flutter_ffi_and_unsigned_hap(self):
+        text = (DIRECT / 'windows-052-arcadia.txt').read_text(encoding='utf-8')
+        for summary in ('+761 ~14:', '+56:', '+151:'):
+            self.assertIn(summary + ' All tests passed!', text)
+        self.assertIn('suites=15 passed=65 failed=0 ignored=5', text)
+        self.assertIn('d1b2084de231f9bfe3f671a28daf5119bd941dc11f639b2097d8eef84048179a  entry-default-unsigned.hap', text)
+        self.assertIn('bytes=159532857', text)
+        self.assertIn('ARM64, 339 Flutter assets', text)
+        self.assertIn('speed commands, VPN archive and Rust bridge checks passed', text)
+        self.assertIn('hdc list targets returned [Empty]', text)
+
+    def test_arm_cross_checks_preserve_initial_diagnostics_and_soft_float_fallback(self):
+        text = (DIRECT / 'windows-052-arm-checks.txt').read_text(encoding='ascii')
+        initial, retry = text.split('With NEON gated on the target ABI')
+        self.assertIn('warning: unexpected `cfg` condition value: `pmull`', initial)
+        self.assertIn('Failed to check aarch64-unknown-none-softfloat', initial)
+        self.assertEqual(initial.count('unsound due to ABI issues'), 3)
+        self.assertEqual(re.findall(r'^Checking (.+)\nFinished ', retry, re.M), [
+            'aarch64-unknown-none', 'aarch64-unknown-none-softfloat', 'aarch64-unknown-linux-ohos',
+            'aarch64-linux-android', 'aarch64-apple-ios', 'aarch64-pc-windows-msvc',
+            'aarch64-unknown-none with -Ctarget-feature=+aes'])
+        self.assertIn('--features tailscale-core,wireguard-core,solidtcp-core,tls13-core --lib --target '
+                      'aarch64-unknown-linux-ohos\nFinished ', retry)
+        self.assertIn('--all-features --lib --tests --target aarch64-unknown-linux-ohos\nFinished ', retry)
+        soft, baseline, aes = [json.loads(s) for s in retry.splitlines() if s.startswith('{')]
+        self.assertEqual(soft['target'], 'aarch64-unknown-none-softfloat')
+        self.assertEqual(baseline['target'], aes['target'])
+        self.assertEqual(aes['rustflags'], '-D warnings -Ctarget-feature=+aes')
+        for instruction in ('aese', 'aesd', 'pmull'):
+            self.assertEqual(soft[instruction], 0)
+            self.assertGreater(aes[instruction], 0)
+
+    def test_pinned_harmonyos_bridge_and_unsigned_packages(self):
+        for suffix, size, digest in [
+            ('', 159748601, 'c366cfa5174534905a662038da843e47e3efac9be95ed885a370bc0a14191767'),
+            ('-race', 159701017, '4c7858cbd905d0c461100c5e7c0181c2f67264c2399396c439046c5b1bedb16d'),
+            ('-ack', 159781129, '6d318eef3614bb4bfa441aac71b7c97409fda88b2541f8d92f7b826034d41734'),
+            ('-native', 159751241, 'c78dd35beab8781417e6052047de4b8497a2a82944952a1b0cf409eee119c927'),
+            ('-arm', 159751241, '8a1fd5c3c33985efcc9c8b44a8340f4d6fd4fcee4906e45c73493790a52c5cd7'),
+        ]:
+            text = (DIRECT / f'windows-052-arcadia{suffix}-ohos.txt').read_text(encoding='utf-8')
+            self.assertIn('Rust 1.97.0, aarch64-unknown-linux-ohos', text)
+            self.assertIn(f'{digest}  entry-default-unsigned.hap\nbytes={size}\n', text)
+            self.assertIn('No issues found!', text)
+            self.assertIn('+151: All tests passed!', text)
+            self.assertIn('ARM64, 339 Flutter assets', text)
+            self.assertIn('speed commands, VPN archive and Rust bridge checks passed', text)
+            self.assertIn('reviewed QuickJS WASM guest and its license', text)
+            self.assertIn('hdc list targets returned [Empty]', text)
+            if suffix in ('-native', '-arm'):
+                self.assertIn('Both native libraries contain /etc/security/certificates', text)
+            if suffix == '-native':
+                self.assertIn('warning: unexpected `cfg` condition value: `pmull`', text)
+            if suffix == '-arm':
+                self.assertNotIn('warning:', text)
+                self.assertIn('Rust release build completed with no warnings.', text)
+            for binary in ['librust_lib_arcadiaplus.a', 'librust_lib_arcadiaplus.so',
+                           'libs/arm64-v8a/libarcadia_core.so', 'libs/arm64-v8a/librust_lib_arcadiaplus.so']:
+                self.assertRegex(text, rf'(?m)^[0-9a-f]{{64}}  {re.escape(binary)}$')
+
+    def test_pinned_arcadia_builds_record_the_loaded_dll_for_each_run(self):
+        text = (DIRECT / 'windows-052-arcadia-pinned.txt').read_text(encoding='utf-8')
+        self.assertIn('rustc 1.97.0 ', text)
+        self.assertIn('suites=15 passed=65 failed=0 ignored=5', text)
+        self.assertIn('+761 ~14: All tests passed!', text)
+        self.assertIn('courierust 1.1.4: one checksummed crates.io package', text)
+        self.assertIn('No issues found!', text)
+        full, default = text.split('Default features rebuilt')
+        for part, digest in [(full, '9983126762266c90fba1de70e270939518bdfd9a525d1a029ccb1c673fd837a2'),
+                             (default, '2023b2fe3784f7280f9fbb2fb4b29625a00801b56cef12c8041e3174b34c6447')]:
+            self.assertIn(digest + '  rust_lib_arcadiaplus.dll', part)
+            self.assertEqual(part.count('+56: All tests passed!'), 1)
+            self.assertEqual(part.count('+1: All tests passed!'), 1)
+
+    def test_official_derp_batches_and_dual_stack_echoes(self):
+        folder = log_path('').parent / '2026-12-29-direct' / 'windows-052-paired'
+        def records(name):
+            return [json.loads(line) for line in (folder / name).read_text(encoding='ascii').splitlines()]
+
+        builds, *batches = records('derp-batches.jsonl')
+        echo_builds, *echoes = records('derp-echo.jsonl')
+        self.assertEqual(echo_builds, {k: builds[k] for k in ('peer', 'wake')})
+        self.assertEqual(len(set(builds.values())), 3)
+        for digest in builds.values():
+            self.assertRegex(digest, r'^[a-f0-9]{64}$')
+        samples = {'poll': [], 'wake': [], 'echo': []}
+        order = [(i, name) for i in range(1, 7) for name in (('poll', 'wake') if i % 2 else ('wake', 'poll'))]
+        self.assertEqual([(s['round'], s['mode']) for s in batches], order)
+        self.assertEqual([s['round'] for s in echoes], [1, 2, 3])
+        for row in batches:
+            self.assertIsNotNone(datetime.fromisoformat(row['start']).tzinfo)
+            for key in ('before', 'after'):
+                self.assertLessEqual(set(row[key]), TRIAL_PROCESSES)
+                self.assertTrue(set(row[key]) & BUILD_PROCESSES)
+            self.assertEqual((row['packets'], row['size']), (8, 1420))
+        for row in echoes:
+            self.assertEqual(row['size'], 1200)
+        for row in batches + echoes:
+            ns = row['round_trip_ns']
+            self.assertEqual(len(ns), 128)
+            self.assertTrue(all(type(t) is int and t > 0 for t in ns))
+            samples[row.get('mode', 'echo')].extend(ns)
+        for mode, expected in [('poll', (15554150, 17030700, 17672000, 11961835900)),
+                               ('wake', (1898300, 3334900, 6034300, 1578031000)),
+                               ('echo', (1433250, 2255800, 2627700, 571811200))]:
+            ns = sorted(samples[mode])
+            p99 = ns[(len(ns) * 99 - 1) // 100]
+            self.assertEqual((median(ns), p99, max(ns), sum(ns)), expected)
+
+    def test_fresh_tcp_pairs_keep_slow_trials_and_clean_shutdowns(self):
+        folder = log_path('').parent / '2026-12-29-direct' / 'windows-052-paired'
+        dns = (folder / 'dns-second.txt').read_text().splitlines()
+        for prefix, busy, vms, wins, rates, memory in [
+            ('tcp-fresh', 16, 16, (5, 4), (1038.39, 1124.80), (3590144, 3596288)),
+            ('tcp-second', 10, 0, (4, 5), (1918.32, 1836.99), (3612672, 3602432)),
+        ]:
+            def read(suffix):
+                return (folder / (prefix + suffix)).read_text(encoding='utf-8-sig').splitlines()
+
+            lines = read('.txt')
+            self.assertEqual(lines[0], 'mode=proxy-pair proxy_mask=255 driver_mask=65280 '
+                                       'reference_mode=fresh candidate_mode=fresh')
+            self.assertEqual([s.split()[-1] for s in lines[1:4]], [dns[i].split('=')[1] for i in (1, 3, 3)])
+            rows = parse_tcp_pair(lines, 8)
+            observed = check_process_samples(lines, read('-processes.csv'), read('-starts.csv'))
+            self.assertEqual(len(observed), busy)
+            self.assertEqual(sum('qemu-system-x86_64' in entry for _, _, entry in observed), vms)
+            exits = check_shutdown_samples(lines, read('-shutdown.csv'))
+            for phase, count in zip(('download', 'duplex'), wins, strict=True):
+                self.assertEqual(sum(winning_rounds(rows['candidate'], rows['reference'], phase + '_MiB_s')), count)
+            records = [dict(field.split('=') for field in line.split()) for line in lines[4:]]
+            for i, name in enumerate(('candidate', 'reference')):
+                self.assertEqual(len(exits[name]), 8)
+                self.assertEqual(median(int(r['loaded_private']) for r in records if r['name'] == name), memory[i])
+                elapsed = sum(r['download_ns'] for r in rows[name])
+                self.assertAlmostEqual(2048e9 / elapsed, rates[i], places=2)
+
+    def test_direct_load_builds_and_process_boundaries(self):
+        for build, digest in LOAD_BUILDS.items():
+            folder = DIRECT / f'windows-052-{build}'
+
+            def read(file):
+                return (folder / file).read_text(encoding='utf-8').splitlines()
+
+            info = read('environment.txt')
+            self.assertIn(f'driver_sha256={digest.upper()}', info)
+            self.assertIn(f'baseline=6a6464f baseline_sha256={BASELINE.upper()}', info)
+            dns = read('dns-rotation.txt')
+            self.assertEqual([line.split('=')[1].lower() for line in dns[1:4]],
+                             [BASELINE, 'd4b69d3fc3114862694b2f5580054f026b8217b2d1fef3a5675d57f27be2de20', digest])
+            previous = datetime.fromisoformat(info[0].removeprefix('started='))
+            for prefix in ['tcp-fresh', 'tcp-reused', 'udp']:
+                lines = read(prefix + '.txt')
+                starts, ends = read(prefix + '-starts.csv'), read(prefix + '-processes.csv')
+                samples = check_process_samples(lines, ends, starts)
+                if build in ('race', 'ack', 'native'):
+                    counts = {
+                        'race': {'tcp-fresh': (14, 14, 0), 'tcp-reused': (16, 16, 11), 'udp': (18, 15, 18)},
+                        'ack': {'tcp-fresh': (8, 8, 0), 'tcp-reused': (13, 13, 0), 'udp': (5, 5, 0)},
+                        'native': {'tcp-fresh': (7, 7, 0), 'tcp-reused': (0, 0, 0), 'udp': (0, 0, 0)},
+                    }
+                    tools = [set(detail.replace(',', '').split()) for _, _, detail in samples]
+                    self.assertEqual((len(samples), sum(bool(t & BUILD_PROCESSES) for t in tools),
+                                      sum('qemu-system-x86_64' in t for t in tools)), counts[build][prefix])
+                    if build == 'ack' and prefix != 'udp':
+                        affected = {i for i, _, _ in samples}
+                        self.assertEqual(set(range(1, 9)) - affected,
+                                         {1, 2, 3, 4} if prefix == 'tcp-fresh' else {5})
+                    if build == 'native' and prefix == 'tcp-fresh':
+                        self.assertEqual({i for i, _, _ in samples}, {1, 2, 3, 4})
+                else:
+                    observed = [(3, 'reference', 'end cargo rustc rustc')] if (build, prefix) == ('default', 'tcp-fresh') else []
+                    self.assertEqual(samples, observed)
+                self.assertLessEqual(previous, datetime.fromisoformat(starts[0].split(',')[0]))
+                previous = datetime.fromisoformat(ends[-1].split(',')[0])
+                if prefix == 'udp':
+                    self.assertEqual([line.split()[-1].lower() for line in lines[:2]], [digest, BASELINE])
+                    self.assertEqual(len(parse(lines, 6, udp_baseline=True)['v0.1.1+3']['udp']), 18)
+                    continue
+                mode = prefix.removeprefix('tcp-')
+                self.assertEqual(lines[0], 'mode=proxy-pair proxy_mask=255 driver_mask=65280 '
+                                 f'reference_mode={mode} candidate_mode={mode}')
+                self.assertEqual([line.split()[-1].lower() for line in lines[1:4]], [BASELINE, digest, digest])
+                rows = parse_tcp_pair(lines, 8)
+                exits = check_shutdown_samples(lines, read(prefix + '-shutdown.csv'))
+                for key in ('candidate', 'reference'):
+                    self.assertEqual(len(exits[key]), 8)
+                    self.assertTrue(all(set(TCP_MIB) <= {k[:-3] for k in row if k.endswith('_ns')} for row in rows[key]))
+            self.assertLessEqual(previous, datetime.fromisoformat(next(s[9:] for s in info if s.startswith('finished='))))
+            rules = read('rules.txt')
+            self.assertEqual(rules[0].split()[-1].lower(), digest)
+            self.assertEqual(lines[2].split()[-1].lower(), rules[1].split()[-1].lower())
+            self.assertEqual(len(parse(rules, 4, route_only=True)['v0.1.1+3']['route']), 16)
+
+    def test_ice_transfer_sensitivity_keeps_the_slowest_download(self):
+        folder = DIRECT / 'windows-052-ice'
+        rows = parse_tcp_pair((folder / 'tcp-fresh.txt').read_text().splitlines(), 8)
+        candidate, baseline = ([row['upload_ns'] for row in samples] for samples in rows.values())
+        self.assertEqual(sum(a < b for a, b in zip(candidate, baseline, strict=True)), 1)
+        deltas = [100 * ((sum(baseline) - b) / (sum(candidate) - a) - 1)
+                  for a, b in zip(candidate, baseline, strict=True)]
+        self.assertAlmostEqual(min(deltas), -27.77, places=2)
+        self.assertAlmostEqual(max(deltas), -16.98, places=2)
+        self.assertEqual(max(row['download_ns'] for row in rows['candidate']), 592092600)
+
+    def test_reused_upload_comparisons_include_both_launch_orders(self):
+        for build, delta, limits, wins in [('routing', -23.94, (-30.14, -17.91), (1, 0)),
+                                           ('hosts', -22.99, (-27.46, -8.82), (0, 3)),
+                                           ('default', 15.84, (3.41, 21.06), (2, 2)),
+                                           ('ack', 24.28, (14.10, 34.43), (2, 2)),
+                                           ('native', 14.78, (6.77, 22.90), (2, 3))]:
+            lines = (DIRECT / f'windows-052-{build}' / 'tcp-reused.txt').read_text(encoding='ascii').splitlines()
+            rows = parse_tcp_pair(lines, 8)
+            c, b = ([r['upload_ns'] for r in rows[key]] for key in ('candidate', 'reference'))
+            self.assertAlmostEqual((sum(b) / sum(c) - 1) * 100, delta, places=2)
+            omitted = [100 * ((sum(b) - y) / (sum(c) - x) - 1) for x, y in zip(c, b, strict=True)]
+            self.assertAlmostEqual(min(omitted), limits[0], places=2)
+            self.assertAlmostEqual(max(omitted), limits[1], places=2)
+            earlier = ['name=candidate ' in line for line in lines[4::2]]
+            self.assertEqual(tuple(sum(x < y for x, y, first in zip(c, b, earlier, strict=True) if first == order)
+                                   for order in (True, False)), wins)
+
+    def test_default_build_keeps_busy_pair_and_reused_download_regression(self):
+        folder = DIRECT / 'windows-052-default'
+        for mode, expected in [('fresh', (2.31, 4.63, 10.15, 5.51)), ('reused', (15.84, -15.10, -4.77, -3.02))]:
+            lines = (folder / f'tcp-{mode}.txt').read_text(encoding='ascii').splitlines()
+            rows = parse_tcp_pair(lines, 8)
+            for i, stage in enumerate(('upload', 'download', 'duplex', 'parallel')):
+                c, b = ([r[stage + '_ns'] for r in rows[key]] for key in ('candidate', 'reference'))
+                self.assertAlmostEqual(100 * (sum(b) / sum(c) - 1), expected[i], places=2)
+                omitted = [100 * ((sum(b) - y) / (sum(c) - x) - 1) for x, y in zip(c, b, strict=True)]
+                if mode == 'fresh':
+                    self.assertAlmostEqual(omitted[2], (-6.62, 3.10, 2.51, 0.71)[i], places=2)
+                elif stage == 'download':
+                    self.assertAlmostEqual(min(omitted), -20.64, places=2)
+                    self.assertAlmostEqual(max(omitted), -1.92, places=2)
+
+    def test_tcp_builds_keep_all_pairs_and_separate_compiler_samples(self):
+        for build, mode, all_pairs, unobserved, omitted_ranges in [
+            ('ack', 'fresh', (6.35, 18.08, -4.96, -0.38), (-6.92, 120.02, 13.46, 3.50), {}),
+            ('ack', 'reused', (24.28, -4.08, 4.08, 3.78), (-20.53, -3.27, 1.72, 33.92),
+             {'download': (-6.22, -1.89)}),
+            ('native', 'fresh', (7.41, -5.64, -0.03, 6.68), (33.06, 6.29, -1.57, 21.87),
+             {'upload': (-0.38, 15.35), 'download': (-9.94, 0.20)}),
+            ('native', 'reused', (14.78, -15.70, -4.89, -5.32), (14.78, -15.70, -4.89, -5.32),
+             {'download': (-20.03, -9.81), 'duplex': (-6.07, -3.03), 'parallel': (-12.28, 0.40)}),
+        ]:
+            folder = DIRECT / f'windows-052-{build}'
+
+            def read(suffix):
+                return (folder / f'tcp-{mode}{suffix}').read_text(encoding='ascii').splitlines()
+
+            lines = read('.txt')
+            observed = {i for i, _, _ in check_process_samples(lines, read('-processes.csv'), read('-starts.csv'))}
+            rows = parse_tcp_pair(lines, 8)
+            for i, stage in enumerate(('upload', 'download', 'duplex', 'parallel')):
+                c, b = ([r[stage + '_ns'] for r in rows[key]] for key in ('candidate', 'reference'))
+                self.assertAlmostEqual(100 * (sum(b) / sum(c) - 1), all_pairs[i], places=2)
+                partial = [sum(ns for n, ns in enumerate(series, 1) if n not in observed) for series in (c, b)]
+                self.assertAlmostEqual(100 * (partial[1] / partial[0] - 1), unobserved[i], places=2)
+                if stage in omitted_ranges:
+                    omitted = [100 * ((sum(b) - y) / (sum(c) - x) - 1) for x, y in zip(c, b, strict=True)]
+                    low, high = omitted_ranges[stage]
+                    self.assertAlmostEqual(min(omitted), low, places=2)
+                    self.assertAlmostEqual(max(omitted), high, places=2)
+
+    def test_paired_trace_is_separate_from_the_transfer_trials(self):
+        folder = DIRECT / 'windows-052-routing'
+        info = dict(line.split('=', 1) for line in (folder / 'environment.txt').read_text(encoding='utf-8').splitlines()
+                    if line.startswith(('finished=', 'trace_finished=')))
+
+        def read(suffix):
+            return (folder / 'diagnostics' / ('tcp-trace' + suffix)).read_text(encoding='ascii').splitlines()
+
+        lines = read('.txt')
+        starts, ends = read('-starts.csv'), read('-processes.csv')
+        self.assertEqual(check_process_samples(lines, ends, starts), [])
+        self.assertLessEqual(datetime.fromisoformat(info['finished']), datetime.fromisoformat(starts[0].split(',')[0]))
+        self.assertLessEqual(datetime.fromisoformat(ends[-1].split(',')[0]), datetime.fromisoformat(info['trace_finished']))
+        exits = check_shutdown_samples(lines, read('-shutdown.csv'))
+        formal = (folder / 'tcp-fresh.txt').read_text(encoding='ascii').splitlines()
+        self.assertEqual(lines[:4], formal[:4])
+        series = parse_parallel_trace(lines, 8)
+        for name, rows in series.items():
+            self.assertEqual((len(exits[name]), len(rows)), (8, 8))
+            for row in rows:
+                for phase in ('upload', 'download'):
+                    for op in ('read', 'write'):
+                        self.assertTrue(0 < row[f'{phase}_{op}_max_ns'] <= row[f'{phase}_ns'])
+                self.assertEqual('relay_io' in row, name == 'candidate')
+        for row in series['candidate']:
+            self.assertEqual(row['relay_io']['written_bytes'], 1_342_178_630)
+        with self.assertRaises(ValueError):
+            parse_parallel_trace(formal, 8)
+        for case in (lines, [line for line in lines if not line.startswith('diagnostic=')], formal + lines[6:7]):
+            with self.assertRaises(ValueError):
+                parse_tcp_pair(case, 8)
+
+    def test_reused_traces_preserve_environment_and_counts(self):
+        parent = DIRECT / 'windows-052-routing'
+        formal = (parent / 'tcp-reused.txt').read_text(encoding='ascii').splitlines()
+        for name, expected in [('reused-busy', [(3, 'reference', 'end cargo')]), ('reused-clean', [])]:
+            folder = parent / 'diagnostics' / name
+            def read(suffix):
+                return (folder / ('tcp-reused-trace' + suffix)).read_text(encoding='ascii').splitlines()
+
+            lines = read('.txt')
+            self.assertEqual(lines[:4], formal[:4])
+            self.assertEqual(check_process_samples(lines, read('-processes.csv'), read('-starts.csv')), expected)
+            exits = check_shutdown_samples(lines, read('-shutdown.csv'))
+            series = parse_parallel_trace(lines, 8)
+            for engine in ('reference', 'candidate'):
+                self.assertEqual((len(exits[engine]), len(series[engine])), (8, 8))
+            for row in series['candidate']:
+                self.assertEqual(row['relay_io']['written_bytes'], 1_342_178_624)
+            with self.assertRaises(ValueError):
+                parse_tcp_pair(lines, 8)
+
+    def test_paired_trace_rejects_incomplete_or_mismatched_measurements(self):
+        path = DIRECT / 'windows-052-routing' / 'diagnostics' / 'tcp-trace.txt'
+        lines = path.read_text(encoding='ascii').splitlines()[:7]
+        parse_parallel_trace(lines, 1)
+
+        def invalid(label, case):
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                self.assertNotEqual(case, lines)
+                parse_parallel_trace(case, 1)
+
+        invalid('missing counters', lines[:-1])
+        invalid('extra counters', lines + lines[-1:])
+        invalid('swapped trials', lines[:4] + [lines[5], lines[4], lines[6]])
+        invalid('truncated record', lines[:-1] + [lines[-1][:-1]])
+        invalid('wrong round', lines[:-1] + [lines[-1].replace('diagnostic=1', 'diagnostic=2')])
+        invalid('mismatched modes', [lines[0].replace('candidate_mode=fresh', 'candidate_mode=reused'), *lines[1:]])
+        invalid('wrong mode for byte count', [lines[0].replace('fresh', 'reused'), *lines[1:]])
+        for index in (2, 3):
+            case = lines.copy()
+            case[index] = case[index].rsplit(' ', 1)[0] + ' ' + lines[1].split()[-1]
+            invalid(f'digest {index}', case)
+        for field, replacement in [('upload_write_max_chunk', 4096), ('download_read_max_chunk', -1),
+                                   ('upload_read_start_ns', 2**64), ('download_write_done_ns', 0),
+                                   ('download_write_max_ns', 0), ('upload_read_done_ns', None),
+                                   ('stream_7_read_max_chunk', 512), ('stream_0_write_start_ns', None),
+                                   ('stream_4_write_max_ns', 2**64), ('parallel_first', 0)]:
+            case = lines.copy()
+            word = next(part for part in case[5].split() if part.startswith(field + '='))
+            case[5] = case[5].replace(word, '' if replacement is None else f'{field}={replacement}')
+            invalid(field, case)
+
+        prefix, raw = lines[6].split('relay_io=')
+        prefix += 'relay_io='
+        invalid('repeated counter', [*lines[:6], prefix + '{"read_calls":1,' + raw[1:]])
+        for key, value in [('read_calls', None), ('ready_samples', True), ('read_calls', 2**64),
+                           ('written_bytes', 1_342_178_629), ('blocked_writes', -1), ('write_calls', 0),
+                           ('backlog_max_ns', 2**63), ('ready_total_ns', 2**63), ('unknown', 0)]:
+            counters = json.loads(raw)
+            if value is None:
+                del counters[key]
+            else:
+                counters[key] = value
+            invalid(f'{key}={value}', [*lines[:6], prefix + json.dumps(counters)])
+
+    def test_rule_associations_recovery_and_mixed_load(self):
+        def fields(line):
+            parts = line.split()
+            row = dict(word.split('=') for word in parts)
+            self.assertEqual(len(row), len(parts))
+            return row
+
+        for build in LOAD_BUILDS:
+            lines = (DIRECT / f'windows-052-{build}' / 'runtime.txt').read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(lines), 23)
+            for i in range(3):
+                self.assertEqual(lines[2 * i], f'udp_trial={i + 1}')
+                row = fields(lines[2 * i + 1])
+                self.assertEqual(row.pop('mode'), 'rule')
+                for key in ('first_batch_p99_us', 'elapsed_ms', 'proxy_cpu_ms'):
+                    self.assertGreater(int(row.pop(key)), 0)
+                self.assertEqual(row, dict(udp_clients='8', destinations='8', associations='512', requests='4096'))
+            check_recovery(fields(lines[6]), '', 7)
+            self.assertRegex(lines[7], r'^backpressured_bytes=4194304 reverse_half_close_us=[1-9]\d*$')
+            self.assertRegex(lines[8], r'^solidtcp_pid=[1-9]\d*$')
+            self.assertEqual(lines[9:11], ['idle_checkpoint=1', 'idle_checkpoint=2'])
+            losses, elapsed = lines[11].split(' recovery_us=')
+            self.assertEqual(losses, 'injected_losses=8')
+            samples = json.loads(elapsed)
+            self.assertEqual(len(samples), 8)
+            self.assertTrue(all(type(n) is int and n > 0 for n in samples))
+            solid = fields(lines[12])
+            self.assertEqual((solid['connections'], solid['echo_bytes_per_direction']), ('128', '16777216'))
+            self.assertEqual(int(solid['idle_private']) - int(solid['warm_private']), int(solid['delta_private']))
+            for mode, start in [('raw', 13), ('socks', 18)]:
+                for i in range(4):
+                    lane = fields(lines[start + i])
+                    self.assertEqual((lane['mode'], lane['lane']), (mode, str(i)))
+                    self.assertTrue(0 < int(lane['connect_us']) <= int(lane['first_payload_us']))
+                row = fields(lines[start + 4])
+                self.assertEqual((row['mode'], row['lanes'], row['workload_ms']), (mode, '4', '15000'))
+                self.assertEqual((row['short_tcp_failed'], row['dns_failed']), ('0', '0'))
+                self.assertGreaterEqual(int(row['origin_retransmitted_bytes']), 0)
+                if build == 'native':
+                    self.assertEqual(int(row['origin_retransmitted_bytes']), 130990 if mode == 'raw' else 0)
+                    self.assertEqual(int(row['bytes']), 77790314496 if mode == 'raw' else 62642520064)
+                for k in ('bytes', 'short_tcp_ok', 'dns_ok', 'short_tcp_p99_us', 'dns_p99_us', 'elapsed_ms'):
+                    self.assertGreater(int(row[k]), 0)
+
+    def test_dns_rotations_include_all_orders_queries_and_environment_samples(self):
+        folder = log_path('').parent / '2026-12-29-direct'
+        builds = ('baseline', 'heap', 'fast')
+        activity = {'race': (36, 36), 'ack': (25, 0)}
+        for name, compilers, vms in [('windows-052-bounded/dns-rotation.txt', 21, 36),
+                                     ('windows-052-paired/dns-rotation.txt', 36, 36),
+                                     ('windows-052-paired/dns-second.txt', 36, 0),
+                                     *((f'windows-052-{build}/dns-rotation.txt', *activity.get(build, (0, 0)))
+                                       for build in LOAD_BUILDS)]:
+            lines = (folder / name).read_text(encoding='utf-8-sig').splitlines()
+            self.assertEqual(len(lines), 94)
+            self.assertEqual(lines[0], 'Workload: relay --tun-dns, 65536 checked queries per trial')
+            for kind, header in zip(builds, lines[1:4], strict=True):
+                self.assertRegex(header, rf'^{kind} sha256=[0-9A-F]{{64}}$')
+            self.assertEqual(len({s.split('=')[1] for s in lines[1:4]}), 3)
+            orders, tools = [], []
+            for index in range(4, len(lines), 5):
+                start, pid, idle, metrics, end = lines[index:index + 5]
+                trial, before = start.split(' start_background_processes=')
+                after = end.removeprefix(trial + ' end_background_processes=')
+                self.assertNotEqual(after, end)
+                for sample in (before, after):
+                    names = set(sample.lower().split(',')) if sample else set()
+                    self.assertLessEqual(names, TRIAL_PROCESSES)
+                    tools.append(names)
+                turn, build = trial.split(' build=')
+                self.assertEqual(turn, f'round={(index - 4) // 15 + 1}')
+                orders.append(build)
+                self.assertRegex(pid, r'^dns_pid=[1-9]\d*$')
+                self.assertEqual(idle, 'dns_idle_checkpoint')
+                row = {k: int(v) for k, v in (item.split('=') for item in metrics.split())}
+                self.assertEqual(len(row), len(metrics.split()))
+                self.assertEqual((row['names'], row['queries'], row['batch']), (16384, 65536, 32))
+                self.assertGreater(row['queries_per_s'], 0)
+                # The driver truncates milliseconds and rounds the rate to the nearest query/s.
+                self.assertLessEqual(row['elapsed_ms'] * (row['queries_per_s'] - .5), 65536000)
+                self.assertGreater((row['elapsed_ms'] + 1) * (row['queries_per_s'] + .5), 65536000)
+                for phase in ('warm', 'loaded', 'idle', 'cleared'):
+                    for field in ('rss', 'private'):
+                        self.assertGreater(row[phase + '_' + field], 0)
+            self.assertEqual({tuple(orders[i:i + 3]) for i in range(0, 18, 3)}, set(permutations(builds)))
+            self.assertEqual(sum(bool(s & BUILD_PROCESSES) for s in tools), compilers)
+            self.assertEqual(sum('qemu-system-x86_64' in s for s in tools), vms)
+
+    def test_wintun_udp_admission_and_discovery_accounting(self):
+        folder = log_path('').parent / '2026-12-29-direct'
+        lines = (folder / 'windows-052-unicast.txt').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines[-1], 'fixture_complete')
+        self.assertEqual(lines.count('exit=0'), 11)
+        self.assertEqual(sum(s.startswith('test result: ok. 1 passed;') for s in lines), 3)
+        starts = [i for i, line in enumerate(lines) if line.startswith('trial=')]
+        drivers = ['relay.exe', 'updated.exe']
+        expected = [f'trial={n} driver={d}' for n in range(1, 5)
+                    for d in (drivers if n % 2 else reversed(drivers))]
+        self.assertEqual([lines[i] for i in starts], expected)
+        private = {d: [] for d in drivers}
+        for start, end in zip(starts, starts[1:] + [len(lines)], strict=True):
+            driver = lines[start].split('driver=')[1]
+            trial = lines[start + 1:end]
+            self.assertEqual(trial[0], f'running={driver} --mixed-direct tun 15')
+            self.assertEqual(trial.count('exit=0'), 1)
+            samples = [json.loads(line.removeprefix('wintun_io=')) for line in trial
+                       if line.startswith('wintun_io=')]
+            self.assertIn(len(samples), (14, 15))
+            totals = {}
+            for i, sample in enumerate(samples, 1):
+                self.assertEqual(sample['sample'], i)
+                for name, amount in sample['interval'].items():
+                    self.assertGreaterEqual(amount, 0)
+                    totals[name] = totals.get(name, 0) + amount
+                self.assertEqual(totals, sample['totals'])
+            for name in ('ingress_queue_full', 'egress_queue_full', 'egress_oversized',
+                         'driver_send_ring_full', 'driver_send_errors'):
+                self.assertEqual(totals[name], 0)
+            row = {k: int(v) for line in trial if line.startswith(('mode=tun lanes=', 'tun_'))
+                   for k, v in (field.split('=', 1) for field in line.split()) if v.isdigit()}
+            self.assertEqual(row['lanes'], 4)
+            self.assertEqual(row['short_tcp_failed'] + row['dns_failed'] + row['tun_egress_drops'], 0)
+            self.assertEqual(row['tun_dns_queries'], row['tun_dns_responses'])
+            self.assertEqual(row['tun_dns_queries'], row['dns_ok'] + 1)
+            self.assertEqual(row['tun_stack_drops'], 20)
+            private[driver].append(row['private'])
+            if driver == 'updated.exe':
+                self.assertEqual(row['tun_udp_non_unicast_drops'], row['tun_stack_drops'])
+                self.assertEqual(row['tun_udp_packets'], row['tun_dns_queries'] + row['tun_stack_drops'])
+                self.assertEqual(row['tun_udp_opened'] + row['tun_udp_lease_drops'] + row['tun_udp_admission_drops'], 0)
+            else:
+                self.assertEqual(row['tun_udp_opened'], 1024)
+                self.assertEqual(row['tun_udp_admission_drops'], 8)
+        self.assertEqual([median(private[d]) for d in drivers], [147812352, 13576192])
+
     def test_published_workloads(self):
         for name, routes in [('concord-paired', False), ('policies', True), ('network', True),
                              ('owned', True), ('paired-c306efd', True)]:
@@ -571,6 +2445,17 @@ class RelayLogs(unittest.TestCase):
                            ('1000000', '0'), ('1000000', str(2**64)), ('name=corduit', 'name=concord')):
             with self.assertRaises(ValueError):
                 check_shutdown_samples(lines, [samples[0].replace(key, value), samples[1]])
+
+    def test_paired_tcp_shutdown_uses_the_same_order_as_the_trials(self):
+        labels = ['reference', 'candidate', 'candidate', 'reference']
+        order = [f'round={i // 2 + 1} name={label}' for i, label in enumerate(labels)]
+        lines = ['mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=fresh candidate_mode=fresh']
+        lines.extend(f'{entry} parallel_first=1' for entry in order)
+        stops = [f'{entry} elapsed_ns={100 * i} exit=0' for i, entry in enumerate(order, 1)]
+        self.assertEqual(check_shutdown_samples(lines, stops), {'reference': [100, 400], 'candidate': [200, 300]})
+        for invalid in [stops[::-1], stops[:-1], stops[:2] + stops[2:][::-1]]:
+            with self.assertRaises(ValueError):
+                check_shutdown_samples(lines, invalid)
 
     def test_process_samples_reject_bad_counts_clock_reversal_and_missing_timezone(self):
         lines = ['round=1 name=corduit resets=32', 'round=1 name=concord resets=32']

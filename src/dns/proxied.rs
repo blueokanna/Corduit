@@ -293,8 +293,9 @@ impl ProxiedDns {
         resolver: &Arc<Resolver>,
         caches: &Caches,
         range: Range<usize>,
+        deadline: Option<Instant>,
     ) -> Message {
-        match self.resolve(request, resolver, caches, range) {
+        match self.resolve_before(request, resolver, caches, range, deadline) {
             Ok(answer) => {
                 let mut reply = resolver.build_response(request, &answer.data);
                 if answer.ttl < answer.data.ttl {
@@ -308,12 +309,13 @@ impl ProxiedDns {
         }
     }
 
-    pub(super) fn resolve(
+    pub(super) fn resolve_before(
         self: &Arc<Self>,
         request: &Message,
         resolver: &Arc<Resolver>,
         caches: &Caches,
         range: Range<usize>,
+        deadline: Option<Instant>,
     ) -> io::Result<cache::Answer> {
         // Reject recursion before joining an identical query owned by the
         // caller. A worker serving the proxy node uses a separate DNS role.
@@ -322,6 +324,10 @@ impl ProxiedDns {
         let end = Instant::now()
             .checked_add(self.budget)
             .ok_or_else(|| io::Error::other("invalid DNS budget"))?;
+        let end = deadline.map_or(end, |deadline| end.min(deadline));
+        if Instant::now() >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let network = transport::begin_dial();
         let key = QueryKey::from_message(request)
             .ok_or_else(|| io::Error::other("missing DNS question"))?;
@@ -666,9 +672,12 @@ impl ProxiedDns {
             end,
         } = attempt;
         let reply = self.worker(network, end, race, move |dns, token| {
-            let stream = match dial(address, token)? {
+            let channel = dial(address, token)?;
+            #[cfg(not(feature = "quic"))]
+            let Channel::Stream(stream) = channel;
+            #[cfg(feature = "quic")]
+            let stream = match channel {
                 Channel::Stream(stream) => stream,
-                #[cfg(feature = "quic")]
                 Channel::Datagram(exchange) => {
                     let server = &dns.endpoints[index].server;
                     let target = match server.protocol() {

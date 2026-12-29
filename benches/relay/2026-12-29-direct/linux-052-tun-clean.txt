@@ -1,0 +1,47 @@
+32a302b41a77e19f3dd2dbea4b9b20af029d9cea4f11d5a2cae311f229ab7bbb  tun-clean.txt
+fc3f6ca89bfa523336019c7a80776bb243c501e7a4ca0fb4bac7d808840d6f28  linux-052-clean-load.log
+cd7b9290eef27e7a04c3fbcfffde3146b920d584a8668c76480cb4b3313a8b41  linux-052-clean-compile.log
+Same ACK input bundle. Host process CPU ticks at the start and end of the three guest trials.
+observed_names=cargo,rustc,clang,clang++,link,ld.lld,cl,qemu-system-x86_64,dart,flutter_tester,java,hvigor,ninja,cmake,node
+start 2026-12-30T01:09:58.149177+08:00 java=114531250,java=219218750,qemu-system-x86_64=4531875000
+end 2026-12-30T01:10:44.219136+08:00 java=114687500,java=219375000,qemu-system-x86_64=5882812500
+9e73003c6e5cbb3e5897c4772b715b82b1ba968a209e890fcf43ec0f058b6e77  guest-052-ack.tar.gz
+9ecb46da669a068f508c56ce0624b2fb7a2e17de7e2ad799de91a17a8099447a  target/release/deps/relay-6e28fd94961b925b
+Linux 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026 x86_64
+rustc 1.97.0 (2d8144b78 2026-07-07)
+trial=1
+mode=tun lane=0 connect_us=122 first_payload_us=1418
+mode=tun lane=1 connect_us=77 first_payload_us=1344
+mode=tun lane=2 connect_us=73 first_payload_us=1284
+mode=tun lane=3 connect_us=74 first_payload_us=1347
+mode=tun lanes=4 bytes=6734610432 workload_ms=15000 elapsed_ms=15119 harness_cpu_ms=10900 origin_retransmitted_segments=773 proxy_cpu_ms=30920 rss=16216064 short_tcp_ok=2491 short_tcp_failed=0 short_tcp_p99_us=2301 dns_ok=2608 dns_failed=0 dns_p99_us=1924
+tun_udp_packets=2609 tun_udp_non_unicast_drops=0 tun_udp_lease_drops=0
+tun_dns_queries=2609 tun_dns_responses=2609
+fastun_ingress_drops=964 fastun_ingress_dns_drops=0
+linux_tun_rx_dropped=0 linux_tun_tx_dropped=0
+tun_stack_rx=1124860 tun_stack_submitted=5492758 tun_stack_drops=0 tun_egress_drops=0 tun_tcp_retransmissions=0 dns_upstream_rejected=0 dns_upstream_deadlines=0 tcp_dns_flow_limit=0
+tun_tcp_opened=5 tun_tcp_queue_ns=285300 tun_tcp_loopback_connect_ns=211000 tun_tcp_socks_ns=945500 tun_udp_admission_drops=0 tun_udp_opened=0 tun_udp_open_ns=0
+trial=2
+mode=tun lane=0 connect_us=97 first_payload_us=1401
+mode=tun lane=1 connect_us=58 first_payload_us=1325
+mode=tun lane=2 connect_us=71 first_payload_us=1492
+mode=tun lane=3 connect_us=82 first_payload_us=1374
+mode=tun lanes=4 bytes=6126239744 workload_ms=15000 elapsed_ms=15163 harness_cpu_ms=10640 origin_retransmitted_segments=676 proxy_cpu_ms=30740 rss=16199680 short_tcp_ok=2489 short_tcp_failed=0 short_tcp_p99_us=2367 dns_ok=2577 dns_failed=0 dns_p99_us=2021
+tun_udp_packets=2578 tun_udp_non_unicast_drops=0 tun_udp_lease_drops=0
+tun_dns_queries=2578 tun_dns_responses=2578
+fastun_ingress_drops=467 fastun_ingress_dns_drops=0
+linux_tun_rx_dropped=0 linux_tun_tx_dropped=0
+tun_stack_rx=1040914 tun_stack_submitted=5001053 tun_stack_drops=0 tun_egress_drops=0 tun_tcp_retransmissions=0 dns_upstream_rejected=0 dns_upstream_deadlines=0 tcp_dns_flow_limit=0
+tun_tcp_opened=5 tun_tcp_queue_ns=356600 tun_tcp_loopback_connect_ns=259100 tun_tcp_socks_ns=1423500 tun_udp_admission_drops=0 tun_udp_opened=0 tun_udp_open_ns=0
+trial=3
+mode=tun lane=0 connect_us=108 first_payload_us=1521
+mode=tun lane=1 connect_us=128 first_payload_us=1342
+mode=tun lane=2 connect_us=51 first_payload_us=1446
+mode=tun lane=3 connect_us=74 first_payload_us=1348
+mode=tun lanes=4 bytes=6283788288 workload_ms=15000 elapsed_ms=15069 harness_cpu_ms=10500 origin_retransmitted_segments=1013 proxy_cpu_ms=30810 rss=16187392 short_tcp_ok=2468 short_tcp_failed=0 short_tcp_p99_us=2317 dns_ok=2583 dns_failed=0 dns_p99_us=2092
+tun_udp_packets=2584 tun_udp_non_unicast_drops=0 tun_udp_lease_drops=0
+tun_dns_queries=2584 tun_dns_responses=2584
+fastun_ingress_drops=1043 fastun_ingress_dns_drops=0
+linux_tun_rx_dropped=0 linux_tun_tx_dropped=0
+tun_stack_rx=1075788 tun_stack_submitted=5130970 tun_stack_drops=0 tun_egress_drops=0 tun_tcp_retransmissions=0 dns_upstream_rejected=0 dns_upstream_deadlines=0 tcp_dns_flow_limit=0
+tun_tcp_opened=5 tun_tcp_queue_ns=243500 tun_tcp_loopback_connect_ns=195900 tun_tcp_socks_ns=1445700 tun_udp_admission_drops=0 tun_udp_opened=0 tun_udp_open_ns=0

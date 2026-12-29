@@ -1,6 +1,6 @@
 [package]
 name = "corduit"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.95"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -23,6 +23,10 @@ default = [
     "easytier",
     "tls-mitm",
 ]
+
+# Opt in for Windows relay diagnostics. Normal builds omit the counters and
+# timestamps from the forwarding loop and the per-tunnel queues.
+relay-diagnostics = ["std"]
 
 std = [
     "tls",
@@ -140,7 +144,7 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 ], optional = true }
 
 # --- HTTP / TLS / QUIC / multithreading --
-courierust = { version = "1.1.3", default-features = false }
+courierust = { version = "1.1.4", default-features = false }
 roxmltree = { version = "0.21.3", default-features = false, optional = true }
 
 # --- DNS ---------------------------------------------------------------------
@@ -208,6 +212,7 @@ windows = { version = "0.101.0", default-features = false, optional = true, feat
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinSock",
+    "Win32_Networking_WinInet",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_IO",

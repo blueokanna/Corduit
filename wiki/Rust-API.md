@@ -136,6 +136,30 @@ let selected = api::get_selected_proxy_in_group("auto".to_string())?; // Option<
 
 ## 测速
 
+### 分别测量直连与指定出站
+
+`api::measure_speed` 是阻塞调用。直连传 `None`，引擎未启动也能运行。代理测速先从已初始化的引擎调用 `api::speed_proxy_tags()` 取得候选名称，再传入用户选择的标签。策略组在拨号时重新选择成员，选到 `DIRECT` 或无法建立 TCP 隧道会返回错误。以下函数供宿主工作线程调用。
+
+```rust,no_run
+use corduit::{api, common::CancellationToken, engine::speed::Measurement};
+
+pub fn measure_direct(cancel: &CancellationToken) -> Result<Measurement, String> {
+    api::measure_speed(None, cancel)
+}
+
+pub fn measure_proxy(tag: &str, cancel: &CancellationToken) -> Result<Measurement, String> {
+    api::measure_speed(Some(tag), cancel)
+}
+
+pub fn proxy_choices() -> Result<Vec<String>, String> {
+    api::speed_proxy_tags()
+}
+```
+
+宿主为每次调用创建 `CancellationToken::new()`，保留副本供停止按钮调用 `cancel()`。同一进程同时只允许一项测速。每次通过同一条 TLS 连接向 `speed.cloudflare.com` 查询出口、下载 8 MiB、上传 2 MiB，总预算为 45 秒。`latency_ms` 记录元数据请求耗时。`ip`、`isp`、`city` 描述实际出口，`server_operator`、`server_city`、`colo` 描述测量节点。可选字段缺失时保留空值，失败时不推算速率。详见[选线与实测](Paths-and-Mesh.zh-CN.md)和[鉴权 RPC](RPC-API.md)。
+
+### 连通性与延迟
+
 `test_tcp_connectivity` 使用当前 DNS 策略和双栈拨号器，接受 `::1` 与 `[::1]` 两种写法。`test_shadowsocks_latency` 使用正式出站实现，计时覆盖建连、握手和收到 HTTP 最终状态行，200–399 为成功。`test_proxy_latency` 经本机 HTTP 或混合入站发起请求，参数中的地址和端口用于标记结果。测量特定出站应调用 `test_outbound_latency`。
 
 ```rust,no_run

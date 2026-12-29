@@ -55,25 +55,29 @@ pub fn shared_secret(private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32], 
     Ok(shared)
 }
 
-fn strip_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    value
-        .strip_prefix(prefix)
-        .or_else(|| value.strip_prefix(&prefix.to_ascii_uppercase()))
-}
-
-fn decode_32(value: &str) -> Result<[u8; 32], ProtocolError> {
+fn decode_32(value: &str, types: &[&str]) -> Result<[u8; 32], ProtocolError> {
     let value = value.trim();
-    let raw = if let Some(hex) = strip_prefix(value, "mkey:")
-        .or_else(|| strip_prefix(value, "nodekey:"))
-        .or_else(|| strip_prefix(value, "discokey:"))
-        .or_else(|| strip_prefix(value, "privkey:"))
+    let (prefix, text) = value
+        .split_once(':')
+        .map_or((None, value), |(kind, key)| (Some(kind), key));
+    if let Some(kind) = prefix
+        && !types
+            .iter()
+            .any(|allowed| kind.eq_ignore_ascii_case(allowed))
     {
-        hex_decode(hex.as_bytes())
+        return Err(ProtocolError::Protocol(
+            "unexpected Tailscale key type".into(),
+        ));
+    }
+    let raw = if text.len() == 64 {
+        hex_decode(text.as_bytes())
             .map_err(|_| ProtocolError::Protocol("invalid Tailscale key hex".into()))?
-    } else if let Ok(hex) = hex_decode(value.as_bytes()) {
-        hex
+    } else if prefix.is_none() && matches!(text.len(), 43 | 44) {
+        base64_decode(text).ok_or(ProtocolError::Protocol("invalid Tailscale key".into()))?
     } else {
-        base64_decode(value).ok_or(ProtocolError::Protocol("invalid Tailscale key".into()))?
+        return Err(ProtocolError::Protocol(
+            "Tailscale key must be 32 bytes".into(),
+        ));
     };
     raw.try_into()
         .map_err(|_| ProtocolError::Protocol("Tailscale key must be 32 bytes".into()))
@@ -81,12 +85,12 @@ fn decode_32(value: &str) -> Result<[u8; 32], ProtocolError> {
 
 /// Parse a machine (`mkey:`), node (`nodekey:`) or disco (`discokey:`) public key.
 pub fn parse_public_key(value: &str) -> Result<[u8; 32], ProtocolError> {
-    decode_32(value)
+    decode_32(value, &["mkey", "nodekey", "discokey"])
 }
 
 /// Parse a private key (`privkey:`, raw hex or base64).
 pub fn parse_private_key(value: &str) -> Result<[u8; 32], ProtocolError> {
-    let key = decode_32(value)?;
+    let key = decode_32(value, &["privkey"])?;
     if key.iter().all(|&b| b == 0) {
         return Err(ProtocolError::Protocol(
             "Tailscale private key is zero".into(),
@@ -134,6 +138,24 @@ mod tests {
         assert_eq!(parse_private_key(&hex_encode(&key)).unwrap(), key);
         let b64 = courierust::courierust_crypto::base64::encode(&key);
         assert_eq!(parse_private_key(&b64).unwrap(), key);
+        assert_eq!(parse_public_key(b64.trim_end_matches('=')).unwrap(), key);
+    }
+
+    #[test]
+    fn typed_keys_reject_public_private_substitution() {
+        let bytes = [0x23; 32];
+        for public in [
+            format_node_public(&bytes),
+            format_machine_public(&bytes),
+            format_disco_public(&bytes),
+        ] {
+            assert!(parse_private_key(&public).is_err());
+            assert!(parse_private_key(&public.to_ascii_uppercase()).is_err());
+        }
+        let private = format_private(&bytes).to_ascii_uppercase();
+        assert_eq!(parse_private_key(&private).unwrap(), bytes);
+        assert!(parse_public_key(&private).is_err());
+        assert!(parse_public_key(&format_private(&bytes)).is_err());
     }
 
     #[test]

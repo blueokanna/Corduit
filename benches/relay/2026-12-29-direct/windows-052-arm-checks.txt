@@ -1,0 +1,49 @@
+Windows 11 x64, Rust 1.100.1 stable unless marked otherwise. Cross-compilation only.
+The first ARM64 package used Rust 1.97.0. Diagnostic from this first build:
+aff996244935ecb4fa07a1f8d2e4846c10362208b9a9388677f1ae2e5ab1f640  arcadia-ohos-native.log
+warning: unexpected `cfg` condition value: `pmull`
+warning: `corduit` (lib) generated 1 warning
+The initial soft-float check failed after correcting the feature name.
+a618b4935f8eaa4bf8750e2cd66aefa0398fa7828c9b0ecd31d3163f4a5ec1da  initial-cross-check.log
+src\crypto\aead\ghash_hw.rs:177:22: error: enabling the `neon` target feature on the current target is unsound due to ABI issues
+src\crypto\stream\aes_hw.rs:222:22: error: enabling the `neon` target feature on the current target is unsound due to ABI issues
+src\crypto\stream\aes_hw.rs:248:22: error: enabling the `neon` target feature on the current target is unsound due to ABI issues
+error: could not compile `corduit` (lib) due to 7 previous errors
+Failed to check aarch64-unknown-none-softfloat
+
+With NEON gated on the target ABI, RUSTFLAGS=-D warnings. Locked builds with no default features.
+cargo check --locked --no-default-features --lib --target TARGET
+970ec575d9069f53126984a03703ed326cf6452855dcadfd15a33d0efda35213  arm-retest.log
+Checking aarch64-unknown-none
+Finished `dev` profile [unoptimized] target(s) in 1.20s
+Checking aarch64-unknown-none-softfloat
+Finished `dev` profile [unoptimized] target(s) in 1.10s
+Checking aarch64-unknown-linux-ohos
+Finished `dev` profile [unoptimized] target(s) in 3.45s
+Checking aarch64-linux-android
+Finished `dev` profile [unoptimized] target(s) in 3.82s
+Checking aarch64-apple-ios
+Finished `dev` profile [unoptimized] target(s) in 3.57s
+Checking aarch64-pc-windows-msvc
+Finished `dev` profile [unoptimized] target(s) in 3.72s
+Checking aarch64-unknown-none with -Ctarget-feature=+aes
+Finished `dev` profile [unoptimized] target(s) in 3.53s
+
+Rust 1.97.0, RUSTFLAGS=-D warnings.
+a90f16cc4bc5b53ad5538535a8c09813e4464074ef680ee56d115049d83836e8  pinned-cross-check.log
+cargo check --locked --no-default-features --features tailscale-core,wireguard-core,solidtcp-core,tls13-core --lib --target aarch64-unknown-linux-ohos
+Finished `dev` profile [unoptimized] target(s) in 21.68s
+
+Rust 1.100.1, RUSTFLAGS=-D warnings, DevEco native SDK.
+6457b9dfdbdf190c84898fe2485ad5f73a4f535521970c24fc76436c6893da1b  arm-ohos-all.log
+cargo check --locked --all-features --lib --tests --target aarch64-unknown-linux-ohos
+Finished `dev` profile [unoptimized] target(s) in 1m 54s
+
+cargo rustc --locked --lib --no-default-features --target TARGET -- --emit=asm
+Instruction counts in unoptimized output include gated functions. Presence does not imply execution.
+d7b0af826c1314d8a50ea543b379de1abae5cfce343981246152a4dd0a6d2158  arm-build-soft.log
+{"target": "aarch64-unknown-none-softfloat", "rustflags": "-D warnings", "asm_sha256": "503d53ecc19d03b5f14ef92b400bd313c4b8f3edf1e2256902f4a7d8f886f7c1", "aese": 0, "aesd": 0, "pmull": 0}
+c9b07dbdb7e99073a64799e042010447ce875a927063817455eb977e17901650  arm-build-base.log
+{"target": "aarch64-unknown-none", "rustflags": "-D warnings", "asm_sha256": "3b35b858e0cf867a4da244ea3672d0ef6445f1de9c96bbb7448adc63b4e71d03", "aese": 1, "aesd": 1, "pmull": 1}
+ae68c2db57b35a2c5447ecc573274ae9b0545946569951a6c7a5e5bab2f1e4a7  arm-build-aes.log
+{"target": "aarch64-unknown-none", "rustflags": "-D warnings -Ctarget-feature=+aes", "asm_sha256": "588f81d768ca9c8f4252ac35f0e9cc9e372d6ba0b0f9faf12b76b36363b498c5", "aese": 1, "aesd": 1, "pmull": 1}

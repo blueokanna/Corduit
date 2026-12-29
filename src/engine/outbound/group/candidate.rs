@@ -28,6 +28,7 @@ struct RetryBudget {
     cancel: CancellationToken,
     attempted: Vec<String>,
     failures: usize,
+    attempt_limit: usize,
     end: Instant,
     last: Option<Error>,
 }
@@ -46,8 +47,8 @@ impl RetryBudget {
     fn stopped(&self) -> bool {
         // Bound traversal of many shared, already exhausted subgroups as well
         // as the number of actual dials. Always allow the very first dial.
-        self.failures >= MAX_ATTEMPTS
-            || self.attempted.len() >= MAX_ATTEMPTS * MAX_GROUP_DEPTH
+        self.failures >= self.attempt_limit
+            || self.attempted.len() >= self.attempt_limit * MAX_GROUP_DEPTH
             || (self.failures != 0 && Instant::now() >= self.end)
     }
 
@@ -61,6 +62,12 @@ impl RetryBudget {
 }
 
 impl GroupOutbound {
+    pub(super) fn attempt_limit(&self) -> usize {
+        // A declared chain has up to eight entries. Nested groups still
+        // share the one outer budget and deadline.
+        if self.passive { 8 } else { MAX_ATTEMPTS }
+    }
+
     pub(super) fn relay_until(
         &self,
         inbound: BoxStream,
@@ -74,6 +81,7 @@ impl GroupOutbound {
             connection,
             attempted: Vec::new(),
             failures: 0,
+            attempt_limit: self.attempt_limit(),
             end,
             last: None,
         };

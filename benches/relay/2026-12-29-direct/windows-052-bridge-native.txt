@@ -1,0 +1,57 @@
+Windows x64, two separately saved ArcadiaPlus DLLs, local Corduit 0.5.2, Courierust 1.1.4.
+rustc 1.97.0 (2d8144b78 2026-07-07)
+cargo clippy --manifest-path rust/Cargo.toml --locked -j 1 --workspace --all-targets --all-features --quiet --message-format short -- -D warnings
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  arcadia-native-clippy.log
+exit=0
+edf87594fdef0cff1c75c2c920290df7cec1250e026aba5e3e0b8e5b6e94cb33  corduit_profile_policy.wasm
+
+default
+cargo build --manifest-path rust/Cargo.toml --locked -j 1 --lib
+51183e34479e1322cc23bfd0d17e94bd97d1d4e97f14f5ce873f3adc45743433  arcadia-native-default-build.log
+ad37fb2cd2417f87956d630324f82bfda00b8f67b9b3d1f02c69bedade7ec4e8  rust_lib_arcadiaplus.dll
+cargo test --manifest-path rust/Cargo.toml --locked -j 1 --workspace --all-targets --quiet
+f1f07a68fee286aec597008d2b443cceafae5c5fb9a5954248903be000372603  arcadia-native-default-tests.log
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 5 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 5.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.43s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.57s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+suites=14 passed=65 failed=0 ignored=5
+Native Flutter integration with this DLL and the profile policy Wasm.
+687c60307492ff1512f71b4fe7302df67747c55c54d038f384e41f3f675fcb0d  arcadia-native-default-native.log
+00:12 +56: All tests passed!
+
+all
+cargo build --manifest-path rust/Cargo.toml --locked -j 1 --lib --all-features
+8910c037c94c8239265f642f16d8118cb540de7d63311c5764588bd35ca89e08  arcadia-native-all-build.log
+86b227348ad0764a9ad0e1f32d6912f0aa7e1aa85e88be076571ce2e7be37004  rust_lib_arcadiaplus.dll
+cargo test --manifest-path rust/Cargo.toml --locked -j 1 --workspace --all-targets --quiet --all-features
+0ac43db461b79e9ba68653322c42489cea8d965437b6954410b2b31eab969988  arcadia-native-all-tests.log
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 5 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 5.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.51s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.55s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+suites=15 passed=65 failed=0 ignored=5
+Native Flutter integration with this DLL and the profile policy Wasm.
+e1a3a1f68ad74befda415a0b4563381774dbda0a231d10cf5d7568cfc9f7fc29  arcadia-native-all-native.log
+00:13 +56: All tests passed!

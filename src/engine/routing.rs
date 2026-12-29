@@ -19,7 +19,7 @@ use ipnet::IpNet;
 use parking_lot::RwLock;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, binary_heap::PeekMut};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 #[cfg(test)]
@@ -128,6 +128,30 @@ struct DefaultOutbounds {
     global: Option<String>,
     default: String,
     direct_or_reject: HashSet<String>,
+    #[cfg(feature = "tailscale")]
+    private_peers: HashMap<Box<str>, Box<[IpAddr]>>,
+}
+
+impl DefaultOutbounds {
+    fn permits_local(&self, tag: &str, context: &MatchContext<'_>) -> bool {
+        if self.direct_or_reject.contains(tag) {
+            return true;
+        }
+        #[cfg(feature = "tailscale")]
+        if let Some(peers) = self.private_peers.get(tag) {
+            // A sniffed name is not an address supplied by the client.
+            let target = context.dst_ip.or_else(|| {
+                if context.domain_is_hint {
+                    return None;
+                }
+                context.domain?.parse().ok()
+            });
+            return target.is_some_and(|ip| peers.binary_search(&ip).is_ok());
+        }
+        #[cfg(not(feature = "tailscale"))]
+        let _ = context;
+        false
+    }
 }
 
 /// Transport a connection uses.
@@ -202,6 +226,15 @@ pub struct RouteRequest<'a> {
     pub inbound: InboundContext<'a>,
 }
 
+impl<'a> RouteRequest<'a> {
+    pub(super) fn with_owner(mut self, owner: &'a super::process::Identity) -> Self {
+        self.uid = owner.uid;
+        self.process_name = owner.name.as_deref();
+        self.process_path = owner.path.as_deref();
+        self
+    }
+}
+
 /// What one routing decision decided, and how long it took.
 #[derive(Debug, Clone)]
 pub struct RouteDecision {
@@ -219,6 +252,45 @@ pub struct RouteDecision {
     pub reject_drop: bool,
     /// Wall-clock time the decision took.
     pub elapsed: Duration,
+}
+
+/// Diagnostic visits are collected only for explicit previews. Candidate
+/// indexes are local to their table, including after a missed child branch.
+#[derive(Default, Debug, nextjson::NsonSerialize)]
+pub struct RouteExplanation {
+    pub outbound: String,
+    pub steps: Vec<RouteStep>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, nextjson::NsonSerialize)]
+pub struct RouteStep {
+    pub table: Option<String>,
+    pub index: usize,
+    pub target: String,
+    pub event: String,
+}
+
+struct Observer<'a> {
+    accepts: &'a mut dyn FnMut(&str) -> bool,
+    trace: Option<&'a mut RouteExplanation>,
+}
+
+impl Observer<'_> {
+    fn visit(&mut self, table: Option<&str>, index: usize, rule: &CompiledRule, event: &str) {
+        if let Some(trace) = &mut self.trace {
+            if trace.steps.len() >= 256 {
+                trace.truncated = true;
+                return;
+            }
+            trace.steps.push(RouteStep {
+                table: table.map(str::to_owned),
+                index,
+                target: rule.outbound.clone(),
+                event: event.into(),
+            });
+        }
+    }
 }
 
 impl RouteDecision {
@@ -250,6 +322,7 @@ struct RuleTable {
     uses_extended: bool,
     uses_uid: bool,
     uses_process: bool,
+    tun_process_metadata: bool,
     providers: ProviderUsage,
     uses_datagram_protocol: bool,
     uses_web_protocol: bool,
@@ -277,6 +350,7 @@ impl From<Vec<CompiledRule>> for RuleTable {
             uses_extended: rules.iter().any(CompiledRule::uses_extended),
             uses_uid: rules.iter().any(|r| r.contains(RuleType::Uid)),
             uses_process: rules.iter().any(CompiledRule::uses_process),
+            tun_process_metadata: rules.iter().any(CompiledRule::uses_json_metadata),
             providers: ProviderUsage::default(),
             uses_datagram_protocol: rules.iter().any(|r| r.uses_protocol(Network::Udp)),
             uses_web_protocol: rules.iter().any(|r| r.uses_protocol(Network::Tcp)),
@@ -497,17 +571,19 @@ impl CompiledRule {
     }
 
     fn uses_process(&self) -> bool {
-        self.uses_json()
-            || matches!(
-                self.rule_type,
-                RuleType::ProcessName
-                    | RuleType::ProcessNameRegex
-                    | RuleType::ProcessNameWildcard
-                    | RuleType::ProcessPath
-                    | RuleType::ProcessPathRegex
-                    | RuleType::ProcessPathWildcard
-            )
-            || self.children().iter().any(Self::uses_process)
+        matches!(
+            self.rule_type,
+            RuleType::ProcessName
+                | RuleType::ProcessNameRegex
+                | RuleType::ProcessNameWildcard
+                | RuleType::ProcessPath
+                | RuleType::ProcessPathRegex
+                | RuleType::ProcessPathWildcard
+        ) || self.children().iter().any(Self::uses_process)
+    }
+
+    fn uses_json_metadata(&self) -> bool {
+        self.uses_json() || self.children().iter().any(Self::uses_json_metadata)
     }
 
     fn uses_json(&self) -> bool {
@@ -858,6 +934,7 @@ impl Router {
             rules.uses_extended |= table.uses_extended;
             rules.uses_uid |= table.uses_uid;
             rules.uses_process |= table.uses_process;
+            rules.tun_process_metadata |= table.tun_process_metadata;
             rules
                 .providers
                 .names
@@ -866,7 +943,7 @@ impl Router {
             rules.uses_web_protocol |= table.uses_web_protocol;
             rules.named.insert(name.clone(), table);
         }
-        Ok((rules, Self::resolve_default_outbounds(config)))
+        Ok((rules, Self::resolve_default_outbounds(config)?))
     }
 
     pub(crate) fn validate_resources(&self) -> Result<()> {
@@ -1089,7 +1166,17 @@ impl Router {
             ..Default::default()
         };
         Ok(self
-            .decide(&request, None, None, Some(protocol), None, &mut |_| true)
+            .decide(
+                &request,
+                None,
+                None,
+                Some(protocol),
+                None,
+                Observer {
+                    accepts: &mut |_| true,
+                    trace: None,
+                },
+            )
             .outbound)
     }
 
@@ -1239,32 +1326,71 @@ impl Router {
         None
     }
 
-    pub(super) fn flow_identity(
+    pub(super) fn tcp_identity(
+        &self,
+        flow: Option<crate::flow::tun_bridge::Flow>,
+        peer: SocketAddr,
+        stream: &TcpStream,
+    ) -> super::process::Identity {
+        self.inbound_identity(flow, Network::Tcp, peer, || stream.local_addr().ok())
+    }
+
+    fn owner_requirement(
+        &self,
+        tun: bool,
+        client: SocketAddr,
+    ) -> Option<super::process::Requirement> {
+        use super::process::Requirement;
+        if (!tun && !client.ip().to_canonical().is_loopback())
+            || self.effective_mode() != Mode::Rule
+        {
+            return None;
+        }
+        // JSON predicates already receive TUN metadata. On explicit proxy
+        // listeners only a process rule or provider opts into image lookup.
+        let rules = self.rules.read();
+        if rules.uses_process
+            || (tun && rules.tun_process_metadata)
+            || rules
+                .providers
+                .observations(&self.rule_provider_manager)
+                .process()
+        {
+            Some(Requirement::Process)
+        } else {
+            rules.uses_uid.then_some(Requirement::Uid)
+        }
+    }
+
+    /// A provider refresh or mode change can alter the metadata required by
+    /// later requests on the same HTTP connection or UDP association.
+    pub(super) fn cached_identity<'a>(
         &self,
         flow: Option<crate::flow::tun_bridge::Flow>,
         network: Network,
-    ) -> crate::engine::process::Identity {
-        let Some(flow) = flow else {
+        client: SocketAddr,
+        listener: impl FnOnce() -> Option<SocketAddr>,
+        cache: &'a super::process::ConnectionOwner,
+    ) -> Option<&'a super::process::Identity> {
+        let need = self.owner_requirement(flow.is_some(), client)?;
+        Some(cache.get(need, || {
+            need.resolve(flow, client, listener, network == Network::Udp)
+        }))
+    }
+
+    /// TUN has the original endpoints. An explicit proxy only knows the
+    /// client socket on this machine, never the owner of a LAN client's flow.
+    pub(super) fn inbound_identity(
+        &self,
+        flow: Option<crate::flow::tun_bridge::Flow>,
+        network: Network,
+        client: SocketAddr,
+        listener: impl FnOnce() -> Option<SocketAddr>,
+    ) -> super::process::Identity {
+        let Some(need) = self.owner_requirement(flow.is_some(), client) else {
             return Default::default();
         };
-        if self.effective_mode() != Mode::Rule {
-            return Default::default();
-        }
-        let (uid, process) = {
-            let rules = self.rules.read();
-            (
-                rules.uses_uid,
-                rules.uses_process
-                    || rules
-                        .providers
-                        .observations(&self.rule_provider_manager)
-                        .process(),
-            )
-        };
-        if !process && !uid {
-            return Default::default();
-        }
-        crate::engine::process::lookup(flow.src, Some(flow.dst), network == Network::Udp, process)
+        need.resolve(flow, client, listener, network == Network::Udp)
     }
 
     /// A hostname observed on a literal-address flow can inform domain rules.
@@ -1403,7 +1529,37 @@ impl Router {
         } else {
             *request
         };
-        let request = &effective;
+        self.route_transport(&effective, outbounds, require_ip_reply, observation, None)
+    }
+
+    /// Apply current rule mode, DNS policy and outbound eligibility without
+    /// opening a relay or consuming hit counters and rejection-rate budgets.
+    pub fn explain(
+        &self,
+        request: &RouteRequest<'_>,
+        outbounds: &crate::engine::outbound::OutboundManager,
+    ) -> RouteExplanation {
+        let mut report = RouteExplanation::default();
+        let decision = self.route_transport(
+            request,
+            outbounds,
+            false,
+            &DatagramObservation::default(),
+            Some(&mut report),
+        );
+        report.outbound = decision.outbound;
+        report
+    }
+
+    fn route_transport(
+        &self,
+        request: &RouteRequest<'_>,
+        outbounds: &crate::engine::outbound::OutboundManager,
+        require_ip_reply: bool,
+        observation: &DatagramObservation,
+        trace: Option<&mut RouteExplanation>,
+    ) -> RouteDecision {
+        let name = observation.hint();
         let domain = request.network == Network::Udp
             && request.dst_ip.is_none()
             && request
@@ -1412,19 +1568,25 @@ impl Router {
         let mut walk = crate::engine::outbound::UdpEligibility::for_destination(
             domain.then_some(require_ip_reply),
         );
-        self.route_filtered(
+        let started = Instant::now();
+        let mut decision = self.decide(
             request,
             name,
             None,
             observation.protocol,
             None,
-            &mut |tag| {
-                request.network != Network::Udp
-                    || outbounds
-                        .get_proxy(tag)
-                        .is_none_or(|proxy| walk.accepts(&proxy))
+            Observer {
+                trace,
+                accepts: &mut |tag| {
+                    request.network != Network::Udp
+                        || outbounds
+                            .get_proxy(tag)
+                            .is_none_or(|proxy| walk.accepts(&proxy))
+                },
             },
-        )
+        );
+        decision.elapsed = started.elapsed();
+        decision
     }
 
     fn route_filtered(
@@ -1437,7 +1599,17 @@ impl Router {
         accepts: &mut dyn FnMut(&str) -> bool,
     ) -> RouteDecision {
         let started = Instant::now();
-        let mut decision = self.decide(request, hint, http, protocol, observed_url, accepts);
+        let mut decision = self.decide(
+            request,
+            hint,
+            http,
+            protocol,
+            observed_url,
+            Observer {
+                accepts,
+                trace: None,
+            },
+        );
         decision.elapsed = started.elapsed();
         decision
     }
@@ -1523,7 +1695,7 @@ impl Router {
         http: Option<HttpContext<'_>>,
         protocol: Option<ObservedProtocol>,
         observed_url: Option<&str>,
-        accepts: &mut dyn FnMut(&str) -> bool,
+        observer: Observer<'_>,
     ) -> RouteDecision {
         let effective_mode = self.effective_mode();
         let local = match request.dst_ip {
@@ -1639,7 +1811,7 @@ impl Router {
             observed_url,
             protocol,
         };
-        if let Some(decision) = self.follow_rules(&rules, &mut context, accepts, local) {
+        if let Some(decision) = self.follow_rules(&rules, &mut context, observer, local) {
             return decision;
         }
         let defaults = self.defaults.read();
@@ -1755,7 +1927,7 @@ impl Router {
     }
 
     /// Compute the fallback outbound tags for a given configuration.
-    fn resolve_default_outbounds(config: &Config) -> DefaultOutbounds {
+    fn resolve_default_outbounds(config: &Config) -> Result<DefaultOutbounds> {
         use crate::engine::config::OutboundType;
         let direct = config
             .outbounds
@@ -1797,24 +1969,35 @@ impl Router {
             .find(|o| o.outbound_type != OutboundType::Rematch)
             .map(|outbound| outbound.tag.clone())
             .unwrap_or_else(|| direct.clone());
-        let direct_or_reject = config
-            .outbounds
-            .iter()
-            .filter(|outbound| {
-                matches!(
-                    outbound.outbound_type,
-                    crate::engine::config::OutboundType::Direct
-                        | crate::engine::config::OutboundType::Reject
-                )
-            })
-            .map(|outbound| outbound.tag.clone())
-            .collect();
-        DefaultOutbounds {
+        let mut direct_or_reject = HashSet::new();
+        #[cfg(feature = "tailscale")]
+        let mut private_peers = HashMap::new();
+        for node in &config.outbounds {
+            match node.outbound_type {
+                OutboundType::Direct | OutboundType::Reject => {
+                    direct_or_reject.insert(node.tag.clone());
+                }
+                #[cfg(feature = "tailscale")]
+                OutboundType::Tailscale => {
+                    use super::config::mesh_options::tailscale::{PrivateMesh, mtu};
+                    if let Some(mesh) = node.options.get("mesh") {
+                        private_peers.insert(
+                            node.tag.as_str().into(),
+                            PrivateMesh::destinations(mesh, mtu(node)?)?,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(DefaultOutbounds {
             direct,
             global,
             default,
             direct_or_reject,
-        }
+            #[cfg(feature = "tailscale")]
+            private_peers,
+        })
     }
 
     /// Compile the configured rules into the form the hot path matches against.
@@ -2346,6 +2529,8 @@ pub(crate) mod tests {
                 global: Some("proxy".to_string()),
                 default: "proxy".to_string(),
                 direct_or_reject: HashSet::from(["bypass".to_string()]),
+                #[cfg(feature = "tailscale")]
+                private_peers: HashMap::new(),
             }),
             geoip_manager: Arc::new(StubCountryMatcher),
             local: None,
@@ -3252,6 +3437,12 @@ rules: ['SUB-RULE,(MATCH),first','MATCH,relay','MATCH,DIRECT']"#;
             std::fs::write(&path, source).unwrap();
             provider.update().unwrap();
             assert_eq!(needs(), expected, "{source}");
+            assert_eq!(
+                router
+                    .owner_requirement(false, ([127, 0, 0, 1], 4000).into())
+                    .is_some(),
+                expected.0
+            );
             assert_eq!(provider.matches(&query), matched);
             let request = RouteRequest {
                 process_name: query.process_name,
@@ -3897,6 +4088,56 @@ rules:
     }
 
     #[test]
+    #[cfg(feature = "tailscale")]
+    fn private_mesh_routes_only_the_chosen_rosters_exact_hosts_across_reload() {
+        use crate::protocol::tailscale::key;
+        let mode = ModeGuard::pin(proxy_mode::RULE);
+        let private = key::format_private(&key::generate_private_key().unwrap());
+        let peer = key::format_node_public(&key::public_from_private(
+            &key::generate_private_key().unwrap(),
+        ));
+        let source = format!(
+            r#"{{"proxies":[{{"name":"private","type":"tailscale","node-key":"{private}",
+            "mesh":{{"listen-port":42000,"addresses":["10.2.0.1","fd01:7::1"],"peers":[
+                {{"key":"{peer}","name":"remote","addresses":["10.2.0.2/32","fd01:7::2/128"]}}]}}}},
+            {{"name":"other","type":"socks5","server":"127.0.0.1","port":1080}}],
+            "rules":["DST-PORT,22,REJECT","DST-PORT,80,other","MATCH,private"]}}"#
+        );
+        let profile = Config::import_json(&source).unwrap();
+        let router = Router::new(Arc::new(RwLock::new(profile.config))).unwrap();
+        let route = |ip: &str, port| {
+            router
+                .route(&RouteRequest {
+                    dst_ip: Some(ip.parse().unwrap()),
+                    dst_port: Some(port),
+                    ..Default::default()
+                })
+                .outbound
+        };
+        for ip in ["10.2.0.2", "fd01:7::2"] {
+            assert_eq!(route(ip, 443), "private");
+            assert_eq!(route(ip, 80), "DIRECT");
+            assert_eq!(route(ip, 22), "REJECT");
+        }
+        for ip in [
+            "10.2.0.1",
+            "fd01:7::1",
+            "fd01:7::3",
+            "127.0.0.1",
+            "::ffff:10.2.0.2",
+            "fe80::2",
+        ] {
+            assert_eq!(route(ip, 443), "DIRECT");
+        }
+        let next = Config::import_json(&source.replace("fd01:7::2/128", "fd01:7::3/128")).unwrap();
+        router.install_rules(router.prepare_reload(&next.config, vec![]).unwrap());
+        assert_eq!(route("fd01:7::2", 443), "DIRECT");
+        assert_eq!(route("fd01:7::3", 443), "private");
+        mode.set(proxy_mode::GLOBAL);
+        assert_eq!(route("fd01:7::3", 443), "DIRECT");
+    }
+
+    #[test]
     fn local_fallback_preserves_explicit_deny_and_direct_rule_metadata() {
         let _mode = ModeGuard::pin(proxy_mode::RULE);
         let config = Config {
@@ -4133,6 +4374,8 @@ rules:
                 global: Some("PROXY".to_string()),
                 default: "DIRECT".to_string(),
                 direct_or_reject: HashSet::from(["DIRECT".to_string()]),
+                #[cfg(feature = "tailscale")]
+                private_peers: HashMap::new(),
             }),
             geoip_manager: Arc::new(StubCountryMatcher),
             local: None,
@@ -4425,10 +4668,154 @@ rules:
                 global: None,
                 default: "DIRECT".to_string(),
                 direct_or_reject: HashSet::from(["DIRECT".to_string()]),
+                #[cfg(feature = "tailscale")]
+                private_peers: HashMap::new(),
             }),
             geoip_manager: Arc::new(StubCountryMatcher),
             local: None,
             rule_provider_manager: Arc::new(RuleProviderManager::new()),
+        }
+    }
+
+    #[test]
+    fn proxy_owner_skips_remote_peers_and_unused_lookups() {
+        let mode = ModeGuard::pin(proxy_mode::RULE);
+        let local = ([127, 0, 0, 1], 4000).into();
+        let remote = ([192, 0, 2, 1], 4000).into();
+        let unused = rule_table_router(vec![rule(RuleType::Match, "", "DIRECT")]);
+        let active = rule_table_router(vec![rule(RuleType::ProcessName, "browser", "REJECT")]);
+        let no_lookup = || panic!("unexpected listener lookup");
+        for network in [Network::Tcp, Network::Udp] {
+            unused.inbound_identity(None, network, local, no_lookup);
+            active.inbound_identity(None, network, remote, no_lookup);
+            let unknown = active.inbound_identity(None, network, local, || Some(remote));
+            assert!(unknown.uid.is_none() && unknown.name.is_none() && unknown.path.is_none());
+        }
+        mode.set(proxy_mode::DIRECT);
+        active.inbound_identity(None, Network::Tcp, local, no_lookup);
+    }
+
+    #[test]
+    fn proxy_owner_cached_fields_follow_the_current_rule_table() {
+        use super::super::process::{ConnectionOwner, Identity, Requirement};
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let client = ([127, 0, 0, 1], 1234).into();
+        let router = rule_table_router(vec![]);
+        let cache = ConnectionOwner::default();
+        cache.get(Requirement::Process, || Identity {
+            uid: Some(0),
+            name: Some("client".into()),
+            path: Some("/client".into()),
+        });
+        cache.get(Requirement::Uid, || Identity {
+            uid: Some(0),
+            ..Default::default()
+        });
+        let owner = || {
+            router.cached_identity(
+                None,
+                Network::Udp,
+                client,
+                || panic!("redundant lookup"),
+                &cache,
+            )
+        };
+        for (predicate, process, uid) in [
+            ("MATCH", false, false),
+            ("PROCESS-NAME,client", true, true),
+            ("UID,0", false, true),
+            ("MATCH", false, false),
+        ] {
+            let profile = Config::import_yaml(&format!("rules: ['{predicate},REJECT']")).unwrap();
+            router.install_rules(router.prepare_reload(&profile.config, vec![]).unwrap());
+            assert_eq!(owner().is_some(), uid);
+            assert_eq!(
+                owner().and_then(|o| o.name.as_deref()),
+                process.then_some("client")
+            );
+            assert_eq!(
+                owner().and_then(|o| o.path.as_deref()),
+                process.then_some("/client")
+            );
+            assert_eq!(owner().and_then(|o| o.uid), uid.then_some(0));
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn proxy_owner_resolves_the_client_and_preserves_tun_endpoints() {
+        use crate::flow::tun_bridge::Flow;
+        use std::net::{TcpListener, UdpSocket};
+        let mode = ModeGuard::pin(proxy_mode::RULE);
+        let exe = std::env::current_exe().unwrap();
+        let app = exe.file_name().unwrap().to_str().unwrap();
+        let router = rule_table_router(vec![rule(RuleType::ProcessName, app, "REJECT")]);
+        let endpoints = ["127.0.0.1:0", "[::1]:0"];
+        for endpoint in endpoints {
+            let listener = TcpListener::bind(endpoint).unwrap();
+            let destination = listener.local_addr().unwrap();
+            let client = TcpStream::connect(destination).unwrap();
+            let (proxy, source) = listener.accept().unwrap();
+            assert_eq!(client.local_addr().unwrap(), source);
+            let cache = super::super::process::ConnectionOwner::default();
+            mode.set(proxy_mode::DIRECT);
+            let cached = || {
+                router.cached_identity(
+                    None,
+                    Network::Tcp,
+                    source,
+                    || proxy.local_addr().ok(),
+                    &cache,
+                )
+            };
+            assert!(cached().is_none());
+            mode.set(proxy_mode::RULE);
+            let http = cached().unwrap();
+            assert!(std::ptr::eq(http, cached().unwrap()));
+            assert_eq!(http.path.as_deref(), exe.to_str());
+            if let (SocketAddr::V4(src), SocketAddr::V4(dst)) = (source, destination) {
+                let mapped = |a: std::net::SocketAddrV4| {
+                    SocketAddr::new(a.ip().to_ipv6_mapped().into(), a.port())
+                };
+                assert_eq!(
+                    router
+                        .inbound_identity(None, Network::Tcp, mapped(src), || Some(mapped(dst)))
+                        .name
+                        .as_deref(),
+                    Some(app)
+                );
+            }
+            let owner = router.tcp_identity(None, source, &proxy);
+            let request = RouteRequest {
+                domain: Some("web.example"),
+                ..Default::default()
+            }
+            .with_owner(&owner);
+            assert_eq!(router.route(&request).outbound, "REJECT");
+            let datagram = UdpSocket::bind(endpoint).unwrap();
+            let udp =
+                router.inbound_identity(None, Network::Udp, datagram.local_addr().unwrap(), || {
+                    Some(destination)
+                });
+            assert_eq!(udp.name.as_deref(), Some(app));
+            let flow = Flow {
+                src: source,
+                dst: destination,
+                dscp: 0,
+            };
+            let original = router.inbound_identity(Some(flow), Network::Tcp, destination, || {
+                panic!("TUN must use the original tuple")
+            });
+            assert_eq!(original.name.as_deref(), Some(app));
+            let unrelated = router.tcp_identity(
+                Some(Flow {
+                    dst: source,
+                    ..flow
+                }),
+                source,
+                &proxy,
+            );
+            assert!(unrelated.name.is_none());
         }
     }
 
@@ -4660,6 +5047,8 @@ mod property_tests {
                     global: None,
                     default: "proxy".to_string(),
                     direct_or_reject: HashSet::from(["proxy".to_string()]),
+                    #[cfg(feature = "tailscale")]
+                    private_peers: HashMap::new(),
                 }),
                 geoip_manager: Arc::new(GeoIpManager::new()),
                 local: None,
@@ -4707,6 +5096,8 @@ mod property_tests {
                     global: None,
                     default: "proxy".to_string(),
                     direct_or_reject: HashSet::from(["proxy".to_string()]),
+                    #[cfg(feature = "tailscale")]
+                    private_peers: HashMap::new(),
                 }),
                 geoip_manager: Arc::new(GeoIpManager::new()),
                 local: None,
@@ -4747,6 +5138,8 @@ mod property_tests {
                     global: None,
                     default: "proxy".to_string(),
                     direct_or_reject: HashSet::from(["proxy".to_string()]),
+                    #[cfg(feature = "tailscale")]
+                    private_peers: HashMap::new(),
                 }),
                 geoip_manager: Arc::new(GeoIpManager::new()),
                 local: None,
@@ -4848,6 +5241,8 @@ mod property_tests {
                     global: None,
                     default: "proxy".to_string(),
                     direct_or_reject: HashSet::from(["proxy".to_string()]),
+                    #[cfg(feature = "tailscale")]
+                    private_peers: HashMap::new(),
                 }),
                 geoip_manager: Arc::new(GeoIpManager::new()),
                 local: None,

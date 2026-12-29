@@ -308,6 +308,16 @@ impl HandshakeState {
         &mut self,
         init: &HandshakeInitiation,
     ) -> Result<[u8; 32], WireGuardError> {
+        self.process_initiation_with_timestamp(init)
+            .map(|(key, _)| key)
+    }
+
+    /// The responder keeps the most recent authenticated TAI64N per identity
+    /// across handshake instances to reject replayed initiation datagrams.
+    pub fn process_initiation_with_timestamp(
+        &mut self,
+        init: &HandshakeInitiation,
+    ) -> Result<([u8; 32], [u8; 12]), WireGuardError> {
         let mut next = self.clone();
         let remote_static = next.process_initiation_inner(init)?;
         *self = next;
@@ -317,7 +327,7 @@ impl HandshakeState {
     fn process_initiation_inner(
         &mut self,
         init: &HandshakeInitiation,
-    ) -> Result<[u8; 32], WireGuardError> {
+    ) -> Result<([u8; 32], [u8; 12]), WireGuardError> {
         let mac1_key = hash(&[LABEL_MAC1, &self.static_public[..]].concat());
 
         let mut msg_for_mac = Vec::with_capacity(116);
@@ -373,7 +383,10 @@ impl HandshakeState {
 
         self.mix_hash(&init.encrypted_timestamp);
 
-        Ok(remote_static)
+        Ok((
+            remote_static,
+            decrypted_timestamp.as_slice().try_into().unwrap(),
+        ))
     }
 
     pub fn create_response(

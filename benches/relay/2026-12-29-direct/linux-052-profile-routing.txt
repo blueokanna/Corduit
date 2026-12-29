@@ -1,0 +1,18 @@
+41851000ecc8c4a85e6af4cac82d303982b01ae8543cebd03dcfa585cae68da1  guest-052-registered.tar.gz
+9160aa0899a618907788141a4f84934834edc9705b9bed2f3827b286415a31ea  target/debug/libcorduit.so
+d231dc6c7aa5c30fd4f2071c120098f3aa069cbc2db49f531342fa7d533bc30f  scripts/check_profile_paths.py
+trial=1
+9160aa0899a618907788141a4f84934834edc9705b9bed2f3827b286415a31ea libcorduit.so
+{"formats": ["json", "yaml", "toml", "csv", "ndjson", "json5", "hjson"], "applications": ["airlane", "openai", "claude", "github", "telegram", "discord", "steam", "youtube", "netflix", "spotify"], "domains": 44, "processes": 24}
+{"process_rule": "PROCESS-NAME", "fallback": "REJECT", "socks": 1, "connect": 1, "get": 1, "udp": 2, "denied_socks": 2, "denied_connect": 403, "other_process_rule": "DIRECT", "keep_alive": [200, 502, 502, 200]}
+{"udp_control_matches": false, "udp_sender_matches": true, "malformed_first": true, "echo": 128}
+trial=2
+9160aa0899a618907788141a4f84934834edc9705b9bed2f3827b286415a31ea libcorduit.so
+{"formats": ["json", "yaml", "toml", "csv", "ndjson", "json5", "hjson"], "applications": ["airlane", "openai", "claude", "github", "telegram", "discord", "steam", "youtube", "netflix", "spotify"], "domains": 44, "processes": 24}
+{"process_rule": "PROCESS-NAME", "fallback": "REJECT", "socks": 1, "connect": 1, "get": 1, "udp": 2, "denied_socks": 2, "denied_connect": 403, "other_process_rule": "DIRECT", "keep_alive": [200, 502, 502, 200]}
+{"udp_control_matches": false, "udp_sender_matches": true, "malformed_first": true, "echo": 128}
+trial=3
+9160aa0899a618907788141a4f84934834edc9705b9bed2f3827b286415a31ea libcorduit.so
+{"formats": ["json", "yaml", "toml", "csv", "ndjson", "json5", "hjson"], "applications": ["airlane", "openai", "claude", "github", "telegram", "discord", "steam", "youtube", "netflix", "spotify"], "domains": 44, "processes": 24}
+{"process_rule": "PROCESS-NAME", "fallback": "REJECT", "socks": 1, "connect": 1, "get": 1, "udp": 2, "denied_socks": 2, "denied_connect": 403, "other_process_rule": "DIRECT", "keep_alive": [200, 502, 502, 200]}
+{"udp_control_matches": false, "udp_sender_matches": true, "malformed_first": true, "echo": 128}

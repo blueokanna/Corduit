@@ -6,6 +6,83 @@ Record the engine revision, enabled features, client lockfile and target triple 
 
 ## Engine checks
 
+### 0.5.2 dual stack and interoperability
+
+The [Windows workspace retest](../benches/relay/2026-12-29-direct/windows-052-checks-final.txt) after the ARM64 and mobile trust store changes passed 2,425 tests with default features and 2,570 with all features. The respective 171 and 193 ignored tests are excluded from those totals. Four builds without default features, both Clippy runs and formatting passed. The HarmonyOS ARM64 library and tests compiled with all features and warnings treated as errors. This last check did not run on a device.
+
+The [Ubuntu 24.04 retest](../benches/relay/2026-12-29-direct/linux-052-dual.txt) used one default-feature library built with Rust 1.97.0. Each of three trials ran the bilingual Mesh examples, two independent Tailscale `derper` servers and the official sing-box 1.14.11 peer. The examples verified 36 bidirectional TCP connections. IPv6-only HTTP, SOCKS5 and Shadowsocks listeners handled 108 TCP streams and 72 UDP exchanges. All three trials checked seven rule formats, ten application presets, live process ownership and nine hop destinations each. The fallback kept the same middle and exit after the primary stopped.
+
+The first trial and a separate run of the [Linux CI network namespace step](../.github/workflows/ci.yml) each passed all 19 DERP tests. The step assigns two local addresses before dropping privileges. The [outage results](Paths-and-Mesh.md#duplex-tcp-retransmission-during-regional-failover) distinguish UDP submissions around process termination from requests sent after both devices observed recovery. These tests use local peers and do not establish public IPv6 reachability.
+
+The `native` build delegates inbound TLS handshakes to Courierust 1.1.4 and updates mobile CA loading. The [Windows joint suite](../benches/relay/2026-12-29-direct/windows-052-joint-native.txt) passed all 135 tests, retaining the 132 from `ack` and adding fragmented retries, CA directory selection and verification time. In [three concurrent dialing runs](../benches/relay/2026-12-29-direct/windows-052-tcp-native.txt), only the IPv6 sing-box listener was reachable. Every run confirmed both blocked IPv4 control connections. After 24 bidirectional transfers each process had 14 threads and no pending SYNs.
+
+The first [overlapping builds](../benches/relay/2026-12-29-direct/windows-052-native-initial.txt) exhausted Windows commit capacity. After shutting down the Linux guest and staggering the builds, the [`native` workspace](../benches/relay/2026-12-29-direct/windows-052-checks-native.txt) passed 24 suites in each configuration. Default features had 2,425 passes and 171 ignored tests. All features had 2,570 passes and 193 ignored tests. The 59 selected tests passed three times. Four `--no-default-features` checks, formatting and both all-target Clippy runs passed. The `thumbv6m-none-eabi` build checks protocol cores only.
+
+The [same Windows revision](../benches/relay/2026-12-29-direct/windows-052-interop-native.txt) passed both C11 and C++17 contracts with the default DLL and all 33 official sing-box cases across three test binaries. Separate runs covered [IPv6 proxy endpoints](../benches/relay/2026-12-29-direct/windows-052-ipv6-native.txt), [rule import and proxy chains](../benches/relay/2026-12-29-direct/windows-052-profile-native.txt) and [six slow DoH trials](../benches/relay/2026-12-29-direct/windows-052-dns-native.txt). The [Linux guest](../benches/relay/2026-12-29-direct/linux-052-dial-native.txt) passed 106 tests with 23 ignored. It also exercised cancellation, Headscale over DERP and LocalSend over a real TUN.
+
+The earlier [`ack` workspace](../benches/relay/2026-12-29-direct/windows-052-checks-ack.txt) passed with both default features (2,424 passed, 171 ignored) and all features (2,569 passed, 193 ignored). Its first all-feature run hit Winsock error 10048. The [HTTP forwarding fixture](../tests/http_forwarding.rs) now holds its port during initialization and verifies an address conflict before choosing a new port. [Twelve runs with two test threads](../benches/relay/2026-12-29-direct/windows-052-http-ack.txt) passed before running the workspace again.
+
+The [December 30 joint suite](../benches/relay/2026-12-29-direct/windows-052-joint-ack.txt) passed 132 tests with one test thread and `--include-ignored --exact`. The run used two standalone Tailscale `derper` processes, Pion TURN, the Go DNS and Mesh peers and sing-box 1.14.11. It retained the [previous 123 cases](../benches/relay/2026-12-29-direct/windows-052-hosts.txt) and covered duplex TCP recovery, Hysteria, TUIC and concurrent dialing. [Eleven capabilities and deployment limits](Paths-and-Mesh.md) · [In-flight DERP outages](../benches/relay/2026-12-29-direct/windows-052-duplex-ack.txt) · [Earlier workspace and slow DoH](../benches/relay/2026-12-29-direct/windows-052-checks-hosts.txt)
+
+To exercise two blocked IPv4 addresses alongside the IPv6 proxy on Windows, run `python -B scripts/check_tcp_race.py --library "$env:LIBRARY" --sing-box "$env:SING_BOX"`. The script first confirms both control SYNs, then takes a single TCP table snapshot immediately after 24 bidirectional transfers. [Six alternating pairs](../benches/relay/2026-12-29-direct/windows-052-tcp-race.txt) showed 48 residual SYNs with the threaded dialer and zero with caller-owned sockets in every pair. The build with TCP ACK correction also had zero residual SYNs in three further trials. The first control check that failed to observe both SYNs is retained. [IPv6 proxy tests on the same build](../benches/relay/2026-12-29-direct/windows-052-ipv6-ack.txt)
+
+`courierust 1.1.4` continues to export `ThreadPool` from `courierust_pool`. Its HTTP/2 connection receive budget is opt-in. The [HTTP inbound](../src/engine/inbound/http/h2.rs) and MITM share a per-connection memory budget. [XHTTP](../src/engine/outbound/transport/h2.rs) and [Sudoku](../src/engine/outbound/sudoku/session/h2.rs) return stream credit as data drains. After the h2c 101 response, the reload test reads the complete response on stream 1 and checks rule counters before reloading and opening the next stream. [Earlier timing failure](../benches/relay/2026-12-29-direct/linux-052-h2-before.txt) · [Linux retest and three Headscale registrations per trial](../benches/relay/2026-12-29-direct/linux-052-headscale-lan.txt)
+
+On Windows, set `LIBRARY` and `SING_BOX` to the corresponding paths and run `python -B scripts/check_ipv6_proxies.py --library "$env:LIBRARY" --sing-box "$env:SING_BOX"`. The official sing-box 1.14.11 peer listens only on `::1`. Local DNS supplies two IPv4 addresses without listeners and one reachable IPv6 address for the dual-stack name. Three runs verified 54 configurations, 108 bidirectional TCP streams and 72 UDP exchanges. The pinned proxy cases also check that no query reaches the DNS peer. [Initial UDP timeout and retests](../benches/relay/2026-12-29-direct/windows-052-ipv6.txt)
+
+#### Android native runtime
+
+The [0.5.2 Android run and earlier failures](../benches/relay/2026-12-29-direct/android-052-runtime.txt) used an API 35 x86_64 emulator and a test executable built with Rust 1.97.0 and NDK 28.2.13676358. Under UID 2000, the first handover passed in a fresh process, 66 main tests passed in 30.62 seconds and 19 tests against two official Tailscale `derper` 1.104.4 processes passed in 96.00 seconds. No selected tests were skipped. The main suite covered installed CA roots, both HTTPS speed paths and cancellation, DNS snapshots, Fake-IP, Mesh roaming and dual-stack TCP recovery after losing acknowledgements in both directions. The 19 DERP test names match the Windows and Linux records. The runner confirmed that the original ADB reverse mappings were restored.
+
+The first two runs failed on hard-link creation and test directory permissions. The snapshot test passed after [staging the link on the emulator](../scripts/check_android_runtime.py) and letting the store create its own `0700` subdirectory. On the third run, three-device discovery timed out once during Gossip. With the same executable and the original six-second limit per discovery method, this test passed in the next three main runs and five separate runs of 3.65 to 4.16 seconds each. The cause of the timeout remains unknown. ADB disconnected twice during the third DERP test with two `tcp:0` registrations. One host log recorded `disallowed connect`. The full suite completed with distinct explicit ports.
+
+#### ARM64 and `no_std`
+
+The [cross-compilation record](../benches/relay/2026-12-29-direct/windows-052-arm-checks.txt) retains the initial `pmull` configuration warning and soft-float ABI errors. Rust's AArch64 `aes` compile-time feature includes PMULL. Runtime detection can check PMULL separately. The hardware implementations compile only for ABIs that allow NEON. `aarch64-unknown-none-softfloat` uses the software path.
+
+With warnings treated as errors, six ARM64 targets and an extra `+aes` build passed with default features disabled. The soft-float assembly contained no `aese`, `aesd` or `pmull`. For HarmonyOS, Rust 1.97.0 checked four protocol cores together and Rust 1.100.1 checked the library and tests with all features. These checks cover compilation and instruction selection only.
+
+#### Courierust 1.1.4 integration review
+
+The main and fuzz locks resolve the same crates.io package with SHA-256 `433818930985eca7a3cbe6a5dee8e9292720f743fe0565c990f2573acb20ae41`. Direct references span 159 Rust files and 20 Courierust modules under `src`, nine files under `tests` and one benchmark. ArcadiaPlus uses Courierust through Corduit. Comparing the two published `src` trees for 1.1.3 and 1.1.4 found 67 changed files among 131 Rust files, including 11 additions.
+
+| Call sites | Compatibility and capacity |
+| --- | --- |
+| [Inbound TLS](../src/engine/inbound/protocol/tls.rs) | Courierust sets the ServerHello and HelloRetryRequest record versions and handles fragmented ClientHello messages and the compatibility ChangeCipherSpec on retry. Vision still limits each read to one record to leave direct data in the same TCP segment untouched. |
+| [Trust anchors and time](../src/common/roots.rs) | The process caches system roots. Connectors refresh `ClientConfig::now` each Unix second. HarmonyOS reads `/etc/security/certificates`. Android uses the legacy directory only when the Conscrypt APEX directory is absent. Each mobile platform uses one system store. |
+| HTTP/1 and VPNs | HEAD responses keep the upstream content length. OpenVPN offers TLS 1.3 suites compatible with the ECDSA certificate curve. GPST and CSTP keep ECDHE with AES-GCM for TLS 1.2. |
+| [HTTP/2 inbound](../src/engine/inbound/http/h2.rs) and [budget tests](../src/engine/inbound/http/h2/tests.rs) | Up to 128 concurrent streams per connection, a 256 KiB initial stream window and a 64 KiB header list. The application shares a 64 MiB body allowance. The extra connection window budget remains off because waiting for a complete body before calling `release_buffered` could stall a stream. |
+| XHTTP and Sudoku | Both use `auto_release_credit: false` and return stream credit through `release_data` as data drains or is discarded. Connection credit is independent. |
+| [Proxied DNS](../src/dns/proxied/stream.rs), [RPC](../src/rpc/server.rs) and [HTTP headers](../src/engine/inbound/http.rs) | Duplicate checks still use `get_all` after the `HeaderName` storage change. Buffered bodies are accessed through `as_bytes`. Speed downloads drain in chunks. |
+| [Executor](../src/common/exec.rs) and [network changes](../src/common/socket/transport.rs) | The `ThreadPool` implementation moved to `threaded`. Its constructors, submission and worker count APIs remain available. Long blocking connections run separately. Dialers install the socket factory before reading the network generation because installation advances it. Windows TCP forwarding uses its own socket notifications and WSAPoll. |
+
+#### Reproducing TLS 1.3 retries
+
+`cargo test --locked --lib fragmented_tls_retry` splits the handshake headers of both ClientHello messages across records. It covers a missing compatibility record, a valid one and an invalid ChangeCipherSpec payload. The test closes the write side before Finished and checks the plaintext record versions, the retry random and whether a ServerHello follows.
+
+With CPython 3.15 and OpenSSL 3.5, run `python -B scripts/check_tls_retry.py --library "$LIBRARY"` against the local shared library. The client verifies the `localhost` certificate on plain VLESS and Vision listeners. It offers either an X25519 share or only a P-256 share on the first flight. An OpenSSL message callback confirms the actual HelloRetryRequest. Each case completes TLS 1.3 and VLESS authentication and checks 4,099 bytes in each direction on IPv4 loopback.
+
+[Three alternating rounds on Windows with OpenSSL 3.5.9](../benches/relay/2026-12-29-direct/windows-052-tls-native.txt) completed 12 connections each on `ack` with `HelloIo` and `native` after its removal. Each build received six retry requests. All 24 connections passed certificate verification and bidirectional payload checks.
+
+### LAN discovery and file transfer
+
+[After the TLS reader and system CA changes](../benches/relay/2026-12-29-direct/linux-052-dial-native.txt), Linux passed 106 focused tests with 23 ignored. Three Headscale trials verified three devices each. Nine stops with blocked SYNs took 92–97 ms. All six trials with one family blocked left no pending SYNs. LocalSend discovered peers by alias in both normal and strict routing modes. Four file transfers matched byte for byte. Dual-stack DNS, IPv6 multicast, ULA TCP and route restoration passed. The CA test used temporary directories. Reading the system store on mobile devices still needs verification.
+
+The [December 30 Linux guest](../benches/relay/2026-12-29-direct/linux-052-dial-ack.txt) passed 103 focused tests with 23 ignored. Three Headscale trials each verified three registered devices with direct WireGuard traffic blocked. With DERP SYNs blocked, nine stops took 94–97 ms and left no pending SYNs. Six dual-stack trials found no losing SYN at the first TLS byte or after shutdown. The [first archive](../benches/relay/2026-12-29-direct/linux-052-ack-initial.txt) omitted `check_profile_paths.py`, so LocalSend could not start. The rebuilt fixture used the same library digest. All four file transfers passed. [Mesh and SNAT changes](../benches/relay/2026-12-29-direct/linux-052-mesh-ack.txt) · [Application rules](../benches/relay/2026-12-29-direct/linux-052-profile-ack.txt)
+
+Use a disposable Linux system with Python 3.12+, iproute2, nftables, util-linux and `/dev/net/tun`. Point `LOCALSEND` at a verified [LocalSend CLI 1.19.1](https://github.com/localsend/localsend/releases/tag/v1.19.1) executable.
+
+```sh
+cargo rustc --locked --lib --crate-type cdylib
+sudo python3 -B scripts/check_localsend.py --library target/debug/libcorduit.so --localsend "$LOCALSEND"
+```
+
+The [script](../scripts/check_localsend.py) runs two unprivileged official clients in separate network namespaces connected by veth. One endpoint runs a real TUN with `MATCH,REJECT`. Each sender discovers the other device by alias, with `224.0.0.167:53317` packets counted at the receiving interface. Three trials checked 12 random files of 1,048,579 bytes each in both directions under ordinary and strict routing. Every byte matched. Each trial checked dual-stack capture, local A and AAAA answers before and after transfers, and route restoration. IPv6 multicast to `ff02::fb`, its unicast reply and ULA TCP were separate socket tests. [Results](../benches/relay/2026-12-29-direct/linux-052-localsend.txt)
+
+A [Windows Server 2025 guest](../benches/relay/2026-12-29-direct/windows-052-lan.txt) verified direct private IPv4 and ULA requests through the default WinINet client, WFP session cleanup, and Winsock multicast reception and unicast replies for the LocalSend, mDNS, LLMNR and SSDP groups under Wintun. The Winsock fixture uses local multicast loopback. Physical Wi-Fi and separate hardware remain untested.
+
+### Earlier regressions
+
 Run these commands from the Corduit root. The tests use local listeners and temporary directories. Tests requiring external binaries or elevated privileges have separate entry points.
 
 The Windows receive buffer candidate passed 2,427 all-feature workspace tests on Windows x86-64, with 167 ignored. All 45 targeted relay regressions passed, including the Windows buffer budget and preservation of larger receive buffers. Separate peer runs passed 32 sing-box cases, three Concord, mihomo and GOST cases, and six QUIC cases. The preceding hardened build passed 2,421 all-feature workspace tests on Ubuntu. C11 and C++17 contracts linked and ran against native libraries on both platforms. [C ABI tests](../tests/ffi_contract.c) · [Relay measurements](Performance.md#共享转发线程的配对复测)
@@ -58,7 +135,20 @@ Install any custom Courierust socket factory before starting the first resolver 
 
 Live DNS tests switch upstreams on an open TCP connection and over UDP, retain the previous index after refresh failure and isolate in-flight queries across membership changes. A staged subscription uses the candidate profile's domain provider. TLS routing tests check the method, source address, rewritten URL and User-Agent against the actual rule hit.
 
-Run `python scripts/check_android_runtime.py --ndk <ndk-directory> --serial <device-serial>` on an authorized ARM64 Android device. The [runner](../scripts/check_android_runtime.py) uses a temporary directory and removes the test files. A PLK110 passed 45 serial loopback tests. A separate process verified that a handover before the first persistent profile discards snapshots of unknown origin. The run left the installed APK, Wi-Fi and cellular settings unchanged.
+Run `python scripts/check_android_runtime.py --ndk <ndk-directory> --serial <device-serial>` on an authorized ARM64 Android device. The [runner](../scripts/check_android_runtime.py) uses a temporary directory and removes the test files. In an earlier run a PLK110 passed 45 serial loopback tests. A separate process verified that a handover before the first persistent profile discards snapshots of unknown origin. The run left the installed APK, Wi-Fi and cellular settings unchanged.
+
+For the 0.5.2 Android suite, install the matching Rust target and put `adb` on `PATH`. The default ABI is `arm64-v8a`. The runner verifies the uploaded executable's SHA-256 and checks the system trust store under the ADB shell identity. The two HTTPS speed paths use a private CA and a local server. No public throughput is measured.
+
+To include Mesh, give the runner the device's non-loopback IPv4 address and the path to an official Tailscale `derper` executable for the host. For an x86_64 emulator, run the following from the repository root.
+
+```sh
+python3 -B scripts/check_android_runtime.py --ndk "$ANDROID_NDK_HOME" --serial "$ANDROID_SERIAL" \
+  --abi x86_64 --derper "$DERPER" --ipv4 "$DEVICE_IPV4"
+```
+
+The two relays run on host loopback with separate certificates and identities. For each temporary host port the runner requests the same port on the device using `adb reverse --no-rebind`, checks both mappings with `--list` and removes its own mappings on exit. If a port is occupied, the run fails without replacing the existing mapping. Discovery uses the device's UDP interface. This setup exercises the Android client, TLS, region selection and the upgrade to UDP. It does not simulate a carrier NAT or the VPN service's socket protection.
+
+Some API 35 images deny `link(2)` to the ADB shell. On an isolated `userdebug` emulator, add `--emulator-snapshot-link` to let `su 0 ln` create a second name for the shell's private test file. The runner checks the emulator serial, build type, QEMU property and shell UID before using `su`. All tests run as UID 2000. The DNS snapshot test checks the inode and link count, rejects the pair, accepts the file after removing the alias and rejects a symlink. The option is unavailable on phones.
 
 - Simulate 2,050 unreachable Fake-IP dials after an early SOCKS5 acknowledgement. The client sends no FIN. Each reset must empty the connection table and permit immediate reuse of the same four-tuple. A single-address pool also checks that an old UDP association cannot deliver traffic to a new lease holder.
 - Switch the same name between two loopback DNS servers, then revoke physical DNS. Both the engine and the open listener must stop returning old answers. Private queries must stay out of the default group. Other tests cover AAAA, negative answers and upstream CNAME loops through local aliases. To repeat these checks, run `cargo test --locked --all-features --lib -- --include-ignored network_change_ imported_dns_qx_alias_ --test-threads=1`.
@@ -105,7 +195,9 @@ The [transport tests](../tests/transport_interop.rs) run authenticated SOCKS5, S
 python3 scripts/check_sing_box.py
 ```
 
-The runner checks 32 named tests across three binaries. On 2026-12-27, all 32 passed with sing-box 1.14.11 on Ubuntu 24.04.5 x86_64 and Windows x64. CI verifies the release archive before starting the peer. The Snell v4, Trojan, VLESS and Shadowsocks listener tests use 18 sing-box client configurations. They cover VLESS length framing, PacketAddr, XUDP and Vision over TLS 1.3 with XUDP, plus Shadowsocks 2017 and 2022. Each run checks bidirectional TCP, repeated UDP submissions, two replies to the first datagram and a stable origin-side mapping. Separate tests cover Snell v6 in both directions, TUIC v5 and both Hysteria versions. [Runner](../scripts/check_sing_box.py)
+The [runner](../scripts/check_sing_box.py) now checks 33 named tests across three binaries. The original 32 passed on Ubuntu 24.04.5 x86_64 and Windows x64 with sing-box 1.14.11 on December 27. The [December 30 Windows run](../benches/relay/2026-12-29-direct/windows-052-interop-ack.txt) passed all 33, including Hysteria2 fallback from silent IPv4 to IPv6. CI verifies the release archive before starting the peer. The Snell v4, Trojan, VLESS and Shadowsocks listener tests use 18 sing-box client configurations. They cover VLESS length framing, PacketAddr, XUDP and Vision over TLS 1.3 with XUDP, plus Shadowsocks 2017 and 2022. Each run checks bidirectional TCP, repeated UDP submissions, two replies to the first datagram and a stable origin-side mapping. Separate tests cover Snell v6 in both directions, TUIC v5 and both Hysteria versions.
+
+The same Windows record covers C11 and C++17 clients linked to the default DLL, 65 tunnel regressions with 18 external or manual cases skipped, and 11 policy tests. The rebuilt Wasm module matched the hash used by the [ArcadiaPlus bridge tests](../benches/relay/2026-12-29-direct/windows-052-bridge-ack.txt). The tests include a 512-endpoint subscription, the trusted input limit and preservation of providers across an FFI edit.
 
 The [VLESS tests](../src/engine/outbound/vless/interop.rs) use a second local TLS 1.3 service for REALITY. They exercise TCP, Vision, gRPC, HTTP/2, WebSocket and HTTPUpgrade with XUDP. TCP and Vision also reject a wrong public key and a wrong short ID. Vision verifies three 12,000-byte round trips inside a nested TLS connection. Other cases exercise explicit plaintext VLESS and the HTTP/2 transport shared by VMess and Trojan.
 
@@ -646,24 +738,41 @@ The current Windows entry point uses WFP and Wintun. A native eBPF driver requir
 
 ## ArcadiaPlus
 
-The Windows commands below assume sibling `ArcadiaPlus` and `Corduit` checkouts, an initialized Flutter workspace and a built policy. Run them in ArcadiaPlus. The first dependency check uses the release lock. The second uses the local engine configuration and its own lock.
+The integration build uses Corduit 0.5.2 at `../../Corduit` relative to ArcadiaPlus `rust/Cargo.toml`. Run these Windows commands from the initialized ArcadiaPlus Flutter workspace with sibling checkouts. Set `SING_BOX` to a verified official executable. The public test transfers 20 MiB of payload in total.
 
 ```powershell
 python scripts/check_engine_dependencies.py
-$lock = '.build/sibling-corduit/Cargo.lock'
-if (!(Test-Path $lock)) {
-    New-Item -ItemType Directory -Force (Split-Path $lock) | Out-Null
-    Copy-Item rust/Cargo.lock $lock
-}
-cargo +stable --config .cargo/sibling-corduit.toml update --manifest-path rust/Cargo.toml -p corduit --precise 0.4.9
-python scripts/check_engine_dependencies.py --sibling-corduit
-cargo +stable --config .cargo/sibling-corduit.toml build --locked --manifest-path rust/Cargo.toml
+cargo build --locked --manifest-path rust/Cargo.toml
 $lib = (Resolve-Path rust/target/debug/rust_lib_arcadiaplus.dll).Path
-$wasm = (Resolve-Path ../Corduit/scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm).Path
-flutter test --no-pub -j 1 "--dart-define=RULESET_NATIVE_LIBRARY=$lib" "--dart-define=PROFILE_POLICY_WASM=$wasm" test/ordered_routes_test.dart test/profile_import_test.dart test/profile_download_test.dart
+flutter test --no-pub "--dart-define=ARCADIA_SPEED_LIBRARY=$lib" "--dart-define=ARCADIA_SING_BOX=$env:SING_BOX" test/core_speed_live_test.dart
 ```
 
-To exercise the provider cache and native validator together, pass `--dart-define=PROFILE_POLICY_MRS_DIR=PATH` with the local snapshot root. The test serves the recorded bytes through a test HTTP client. Add `--dart-define=EXPECT_EXTENDED_TRANSPORTS=true` to require the local build to accept both Vision flows, XUDP, AnyTLS, GOST Relay, SSH, Mieru, OpenVPN and ShadowQUIC. Each check compares the synthetic endpoint with the converted profile. To check release 0.4.8, omit `--config .cargo/sibling-corduit.toml` from the build and keep only the native library argument and test paths in the Flutter command. The release checks require all nine extensions to be rejected.
+The dashboard test uses Flutter Rust Bridge with a SOCKS-only inbound and a `REJECT` catch-all. It cancels a stalled TLS handshake, then verifies the direct and selected proxy paths with zero and one HTTP CONNECT requests respectively. It checks the exit IP, ISP, city and server city in memory. Public results omit exit identity. [Earlier public transfers including slow samples](../benches/relay/2026-12-29-direct/windows-052-speed-hosts.txt)
+
+On December 30 the [default and all-feature Windows DLLs](../benches/relay/2026-12-29-direct/windows-052-bridge-native.txt) built with Rust 1.97.0 each passed 65 Rust tests with five ignored. Both passed 56 Flutter integration tests using the actual DLL and policy Wasm module. All-feature Clippy, [dependency checks, formatting and 111 Python tests](../benches/relay/2026-12-29-direct/windows-052-arcadia-native.txt) also passed.
+
+The [route retest](../benches/relay/2026-12-29-direct/windows-052-arcadia-routes.txt) enabled versioned cases from 0.5.1 onward. On each DLL, 56 integration checks and one separate packaged Wasm check passed. Three simultaneous origin listeners kept the ports distinct. Each read the active route before responding. The mapped hostname went through Shadowsocks 2022 and, after reload, Snell 6. The numeric loopback address produced only `front/DIRECT`. A successful HTTP response to that address alone cannot verify a proxy hop. The separate Flutter workspace run passed 761 tests with 14 skips. Static analysis reported no issues.
+
+The [Android debug APK](../benches/relay/2026-12-29-direct/android-052-arcadia.txt) passed signature and export checks for ARMv7, ARM64 and x86_64. All 19 libraries across the two 64-bit ABIs passed 16 KiB alignment checks. On an API 35 x86_64 emulator, a separate app UID verified 15 CONNECT echoes and reused the Fake-IP lease before the first DNS lookup after Wi-Fi was disabled. The VPN network ID stayed constant until shutdown. All 20 tagged IPv4 discovery packets left through `wlan0` or `eth0`, with zero `tun+` matches. IPv6 mDNS was checked by route only. The emulator had no physical LAN receiver.
+
+A fresh emulator ran the same APK with [strict DNS enabled in Settings](../benches/relay/2026-12-29-direct/android-052-strict.txt). The sole DoT upstream was deliberately unavailable. Two rounds of TCP and UDP queries to `10.0.2.2` and `fd00::53` returned eight static answers and eight `SERVFAIL` responses. The IPv4 and IPv6 counters saw no packets to port 53 outside `tun+` during the probe. The host received all four IPv4 control markers and no TCP or UDP markers on port 853. Both before and after disabling Wi-Fi, the VPN kept both default routes and excluded only multicast and limited broadcast. All 20 IPv4 discovery markers left outside `tun+`. The runner verified VPN shutdown and removal of its counters and ADB reverse mappings.
+
+The [public retest](../benches/relay/2026-12-29-direct/windows-052-speed-native.txt) records two configurations for each DLL and Corduit RPC. With system DNS the direct TCP connection timed out and TLS failed after proxy CONNECT. Add `--dart-define=ARCADIA_SPEED_ALIDNS_IPV4=true` to the Flutter command to select AliDNS DoH and IPv4 for just the test profiles. Both DLLs then completed both paths through verified HTTPS. The proxy listened only on `::1`. Direct and proxy reached London and Hong Kong on the default build, in reverse order on the all-feature build. Different sites prevent a comparison of proxy overhead. Earlier [`ack` bridge results](../benches/relay/2026-12-29-direct/windows-052-bridge-ack.txt) and [public measurements](../benches/relay/2026-12-29-direct/windows-052-speed-ack.txt) are separate.
+
+After the [earlier ARM64 package](../benches/relay/2026-12-29-direct/windows-052-arcadia-ack-ohos.txt), the [system CA build](../benches/relay/2026-12-29-direct/windows-052-arcadia-native-ohos.txt) exposed an invalid `pmull` configuration check. The [corrected unsigned HAP](../benches/relay/2026-12-29-direct/windows-052-arcadia-arm-ohos.txt) built with Rust 1.97.0 and Flutter `3.41.10-ohos-1.0.0` passed static analysis, 151 tests and both artifact checks. Rust emitted no warnings. The package is 159,751,241 bytes with SHA-256 `8a1fd5c3c33985efcc9c8b44a8340f4d6fd4fcee4906e45c73493790a52c5cd7`. Both native libraries contain `/etc/security/certificates`. `hdc` found no device. Signing, system trust store access, VPN authorization, socket protection and network handover still require device testing.
+
+The [ArcadiaPlus record](../benches/relay/2026-12-29-direct/windows-052-arcadia.txt) includes 761 Flutter passes with 14 skips, 65 default-feature Rust passes with five ignored, and all 56 native integration checks. A public direct test failed after about 45 seconds in a combined run. Both paths completed on a separate retest with the same DLL. The HarmonyOS build used Flutter 3.41.10 and Dart 3.11.5. Static analysis, 151 focused tests and unsigned ARM64 HAP assembly passed. Verification covered 339 Flutter assets, the VPN extension, speed commands on both sides, Rust exports and the QuickJS Wasm license. `hdc` found no attached device.
+
+After building the policy module, check rule import, route persistence, IPv4 and an IPv6 proxy pinned to `::1`. The environment variable enables Windows tests that load the real DLL.
+
+```powershell
+$wasm = (Resolve-Path ../Corduit/scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm).Path
+$env:FRB_DART_LOAD_EXTERNAL_LIBRARY_NATIVE_LIB_DIR = Split-Path $lib
+flutter test --no-pub -j 1 "--dart-define=RULESET_NATIVE_LIBRARY=$lib" "--dart-define=PROFILE_POLICY_WASM=$wasm" test/configured_proxy_engine_test.dart test/routing_mode_persistence_test.dart test/ordered_routes_test.dart test/profile_import_test.dart test/profile_download_test.dart
+flutter test --no-pub -j 1 "--dart-define=RULESET_NATIVE_LIBRARY=$lib" "--dart-define=PROFILE_POLICY_WASM=$wasm" --plain-name 'packaged WASM policy and native transport validation' test/profile_resources_test.dart
+```
+
+To exercise the provider cache and native validator together, pass `--dart-define=PROFILE_POLICY_MRS_DIR=PATH` with the local snapshot root. The test serves the recorded bytes through a test HTTP client.
 
 The share-link fixtures cover SS, VMess over WebSocket, VLESS over gRPC, Trojan over WebSocket, authenticated SOCKS5 with an IPv6 literal and Hysteria2. Each link is checked individually and again in plain and Base64 lists. Tests verify all required members, the final route and native configuration acceptance. These eight documents represent specific supported options. They do not measure the success rate of live subscriptions.
 

@@ -7,12 +7,14 @@ pub use edits::{
 };
 mod links;
 mod nodes;
+mod policy;
 use super::fields::{invalid, text, unknown};
 pub(in crate::engine) use nodes::provider_candidates;
 pub(crate) use nodes::provider_nodes;
 mod providers;
 mod rules;
 mod settings;
+mod sing_box;
 mod sudoku_link;
 #[cfg(test)]
 mod tests;
@@ -283,6 +285,7 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
         }
         doc => object(doc, "$")?,
     };
+    let sing_rules = sing_box::normalize(&mut root)?;
     let native = ["general", "inbounds", "outbounds"]
         .iter()
         .any(|k| root.contains_key(k));
@@ -296,6 +299,7 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
         });
     let clash = !native
         && (string_rules
+            || root.contains_key("policy-tree")
             || root.keys().any(|key| {
                 matches!(
                     key,
@@ -311,7 +315,8 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
     let (general, inbounds) = settings::listeners(&mut root, clash)?;
     let (mut dns, respect_rules) = settings::dns(&mut root, clash)?;
     let (proxy_providers, rule_providers) = providers::read(&mut root, clash)?;
-    let (outbounds, clash_nodes) = nodes::read(&mut root, clash)?;
+    let (mut outbounds, clash_nodes) = nodes::read(&mut root, clash)?;
+    policy::chains(&mut root, &mut outbounds)?;
     if clash {
         settings::clash_dns_routes(&mut dns, &outbounds, &rule_providers, respect_rules)?;
     }
@@ -365,7 +370,10 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
             })
             .collect::<Result<Vec<_>>>()
     };
-    let rules = parse_table(array(&mut root, "rules")?, "rules")?;
+    let mut rules = parse_table(array(&mut root, "rules")?, "rules")?;
+    if let Some(imported) = sing_rules {
+        rules = imported;
+    }
     rename(&mut root, "wasm-scripts", "wasm_scripts", "$")?;
     let mut wasm_scripts = HashMap::new();
     if let Some(value) = root.remove("wasm_scripts") {
@@ -383,6 +391,9 @@ fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
             let table = parse_table(values, &format!("sub-rules[{name}]"))?;
             sub_rules.insert(name, table);
         }
+    }
+    if let Some(tree) = root.remove("policy-tree") {
+        policy::lower(tree, &aliases, &mut rules, &mut sub_rules)?;
     }
     if let Some(key) = root.keys().next() {
         return Err(unknown("$", key));

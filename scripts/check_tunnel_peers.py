@@ -2,9 +2,11 @@
 """Verify Corduit through official tunnel clients in a disposable Linux network namespace."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import ctypes as ct
 from hashlib import file_digest, sha256
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -109,8 +111,7 @@ class Response(ct.Structure):
     _fields_ = [('code', ct.c_int32), ('data', ct.c_void_p)]
 
 
-@contextmanager
-def corduit(library, upstream, ingress):
+def corduit_api(library):
     engine = ct.CDLL(str(library))
     engine.corduit_init.argtypes = []
     engine.corduit_init.restype = None
@@ -124,10 +125,17 @@ def corduit(library, upstream, ingress):
         try:
             message = ct.string_at(result.data).decode() if result.data else ''
             require(result.code == 0, f'{method}: {message}')
+            return json.loads(message) if message else None
         finally:
             engine.corduit_string_free(result.data)
 
     engine.corduit_init()
+    return call
+
+
+@contextmanager
+def corduit(library, upstream, ingress):
+    call = corduit_api(library)
     profile = dict(general=dict(mode='rule', log_level='warn'),
                    inbounds=[dict(type='socks5', tag='test-in', listen=HOST, port=ingress)],
                    outbounds=[dict(type='direct', tag='DIRECT'),
@@ -151,7 +159,14 @@ def receive(sock, size):
 
 def address(endpoint):
     host, port = endpoint
-    return b'\x01' + socket.inet_aton(host) + port.to_bytes(2, 'big')
+    try:
+        ip = ip_address(host)
+    except ValueError:
+        name = host.encode('idna')
+        encoded = bytes((3, len(name))) + name
+    else:
+        encoded = (b'\x01' if ip.version == 4 else b'\x04') + ip.packed
+    return encoded + port.to_bytes(2, 'big')
 
 
 def socks_request(sock, command, endpoint):
@@ -159,27 +174,33 @@ def socks_request(sock, command, endpoint):
     require(receive(sock, 2) == b'\x05\x00', 'SOCKS5 greeting did not succeed')
     sock.sendall(bytes([5, command, 0]) + address(endpoint))
     reply = receive(sock, 4)
-    require(reply == b'\x05\x00\x00\x01', f'SOCKS5 command {command} failed: {reply.hex()}')
-    host = socket.inet_ntoa(receive(sock, 4))
+    require(reply[:3] == b'\x05\x00\x00' and reply[3] in (1, 4),
+            f'SOCKS5 command {command} failed: {reply.hex()}')
+    host = str(ip_address(receive(sock, 4 if reply[3] == 1 else 16)))
     return (HOST if host == '0.0.0.0' else host, int.from_bytes(receive(sock, 2), 'big'))
 
 
-def relay(library, upstream, origin=ORIGIN):
+def relay(library, upstream, origin=ORIGIN, *, connections=1):
     ingress = port()
     with corduit(library, upstream, ingress), ExitStack() as stack:
         listener = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
         listener.bind((origin, 0))
         listener.listen()
         listener.settimeout(TIMEOUT)
-        client = stack.enter_context(socket.create_connection((HOST, ingress), timeout=TIMEOUT))
-        socks_request(client, 1, listener.getsockname())
-        payload = secrets.token_bytes(32768)
-        client.sendall(payload)
-        target = stack.enter_context(listener.accept()[0])
-        target.settimeout(TIMEOUT)
-        require(receive(target, len(payload)) == payload, 'incorrect TCP upload')
-        target.sendall(payload[::-1])
-        require(receive(client, len(payload)) == payload[::-1], 'incorrect TCP download')
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            for _ in range(connections):
+                with socket.create_connection((HOST, ingress), timeout=TIMEOUT) as client:
+                    socks_request(client, 1, listener.getsockname())
+                    with listener.accept()[0] as target:
+                        target.settimeout(TIMEOUT)
+                        upload = secrets.token_bytes(32768)
+                        download = secrets.token_bytes(32768)
+                        writes = [executor.submit(client.sendall, upload),
+                                  executor.submit(target.sendall, download)]
+                        require(receive(target, len(upload)) == upload, 'incorrect TCP upload')
+                        require(receive(client, len(download)) == download, 'incorrect TCP download')
+                        for sent in writes:
+                            sent.result(timeout=TIMEOUT)
 
         udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         udp.bind((HOST, 0))
@@ -236,11 +257,11 @@ mode = "proxy"
               '-tun-addr', '10.9.0.1/24', '-gateway', '-streams', '-firewall=false']
     with process(server, directory, 'tsubasa', env=dict(os.environ, TSUBASA_PASSWORD=password)), \
          process([assets / 'yamabiko', '-config', config], directory, 'yamabiko', ready=socks):
-        relay(library, socks)
+        relay(library, socks, connections=4)
         log = (directory / 'yamabiko.log').read_text(encoding='utf-8', errors='replace')
         require('the exit takes streams' in log, 'Tsubasa TCP stream mode was not negotiated')
     print(f"Tsubasa {RELEASES['tsubasa-tun'][1]} and yamabiko {RELEASES['yamabiko'][1]} "
-          'carried Corduit TCP streams and two UDP destinations', flush=True)
+          'carried four full-duplex Corduit TCP streams and two UDP destinations', flush=True)
 
 
 def main():

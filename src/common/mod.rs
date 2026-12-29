@@ -69,6 +69,8 @@ pub mod url;
 #[cfg(feature = "std")]
 pub use crate::signal::cancel;
 #[cfg(feature = "std")]
+mod budget;
+#[cfg(feature = "std")]
 pub mod clock;
 #[cfg(feature = "std")]
 pub(crate) mod datagram;

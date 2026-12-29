@@ -48,6 +48,7 @@ pub(super) fn presets() -> HandlerResult {
     let mut map = Map::new();
     map.insert("dns".into(), value(&presets::DNS)?);
     map.insert("rules".into(), value(&presets::RULES)?);
+    map.insert("applications".into(), value(&presets::APPLICATIONS)?);
     map.insert(
         "catalogs".into(),
         value(&[
@@ -858,6 +859,7 @@ pub(super) fn copy(args: Args<'_>) -> HandlerResult {
             "file",
             "url",
             "routes_only",
+            "rule_format",
             "target",
             "outbound_map",
             "dns",
@@ -882,6 +884,14 @@ pub(super) fn copy(args: Args<'_>) -> HandlerResult {
     };
     let target = optional(&args, "target")?;
     let selection = qx_selection(&args)?;
+    let format = optional(&args, "rule_format")?;
+    if format.is_some()
+        && (selection.is_some()
+            || routes_only
+            || args.0.get("module").and_then(Value::as_bool) == Some(true))
+    {
+        return Err("rule_format requires a strict rule document".into());
+    }
     let rewrite = selection.as_ref().is_some_and(|s| s.kind == "rewrite");
     let module = args
         .0
@@ -1003,7 +1013,9 @@ pub(super) fn copy(args: Args<'_>) -> HandlerResult {
                     .into(),
             );
         }
-        if let Some(row) = &selection {
+        if let Some(format) = format {
+            ProfileEdits::parse_rules(&input_document(&args)?, format, target)
+        } else if let Some(row) = &selection {
             ProfileEdits::parse_qx_filter(
                 &input_document(&args)?,
                 target,

@@ -1,0 +1,51 @@
+Windows 11 x64, verified localhost TLS 1.3. OpenSSL via CPython 3.15, both VLESS listener modes.
+The earlier ACK build still has HelloIo. The native build delegates retries to Courierust 1.1.4.
+d33c8946757c3188e9400e159a5314ac81b532d9cbefd1b064bb47c301a41a7f  scripts/check_tls_retry.py
+
+383d35abdf4ec3059ab810055282e7f82bd9f950fceb98bb7748d14eb86a85a4  openssl-ack-1.log
+2d04d91684404b99e48298e2037f23dc068b7cacc636fd6d7fa458d530ce1f3c  corduit-052-ack.dll
+OpenSSL 3.5.9 29 Sep 2026
+{"vision": false, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": false, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+
+3a09c0f70033e5bc9ca751f7cf6e14cb79db622ce13b28cb3788abfb7157d638  openssl-native-1.log
+a874308d36bc0e3037db39c373e9599762b721beca486de25adce5eecd745477  corduit-052-native.dll
+OpenSSL 3.5.9 29 Sep 2026
+{"vision": false, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": false, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+
+3a09c0f70033e5bc9ca751f7cf6e14cb79db622ce13b28cb3788abfb7157d638  openssl-native-2.log
+a874308d36bc0e3037db39c373e9599762b721beca486de25adce5eecd745477  corduit-052-native.dll
+OpenSSL 3.5.9 29 Sep 2026
+{"vision": false, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": false, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+
+383d35abdf4ec3059ab810055282e7f82bd9f950fceb98bb7748d14eb86a85a4  openssl-ack-2.log
+2d04d91684404b99e48298e2037f23dc068b7cacc636fd6d7fa458d530ce1f3c  corduit-052-ack.dll
+OpenSSL 3.5.9 29 Sep 2026
+{"vision": false, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": false, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+
+383d35abdf4ec3059ab810055282e7f82bd9f950fceb98bb7748d14eb86a85a4  openssl-ack-3.log
+2d04d91684404b99e48298e2037f23dc068b7cacc636fd6d7fa458d530ce1f3c  corduit-052-ack.dll
+OpenSSL 3.5.9 29 Sep 2026
+{"vision": false, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": false, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+
+3a09c0f70033e5bc9ca751f7cf6e14cb79db622ce13b28cb3788abfb7157d638  openssl-native-3.log
+a874308d36bc0e3037db39c373e9599762b721beca486de25adce5eecd745477  corduit-052-native.dll
+OpenSSL 3.5.9 29 Sep 2026
+{"vision": false, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": false, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}

@@ -1,0 +1,68 @@
+Windows x64, ArcadiaPlus with local Corduit 0.5.2 and courierust 1.1.4. Separate Rustup home and target directory.
+rustc 1.97.0 (2d8144b78 2026-07-07)
+cargo build --manifest-path rust/Cargo.toml --locked -j 1 --lib
+bb9994d5f52d0919636f723c7d2088667a9a2e30068b684ee181d5e91c70743c  arcadia-pinned-build.log
+5b96946d8fe88b65e6456f61b6c68c285913a0b611c6ecb1c08bf4c4e7517c93  initial DLL, replaced by the all-features tests before Flutter ran
+cargo test --manifest-path rust/Cargo.toml --locked -j 1 --workspace --all-targets --all-features --quiet
+8042a7ade112472fe4bca2c43d12acc863e3d0d4113d35b679c209bb6946fad3  arcadia-pinned-tests.log
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 5 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 5.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.50s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.55s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.68s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+suites=15 passed=65 failed=0 ignored=5
+cargo clippy --manifest-path rust/Cargo.toml --locked -j 1 --workspace --all-targets --all-features --quiet --message-format short -- -D warnings
+exit=0
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+exit=0
+python -B scripts/check_engine_dependencies.py --offline
+3a4ec714edcb97cbe3a2895908d8855d042e6f694ff9865d031cdc856a634ebd  arcadia-pinned-deps.log
+fastun 0.2.0: one checksummed crates.io package
+recurse-x 0.2.7: one checksummed crates.io package
+courierust 1.1.4: one checksummed crates.io package
+nextjson 0.1.6: one checksummed crates.io package
+nextjson-derive 0.1.6: one checksummed crates.io package
+tokio 1.55.1: one checksummed crates.io package
+Corduit tunnel backend, shared NextJson, RecurseX, Courierust, Android JNI and Tokio verified
+
+flutter analyze --no-pub
+48b4217a296d913795adc30c67f91938637ac8d5985ce8fdea63fe01a742dd33  arcadia-analyze-cancel.log
+No issues found! (ran in 25.7s)
+
+flutter test --no-pub --concurrency=2 --reporter=expanded
+482663045d29a8f46ab58b262c5441126b706efbdea630c5e43163097de22fb6  arcadia-flutter-cancel.log
+01:07 +761 ~14: All tests passed!
+
+All features DLL and Wasm integration, including a proxy hostname pinned to IPv6 loopback.
+9983126762266c90fba1de70e270939518bdfd9a525d1a029ccb1c673fd837a2  rust_lib_arcadiaplus.dll
+164823d9e4bc675e844f51ca3902e77e4d8702a4391be30f7343e499e2400f47  arcadia-pinned-native.log
+00:15 +56: All tests passed!
+edf87594fdef0cff1c75c2c920290df7cec1250e026aba5e3e0b8e5b6e94cb33  corduit_profile_policy.wasm
+
+Flutter to Rust via FRB. The HTTP proxy listens on ::1. The test cancels a separate stalled TLS handshake first.
+Client exit details checked in memory. Only test site, address family, field presence and measured values are public.
+221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6  sing-box.exe
+86291f58714e2e9184c555ca19e3e0a42c05404d88d2cd52333605d9c58af8cd  arcadia-pinned-live.log
+{"path":"direct","site":"Cloudflare · Los Angeles · LAX","connects":0,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":6.684477300237448,"up_mbps":7.796226176961972,"latency_us":1347331}
+{"path":"proxy","site":"Cloudflare · Hong Kong · HKG","connects":1,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":59.16686599416962,"up_mbps":26.708494631067897,"latency_us":104066}
+00:19 +1: All tests passed!
+
+Default features rebuilt in isolation, copied out of the target directory before loading.
+0a9ce2c57ede2129f1a52849cce8f1c1f6a3e440d0ca1e623bf5beb73199cb7e  arcadia-pinned-rebuild.log
+2023b2fe3784f7280f9fbb2fb4b29625a00801b56cef12c8041e3174b34c6447  rust_lib_arcadiaplus.dll
+d8b3f4ce8636b5c26a0d1707b70a0323d0d4fe0cda4f0fb85ee0cb1dda24631b  arcadia-default-native.log
+00:12 +56: All tests passed!
+a6c26493caf35b5a27ac23fe3c7fbb8621dcb5af4f05112d379cd2c33b4ced0a  arcadia-default-live.log
+{"path":"direct","site":"Cloudflare · Hong Kong · HKG","connects":0,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":59.004542837618786,"up_mbps":22.982717498407858,"latency_us":128425}
+{"path":"proxy","site":"Cloudflare · Hong Kong · HKG","connects":1,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":62.893702875783816,"up_mbps":8.895393229694525,"latency_us":105817}
+00:07 +1: All tests passed!

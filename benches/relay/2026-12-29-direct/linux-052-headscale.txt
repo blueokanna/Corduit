@@ -1,0 +1,59 @@
+Offline Linux guest, cargo test --offline --locked -j 2 --lib --no-run with default features.
+The source archive was overlaid with tailscale.rs for the bidirectional dual-stack test.
+Each trial ran scripts/check_headscale.py in a fresh network namespace. The final six selected tests ran outside it.
+headscale version v0.29.9
+commit: 22e4ee9a40b2d2a2ed2c189c10465fbf2b197323
+build time: 2026-12-22T08:27:27Z
+built with: go1.27.5 linux/amd64
+
+Linux 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026 x86_64
+rustc 1.97.0 (2d8144b78 2026-07-07)
+936d338c1fa40a011d2bbe0130d12180363d53db43669f6d5b96727bd070aee0  check_headscale.py
+8e7b7ef9869f0eb9e4acb2dc8396874221d2d30e6bb484d51c94943825a05279  tailscale.rs
+5c5d159e49ff4a88af3971ee03ec9746a25c01097321bc8f637e0b3452dbf9b5  guest-052-drain.tar.gz
+trial=1
+b40becb5d94675a05fa7ec11a5ccd0c5c92ecaf03aee80afd3b0c05ef1cfe746 headscale_0.29.9_linux_amd64
+5b78348dd3c62e416b331cb1d9452c8dd11c5b7a3fae61beae3d006f64f33c79 corduit-1c9c32b0e8b00b84
+
+running 2 tests
+test engine::outbound::tailscale::static_tests::control_plane_interop_with_headscale ... ok
+test engine::outbound::tailscale::static_tests::derp_relay_interop_with_headscale ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2383 filtered out; finished in 8.03s
+
+
+Headscale passed with three registrations, verified clients and direct UDP blocked
+trial=2
+b40becb5d94675a05fa7ec11a5ccd0c5c92ecaf03aee80afd3b0c05ef1cfe746 headscale_0.29.9_linux_amd64
+5b78348dd3c62e416b331cb1d9452c8dd11c5b7a3fae61beae3d006f64f33c79 corduit-1c9c32b0e8b00b84
+
+running 2 tests
+test engine::outbound::tailscale::static_tests::control_plane_interop_with_headscale ... ok
+test engine::outbound::tailscale::static_tests::derp_relay_interop_with_headscale ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2383 filtered out; finished in 7.99s
+
+
+Headscale passed with three registrations, verified clients and direct UDP blocked
+trial=3
+b40becb5d94675a05fa7ec11a5ccd0c5c92ecaf03aee80afd3b0c05ef1cfe746 headscale_0.29.9_linux_amd64
+5b78348dd3c62e416b331cb1d9452c8dd11c5b7a3fae61beae3d006f64f33c79 corduit-1c9c32b0e8b00b84
+
+running 2 tests
+test engine::outbound::tailscale::static_tests::control_plane_interop_with_headscale ... ok
+test engine::outbound::tailscale::static_tests::derp_relay_interop_with_headscale ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2383 filtered out; finished in 8.05s
+
+
+Headscale passed with three registrations, verified clients and direct UDP blocked
+
+running 6 tests
+test common::driver_wake::derp_dual_stack_wait_keeps_both_inputs_and_coalesces_producers ... ok
+test engine::outbound::ip_stack::inbound::tests::mesh_udp_ready_reply_is_emitted_in_the_same_poll ... ok
+test engine::outbound::tailscale::tests::mesh_tests::mesh_tcp_forwards_an_initiated_connection_and_reply_after_fin ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_dual_stack ... ignored, requires isolated Tailscale derpserver with certificate pin
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_direct_dual_stack ... ok
+test protocol::tailscale::derp::tests::derp_region_wake_resumes_tls_header_and_body_without_losing_replies ... ok
+
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 2379 filtered out; finished in 0.74s

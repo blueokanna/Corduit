@@ -208,6 +208,35 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    /// Local roster mode only authorizes the exact host keys supplied by the
+    /// operator. The forwarder independently checks every published port.
+    pub(crate) fn private(map: &Netmap, ports: &HashMap<(u8, u16), Vec<IpPrefix>>) -> Self {
+        let mut policy = Self {
+            expires: u64::MAX,
+            next_expiry: u64::MAX,
+            ..Self::default()
+        };
+        if let Some(node) = &map.self_node {
+            policy.local.extend(node.addresses.iter().map(|a| a.addr));
+        }
+        for peer in map.peers.values() {
+            for addr in &peer.allowed_ips {
+                policy.owners.insert(addr.addr, (peer.key, u64::MAX));
+            }
+        }
+        policy.filters.insert(
+            "local".into(),
+            ports
+                .iter()
+                .map(|(&(network, port), sources)| Grant {
+                    protocols: vec![network],
+                    sources: sources.iter().copied().map(Network::Prefix).collect(),
+                    destinations: vec![(Network::Any, port, port)],
+                })
+                .collect(),
+        );
+        policy
+    }
     fn replace(&mut self, name: &str, rules: &Value) -> Option<()> {
         if name.len() > 256 {
             return None;

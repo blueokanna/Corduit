@@ -288,12 +288,12 @@ impl Socks5Outbound {
             return Err(Error::config("Invalid SOCKS5 target domain"));
         }
         let address = crate::protocol::address::AddressRef::from(target);
-        let mut request = Vec::with_capacity(3 + address.serialized_len());
-        request.extend_from_slice(&[5, 1, 0]);
-        address
-            .write_to_vec(&mut request)
+        let mut request = [0; 3 + 4 + u8::MAX as usize];
+        request[..3].copy_from_slice(&[5, 1, 0]);
+        let encoded = address
+            .write_to_slice(&mut request[3..])
             .map_err(|_| Error::config("Invalid SOCKS5 target address"))?;
-        stream.write_all(&request)?;
+        stream.write_all(&request[..3 + encoded])?;
         Ok(())
     }
 

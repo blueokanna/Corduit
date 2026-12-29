@@ -1,0 +1,32 @@
+tcp_mode=recovery
+Corduit baseline SHA-256: BA0D3B14141EE8B1CF63C3CD23D98B1F7246786C5F6C4537EF053FE48A8E94B0
+Processor masks proxy=255 driver=65280
+Corduit driver SHA-256: F50B0F23A8D8AE4E8285208A7DA6E558F95EB544F5D627CA7706E10C33CA002E
+Concord v0.1.1+3 SHA-256: f1f4bdc92fa0b06cf4cd639998fe8493a400c2288c431529c981d642d58d674b
+mihomo v1.19.36 SHA-256: f57bb7a7989c0a47aa48d397d0a7bd389e04780a1d2021afb34ad84da851d9aa
+sing-box v1.14.11 SHA-256: 221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6
+round=1 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=34350 reset_max_ns=354600 reconnect_median_ns=468700 reconnect_max_ns=649100
+round=1 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=38050 reset_max_ns=191200 reconnect_median_ns=495050 reconnect_max_ns=798700
+round=1 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=34800 reset_max_ns=379700 reconnect_median_ns=486700 reconnect_max_ns=654400
+round=1 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=38800 reset_max_ns=63800 reconnect_median_ns=1633800 reconnect_max_ns=1967900
+round=1 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=57350 reset_max_ns=95100 reconnect_median_ns=649100 reconnect_max_ns=1065100
+round=2 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=44700 reset_max_ns=419100 reconnect_median_ns=520450 reconnect_max_ns=754000
+round=2 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=38200 reset_max_ns=72300 reconnect_median_ns=1606900 reconnect_max_ns=1965500
+round=2 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=34450 reset_max_ns=454900 reconnect_median_ns=476950 reconnect_max_ns=855000
+round=2 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=57050 reset_max_ns=105400 reconnect_median_ns=581150 reconnect_max_ns=843700
+round=2 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=34000 reset_max_ns=380700 reconnect_median_ns=455950 reconnect_max_ns=757300
+round=3 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=37700 reset_max_ns=61900 reconnect_median_ns=1632200 reconnect_max_ns=1928200
+round=3 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=53650 reset_max_ns=84900 reconnect_median_ns=552650 reconnect_max_ns=799600
+round=3 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=38700 reset_max_ns=100700 reconnect_median_ns=488700 reconnect_max_ns=771600
+round=3 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=37700 reset_max_ns=427900 reconnect_median_ns=515250 reconnect_max_ns=832400
+round=3 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=36300 reset_max_ns=380500 reconnect_median_ns=482500 reconnect_max_ns=746200
+round=4 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=54500 reset_max_ns=103000 reconnect_median_ns=554200 reconnect_max_ns=807300
+round=4 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=36150 reset_max_ns=369700 reconnect_median_ns=489150 reconnect_max_ns=686300
+round=4 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=38550 reset_max_ns=73900 reconnect_median_ns=1614050 reconnect_max_ns=2050800
+round=4 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=33950 reset_max_ns=360200 reconnect_median_ns=463000 reconnect_max_ns=925700
+round=4 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=41700 reset_max_ns=81500 reconnect_median_ns=495600 reconnect_max_ns=719600
+round=5 name=baseline resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=33900 reset_max_ns=371500 reconnect_median_ns=466750 reconnect_max_ns=780100
+round=5 name=corduit resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=34550 reset_max_ns=410800 reconnect_median_ns=478950 reconnect_max_ns=695100
+round=5 name=sing-box resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=52100 reset_max_ns=110000 reconnect_median_ns=563800 reconnect_max_ns=817800
+round=5 name=concord resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=40100 reset_max_ns=106600 reconnect_median_ns=468900 reconnect_max_ns=904800
+round=5 name=mihomo resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=37850 reset_max_ns=123100 reconnect_median_ns=1637550 reconnect_max_ns=2097200

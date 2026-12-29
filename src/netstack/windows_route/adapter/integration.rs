@@ -1,7 +1,9 @@
 //! Elevated, disposable Wintun fixture. The filtered child is a separate copy
 //! of the test executable. All temporary routes are journaled by the fixture.
 use super::{AF_INET, AF_INET6, Dns, read};
-use crate::netstack::windows_route::{Network, OwnedAddress, WindowsRouteManager, luid, native};
+use crate::netstack::windows_route::{
+    DISCOVERY, Network, OwnedAddress, WindowsRouteManager, luid, native,
+};
 use crate::netstack::{TunConfig, TunDevice, solidtcp, wfp::AppRouteGuard, wintun_embed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::process::Command;
@@ -55,6 +57,41 @@ fn client(mode: &str) {
     }
 }
 
+// The isolated guest has a single physical NIC. Join on its address and let
+// Winsock select the sender's egress without IP_MULTICAST_IF. A route table
+// lookup alone does not exercise the multicast destination cache.
+fn discovery_exchange(group: Ipv4Addr, physical: u64) {
+    let listener = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let sender = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let timeout = Duration::from_secs(3);
+    listener.set_read_timeout(Some(timeout)).unwrap();
+    sender.set_read_timeout(Some(timeout)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    sender.connect((group, port)).unwrap();
+    let IpAddr::V4(source) = sender.local_addr().unwrap().ip() else {
+        unreachable!()
+    };
+    assert!(native::multicast_uses_adapter(group, physical).unwrap());
+    listener.join_multicast_v4(&group, &source).unwrap();
+    sender.set_multicast_loop_v4(true).unwrap();
+    sender.set_multicast_ttl_v4(1).unwrap();
+    let probe = group.octets();
+    sender.send(&probe).unwrap();
+    let mut data = [0; 16];
+    let (n, from) = listener.recv_from(&mut data).unwrap();
+    assert_eq!(&data[..n], &probe);
+    assert_eq!(from.ip(), source);
+    listener.leave_multicast_v4(&group, &source).unwrap();
+    let reply = UdpSocket::bind((source, 0)).unwrap();
+    reply.set_read_timeout(Some(timeout)).unwrap();
+    listener
+        .send_to(&probe, reply.local_addr().unwrap())
+        .unwrap();
+    let (n, from) = reply.recv_from(&mut data).unwrap();
+    assert_eq!(&data[..n], &probe);
+    assert_eq!(from.port(), port);
+}
+
 #[test]
 #[ignore = "requires a disposable elevated Windows host with Wintun and BFE"]
 fn wintun_egress_and_restoration() {
@@ -98,17 +135,19 @@ fn wintun_egress_and_restoration() {
     assert_eq!(dns.read().unwrap(), [resolver]);
     let mut receiver = tun.take_receiver().unwrap();
     let mut routes = WindowsRouteManager::for_adapter(&name, V4, id);
-    if let Some(route) = network.localsend {
-        let IpAddr::V4(group) = route.prefix.addr() else {
-            unreachable!()
-        };
-        // Exercise a cached Winsock path as well as the current routing table.
-        let _ = native::multicast_uses_adapter(group, id);
-        routes.preserve_localsend(id, Some(route)).unwrap();
-        assert!(
-            !native::multicast_uses_adapter(group, id).unwrap(),
-            "LocalSend still selects Wintun after restoring the multicast egress"
-        );
+    if let Some(route) = network.multicast {
+        for group in DISCOVERY {
+            let _ = native::multicast_uses_adapter(group, id);
+        }
+        routes.preserve_discovery(id, Some(route)).unwrap();
+        for group in DISCOVERY {
+            assert!(
+                !native::multicast_uses_adapter(group, id).unwrap(),
+                "{group} selected Wintun"
+            );
+            discovery_exchange(group, route.interface);
+            println!("discovery={group} multicast=received unicast=received");
+        }
     }
     OwnedAddress::install(id, V6.into(), 126, &mut routes.ipv6_address).unwrap();
     routes.add_route("192.0.2.117", "255.255.255.255").unwrap();

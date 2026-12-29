@@ -2,6 +2,22 @@
 
 FFI、HTTP 和 WebSocket 使用相同的方法名和命名参数。以 `_vpn_fd` 结尾的方法、`set_protect_socket_callback_enabled`、`notify_network_change`、`generate_age_key`、`age_recipient` 和[配置副本方法](Profile-Workflows.zh-CN.md#模块规则与本地副本)仅允许进程内 FFI 调用。表中 `data` 表示成功时的返回值。无参数时可省略 `params`。调用失败时，响应包含 `code` 和 `error`。
 
+## 线路、设备与系统代理
+
+下表列出 0.5.2 的新增接口。进程内专用方法通过 HTTP 和 WebSocket 调用会被拒绝。完整字段与配置见[线路与私有组网](Paths-and-Mesh.zh-CN.md)。
+
+| 方法 | 参数 | 成功结果 | 调用范围 |
+|---|---|---|---|
+| `generate_mesh_key` | 无 | `node_key` 私钥和 `public_key` 公钥 | 进程内，需 `tailscale` |
+| `mesh_status` | `tag` | 正在运行的私有组网快照 | 进程内，需 `tailscale` |
+| `enable_system_proxy` | `port` | `null` | Windows 进程内 |
+| `disable_system_proxy` | 无 | `null` | Windows 进程内 |
+| `is_system_proxy_enabled` | 无 | 本实例是否仍持有当前设置 | Windows 进程内 |
+| `explain_route` | `port` 和至少一项 `domain` 或 `ip`，可选 `network`、`process_name`、`process_path` | 选路结果和最多 256 个步骤 | FFI、HTTP、WebSocket |
+| `measure_speed` | `path` 为 `direct` 时省略 `tag`，为 `proxy` 时必须传 `tag` | 线路、出口 IP、运营商、城市、延迟、传输量与上下行速率 | FFI、HTTP、WebSocket |
+
+`profile_presets` 的 `applications` 列出离线应用范围。`profile_copy` 的 `rule_format` 指定规则文档格式，`rule_presets` 接受 `name` 和 `target` 对象数组。两个方法都只对进程内宿主开放。
+
 ## Age 密钥
 
 通过进程内 JSON 或 RustBinary 调用 `generate_age_key`，只传入 `algorithm`。返回对象包含规范化的 `algorithm`、公开收件人 `recipient` 和未加密私钥 `identity`。系统随机源失败时，调用返回错误。
@@ -129,6 +145,7 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 | `set_windows_proxy_mode` | `mode: string` | `bool` | 切换内核运行时路由模式，保留已安装的接管路由 |
 | `get_windows_proxy_mode_str` | — | `string` | Windows |
 | `get_windows_tun_stats` | — | 统计对象 | Windows |
+| `get_windows_tun_io_stats` | — | 最近一次约一秒的 Wintun 队列、丢包与驱动计数 | Windows，启动采样前返回 `null` |
 | `list_uwp_loopback` | — | `[UwpLoopbackEntry]` | Windows；`{name,family,exempt}`，由 `Get-AppxPackage` 与 `CheckNetIsolation LoopbackExempt -s` 联表得到 |
 | `set_uwp_loopback` | `family: string, exempt: bool` | `null` | Windows；family 按 `<name>_<13位哈希>` 形状校验后才进命令行（CWE-78），切换需要提权 |
 

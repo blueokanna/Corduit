@@ -1,8 +1,45 @@
 //! Connection reuse for QUIC outbounds. DNS, handshakes and shutdown run outside the cache lock.
 use crate::engine::error::{Error, Result};
 use parking_lot::{Condvar, Mutex};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Only retry transport setup. The caller authenticates the proxy and sends
+/// application traffic after a single handshake has won. TLS, certificate and
+/// protocol failures are terminal, even when another IP is available.
+pub(super) fn dial<T>(
+    host: &str,
+    port: u16,
+    end: Instant,
+    mut attempt: impl FnMut(SocketAddr, Instant) -> Result<T>,
+) -> Result<T> {
+    use crate::common::{socket, stream::handshake::left};
+    let network = socket::transport::begin_dial();
+    let mut addresses = socket::resolve_host(host, port, left(end)?)?;
+    let dual = socket::promote_alternate_family(&mut addresses);
+    let mut last = None;
+    for (index, address) in addresses.iter().enumerate() {
+        if network != courierust::courierust_net::outbound::generation() {
+            return Err(Error::network("Network changed during QUIC setup"));
+        }
+        let now = Instant::now();
+        let mut budget = left(end)? / (addresses.len() - index) as u32;
+        if dual && index == 0 {
+            budget = budget.min(Duration::from_secs(3));
+        }
+        let deadline = if index + 1 == addresses.len() {
+            end
+        } else {
+            now + budget
+        };
+        match attempt(*address, deadline) {
+            Err(error) if error.retryable_dial() => last = Some(error),
+            result => return result,
+        }
+    }
+    Err(last.unwrap_or_else(|| Error::network("No QUIC server address")))
+}
 
 pub(super) trait QuicSession {
     fn live(&self) -> bool;
@@ -127,6 +164,52 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn quic_dual_stack_shares_deadline_and_stops_on_policy_failures() {
+        use crate::common::socket::{DialContext, HostResolver};
+        struct Mixed;
+        impl HostResolver for Mixed {
+            fn resolve(&self, _: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+                Ok(vec![
+                    ([127, 0, 0, 1], port).into(),
+                    ([127, 0, 0, 2], port).into(),
+                    (std::net::Ipv6Addr::LOCALHOST, port).into(),
+                ])
+            }
+        }
+        let end = Instant::now() + Duration::from_secs(30);
+        DialContext::new(Some(Arc::new(Mixed)), false).scope(|| {
+            let mut count = 0;
+            let server = dial("edge.test", 443, end, |peer, deadline| {
+                count += 1;
+                assert!(deadline <= end);
+                if count == 1 {
+                    assert!(deadline <= Instant::now() + Duration::from_secs(3));
+                    Err(Error::network("unreachable"))
+                } else {
+                    Ok(peer)
+                }
+            })
+            .unwrap();
+            assert!(server.is_ipv6());
+            assert_eq!(count, 2);
+            for failure in [
+                Error::protocol("closed"),
+                Error::Tls {
+                    message: "bad certificate".into(),
+                    source: None,
+                },
+                Error::config("invalid"),
+            ] {
+                let mut once = Some(failure);
+                let result = dial::<()>("edge.test", 443, end, |_, _| {
+                    Err(once.take().expect("repeated handshake"))
+                });
+                assert!(result.is_err() && once.is_none());
+            }
+        });
+    }
 
     #[derive(Default)]
     struct Session(Arc<AtomicBool>);

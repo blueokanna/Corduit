@@ -9,11 +9,20 @@
 use super::key;
 use super::map::DerpNode;
 use super::nacl_box;
-use crate::common::stream::BoxStream;
+use crate::common::{
+    CancellationToken,
+    cancel::CancelRegistration,
+    driver_wake::DriverWake,
+    socket,
+    stream::{BoxStream, StreamHandle},
+};
 use crate::protocol::ProtocolError;
 use crate::protocol::tls::{ClientConfig, TlsConnector};
 use nextjson::Value;
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Magic prefix of the DERP server greeting: `"DERP🔑"`.
@@ -51,9 +60,84 @@ pub enum DerpEvent {
 /// A connected DERP relay session.
 pub struct DerpClient {
     stream: BoxStream,
+    _cancel: Option<CancelRegistration>,
     pub server_key: [u8; 32],
+    info_key: zeroize::Zeroizing<[u8; KEY_LEN]>,
     rx_raw: Vec<u8>,
+    consumed: usize,
+    tx: Vec<u8>,
+    rate: Option<SendBudget>,
+    ping: Option<[u8; 8]>,
+    unhealthy: bool,
+    restart: Option<(Duration, Duration)>,
     dead: bool,
+}
+
+struct SendBudget {
+    bytes_per_second: u32,
+    burst: u32,
+    credit: u64,
+    updated: Instant,
+}
+
+impl SendBudget {
+    // Use byte-nanoseconds so frequent small sends never lose fractional credit.
+    fn admit(&mut self, size: usize, now: Instant) -> bool {
+        const SCALE: u64 = 1_000_000_000;
+        let elapsed = now.saturating_duration_since(self.updated).as_nanos();
+        let added = (elapsed * self.bytes_per_second as u128).min(u64::MAX as u128) as u64;
+        self.updated = now;
+        self.credit = self
+            .credit
+            .saturating_add(added)
+            .min(self.burst as u64 * SCALE);
+        let Some(left) = self.credit.checked_sub(size as u64 * SCALE) else {
+            return false;
+        };
+        self.credit = left;
+        true
+    }
+}
+
+fn server_info(shared: &[u8; 32], frame: &[u8]) -> Result<Option<SendBudget>, ProtocolError> {
+    let (nonce, sealed) = frame
+        .split_first_chunk::<NONCE_LEN>()
+        .ok_or(ProtocolError::AuthFailed)?;
+    if !(16..=MAX_INFO_LEN).contains(&sealed.len()) {
+        return Err(ProtocolError::AuthFailed);
+    }
+    let plain =
+        nacl_box::open_precomputed(shared, nonce, sealed).ok_or(ProtocolError::AuthFailed)?;
+    let crate::common::json_map::CheckedValue(info) =
+        nextjson::from_slice(&plain).map_err(|_| ProtocolError::AuthFailed)?;
+    if info
+        .get("version")
+        .and_then(crate::common::json_map::exact_u64)
+        != Some(2)
+    {
+        return Err(ProtocolError::Protocol(
+            "incompatible DERP ServerInfo".into(),
+        ));
+    }
+    let limit = |key| match info.get(key) {
+        None => Ok(0),
+        Some(v) => crate::common::json_map::exact_u64(v)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| ProtocolError::Protocol("invalid DERP rate limit".into())),
+    };
+    match (
+        limit("TokenBucketBytesPerSecond")?,
+        limit("TokenBucketBytesBurst")?,
+    ) {
+        (0, _) => Ok(None),
+        (_, 0) => Err(ProtocolError::Protocol("incomplete DERP rate limit".into())),
+        (bytes_per_second, burst) => Ok(Some(SendBudget {
+            bytes_per_second,
+            burst,
+            credit: burst as u64 * 1_000_000_000,
+            updated: Instant::now(),
+        })),
+    }
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, ProtocolError> {
@@ -109,7 +193,9 @@ fn read_head(
     let mut lines = text.split("\r\n");
     let status_line = lines.next().unwrap_or("");
     let mut parts = status_line.split_whitespace();
-    let _version = parts.next();
+    if parts.next() != Some("HTTP/1.1") {
+        return Err(ProtocolError::Protocol("invalid DERP HTTP version".into()));
+    }
     let status = parts
         .next()
         .and_then(|s| s.parse::<u16>().ok())
@@ -119,9 +205,16 @@ fn read_head(
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| ProtocolError::Protocol("malformed DERP HTTP header".into()))?;
+        if name.is_empty()
+            || name.contains(char::is_whitespace)
+            || line.contains(['\r', '\n', '\0'])
+        {
+            return Err(ProtocolError::Protocol("invalid DERP HTTP header".into()));
         }
+        headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
     }
     Ok((status, headers))
 }
@@ -147,55 +240,102 @@ fn random_nonce() -> Result<[u8; NONCE_LEN], ProtocolError> {
     Ok(nonce)
 }
 
-fn connect_tls_stream(
-    node: &DerpNode,
-    extra_roots: &[Vec<u8>],
-    deadline: Instant,
-) -> Result<BoxStream, ProtocolError> {
-    let port = node.derp_port;
-    let timeout = remaining(deadline)?.min(Duration::from_secs(10));
-    let pinned = node
-        .cert_name
+struct Setup {
+    stream: BoxStream,
+    cancel: Option<CancelRegistration>,
+    deadline: crate::common::timer::TimerHandle,
+}
+
+// Enable queue wakes only after the TLS, HTTP and DERP handshakes. The
+// channel belongs to the region and survives replacement of its TCP socket.
+type ReadSignal = Arc<OnceLock<Arc<DriverWake>>>;
+
+struct RegionReader {
+    socket: Arc<TcpStream>,
+    signal: ReadSignal,
+}
+
+impl courierust::courierust_io::Read for RegionReader {
+    fn read(&mut self, dst: &mut [u8]) -> courierust::Result<usize> {
+        // Wait underneath TLS so buffered records are always drained first.
+        // WouldBlock leaves even a partially received TLS record resumable.
+        #[cfg(any(unix, windows))]
+        if let Some(wake) = self.signal.get()
+            && !wake.queued_tcp_readable(&self.socket, Duration::from_millis(100))?
+        {
+            return Err(courierust::Error::new(
+                courierust::courierust_error::ErrorKind::WouldBlock,
+            ));
+        }
+        courierust::courierust_io::Read::read(&mut self.socket, dst)
+    }
+}
+
+fn certificate_pin(node: &DerpNode) -> Result<Option<[u8; 32]>, ProtocolError> {
+    node.cert_name
         .as_deref()
         .and_then(|name| name.strip_prefix("sha256-raw:"))
-        .and_then(|hex| crate::crypto::codec::hex_decode(hex.as_bytes()).ok())
-        .filter(|bytes| bytes.len() == 32);
+        .map(|hex| {
+            crate::crypto::codec::hex_decode(hex.as_bytes())
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| ProtocolError::Tls("invalid DERP certificate pin".into()))
+        })
+        .transpose()
+}
+
+fn dns_candidates(
+    node: &DerpNode,
+    dial: &socket::DialContext,
+    deadline: Instant,
+    stop: &CancellationToken,
+) -> Result<Vec<SocketAddr>, ProtocolError> {
+    let mut addresses = dial
+        .resolve_host_with_cancel(
+            &node.host_name,
+            node.derp_port,
+            remaining(deadline)?.min(Duration::from_secs(10)),
+            Some(stop),
+        )
+        .map_err(|e| ProtocolError::Network(format!("DERP lookup: {e}")))?;
+    addresses.retain(|addr| {
+        let allowed = if addr.is_ipv4() {
+            node.ipv4.is_none()
+        } else {
+            node.ipv6.is_none()
+        };
+        allowed && addr.port() == node.derp_port && DerpNode::valid_ip(addr.ip())
+    });
+    if addresses.len() <= 1 {
+        return Ok(addresses);
+    }
+    let mut candidates = Vec::with_capacity(addresses.len().min(8));
+    for addr in socket::dial_order(&addresses) {
+        if !candidates.contains(&addr) {
+            candidates.push(addr);
+            if candidates.len() == 8 {
+                break;
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+fn connect_tls_stream(
+    node: &DerpNode,
+    tcp: TcpStream,
+    pinned: Option<&[u8; 32]>,
+    extra_roots: &[Vec<u8>],
+    deadline: Instant,
+    stop: &CancellationToken,
+    signal: Option<&ReadSignal>,
+) -> Result<Setup, ProtocolError> {
     let server_name = node
         .cert_name
         .as_deref()
         .filter(|name| !name.starts_with("sha256-raw:"))
         .unwrap_or(&node.host_name)
         .to_string();
-    let mut candidates = Vec::new();
-    if let Some(ip) = node.ipv4 {
-        candidates.push(ip.to_string());
-    }
-    if let Some(ip) = node.ipv6 {
-        candidates.push(ip.to_string());
-    }
-    if candidates.is_empty() {
-        candidates.push(node.host_name.clone());
-    }
-    let mut tcp = None;
-    let mut last_error = None;
-    for candidate in candidates {
-        let left = remaining(deadline)?.min(timeout);
-        match crate::common::socket::connect_host(&candidate, port, left) {
-            Ok(stream) => {
-                tcp = Some(stream);
-                break;
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    let tcp = tcp.ok_or_else(|| {
-        ProtocolError::Network(format!(
-            "DERP TCP connect: {}",
-            last_error
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "no endpoint".into())
-        ))
-    })?;
     let left = remaining(deadline)?;
     crate::common::socket::configure(&tcp, Some(left), Some(left))
         .map_err(|e| ProtocolError::Network(format!("DERP socket: {e}")))?;
@@ -206,9 +346,28 @@ fn connect_tls_stream(
         enable_sni: true,
     })
     .map_err(|e| ProtocolError::Tls(format!("DERP TLS: {e}")))?;
-    let (stream, peer_cert) = connector
-        .connect_capture(tcp, &server_name, extra_roots)
-        .map_err(|e| ProtocolError::Tls(format!("DERP TLS handshake: {e}")))?;
+    let tcp = Arc::new(tcp);
+    let weak = Arc::downgrade(&tcp);
+    let cancel = stop.on_cancel_scoped(move || {
+        if let Some(socket) = weak.upgrade() {
+            let _ = socket.shutdown_shared(std::net::Shutdown::Both);
+        }
+    });
+    let deadline = crate::common::stream::handshake::socket_deadline(&tcp, deadline)
+        .map_err(|_| ProtocolError::Timeout)?;
+    if stop.is_cancelled() {
+        return Err(ProtocolError::Timeout);
+    }
+    let (stream, peer_cert) = if let Some(signal) = signal {
+        let reader = RegionReader {
+            socket: tcp.clone(),
+            signal: signal.clone(),
+        };
+        connector.connect_with_reader(reader, tcp, &server_name, extra_roots, &[])
+    } else {
+        connector.connect_shared(tcp, &server_name, extra_roots)
+    }
+    .map_err(|e| ProtocolError::Tls(format!("DERP TLS handshake: {e}")))?;
     if let Some(expected) = pinned {
         use crate::crypto::digest::Digest;
         let cert = peer_cert.ok_or_else(|| {
@@ -221,7 +380,11 @@ fn connect_tls_stream(
             return Err(ProtocolError::Tls("DERP certificate pin mismatch".into()));
         }
     }
-    Ok(stream)
+    Ok(Setup {
+        stream,
+        cancel,
+        deadline,
+    })
 }
 
 impl DerpClient {
@@ -233,7 +396,123 @@ impl DerpClient {
         extra_roots: &[Vec<u8>],
         deadline: Instant,
     ) -> Result<Self, ProtocolError> {
-        let mut stream = connect_tls_stream(node, extra_roots, deadline)?;
+        Self::connect_region(
+            node,
+            node_private,
+            extra_roots,
+            deadline,
+            true,
+            &CancellationToken::new(),
+            None,
+        )
+    }
+
+    pub(crate) fn connect_region(
+        node: &DerpNode,
+        node_private: &[u8; 32],
+        extra_roots: &[Vec<u8>],
+        deadline: Instant,
+        preferred: bool,
+        stop: &CancellationToken,
+        wake: Option<&Arc<DriverWake>>,
+    ) -> Result<Self, ProtocolError> {
+        if node.host_name.is_empty()
+            || node
+                .host_name
+                .contains(|c: char| c.is_control() || c.is_whitespace())
+            || node.stun_only
+            || node.derp_port == 0
+        {
+            return Err(ProtocolError::Protocol("invalid DERP endpoint".into()));
+        }
+        if stop.is_cancelled() {
+            return Err(ProtocolError::Timeout);
+        }
+        let pin = certificate_pin(node)?;
+        let dial = socket::DialContext::current().for_role(socket::DnsRole::ProxyServer);
+        dial.ensure_active()
+            .map_err(|e| ProtocolError::Network(e.to_string()))?;
+        let mut candidates = Vec::new();
+        for (addr, v4) in [(node.ipv4, true), (node.ipv6, false)] {
+            if let Some(ip) = addr.filter(|ip| ip.is_ipv4() == v4 && DerpNode::valid_ip(*ip)) {
+                candidates.push(SocketAddr::new(ip, node.derp_port));
+            }
+        }
+        // DNS for a missing family is a fallback. An explicitly routed relay
+        // must remain reachable even when the resolver depends on this tunnel.
+        let mut lookup = node.ipv4.is_none() || node.ipv6.is_none();
+        // The first reachable TCP socket can stall or fail at TLS, HTTP
+        // upgrade or ServerInfo. Reserve time for another address, keeping
+        // the original authority and trust requirements for every attempt.
+        let mut race = dial.tcp_concurrent();
+        let signal = wake.map(|_| Arc::new(OnceLock::new()));
+        let mut last = None;
+        while lookup || !candidates.is_empty() {
+            if stop.is_cancelled() {
+                return Err(ProtocolError::Timeout);
+            }
+            if candidates.is_empty() {
+                lookup = false;
+                candidates = match dns_candidates(node, &dial, deadline, stop) {
+                    _ if stop.is_cancelled() => return Err(ProtocolError::Timeout),
+                    Ok(addrs) if !addrs.is_empty() => addrs,
+                    Ok(_) => break,
+                    Err(e) => return Err(last.unwrap_or(e)),
+                };
+            }
+            let now = Instant::now();
+            let attempts = candidates.len() as u32 + u32::from(lookup);
+            let end = now + deadline.saturating_duration_since(now) / attempts;
+            let budget = remaining(end)?.min(Duration::from_secs(10));
+            let socket = if race && candidates.len() > 1 {
+                race = false;
+                socket::connect_first(&candidates, budget, Some(stop)).map(|winner| {
+                    candidates.retain(|addr| *addr != winner.address);
+                    winner.stream
+                })
+            } else {
+                socket::connect_addr_with_cancel(&candidates.remove(0), budget, Some(stop))
+                    .map(|dial| dial.stream)
+            };
+            let attempt = socket
+                .map_err(|e| ProtocolError::Network(format!("DERP TCP connect: {e}")))
+                .and_then(|tcp| {
+                    connect_tls_stream(
+                        node,
+                        tcp,
+                        pin.as_ref(),
+                        extra_roots,
+                        end,
+                        stop,
+                        signal.as_ref(),
+                    )
+                })
+                .and_then(|setup| Self::authenticate(setup, node, node_private, end, preferred));
+            match attempt {
+                Ok(client) => {
+                    if let (Some(signal), Some(wake)) = (signal, wake) {
+                        signal.get_or_init(|| wake.clone());
+                    }
+                    return Ok(client);
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| ProtocolError::Network("no DERP endpoint".into())))
+    }
+
+    fn authenticate(
+        setup: Setup,
+        node: &DerpNode,
+        node_private: &[u8; 32],
+        deadline: Instant,
+        preferred: bool,
+    ) -> Result<Self, ProtocolError> {
+        let Setup {
+            mut stream,
+            cancel,
+            deadline: _deadline,
+        } = setup;
         let host = if node.host_name.contains(':') {
             format!("[{}]", node.host_name)
         } else {
@@ -263,23 +542,39 @@ impl DerpClient {
             .find(|(k, _)| k == "upgrade")
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
-        if !upgrade.eq_ignore_ascii_case("DERP") {
+        if !upgrade.eq_ignore_ascii_case("DERP")
+            || headers.iter().filter(|(name, _)| name == "upgrade").count() != 1
+            || !headers.iter().any(|(name, value)| {
+                name == "connection"
+                    && value
+                        .split(',')
+                        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        {
             return Err(ProtocolError::Protocol(format!(
                 "DERP upgraded to unexpected protocol '{upgrade}'"
             )));
         }
         stream
-            .set_read_timeout(Some(Duration::from_millis(250)))
-            .ok();
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .map_err(|e| ProtocolError::Network(e.to_string()))?;
         let node_public = key::public_from_private(node_private);
         let mut client = Self {
             stream,
+            _cancel: cancel,
             server_key: [0u8; 32],
+            info_key: zeroize::Zeroizing::default(),
             rx_raw: Vec::new(),
+            consumed: 0,
+            tx: Vec::new(),
+            rate: None,
+            ping: None,
+            unhealthy: false,
+            restart: None,
             dead: false,
         };
         // Server greeting: FrameServerKey = Magic || server public key.
-        let (kind, payload) = loop {
+        let (kind, range) = loop {
             if Instant::now() >= deadline {
                 return Err(ProtocolError::Timeout);
             }
@@ -287,6 +582,7 @@ impl DerpClient {
                 break frame;
             }
         };
+        let payload = &client.rx_raw[range];
         if kind != FRAME_SERVER_KEY || payload.len() < MAGIC.len() + KEY_LEN {
             return Err(ProtocolError::Protocol(format!(
                 "unexpected DERP server greeting type {kind:#x} len {}",
@@ -304,6 +600,7 @@ impl DerpClient {
             return Err(ProtocolError::Protocol("DERP server key is zero".into()));
         }
         client.server_key = server_key;
+        *client.info_key = nacl_box::beforenm(node_private, &server_key)?;
 
         // ClientInfo: version 2, ping acknowledgement support.
         let mut info = nextjson::Map::new();
@@ -312,7 +609,7 @@ impl DerpClient {
         let info_json = nextjson::to_string(&Value::Object(info))
             .map_err(|e| ProtocolError::Protocol(format!("DERP client info JSON: {e}")))?;
         let nonce = random_nonce()?;
-        let sealed = nacl_box::seal(node_private, &server_key, &nonce, info_json.as_bytes())?;
+        let sealed = nacl_box::seal_precomputed(&client.info_key, &nonce, info_json.as_bytes());
         let mut frame = Vec::with_capacity(KEY_LEN + NONCE_LEN + sealed.len());
         frame.extend_from_slice(&node_public);
         frame.extend_from_slice(&nonce);
@@ -320,70 +617,101 @@ impl DerpClient {
         {
             let stream: &mut dyn Write = &mut client.stream;
             write_frame(stream, FRAME_CLIENT_INFO, &frame)?;
-            write_frame(stream, FRAME_NOTE_PREFERRED, &[1])?;
+            write_frame(stream, FRAME_NOTE_PREFERRED, &[preferred as u8])?;
         }
         loop {
             if Instant::now() >= deadline {
                 return Err(ProtocolError::Timeout);
             }
-            let Some((kind, payload)) = client.read_frame()? else {
+            let Some((kind, range)) = client.read_frame()? else {
                 continue;
             };
+            let payload = &client.rx_raw[range];
             match kind {
-                FRAME_SERVER_INFO => break,
+                FRAME_SERVER_INFO => {
+                    client.rate = server_info(&client.info_key, payload)?;
+                    break;
+                }
                 FRAME_PING => {
                     if payload.len() >= 8 {
                         write_frame(&mut *client.stream, FRAME_PONG, &payload[..8])?;
                     }
                 }
-                FRAME_KEEPALIVE | FRAME_HEALTH => {}
+                FRAME_KEEPALIVE => {}
+                FRAME_HEALTH => client.unhealthy = !payload.is_empty(),
                 FRAME_RESTARTING => {
                     return Err(ProtocolError::Network(
                         "DERP server is restarting during handshake".into(),
                     ));
                 }
+                FRAME_RECV_PACKET | FRAME_PEER_GONE | FRAME_SERVER_KEY => {
+                    return Err(ProtocolError::AuthFailed);
+                }
                 _ => {}
             }
         }
+        remaining(deadline)?;
+        client
+            .stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .map_err(|e| ProtocolError::Network(e.to_string()))?;
         Ok(client)
     }
 
-    /// Read one complete frame, waiting up to the transport poll timeout.
-    fn read_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, ProtocolError> {
+    /// The payload range is valid in `rx_raw` until the next read. Control
+    /// frames need no allocation and a datagram is copied only once, without
+    /// its source key, when ownership passes to the receiver.
+    fn read_frame(&mut self) -> Result<Option<(u8, Range<usize>)>, ProtocolError> {
         if self.dead {
             return Err(ProtocolError::Network("DERP connection closed".into()));
         }
-        loop {
-            if self.rx_raw.len() >= 5 {
-                let kind = self.rx_raw[0];
-                let len = u32::from_be_bytes([
-                    self.rx_raw[1],
-                    self.rx_raw[2],
-                    self.rx_raw[3],
-                    self.rx_raw[4],
-                ]) as usize;
-                if len > MAX_INFO_LEN {
+        if self.consumed != 0 {
+            if self.rx_raw.capacity() > 128 * 1024 {
+                // A large control message may have a small following frame
+                // in the same TLS record. Do not pin the large buffer for it.
+                self.rx_raw = self.rx_raw[self.consumed..].to_vec();
+                self.consumed = 0;
+            } else if self.consumed == self.rx_raw.len() {
+                self.rx_raw.clear();
+                self.consumed = 0;
+            }
+        }
+        // Bound a single poll even when the peer trickles a frame without idling.
+        for _ in 0..32 {
+            let unread = &self.rx_raw[self.consumed..];
+            if unread.len() >= 5 {
+                let kind = unread[0];
+                let len = u32::from_be_bytes(unread[1..5].try_into().unwrap()) as usize;
+                let limit = match kind {
+                    FRAME_RECV_PACKET => KEY_LEN + MAX_PACKET_SIZE,
+                    FRAME_SERVER_INFO => NONCE_LEN + MAX_INFO_LEN,
+                    _ => MAX_INFO_LEN,
+                };
+                if len > limit || (kind == FRAME_RECV_PACKET && len < KEY_LEN) {
+                    self.dead = true;
                     return Err(ProtocolError::Protocol(format!(
-                        "DERP frame length {len} exceeds limit"
+                        "invalid DERP frame length {len}"
                     )));
                 }
-                if self.rx_raw.len() >= 5 + len {
-                    let payload = self.rx_raw[5..5 + len].to_vec();
-                    self.rx_raw.drain(..5 + len);
-                    return Ok(Some((kind, payload)));
+                if unread.len() >= 5 + len {
+                    let start = self.consumed + 5;
+                    self.consumed = start + len;
+                    return Ok(Some((kind, start..self.consumed)));
                 }
             }
+            if self.consumed != 0 {
+                self.rx_raw.drain(..self.consumed);
+                self.consumed = 0;
+            }
             let mut buf = [0u8; 4096];
-            self.stream
-                .set_read_timeout(Some(Duration::from_millis(5)))
-                .ok();
             match self.stream.read(&mut buf) {
                 Ok(0) => {
                     self.dead = true;
                     return Err(ProtocolError::Network("DERP connection closed".into()));
                 }
                 Ok(n) => {
-                    if self.rx_raw.len() + n > MAX_INFO_LEN + 5 + 4096 {
+                    if self.rx_raw.len() + n > MAX_INFO_LEN + NONCE_LEN + 5 + 4096 {
+                        self.dead = true;
                         return Err(ProtocolError::Protocol("DERP frame too large".into()));
                     }
                     self.rx_raw.extend_from_slice(&buf[..n]);
@@ -404,6 +732,20 @@ impl DerpClient {
                 }
             }
         }
+        Ok(None)
+    }
+
+    pub(crate) fn keepalive(&mut self) -> Result<(), ProtocolError> {
+        if self.ping.is_some() {
+            self.dead = true;
+            return Err(ProtocolError::Timeout);
+        }
+        let mut txid = [0; 8];
+        getrandom::fill(&mut txid)
+            .map_err(|_| ProtocolError::Crypto("DERP ping entropy unavailable".into()))?;
+        write_frame(&mut *self.stream, FRAME_PING, &txid).inspect_err(|_| self.dead = true)?;
+        self.ping = Some(txid);
+        Ok(())
     }
 
     /// Send an encrypted WireGuard datagram to `dst`.
@@ -411,35 +753,59 @@ impl DerpClient {
         if payload.len() > MAX_PACKET_SIZE {
             return Err(ProtocolError::Protocol("DERP packet too large".into()));
         }
-        let mut frame = Vec::with_capacity(KEY_LEN + payload.len());
-        frame.extend_from_slice(dst);
-        frame.extend_from_slice(payload);
-        write_frame(&mut *self.stream, FRAME_SEND_PACKET, &frame)
+        if self.dead {
+            return Err(ProtocolError::Network("DERP connection closed".into()));
+        }
+        let size = KEY_LEN + payload.len();
+        if self
+            .rate
+            .as_mut()
+            .is_some_and(|rate| !rate.admit(size + 5, Instant::now()))
+        {
+            return Err(ProtocolError::Network("DERP send rate exceeded".into()));
+        }
+        self.tx.clear();
+        self.tx.reserve(size + 5);
+        self.tx.push(FRAME_SEND_PACKET);
+        self.tx.extend_from_slice(&(size as u32).to_be_bytes());
+        self.tx.extend_from_slice(dst);
+        self.tx.extend_from_slice(payload);
+        let result = self
+            .stream
+            .write_all(&self.tx)
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| {
+                self.dead = true;
+                ProtocolError::Network(format!("DERP write failed: {e}"))
+            });
+        if self.tx.capacity() > 128 * 1024 {
+            self.tx = Vec::new();
+        }
+        result
     }
 
     /// Poll for one relayed packet or peer event. Returns `Ok(None)` when no
     /// frame arrived within the poll window.
     pub fn poll(&mut self) -> Result<Option<DerpEvent>, ProtocolError> {
-        loop {
-            let Some((kind, payload)) = self.read_frame()? else {
+        for _ in 0..16 {
+            let Some((kind, range)) = self.read_frame()? else {
                 return Ok(None);
             };
+            let payload = &self.rx_raw[range];
             match kind {
                 FRAME_RECV_PACKET => {
-                    if payload.len() < KEY_LEN {
+                    if payload.len() <= KEY_LEN {
                         continue;
                     }
                     let mut source = [0u8; 32];
                     source.copy_from_slice(&payload[..KEY_LEN]);
                     let data = payload[KEY_LEN..].to_vec();
-                    if data.is_empty() {
-                        continue;
-                    }
                     return Ok(Some(DerpEvent::Packet { source, data }));
                 }
                 FRAME_PING => {
                     if payload.len() >= 8 {
-                        write_frame(&mut *self.stream, FRAME_PONG, &payload[..8])?;
+                        write_frame(&mut *self.stream, FRAME_PONG, &payload[..8])
+                            .inspect_err(|_| self.dead = true)?;
                     }
                 }
                 FRAME_PEER_GONE => {
@@ -449,15 +815,46 @@ impl DerpClient {
                         return Ok(Some(DerpEvent::PeerGone { source }));
                     }
                 }
-                FRAME_RESTARTING => return Ok(Some(DerpEvent::Restarting)),
-                FRAME_SERVER_INFO | FRAME_KEEPALIVE | FRAME_PONG | FRAME_HEALTH => {}
+                FRAME_RESTARTING if payload.len() >= 8 => {
+                    let millis = |b: &[u8]| {
+                        Duration::from_millis(u32::from_be_bytes(b.try_into().unwrap()).into())
+                    };
+                    self.restart = Some((millis(&payload[..4]), millis(&payload[4..8])));
+                    self.dead = true;
+                    return Ok(Some(DerpEvent::Restarting));
+                }
+                FRAME_PONG if self.ping.as_ref().is_some_and(|id| payload.starts_with(id)) => {
+                    self.ping = None
+                }
+                FRAME_HEALTH => self.unhealthy = !payload.is_empty(),
+                FRAME_SERVER_INFO => {
+                    self.rate =
+                        server_info(&self.info_key, payload).inspect_err(|_| self.dead = true)?;
+                }
+                FRAME_SERVER_KEY => {
+                    self.dead = true;
+                    return Err(ProtocolError::Protocol(
+                        "unexpected second DERP greeting".into(),
+                    ));
+                }
                 _ => {}
             }
         }
+        Ok(None)
     }
 
     pub fn is_closed(&self) -> bool {
         self.dead
+    }
+
+    /// Whether the connected server has reported an unresolved health issue.
+    pub fn is_unhealthy(&self) -> bool {
+        self.unhealthy
+    }
+
+    /// Server's suggested initial delay and retry window, when restarting.
+    pub fn restart_advice(&self) -> Option<(Duration, Duration)> {
+        self.restart
     }
 
     pub fn close(&mut self) {
@@ -488,17 +885,24 @@ pub(crate) mod mock_derp {
 
     impl MockDerp {
         pub fn spawn() -> Self {
-            Self::spawn_inner(None)
+            Self::spawn_inner(None, TcpListener::bind(("127.0.0.1", 0)).unwrap())
+        }
+
+        pub(super) fn on_listener(listener: TcpListener) -> Self {
+            Self::spawn_inner(None, listener)
         }
 
         /// Mock relay that also terminates WireGuard as `peer_public` (the
         /// private key for that key must be supplied) and answers a UDP
         /// "ping" inside the tunnel with "pong".
         pub fn spawn_wireguard_peer(peer_private: [u8; 32], peer_public: [u8; 32]) -> Self {
-            Self::spawn_inner(Some((peer_private, peer_public)))
+            Self::spawn_inner(
+                Some((peer_private, peer_public)),
+                TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+            )
         }
 
-        fn spawn_inner(wg_peer: Option<([u8; 32], [u8; 32])>) -> Self {
+        fn spawn_inner(wg_peer: Option<([u8; 32], [u8; 32])>, listener: TcpListener) -> Self {
             let (ca, _key_der) = CertificateAuthority::generate_with_key("Mock DERP CA").unwrap();
             let cert = ca
                 .issue_server("localhost", &["localhost".into()], &[])
@@ -511,9 +915,8 @@ pub(crate) mod mock_derp {
             let identity = cert.identity.clone();
             let server_private = key::generate_private_key().unwrap();
             let server_public = key::public_from_private(&server_private);
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
+            let addr = listener.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let received = Arc::new(Mutex::new(Vec::new()));
             let client_keys = Arc::new(Mutex::new(Vec::new()));
@@ -546,9 +949,9 @@ pub(crate) mod mock_derp {
                 node: DerpNode {
                     name: "mock".into(),
                     host_name: "localhost".into(),
-                    ipv4: Some("127.0.0.1".parse().unwrap()),
-                    ipv6: None,
-                    derp_port: port,
+                    ipv4: addr.is_ipv4().then_some(addr.ip()),
+                    ipv6: addr.is_ipv6().then_some(addr.ip()),
+                    derp_port: addr.port(),
                     stun_port: -1,
                     stun_only: false,
                     cert_name: None,
@@ -860,6 +1263,443 @@ pub(crate) mod mock_derp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derp_region_cancellation_during_dns_discards_the_late_answer() {
+        socket::assert_lookup_cancelled(
+            socket::DnsRole::ProxyServer,
+            "relay.test",
+            |port, stop| {
+                let node = DerpNode {
+                    name: "test".into(),
+                    host_name: "relay.test".into(),
+                    ipv4: None,
+                    ipv6: None,
+                    derp_port: port,
+                    stun_only: false,
+                    stun_port: -1,
+                    cert_name: None,
+                };
+                let result = DerpClient::connect_region(
+                    &node,
+                    &key::generate_private_key().unwrap(),
+                    &[],
+                    Instant::now() + Duration::from_secs(10),
+                    false,
+                    stop,
+                    None,
+                );
+                assert!(matches!(result, Err(ProtocolError::Timeout)));
+            },
+        );
+    }
+
+    #[test]
+    fn derp_timeout_fallback_and_cancel_during_authenticated_read() {
+        let server = mock_derp::MockDerp::spawn();
+        for wake in [DriverWake::default(), DriverWake::new()].map(Arc::new) {
+            let token = CancellationToken::new();
+            let limit = Duration::from_secs(5);
+            let mut client = DerpClient::connect_region(
+                &server.node,
+                &key::generate_private_key().unwrap(),
+                std::slice::from_ref(&server.ca_der),
+                Instant::now() + limit,
+                false,
+                &token,
+                Some(&wake),
+            )
+            .unwrap();
+            // The first wake has no loopback socket. The existing socket
+            // timeout must still allow idle polls and subsequent delivery.
+            wake.arm_queue();
+            wake.notify();
+            assert!(client.poll().unwrap().is_none());
+            client.send_packet(&[9; 32], b"after idle").unwrap();
+            let until = Instant::now() + limit;
+            loop {
+                assert!(Instant::now() < until);
+                wake.arm_queue();
+                if let Some(DerpEvent::Packet { source, data }) = client.poll().unwrap() {
+                    assert_eq!(source, [9; 32]);
+                    assert_eq!(data, b"relay-reply!");
+                    break;
+                }
+            }
+            let (armed, ready) = std::sync::mpsc::sync_channel(0);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    wake.arm_queue();
+                    armed.send(()).unwrap();
+                    while !client.is_closed() {
+                        assert!(Instant::now() < until);
+                        let _ = client.poll();
+                        wake.arm_queue();
+                    }
+                });
+                ready.recv_timeout(limit).unwrap();
+                token.cancel();
+                wake.notify();
+                token.cancel();
+            });
+            assert!(client.send_packet(&[9; 32], b"stopped").is_err());
+        }
+        assert_eq!(server.client_keys.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn derp_region_wake_resumes_tls_header_and_body_without_losing_replies() {
+        use std::net::{Shutdown, TcpListener};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::channel;
+        let timeout = Duration::from_secs(5);
+        let server = mock_derp::MockDerp::spawn();
+        let mut node = server.node.clone();
+        let gate = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut upstream = TcpStream::connect((node.ipv4.unwrap(), node.derp_port)).unwrap();
+        node.derp_port = gate.local_addr().unwrap().port();
+        let split = Arc::new(AtomicBool::new(false));
+        let active = split.clone();
+        let (part, ready) = channel();
+        let (resume, go) = channel();
+        let bridge = std::thread::spawn(move || {
+            let (mut downstream, _) = gate.accept().unwrap();
+            downstream.set_nodelay(true).unwrap();
+            upstream.set_read_timeout(Some(timeout)).unwrap();
+            let mut reader = downstream.try_clone().unwrap();
+            let mut writer = upstream.try_clone().unwrap();
+            let upload = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut reader, &mut writer);
+                let _ = writer.shutdown(Shutdown::Both);
+            });
+            // Pass through the handshake intact. Split one real encrypted
+            // record after two header bytes and again inside the ciphertext.
+            let mut header = [0; 5];
+            loop {
+                upstream.read_exact(&mut header).unwrap();
+                let mut body = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
+                upstream.read_exact(&mut body).unwrap();
+                if active.load(Ordering::Acquire) {
+                    downstream.write_all(&header[..2]).unwrap();
+                    part.send(()).unwrap();
+                    go.recv_timeout(timeout).unwrap();
+                    downstream.write_all(&header[2..]).unwrap();
+                    downstream.write_all(&body[..3]).unwrap();
+                    part.send(()).unwrap();
+                    go.recv_timeout(timeout).unwrap();
+                    downstream.write_all(&body[3..]).unwrap();
+                    break;
+                }
+                downstream.write_all(&header).unwrap();
+                downstream.write_all(&body).unwrap();
+            }
+            let _ = std::io::copy(&mut upstream, &mut downstream);
+            upload.join().unwrap();
+        });
+        let wake = Arc::new(DriverWake::new());
+        let stop = CancellationToken::new();
+        let mut client = DerpClient::connect_region(
+            &node,
+            &key::generate_private_key().unwrap(),
+            std::slice::from_ref(&server.ca_der),
+            Instant::now() + timeout,
+            true,
+            &stop,
+            Some(&wake),
+        )
+        .unwrap();
+        split.store(true, Ordering::Release);
+        client.send_packet(&[1; 32], b"before").unwrap();
+        for n in 2..=3 {
+            ready.recv_timeout(timeout).unwrap();
+            wake.arm_queue();
+            assert!(client.poll().unwrap().is_none());
+            wake.arm_queue();
+            wake.notify();
+            assert!(client.poll().unwrap().is_none());
+            client.send_packet(&[n; 32], b"during").unwrap();
+            resume.send(()).unwrap();
+        }
+        let end = Instant::now() + timeout;
+        for n in 1..=3 {
+            loop {
+                assert!(Instant::now() < end);
+                wake.arm_queue();
+                if let Some(DerpEvent::Packet { source, data }) = client.poll().unwrap() {
+                    assert_eq!(source, [n; 32]);
+                    assert_eq!(data, b"relay-reply!");
+                    break;
+                }
+            }
+        }
+        stop.cancel();
+        drop(client);
+        bridge.join().unwrap();
+        assert_eq!(server.client_keys.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn derp_dns_fallback_cannot_restore_a_disabled_or_fixed_family() {
+        struct Resolver;
+        impl socket::HostResolver for Resolver {
+            fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+                assert_eq!((host, port), ("example.test", 8443));
+                Ok([
+                    "127.0.0.1:8443",
+                    "[::1]:8443",
+                    "[::1]:8443",
+                    "[::]:8443",
+                    "[::ffff:127.0.0.1]:8443",
+                    "[::1]:443",
+                ]
+                .map(|addr| addr.parse().unwrap())
+                .to_vec())
+            }
+        }
+        let mut node = DerpNode {
+            name: "local".into(),
+            host_name: "example.test".into(),
+            ipv4: DerpNode::DISABLED_IPV4,
+            ipv6: None,
+            derp_port: 8443,
+            stun_only: false,
+            stun_port: -1,
+            cert_name: None,
+        };
+        let dial = socket::DialContext::new(Some(std::sync::Arc::new(Resolver)), true);
+        let end = Instant::now() + Duration::from_secs(2);
+        for ipv4 in [DerpNode::DISABLED_IPV4, Some("192.0.2.2".parse().unwrap())] {
+            node.ipv4 = ipv4;
+            assert_eq!(
+                dns_candidates(&node, &dial, end, &CancellationToken::new()).unwrap(),
+                ["[::1]:8443".parse::<SocketAddr>().unwrap()]
+            );
+        }
+        node.ipv4 = None;
+        node.ipv6 = DerpNode::DISABLED_IPV6;
+        assert_eq!(
+            dns_candidates(&node, &dial, end, &CancellationToken::new()).unwrap(),
+            ["127.0.0.1:8443".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn derp_stalled_ipv4_tls_leaves_time_to_authenticate_over_ipv6() {
+        use std::net::TcpListener;
+        let stalled = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        stalled.set_nonblocking(true).unwrap();
+        let first = stalled.local_addr().unwrap();
+        let server =
+            mock_derp::MockDerp::on_listener(TcpListener::bind(("::1", first.port())).unwrap());
+        let mut node = server.node.clone();
+        node.ipv4 = Some(first.ip());
+        let private = key::generate_private_key().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        // The IPv4 listener completes TCP without ever answering ClientHello.
+        let mut client = socket::DialContext::new(None, false)
+            .scope(|| {
+                DerpClient::connect(
+                    &node,
+                    &private,
+                    std::slice::from_ref(&server.ca_der),
+                    deadline,
+                )
+            })
+            .unwrap();
+        let (mut first, _) = stalled.accept().unwrap();
+        first.set_nonblocking(false).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut hello = [0; 1];
+        first.read_exact(&mut hello).unwrap();
+        assert_eq!(hello, [22]);
+        assert_eq!(client.server_key, server.server_key);
+        client.send_packet(&[1; 32], b"dual stack").unwrap();
+        loop {
+            assert!(Instant::now() < deadline);
+            if let Some(DerpEvent::Packet { data, .. }) = client.poll().unwrap() {
+                assert_eq!(data, b"relay-reply!");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn derp_server_info_requires_an_authenticated_v2_object() {
+        let a = key::generate_private_key().unwrap();
+        let b = key::generate_private_key().unwrap();
+        let public = key::public_from_private(&b);
+        let shared = nacl_box::beforenm(&a, &public).unwrap();
+        let encode = |s: &[u8]| {
+            let nonce = random_nonce().unwrap();
+            let mut data = nonce.to_vec();
+            data.extend(nacl_box::seal(&b, &key::public_from_private(&a), &nonce, s).unwrap());
+            data
+        };
+        for bad in [
+            b"{}".as_slice(),
+            br#"{"version":1}"#,
+            br#"{"version":2.5}"#,
+            br#"{"version":2,"TokenBucketBytesPerSecond":32.5,"TokenBucketBytesBurst":64}"#,
+            br#"{"version":2,"version":2}"#,
+            b"[]",
+        ] {
+            assert!(server_info(&shared, &encode(bad)).is_err());
+        }
+        let mut msg =
+            encode(br#"{"version":2,"TokenBucketBytesBurst":200,"TokenBucketBytesPerSecond":100}"#);
+        let mut budget = server_info(&shared, &msg).unwrap().unwrap();
+        let now = budget.updated;
+        assert!(budget.admit(200, now));
+        assert!(!budget.admit(1, now));
+        assert!(budget.admit(50, now + Duration::from_millis(500)));
+        assert!(server_info(&shared, &msg[..NONCE_LEN + 15]).is_err());
+        msg[NONCE_LEN] ^= 1;
+        assert!(server_info(&shared, &msg).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires isolated Tailscale derpserver with certificate pin"]
+    fn derp_official_two_clients() {
+        let addr: std::net::SocketAddr = std::env::var("CORDUIT_DERP_ENDPOINT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(addr.ip().is_loopback());
+        let node = DerpNode {
+            name: "local".into(),
+            host_name: "localhost".into(),
+            ipv4: Some(addr.ip()),
+            ipv6: None,
+            derp_port: addr.port(),
+            stun_only: false,
+            stun_port: -1,
+            cert_name: Some(format!(
+                "sha256-raw:{}",
+                std::env::var("CORDUIT_DERP_PIN").unwrap()
+            )),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let client = || {
+            let private = key::generate_private_key().unwrap();
+            (
+                key::public_from_private(&private),
+                DerpClient::connect(&node, &private, &[], deadline).unwrap(),
+            )
+        };
+        let (a, mut alice) = client();
+        let (b, mut bob) = client();
+        // The server must answer an authenticated session's liveness probes,
+        // including after a large fragmented receive.
+        for size in [1, 1420, 4096, MAX_PACKET_SIZE] {
+            let mut packet = vec![0; size];
+            getrandom::fill(&mut packet).unwrap();
+            alice.send_packet(&b, &packet).unwrap();
+            let receive = |rx: &mut DerpClient, key| loop {
+                assert!(Instant::now() < deadline);
+                if let Some(DerpEvent::Packet { source, data }) = rx.poll().unwrap() {
+                    assert_eq!(source, key);
+                    assert_eq!(data, packet);
+                    break;
+                }
+            };
+            receive(&mut bob, a);
+            bob.send_packet(&a, &packet).unwrap();
+            receive(&mut alice, b);
+            alice.keepalive().unwrap();
+            bob.keepalive().unwrap();
+            for client in [&mut alice, &mut bob] {
+                while client.ping.is_some() {
+                    assert!(Instant::now() < deadline, "missing DERP Pong");
+                    client.poll().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn derp_coalesced_frames_release_large_buffers_and_observe_control_changes() {
+        let server = mock_derp::MockDerp::spawn();
+        let mut client = DerpClient::connect(
+            &server.node,
+            &key::generate_private_key().unwrap(),
+            std::slice::from_ref(&server.ca_der),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, 0x89, &vec![7; MAX_INFO_LEN]).unwrap();
+        write_frame(&mut wire, FRAME_HEALTH, b"temporary problem").unwrap();
+        write_frame(&mut wire, FRAME_PEER_GONE, &[4; 33]).unwrap();
+        write_frame(&mut wire, FRAME_HEALTH, &[]).unwrap();
+        write_frame(&mut wire, FRAME_RECV_PACKET, &[5; 45]).unwrap();
+        write_frame(&mut wire, FRAME_RESTARTING, &[0, 0, 0, 250, 0, 0, 3, 232]).unwrap();
+        client.rx_raw = wire;
+        client.consumed = 0;
+        assert!(
+            matches!(client.poll().unwrap(),Some(DerpEvent::PeerGone { source }) if source == [4;32])
+        );
+        assert!(client.is_unhealthy());
+        assert!(client.rx_raw.capacity() < 4096);
+        assert!(
+            matches!(client.poll().unwrap(),Some(DerpEvent::Packet {source, data}) if source == [5;32] && data == [5;13])
+        );
+        assert!(!client.is_unhealthy());
+        assert!(matches!(
+            client.poll().unwrap(),
+            Some(DerpEvent::Restarting)
+        ));
+        assert_eq!(
+            client.restart_advice(),
+            Some((Duration::from_millis(250), Duration::from_secs(1)))
+        );
+        assert!(client.is_closed());
+        assert!(client.poll().is_err());
+    }
+
+    #[test]
+    fn derp_reauthenticates_server_updates_and_rejects_oversized_wire_packets() {
+        let server = mock_derp::MockDerp::spawn();
+        for invalid_info in [true, false] {
+            let mut client = DerpClient::connect(
+                &server.node,
+                &key::generate_private_key().unwrap(),
+                std::slice::from_ref(&server.ca_der),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+            let mut wire = Vec::new();
+            let nonce = random_nonce().unwrap();
+            let mut info = nonce.to_vec();
+            info.extend(nacl_box::seal_precomputed(
+                &client.info_key,
+                &nonce,
+                br#"{"version":2,"TokenBucketBytesBurst":80,"TokenBucketBytesPerSecond":10}"#,
+            ));
+            write_frame(&mut wire, FRAME_SERVER_INFO, &info).unwrap();
+            write_frame(&mut wire, FRAME_PEER_GONE, &[1; KEY_LEN]).unwrap();
+            if invalid_info {
+                info[NONCE_LEN] ^= 1;
+                write_frame(&mut wire, FRAME_SERVER_INFO, &info).unwrap();
+            } else {
+                wire.push(FRAME_RECV_PACKET);
+                wire.extend_from_slice(&((MAX_PACKET_SIZE + KEY_LEN + 1) as u32).to_be_bytes());
+            }
+            client.rx_raw = wire;
+            client.consumed = 0;
+            assert!(matches!(
+                client.poll().unwrap(),
+                Some(DerpEvent::PeerGone { .. })
+            ));
+            assert_eq!(client.rate.as_ref().unwrap().burst, 80);
+            assert!(client.send_packet(&[3; 32], &[0; 44]).is_err());
+            assert!(!client.is_closed());
+            assert!(client.poll().is_err());
+            assert!(client.is_closed());
+        }
+    }
 
     #[test]
     fn derp_client_upgrades_authenticates_and_relays_packets() {

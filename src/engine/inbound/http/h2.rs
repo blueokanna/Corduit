@@ -1,8 +1,8 @@
 //! HTTP/2 proxy dispatch. A silent rejection keeps only a stream ID and a
 //! deadline. The connection continues processing SETTINGS, DATA and resets.
 use super::{
-    HttpConnection, HttpProxyHandler, PROXY_MAX_BODY, PROXY_MAX_HEAD, PROXY_PROLOGUE_TIMEOUT, Slot,
-    error_response, forward, proxy_auth_required,
+    HttpConnection, PROXY_MAX_BODY, PROXY_MAX_HEAD, PROXY_PROLOGUE_TIMEOUT, Slot, error_response,
+    forward, proxy_auth_required,
 };
 use courierust::courierust_body::Body;
 use courierust::courierust_bytes::{Bytes, BytesMut};
@@ -22,7 +22,7 @@ use courierust::courierust_server::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -96,10 +96,7 @@ pub(super) fn upgrade(client: &HttpConnection, req: &Request<Body>) -> TunnelRep
     {
         return TunnelReply::Refuse(proxy_auth_required());
     }
-    let socket = client.socket.clone();
-    let handler = client.proxy.clone();
-    let slot = client.slot.clone();
-    let peer = client.peer;
+    let client = client.clone();
     // The HTTP/1 server retains the original request until the tunnel exits.
     // Share the buffered bytes and consume the upgrade state exactly once.
     let Some(request) = super::buffered_request(req) else {
@@ -113,7 +110,7 @@ pub(super) fn upgrade(client: &HttpConnection, req: &Request<Body>) -> TunnelRep
         let Some(first) = first.lock().take() else {
             return;
         };
-        if let Err(e) = serve(&socket, &handler, peer, &slot, Some((io, first))) {
+        if let Err(e) = serve(&client, Some((io, first))) {
             tracing::debug!(%e, "h2c upgrade closed");
         }
     }));
@@ -571,8 +568,7 @@ trait Dispatch {
 }
 
 struct Plain<'a> {
-    handler: &'a HttpProxyHandler,
-    peer: SocketAddr,
+    client: &'a HttpConnection,
     replies: std::collections::VecDeque<Reply>,
 }
 
@@ -582,7 +578,10 @@ impl Dispatch for Plain<'_> {
         let req = incoming.request;
         let head = req.method == Method::HEAD;
         let available = PROXY_MAX_BODY - budget.used.load(Ordering::Relaxed) + budget.held;
-        let response = self.handler.handle_request(req, self.peer, available);
+        let response = self
+            .client
+            .proxy
+            .handle_request(req, self.client, available);
         self.replies
             .push_back(Reply::new(id, head, response, budget));
     }
@@ -592,24 +591,17 @@ impl Dispatch for Plain<'_> {
     }
 }
 
-pub(super) fn serve(
-    socket: &Arc<TcpStream>,
-    handler: &HttpProxyHandler,
-    peer: SocketAddr,
-    slot: &Slot,
-    upgrade: Option<(TunnelConn, Upgrade)>,
-) -> Result<()> {
-    let Some(_watch) = slot.watch_socket(socket) else {
+pub(super) fn serve(client: &HttpConnection, upgrade: Option<(TunnelConn, Upgrade)>) -> Result<()> {
+    let Some(_watch) = client.slot.watch_socket(&client.socket) else {
         return Ok(());
     };
     drive(
-        socket,
-        slot,
+        &client.socket,
+        &client.slot,
         upgrade,
         None,
         Plain {
-            handler,
-            peer,
+            client,
             replies: Default::default(),
         },
     )

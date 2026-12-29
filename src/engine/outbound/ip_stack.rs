@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 pub(super) mod dns;
 #[cfg(feature = "tailscale")]
 pub(super) mod inbound;
+mod tcp_recovery;
+use tcp_recovery::{SendSequences, TcpFlow};
 #[cfg(all(test, feature = "wireguard"))]
 mod wireguard_tests;
 
@@ -80,6 +82,11 @@ impl TxToken for Outgoing<'_> {
         let mut bytes = Vec::with_capacity(len.next_multiple_of(16) + WIREGUARD_HEADROOM);
         bytes.resize(len, 0);
         let result = f(&mut bytes);
+        // Timer-only polls need no packet slots. Keep the single allocation
+        // for an active burst, including packets emitted in response to RX.
+        if self.0.capacity() == 0 {
+            self.0.reserve_exact(MAX_BURST);
+        }
         self.0.push(bytes);
         result
     }
@@ -136,7 +143,8 @@ pub(super) struct Stack {
     ports: HashSet<u16>,
     next: u16,
     udp: HashMap<(usize, TargetAddr), Association>,
-    closing: Vec<(SocketHandle, u16, Instant)>,
+    sequences: SendSequences,
+    closing: Vec<(TcpFlow, Instant)>,
     #[cfg(test)]
     echo: Option<SocketHandle>,
 }
@@ -173,6 +181,7 @@ impl Stack {
             ports: HashSet::new(),
             next: random::u16() | 0xc000,
             udp: HashMap::new(),
+            sequences: SendSequences::default(),
             closing: vec![],
             #[cfg(test)]
             echo: None,
@@ -202,9 +211,10 @@ impl Stack {
             self.sockets.remove(association.handle);
             self.ports.remove(&association.port);
         }
-        for (handle, port, _) in self.closing.drain(..) {
-            self.sockets.remove(handle);
-            self.ports.remove(&port);
+        for (flow, _) in self.closing.drain(..) {
+            self.sequences.remove(flow);
+            self.sockets.remove(flow.handle);
+            self.ports.remove(&flow.local.port);
         }
     }
 
@@ -289,7 +299,7 @@ impl Stack {
         let mut dev = InterfacePort {
             mtu: self.mtu,
             input: input.into_iter(),
-            output: Vec::with_capacity(MAX_BURST),
+            output: Vec::new(),
         };
         #[allow(unused_mut)]
         let mut changed = self.interface.poll(stamp, &mut dev, &mut self.sockets)
@@ -340,11 +350,13 @@ impl Stack {
             }
             true
         });
-        self.closing.retain(|&(handle, port, deadline)| {
-            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+        self.sequences.update(&mut dev.output);
+        self.closing.retain(|&(flow, deadline)| {
+            let socket = self.sockets.get_mut::<tcp::Socket>(flow.handle);
             if socket.state() == tcp::State::Closed || now >= deadline {
-                self.sockets.remove(handle);
-                self.ports.remove(&port);
+                self.sequences.remove(flow);
+                self.sockets.remove(flow.handle);
+                self.ports.remove(&flow.local.port);
                 return false;
             }
             true
@@ -654,8 +666,9 @@ impl IpLink {
         }
         let flow = Flow {
             link: self.clone(),
-            port,
-            handle,
+            tcp: stack
+                .sequences
+                .register(handle, local.into(), remote.into()),
             io_deadline,
             reading: AtomicBool::new(true),
         };
@@ -670,8 +683,7 @@ impl IpLink {
 
 struct Flow {
     link: Arc<IpLink>,
-    handle: SocketHandle,
-    port: u16,
+    tcp: TcpFlow,
     io_deadline: Option<Instant>,
     reading: AtomicBool,
 }
@@ -679,17 +691,19 @@ impl Drop for Flow {
     fn drop(&mut self) {
         let mut stack = self.link.stack.lock();
         if !self.link.active() {
-            stack.sockets.remove(self.handle);
-            stack.ports.remove(&self.port);
+            stack.sequences.remove(self.tcp);
+            stack.sockets.remove(self.tcp.handle);
+            stack.ports.remove(&self.tcp.local.port);
             return;
         }
-        stack.sockets.get_mut::<tcp::Socket>(self.handle).close();
+        stack
+            .sockets
+            .get_mut::<tcp::Socket>(self.tcp.handle)
+            .close();
         // Leave queued bytes and FIN with the driver until acknowledged.
-        stack.closing.push((
-            self.handle,
-            self.port,
-            Instant::now() + Duration::from_secs(60),
-        ));
+        stack
+            .closing
+            .push((self.tcp, Instant::now() + Duration::from_secs(60)));
         self.link.notify();
     }
 }
@@ -709,7 +723,7 @@ impl Flow {
             }
             match stack
                 .sockets
-                .get_mut::<tcp::Socket>(self.handle)
+                .get_mut::<tcp::Socket>(self.tcp.handle)
                 .recv_slice(buf)
             {
                 Ok(0) => {
@@ -743,7 +757,7 @@ impl Flow {
         while self.link.active() {
             match stack
                 .sockets
-                .get_mut::<tcp::Socket>(self.handle)
+                .get_mut::<tcp::Socket>(self.tcp.handle)
                 .send_slice(buf)
             {
                 Ok(0) => {
@@ -774,7 +788,7 @@ impl StreamHandle for Flow {
 
     fn shutdown_shared(&self, how: Shutdown) -> io::Result<()> {
         let mut stack = self.link.stack.lock();
-        let socket = stack.sockets.get_mut::<tcp::Socket>(self.handle);
+        let socket = stack.sockets.get_mut::<tcp::Socket>(self.tcp.handle);
         if how != Shutdown::Write {
             self.reading.store(false, Ordering::Release);
         }

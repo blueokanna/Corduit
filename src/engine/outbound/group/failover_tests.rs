@@ -20,6 +20,106 @@ fn pair() -> (TcpStream, TcpStream) {
     (client, server)
 }
 
+#[test]
+fn declared_chain_retries_only_the_entry_and_preserves_the_http_exit() {
+    use crate::engine::{Corduit, config::Config};
+    fn bridge(stream: TcpStream, destination: SocketAddr) {
+        let remote = TcpStream::connect_timeout(&destination, Duration::from_secs(3)).unwrap();
+        remote
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        fn copy(mut src: &TcpStream, mut dst: &TcpStream) {
+            io::copy(&mut src, &mut dst).unwrap();
+            dst.shutdown(Shutdown::Write).unwrap();
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| copy(&stream, &remote));
+            copy(&remote, &stream);
+        });
+    }
+    let [bad, entry, exit, origin] =
+        std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let destination = origin.local_addr().unwrap();
+    let landing = exit.local_addr().unwrap();
+    let profile = Config::import_yaml(&format!(
+        r#"mixed-port: 17890
+proxies:
+  - {{name: first, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: spare, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: landing, type: http, server: 127.0.0.1, port: {}}}
+chains:
+  - {{name: chain, entry: first, alternate-entries: [spare], exit: landing}}
+rules: ['MATCH,chain']"#,
+        bad.local_addr().unwrap().port(),
+        entry.local_addr().unwrap().port(),
+        landing.port()
+    ))
+    .unwrap();
+    let engine = Corduit::new(profile.config).unwrap();
+    let group = engine
+        .proxy_manager()
+        .outbound_manager()
+        .get_proxy("chain")
+        .unwrap();
+    let (mut client, inbound) = pair();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut socket = accept(bad);
+            let mut hello = [0; 3];
+            socket.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            // Refusal to reach the next hop is transient. A rejected
+            // authentication method would end the dial on this entry.
+            socket.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 10];
+            socket.read_exact(&mut request).unwrap();
+            assert_eq!(request[..8], [5, 1, 0, 1, 127, 0, 0, 1]);
+            assert_eq!(request[8..], landing.port().to_be_bytes());
+            socket.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+        scope.spawn(|| {
+            let mut socket = accept(entry);
+            let mut hello = [0; 3];
+            socket.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            socket.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 10];
+            socket.read_exact(&mut request).unwrap();
+            assert_eq!(request[..8], [5, 1, 0, 1, 127, 0, 0, 1]);
+            assert_eq!(request[8..], landing.port().to_be_bytes());
+            socket.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).unwrap();
+            bridge(socket, landing);
+        });
+        scope.spawn(|| {
+            let mut socket = accept(exit);
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 2048);
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            assert!(head.starts_with(format!("CONNECT {destination} HTTP/1.1\r\n").as_bytes()));
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            bridge(socket, destination);
+        });
+        let relaying =
+            scope.spawn(|| group.relay_tcp(Box::new(inbound), TargetAddr::Ip(destination)));
+        client.write_all(b"one delivery").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut server = accept(origin);
+        let mut payload = Vec::new();
+        server.read_to_end(&mut payload).unwrap();
+        assert_eq!(payload, b"one delivery");
+        server.write_all(b"via landing").unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"via landing");
+        relaying.join().unwrap().unwrap();
+    });
+}
+
 fn accept(listener: TcpListener) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     let start = std::time::Instant::now();
@@ -177,6 +277,41 @@ fn refused(_: &CancellationToken) -> Result<BoxStream> {
 }
 
 #[test]
+fn declared_chain_passive_health_retries_without_background_requests() {
+    let pool = Arc::new(group(r#""type":"fallback","passive":true"#, r#""A","B""#));
+    let calls = Default::default();
+    register(&pool, &calls, "A", refused);
+    register(&pool, &calls, "B", |_| Ok(Box::new(pair().0)));
+    pool.ensure_prober();
+    assert!(pool.prober.lock().is_none());
+    let dial = || {
+        pool.dial_selected_tcp(&CancellationToken::new(), &target(), true)
+            .unwrap()
+    };
+    for _ in 0..3 {
+        drop(dial());
+    }
+    assert_eq!(*calls.lock(), ["A", "B", "A", "B", "B"]);
+    assert_eq!(pool.effective_member().as_deref(), Some("B"));
+    pool.health.write().get_mut("A").unwrap().retry_at = Some(Instant::now());
+    assert_eq!(pool.effective_member().as_deref(), Some("A"));
+    register(&pool, &calls, "A", |_| Ok(Box::new(pair().0)));
+    drop(dial());
+    assert_eq!(calls.lock().last(), Some(&"A"));
+    assert!(pool.health.read()["A"].retry_at.is_none());
+    register(&pool, &calls, "A", |_| {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
+    });
+    calls.lock().clear();
+    assert!(
+        pool.dial_selected_tcp(&CancellationToken::new(), &target(), true)
+            .is_err()
+    );
+    assert_eq!(*calls.lock(), ["A"]);
+    assert_eq!(pool.health.read()["A"].consecutive_failures, 0);
+}
+
+#[test]
 fn engine_tunnel_dial_follows_nested_group_selections_without_bypass() {
     let parent = group(r#""type":"selector""#, r#""A","auto""#);
     let child = group(r#""type":"url-test""#, r#""B","C""#);
@@ -207,6 +342,10 @@ fn engine_tunnel_dial_follows_nested_group_selections_without_bypass() {
 fn retries_distinct_members_in_policy_order_and_preserves_the_dial_error() {
     for (options, expected) in [
         (r#""type":"fallback""#, vec!["A", "B", "C", "D", "E"]),
+        (
+            r#""type":"fallback","passive":true"#,
+            vec!["A", "B", "C", "D", "E", "F"],
+        ),
         (r#""type":"url-test""#, vec!["F", "E", "D", "C", "B"]),
         (
             r#""type":"load-balance","strategy":"smart""#,

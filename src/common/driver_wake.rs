@@ -64,6 +64,66 @@ impl DriverWake {
         }
     }
 
+    /// Arm before inspecting a queue. A producer either observes the
+    /// arm or its earlier publication is visible to the following queue check.
+    #[cfg(feature = "tailscale")]
+    pub(crate) fn arm_queue(&self) {
+        #[cfg(any(unix, windows))]
+        if self.socket.is_some() {
+            self.armed.swap(true, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(feature = "tailscale")]
+    pub(crate) fn disarm(&self) {
+        #[cfg(any(unix, windows))]
+        self.armed.store(false, Ordering::Release);
+    }
+
+    /// Only an armed reader may sleep. Once TLS has made a socket read or a
+    /// producer has published work, further reads in this turn only drain
+    /// ready input. If loopback is unavailable the socket retains its timeout.
+    #[cfg(all(feature = "tailscale", any(unix, windows)))]
+    pub(crate) fn queued_tcp_readable(
+        &self,
+        socket: &std::net::TcpStream,
+        timeout: Duration,
+    ) -> io::Result<bool> {
+        let delay = if self.armed.load(Ordering::Acquire) {
+            timeout
+        } else {
+            Duration::ZERO
+        };
+        self.wait_socket(&socket2::SockRef::from(socket), delay)
+    }
+
+    /// Append both transports and stack producers to the driver's reusable
+    /// set of service sockets. Only consume notifications, never network data.
+    #[cfg(all(feature = "tailscale", any(unix, windows)))]
+    pub(crate) fn wait_datagrams(
+        set: &mut super::readiness::PollSet,
+        v4: &UdpSocket,
+        v6: Option<&UdpSocket>,
+        signals: [Option<&Self>; 2],
+        delay: Duration,
+    ) -> io::Result<[bool; 2]> {
+        let first = set.watch(v4, READ);
+        let second = v6.and_then(|s| set.watch(s, READ));
+        let sockets = signals.map(|s| s.and_then(|w| w.socket.as_ref()));
+        let indices = sockets.map(|s| s.and_then(|s| set.watch(s, READ)));
+        let result = set.poll(delay);
+        for signal in signals.into_iter().flatten() {
+            signal.disarm();
+        }
+        result?;
+        for (socket, index) in sockets.into_iter().zip(indices) {
+            if let Some(socket) = socket.filter(|_| set.ready(index).read) {
+                let _ = socket.recv(&mut [0]);
+            }
+        }
+        Ok([set.ready(first).read, set.ready(second).read])
+    }
+
     #[cfg(any(unix, windows))]
     fn wait_socket(&self, transport: &socket2::Socket, delay: Duration) -> io::Result<bool> {
         if let Some(signal) = &self.socket {
@@ -236,4 +296,55 @@ fn coalesces_writes_and_preserves_simultaneous_network_input() {
     assert!(!queued(wake).unwrap());
     assert_eq!(signal.arm(Duration::ZERO, fallback), Duration::ZERO);
     assert_eq!(DriverWake::default().arm(delay, fallback), fallback);
+}
+
+#[cfg(all(test, feature = "tailscale", any(unix, windows)))]
+#[test]
+fn derp_dual_stack_wait_keeps_both_inputs_and_coalesces_producers() {
+    let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let v6 = UdpSocket::bind("[::1]:0").unwrap();
+    let signals = [DriverWake::new(), DriverWake::new()];
+    let mut set = super::readiness::PollSet::default();
+    let delay = Duration::from_secs(2);
+    for signal in &signals {
+        signal.arm_queue();
+        for _ in 0..64 {
+            signal.notify();
+        }
+        assert!(wait([signal.socket.as_ref().unwrap()], [READ], delay).unwrap()[0].read);
+    }
+    for socket in [&v4, &v6] {
+        socket
+            .send_to(b"udp", socket.local_addr().unwrap())
+            .unwrap();
+        assert!(wait([socket], [READ], delay).unwrap()[0].read);
+    }
+    let both = signals.each_ref().map(Some);
+    assert_eq!(
+        DriverWake::wait_datagrams(&mut set, &v4, Some(&v6), both, delay).unwrap(),
+        [true, true]
+    );
+    for signal in &signals {
+        assert!(!queued(signal.socket.as_ref().unwrap()).unwrap());
+        assert!(!signal.armed.load(Ordering::Acquire));
+    }
+    for socket in [&v4, &v6] {
+        assert_eq!(socket.recv_from(&mut [0; 3]).unwrap().0, 3);
+    }
+    set.clear();
+    signals[1].arm_queue();
+    signals[1].notify();
+    assert_eq!(
+        DriverWake::wait_datagrams(&mut set, &v4, None, [None, both[1]], delay).unwrap(),
+        [false, false]
+    );
+    assert!(!queued(signals[1].socket.as_ref().unwrap()).unwrap());
+    set.clear();
+    v4.send_to(b"fallback", v4.local_addr().unwrap()).unwrap();
+    let fallback = DriverWake::default();
+    fallback.arm_queue();
+    assert_eq!(
+        DriverWake::wait_datagrams(&mut set, &v4, None, [Some(&fallback), None], delay).unwrap(),
+        [true, false]
+    );
 }

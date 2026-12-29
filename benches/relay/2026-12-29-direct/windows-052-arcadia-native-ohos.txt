@@ -1,0 +1,24 @@
+ArcadiaPlus 1.1.5+1, ARM64, Flutter 3.41.10-ohos-1.0.0, Dart 3.11.5.
+Rust 1.97.0, aarch64-unknown-linux-ohos, opt-level=1, LTO disabled, 16 codegen units.
+aff996244935ecb4fa07a1f8d2e4846c10362208b9a9388677f1ae2e5ab1f640  arcadia-ohos-native.log
+6fa8de2271ad5cef17fb4a602b43c3a57a54aaeeb92a354cb76e7af7f27022c7  librust_lib_arcadiaplus.a
+59ca6389f96d2d88d3c2684babca9bc2a910f65ec44b0e5f00cecc0d7735e8aa  librust_lib_arcadiaplus.so
+flutter build hap --release --no-pub --no-codesign
+c78dd35beab8781417e6052047de4b8497a2a82944952a1b0cf409eee119c927  entry-default-unsigned.hap
+bytes=159751241
+cd3ceeef6eabbc7b2f23c0d2d91c97c45fb82d24f36819c7b83b378532f02273  libs/arm64-v8a/libarcadia_core.so
+7ad401566e6b17b3569a6a986992b1d7387f9f3ccf618164124665a51b939547  libs/arm64-v8a/librust_lib_arcadiaplus.so
+Both native libraries contain /etc/security/certificates. Runtime access still requires device verification.
+3417f4ecf2faa71f2bc3ec9b666d8b979eff6f88e236222f088d210faa04fb4a  arcadia-052-nativehap-analyze.log
+No issues found! (ran in 89.8s)
+edc7fbfc4555cd8593b2a3cc0f89199c9a0e4a2955dfffe28ab97c901018dc1f  arcadia-052-nativehap-tests.log
+00:17 +151: All tests passed!
+dae7bc66b5e11a5bf44f889043f3d2a8e2bf81152bb7cf2e938eb6cf689bb142  arcadia-052-nativehap-assemble.log
+Built build\ohos\hap\entry-default-unsigned.hap (152.4MB).
+c98bfbe795da022612df6314e198d2ffce809b50c5d64c6a3fc6e001c1a92ec2  arcadia-052-nativehap-verify_ohos_hap.log
+com.blueokanna.arcadiaplus 1.1.5+1, ARM64, 339 Flutter assets. Document channel, speed commands, VPN archive and Rust bridge checks passed.
+b408b770348ecbe79af85a09a7bdc9c75a2eeb19e1f2f303474bbef8f4a0e373  arcadia-052-nativehap-check_profile_assets.log
+entry-default-unsigned.hap contains the reviewed QuickJS WASM guest and its license
+hdc list targets returned [Empty]. No physical VPN test or signing.
+warning: unexpected `cfg` condition value: `pmull`
+warning: `corduit` (lib) generated 1 warning

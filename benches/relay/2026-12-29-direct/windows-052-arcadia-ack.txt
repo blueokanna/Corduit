@@ -1,0 +1,18 @@
+ArcadiaPlus on Windows 11 x64, local Corduit 0.5.2, pinned Rust 1.97.0.
+3a4ec714edcb97cbe3a2895908d8855d042e6f694ff9865d031cdc856a634ebd  arcadia-ack-check-deps.log
+fastun 0.2.0: one checksummed crates.io package
+recurse-x 0.2.7: one checksummed crates.io package
+courierust 1.1.4: one checksummed crates.io package
+nextjson 0.1.6: one checksummed crates.io package
+nextjson-derive 0.1.6: one checksummed crates.io package
+tokio 1.55.1: one checksummed crates.io package
+Corduit tunnel backend, shared NextJson, RecurseX, Courierust, Android JNI and Tokio verified
+ba14985db05f287e133325cc05dd267fdb81073a255a62c68fc53874688add2d  arcadia-analyze-ack.log
+No issues found! (ran in 87.9s)
+41e9d803e044b0b8d26afcd97db562858a36fc700253d680628044f1b12ddc8f  arcadia-flutter-ack.log
+01:54 +761 ~14: All tests passed!
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  arcadia-ack-format.log
+exit=0
+dart format --output=none --set-exit-if-changed lib test
+Formatted 266 files (0 changed).

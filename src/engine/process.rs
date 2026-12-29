@@ -1,5 +1,6 @@
 //! Best-effort socket ownership. A missing value never implies a privileged UID.
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 mod owner;
@@ -20,6 +21,58 @@ pub(super) struct Identity {
     pub uid: Option<u32>,
     pub name: Option<String>,
     pub path: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Requirement {
+    Uid,
+    Process,
+}
+
+impl Requirement {
+    pub(super) fn resolve(
+        self,
+        flow: Option<crate::flow::tun_bridge::Flow>,
+        client: SocketAddr,
+        listener: impl FnOnce() -> Option<SocketAddr>,
+        udp: bool,
+    ) -> Identity {
+        let process = matches!(self, Self::Process);
+        if let Some(flow) = flow {
+            return lookup(flow.src, Some(flow.dst), udp, process);
+        }
+        let canonical = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
+        let Some(listener) = listener().map(canonical) else {
+            return Identity::default();
+        };
+        let client = canonical(client);
+        if !client.ip().is_loopback()
+            || !listener.ip().is_loopback()
+            || client.is_ipv4() != listener.is_ipv4()
+        {
+            return Identity::default();
+        }
+        lookup(client, Some(listener), udp, process)
+    }
+}
+
+/// Cache only for one accepted TCP socket or pinned UDP sender. UID-only rules must
+/// not expose a cached image path from an earlier version of the profile.
+/// Most profiles need neither, so keep the empty slots small.
+#[derive(Clone, Default)]
+pub(super) struct ConnectionOwner {
+    uid: OnceLock<Box<Identity>>,
+    process: OnceLock<Box<Identity>>,
+}
+
+impl ConnectionOwner {
+    pub(super) fn get(&self, need: Requirement, lookup: impl FnOnce() -> Identity) -> &Identity {
+        match need {
+            Requirement::Uid => &self.uid,
+            Requirement::Process => &self.process,
+        }
+        .get_or_init(|| Box::new(lookup()))
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows")))]

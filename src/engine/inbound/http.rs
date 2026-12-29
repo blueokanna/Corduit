@@ -99,38 +99,39 @@ pub(crate) fn serve_proxy_connection(
             .handshake(&stream, PROXY_PROLOGUE_TIMEOUT)
             .map_err(|e| e.to_string())?,
     )?;
-    match prologue {
-        Prologue::Connect(head_len) => {
-            let _ = stream.set_read_timeout(Some(PROXY_READ_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(PROXY_READ_TIMEOUT));
-            serve_connect(stream, slot, handler, head_len, peer)
-        }
-        Prologue::H2 => {
-            h2::serve(&Arc::new(stream), handler, peer, &slot, None).map_err(|e| e.to_string())
-        }
-        Prologue::Http => {
-            let handle = HttpConnection {
-                socket: Arc::new(stream.try_clone().map_err(|e| e.to_string())?),
-                proxy: handler.clone(),
-                slot: Arc::new(slot),
-                peer,
-            };
-            serve_connection(stream, &handle, config).map_err(|e| e.to_string())
-        }
+    if let Prologue::Connect(head_len) = prologue {
+        let _ = stream.set_read_timeout(Some(PROXY_READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(PROXY_READ_TIMEOUT));
+        return serve_connect(stream, slot, handler, head_len, peer);
+    }
+    let connection = |stream| HttpConnection {
+        socket: Arc::new(stream),
+        proxy: handler.clone(),
+        slot: Arc::new(slot),
+        peer,
+        owner: Default::default(),
+    };
+    if matches!(prologue, Prologue::H2) {
+        h2::serve(&connection(stream), None).map_err(|e| e.to_string())
+    } else {
+        let handle = connection(stream.try_clone().map_err(|e| e.to_string())?);
+        serve_connection(stream, &handle, config).map_err(|e| e.to_string())
     }
 }
 
+#[derive(Clone)]
 struct HttpConnection {
     socket: Arc<TcpStream>,
     proxy: Arc<HttpProxyHandler>,
     slot: Arc<Slot>,
     peer: SocketAddr,
+    owner: crate::engine::process::ConnectionOwner,
 }
 
 impl courierust::courierust_server::Handler for HttpConnection {
     fn handle(&self, req: Request<Body>) -> Response<Body> {
         self.proxy
-            .handle_request(req, self.peer, PROXY_MAX_BODY)
+            .handle_request(req, self, PROXY_MAX_BODY)
             .unwrap_or_else(|| {
                 forward::silent_drop(&self.socket, &self.slot);
                 // The HTTP/1 transport has already been shut down.
@@ -155,7 +156,7 @@ impl courierust::courierust_server::Handler for HttpConnection {
         {
             return TunnelReply::Refuse(response);
         }
-        // courierust 1.1.3 replaces an empty HTTP/1 response's Content-Length
+        // Courierust's HTTP/1 writer replaces an empty response's Content-Length
         // with zero. Send the origin's HEAD metadata through its head-only
         // writer and close this connection. Never allocate the advertised size.
         response.headers.insert(
@@ -313,6 +314,7 @@ pub(super) fn relay_connect(
     } else {
         Default::default()
     };
+    let owner = router.tcp_identity(None, peer, &stream);
     let request = RouteRequest {
         domain: destination.is_none().then_some(host.as_str()),
         dst_ip: destination,
@@ -321,7 +323,8 @@ pub(super) fn relay_connect(
         src_port: Some(peer.port()),
         inbound,
         ..RouteRequest::default()
-    };
+    }
+    .with_owner(&owner);
     #[cfg(feature = "tls-mitm")]
     if let Some((scope, name)) = policy
         && observation.http_head.is_some()
@@ -628,17 +631,29 @@ impl HttpProxyHandler {
         host: &'a str,
         destination: Option<IpAddr>,
         port: u16,
-        peer: Option<SocketAddr>,
+        client: &'a HttpConnection,
         user: Option<&'a str>,
     ) -> RouteRequest<'a> {
-        RouteRequest {
+        // Authentication precedes the OS lookup. HTTP keep-alive and HTTP/2
+        // share the socket identity, while routing each request separately.
+        let request = RouteRequest {
             domain: destination.is_none().then_some(host),
             dst_ip: destination,
             dst_port: Some(port),
-            src_ip: peer.map(|peer| peer.ip().to_canonical()),
-            src_port: peer.map(|peer| peer.port()),
+            src_ip: Some(client.peer.ip().to_canonical()),
+            src_port: Some(client.peer.port()),
             inbound: self.inbound(user),
             ..RouteRequest::default()
+        };
+        match self.router.cached_identity(
+            None,
+            request.network,
+            client.peer,
+            || client.socket.local_addr().ok(),
+            &client.owner,
+        ) {
+            Some(owner) => request.with_owner(owner),
+            None => request,
         }
     }
 
@@ -646,7 +661,7 @@ impl HttpProxyHandler {
     fn forward(
         &self,
         req: Request<Body>,
-        peer: Option<SocketAddr>,
+        client: &HttpConnection,
         user: Option<&str>,
         response_budget: usize,
     ) -> Result<Option<Response<Body>>> {
@@ -684,7 +699,7 @@ impl HttpProxyHandler {
         let path = path.as_ref();
         let url = forward::routing_url(false, &host, port, path);
         let decision = self.router.route_http(
-            &self.route_request(&host, destination, port, peer, user),
+            &self.route_request(&host, destination, port, client, user),
             None,
             forward::http_context(req.method.as_str(), url.as_deref(), &req.headers),
         );
@@ -778,7 +793,7 @@ impl HttpProxyHandler {
     fn handle_request(
         &self,
         req: Request<Body>,
-        peer: SocketAddr,
+        client: &HttpConnection,
         response_budget: usize,
     ) -> Option<Response<Body>> {
         let Ok(user) = self.access.auth.authenticate_http(&req.headers) else {
@@ -786,7 +801,7 @@ impl HttpProxyHandler {
             return Some(proxy_auth_required());
         };
 
-        match self.forward(req, Some(peer), user.as_deref(), response_budget) {
+        match self.forward(req, client, user.as_deref(), response_budget) {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::error!("HTTP proxy error: {}", e);

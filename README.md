@@ -8,7 +8,7 @@
 
 Corduit is a synchronous Rust network engine for applications that manage proxy listeners, DNS policy and packet tunnels in their own process. A host can validate a subscription offline, select an outbound for each connection, reload a profile and inspect traffic through the same engine instance. Protocol codecs can also be built with `no_std + alloc`.
 
-This README describes the **0.5.0 source tree**. The registry badge and docs.rs refer to the published crate. Check the host application's lockfile before relying on a new API.
+This README describes the **0.5.2 source tree**. The registry badge and docs.rs refer to the published crate. Check the host application's lockfile before relying on a new API.
 
 ## Lawful use
 
@@ -78,6 +78,15 @@ A `relay` group chains two to eight distinct static TCP hops. Only the first hop
 A SOCKS5 or plugin-free Shadowsocks exit with `udp-over-tcp: true` can carry UDP through the entire chain. Select v1 when the exit requires it. Each chain keeps its own associations and the earlier hops need only TCP. [Relay UDP configuration](wiki/Transports.md#failover-and-ordered-chains)
 
 For UDP, automatic groups check destination and reply address support before selecting a member. A Snell listener needs a numeric reply source even for a domain target. UoT v2 uses per-packet addresses in this case. See [UDP routing](wiki/Transports.md#choosing-a-udp-path) for peer requirements.
+
+### Routing, private networks and path diagnostics
+
+- Import JSON, YAML, TOML, CSV, NDJSON, JSON5 and HJSON rule documents with `ProfileEdits::from_file`. Bind a site or an application preset such as `airlane` to an existing outbound. Use `policy-tree` to share branches and `explain_route` to inspect a decision before applying traffic.
+- Define an entry, optional intermediate hops and a fixed exit with `chains`. Alternative entries preserve the rest of the path. A failed authentication stops the attempt.
+- Use a local `tailscale` outbound with `mesh` to connect trusted WireGuard devices without registration. Exchange public keys and bootstrap endpoints out of band. Direct UDP is the default. Cloudflare STUN, DERP regions and forced TURN are opt-in. A reachable path is still necessary.
+- A Windows host can explicitly select a running loopback HTTP or mixed listener through `enable_system_proxy`. The Rust API and authenticated RPC expose `measure_speed` for direct and named proxy measurements. Each run sends traffic to Cloudflare. The host application displays the reported exit and test site.
+
+[Configuration and security boundaries](wiki/Paths-and-Mesh.md) · [Test coverage and limitations](wiki/Paths-and-Mesh.zh-CN.md) · [Measurements](wiki/Performance.md)
 
 ### Desktop capture and DNS
 
@@ -174,6 +183,6 @@ On Ubuntu 24.04, CI uses OpenSSH and OpenVPN 2.6 to verify TCP forwarding and du
 
 Keep listeners on loopback unless remote access is intentional. Protect controller tokens, CA keys, subscription URLs and provider caches. [TLS inspection](wiki/Profile-Workflows.md#authorized-tls-inspection) requires authorized clients, a dedicated signing CA and independent origin verification. CONNECT and explicitly linked TUN flows can use HTTP/1.1 or buffered HTTP/2. HTTP/3, protocol upgrades and bidirectional streaming RPCs are outside the inspection path.
 
-In five Windows loopback rounds, Corduit used less memory than Concord, mihomo and sing-box with both SOCKS5 DIRECT and 400 idle Shadowsocks tunnels. DIRECT eight-stream download throughput and RTT P99 trailed all three peers by median. The performance record includes executable hashes, processor affinity and commands to reproduce the measurements. [Verification and raw measurements](wiki/Verification.md#socks5-loopback-measurements)
+The [December 27 Windows loopback trials](wiki/Verification.md#socks5-loopback-measurements) measured lower median private commit than Concord, mihomo and sing-box with both 128 idle SOCKS5 DIRECT tunnels and 400 idle Shadowsocks tunnels. That build trailed all three in median DIRECT eight-stream throughput and RTT P99. The [December 29 measurements](wiki/Performance.md) report independent and reused TCP connections separately, with executable hashes, CPU affinity, DNS load and real TUN results.
 
 Report reproducible defects through [GitHub Issues](https://github.com/blueokanna/Corduit/issues). Include the revision, enabled features, target, address family and a redacted profile. Remove tokens, passwords, subscription URLs and private keys. See [LICENSE](LICENSE) for distribution terms.

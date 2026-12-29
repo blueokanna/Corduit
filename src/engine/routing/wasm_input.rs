@@ -2,14 +2,38 @@
 use super::{MatchContext, Network};
 use std::net::IpAddr;
 
+#[derive(nextjson::NsonSerialize)]
+struct Metadata<'a> {
+    version: u8,
+    network: &'static str,
+    mode: &'static str,
+    domain: Option<&'a str>,
+    dst_ip: Option<String>,
+    src_ip: Option<String>,
+    dst_port: Option<u16>,
+    src_port: Option<u16>,
+    inbound_name: Option<&'a str>,
+    inbound_type: Option<&'a str>,
+    inbound_user: Option<&'a str>,
+    inbound_port: Option<u16>,
+    process_name: Option<&'a str>,
+    process_path: Option<&'a str>,
+    rematch_name: Option<&'a str>,
+    uid: Option<u32>,
+    dscp: Option<u8>,
+    method: Option<&'a str>,
+    url: Option<&'a str>,
+    user_agent: Option<&'a str>,
+}
+
 /// No packet bodies, authentication headers or implicit DNS lookups.
 pub(super) fn json(ctx: &MatchContext<'_>) -> Option<String> {
     const LIMIT: usize = 64 * 1024;
     let method = ctx.http.map(|h| h.method);
     let url = ctx.http.and_then(|h| h.url);
     let user_agent = ctx.http.and_then(|h| h.user_agent);
-    // Embedders can supply strings larger than a parsed HTTP head. Bound the
-    // input before cloning and again after JSON escaping. Never truncate a field.
+    // Embedders can supply strings larger than a parsed HTTP head. Check the
+    // combined size before encoding and the wire size after JSON escaping.
     [
         ctx.domain,
         ctx.process_name,
@@ -25,28 +49,32 @@ pub(super) fn json(ctx: &MatchContext<'_>) -> Option<String> {
     .into_iter()
     .flatten()
     .try_fold(LIMIT, |left, value| left.checked_sub(value.len()))?;
-    let doc = nextjson::json!({
-        "version": 1,
-        "network": if ctx.network == Network::Tcp { "tcp" } else { "udp" },
-        "mode": ctx.mode.as_str(),
-        "domain": ctx.domain,
-        "dst_ip": ctx.dst_ip.map(|ip| ip.to_string()),
-        "src_ip": ctx.src_ip.map(|ip| ip.to_string()),
-        "dst_port": ctx.dst_port,
-        "src_port": ctx.src_port,
-        "inbound_name": ctx.inbound.name,
-        "inbound_type": ctx.inbound.inbound_type,
-        "inbound_user": ctx.inbound.user,
-        "inbound_port": ctx.inbound.port,
-        "process_name": ctx.process_name,
-        "process_path": ctx.process_path,
-        "rematch_name": ctx.rematch_name,
-        "uid": ctx.uid,
-        "dscp": ctx.dscp,
-        "method": method,
-        "url": url,
-        "user_agent": user_agent,
-    });
+    let doc = Metadata {
+        version: 1,
+        network: if ctx.network == Network::Tcp {
+            "tcp"
+        } else {
+            "udp"
+        },
+        mode: ctx.mode.as_str(),
+        domain: ctx.domain,
+        dst_ip: ctx.dst_ip.map(|ip| ip.to_string()),
+        src_ip: ctx.src_ip.map(|ip| ip.to_string()),
+        dst_port: ctx.dst_port,
+        src_port: ctx.src_port,
+        inbound_name: ctx.inbound.name,
+        inbound_type: ctx.inbound.inbound_type,
+        inbound_user: ctx.inbound.user,
+        inbound_port: ctx.inbound.port,
+        process_name: ctx.process_name,
+        process_path: ctx.process_path,
+        rematch_name: ctx.rematch_name,
+        uid: ctx.uid,
+        dscp: ctx.dscp,
+        method,
+        url,
+        user_agent,
+    };
     nextjson::to_string(&doc)
         .ok()
         .filter(|text| text.len() <= LIMIT)

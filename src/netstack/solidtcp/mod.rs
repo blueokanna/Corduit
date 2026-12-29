@@ -1,21 +1,16 @@
-//! Corduit SolidTCP - High-performance user-space TCP/IP stack
+//! SolidTCP packet processing for transparent proxies.
 //!
-//! This module provides a complete user-space TCP/IP stack implementation
-//! based on smoltcp, designed for transparent proxy (tun2socks) functionality.
+//! With `solidtcp-core`, a `no_std + alloc` host can parse and build IPv4 and
+//! IPv6 packets with [`packet`], track translations with [`nat`], reassemble
+//! TCP segments with [`receive`] and retain unacknowledged bytes with [`send`].
+//! The packet codecs use smoltcp wire types.
 //!
-//! # Features
+//! # TUN forwarding with `std`
 //!
-//! - Full TCP state machine with proper connection handling
-//! - UDP session management with NAT support
-//! - DNS interception with Fake-IP support
-//! - A bounded proxy-connection budget with backpressure
-//! - Traffic statistics and monitoring
-//!
-//! The stack is fully synchronous: packet processing runs inline on the
-//! caller thread and long-lived relays run on dedicated OS threads. There is
-//! no async runtime dependency.
-//!
-//! # Architecture
+//! The host feeds IP packets to `TunPacketProcessor` and drains the device
+//! output queue. The stack handles packet parsing and local DNS answers on
+//! the calling thread. Workers handle upstream DNS, connection setup and
+//! forwarding through the local SOCKS5 proxy.
 //!
 //! ```text
 //! +-------------------------------------------------------------+

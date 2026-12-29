@@ -11,16 +11,16 @@ pub(super) struct Rematch {
 struct Search<'a, 'b> {
     fuel: u64,
     missed: HashSet<(&'a str, bool)>,
-    accepts: &'b mut dyn FnMut(&str) -> bool,
+    observer: super::Observer<'b>,
     skipped: bool,
 }
 
 impl<'b> Search<'_, 'b> {
-    fn new(accepts: &'b mut dyn FnMut(&str) -> bool) -> Self {
+    fn new(observer: super::Observer<'b>) -> Self {
         Self {
             fuel: super::wasm::ROUTE_FUEL,
             missed: HashSet::new(),
-            accepts,
+            observer,
             skipped: false,
         }
     }
@@ -34,18 +34,20 @@ impl Router {
         &self,
         root: &'a RuleTable,
         context: &mut MatchContext<'a>,
-        accepts: &mut dyn FnMut(&str) -> bool,
+        observer: super::Observer<'_>,
         local: bool,
     ) -> Option<RouteDecision> {
         use std::sync::atomic::Ordering;
-        let mut search = Search::new(accepts);
+        let mut search = Search::new(observer);
         let mut table = root;
+        let mut table_name = None;
         let mut origin = None;
         let mut visited = Vec::new();
         'restart: loop {
             let mut next = table.cursor(context);
             while let Some(index) = next(context) {
-                let Some(matched) = self.select_rule(&table[index], root, context, &mut search)
+                let Some(matched) =
+                    self.select_rule(&table[index], root, context, &mut search, table_name, index)
                 else {
                     return Some(RouteDecision::new(
                         "REJECT".into(),
@@ -61,6 +63,7 @@ impl Router {
                     }
                     if let Some(name) = action.table.as_deref() {
                         table = root.named.get(name).unwrap_or(root);
+                        table_name = Some(name);
                     }
                     let state = (
                         std::ptr::from_ref(table),
@@ -81,9 +84,16 @@ impl Router {
                 }
                 if local {
                     let defaults = self.defaults.read();
-                    if !defaults.direct_or_reject.contains(&rule.outbound) {
+                    if !defaults.permits_local(&rule.outbound, context) {
                         return Some(RouteDecision::new(defaults.direct.clone(), None, None));
                     }
+                }
+                if search.observer.trace.is_some() {
+                    return Some(RouteDecision::new(
+                        rule.outbound.clone(),
+                        origin,
+                        Some(rule.rule_type),
+                    ));
                 }
                 root[first].hits.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(first, kind = ?rule.rule_type, outbound = %rule.outbound, "Rule matched");
@@ -122,30 +132,41 @@ impl Router {
         root: &'a RuleTable,
         context: &mut MatchContext<'_>,
         search: &mut Search<'a, '_>,
+        table_name: Option<&str>,
+        index: usize,
     ) -> Option<Option<&'a CompiledRule>> {
         if !self.matches_rule_with(rule, context, &mut search.fuel)? {
+            search.observer.visit(table_name, index, rule, "miss");
             return Some(None);
         }
         if rule.rule_type != RuleType::SubRule {
-            if root.rematches.contains_key(&rule.outbound) || (search.accepts)(&rule.outbound) {
+            if root.rematches.contains_key(&rule.outbound)
+                || (search.observer.accepts)(&rule.outbound)
+            {
+                search.observer.visit(table_name, index, rule, "match");
                 return Some(Some(rule));
             }
+            search.observer.visit(table_name, index, rule, "ineligible");
             search.skipped = true;
             return Some(None);
         }
         let name = rule.outbound.as_str();
+        search.observer.visit(table_name, index, rule, "enter");
         // A miss before a DNS lookup does not imply a miss afterwards.
         let key = (name, context.resolved.is_some());
         if !search.missed.contains(&key) {
             let table = root.named.get(name)?;
             let mut next = table.cursor(context);
             while let Some(index) = next(context) {
-                if let Some(hit) = self.select_rule(&table[index], root, context, search)? {
+                if let Some(hit) =
+                    self.select_rule(&table[index], root, context, search, Some(name), index)?
+                {
                     return Some(Some(hit));
                 }
             }
             search.missed.insert(key);
         }
+        search.observer.visit(table_name, index, rule, "resume");
         Some(None)
     }
 }

@@ -1,7 +1,7 @@
 //! System root-certificate loading for courierust's TLS stack.
 //!
-//! courierust deliberately ships no bundled roots and cannot reach into the
-//! OS trust store itself, so Corduit loads them per platform:
+//! Corduit builds one trust store for its TLS clients and selects the system
+//! certificate sources per platform:
 //!
 //! * **Windows** — enumerate the `ROOT` system store (via the `windows`
 //!   crate) and take each certificate's DER encoding.
@@ -9,18 +9,16 @@
 //!   (`/etc/ssl/certs/ca-certificates.crt` on Debian/Ubuntu,
 //!   `/etc/pki/tls/certs/ca-bundle.crt` on RHEL/Fedora) and parse the PEM
 //!   blocks.
-//! * **Android** — read `/system/etc/security/cacerts/` (a directory of
-//!   PEM files with hashed names).
+//! * **Android** — use Conscrypt's APEX store or the legacy system directory.
+//! * **HarmonyOS** — read the OpenHarmony netstack system CA directory.
 //!
-//! Everything is cached in a process-wide [`OnceLock`] — the store is small
-//! (tens of KB) and loading it once per process is the right trade-off. A
-//! host with no readable store falls back to an empty store, which makes
-//! certificate validation fail closed (never silently accept).
+//! The process-wide [`OnceLock`] caches the selected store. Certificate
+//! verification fails closed when no system roots are readable.
 
 use courierust::courierust_tls::RootStore;
 use std::sync::OnceLock;
 
-/// Courierust 1.1.3 fixes certificate and ticket validation time at construction.
+/// Courierust reads certificate validation time from `ClientConfig::now`.
 /// Reuse a snapshot only within that clock second, including after clock rollback.
 pub(crate) struct TlsCache<T>(parking_lot::Mutex<Option<(i64, T)>>);
 
@@ -62,17 +60,9 @@ pub fn system_root_store() -> &'static RootStore {
     STORE.get_or_init(load)
 }
 
-fn load() -> RootStore {
-    let mut store = RootStore::new();
-    for der in collect_root_der() {
-        store.add_der(der);
-    }
-    store
-}
-
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn collect_root_der() -> Vec<Vec<u8>> {
+fn load() -> RootStore {
     use windows::Win32::Security::Cryptography::{
         CERT_CONTEXT, CertCloseStore, CertEnumCertificatesInStore, CertFreeCertificateContext,
         CertOpenSystemStoreW, HCERTSTORE,
@@ -99,13 +89,13 @@ fn collect_root_der() -> Vec<Vec<u8>> {
     // SAFETY: w! provides a static, terminated UTF-16 name.
     let store = unsafe { CertOpenSystemStoreW(None, PCWSTR(windows::core::w!("ROOT").as_ptr())) };
     let Ok(store) = store else {
-        return Vec::new();
+        return RootStore::new();
     };
     let mut enumeration = Enumeration {
         store,
         current: std::ptr::null(),
     };
-    let mut certs = Vec::new();
+    let mut certs = RootStore::new();
     loop {
         let previous = std::mem::replace(&mut enumeration.current, std::ptr::null());
         // SAFETY: CertEnumCertificatesInStore consumes the previous reference
@@ -122,120 +112,81 @@ fn collect_root_der() -> Vec<Vec<u8>> {
         }
         // SAFETY: The context keeps its encoded bytes alive until the next call.
         let der = unsafe { std::slice::from_raw_parts(ctx.pbCertEncoded, len) };
-        certs.push(der.to_vec());
+        certs.add_der(der.to_vec());
     }
     certs
 }
 
-#[cfg(not(windows))]
-fn collect_root_der() -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-
-    // Linux / generic UNIX: a PEM bundle or a directory of PEM files.
+#[cfg(not(any(windows, target_os = "android", target_env = "ohos")))]
+fn load() -> RootStore {
+    let mut store = RootStore::new();
     for path in [
-        "/etc/ssl/certs/ca-certificates.crt", // Debian / Ubuntu / Android host
+        "/etc/ssl/certs/ca-certificates.crt", // Debian / Ubuntu
         "/etc/pki/tls/certs/ca-bundle.crt",   // RHEL / Fedora
         "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
     ] {
-        if let Ok(pem) = std::fs::read_to_string(path)
-            && let Ok(der) = parse_pem_bundle(&pem)
-        {
-            out.extend(der);
-            if !out.is_empty() {
-                return out;
-            }
+        if store.add_pem_file(path).is_ok() && !store.is_empty() {
+            break;
         }
     }
+    store
+}
 
-    // Android 14+ updates its system roots through Conscrypt APEX.
-    // Prefer that complete store over the legacy system partition; merging
-    // them could reintroduce a root removed by a security update.
-    for directory in [
+#[cfg(target_env = "ohos")]
+fn load() -> RootStore {
+    // OpenHarmony communication_netstack, tls_utils.h, SYSTEM_REPLACE_CA_PATH.
+    // User-installed CAs require a separate platform trust policy.
+    mobile_roots(&["/etc/security/certificates"])
+}
+
+#[cfg(target_os = "android")]
+fn load() -> RootStore {
+    mobile_roots(&[
         "/apex/com.android.conscrypt/cacerts",
         "/system/etc/security/cacerts",
-    ] {
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            continue;
+    ])
+}
+
+#[cfg(any(target_env = "ohos", target_os = "android", test))]
+fn mobile_roots(directories: &[impl AsRef<std::path::Path>]) -> RootStore {
+    // Select one store. Combining the APEX and legacy directories could
+    // restore a CA removed by an Android security update.
+    let mut store = RootStore::new();
+    for directory in directories {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => break,
         };
-        let mut files: Vec<_> = entries.filter_map(Result::ok).collect();
-        files.sort_by_key(|e| e.file_name());
-        for entry in files {
-            let Ok(path) = entry.path().into_os_string().into_string() else {
-                continue;
-            };
-            if let Ok(pem) = std::fs::read_to_string(&path)
-                && let Ok(der) = parse_pem_bundle(&pem)
-            {
-                out.extend(der);
+        let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort_unstable();
+        for path in paths {
+            // System CA files often use a hash and numeric suffix. A bad
+            // PEM file must not discard valid anchors from other files.
+            if path.is_file() {
+                let _ = store.add_pem_file(path);
             }
         }
-        if !out.is_empty() {
-            return out;
-        }
+        break;
     }
-
-    out
-}
-
-/// Extract every `-----BEGIN CERTIFICATE-----` DER block from a PEM bundle.
-#[cfg(not(windows))]
-pub(crate) fn parse_pem_bundle(pem: &str) -> std::io::Result<Vec<Vec<u8>>> {
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
-
-    let mut out = Vec::new();
-    let mut rest = pem;
-    while let Some(start) = rest.find(BEGIN) {
-        let after = &rest[start + BEGIN.len()..];
-        let Some(end) = after.find(END) else {
-            break;
-        };
-        let b64 = &after[..end];
-        let der = base64_decode(b64)?;
-        out.push(der);
-        rest = &after[end + END.len()..];
-    }
-    Ok(out)
-}
-
-/// Decode standard base64 without pulling in a dependency (roots.rs stays
-/// self-contained; the base64 alphabet is fixed and length-bounded by the
-/// PEM input).
-#[cfg(not(windows))]
-pub(crate) fn base64_decode(input: &str) -> std::io::Result<Vec<u8>> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    let mut out = Vec::with_capacity(input.len() / 4 * 3);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for ch in input.bytes() {
-        if ch == b'\r' || ch == b'\n' || ch == b' ' {
-            continue;
-        }
-        let val = if ch == b'=' {
-            break;
-        } else {
-            TABLE.iter().position(|&c| c == ch).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("invalid base64 byte 0x{ch:02x}"),
-                )
-            })? as u32
-        };
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    Ok(out)
+    store
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(windows))]
-    use super::*;
+    use super::mobile_roots;
+
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    #[test]
+    #[ignore = "requires a device with a populated system trust store"]
+    fn installed_mobile_root_store_has_parsed_anchors() {
+        let store = super::system_root_store();
+        assert!(!store.is_empty(), "no system trust anchors were loaded");
+        assert!(store.roots().iter().all(|root| !root.der.is_empty()));
+        assert!(std::ptr::eq(store, super::system_root_store()));
+    }
 
     #[test]
     fn tls_snapshots_follow_verification_time_in_both_directions() {
@@ -261,34 +212,38 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(windows))]
-    fn parses_pem_bundle() {
-        // A real (public) root: the ISRG Root X1 certificate, base64 body
-        // truncated to the header + a couple of lines to keep the test
-        // self-contained; parse must at least not panic and produce zero
-        // or one certificate without error.
-        let pem = "\
------BEGIN CERTIFICATE-----
-MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
-TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
------END CERTIFICATE-----
-";
-        let der = parse_pem_bundle(pem).unwrap();
-        assert_eq!(der.len(), 1);
-        assert!(der[0].len() > 50);
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn rejects_garbage_base64() {
-        assert!(base64_decode("!!!not-base64!!!").is_err());
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn decodes_empty_and_padding() {
-        assert_eq!(base64_decode("").unwrap(), Vec::<u8>::new());
-        // "aGVsbG8=" == b"hello"
-        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+    fn mobile_roots_load_hashed_pem_files_without_merging_stores() {
+        use courierust::courierust_tls::x509::validate_chain;
+        use std::fs;
+        // Only test trust-chain construction here. The fixture is a client certificate.
+        let chain = [include_bytes!("../protocol/tls13/testdata/client_auth_cert.der").to_vec()];
+        let now = 1_893_456_000; // 2030-01-01 UTC, within the fixture's validity period.
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("certificates");
+        let legacy = dir.path().join("cacerts");
+        let stores = [&current, &legacy];
+        assert!(validate_chain(&mobile_roots(&stores), &chain, now).is_err());
+        let cert = include_bytes!("../protocol/tls13/testdata/client_auth_ca.der");
+        let pem = crate::protocol::cert::pem_encode("CERTIFICATE", cert);
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("3c9a4d3b.0"), &pem).unwrap();
+        assert_eq!(mobile_roots(&stores).roots()[0].der, cert);
+        fs::create_dir(&current).unwrap();
+        fs::write(
+            current.join("bad.0"),
+            format!("{pem}\n-----BEGIN CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        fs::write(
+            current.join("bad.1"),
+            "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(mobile_roots(&stores).is_empty());
+        fs::write(current.join("3c9a4d3b.1"), &pem).unwrap();
+        let roots = mobile_roots(&stores);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots.roots()[0].der, cert);
+        validate_chain(&roots, &chain, now).unwrap();
     }
 }

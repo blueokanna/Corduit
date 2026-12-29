@@ -1,0 +1,94 @@
+Workload: relay --tun-dns, 65536 checked queries per trial
+baseline sha256=BA0D3B14141EE8B1CF63C3CD23D98B1F7246786C5F6C4537EF053FE48A8E94B0
+heap sha256=D4B69D3FC3114862694B2F5580054F026B8217B2D1FEF3A5675D57F27BE2DE20
+fast sha256=AFF91959EB4DCD20B8CB7161705C4CA487F83216D3FCA800B55F801F92E4BE69
+round=1 build=baseline start_background_processes=cargo,cargo,rustc
+dns_pid=31408
+dns_idle_checkpoint
+warm_private=1863680 loaded_private=6004736 idle_private=5808128 cleared_private=5705728 names=16384 queries=65536 batch=32 warm_rss=9011200 loaded_rss=13434880 idle_rss=13381632 cleared_rss=13377536 elapsed_ms=69 cpu_ms=313 queries_per_s=942477
+round=1 build=baseline end_background_processes=cargo,cargo,rustc,rustc
+round=1 build=heap start_background_processes=cargo,cargo,rustc,rustc
+dns_pid=34500
+dns_idle_checkpoint
+warm_private=1839104 loaded_private=6373376 idle_private=6373376 cleared_private=5513216 names=16384 queries=65536 batch=32 warm_rss=9023488 loaded_rss=13623296 idle_rss=13623296 cleared_rss=12451840 elapsed_ms=56 cpu_ms=62 queries_per_s=1160239
+round=1 build=heap end_background_processes=cargo,cargo,cargo,rustc
+round=1 build=fast start_background_processes=cargo,cargo,cargo,rustc
+dns_pid=25188
+dns_idle_checkpoint
+warm_private=1843200 loaded_private=5664768 idle_private=5664768 cleared_private=5611520 names=16384 queries=65536 batch=32 warm_rss=9023488 loaded_rss=12914688 idle_rss=12914688 cleared_rss=12480512 elapsed_ms=41 cpu_ms=46 queries_per_s=1577759
+round=1 build=fast end_background_processes=cargo,cargo,cargo,rustc
+round=2 build=heap start_background_processes=cargo,cargo,cargo,rustc
+dns_pid=26880
+dns_idle_checkpoint
+warm_private=1851392 loaded_private=5656576 idle_private=5656576 cleared_private=5611520 names=16384 queries=65536 batch=32 warm_rss=9027584 loaded_rss=12926976 idle_rss=12926976 cleared_rss=12488704 elapsed_ms=83 cpu_ms=78 queries_per_s=788134
+round=2 build=heap end_background_processes=cargo,cargo,cargo,cargo,rustc
+round=2 build=fast start_background_processes=cargo,cargo,cargo,cargo,rustc
+dns_pid=26280
+dns_idle_checkpoint
+warm_private=1839104 loaded_private=6352896 idle_private=6352896 cleared_private=5603328 names=16384 queries=65536 batch=32 warm_rss=9015296 loaded_rss=13582336 idle_rss=13582336 cleared_rss=12468224 elapsed_ms=45 cpu_ms=47 queries_per_s=1431511
+round=2 build=fast end_background_processes=cargo,cargo,cargo,rustc,rustc
+round=2 build=baseline start_background_processes=cargo,cargo,cargo,rustc,rustc
+dns_pid=30756
+dns_idle_checkpoint
+warm_private=1851392 loaded_private=5988352 idle_private=5791744 cleared_private=5222400 names=16384 queries=65536 batch=32 warm_rss=8990720 loaded_rss=13447168 idle_rss=13393920 cleared_rss=12918784 elapsed_ms=48 cpu_ms=188 queries_per_s=1341464
+round=2 build=baseline end_background_processes=cargo,cargo,cargo,rustc
+round=3 build=fast start_background_processes=cargo,cargo,cargo,rustc
+dns_pid=23544
+dns_idle_checkpoint
+warm_private=1859584 loaded_private=6352896 idle_private=6352896 cleared_private=5615616 names=16384 queries=65536 batch=32 warm_rss=9031680 loaded_rss=13590528 idle_rss=13590528 cleared_rss=12476416 elapsed_ms=46 cpu_ms=46 queries_per_s=1411285
+round=3 build=fast end_background_processes=cargo,cargo,cargo,rustc,rustc
+round=3 build=baseline start_background_processes=cargo,cargo,cargo,rustc,rustc
+dns_pid=33300
+dns_idle_checkpoint
+warm_private=1843200 loaded_private=6668288 idle_private=6471680 cleared_private=5238784 names=16384 queries=65536 batch=32 warm_rss=8994816 loaded_rss=14147584 idle_rss=14094336 cleared_rss=12943360 elapsed_ms=58 cpu_ms=297 queries_per_s=1127241
+round=3 build=baseline end_background_processes=cargo,cargo,cargo,rustc
+round=3 build=heap start_background_processes=cargo,cargo,cargo,rustc
+dns_pid=24004
+dns_idle_checkpoint
+warm_private=1843200 loaded_private=5652480 idle_private=5652480 cleared_private=5603328 names=16384 queries=65536 batch=32 warm_rss=9019392 loaded_rss=12922880 idle_rss=12922880 cleared_rss=12484608 elapsed_ms=52 cpu_ms=63 queries_per_s=1254311
+round=3 build=heap end_background_processes=cargo,cargo,cargo,rustc
+round=4 build=fast start_background_processes=cargo,cargo,cargo,rustc
+dns_pid=31900
+dns_idle_checkpoint
+warm_private=1851392 loaded_private=6418432 idle_private=6418432 cleared_private=5619712 names=16384 queries=65536 batch=32 warm_rss=9027584 loaded_rss=13598720 idle_rss=13598720 cleared_rss=12488704 elapsed_ms=43 cpu_ms=47 queries_per_s=1500679
+round=4 build=fast end_background_processes=cargo,cargo,cargo,rustc
+round=4 build=heap start_background_processes=cargo,cargo,cargo,rustc
+dns_pid=14752
+dns_idle_checkpoint
+warm_private=1859584 loaded_private=5668864 idle_private=5668864 cleared_private=5627904 names=16384 queries=65536 batch=32 warm_rss=9027584 loaded_rss=12935168 idle_rss=12935168 cleared_rss=12500992 elapsed_ms=89 cpu_ms=78 queries_per_s=734643
+round=4 build=heap end_background_processes=cargo,cargo,rustc,rustc
+round=4 build=baseline start_background_processes=cargo,cargo,rustc,rustc
+dns_pid=16256
+dns_idle_checkpoint
+warm_private=1855488 loaded_private=6717440 idle_private=6520832 cleared_private=5705728 names=16384 queries=65536 batch=32 warm_rss=8998912 loaded_rss=14127104 idle_rss=14073856 cleared_rss=13242368 elapsed_ms=58 cpu_ms=313 queries_per_s=1123756
+round=4 build=baseline end_background_processes=cargo,cargo,rustc,rustc
+round=5 build=baseline start_background_processes=cargo,cargo,rustc,rustc
+dns_pid=25672
+dns_idle_checkpoint
+warm_private=1847296 loaded_private=6029312 idle_private=5832704 cleared_private=5738496 names=16384 queries=65536 batch=32 warm_rss=8990720 loaded_rss=13500416 idle_rss=13447168 cleared_rss=13352960 elapsed_ms=57 cpu_ms=234 queries_per_s=1139368
+round=5 build=baseline end_background_processes=cargo,cargo,rustc,rustc
+round=5 build=fast start_background_processes=cargo,cargo,rustc,rustc
+dns_pid=23120
+dns_idle_checkpoint
+warm_private=1847296 loaded_private=5668864 idle_private=5668864 cleared_private=5615616 names=16384 queries=65536 batch=32 warm_rss=9023488 loaded_rss=12918784 idle_rss=12918784 cleared_rss=12480512 elapsed_ms=49 cpu_ms=47 queries_per_s=1324313
+round=5 build=fast end_background_processes=cargo,cargo,rustc,rustc
+round=5 build=heap start_background_processes=cargo,cargo,rustc,rustc
+dns_pid=33596
+dns_idle_checkpoint
+warm_private=1843200 loaded_private=6361088 idle_private=6361088 cleared_private=5586944 names=16384 queries=65536 batch=32 warm_rss=9027584 loaded_rss=13615104 idle_rss=13615104 cleared_rss=12537856 elapsed_ms=56 cpu_ms=63 queries_per_s=1164362
+round=5 build=heap end_background_processes=cargo,cargo,rustc,rustc
+round=6 build=heap start_background_processes=cargo,cargo,rustc,rustc
+dns_pid=6012
+dns_idle_checkpoint
+warm_private=1851392 loaded_private=5660672 idle_private=5660672 cleared_private=5185536 names=16384 queries=65536 batch=32 warm_rss=9031680 loaded_rss=12935168 idle_rss=12935168 cleared_rss=12550144 elapsed_ms=57 cpu_ms=62 queries_per_s=1142481
+round=6 build=heap end_background_processes=cargo,cargo,rustc,rustc
+round=6 build=baseline start_background_processes=cargo,cargo,rustc,rustc
+dns_pid=34492
+dns_idle_checkpoint
+warm_private=1843200 loaded_private=6721536 idle_private=6524928 cleared_private=5574656 names=16384 queries=65536 batch=32 warm_rss=8990720 loaded_rss=14123008 idle_rss=14069760 cleared_rss=13066240 elapsed_ms=105 cpu_ms=422 queries_per_s=623129
+round=6 build=baseline end_background_processes=cargo,cargo,rustc
+round=6 build=fast start_background_processes=cargo,cargo,rustc
+dns_pid=31488
+dns_idle_checkpoint
+warm_private=1867776 loaded_private=5672960 idle_private=5672960 cleared_private=5554176 names=16384 queries=65536 batch=32 warm_rss=9027584 loaded_rss=12914688 idle_rss=12914688 cleared_rss=12451840 elapsed_ms=50 cpu_ms=47 queries_per_s=1295014
+round=6 build=fast end_background_processes=cargo,cargo,rustc,rustc

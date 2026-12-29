@@ -1,0 +1,131 @@
+Windows 11 x64, isolated derper 1.104.4 processes, independent certificates, no application retries.
+Two open streams survive both outages. Service listener closed after accept. Times include transfer completion.
+b0f36a600a88114df663e620a8366a8e416d2194c578426c8eefb6373670efe3  scripts/check_derp_stream.py
+b9295882ebf5ea0f30650746b2e23fb6c995be0ff7a2d0e94d4cc88e1993c7ea  scripts/check_derper.py
+7b0350cca0fcf03b84b696e314bbeb1f2df39235f83efffb38006152beffe86e  scripts/check_mesh_upgrade.py
+56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65  derper-1.104.4.exe
+2d04d91684404b99e48298e2037f23dc068b7cacc636fd6d7fa458d530ce1f3c  corduit-052-ack.dll
+
+ec70cc171f6c6d216036bb503c50e4c1b91f7b8aaf944c621958778befcda54c  ack-stream-1.log
+{"families": [4, 6], "selected": [1, 2, 1], "tcp_connections": 2, "bytes_each_way_per_cut": 262175, "client_tail_bytes": 97, "finish_ms": [3197, 1199], "regional_drops": [0, 2, 8], "both_fins": true}
+
+f0739b5fb73b920847dba830717ba09733b63fc4aaf1f8648200406fad05c87c  ack-stream-2.log
+{"families": [4, 6], "selected": [1, 2, 1], "tcp_connections": 2, "bytes_each_way_per_cut": 262175, "client_tail_bytes": 97, "finish_ms": [3201, 1169], "regional_drops": [0, 0, 4], "both_fins": true}
+
+87631532a7802fd0d40b7495d309deaedc57f8f222b6228adce836a0a692726e  ack-stream-3.log
+{"families": [4, 6], "selected": [1, 2, 1], "tcp_connections": 2, "bytes_each_way_per_cut": 262175, "client_tail_bytes": 97, "finish_ms": [3183, 1200], "regional_drops": [0, 0, 4], "both_fins": true}
+
+Separate --in-flight trials. One new TCP connection per cut, 25 second limit.
+UDP counts are grouped by submission before termination and after process exit. Drops cover all region traffic.
+
+8eef128e55a1df92cde4cc47b15f452077c91de1e1c6253ee28f9eb10306b781  ack-cut-1.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1247, "udp_sent": [8, 8], "udp_delivered": [2, 8], "udp_echoed": [2, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1305, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+4157c8aa9436fcf2c40fcc1370da5c09f8fffac69be0cb8aad76f7b652fd8884  ack-cut-2.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1233, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1499, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+f9f5ff5778c6f83f00fa1f617740818c5d4f20d11c986fde3802e9e20188ac98  ack-cut-3.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1550, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 1}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1314, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 2}
+
+2c9884ec3b4c4410ed772b8f8c2c9b7d3228822f526665159e3cc1c549949b3a  ack-cut-4.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1323, "udp_sent": [8, 8], "udp_delivered": [8, 2], "udp_echoed": [8, 0]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1815, "udp_sent": [8, 8], "udp_delivered": [8, 2], "udp_echoed": [8, 0]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+82a5d7b2f922c4fa6925a13f2faa93581f441b130a51e10683ee8be68990787a  ack-cut-5.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1287, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1215, "udp_sent": [8, 8], "udp_delivered": [8, 2], "udp_echoed": [8, 2]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+0d2c09ee531143d8e99b7d93ab578d8057b09e5a7e137842f7071dd0bc93ef4d  ack-cut-6.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1209, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 1}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1247, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 2}
+
+21cdb8a32daff5a515d4fa3cca5daa49b8396026932564da16076405353cb5fb  ack-cut-7.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1341, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1187, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+6fbc4f6eb6626a7364aa7907e84642d9a326eba2bff5abff294c237dc84ff0ff  ack-cut-8.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1181, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 2}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1203, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 7}
+
+b5a4db897694a130e8654d693d788244751de0b2d26730aaadbf116c9ebcd09b  ack-cut-9.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1173, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1186, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 1}
+
+00a61862ab3e7acccb5bb121558ec5f978f2f3fa79cf9292bbc21bf53fbedc5e  ack-cut-10.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1195, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1222, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+6865510b73f51bba85eca21588510d0a1658eeec63fa0d89b9891d9454882137  ack-cut-11.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1228, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1212, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+f534795b57128bc569bfb48610d5f72aacaa1344225be94b86a26c966d52c730  ack-cut-12.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1177, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1192, "udp_sent": [8, 8], "udp_delivered": [1, 8], "udp_echoed": [1, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 1}
+
+3184a9fc944ac45d833fdebfbeeb487d68f5e4060c17bdc58f8a3cacf1008b97  ack-cut-13.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1152, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 1}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1213, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 2}
+
+9abca996cf4ca9ebe1716ebf2f03b544732031bd92327e620cee71e84ae3bc77  ack-cut-14.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1199, "udp_sent": [8, 8], "udp_delivered": [3, 8], "udp_echoed": [3, 7]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 2}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1215, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 4}
+
+fc9095fa1b5df3f4628415735ef408cf8fd6791d098f0c067037f777c0e62bf4  ack-cut-15.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1211, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1182, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+153ff0eeb86f59b9f8d288a9181962fd8d2361a162a3ec595fbd54b005ba3c2d  ack-cut-16.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1176, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1182, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 1}

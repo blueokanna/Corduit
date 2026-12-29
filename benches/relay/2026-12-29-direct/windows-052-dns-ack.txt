@@ -1,0 +1,43 @@
+Windows 11 x64, slow DoH, six consecutive runs from a single all-feature test executable.
+An earlier PowerShell capture stopped at the first stderr line with NativeCommandError.
+Partial output only, excluded from the six complete runs. Idle A/AAAA P99 142/76 us, saturated 51/47 us.
+Standard output and error redirected separately for all six trials. --nocapture --test-threads=1 --color=never
+789a4a9df069aa2104f140ced51d583b127d17f74917e0ada0ec4f8abfe8b834  dns-ack.log
+sha256=49E0E77EDEFA8392903F1CB9A90DD6BFCDAA690208B93619919B07C5B6BF11CF
+observed_names=cargo,rustc,clang,clang++,link,ld.lld,cl,qemu-system-x86_64,dart,flutter_tester,java,hvigor,ninja,cmake,node
+trial=1
+start=2026-12-30T00:49:35.9892340+08:00 cpu_ticks=java=131406250,java=209687500
+local_a_idle_p99_us=43 local_aaaa_idle_p99_us=68 local_a_saturated_p99_us=57 local_aaaa_saturated_p99_us=53
+upstream_budget_ms=1500 answers_drained_ms=1513 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+end=2026-12-30T00:49:38.0326041+08:00 cpu_ticks=java=131406250,java=209687500
+trial=2
+start=2026-12-30T00:49:38.0658161+08:00 cpu_ticks=java=131406250,java=209687500
+local_a_idle_p99_us=51 local_aaaa_idle_p99_us=45 local_a_saturated_p99_us=68 local_aaaa_saturated_p99_us=61
+upstream_budget_ms=1500 answers_drained_ms=1513 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+end=2026-12-30T00:49:40.0993808+08:00 cpu_ticks=java=131406250,java=209687500
+trial=3
+start=2026-12-30T00:49:40.1365023+08:00 cpu_ticks=java=131406250,java=209687500
+local_a_idle_p99_us=57 local_aaaa_idle_p99_us=52 local_a_saturated_p99_us=60 local_aaaa_saturated_p99_us=41
+upstream_budget_ms=1500 answers_drained_ms=1502 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+end=2026-12-30T00:49:42.1638286+08:00 cpu_ticks=java=131406250,java=209687500
+trial=4
+start=2026-12-30T00:49:42.1816157+08:00 cpu_ticks=java=131406250,java=209687500
+local_a_idle_p99_us=47 local_aaaa_idle_p99_us=51 local_a_saturated_p99_us=53 local_aaaa_saturated_p99_us=49
+upstream_budget_ms=1500 answers_drained_ms=1504 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+end=2026-12-30T00:49:44.2025590+08:00 cpu_ticks=java=131406250,java=209687500
+trial=5
+start=2026-12-30T00:49:44.2241891+08:00 cpu_ticks=java=131406250,java=209687500
+local_a_idle_p99_us=53 local_aaaa_idle_p99_us=57 local_a_saturated_p99_us=54 local_aaaa_saturated_p99_us=48
+upstream_budget_ms=1500 answers_drained_ms=1515 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+end=2026-12-30T00:49:46.2381669+08:00 cpu_ticks=java=131406250,java=209687500
+trial=6
+start=2026-12-30T00:49:46.2566810+08:00 cpu_ticks=java=131406250,java=209687500
+local_a_idle_p99_us=49 local_aaaa_idle_p99_us=54 local_a_saturated_p99_us=57 local_aaaa_saturated_p99_us=44
+upstream_budget_ms=1500 answers_drained_ms=1511 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+end=2026-12-30T00:49:48.2846772+08:00 cpu_ticks=java=131406250,java=209687500

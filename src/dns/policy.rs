@@ -481,7 +481,7 @@ impl ClientPolicy {
         if let Some(dns) = &self.dispatch.proxied
             && let Some(range) = dns.range(choice)
         {
-            return dns.answer(query, &cache.primary, &cache.proxied, range);
+            return dns.answer(query, &cache.primary, &cache.proxied, range, None);
         }
         if choice == Selection::Default
             && dns.upstreams.default.is_empty()

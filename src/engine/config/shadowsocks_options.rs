@@ -272,13 +272,7 @@ pub(crate) struct ShadowsocksOptions<'a> {
 
 impl<'a> ShadowsocksOptions<'a> {
     pub(crate) fn parse(config: &'a OutboundConfig) -> Result<Self> {
-        let server = config
-            .server
-            .as_deref()
-            .ok_or_else(|| Error::config("Missing server address for Shadowsocks"))?;
-        let port = config
-            .port
-            .ok_or_else(|| Error::config("Missing port for Shadowsocks"))?;
+        let (server, port) = config.server_endpoint(&config.tag)?;
         let options = &config.options;
         let password = options
             .get("password")

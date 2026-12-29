@@ -32,8 +32,8 @@
 //!
 //! # Availability
 //!
-//! * `target_feature = "pclmulqdq"` / `"pmull"` (the crate was compiled for
-//!   a CPU that has it): always used;
+//! * x86 `target_feature = "pclmulqdq"` and AArch64 `target_feature = "aes"`
+//!   guarantee the instruction at compile time.
 //! * x86/x86_64: one CPUID leaf-1 probe — `ECX.PCLMULQDQ` (bit 1), plus
 //!   `EDX.SSE` and `EDX.FXSR` so an OS that does not save the XMM state is
 //!   excluded; probeable without `std`, same pattern as
@@ -54,8 +54,8 @@
 
 #![allow(unsafe_code)]
 
-// Only compile the x86 SIMD backend when the target enables SSE2. A CPUID
-// probe cannot make SSE usable on a soft-float target such as x86_64-unknown-none.
+// The target ABI must permit SIMD registers before runtime feature detection.
+// Soft-float targets use the software implementation.
 
 // ---------------------------------------------------------------------------
 // x86 / x86_64 — PCLMULQDQ
@@ -124,7 +124,7 @@ mod x86 {
 // aarch64 — PMULL
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod arm {
     use core::arch::aarch64::vmull_p64;
 
@@ -149,8 +149,7 @@ mod arm {
         }
     }
 
-    /// Without `std` there is no portable HWCAP read: the software multiply
-    /// (or a compile-time `pmull` target feature) is all that is left.
+    /// Without `std` only the compile-time feature can enable this backend.
     #[cfg(not(feature = "std"))]
     fn detected() -> bool {
         false
@@ -158,18 +157,15 @@ mod arm {
 
     /// Whether the CPU implements the ARMv8 carry-less multiply.
     pub fn available() -> bool {
-        cfg!(target_feature = "pmull") || detected()
+        // Rust's AArch64 `aes` target feature includes FEAT_PMULL. The
+        // run-time detection macro also accepts `pmull` on its own.
+        cfg!(target_feature = "aes") || detected()
     }
 
     /// `a * b`: the 64x64 carry-less product, as a 128-bit value.
     ///
-    /// The attribute is not decoration: the intrinsic is `#[inline(always)]` and
-    /// gated on `neon,aes`, so a call from a function without those features is
-    /// the `inline_always_mismatching_target_features` case: the callee cannot be
-    /// inlined there and the build is refused (`-D warnings`) instead of quietly
-    /// falling back. NEON is baseline on AArch64, so the attribute is free; the
-    /// gate that matters at runtime is [`available`], whose `pmull` detection
-    /// covers the crypto extension this instruction belongs to.
+    /// `vmull_p64` requires `neon,aes` for inlining. This module requires a
+    /// NEON-capable ABI, and [`available`] checks the PMULL instruction.
     ///
     /// # Safety
     /// [`available`] must have returned `true` on this CPU.
@@ -183,7 +179,7 @@ mod arm {
 // The shared multiply
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use arm as back_end;
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -200,7 +196,7 @@ use x86 as back_end;
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
     ),
-    target_arch = "aarch64"
+    all(target_arch = "aarch64", target_feature = "neon")
 ))]
 pub fn available() -> bool {
     back_end::available()
@@ -213,7 +209,7 @@ pub fn available() -> bool {
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
     ),
-    target_arch = "aarch64"
+    all(target_arch = "aarch64", target_feature = "neon")
 )))]
 pub fn available() -> bool {
     false
@@ -228,7 +224,7 @@ pub fn available() -> bool {
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
     ),
-    target_arch = "aarch64"
+    all(target_arch = "aarch64", target_feature = "neon")
 ))]
 #[inline]
 unsafe fn clmul64(a: u64, b: u64) -> u128 {
@@ -243,7 +239,7 @@ unsafe fn clmul64(a: u64, b: u64) -> u128 {
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
     ),
-    target_arch = "aarch64"
+    all(target_arch = "aarch64", target_feature = "neon")
 )))]
 unsafe fn clmul64(_a: u64, _b: u64) -> u128 {
     unreachable!("no carry-less multiply back end on this architecture")

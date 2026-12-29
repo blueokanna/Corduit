@@ -1,8 +1,10 @@
 //! Readiness-driven TCP for blocking callers and shared relay workers. Only unsent
 //! bytes pin a buffer across readiness waits.
 
-#[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
-mod budget;
+#[cfg(all(windows, feature = "relay-diagnostics"))]
+mod probe;
+#[cfg(all(windows, feature = "relay-diagnostics"))]
+pub use probe::{WindowsRelayIoStats, windows_relay_io_stats};
 mod pool;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod splice;
@@ -71,6 +73,8 @@ impl PollBackoff {
 /// Scratch state belongs to the polling loop, never to an idle connection.
 #[derive(Default)]
 struct Pump {
+    #[cfg(all(windows, feature = "relay-diagnostics"))]
+    probe: probe::Probe,
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     splice: splice::Cache,
 }
@@ -80,6 +84,8 @@ struct Pending {
     offset: usize,
     end: usize,
     deadline: Instant,
+    #[cfg(all(windows, feature = "relay-diagnostics"))]
+    started: Instant,
 }
 
 #[derive(Default)]
@@ -179,10 +185,14 @@ impl Direction {
             if self.pending.is_none() {
                 let mut buf = scratch.take().unwrap_or_else(|| {
                     // Backpressured downloads cannot grow the bulk pool.
-                    if self.bulk
-                        && let Some(buf) = BULK_BUFFERS.try_borrow(BULK_LIMIT)
-                    {
-                        return buf;
+                    if self.bulk {
+                        if let Some(buf) = BULK_BUFFERS.try_borrow(BULK_LIMIT) {
+                            return buf;
+                        }
+                        #[cfg(all(windows, feature = "relay-diagnostics"))]
+                        if let Some(stats) = &mut _pump.probe.stats {
+                            stats.bulk_buffer_misses += 1;
+                        }
                     }
                     TCP_BUFFERS.borrow()
                 });
@@ -195,6 +205,10 @@ impl Direction {
                 } else {
                     size.min(limit)
                 };
+                #[cfg(all(windows, feature = "relay-diagnostics"))]
+                if let Some(stats) = &mut _pump.probe.stats {
+                    stats.read_calls += 1;
+                }
                 let end = match src.read_chunk(&mut buf, size) {
                     Ok(0) => {
                         self.eof = true;
@@ -211,7 +225,12 @@ impl Direction {
                 }
                 self.prefix.observe(&buf.bytes[..end]);
                 // The common case needs neither a write deadline nor a retained buffer.
-                let offset = match dst.write_chunk(&buf.bytes[..end]) {
+                let result = dst.write_chunk(&buf.bytes[..end]);
+                #[cfg(all(windows, feature = "relay-diagnostics"))]
+                if let Some(stats) = &mut _pump.probe.stats {
+                    stats.write(&result, end);
+                }
+                let offset = match result {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(n) => {
                         self.transferred += n as u64;
@@ -238,11 +257,14 @@ impl Direction {
                     Err(e) => return Err(e),
                 };
                 self.bulk = false;
+                let started = Instant::now();
                 self.pending = Some(Pending {
                     buf,
                     offset,
                     end,
-                    deadline: Instant::now() + RELAY_WRITE_TIMEOUT,
+                    deadline: started + RELAY_WRITE_TIMEOUT,
+                    #[cfg(all(windows, feature = "relay-diagnostics"))]
+                    started,
                 });
                 if offset == 0 {
                     break;
@@ -250,12 +272,22 @@ impl Direction {
                 continue;
             }
             let pending = self.pending.as_mut().unwrap();
-            match dst.write_chunk(&pending.buf.bytes[pending.offset..pending.end]) {
+            let remaining = &pending.buf.bytes[pending.offset..pending.end];
+            let result = dst.write_chunk(remaining);
+            #[cfg(all(windows, feature = "relay-diagnostics"))]
+            if let Some(stats) = &mut _pump.probe.stats {
+                stats.write(&result, remaining.len());
+            }
+            match result {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
                     pending.offset += n;
                     self.transferred += n as u64;
                     if pending.offset == pending.end {
+                        #[cfg(all(windows, feature = "relay-diagnostics"))]
+                        if let Some(stats) = &mut _pump.probe.stats {
+                            stats.drained(pending.started);
+                        }
                         scratch = self.pending.take().map(|p| p.buf);
                     } else {
                         pending.deadline = Instant::now() + RELAY_WRITE_TIMEOUT;
@@ -328,6 +360,8 @@ fn run(
                 },
             )?
             .unwrap_or_default();
+        #[cfg(all(windows, feature = "relay-diagnostics"))]
+        pump.probe.ready_after_wait(false);
         if !duplex.advance(&mut sockets, ready, token, accounting, &mut pump)? {
             break;
         }
@@ -404,6 +438,10 @@ impl Duplex {
                 } else {
                     (&mut *right, &mut *left)
                 };
+                #[cfg(all(windows, feature = "relay-diagnostics"))]
+                if let Some(stats) = &mut pump.probe.stats {
+                    stats.ready(pump.probe.observed);
+                }
                 let result = direction.pump(src, dst, token, pump);
                 // Publish successful writes even if the last syscall in the burst failed.
                 let written = direction.transferred - before;
@@ -411,6 +449,8 @@ impl Duplex {
                     self.idle = Instant::now() + self.idle_timeout;
                     accounting.record(i == 0, written);
                 }
+                #[cfg(all(windows, feature = "relay-diagnostics"))]
+                pump.probe.flush();
                 result?;
             }
         }

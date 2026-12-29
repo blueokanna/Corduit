@@ -95,6 +95,13 @@ impl OutboundConfig {
                 "disable-udp requires a boolean on a policy group",
             ));
         }
+        if let Some(passive) = self.options.get("passive")
+            && (self.outbound_type != OutboundType::Fallback || !passive.is_bool())
+        {
+            return Err(nextjson::Error::custom(
+                "passive requires a boolean on a fallback group",
+            ));
+        }
         Ok(())
     }
 }
@@ -136,7 +143,14 @@ impl TryFrom<CheckedValue> for OutboundConfig {
         let mut fields = value.into_object()?;
         let name: String = required(&mut fields, "type")?;
         let tag = required(&mut fields, "tag")?;
-        let server = nextjson::from_value(fields.remove("server").unwrap_or(Value::Null))?;
+        let mut server: Option<String> =
+            nextjson::from_value(fields.remove("server").unwrap_or(Value::Null))?;
+        if let Some(host) = &mut server
+            && crate::common::socket::bracketed_ipv6(host).is_some()
+        {
+            host.pop();
+            host.remove(0);
+        }
         let port = nextjson::from_value(fields.remove("port").unwrap_or(Value::Null))?;
         let mut options = fields.into_iter().collect();
         Ok(Self {

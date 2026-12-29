@@ -1461,8 +1461,16 @@ impl SsrOutbound {
     }
 
     fn dial(&self, timeout: Duration) -> Result<TcpStream> {
-        crate::common::socket::connect_host(&self.settings.server, self.settings.port, timeout)
-            .map_err(|e| Error::network_io("Failed to connect to ShadowsocksR server", e))
+        let network = crate::common::socket::transport::begin_dial();
+        let dial = crate::common::socket::DialContext::current()
+            .connect_host_addr(&self.settings.server, self.settings.port, timeout)
+            .map_err(|e| Error::network_io("Failed to connect to ShadowsocksR server", e))?;
+        if let Some(udp) = &self.udp
+            && self.settings.server.parse::<std::net::IpAddr>().is_err()
+        {
+            udp.server.connected(dial.address, network);
+        }
+        Ok(dial.stream)
     }
 }
 

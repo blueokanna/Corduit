@@ -161,7 +161,10 @@ impl Port {
         // wait includes the wake socket and all other readers. Limit reuse so
         // the worker still sweeps cancellation flags under continuous load.
         for turn in 1..=MAX_SINGLE_READS {
-            let Some(index) = self.wait(entries, active, deadline, added && turn == 1)? else {
+            let ready = self.wait(entries, active, deadline, added && turn == 1)?;
+            #[cfg(feature = "relay-diagnostics")]
+            pump.probe.ready_after_wait(true);
+            let Some(index) = ready else {
                 break;
             };
             let i = (index - 1) / 2;

@@ -96,6 +96,39 @@ jobs:
             -Ltarget/debug -lcorduit -o target/ffi-contract-cpp
           LD_LIBRARY_PATH="$PWD/target/debug" target/ffi-contract-cpp
 
+      - name: Exercise the documented private Mesh profiles over IPv4 and IPv6
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: python3 scripts/check_mesh_guide.py --library target/debug/libcorduit.so
+
+      - name: Check private Mesh with two independent Tailscale DERP servers
+        if: runner.os == 'Linux'
+        timeout-minutes: 12
+        shell: bash
+        env:
+          GOTOOLCHAIN: go1.27.4
+          CGO_ENABLED: '0'
+          RUST_LOG: warn
+        run: |
+          work=$(mktemp -d)
+          go mod download -json tailscale.com@v1.104.4 > "$work/module.json"
+          jq -e '.Sum == "h1:3UXjZjDdD3o3FTYcdFARD1ZLyHOHdhQYqdYOjvbHSpk="' "$work/module.json"
+          go -C "$(jq -er '.Dir' "$work/module.json")" build -mod=readonly -trimpath -o "$work/derper" ./cmd/derper
+          args=(--derper "$work/derper" --library target/debug/libcorduit.so)
+          suite=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -ser 'map(select(.reason == "compiler-artifact" and .target.name == "corduit" and .executable != null)) | select(length == 1) | .[0].executable')
+          # Give the STUN and ICE checks their own local unicast addresses. Run both peers as the runner.
+          sudo -n unshare --net -- sh -ec '
+            ip link set lo up
+            ip addr add 192.0.2.19/32 dev lo
+            ip -6 addr add fd02:52::19/128 dev lo nodad
+            exec setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups --no-new-privs --reset-env \
+              env RUST_MIN_STACK=16777216 RUST_LOG=warn "$@"
+          ' sh python3 -B scripts/check_derper.py "${args[@]}" --suite "$suite" --ipv4 192.0.2.19 --ipv6 fd02:52::19
+          python3 -B scripts/check_derper.py "${args[@]}" --in-flight
+          python3 -B scripts/check_derp_stream.py "${args[@]}"
+          python3 -B scripts/check_derp_idle.py "${args[@]}"
+
       - name: Check profile worker framing and cancellation
         shell: bash
         run: |
@@ -198,6 +231,8 @@ jobs:
           tar -C "$work" -xzf "$work/release.tar.gz" "$archive/sing-box"
           export CORDUIT_SING_BOX="$work/$archive/sing-box"
           python3 scripts/check_sing_box.py
+          python3 -B scripts/check_ipv6_proxies.py --library target/debug/libcorduit.so --sing-box "$CORDUIT_SING_BOX"
+          python3 -B scripts/check_profile_paths.py --library target/debug/libcorduit.so --sing-box "$CORDUIT_SING_BOX"
 
       - name: Check sing-box, Concord, mihomo, GOST and independent QUIC servers
         if: runner.os == 'Windows'
@@ -380,6 +415,10 @@ jobs:
 
       - name: Docs
         run: cargo doc --locked --workspace --no-deps --all-features
+
+      - name: Check portable SolidTCP and Mesh documentation
+        if: runner.os == 'Linux'
+        run: cargo doc --locked --lib --no-deps --no-default-features --features solidtcp-core,tailscale-core
 
   # ---- MSRV job: the declared rust-version must really compile --------------
   msrv:
@@ -632,7 +671,10 @@ jobs:
 
       - name: Check (no_std core, bare-metal target)
         run: |
-          rustup target add x86_64-unknown-none
+          rustup target add x86_64-unknown-none aarch64-unknown-none aarch64-unknown-none-softfloat
+          cargo check --locked --no-default-features --target aarch64-unknown-none-softfloat
+          cargo check --locked --no-default-features --target aarch64-unknown-none
+          RUSTFLAGS="$RUSTFLAGS -Ctarget-feature=+aes" cargo check --locked --no-default-features --target aarch64-unknown-none
           cargo check --locked --no-default-features --target x86_64-unknown-none
           cargo check --locked --no-default-features --features reality-core --target x86_64-unknown-none
           cargo check --locked --no-default-features --features sudoku-core,naive-core,cstp-core,gpst-core,snell-core,shadowtls-core,mieru-core,wireguard-core,sstp-core --target x86_64-unknown-none

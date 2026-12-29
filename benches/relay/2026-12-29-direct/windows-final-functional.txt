@@ -1,0 +1,4 @@
+driver_sha256=27178FE00AD7F639CB6A5E34EF70DCB95E1DF4EAFF9B4902C5B74232B4F0BB84
+mode=rule udp_clients=8 destinations=8 associations=512 requests=4096 first_batch_p99_us=5949 elapsed_ms=649 proxy_cpu_ms=2265
+resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=36650 reset_max_ns=616600 reconnect_median_ns=494900 reconnect_max_ns=824400
+backpressured_bytes=4194304 reverse_half_close_us=230

@@ -1,6 +1,7 @@
 //! Per-outbound polling for nonblocking UDP sinks. Admission never waits for
 //! a reply, and the registry lock is released before delivery or deregistration.
 use super::{DIRECT_UDP_POLL, DirectUdpSession, READER_NAME, Result, UdpSession, datagram};
+use crate::common::cancel::CancelRegistration;
 use crate::common::readiness::{Events, PollSet};
 use crate::common::stream::RELAY_THREAD_STACK;
 use crate::engine::outbound::udp_sessions::{Register, Registration, spawn_reader};
@@ -22,6 +23,7 @@ pub(super) struct Pool(Arc<Mutex<Vec<Mailbox>>>);
 struct Reader {
     session: Arc<DirectUdpSession>,
     index: Option<usize>,
+    _wake_on_cancel: Option<CancelRegistration>,
     _guard: Registration<DirectUdpSession>,
 }
 
@@ -83,9 +85,18 @@ impl Pool {
             });
             groups.last_mut().unwrap()
         };
+        let wake_on_cancel = session.sink.cancel.as_ref().and_then(|token| {
+            let wake = Arc::downgrade(&group.wake);
+            token.on_cancel_scoped(move || {
+                if let Some(wake) = wake.upgrade() {
+                    let _ = wake.send(&[1]);
+                }
+            })
+        });
         group.pending.push(Reader {
             session,
             index: None,
+            _wake_on_cancel: wake_on_cancel,
             _guard: register(),
         });
         group.count += 1;
@@ -206,6 +217,23 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_retained_association_releases_its_direct_udp_slots() {
+        let outbound = direct();
+        let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        origin.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let target = TargetAddr::Ip(origin.local_addr().unwrap());
+        let cancel = crate::common::CancellationToken::new();
+        let sink = UdpReplySink::nonblocking(Arc::default(), Some(cancel.clone()), |_, _| {});
+        outbound.udp_submit(&target, b"open", &sink).unwrap();
+        assert_eq!(origin.recv(&mut [0; 4]).unwrap(), 4);
+        assert_eq!(outbound.udp_sessions.live(), 1);
+        cancel.cancel();
+        wait_for(|| outbound.udp_sessions.live() == 0);
+        assert!(outbound.udp_submit(&target, b"closed", &sink).is_err());
+        assert_eq!(outbound.udp_sessions.live(), 0);
+    }
+
+    #[test]
     fn shared_direct_readers_bound_groups_isolate_peers_and_retire() {
         let outbound = direct();
         let tracker = Arc::new(ConnectionTracker::new());
@@ -217,7 +245,7 @@ mod tests {
             server.set_read_timeout(Some(TIMEOUT)).unwrap();
             let target = TargetAddr::Ip(server.local_addr().unwrap());
             let (tx, rx) = mpsc::channel();
-            let sink = UdpReplySink::nonblocking(tracker.clone(), move |addr, bytes| {
+            let sink = UdpReplySink::nonblocking(tracker.clone(), None, move |addr, bytes| {
                 tx.send((addr.clone(), bytes.to_vec(), std::thread::current().id()))
                     .unwrap();
             });
@@ -277,7 +305,7 @@ mod tests {
             udp_idle_timeout_secs: 1,
             ..Default::default()
         });
-        let sink = UdpReplySink::nonblocking(tracker, move |_, data| {
+        let sink = UdpReplySink::nonblocking(tracker, None, move |_, data| {
             tx.send(data.to_vec()).unwrap();
         });
         let open = || {
@@ -340,11 +368,11 @@ mod tests {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server.set_read_timeout(Some(TIMEOUT)).unwrap();
         let target = TargetAddr::Ip(server.local_addr().unwrap());
-        let failed = UdpReplySink::nonblocking(Arc::default(), |_, _| {
+        let failed = UdpReplySink::nonblocking(Arc::default(), None, |_, _| {
             std::panic::panic_any(ReplyPanic);
         });
         let (tx, rx) = mpsc::channel();
-        let healthy = UdpReplySink::nonblocking(Arc::default(), move |_, bytes| {
+        let healthy = UdpReplySink::nonblocking(Arc::default(), None, move |_, bytes| {
             tx.send(bytes.to_vec()).unwrap();
         });
         let ordinary = UdpReplySink::new(|_, _| {});

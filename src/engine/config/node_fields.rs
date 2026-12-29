@@ -18,6 +18,13 @@ impl OutboundConfig {
                     && !name.contains(|c: char| c.is_whitespace() || c.is_control())
             })
             .ok_or_else(|| invalid(&format!("{path}.server"), "invalid server"))?;
+        let server = crate::common::socket::bracketed_ipv6(server).unwrap_or(server);
+        if server.contains(['[', ']', ':']) && server.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid(
+                &format!("{path}.server"),
+                "invalid IPv6 literal or embedded port",
+            ));
+        }
         let port = self
             .port
             .filter(|p| *p != 0)
@@ -84,7 +91,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
              node-key nodeKey control-key controlKey server-public-key serverPublicKey peer-public-key \
              peerPublicKey public-key publicKey static-peer endpoint preshared-key presharedKey local-address \
              localAddress ip ipv6 mtu advertise-exit-node ca-cert ca server-ca server-cert root-ca control-ca \
-             ca-certificate mesh-inbound",
+             ca-certificate mesh-inbound mesh",
         ),
         Easytier => Some(
             "network-name networkName network-secret networkSecret secret peer-id peerId hostname \
@@ -110,7 +117,9 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             if !allowed.split_ascii_whitespace().any(|k| k == key) {
                 return Err(unknown(path, key));
             }
-            let ok = if key == "mesh-inbound" {
+            let ok = if key == "mesh" {
+                value.is_object()
+            } else if key == "mesh-inbound" {
                 value.is_array()
             } else if bools.contains(&key.as_str()) {
                 value.is_bool()

@@ -11,7 +11,8 @@ use crate::flow::tun_bridge::{Flow, Registration, TcpRejection, UdpBridge};
 use crate::netstack::packet_queue::PacketSender;
 use crate::netstack::solidtcp::device::DeviceConfig;
 use crate::netstack::solidtcp::dns::{
-    ClientDnsMode, ClientDnsSettings, DnsHandler, DnsVerdict, FakeIpPool, Transport,
+    ClientDnsMode, ClientDnsSettings, DnsHandler, DnsLookup, DnsVerdict, DnsWork, FakeIpPool,
+    Transport,
 };
 use crate::netstack::solidtcp::error::{Result, SolidTcpError};
 use crate::netstack::solidtcp::fragment::{Fragment, Reassembly};
@@ -229,6 +230,7 @@ impl Default for StackConfig {
 pub struct StackBuilder {
     config: StackConfig,
     dns_rule_filter: Option<crate::tun_config::FakeIpMatcher>,
+    adapter_broadcast: Option<Ipv4Addr>,
 }
 
 impl StackBuilder {
@@ -236,6 +238,7 @@ impl StackBuilder {
         Self {
             config: StackConfig::default(),
             dns_rule_filter: None,
+            adapter_broadcast: None,
         }
     }
 
@@ -259,6 +262,12 @@ impl StackBuilder {
 
     pub fn mtu(mut self, mtu: usize) -> Self {
         self.config.device.mtu = mtu;
+        self
+    }
+
+    /// Exclude the adapter's directed broadcast even with a different Fake-IP prefix.
+    pub fn adapter_broadcast(mut self, broadcast: Option<Ipv4Addr>) -> Self {
+        self.adapter_broadcast = broadcast;
         self
     }
 
@@ -296,7 +305,11 @@ impl StackBuilder {
     }
 
     pub fn try_build(self) -> Result<SolidStack> {
-        SolidStack::try_new_with_dns_filter(self.config, self.dns_rule_filter)
+        SolidStack::try_new_with_dns_filter(
+            self.config,
+            self.dns_rule_filter,
+            self.adapter_broadcast,
+        )
     }
 
     pub fn build(self) -> SolidStack {
@@ -341,6 +354,57 @@ pub(crate) enum PacketInput {
     Reassembled(Vec<u8>, ParsedPacket),
 }
 
+pub(crate) struct UdpDnsLookup {
+    src: SocketAddr,
+    dst: SocketAddr,
+    lookup: DnsLookup,
+}
+
+impl UdpDnsLookup {
+    pub(crate) fn budget(&self) -> Duration {
+        self.lookup.budget()
+    }
+
+    pub(crate) fn resolve(&self, stack: &SolidStack, deadline: Instant) -> Result<DnsVerdict> {
+        self.lookup.resolve(&stack.dns_handler, Some(deadline))
+    }
+
+    pub(crate) fn fail(&self, stack: &SolidStack) -> Result<()> {
+        self.reply(stack, self.lookup.failure()?)
+    }
+
+    pub(crate) fn reply(&self, stack: &SolidStack, verdict: DnsVerdict) -> Result<()> {
+        stack.reply_udp_dns(self.src, self.dst, verdict)
+    }
+}
+
+struct UdpInput<'a> {
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &'a [u8],
+    headers: &'a [u8],
+    dscp: u8,
+}
+
+impl<'a> UdpInput<'a> {
+    fn new(parsed: &ParsedPacket, raw: &'a [u8]) -> Result<Self> {
+        let invalid = || SolidTcpError::InvalidPacket("Invalid UDP packet".into());
+        let TransportInfo::Udp(info) = &parsed.transport else {
+            return Err(invalid());
+        };
+        let (headers, body) = raw
+            .split_at_checked(parsed.payload_offset + 8)
+            .ok_or_else(invalid)?;
+        Ok(Self {
+            src: parsed.src_socket().ok_or_else(invalid)?,
+            dst: parsed.dst_socket().ok_or_else(invalid)?,
+            payload: body.get(..info.payload_len).ok_or_else(invalid)?,
+            headers,
+            dscp: parsed.dscp,
+        })
+    }
+}
+
 impl Drop for SolidStack {
     fn drop(&mut self) {
         if self.is_running() {
@@ -355,12 +419,13 @@ impl SolidStack {
     }
 
     pub fn try_new(config: StackConfig) -> Result<Self> {
-        Self::try_new_with_dns_filter(config, None)
+        Self::try_new_with_dns_filter(config, None, None)
     }
 
     fn try_new_with_dns_filter(
         mut config: StackConfig,
         filter: Option<crate::tun_config::FakeIpMatcher>,
+        adapter_broadcast: Option<Ipv4Addr>,
     ) -> Result<Self> {
         config.nat.validate()?;
         let mtu_mss = config
@@ -369,7 +434,10 @@ impl SolidStack {
             .saturating_sub(60)
             .clamp(1, usize::from(u16::MAX));
         config.tcp.mss = config.tcp.mss.min(mtu_mss as u16);
-        let fake_ip_pool = Arc::new(FakeIpPool::for_tun(config.dns.fake_ip.clone())?);
+        let fake_ip_pool = Arc::new(FakeIpPool::for_tun(
+            config.dns.fake_ip.clone(),
+            adapter_broadcast,
+        )?);
         let dns_handler = Arc::new(DnsHandler::from_owned(
             Arc::clone(&fake_ip_pool),
             std::mem::take(&mut config.dns),
@@ -539,10 +607,7 @@ impl SolidStack {
                 self.stats.record_tcp();
                 self.handle_tcp_packet(&parsed, packet)
             }
-            IpProtocol::Udp => {
-                self.stats.record_udp();
-                self.handle_udp_packet(&parsed, packet)
-            }
+            IpProtocol::Udp => self.handle_udp_packet(&parsed, packet),
             IpProtocol::Icmp => {
                 self.stats.record_icmp();
                 Ok(())
@@ -918,119 +983,100 @@ impl SolidStack {
                 .is_some_and(|dst| self.dns_handler.intercepts(Transport::Udp, dst))
     }
 
-    fn handle_udp_packet(&self, parsed: &ParsedPacket, raw: &[u8]) -> Result<()> {
-        let udp_info = match &parsed.transport {
-            TransportInfo::Udp(info) => info,
-            _ => return Ok(()),
-        };
-
-        let src_addr = parsed
-            .src_socket()
-            .ok_or_else(|| SolidTcpError::InvalidPacket("Missing source address".to_string()))?;
-        let dst_addr = parsed.dst_socket().ok_or_else(|| {
-            SolidTcpError::InvalidPacket("Missing destination address".to_string())
-        })?;
-
-        let payload_start = parsed.payload_offset + 8;
-        let Some(payload) = raw.get(payload_start..payload_start + udp_info.payload_len) else {
-            return Err(SolidTcpError::InvalidPacket("Truncated UDP payload".into()));
-        };
-
-        debug!(
-            "UDP packet: {} -> {} ({} bytes payload)",
-            src_addr,
-            dst_addr,
-            payload.len()
-        );
-
-        if self.intercepts_udp_dns(parsed) {
-            debug!(
-                "DNS query intercepted: {} -> {} ({} bytes)",
-                src_addr,
-                dst_addr,
-                payload.len()
-            );
-            return self.handle_dns_query(
-                src_addr,
-                dst_addr,
-                payload,
-                parsed.dscp,
-                &raw[..payload_start],
-            );
+    fn udp_input<'a>(&self, parsed: &ParsedPacket, raw: &'a [u8]) -> Result<Option<UdpInput<'a>>> {
+        self.stats.record_udp();
+        // A SOCKS association has no ingress interface or multicast scope.
+        // Re-emitting discovery traffic can return it to this TUN with a new
+        // source port and recursively create an association for every copy.
+        if [parsed.src_addr, parsed.dst_addr].into_iter().any(|addr| {
+            let ip = addr.to_canonical();
+            ip.is_multicast()
+                || ip.is_unspecified()
+                || matches!(ip, IpAddr::V4(ip) if self.fake_ip_pool.is_broadcast(ip))
+        }) {
+            self.stats
+                .udp_non_unicast_drops
+                .fetch_add(1, Ordering::Relaxed);
+            self.stats.record_dropped();
+            return Ok(None);
         }
-
-        self.handle_udp_data(
-            src_addr,
-            dst_addr,
-            payload,
-            parsed.dscp,
-            &raw[..payload_start],
-        )
+        UdpInput::new(parsed, raw).map(Some)
     }
 
-    fn handle_dns_query(
-        &self,
-        src_addr: SocketAddr,
-        dst_addr: SocketAddr,
-        payload: &[u8],
-        dscp: u8,
-        headers: &[u8],
-    ) -> Result<()> {
-        self.stats.record_dns_query();
-        debug!(
-            "Processing DNS query: {} -> {} ({} bytes)",
-            src_addr,
-            dst_addr,
-            payload.len()
-        );
+    fn handle_udp_packet(&self, parsed: &ParsedPacket, raw: &[u8]) -> Result<()> {
+        let Some(udp) = self.udp_input(parsed, raw)? else {
+            return Ok(());
+        };
+        if self.intercepts_udp_dns(parsed) {
+            if let Some(pending) = self.prepare_udp_dns(udp)? {
+                let verdict = pending.lookup.resolve(&self.dns_handler, None)?;
+                pending.reply(self, verdict)?;
+            }
+            return Ok(());
+        }
+        self.forward_udp(udp)
+    }
 
-        let answer = self.dns_handler.handle_query(payload);
+    pub(crate) fn classify_udp_dns(
+        &self,
+        parsed: &ParsedPacket,
+        raw: &[u8],
+    ) -> Result<Option<UdpDnsLookup>> {
+        if !self.is_running() {
+            return Ok(None);
+        }
+        let Some(udp) = self.udp_input(parsed, raw)? else {
+            return Ok(None);
+        };
+        self.prepare_udp_dns(udp)
+    }
+
+    fn prepare_udp_dns(&self, udp: UdpInput<'_>) -> Result<Option<UdpDnsLookup>> {
+        self.stats.record_dns_query();
+        if self
+            .dns_handler
+            .simple_local(udp.payload, |bytes, name| {
+                self.send_dns_answer(udp.dst, udp.src, bytes, name.is_some())
+            })?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        match self.dns_handler.prepare_full(udp.payload, Transport::Udp)? {
+            DnsWork::Local(DnsVerdict::Forward) => self.forward_udp(udp)?,
+            DnsWork::Local(verdict) => self.reply_udp_dns(udp.src, udp.dst, verdict)?,
+            DnsWork::Upstream(lookup) => {
+                return Ok(Some(UdpDnsLookup {
+                    src: udp.src,
+                    dst: udp.dst,
+                    lookup,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn reply_udp_dns(&self, src: SocketAddr, dst: SocketAddr, verdict: DnsVerdict) -> Result<()> {
         if !self.is_running() {
             return Ok(());
         }
-        match answer {
-            Ok(DnsVerdict::Drop) => self.stats.record_dropped(),
-            Ok(DnsVerdict::Answer {
+        match verdict {
+            DnsVerdict::Drop => self.stats.record_dropped(),
+            DnsVerdict::Answer {
                 bytes,
                 faked_domain,
-            }) => {
-                if let Some(domain) = faked_domain {
-                    debug!("DNS query for domain: {domain} - Fake-IP allocated");
-                    self.stats.record_fake_ip();
-                }
-                self.stats.record_dns_response();
-                debug!(
-                    "DNS response ready: {} bytes, sending back to {} from {}",
-                    bytes.len(),
-                    src_addr,
-                    dst_addr
-                );
-
-                match self.send_udp_packet(dst_addr, src_addr, &bytes) {
-                    Ok(()) => {
-                        debug!("DNS response sent to {}", src_addr);
-                    }
-                    Err(e) => {
-                        warn!("Failed to send DNS response to {}: {}", src_addr, e);
-                        return Err(e);
-                    }
-                }
-            }
-            // Legacy automatic UDP capture without a configured resolver.
-            Ok(DnsVerdict::Forward) => {
-                debug!(
-                    "DNS query {} -> {} is not pool-answerable; forwarding as UDP",
-                    src_addr, dst_addr
-                );
-                return self.handle_udp_data(src_addr, dst_addr, payload, dscp, headers);
-            }
-            Err(e) => {
-                warn!("DNS query handling failed: {}", e);
-                return Err(e);
+            } => self.send_dns_answer(dst, src, &bytes, faked_domain.is_some())?,
+            DnsVerdict::Forward => {
+                return Err(SolidTcpError::DnsError(
+                    "unexpected upstream forward verdict".into(),
+                ));
             }
         }
-
         Ok(())
+    }
+
+    fn forward_udp(&self, udp: UdpInput<'_>) -> Result<()> {
+        self.handle_udp_data(udp.src, udp.dst, udp.payload, udp.dscp, udp.headers)
     }
 
     fn handle_udp_data(
@@ -1131,12 +1177,20 @@ impl SolidStack {
         Ok(())
     }
 
-    fn send_udp_packet(
+    fn send_dns_answer(
         &self,
         src_addr: SocketAddr,
         dst_addr: SocketAddr,
         payload: &[u8],
+        fake: bool,
     ) -> Result<()> {
+        if !self.is_running() {
+            return Ok(());
+        }
+        if fake {
+            self.stats.record_fake_ip();
+        }
+        self.stats.record_dns_response();
         let tun_tx = self.tun_tx.as_ref().ok_or_else(|| {
             warn!("TUN TX channel not available!");
             SolidTcpError::DeviceNotReady
@@ -1594,17 +1648,19 @@ impl StackProxy {
         dscp: u8,
         conn: &Arc<RwLock<TcpConnection>>,
         deadline: Instant,
-    ) -> Result<TcpStream> {
+    ) -> Result<(TcpStream, Duration, Duration)> {
         let remaining = || {
             deadline
                 .checked_duration_since(Instant::now())
                 .filter(|t| !t.is_zero())
                 .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
         };
+        let dial = Instant::now();
         let stream = crate::common::socket::connect(
             &self.proxy_addr,
             remaining()?.min(Duration::from_secs(1)),
         )?;
+        let connected = Instant::now();
         let _ = stream.set_nodelay(true);
         let mut handshake = Handshake::new(&stream, &self.running, remaining()?)?;
 
@@ -1648,7 +1704,7 @@ impl StackProxy {
         drop(hint);
         debug!(?key, "SOCKS5 handshake complete");
 
-        Ok(stream)
+        Ok((stream, connected.duration_since(dial), connected.elapsed()))
     }
 
     fn socks5_handshake(
@@ -1657,35 +1713,35 @@ impl StackProxy {
         target: SocketAddr,
         domain: Option<&str>,
     ) -> Result<()> {
+        use bytes::BufMut;
         Self::socks5_negotiate_auth(stream, self.proxy_credentials.as_ref())?;
 
-        let mut request = vec![0x05, 0x01, 0x00];
-
+        let mut request = [0; 3 + 4 + u8::MAX as usize];
+        let mut rest = request.as_mut_slice();
+        rest.put_slice(&[5, 1, 0]);
         if let Some(domain) = domain {
-            if domain.len() > 255 {
-                return Err(SolidTcpError::ProxyError(
-                    "domain name longer than the SOCKS5 address field".to_string(),
-                ));
-            }
-            request.push(0x03);
-            request.push(domain.len() as u8);
-            request.extend_from_slice(domain.as_bytes());
+            let len = u8::try_from(domain.len()).map_err(|_| {
+                SolidTcpError::ProxyError("domain name longer than the SOCKS5 address field".into())
+            })?;
+            rest.put_slice(&[3, len]);
+            rest.put_slice(domain.as_bytes());
         } else {
             match target.ip() {
                 IpAddr::V4(ip) => {
-                    request.push(0x01);
-                    request.extend_from_slice(&ip.octets());
+                    rest.put_u8(1);
+                    rest.put_slice(&ip.octets());
                 }
                 IpAddr::V6(ip) => {
-                    request.push(0x04);
-                    request.extend_from_slice(&ip.octets());
+                    rest.put_u8(4);
+                    rest.put_slice(&ip.octets());
                 }
             }
         }
-        request.extend_from_slice(&target.port().to_be_bytes());
+        rest.put_u16(target.port());
+        let remaining = rest.len();
 
         stream
-            .write_all(&request)
+            .write_all(&request[..request.len() - remaining])
             .map_err(|e| SolidTcpError::ProxyError(format!("Connect request failed: {}", e)))?;
 
         Self::read_connect_reply(stream)

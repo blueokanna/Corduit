@@ -17,8 +17,8 @@
 //!
 //! # Availability
 //!
-//! x86 targets must enable SSE2 at compile time. Soft-float targets such as
-//! `x86_64-unknown-none` use software rounds and do not compile SIMD intrinsics.
+//! x86 targets require SSE2 and AArch64 targets require NEON at compile time.
+//! Soft-float targets use software rounds and do not compile SIMD intrinsics.
 //!
 //! * `target_feature = "aes"` (the crate was compiled for a CPU that has
 //!   it, e.g. `-C target-cpu=native`): always used;
@@ -160,7 +160,7 @@ mod x86 {
 // aarch64 — the ARMv8 AES instructions
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod arm {
     use core::arch::aarch64::{
         uint8x16_t, vaesdq_u8, vaeseq_u8, vaesimcq_u8, vaesmcq_u8, veorq_u8, vld1q_u8, vst1q_u8,
@@ -260,7 +260,7 @@ mod arm {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use arm as back_end;
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -277,7 +277,7 @@ use x86 as back_end;
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
     ),
-    target_arch = "aarch64"
+    all(target_arch = "aarch64", target_feature = "neon")
 ))]
 pub fn available() -> bool {
     back_end::available()
@@ -291,7 +291,7 @@ pub fn available() -> bool {
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
     ),
-    target_arch = "aarch64"
+    all(target_arch = "aarch64", target_feature = "neon")
 )))]
 pub fn available() -> bool {
     false
@@ -308,7 +308,7 @@ pub fn available() -> bool {
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
     ),
-    target_arch = "aarch64"
+    all(target_arch = "aarch64", target_feature = "neon")
 ))]
 pub fn encrypt_block(rounds: usize, keys: &[[u8; 16]], block: &mut [u8; 16]) -> bool {
     if !matches!(rounds, 10 | 12 | 14) || keys.len() <= rounds || !available() {
@@ -325,7 +325,7 @@ pub fn encrypt_block(rounds: usize, keys: &[[u8; 16]], block: &mut [u8; 16]) -> 
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
     ),
-    target_arch = "aarch64"
+    all(target_arch = "aarch64", target_feature = "neon")
 ))]
 pub fn decrypt_block(rounds: usize, keys: &[[u8; 16]], block: &mut [u8; 16]) -> bool {
     if !matches!(rounds, 10 | 12 | 14) || keys.len() <= rounds || !available() {
@@ -343,7 +343,7 @@ pub fn decrypt_block(rounds: usize, keys: &[[u8; 16]], block: &mut [u8; 16]) -> 
             any(target_arch = "x86", target_arch = "x86_64"),
             target_feature = "sse2"
         ),
-        target_arch = "aarch64"
+        all(target_arch = "aarch64", target_feature = "neon")
     )
 ))]
 mod tests {

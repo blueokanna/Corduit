@@ -54,11 +54,11 @@ pub(super) struct Limits<'a> {
     pub cancel: Option<&'a CancellationToken>,
 }
 
-#[derive(Default)]
 struct Pending {
     result: Mutex<Option<SharedResult>>,
     ready: Condvar,
     owner_cancel: Option<CancellationToken>,
+    owner_end: Instant,
 }
 
 impl Pending {
@@ -68,8 +68,8 @@ impl Pending {
             .is_some_and(CancellationToken::is_cancelled)
     }
 
-    // None means that the other race stopped before producing a reply. A
-    // still-active caller can compete to replace the abandoned owner.
+    // None lets a still-active caller replace an owner whose race was cancelled
+    // or whose shorter request budget ran out.
     fn wait(self: &Arc<Self>, limits: Limits<'_>) -> Option<io::Result<Answer>> {
         // Each race can end independently. Wake sleepers without changing the
         // result for other consumers or keeping an abandoned exchange alive.
@@ -97,6 +97,11 @@ impl Pending {
         Some(match result.as_ref() {
             Some(Ok(answer)) => Ok(answer.clone()),
             _ if self.abandoned() => return None,
+            Some(Err(io::ErrorKind::TimedOut))
+                if self.owner_end < limits.end && Instant::now() >= self.owner_end =>
+            {
+                return None;
+            }
             Some(Err(kind)) => Err((*kind).into()),
             None => Err(io::ErrorKind::TimedOut.into()),
         })
@@ -233,7 +238,9 @@ impl Cache {
             }
             let pending = Arc::new(Pending {
                 owner_cancel: limits.cancel.cloned(),
-                ..Default::default()
+                owner_end: limits.end,
+                ready: Condvar::new(),
+                result: Mutex::new(None),
             });
             partition.pending.insert(key.clone(), pending.clone());
             break pending;
@@ -259,6 +266,49 @@ mod tests {
     use super::*;
     use recurse_x::{Message, Name, RData, Record};
     use std::{thread, time::Duration};
+
+    #[test]
+    fn a_longer_budget_can_retry_after_the_coalesced_owner_times_out() {
+        let cache = Cache::default();
+        let dial: Connector = Arc::new(|_, _| unreachable!());
+        let query = Message::query(1, Name::from_ascii("budget.test").unwrap(), RrType::A, true);
+        let key = QueryKey::from_message(&query).unwrap();
+        let now = Instant::now();
+        let short = Limits {
+            capacity: 5,
+            end: now + Duration::from_millis(200),
+            cancel: None,
+        };
+        let long = Limits {
+            end: now + Duration::from_secs(5),
+            ..short
+        };
+        let (entered, ready) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let owner = scope.spawn(|| {
+                cache.resolve(&key, &dial, 1, short, || {
+                    entered.send(()).unwrap();
+                    cache.wait_for_joiners(&key, 1, long.end);
+                    thread::sleep(short.end.saturating_duration_since(Instant::now()));
+                    Err(io::ErrorKind::TimedOut.into())
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(1)).unwrap();
+            let answer = cache
+                .resolve(&key, &dial, 1, long, || {
+                    Ok(recurse_x::forward::response_to_resolution(
+                        &key,
+                        &query.error_response(Rcode::NOERROR),
+                    ))
+                })
+                .unwrap();
+            assert_eq!(answer.data.rcode, Rcode::NOERROR);
+            assert_eq!(
+                owner.join().unwrap().err().unwrap().kind(),
+                io::ErrorKind::TimedOut
+            );
+        });
+    }
 
     #[test]
     fn proxy_dns_coalesces_one_tunnel_and_expires_answers_across_networks() {

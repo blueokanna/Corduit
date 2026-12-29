@@ -1,0 +1,174 @@
+Windows 11 x64, Rust 1.100.1. C11 and C++17 contracts linked and executed using the same default-feature DLL.
+Clang and Clang++ with -Wall -Wextra -Werror.
+2d04d91684404b99e48298e2037f23dc068b7cacc636fd6d7fa458d530ce1f3c corduit.dll
+c3cdeecd5bd270970a6d032110c585c6e898f5e33b885fd2c06645d64f001893 corduit.dll.lib
+c0e381590fba6387fed032542e0b2472feeaed9549e32679467d0357f73a9740 ffi_contract.c
+dc4d1ae681e2eff221923eb12cf28aad9c3fc7d2b9424a20a44c7fa6aa2e3a0e corduit.h
+09f61cc72bc247a6171772cd72652eec56ca5af11398811bb01f6a56981f3e70 corduit_vpn.h
+83b4267373e56f2b10c2da8a7d4d025d56b6aaf52c13ae666ebc0377f993791d c11.exe exit=0
+ce766cb068219df7e764b1ea58e1c74e6f71c9c52ed3551637a0d3f4a72c567f cpp17.exe exit=0
+
+Tunnel regression subset from the all-feature suite. Single test thread, external cases ignored.
+595a8d25ee5fa64ef5062c8c65bdd6604e49adf173079a8f0cee0df351817015  suite-052-ack.exe
+
+tunnels-ack-1
+engine::outbound::easytier::tests::easytier_handshake_route_sync_and_data_path ... ok
+engine::outbound::easytier::tests::easytier_interop_with_reference_node ... ignored
+engine::outbound::easytier::tests::easytier_secure_mode_interop_with_reference_node ... ignored
+engine::outbound::ikev2::raw::tests::validates_and_strips_ipv4_and_ipv6_esp_headers ... ok
+engine::outbound::ikev2::tests::ikev2_cert_interop_with_strongswan ... ignored
+engine::outbound::ikev2::tests::ikev2_eap_interop_with_strongswan ... ignored
+engine::outbound::ikev2::tests::ikev2_ike_rekey_interop_with_strongswan ... ignored
+engine::outbound::ikev2::tests::ikev2_psk_interop_with_strongswan ... ignored
+engine::outbound::ikev2::tests::ikev2_session_control_interop_with_strongswan ... ignored
+engine::outbound::ikev2::tests::rekeyed_child_sa_defers_outbound_switch_until_confirmed ... ok
+engine::outbound::ip_stack::inbound::tests::mesh_tcp_drains_a_wrapped_window_over_multiple_polls_after_fin ... ok
+engine::outbound::ip_stack::inbound::tests::mesh_udp_ready_reply_is_emitted_in_the_same_poll ... ok
+engine::outbound::ip_stack::inbound::tests::mesh_udp_reclaims_idle_slots_without_evicting_live_associations ... ok
+engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ack_wrap_and_tuple_reuse_do_not_change_data_or_other_connections ... ok
+engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ipv4_recovers_when_both_acknowledgements_are_lost ... ok
+engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ipv6_recovers_when_both_acknowledgements_are_lost ... ok
+engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_sender_lives_until_detached_socket_is_released ... ok
+engine::outbound::ip_stack::wireguard_tests::abandoned_associations_release_ports_and_disconnect_wakes_waiters ... ok
+engine::outbound::ip_stack::wireguard_tests::amneziawg_interop_with_official_device ... ignored
+engine::outbound::ip_stack::wireguard_tests::amneziawg_signature_junk_and_handshake_are_separate_datagrams ... ok
+engine::outbound::ip_stack::wireguard_tests::encrypted_tunnel_demultiplexes_concurrent_udp_and_tcp_half_close_in_both_families ... ok
+engine::outbound::ip_stack::wireguard_tests::handshake_deadline_and_cancellation_release_the_setup_lock ... ok
+engine::outbound::ip_stack::wireguard_tests::idle_driver_rechecks_generation_and_polls_pending_packets ... ok
+engine::outbound::ip_stack::wireguard_tests::one_poll_delivers_a_full_udp_batch_in_order_at_each_mtu ... ok
+engine::outbound::ip_stack::wireguard_tests::rekey_delivers_late_packets_once_and_keeps_the_association ... ok
+engine::outbound::ip_stack::wireguard_tests::test_decode_base64_key ... ok
+engine::outbound::ip_stack::wireguard_tests::test_decode_base64_key_invalid ... ok
+engine::outbound::ip_stack::wireguard_tests::test_decode_base64_key_wrong_length ... ok
+engine::outbound::ip_stack::wireguard_tests::test_wireguard_outbound_missing_private_key ... ok
+engine::outbound::ip_stack::wireguard_tests::test_wireguard_outbound_new ... ok
+engine::outbound::ip_stack::wireguard_tests::test_wireguard_outbound_server_addr ... ok
+engine::outbound::ip_stack::wireguard_tests::udp_discards_wrong_peer_bad_checksum_truncation_and_padding ... ok
+engine::outbound::ip_stack::wireguard_tests::warp::warp2clash_list_checks_families_dns_mtu_and_reserved ... ok
+engine::outbound::ip_stack::wireguard_tests::warp::warp2clash_sing_box_dual_stack_and_tunneled_dns ... ignored
+engine::outbound::ip_stack::wireguard_tests::wireguard_interop_chain_negotiates_inside_the_tunnel_and_cancels_only_one_flow ... ignored
+engine::outbound::ip_stack::wireguard_tests::wireguard_interop_with_sing_box ... ignored
+engine::outbound::ip_stack::wireguard_tests::wireguard_relay_validates_position_and_inner_peer_before_dialling ... ok
+engine::outbound::ip_stack::wireguard_tests::wireguard_tcp_bulk_benchmark ... ignored
+engine::outbound::ip_stack::wireguard_tests::wireguard_udp_round_trip_benchmark ... ignored
+engine::outbound::masque::ip::control::tests::address_requests_have_unique_ids_and_withdrawals_replace_assignments ... ok
+engine::outbound::masque::ip::control::tests::advertised_ranges_are_ordered_inclusive_and_replaced_atomically ... ok
+engine::outbound::masque::ip::tests::cancellation_interrupts_a_stalled_tls_handshake_before_publication ... ok
+engine::outbound::masque::ip::tests::chain_validation_requires_numeric_unicast_and_an_entry_position ... ok
+engine::outbound::masque::ip::tests::connect_ip_upgrade_carries_both_families_full_mtu_multi_reply_and_tcp_fin ... ok
+engine::outbound::masque::ip::tests::domain_datagrams_stay_on_the_pinned_peer_until_its_route_is_withdrawn ... ok
+engine::outbound::masque::ip::tests::h2_replaces_routes_and_withdrawing_the_address_wakes_a_pending_exchange ... ok
+engine::outbound::masque::ip::tests::ipv6_routes_match_the_final_protocol_and_invalid_extensions_are_dropped ... ok
+engine::outbound::masque::ip::tests::reference_server_connect_ip_http2 ... ignored
+engine::outbound::masque::ip::tests::simultaneous_ipv4_and_ipv6_results_publish_one_udp_association ... ok
+engine::outbound::openvpn::data::tests::authenticated_window_accepts_reordering_once_and_never_wraps ... ok
+engine::outbound::openvpn::data::tests::independent_km2_gcm_vectors ... ok
+engine::outbound::openvpn::negotiate::tests::push_requires_a_unique_usable_address_cipher_and_peer ... ok
+engine::outbound::openvpn::negotiate::tests::push_validates_the_ipv6_assignment_and_mtu ... ok
+engine::outbound::openvpn::protection::tests::independent_control_vectors_and_tamper_rejection ... ok
+engine::outbound::openvpn::protection::tests::stateless_reset_and_control_ids_have_independent_authenticated_windows ... ok
+engine::outbound::openvpn::tests::authentication_failure_never_publishes_a_link ... ok
+engine::outbound::openvpn::tests::cancelled_udp_reset_releases_setup ... ok
+engine::outbound::openvpn::tests::certificate_name_verified_before_sending_credentials ... ok
+engine::outbound::openvpn::tests::control_key_configuration_is_strict_and_does_not_expose_material ... ok
+engine::outbound::openvpn::tests::http_exit_over_userspace_vpn ... ok
+engine::outbound::openvpn::tests::incompatible_chain_exits_fail_before_opening_a_vpn ... ok
+engine::outbound::openvpn::tests::openvpn_26_external_peer ... ignored
+engine::outbound::openvpn::tests::rejects_insecure_or_incomplete_profiles ... ok
+engine::outbound::openvpn::tests::tcp_framer_keeps_partial_reads_and_rejects_oversize_before_body ... ok
+engine::outbound::openvpn::tests::tcp_transport_and_both_inner_protocols ... ok
+engine::outbound::openvpn::tests::tls_auth_protects_the_tcp_control_channel ... ok
+engine::outbound::openvpn::tests::tls_crypt_udp_retransmits_with_fresh_outer_packet_ids ... ok
+engine::outbound::openvpn::tests::udp_transport_loss_reorder_and_both_inner_protocols ... ok
+engine::outbound::openvpn::tests::untrusted_server_rejected_before_sending_credentials ... ok
+engine::outbound::ssl_vpn::driver::tests::keepalive_never_masks_a_missing_probe_reply ... ok
+engine::outbound::ssl_vpn::globalprotect::tests::gpst_rejects_ambiguous_xml_external_paths_and_invalid_addresses ... ok
+engine::outbound::ssl_vpn::globalprotect::tests::gpst_routes_constrain_destinations_and_gateway_dns ... ok
+engine::outbound::ssl_vpn::negotiation::tests::honors_families_dns_mtu_and_earliest_deadline ... ok
+engine::outbound::ssl_vpn::routes::tests::overlapping_mixed_family_prefixes_keep_exclusions_and_boundaries ... ok
+engine::outbound::ssl_vpn::tests::credentials_and_tls_are_checked_before_connecting ... ok
+engine::outbound::ssl_vpn::tests::cstp_independent_tls_dual_stack_and_server_termination ... ignored
+engine::outbound::ssl_vpn::tests::cstp_network_change_releases_waiters_and_reauthenticates ... ignored
+engine::outbound::ssl_vpn::tests::dual_stack_tcp_udp_multi_reply_and_tunneled_dns_share_one_authenticated_link ... ok
+engine::outbound::ssl_vpn::tests::gpst_independent_tls_dual_stack_and_server_termination ... ignored
+engine::outbound::ssl_vpn::tests::gpst_refused_configuration_or_tunnel_never_publishes_a_session ... ok
+engine::outbound::ssl_vpn::tests::refusal_redirect_and_invalid_assignment_never_open_a_link ... ok
+engine::outbound::ssl_vpn::tests::stalled_tls_setup_is_interruptible_and_never_published ... ok
+engine::outbound::ssl_vpn::tests::untrusted_certificate_or_name_mismatch_prevents_cookie_disclosure ... ok
+e441b8a98a0364367605cc559ff7c06b62c8fade15eb25116f678fa6e237d8d8  tunnels-ack-1.log
+test result: ok. 65 passed; 0 failed; 18 ignored; 0 measured; 2537 filtered out; finished in 8.18s
+suites=1 passed=65 failed=0 ignored=18
+
+Official sing-box 1.14.11. Three test executables selected by the peer runner.
+03f365885ff8cd8f8fb807d1e579ebaf8b263d6d06a2588dabb8b12e7f4c9be0  scripts/check_sing_box.py
+221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6  sing-box.exe
+
+sing-box-ack-1
+engine::inbound::protocol::tests::sing_box_snell_v6_ingress_tcp_and_udp
+engine::inbound::protocol::tests::sing_box_tcp_and_multi_reply_udp
+engine::inbound::protocol::tests::sip022::sing_box_client_native_and_uot
+engine::outbound::anytls::tests::reference_server_anytls_tcp_and_uot
+engine::outbound::group::chain::tests::reference_server_shadowsocks_chain_carries_three_nested_aead_streams
+engine::outbound::ip_stack::wireguard_tests::warp::warp2clash_sing_box_dual_stack_and_tunneled_dns
+engine::outbound::ip_stack::wireguard_tests::wireguard_interop_chain_negotiates_inside_the_tunnel_and_cancels_only_one_flow
+engine::outbound::ip_stack::wireguard_tests::wireguard_interop_with_sing_box
+engine::outbound::naive::interop::reference_server_naive_h3_uot
+engine::outbound::naive::interop::reference_server_stream_udp
+engine::outbound::naive::tests::reference_server_naive_h2
+engine::outbound::naive::tests::reference_server_naive_h3
+engine::outbound::quic_interop::tcp::loss::sing_box_recovers_streams_through_loss_reordering_and_duplication
+engine::outbound::quic_interop::tcp::sing_box_hysteria_v1_tcp_and_udp
+engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_falls_back_from_silent_ipv4_to_ipv6
+engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_tcp_and_udp
+engine::outbound::quic_interop::tcp::sing_box_tuic_v5_tcp_and_udp
+engine::outbound::shadowtls::interop::reference_server_shadowtls_udp
+engine::outbound::shadowtls::legacy::tests::reference_server_shadowtls_legacy
+engine::outbound::snell::sing_box_snell_tcp_and_udp
+engine::outbound::snell::sing_box_snell_v6_tcp_and_udp
+engine::outbound::vless::interop::sing_box_shared_http2_streams
+engine::outbound::vless::interop::sing_box_vision_and_xudp_loopback
+engine::outbound::vless::interop::sing_box_vless_http2_and_explicit_plain_streams
+engine::outbound::vless::interop::sing_box_vless_reality_and_vision
+sing_box_srs_matches_source_and_preserves_rules_on_unsupported_updates
+authenticated_socks5_tcp_and_udp
+authenticated_socks5_uot_versions
+relay_uot_with_sing_box
+shadowsocks_2022_tcp_and_udp
+shadowsocks_tcp_and_udp
+socks5_ingress_uot_with_sing_box
+vmess_tcp_and_udp
+8a3fb09018d6e60a11eac79af6622c118d4580b3f39df6a4eaa04bf2a8671e12  sing-box-ack-1.log
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 2595 filtered out; finished in 58.22s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.72s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 6.88s
+suites=3 passed=33 failed=0 ignored=0
+
+Profile policy module, wasm32-unknown-unknown release. RUST_MIN_STACK=16777216.
+edf87594fdef0cff1c75c2c920290df7cec1250e026aba5e3e0b8e5b6e94cb33  corduit_profile_policy.wasm
+36c8cfbc29e8e9b353f696d877c464e31e614b5f8df0bf5817b2c5ad1c39ad75  route.wasm
+
+wasm-ack-unit
+dns::tests::source_label_wildcards_match_only_the_expected_retained_names
+dns::tests::local_proxy_dns_wins_over_imported_hosts_and_upstreams
+tests::local_only_policy_retains_fallback_without_dangling_references
+tests::custom_names_and_minimal_rules_are_consistent
+tests::endpoint_overrides_are_opt_in_and_only_match_retained_servers
+497cf7aeb53b9bce699b52f23bab1e0527cc434902793ce1ec55992e069a44f2  wasm-ack-unit.log
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+suites=1 passed=5 failed=0 ignored=0
+
+wasm-ack-embedded
+compiled_policy_handles_a_subscription_with_512_endpoints
+compiled_policy_rewrites_nodes_groups_dns_and_rules
+minimal_policy_with_quic_and_endpoint_dns_passes_the_engine_importer
+rust_route_example_matches_visible_http_metadata
+trusted_policy_preserves_all_endpoints_at_its_limit
+e01eadfd8c3939793b739c3ad308af993468d29d7c78e7af41ec240e0ba4d607  wasm-ack-embedded.log
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.45s
+suites=1 passed=5 failed=0 ignored=0
+
+wasm-ack-ffi
+local_ffi_applies_real_wasm_and_preserves_providers
+6a84c5166c72159f824de4062698d1811752828742738288ec4f8c78fb8ec503  wasm-ack-ffi.log
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 0.15s
+suites=1 passed=1 failed=0 ignored=0

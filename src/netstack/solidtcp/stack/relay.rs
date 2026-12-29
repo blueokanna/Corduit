@@ -25,6 +25,7 @@ const RECHECK: Duration = Duration::from_secs(1);
 const WORKER_IDLE: Duration = Duration::from_secs(3);
 
 fn missing_lease(stack: &SolidStack, key: NatKey) -> Result<()> {
+    stack.stats.udp_lease_drops.fetch_add(1, Ordering::Relaxed);
     stack.stats.record_dropped();
     if matches!(key.dst.ip(), std::net::IpAddr::V4(ip) if !stack.fake_ip_pool.is_allocatable(ip)) {
         tracing::debug!(address = %key.dst, "Dropping UDP to a reserved TUN address outside DNS interception");
@@ -157,12 +158,20 @@ impl Relays {
         }
         match table.opening.get(&key) {
             Some(pending) if pending.frames.len() >= MAX_PENDING_PER_FLOW => {
+                stack
+                    .stats
+                    .udp_relay_admission_drops
+                    .fetch_add(1, Ordering::Relaxed);
                 return Err(SolidTcpError::UdpError("UDP flow queue full".into()));
             }
             None if table.opening.len() >= MAX_OPENING
                 || table.flows.len() + table.opening.len()
                     >= MAX_ASSOCIATIONS.min(stack.config.udp.max_sessions) =>
             {
+                stack
+                    .stats
+                    .udp_relay_admission_drops
+                    .fetch_add(1, Ordering::Relaxed);
                 return Err(SolidTcpError::UdpError(
                     "UDP association limit reached".into(),
                 ));
@@ -172,6 +181,10 @@ impl Relays {
         let frame = frame(domain.as_deref());
         let bytes = frame.frame.capacity();
         if bytes > MAX_PENDING_BYTES - table.pending_bytes {
+            stack
+                .stats
+                .udp_relay_admission_drops
+                .fetch_add(1, Ordering::Relaxed);
             return Err(SolidTcpError::UdpError(
                 "UDP handshake byte limit reached".into(),
             ));
@@ -391,6 +404,15 @@ impl Shared {
                 continue;
             }
             table.flows.insert(key, Arc::new(flow));
+            let admitted = deadline - super::PROXY_HANDSHAKE_TIMEOUT;
+            self.proxy
+                .stats
+                .udp_relay_open_ns
+                .fetch_add(admitted.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            self.proxy
+                .stats
+                .udp_relay_opened
+                .fetch_add(1, Ordering::Relaxed);
             drop(table);
             self.notify();
         }

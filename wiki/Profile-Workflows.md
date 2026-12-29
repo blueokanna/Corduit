@@ -2,7 +2,7 @@
 
 [简体中文](Profile-Workflows.zh-CN.md) · [Integration guide](Home.en.md)
 
-These interfaces describe the 0.5.0 source tree. `std` includes profile transforms and WebDAV. Loading a document, accepting its policy and opening listeners are separate operations. Keep the last working profile until all three succeed.
+These interfaces describe the 0.5.2 source tree. `std` includes profile transforms and WebDAV. Loading a document, accepting its policy and opening listeners are separate operations. Keep the last working profile until all three succeed. See [rule documents, chains and the policy tree](Paths-and-Mesh.md).
 
 ## Import and activation
 
@@ -36,7 +36,7 @@ HarmonyOS, iOS and Android hosts can call these synchronous methods through `cor
 
 | Method | Contract |
 | --- | --- |
-| `profile_presets` | Pass `{}` for `catalogs`, `dns` pairs of name and DoT address, and `rules` triples of name, HTTPS URL and behavior. |
+| `profile_presets` | Pass `{}` for `catalogs`, `dns` pairs of name and DoT address, `rules` triples of name, HTTPS URL and behavior, and `applications` triples of name, domain suffixes and process names. |
 | `profile_catalog` | Select one input with `url`, `text` or `file`. Results include the resource kind, name, description, URL and tags. Listing deduplicates URLs without downloading individual resources. |
 | `profile_module_arguments` | Supply one of `text`, `file` or `url` to list up to 128 module inputs in source order. This call neither installs a module nor runs a script. |
 | `profile_copy` | Supply JSON or YAML configuration text in `source`. The result contains native profile text `json`, an import `report` and optional WASM `usage`. The call leaves files and the running engine unchanged. |
@@ -47,6 +47,8 @@ HarmonyOS, iOS and Android hosts can call these synchronous methods through `cor
 `https://son.zhiaon.top/` and `https://son.zhiaon.top/rules` select the module and rule set indexes. `https://0x0021.github.io/ClashModule/` reads `SNAPSHOT.lists`, `SNAPSHOT.qx.modules` and `EXTRA_MODS` from the page without running JavaScript. The separate `qingr.json` URL selects the shorter index. When direct access is restricted, the host can supply the response body from its own HTTPS client. Built-in downloads require verified HTTPS and HTTP 200 without redirects. Each document is limited to 16 MiB.
 
 For `profile_copy`, choose at most one of `text`, local `file` and `url`. The latter accepts HTTPS, `surge:///install-module?url=…` and `loon://import?plugin=…`. Percent-encode nested URLs. Supply a JSON/YAML array, a `rules` or `payload` list, or one rule per line. TOML accepts one nonempty `rules` or `payload` array, including arrays of tables. For example, `rules = ["DOMAIN,example.org,DIRECT"]` preserves the same order as the YAML form. `target` provides the outbound for bare domains, `+.` suffixes, IP addresses, CIDRs and conditions without an action. Explicit actions take priority.
+
+Local rule files select JSON, YAML, TOML, CSV, NDJSON, JSON5 or HJSON by extension. Set `rule_format` for pasted text, a direct HTTPS URL or to override the extension. A parse error in the selected format rejects the entire document. See [website and application routing](Paths-and-Mesh.md) for the supported columns, limits and application presets.
 
 ```toml
 [[rules]]
@@ -117,7 +119,7 @@ The host applies these settings to system proxy capture. A bypassed request can 
 }
 ```
 
-With `wasm_base64`, the default metered policy transforms `source` before the merge. Imported rules and then selected presets precede the original rules. `dns` replaces the default upstream list while preserving policies and listeners. Rule presets reference MetaCubeX MRS files on jsDelivr, fetched on activation. Review precedence, providers and skipped lines before saving. Keep returned credentials out of logs. Rust hosts can use `Config::import_portable_text`, `ProfileEdits` and `engine::resources` directly.
+With `wasm_base64`, the default metered policy transforms `source` before the merge. Imported rules and then selected presets precede the original rules. `dns` replaces the default upstream list while preserving policies and listeners. `rule_presets` accepts names from both catalogs. Entries from `applications` such as `airlane` expand offline. Entries from `rules` reference MetaCubeX MRS files on jsDelivr, fetched on activation. Review precedence, providers and skipped lines before saving. Keep returned credentials out of logs. Rust hosts can use `Config::import_portable_text`, `ProfileEdits` and `engine::resources` directly.
 
 `pre-matching` rejections run before ordinary rules. On the TUN path an eligible rule can reject a DNS question before Fake-IP allocation or a TCP SYN before the connection is established. Missing ports stay undecided during DNS handling. `extended-matching` can check an observed hostname or the visible URL of an HTTP request inside a tunnel. The original dial target stays unchanged. TLS SNI alone provides no path. A missing protocol observation cannot satisfy a negated protocol test on that transport.
 

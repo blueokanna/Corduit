@@ -24,27 +24,16 @@ pub(super) fn dial(
     server: &str,
     port: u16,
     end: Instant,
-    configure: impl FnOnce(std::net::SocketAddr) -> crate::protocol::quic::ClientConfig,
+    configure: impl Fn(std::net::SocketAddr) -> crate::protocol::quic::ClientConfig,
 ) -> Result<(std::sync::Arc<crate::protocol::quic::ClientConnection>, u64)> {
     let network = crate::common::socket::transport::begin_dial();
-    let addr = crate::common::socket::resolve_host(server, port, remaining(end)?)
-        .map_err(|e| {
-            Error::network(format!(
-                "Failed to resolve {protocol} server {server}:{port}: {e}"
-            ))
-        })?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            Error::network(format!(
-                "No addresses found for {protocol} server {server}:{port}"
-            ))
-        })?;
-    let mut config = configure(addr);
-    config.handshake_timeout = config.handshake_timeout.min(remaining(end)?);
-    let connection = crate::protocol::quic::QuicClient::new(config)
-        .connect()
-        .map_err(super::tcp::quic_setup_error)?;
+    let connection = super::quic_session::dial(server, port, end, |addr, deadline| {
+        let mut config = configure(addr);
+        config.handshake_timeout = config.handshake_timeout.min(remaining(deadline)?);
+        crate::protocol::quic::QuicClient::new(config)
+            .connect()
+            .map_err(super::tcp::quic_setup_error)
+    })?;
     if network != courierust::courierust_net::outbound::generation() {
         connection.close();
         return Err(Error::network(format!(

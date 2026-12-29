@@ -15,23 +15,45 @@ fn headers(input: &mut BufReader<TcpStream>) -> String {
     head
 }
 
-#[test]
-fn literal_cidr_forwards_large_response_without_waiting_for_origin_eof() {
-    const SIZE: usize = 512 * 1024 + 7;
-    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = origin.local_addr().unwrap();
-    let inbound = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = inbound.local_addr().unwrap();
-    let port = address.port();
-    drop(inbound);
-    api::initialize_corduit(format!(r#"{{
+fn start_mixed() -> SocketAddr {
+    // Profiles require a nonzero port. Reserve it through initialization and
+    // only retry a confirmed collision during the handoff to the listener.
+    let mut retries = 3;
+    loop {
+        let inbound = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = inbound.local_addr().unwrap();
+        let port = address.port();
+        api::initialize_corduit(format!(r#"{{
         "general":{{"mode":"rule","ipv6":false,"mixed_port":{port},"bind_address":"127.0.0.1","allow_lan":false,"log_level":"warn","tcp_concurrent":false}},
         "dns":{{"enable":false,"listen":"127.0.0.1:0","nameservers":[],"fallback":[],"enhanced_mode":"normal"}},
         "inbounds":[{{"inbound_type":"mixed","tag":"mixed","listen":"127.0.0.1","port":{port},"options":"{{}}"}}],
         "outbounds":[{{"tag":"DIRECT","outbound_type":"direct","options":"{{}}"}},{{"tag":"REJECT","outbound_type":"reject","options":"{{}}"}}],
         "rules":[{{"rule_type":"ip_cidr","payload":"127.0.0.1/32","outbound":"DIRECT","no_resolve":true}},{{"rule_type":"match","payload":"","outbound":"REJECT"}}]
     }}"#)).unwrap();
-    api::start_corduit().unwrap();
+        drop(inbound);
+        match api::start_corduit() {
+            Ok(()) => return address,
+            Err(error)
+                if retries > 0
+                    && error
+                        .to_string()
+                        .contains(&format!("Failed to bind Mixed listener to {address}:"))
+                    && TcpListener::bind(address)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
+            {
+                retries -= 1;
+            }
+            Err(error) => panic!("cannot start mixed listener: {error}"),
+        }
+    }
+}
+
+#[test]
+fn literal_cidr_forwards_large_response_without_waiting_for_origin_eof() {
+    const SIZE: usize = 512 * 1024 + 7;
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = origin.local_addr().unwrap();
+    let address = start_mixed();
     let (received, release) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let mut socket = BufReader::new(origin.accept().unwrap().0);

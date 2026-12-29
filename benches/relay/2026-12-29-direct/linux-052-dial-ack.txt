@@ -1,0 +1,76 @@
+Linux x86_64 isolated guest. Rust 1.97.0, debug build, no incremental compilation.
+The stop trials block all configured address families. The race trials leave only the winning family reachable.
+SYN counts are ordered IPv4, IPv6. TLS observation occurs at the first ClientHello byte.
+Headscale runs with direct UDP blocked. LocalSend runs in two namespaces with ordinary and strict TUN routes.
+The guest has no separate desktop DNS server. Tests supply literal DNS and local host answers.
+
+after
+3bbbb8ae99dfc2492e647a40856a8cc4b353335c0f86c3ac2cdd4d4fec7db6f6  linux-052-ack-after.log
+70149052a0b17f8a93d309d9caae1a0a89e6daebab53544ce348fb53159ab9d3  localsend-cli
+9e73003c6e5cbb3e5897c4772b715b82b1ba968a209e890fcf43ec0f058b6e77  guest-052-ack.tar.gz
+Linux 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026 x86_64
+rustc 1.97.0 (2d8144b78 2026-07-07)
+36fce8f2a97285a92bc16bd596ee1395d1318c8a89441df79b1513fcff51c242  target/debug/libcorduit.so
+68788ec529cc7e19141d1be364cfb285ac3eb8af1c262f8bb03c91a9edcff167  scripts/check_derp_cancel.py
+{"syn_sent": [1, 0], "stop_ms": 97, "remaining": [0, 0]}
+{"syn_sent": [0, 1], "stop_ms": 94, "remaining": [0, 0]}
+{"syn_sent": [1, 1], "stop_ms": 94, "remaining": [0, 0]}
+{"winner": 4, "syn_during_tls": [0, 0], "remaining": [0, 0]}
+{"winner": 6, "syn_during_tls": [0, 0], "remaining": [0, 0]}
+{"syn_sent": [1, 0], "stop_ms": 94, "remaining": [0, 0]}
+{"syn_sent": [0, 1], "stop_ms": 96, "remaining": [0, 0]}
+{"syn_sent": [1, 1], "stop_ms": 97, "remaining": [0, 0]}
+{"winner": 4, "syn_during_tls": [0, 0], "remaining": [0, 0]}
+{"winner": 6, "syn_during_tls": [0, 0], "remaining": [0, 0]}
+{"syn_sent": [1, 0], "stop_ms": 95, "remaining": [0, 0]}
+{"syn_sent": [0, 1], "stop_ms": 97, "remaining": [0, 0]}
+{"syn_sent": [1, 1], "stop_ms": 95, "remaining": [0, 0]}
+{"winner": 4, "syn_during_tls": [0, 0], "remaining": [0, 0]}
+{"winner": 6, "syn_during_tls": [0, 0], "remaining": [0, 0]}
+
+interop
+b3178737ec3bea9cbeca09935846b5e1c6eaaba6659451329aa8fc8351136ee5  linux-052-ack-interop.log
+9e73003c6e5cbb3e5897c4772b715b82b1ba968a209e890fcf43ec0f058b6e77  guest-052-ack.tar.gz
+36fce8f2a97285a92bc16bd596ee1395d1318c8a89441df79b1513fcff51c242  target/debug/libcorduit.so
+936d338c1fa40a011d2bbe0130d12180363d53db43669f6d5b96727bd070aee0  scripts/check_headscale.py
+c0a79d5aa74c2013632e6010ee60db76146e539126bb4f4af8f3496284982d86  scripts/check_localsend.py
+70149052a0b17f8a93d309d9caae1a0a89e6daebab53544ce348fb53159ab9d3  localsend-cli
+b40becb5d94675a05fa7ec11a5ccd0c5c92ecaf03aee80afd3b0c05ef1cfe746  headscale_0.29.9_linux_amd64
+0876645c7ef4cfc3d58245e3aebf19a75f39af3c3d0d1b2939616cdef1967952  target/debug/deps/corduit-7ae816b0ef790726
+test common::socket::tests::racing_dials_every_candidate ... ok
+test common::socket::tests::racing_does_not_restart_an_expired_budget ... ok
+test common::socket::tests::racing_is_local_to_the_dial_and_scoped_cancellation_covers_literals ... ok
+test common::socket::tests::racing_limits_concurrent_dials ... ok
+test common::socket::tests::racing_preserves_the_last_completed_error ... ok
+test common::socket::tests::racing_refills_after_asynchronous_refusals_and_reports_the_socket_error ... ok
+test common::socket::tests::racing_rejects_empty_candidates_and_zero_timeout ... ok
+test common::socket::tests::racing_reports_a_worker_that_exits_without_a_result ... ok
+test common::socket::tests::racing_survives_a_failed_candidate ... ok
+test common::socket::tests::racing_timeout_does_not_report_an_earlier_refusal ... ok
+test common::socket::tests::racing_tries_later_addresses_and_keeps_both_families_in_the_first_pair ... ok
+test engine::outbound::ip_stack::inbound::tests::mesh_tcp_drains_a_wrapped_window_over_multiple_polls_after_fin ... ok
+test engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ack_wrap_and_tuple_reuse_do_not_change_data_or_other_connections ... ok
+test engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ipv4_recovers_when_both_acknowledgements_are_lost ... ok
+test engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ipv6_recovers_when_both_acknowledgements_are_lost ... ok
+test engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_sender_lives_until_detached_socket_is_released ... ok
+test engine::outbound::tailscale::tests::mesh_tests::mesh_tcp_forwards_an_initiated_connection_and_reply_after_fin ... ok
+test result: ok. 103 passed; 0 failed; 23 ignored; 0 measured; 2300 filtered out; finished in 6.42s
+trial=1
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2424 filtered out; finished in 8.01s
+Headscale passed with three registrations, verified clients and direct UDP blocked
+trial=2
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2424 filtered out; finished in 7.99s
+Headscale passed with three registrations, verified clients and direct UDP blocked
+trial=3
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2424 filtered out; finished in 7.99s
+Headscale passed with three registrations, verified clients and direct UDP blocked
+normal dual_stack_capture=ok ipv6_multicast=ok ula_tcp=ok
+{"direction": "normal-out", "bytes": 1048579, "sha256": "eb153db92a99bcb423c7ad33e83dd9fc9130e4359a50e68a1704253ac52f21da", "receiver_announcements": 6, "alias_discovery": true}
+{"direction": "normal-in", "bytes": 1048579, "sha256": "04971ed60a1ffbc9e72785dd439b58f4a86d39340bea6ed3002d654b1fe4172b", "receiver_announcements": 6, "alias_discovery": true}
+normal dns_before_and_after=A+AAAA
+normal routes_restored=ok
+strict dual_stack_capture=ok ipv6_multicast=ok ula_tcp=ok
+{"direction": "strict-out", "bytes": 1048579, "sha256": "9d21927a409a8b2f72f20900888b03b35e3fc34d18f91e132305ede9738ea282", "receiver_announcements": 6, "alias_discovery": true}
+{"direction": "strict-in", "bytes": 1048579, "sha256": "cbf61ccbd1929846a91c3b7044556896be6de167a8b436db0f213944c72167e2", "receiver_announcements": 6, "alias_discovery": true}
+strict dns_before_and_after=A+AAAA
+strict routes_restored=ok

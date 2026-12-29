@@ -1,0 +1,46 @@
+Windows 11 x64, standalone Tailscale derper 1.104.4, local library and independent TLS identities.
+b9295882ebf5ea0f30650746b2e23fb6c995be0ff7a2d0e94d4cc88e1993c7ea  scripts/check_derper.py
+7b0350cca0fcf03b84b696e314bbeb1f2df39235f83efffb38006152beffe86e  scripts/check_mesh_upgrade.py
+56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65  derper-1.104.4.exe
+69bb232366556ea0a27ecc55eb9197f76657b38317df05a62ea0146e7ec903a7  corduit-052-v6.dll
+With --in-flight. Each outage follows 4096 verified bytes each way. TCP stays connected through both FINs.
+UDP counts cover 8 distinct packets sent immediately before and 8 after stopping the selected process. No harness retransmission.
+Regional drop counters are cumulative across both devices for the current trial. They do not measure end-to-end UDP loss.
+
+trial=1
+fdf4f778d01b06370284ec9bd1c2a403b1e6edc2ecffcfcbae006a39e4dd5f7e  derper-cut-052-1.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1198, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1185, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 1}
+
+trial=2
+9f22432b4b7c25b6259b7c96f7fe1f5bf08d984f81948564c33e4378e5e5894a  derper-cut-052-2.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1196, "udp_sent": [8, 8], "udp_delivered": [6, 8], "udp_echoed": [6, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 2}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1185, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 2}
+
+trial=3
+6b4b7c4c3f99387581373231f275e5d7a1df076c7336f6532434306acaf488d6  derper-cut-052-3.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1160, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1181, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+trial=4
+ef8c07e77972b1108a8b9b871ccb37b3acaf39f660983f6ed19aebcb23f69dfc  derper-cut-052-4.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1181, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 1}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1196, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 6}
+
+Without --in-flight. Wait for both devices before each request.
+85f4dcb8da5bc6feaed43e6017fef585f2a039ed2712e6d38b5ad37da40de8ac  derper-recheck-052.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}

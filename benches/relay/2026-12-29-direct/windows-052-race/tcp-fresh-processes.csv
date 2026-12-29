@@ -1,0 +1,16 @@
+2026-12-30T00:21:26.4198667+08:00,1,reference,0,
+2026-12-30T00:21:34.8175893+08:00,1,candidate,0,
+2026-12-30T00:21:43.4423424+08:00,2,candidate,2,cargo rustc
+2026-12-30T00:22:09.5190144+08:00,2,reference,13,cargo rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc
+2026-12-30T00:22:37.8069418+08:00,3,reference,5,cargo cargo cargo rustc rustc
+2026-12-30T00:23:07.5220730+08:00,3,candidate,17,cargo cargo rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc
+2026-12-30T00:23:33.0893430+08:00,4,candidate,20,cargo cargo cl rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc
+2026-12-30T00:23:59.9935097+08:00,4,reference,20,cargo cargo cl rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc rustc
+2026-12-30T00:24:28.8210549+08:00,5,reference,11,cargo cargo cl cl link rustc rustc rustc rustc rustc rustc
+2026-12-30T00:24:54.0301923+08:00,5,candidate,2,cargo rustc
+2026-12-30T00:25:17.5897769+08:00,6,candidate,4,cargo cargo rustc rustc
+2026-12-30T00:25:41.2571454+08:00,6,reference,2,cargo rustc
+2026-12-30T00:26:05.3515279+08:00,7,reference,5,cargo cargo cargo rustc rustc
+2026-12-30T00:26:29.8968267+08:00,7,candidate,2,cargo rustc
+2026-12-30T00:26:53.5679281+08:00,8,candidate,2,cargo rustc
+2026-12-30T00:27:17.3658466+08:00,8,reference,2,cargo rustc

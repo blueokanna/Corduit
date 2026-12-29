@@ -321,7 +321,7 @@ fn handle_http_request(req: Request<Body>, token: &str) -> Response<Body> {
         return cors_response(StatusCode::NO_CONTENT);
     }
 
-    let path = req.uri.path().to_string();
+    let path = req.uri.path();
 
     if req.method == Method::GET && path == "/health" {
         return json_response(StatusCode::OK, r#"{"ok":true}"#);
@@ -694,6 +694,17 @@ mod tests {
         assert!(body.contains("\"ok\":true"));
         h.stop();
         assert!(!h.is_running());
+    }
+
+    #[test]
+    fn speed_is_an_authenticated_method_only() {
+        let h = spawn_test_server();
+        for path in ["/speed", "/speed/app.js", "/speed/style.css"] {
+            assert_eq!(http_request(h.addr(), "GET", path, None, "").0, 404);
+        }
+        let request = r#"{"method":"measure_speed","params":{"path":"direct"}}"#;
+        assert_eq!(post_rpc(h.addr(), None, request).0, 401);
+        h.stop();
     }
 
     #[test]

@@ -1,5 +1,5 @@
 mod udp;
-use super::udp_sessions::UdpSessions;
+use super::udp_sessions::{ServerPreference, UdpSessions};
 use crate::common::stream::BoxStream;
 use crate::common::stream::handshake::{Handshake, left};
 use crate::engine::config::OutboundConfig;
@@ -46,6 +46,7 @@ pub struct ShadowsocksOutbound {
     /// The SIP003 plugin shaping this node's stream, if the profile names one.
     plugin: Plugin,
     udp_sessions: UdpSessions<udp::Session>,
+    udp_server: ServerPreference,
 }
 
 impl OutboundProxy for ShadowsocksOutbound {
@@ -68,6 +69,7 @@ impl OutboundProxy for ShadowsocksOutbound {
     }
 
     fn disconnect(&self) -> Result<()> {
+        self.udp_server.clear();
         self.udp_sessions.disconnect();
         if let Some(client) = &self.uot {
             client.disconnect();
@@ -170,12 +172,19 @@ impl ShadowsocksOutbound {
     }
 
     fn connect_transport(&self, timeout: Duration) -> Result<BoxStream> {
+        let network = crate::common::socket::transport::begin_dial();
         let transport = self.plugin.wrap(&self.server, self.port, timeout)?;
         // A plain dial already armed both timeouts. A plugin can install its
         // own transport while negotiating, so apply them to the final wrapper.
         if !matches!(self.plugin, Plugin::None) {
             transport.set_read_timeout(Some(timeout))?;
             transport.set_write_timeout(Some(timeout))?;
+        } else if self.udp_enabled
+            && self.uot.is_none()
+            && self.server.parse::<std::net::IpAddr>().is_err()
+            && let Some(address) = transport.peer_addr()
+        {
+            self.udp_server.connected(address, network);
         }
         Ok(transport)
     }
@@ -268,6 +277,7 @@ impl ShadowsocksOutbound {
             uot: opts.uot.map(super::uot::Client::new),
             plugin: opts.plugin,
             udp_sessions: UdpSessions::new(),
+            udp_server: ServerPreference::default(),
             tag: config.tag,
         })
     }

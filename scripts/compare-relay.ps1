@@ -11,12 +11,14 @@ param(
     [switch]$RouteRules,
     [switch]$TraceStages,
     [switch]$ReuseFirstTunnel,
+    [switch]$FreshTransfers,
     [switch]$Record,
     [ValidateSet('1.19.35', '1.19.36')][string]$MihomoVersion = '1.19.35',
     [ValidateSet('1.14.10', '1.14.11')][string]$SingBoxVersion = '1.14.10',
     [ValidateSet('5.53.0')][string]$V2RayVersion,
     [switch]$AllTcpPeers,
     [string]$TcpBaseline,
+    [switch]$TcpPair,
     [switch]$TcpRecovery,
     [string]$ProcessLog,
     [string]$StartProcessLog,
@@ -39,6 +41,9 @@ if (($ProcessLog -or $ShutdownLog) -and ($Record -or $RouteRules -or ($Socks5Udp
 if ($ReuseFirstTunnel -and ($Record -or $Socks5Udp -or $RouteRules -or $ShadowsocksIdle)) {
     throw 'Use -ReuseFirstTunnel with a standalone TCP workload.'
 }
+if ($FreshTransfers -and ($ReuseFirstTunnel -or $Record -or $Socks5Udp -or $RouteRules -or $ShadowsocksIdle -or $TcpRecovery)) {
+    throw 'Use -FreshTransfers with a standalone TCP workload and separate connections for upload, download and duplex.'
+}
 if ($ShadowsocksBaseline -and !$ShadowsocksIdle) {
     throw 'Use -ShadowsocksBaseline with -ShadowsocksIdle.'
 }
@@ -48,8 +53,8 @@ if ($PSBoundParameters.ContainsKey('ShadowsocksMethod') -and !$ShadowsocksIdle) 
 if ($ShadowsocksIdle -and ($RouteRules -or $Record -or $TraceStages -or $Socks5Udp -or $ConcordOnly -or $V2RayVersion)) {
     throw 'Run -ShadowsocksIdle separately from the other workloads.'
 }
-if ($TraceStages -and ($Record -or $Socks5Udp -or !($RouteRules -or $ConcordOnly))) {
-    throw 'Use -TraceStages with -RouteRules or -ConcordOnly for a separate diagnostic run.'
+if ($TraceStages -and ($Record -or $Socks5Udp -or !($RouteRules -or $ConcordOnly -or $TcpPair))) {
+    throw 'Use -TraceStages with -RouteRules, -TcpPair or -ConcordOnly for a separate diagnostic run.'
 }
 if (($RouteRules -or $Record) -and ($Socks5Udp -or $ConcordOnly)) {
     throw 'Use -Record or -RouteRules separately from -Socks5Udp and -ConcordOnly.'
@@ -63,13 +68,17 @@ if ($V2RayVersion -and ($UdpBaseline -or $ConcordOnly -or $Record)) {
 if ($AllTcpPeers -and (!$V2RayVersion -or $Socks5Udp -or $RouteRules)) {
     throw 'Use -AllTcpPeers with -V2RayVersion and the default TCP workload.'
 }
-if ($TcpBaseline -and ($Socks5Udp -or $RouteRules -or $Record -or $TraceStages -or $ConcordOnly -or $V2RayVersion -or $ShadowsocksIdle)) {
+if ($TcpBaseline -and ($Socks5Udp -or $RouteRules -or $Record -or ($TraceStages -and !$TcpPair) -or $ConcordOnly -or $V2RayVersion -or $ShadowsocksIdle)) {
     throw 'Use -TcpBaseline with TCP throughput or recovery comparisons.'
+}
+if ($TcpPair -and (!$TcpBaseline -or $TcpRecovery -or $ReuseFirstTunnel)) {
+    throw 'Use -TcpPair with -TcpBaseline and eight dedicated parallel download tunnels.'
 }
 if ($TcpRecovery -and ($ConcordOnly -or $Socks5Udp -or $RouteRules -or $Record -or $TraceStages -or $ReuseFirstTunnel -or $ShadowsocksIdle -or $V2RayVersion)) {
     throw 'Run -TcpRecovery with the standard peer set and optional -TcpBaseline.'
 }
-if (($AllTcpPeers -or $TcpBaseline) -and !$PSBoundParameters.ContainsKey('Rounds')) { $Rounds = 10 }
+if ($TcpPair -and !$PSBoundParameters.ContainsKey('Rounds')) { $Rounds = 8 }
+elseif (($AllTcpPeers -or $TcpBaseline) -and !$PSBoundParameters.ContainsKey('Rounds')) { $Rounds = 10 }
 if ($UdpBaseline -and !$PSBoundParameters.ContainsKey('Rounds')) { $Rounds = 12 }
 if ($ShadowsocksBaseline -and !$PSBoundParameters.ContainsKey('Rounds')) { $Rounds = 5 }
 $ssPassword = if ($ShadowsocksMethod -eq 'aes-128-gcm') { 'corduit-bench-local' }
@@ -209,6 +218,8 @@ function Wait-RelayPort($Proxy, $Name, $Port) {
 }
 
 function Invoke-RelayTrial($Name, $Round, $Policy = '', [int]$BackendPort = 0) {
+    $label = $Name
+    if ($TcpPair) { $Name = @{reference='baseline'; candidate='corduit'}[$label] }
     $dir = (New-Item -ItemType Directory -Path (Join-Path $root "$Round-$Name-$Policy")).FullName
     $port = New-LoopbackPort
     $arguments = switch ($Name) {
@@ -305,9 +316,15 @@ $routing
     }
     $info = New-RelayCommand (Join-Path $root "$Name.exe") $arguments $dir
     $info.RedirectStandardInput = $true
+    $collectIo = $TraceStages -and $TcpPair -and $Name -eq 'corduit'
+    if ($collectIo) {
+        $info.EnvironmentVariables['CORDUIT_RELAY_IO_STATS'] = '1'
+        $info.RedirectStandardError = $true
+    }
     $proxy = Start-RelayProcess $info $ProcessorMask
     $measured = $false
     try {
+        if ($collectIo) { $ioOutput = $proxy.StandardError.ReadToEndAsync() }
         Wait-RelayPort $proxy "Round $Round $Name" $port
         if ($ProcessorMask -and $proxy.ProcessorAffinity.ToInt64() -ne $ProcessorMask) {
             throw "$Name did not inherit processor mask $ProcessorMask"
@@ -335,6 +352,7 @@ $routing
             else { '' }
         if ($TraceStages) { $driverArgs = "$driverArgs --trace-stages".Trim() }
         if ($ReuseFirstTunnel) { $driverArgs = "$driverArgs --reuse-first-tunnel".Trim() }
+        if ($FreshTransfers) { $driverArgs = "$driverArgs --fresh-transfers".Trim() }
         $load = New-RelayCommand (Join-Path $root 'corduit.exe') $driverArgs $clientDir
         $load.EnvironmentVariables['CORDUIT_BENCH_PROXY'] = "127.0.0.1:$port"
         $load.EnvironmentVariables['CORDUIT_BENCH_PID'] = [string]$proxy.Id
@@ -383,7 +401,7 @@ $routing
             }
             if ($RouteRules) { $line = "policy=$Policy $line" }
             $measured = $true
-            "round=$Round name=$Name $line"
+            "round=$Round name=$label $line"
         } finally {
             if (!$client.HasExited) { $client.Kill(); $client.WaitForExit() }
             $client.Dispose()
@@ -399,10 +417,15 @@ $routing
                 if ($timer) {
                     $timer.Stop()
                     $code = if ($exited) { $proxy.ExitCode } else { 'timeout' }
-                    $shutdownWriter.WriteLine("round=$Round name=$Name elapsed_ns=$($timer.Elapsed.Ticks * 100) exit=$code")
+                    $shutdownWriter.WriteLine("round=$Round name=$label elapsed_ns=$($timer.Elapsed.Ticks * 100) exit=$code")
                 }
                 if ($measured -and (!$exited -or $proxy.ExitCode -ne 0)) {
                     throw "Round $Round $Name did not shut down cleanly"
+                }
+                if ($measured -and $collectIo) {
+                    $counters = @($ioOutput.GetAwaiter().GetResult() -split '\r?\n' | Where-Object { $_ -match '^relay_io=\{.*\}$' })
+                    if ($counters.Count -ne 1) { throw "Round $Round missing relay I/O counters. Build the diagnostic driver with --features relay-diagnostics." }
+                    "diagnostic=$Round name=$label $($counters[0])"
                 }
             }
         } finally {
@@ -464,6 +487,7 @@ $startProcessWriter = $null
 $shutdownWriter = $null
 $root = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "..\target\relay-$([guid]::NewGuid())")).FullName
 try {
+    if ($FreshTransfers -and !$TcpPair) { 'tcp_mode=fresh' }
     if ($ProcessLog) { $processWriter = New-TrialLog $ProcessLog }
     if ($StartProcessLog) { $startProcessWriter = New-TrialLog $StartProcessLog }
     if ($ShutdownLog) { $shutdownWriter = New-TrialLog $ShutdownLog }
@@ -477,6 +501,29 @@ try {
     $driverDigest = (Get-FileHash -LiteralPath $Driver).Hash
     Copy-Item -LiteralPath $Driver -Destination $driverCopy
     Assert-ReleaseHash $driverCopy $driverDigest
+    if ($TcpBaseline) {
+        $baseline = Join-Path $root 'baseline.exe'
+        $baselineDigest = (Get-FileHash -LiteralPath $TcpBaseline).Hash
+        Copy-Item -LiteralPath $TcpBaseline -Destination $baseline
+        Assert-ReleaseHash $baseline $baselineDigest
+        if ($driverDigest -eq $baselineDigest) { throw 'TCP baseline and current build are identical' }
+    }
+    if ($TcpPair) {
+        # Run both builds with the same driver. Alternate which runs first.
+        $mode = if ($FreshTransfers) { 'fresh' } else { 'reused' }
+        "mode=proxy-pair proxy_mask=$ProcessorMask driver_mask=$DriverProcessorMask reference_mode=$mode candidate_mode=$mode"
+        "reference SHA-256: $baselineDigest"
+        "candidate SHA-256: $driverDigest"
+        "driver SHA-256: $driverDigest"
+        $pair = 'reference','candidate'
+        for ($round = 1; $round -le $Rounds; $round++) {
+            Invoke-MeasuredTrial $pair[($round - 1) % 2] $round
+            Invoke-MeasuredTrial $pair[$round % 2] $round
+        }
+        Assert-ReleaseHash $driverCopy $driverDigest
+        Assert-ReleaseHash $baseline $baselineDigest
+        return
+    }
     if ($V2RayVersion) {
         Expand-ReleaseExe 'v2ray-windows-64.zip' `
             '46ee170d031ea3be79cc583e61e6335a612e4c87925deed2a7179b0a5fb79f60' `
@@ -611,11 +658,6 @@ try {
         return
     }
     if ($TcpBaseline) {
-        $baseline = Join-Path $root 'baseline.exe'
-        $baselineDigest = (Get-FileHash -LiteralPath $TcpBaseline).Hash
-        Copy-Item -LiteralPath $TcpBaseline -Destination $baseline
-        Assert-ReleaseHash $baseline $baselineDigest
-        if ($driverDigest -eq $baselineDigest) { throw 'TCP baseline and current build are identical' }
         "Corduit baseline SHA-256: $baselineDigest"
         $engines += 'baseline'
     }

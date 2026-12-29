@@ -126,46 +126,63 @@ impl Jobs {
                 slot,
             } = queue.waiting.pop_front().unwrap();
             drop(queue);
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let key = {
-                    let connection = conn.read();
-                    if connection.is_closed() {
-                        return Ok(());
-                    }
-                    connection.key
-                };
-                let deadline = started + PROXY_HANDSHAKE_TIMEOUT;
-                let domain = if recover {
-                    // Queue delay must not consume the whole client-prefix budget.
-                    let probe_deadline = deadline.min(Instant::now() + sniff::TIMEOUT);
-                    match proxy.recover_fake_ip_name(&conn, probe_deadline) {
-                        Ok(name) => Some(name),
-                        Err(RecoveryError::Drop) => {
-                            if proxy.tcp_manager.silent_discard(key, &conn) {
-                                proxy.stats.record_dropped();
-                            }
+            let waited = started.elapsed();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> super::Result<()> {
+                    let key = {
+                        let connection = conn.read();
+                        if connection.is_closed() {
                             return Ok(());
                         }
-                        Err(reason) => {
-                            if proxy.reset_tcp_flow(&conn)
-                                && matches!(
-                                    reason,
-                                    RecoveryError::Timeout | RecoveryError::NoHostname
-                                )
-                                && let Some(suppressed) = miss_log.admit()
-                            {
-                                tracing::warn!(address = %key.dst, ?reason, suppressed, "No active Fake-IP lease and no usable TCP hostname");
+                        connection.key
+                    };
+                    let deadline = started + PROXY_HANDSHAKE_TIMEOUT;
+                    let domain = if recover {
+                        // Queue delay must not consume the whole client-prefix budget.
+                        let probe_deadline = deadline.min(Instant::now() + sniff::TIMEOUT);
+                        match proxy.recover_fake_ip_name(&conn, probe_deadline) {
+                            Ok(name) => Some(name),
+                            Err(RecoveryError::Drop) => {
+                                if proxy.tcp_manager.silent_discard(key, &conn) {
+                                    proxy.stats.record_dropped();
+                                }
+                                return Ok(());
                             }
-                            return Ok(());
+                            Err(reason) => {
+                                if proxy.reset_tcp_flow(&conn)
+                                    && matches!(
+                                        reason,
+                                        RecoveryError::Timeout | RecoveryError::NoHostname
+                                    )
+                                    && let Some(suppressed) = miss_log.admit()
+                                {
+                                    tracing::warn!(address = %key.dst, ?reason, suppressed, "No active Fake-IP lease and no usable TCP hostname");
+                                }
+                                return Ok(());
+                            }
                         }
-                    }
-                } else {
-                    domain
-                };
-                let stream = proxy
-                    .establish_proxy_connection(key, domain, observed, dscp, &conn, deadline)?;
-                pool.insert(&proxy, Arc::clone(&conn), stream, slot)
-            }));
+                    } else {
+                        domain
+                    };
+                    let (stream, connect, socks) = proxy
+                        .establish_proxy_connection(key, domain, observed, dscp, &conn, deadline)?;
+                    pool.insert(&proxy, Arc::clone(&conn), stream, slot)?;
+                    proxy
+                        .stats
+                        .tcp_proxy_queue_ns
+                        .fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+                    proxy
+                        .stats
+                        .tcp_proxy_connect_ns
+                        .fetch_add(connect.as_nanos() as u64, Ordering::Relaxed);
+                    proxy
+                        .stats
+                        .tcp_proxy_socks_ns
+                        .fetch_add(socks.as_nanos() as u64, Ordering::Relaxed);
+                    proxy.stats.tcp_proxy_opened.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            ));
             match outcome {
                 Ok(Ok(())) => (),
                 Ok(Err(error)) => {

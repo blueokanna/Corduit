@@ -4,8 +4,10 @@ use super::{
     Arc, Duration, Error, Md5, Result, Sha1, SsrConfig, SsrCrypto, SsrMethod, SsrProtocol,
     TargetAddr, UdpReplySink, UdpSessions, address_header, ct_eq, hmac_truncated,
 };
-use crate::common::{datagram, socket};
-use crate::engine::outbound::udp_sessions::{SessionSink, matches_source, validate};
+use crate::common::datagram;
+use crate::engine::outbound::udp_sessions::{
+    ServerPreference, SessionSink, matches_source, validate,
+};
 use parking_lot::Mutex;
 use std::io::ErrorKind;
 use std::net::UdpSocket;
@@ -122,20 +124,10 @@ impl Codec {
     }
 }
 
-fn open(settings: &SsrConfig) -> Result<UdpSocket> {
-    let server = socket::resolve_host(&settings.server, settings.port, TIMEOUT)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::network("No address for SSR server"))?;
-    let socket = socket::udp_bind_for(([0; 4], 0).into(), POLL, Some(server.ip()))?;
-    socket.set_write_timeout(Some(TIMEOUT))?;
-    socket.connect(server)?;
-    Ok(socket)
-}
-
 pub(super) struct Relay {
     codec: Arc<Codec>,
     sessions: UdpSessions<Session>,
+    pub(super) server: ServerPreference,
 }
 
 impl Relay {
@@ -148,11 +140,22 @@ impl Relay {
         Ok(Self {
             codec: Arc::new(Codec::new(method, password, protocol, param)?),
             sessions: UdpSessions::new(),
+            server: ServerPreference::default(),
         })
     }
 
     pub(super) fn disconnect(&self) {
+        self.server.clear();
         self.sessions.disconnect();
+    }
+
+    fn open(&self, settings: &SsrConfig) -> Result<UdpSocket> {
+        self.server.open(
+            &settings.server,
+            settings.port,
+            Instant::now() + TIMEOUT,
+            POLL,
+        )
     }
 
     pub(super) fn exchange(
@@ -162,7 +165,7 @@ impl Relay {
         data: &[u8],
     ) -> Result<Vec<u8>> {
         let wire = self.codec.packet(target, data)?;
-        let socket = open(settings)?;
+        let socket = self.open(settings)?;
         datagram::send(&socket, &wire)?;
         self.receive(&socket, target, TIMEOUT)
     }
@@ -194,7 +197,7 @@ impl Relay {
             .sessions
             .get_or_open(sink, target, "corduit-ssr-udp", |sink| {
                 let session = Session {
-                    socket: open(settings)?,
+                    socket: self.open(settings)?,
                     codec: self.codec.clone(),
                     target: target.clone(),
                     sink,

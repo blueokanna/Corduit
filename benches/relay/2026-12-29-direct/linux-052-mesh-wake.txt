@@ -1,0 +1,23 @@
+f581acf252ac504c8f3fba17bf0af30a1a4a08634107bb7bc35e038f1b9b616c  guest-052-wake.tar.gz
+23d0bfc8ab47c9c545c24cc9e353ed63af4507f4a60d3161f127ae3331410cc9  target/release/libcorduit.so
+abc072006d903cf6048ecdfded710bae280af9e8df768c55e8f64afa3b6a9178  scripts/check_private_mesh.py
+Linux 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026 x86_64
+rustc 1.97.0 (2d8144b78 2026-07-07)
+trial=1
+port-preserving passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+remapped passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+ipv6 passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+authenticated SNAT port change 42000 -> 42011 in 7244 ms
+roaming passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+trial=2
+port-preserving passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+remapped passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+ipv6 passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+authenticated SNAT port change 42000 -> 42011 in 7225 ms
+roaming passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+trial=3
+port-preserving passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+remapped passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+ipv6 passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh
+authenticated SNAT port change 42000 -> 42011 in 7245 ms
+roaming passed, bidirectional ICE, 12 dual-stack UDP exchanges and 6 TCP streams via IPv4, IPv6 and .mesh

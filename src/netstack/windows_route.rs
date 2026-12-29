@@ -16,6 +16,15 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
+// LocalSend, mDNS, LLMNR and SSDP share the physical /4 route. Preserve
+// existing, more specific routes chosen by other software for each group.
+const DISCOVERY: [Ipv4Addr; 4] = [
+    Ipv4Addr::new(224, 0, 0, 167),
+    Ipv4Addr::new(224, 0, 0, 251),
+    Ipv4Addr::new(224, 0, 0, 252),
+    Ipv4Addr::new(239, 255, 255, 250),
+];
+
 pub(crate) fn sanitize_interface_name(name: &str) -> Result<&str, String> {
     if name.is_empty() || name.len() > 128 {
         return Err("invalid interface name: must be 1..=128 bytes".into());
@@ -171,7 +180,7 @@ impl WindowsRouteManager {
                 .chain(excluded_ips.iter().map(|ip| IpNet::from(IpAddr::V4(*ip))))
                 .collect::<Vec<_>>(),
         );
-        self.install(tun, v6, network.gateway6, network.localsend, &prefixes)
+        self.install(tun, v6, network.gateway6, network.multicast, &prefixes)
             .map_err(|error| match self.disable_global_mode() {
                 Ok(()) => error,
                 Err(rollback) => format!("{error}, rollback failed: {rollback}"),
@@ -183,11 +192,11 @@ impl WindowsRouteManager {
         tun: u64,
         v6: Option<u64>,
         gateway6: Ipv6Addr,
-        localsend: Option<Route>,
+        multicast: Option<Route>,
         exclusions: &[IpNet],
     ) -> Result<(), String> {
         use crate::tun_config::{capture_prefixes, outside_system_bypass};
-        self.preserve_localsend(tun, localsend)?;
+        self.preserve_discovery(tun, multicast)?;
         for prefix in exclusions
             .iter()
             .copied()
@@ -230,18 +239,28 @@ impl WindowsRouteManager {
         Ok(())
     }
 
-    fn preserve_localsend(&mut self, tun: u64, route: Option<Route>) -> Result<(), String> {
+    fn preserve_discovery(&mut self, tun: u64, route: Option<Route>) -> Result<(), String> {
         let Some(route) = route else {
             return Ok(());
         };
-        let IpAddr::V4(destination) = route.prefix.addr() else {
-            return Ok(());
-        };
         let index = native::index(tun)?;
+        for destination in DISCOVERY {
+            self.preserve_group(tun, index, destination, route)?;
+        }
+        Ok(())
+    }
+
+    fn preserve_group(
+        &mut self,
+        tun: u64,
+        index: u32,
+        destination: Ipv4Addr,
+        route: Route,
+    ) -> Result<(), String> {
         // Winsock can reuse a path whose interface differs from the route table.
         // Keep Wintun's DNS preference and route only the discovery group to the LAN.
         if native::best_ipv4_interface(destination)? == index {
-            self.add(route.prefix, route.interface, route.via)?;
+            self.add(IpAddr::V4(destination).into(), route.interface, route.via)?;
         }
         if native::multicast_uses_adapter(destination, tun).unwrap_or(false) {
             // IP Helper can flush an entire address family. netsh can drop this single path.

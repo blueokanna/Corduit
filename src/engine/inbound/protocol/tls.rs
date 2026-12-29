@@ -1,8 +1,7 @@
-//! RFC 8446 §§4.1.3 and 5.1 compatibility for courierust 1.1.3. Its server
-//! sends 0x0301 on both plaintext hellos and expects a retried ClientHello
-//! immediately, whereas Go sends a dummy ChangeCipherSpec before the retry.
+//! Courierust handles handshake fragmentation and compatibility records.
+//! Only Vision needs to stop reads at TLS record boundaries before switching
+//! to direct I/O on the same socket.
 use crate::common::stream::SyncStream;
-use crate::crypto::hash::Sha256;
 use crate::engine::error::{Error, Result};
 use crate::protocol::vless::vision::{RecordReader, Vision};
 use courierust::courierust_error::{Error as TransportError, ErrorKind, Result as TransportResult};
@@ -12,66 +11,23 @@ use parking_lot::Mutex;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[derive(Clone)]
-struct HelloIo {
-    raw: Arc<TcpStream>,
-    retry: Arc<AtomicBool>,
-    expect_hello: bool,
-    records: Option<RecordReader>,
+enum TlsReader {
+    Socket(Arc<TcpStream>),
+    Vision(RecordReader),
 }
 
-impl CRead for HelloIo {
+impl CRead for TlsReader {
     fn read(&mut self, buf: &mut [u8]) -> TransportResult<usize> {
-        if !buf.is_empty() && self.retry.load(Ordering::Acquire) {
-            self.retry.store(false, Ordering::Release);
-            let mut first = [0];
-            if self.raw.peek(&mut first)? == 1 && first == [20] {
-                let mut record = [0; 6];
-                (&*self.raw).read_exact(&mut record)?;
-                if record != [20, 3, 3, 0, 1, 1] {
-                    return Err(TransportError::io("Invalid TLS compatibility record"));
-                }
-            }
-        }
-        match &mut self.records {
-            Some(reader) => CRead::read(reader, buf),
-            None => CRead::read(&mut self.raw, buf),
+        match self {
+            Self::Socket(socket) => CRead::read(socket, buf),
+            Self::Vision(reader) => CRead::read(reader, buf),
         }
     }
 }
 
-impl CWrite for HelloIo {
-    fn write(&mut self, data: &[u8]) -> TransportResult<usize> {
-        if self.expect_hello && !data.is_empty() {
-            self.expect_hello = false;
-            // The TLS writer flushes each plaintext hello as a complete record.
-            // Only its record version changes. The handshake transcript is untouched.
-            if matches!(data, [22, 3, 1 | 3, _, _, 2, ..])
-                && data.len() == 5 + u16::from_be_bytes([data[3], data[4]]) as usize
-                && data.len() >= 43
-            {
-                if data[11..43] == Sha256::digest(b"HelloRetryRequest") {
-                    self.retry.store(true, Ordering::Release);
-                    self.expect_hello = true;
-                }
-                let mut hello = data.to_vec();
-                hello[2] = 3;
-                CWrite::write_all(&mut self.raw, &hello)?;
-                return Ok(data.len());
-            }
-        }
-        CWrite::write(&mut self.raw, data)
-    }
-
-    fn flush(&mut self) -> TransportResult<()> {
-        CWrite::flush(&mut self.raw)
-    }
-}
-
-struct TlsIo(TlsStream<HelloIo, HelloIo>);
+struct TlsIo(TlsStream<TlsReader, Arc<TcpStream>>);
 
 pub(super) struct Stream {
     tls: Mutex<TlsIo>,
@@ -82,14 +38,13 @@ pub(super) struct Stream {
 
 impl Stream {
     pub fn accept(acceptor: &TlsAcceptor, raw: Arc<TcpStream>, vision: bool) -> Result<Self> {
-        let io = HelloIo {
-            raw: raw.clone(),
-            retry: Arc::new(AtomicBool::new(false)),
-            expect_hello: true,
-            records: vision.then(|| RecordReader::new(raw.clone())),
+        let reader = if vision {
+            TlsReader::Vision(RecordReader::new(raw.clone()))
+        } else {
+            TlsReader::Socket(raw.clone())
         };
         let tls = acceptor
-            .accept(io.clone(), io)
+            .accept(reader, raw.clone())
             .map_err(|_| Error::protocol("Inbound TLS handshake failed"))?;
         if vision && tls.version() != courierust::courierust_tls::TlsVersion::Tls13 {
             return Err(Error::protocol("VLESS Vision requires TLS 1.3"));
@@ -207,44 +162,5 @@ impl SyncStream for Stream {
 
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.raw.set_write_timeout(timeout)
-    }
-}
-
-#[test]
-fn retry_accepts_optional_dummy_ccs_and_rejects_malformed_records() {
-    use std::net::TcpListener;
-    let listen = TcpListener::bind("127.0.0.1:0").unwrap();
-    for ccs in [&[][..], &[20, 3, 3, 0, 1, 1], &[20, 3, 3, 0, 1, 2]] {
-        let mut peer = TcpStream::connect(listen.local_addr().unwrap()).unwrap();
-        let raw = Arc::new(listen.accept().unwrap().0);
-        for socket in [&peer, raw.as_ref()] {
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-        }
-        let mut reader = HelloIo {
-            raw,
-            retry: Arc::new(AtomicBool::new(false)),
-            expect_hello: true,
-            records: None,
-        };
-        let mut writer = reader.clone();
-        let mut hello = vec![22, 3, 1, 0, 38, 2, 0, 0, 34, 3, 3];
-        hello.extend(Sha256::digest(b"HelloRetryRequest"));
-        writer.write_all(&hello).unwrap();
-        let mut data = [0; 43];
-        peer.read_exact(&mut data).unwrap();
-        hello[2] = 3;
-        assert_eq!(&data[..], hello);
-        peer.write_all(ccs).unwrap();
-        peer.write_all(&[22, 3, 3, 0, 1, 1]).unwrap();
-        let mut first = [0];
-        let result = reader.read(&mut first);
-        if ccs.last() == Some(&2) {
-            assert!(result.is_err());
-        } else {
-            assert_eq!(result.unwrap(), 1);
-            assert_eq!(first, [22]);
-        }
     }
 }

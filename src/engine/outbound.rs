@@ -13,6 +13,7 @@
 //! not compiled and `build_outbound_proxy` rejects any config naming it, so a
 //! disabled protocol can never fall back to a direct connection.
 
+use crate::common::CancellationToken;
 use crate::common::socket::DialContext;
 use crate::common::stream::BoxStream;
 use crate::engine::config::{Config, OutboundConfig, OutboundType};
@@ -177,7 +178,7 @@ pub use ssr::SsrOutbound;
 #[cfg(feature = "sstp")]
 pub use sstp::SstpOutbound;
 #[cfg(feature = "tailscale")]
-pub use tailscale::TailscaleOutbound;
+pub use tailscale::{MeshStatus, TailscaleOutbound};
 pub use trojan::TrojanOutbound;
 #[cfg(feature = "tuic")]
 pub use tuic::TuicOutbound;
@@ -268,6 +269,7 @@ pub struct UdpReplySink {
     mapped: std::sync::OnceLock<Box<mapped::Associations>>,
     tracker: Arc<ConnectionTracker>,
     address: ReplyAddress,
+    cancel: Option<CancellationToken>,
     #[cfg(any(unix, windows))]
     nonblocking: bool,
 }
@@ -304,6 +306,7 @@ impl UdpReplySink {
             tracker: self.tracker.clone(),
             mapped: Default::default(),
             address,
+            cancel: self.cancel.clone(),
             #[cfg(any(unix, windows))]
             nonblocking: self.nonblocking,
         })
@@ -324,7 +327,11 @@ impl UdpReplySink {
     }
 
     /// Only internal, nonblocking delivery callbacks may share a reply worker.
-    pub(crate) fn nonblocking<F>(tracker: Arc<ConnectionTracker>, deliver: F) -> Arc<Self>
+    pub(crate) fn nonblocking<F>(
+        tracker: Arc<ConnectionTracker>,
+        cancel: Option<CancellationToken>,
+        deliver: F,
+    ) -> Arc<Self>
     where
         F: Fn(&TargetAddr, &[u8]) + Send + Sync + 'static,
     {
@@ -333,6 +340,7 @@ impl UdpReplySink {
             mapped: Default::default(),
             tracker,
             address: ReplyAddress::Original,
+            cancel,
             #[cfg(any(unix, windows))]
             nonblocking: true,
         })
@@ -352,6 +360,7 @@ impl UdpReplySink {
             mapped: Default::default(),
             tracker,
             address,
+            cancel: None,
             #[cfg(any(unix, windows))]
             nonblocking: false,
         })
@@ -556,6 +565,11 @@ pub trait OutboundProxy: Send + Sync {
 
     /// Expose nested policies for a single bounded capability walk.
     fn as_group(&self) -> Option<&GroupOutbound> {
+        None
+    }
+
+    #[cfg(feature = "tailscale")]
+    fn as_tailscale(&self) -> Option<&TailscaleOutbound> {
         None
     }
 

@@ -1,0 +1,21 @@
+ArcadiaPlus 1.1.5+1, ARM64, Flutter 3.41.10-ohos-1.0.0, Dart 3.11.5.
+Rust 1.97.0, aarch64-unknown-linux-ohos, opt-level=1, LTO disabled, 16 codegen units.
+d7b06eda12ae830d3034db03800bdd666cbc8160c6c56a7eab397b9b162b0e1d  arcadia-ohos-race.log
+c17cde41c52dfd73c0c68fd7b66de1e94961054e661ffe31a32c1c3f689a9e8e  librust_lib_arcadiaplus.a
+51953af58b9d166702afab49b9acbab6de18c35e505ba4315a34397467611e4c  librust_lib_arcadiaplus.so
+flutter build hap --release --no-pub --no-codesign
+4c7858cbd905d0c461100c5e7c0181c2f67264c2399396c439046c5b1bedb16d  entry-default-unsigned.hap
+bytes=159701017
+baaf769fa9594b36f09354cfbc95f0d98eb141d2314c4de4c3599db5d454acd0  libs/arm64-v8a/libarcadia_core.so
+c34c17c65816857c245675b2e512a7ee5e382e72807db6d31355b97d4d6d9d73  libs/arm64-v8a/librust_lib_arcadiaplus.so
+20b6966e1a3166ecbc31dda05c03cd9231ea124b0eeed39b85ea3f6b3d4a5ccf  arcadia-052-racehap-analyze.log
+No issues found! (ran in 30.2s)
+c01806a51436cd427505023e3b03953a631a180fa361ca98f908cc353cacf184  arcadia-052-racehap-tests.log
+00:10 +151: All tests passed!
+03da99b4169e0be1c7963bab17ca003cf93d96ec50801982114ce278a360de58  arcadia-052-racehap-assemble.log
+Built build\ohos\hap\entry-default-unsigned.hap (152.3MB).
+c98bfbe795da022612df6314e198d2ffce809b50c5d64c6a3fc6e001c1a92ec2  arcadia-052-racehap-verify_ohos_hap.log
+com.blueokanna.arcadiaplus 1.1.5+1, ARM64, 339 Flutter assets. Document channel, speed commands, VPN archive and Rust bridge checks passed.
+b408b770348ecbe79af85a09a7bdc9c75a2eeb19e1f2f303474bbef8f4a0e373  arcadia-052-racehap-check_profile_assets.log
+entry-default-unsigned.hap contains the reviewed QuickJS WASM guest and its license
+hdc list targets returned [Empty]. No physical VPN test or signing.

@@ -1,0 +1,63 @@
+Windows Server 2025 disposable guests, serial output excerpts. P means proxy and D means direct.
+Initial failure. Mixed loads from this run are in windows-052-wintun-lan.txt.
+ff3bb6127d13ba0ba0e1df83e141f2245e4977746acd964d2eabd17a388d32a5  serial-lan-20261229-223230.log
+os=10.0.26100.0 elevated=True processors=4
+candidate.exe sha256=8D9781089741D4D3D308E5E56F8441015DB0E00348E6E540338F84583C427009
+running=candidate.exe --ignored --exact runtime::system_proxy::tests::wininet_isolated_listener_lease_lifecycle --nocapture --color=never
+test runtime::system_proxy::tests::wininet_isolated_listener_lease_lifecycle ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2601 filtered out; finished in 0.04s
+called `Result::unwrap()` on an `Err` value: Io("WinINet system proxy: The parameter is incorrect. (0x80070057)")
+exit=101
+running=candidate.exe --ignored --exact netstack::wfp::tests::dynamic_session_installs_and_removes_only_its_own_filters --nocapture --color=never
+test netstack::wfp::tests::dynamic_session_installs_and_removes_only_its_own_filters ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2601 filtered out; finished in 0.04s
+exit=0
+running=candidate.exe --ignored --exact netstack::windows_route::adapter::integration::wintun_egress_and_restoration --nocapture --color=never
+discovery=224.0.0.167 multicast=received unicast=received
+discovery=224.0.0.251 multicast=received unicast=received
+discovery=224.0.0.252 multicast=received unicast=received
+discovery=239.255.255.250 multicast=received unicast=received
+test netstack::windows_route::adapter::integration::wintun_egress_and_restoration ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2601 filtered out; finished in 1.53s
+exit=0
+
+WinINet parser and routing checks using synthetic local addresses
+0ba140f9f1866a2ab13951331674175624268e627c9cd93b12090b07be023e7d  serial-bypass-20261229-223734.log
+bypass=*.local v4=P ula=P loop=D
+bypass=<local> v4=P ula=P loop=D
+bypass=10.* v4=D ula=P loop=D
+bypass=[::1] v4=P ula=P loop=D
+bypass=::1 set=87 at=0
+bypass=fd??:* set=87 at=0
+bypass=fd*:* set=87 at=0
+bypass=[fd*] v4=P ula=D loop=D
+bypass=[fd??:*] v4=P ula=P loop=D
+bypass=[fd*:*] v4=P ula=D loop=D
+bypass=[fd87:*] v4=P ula=D loop=D
+bypass=[fd87:3423:5632::44] v4=P ula=D loop=D
+bypass=fd87:3423:5632::44 set=87 at=0
+bypass=<local>;localhost;*.local;127.*;10.*;172.16.*;192.168.*;[::1];[fc*];[fd*];[fe8*];[ff*] v4=D ula=D loop=D
+
+Lease, WFP and Wintun verification after using bracketed IPv6 exceptions
+ff070fc6cabbc55f5e34dc4bb485ca71019909a668c6eea613e40604ee586264  serial-hosts-20261229-224557.log
+os=10.0.26100.0 elevated=True processors=4
+candidate.exe sha256=7237F2F616777D3A7925DBEDA4E65E07AEDE302BF16ECC882E9EC7CAF16EB509
+running=candidate.exe --ignored --exact runtime::system_proxy::tests::wininet_isolated_listener_lease_lifecycle --nocapture --color=never
+CORDUIT_WININET_LAN_V4 default_client=direct
+CORDUIT_WININET_LAN_V6 default_client=direct
+test runtime::system_proxy::tests::wininet_isolated_listener_lease_lifecycle ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2604 filtered out; finished in 0.16s
+exit=0
+running=candidate.exe --ignored --exact netstack::wfp::tests::dynamic_session_installs_and_removes_only_its_own_filters --nocapture --color=never
+test netstack::wfp::tests::dynamic_session_installs_and_removes_only_its_own_filters ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2604 filtered out; finished in 0.08s
+exit=0
+running=candidate.exe --ignored --exact netstack::windows_route::adapter::integration::wintun_egress_and_restoration --nocapture --color=never
+discovery=224.0.0.167 multicast=received unicast=received
+discovery=224.0.0.251 multicast=received unicast=received
+discovery=224.0.0.252 multicast=received unicast=received
+discovery=239.255.255.250 multicast=received unicast=received
+test netstack::windows_route::adapter::integration::wintun_egress_and_restoration ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2604 filtered out; finished in 2.00s
+exit=0
+fixture_complete

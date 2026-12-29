@@ -27,6 +27,7 @@ pub(crate) mod lifecycle;
 
 pub mod controller;
 mod http1;
+mod paths;
 mod profiles;
 pub mod server;
 
@@ -196,6 +197,14 @@ fn dispatch_with_context(
         && (method.ends_with("_vpn_fd")
             || method == "set_protect_socket_callback_enabled"
             || method == "notify_network_change"
+            || matches!(
+                method,
+                "enable_system_proxy"
+                    | "disable_system_proxy"
+                    | "is_system_proxy_enabled"
+                    | "generate_mesh_key"
+                    | "mesh_status"
+            )
             || profiles::is_local(method))
     {
         return Err("method is available only through the in-process FFI boundary".into());
@@ -205,6 +214,10 @@ fn dispatch_with_context(
     }
     let args = Args(args);
     match method {
+        #[cfg(feature = "tailscale")]
+        "generate_mesh_key" => return paths::generate_mesh_key(args),
+        #[cfg(feature = "tailscale")]
+        "mesh_status" => return paths::mesh_status(args),
         "generate_age_key" => return profiles::generate_age_key(args),
         "age_recipient" => return profiles::age_recipient(args),
         "profile_catalog" => return profiles::catalog(args),
@@ -259,6 +272,7 @@ fn dispatch_with_context(
         },
         "close_all_connections_dto" => call(runtime::close_all_connections_dto()),
         "get_proxies" => call(runtime::get_proxies()),
+        "measure_speed" ["path", "tag"] => paths::measure_speed(args),
         "get_proxy_groups" => call(runtime::get_proxy_groups()),
         "select_proxy" ["group_tag", "proxy_tag"] => {
             let group = args.string("group_tag")?;
@@ -277,6 +291,7 @@ fn dispatch_with_context(
             call(runtime::test_all_proxies_latency(url, timeout))
         },
         "get_rules" => call(runtime::get_rules()),
+        "explain_route" ["domain","ip","port","network","process_name","process_path"] => paths::explain_route(args),
         "get_dns_config" => call(runtime::get_dns_config()),
         "get_dns_stats" => value(&runtime::get_dns_stats()),
         "notify_network_change" ["system_dns"] => {
@@ -289,6 +304,9 @@ fn dispatch_with_context(
             call(runtime::set_proxy_mode(mode))
         },
         "get_proxy_mode" => call(runtime::get_proxy_mode()),
+        "enable_system_proxy" ["port"] => call(runtime::enable_system_proxy(args.u16("port")?)),
+        "disable_system_proxy" => call(runtime::disable_system_proxy()),
+        "is_system_proxy_enabled" => call(runtime::is_system_proxy_enabled()),
 
         // ---- TUN / VPN (legacy Windows entry points) ----
         "start_tun_mode" ["tun_name", "tun_address", "tun_netmask"] => {
@@ -405,6 +423,12 @@ fn dispatch_with_context(
         },
         "get_windows_proxy_mode_str" => value(&runtime::get_windows_proxy_mode_str()),
         "get_windows_tun_stats" => call(runtime::get_windows_tun_stats()),
+        "get_windows_tun_io_stats" => {
+            #[cfg(windows)]
+            { value(&runtime::get_windows_tun_io_stats()) }
+            #[cfg(not(windows))]
+            { ok_null() }
+        },
         "list_uwp_loopback" => call(runtime::list_uwp_loopback()),
         "set_uwp_loopback" ["family", "exempt"] => {
             let family = args.string("family")?;
@@ -506,6 +530,10 @@ pub const CORDUIT_API_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// In-process method inventory for native binding discovery. Web clients have
 /// no access to the VPN descriptor and socket-protection methods.
 pub const CORDUIT_METHODS: &[&str] = &[
+    #[cfg(feature = "tailscale")]
+    "generate_mesh_key",
+    #[cfg(feature = "tailscale")]
+    "mesh_status",
     "generate_age_key",
     "age_recipient",
     "profile_catalog",
@@ -533,17 +561,22 @@ pub const CORDUIT_METHODS: &[&str] = &[
     "close_connection_by_id",
     "close_all_connections_dto",
     "get_proxies",
+    "measure_speed",
     "get_proxy_groups",
     "select_proxy",
     "test_proxy_latency_dto",
     "test_all_proxies_latency",
     "get_rules",
+    "explain_route",
     "get_dns_config",
     "get_dns_stats",
     "notify_network_change",
     "persist_dns_cache",
     "set_proxy_mode",
     "get_proxy_mode",
+    "enable_system_proxy",
+    "disable_system_proxy",
+    "is_system_proxy_enabled",
     // TUN / VPN
     "start_tun_mode",
     "stop_tun_mode",
@@ -588,6 +621,7 @@ pub const CORDUIT_METHODS: &[&str] = &[
     "set_windows_proxy_mode",
     "get_windows_proxy_mode_str",
     "get_windows_tun_stats",
+    "get_windows_tun_io_stats",
     "list_uwp_loopback",
     "set_uwp_loopback",
     // android

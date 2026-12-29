@@ -4,7 +4,7 @@ use crate::engine::{
     config::{AuthenticationConfig, Config as Profile},
     inbound::{
         auth::InboundAuth,
-        http::{proxy_server_config, serve_proxy_connection},
+        http::{HttpProxyHandler, proxy_server_config, serve_proxy_connection},
     },
     outbound::OutboundManager,
     routing::{Router, proxy_mode, tests::ModeGuard},
@@ -341,6 +341,96 @@ fn h2c_silent_rejection_keeps_sibling_streams_live() {
 #[test]
 fn upgraded_stream_one_can_be_silent_and_cancelled() {
     round_trip(true);
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[test]
+fn proxy_owner_h2_rechecks_rules_between_authenticated_streams() {
+    let _mode = ModeGuard::pin(proxy_mode::RULE);
+    let exe = std::env::current_exe().unwrap();
+    let app = exe.file_name().unwrap().to_str().unwrap();
+    for upgraded in [false, true] {
+        let Fixture {
+            mut server,
+            mut client,
+            router,
+            closed,
+        } = fixture();
+        if upgraded {
+            std::io::Write::write_all(&mut client, b"HEAD /ad HTTP/1.1\r\nHost: reply.example\r\nProxy-Authorization: Basic dTpw\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n").unwrap();
+            read_switch(&mut client);
+        }
+        let mut conn = Connection::new(&client, &client, Config::default());
+        conn.flush().unwrap();
+        let mut check_head =
+            |upgrade| {
+                let id = if upgrade {
+                    conn.register_upgrade_stream().unwrap();
+                    1
+                } else {
+                    let id = conn.open_request(Default::default()).unwrap();
+                    conn.send_headers(id, &fields("HEAD", "reply.example"), true)
+                        .unwrap();
+                    id
+                };
+                let end = Instant::now() + Duration::from_secs(3);
+                loop {
+                    assert!(Instant::now() < end, "no response to HEAD on stream {id}");
+                    conn.poll().unwrap();
+                    while let Some(event) = conn.next_event() {
+                        match event {
+                            Event::Headers {
+                                stream_id,
+                                headers,
+                                end_stream,
+                                ..
+                            } => {
+                                assert_eq!(stream_id, id);
+                                assert!(end_stream);
+                                assert!(headers.iter().any(|h| h.name.as_str() == ":status"
+                                    && h.value.as_bytes() == b"502"));
+                                return;
+                            }
+                            Event::Rst { .. }
+                            | Event::GoAway { .. }
+                            | Event::StreamError { .. }
+                            | Event::Data { .. } => panic!("{event:?}"),
+                            _ => (),
+                        }
+                    }
+                }
+            };
+        if upgraded {
+            // The 101 only switches protocols. Stream 1 is routed after the
+            // client's SETTINGS, so finish it before replacing the rules.
+            check_head(true);
+            assert_eq!(router.rule_hits(), [0, 1, 0]);
+        }
+        for predicate in [
+            "DOMAIN,other.example".to_owned(),
+            format!("PROCESS-NAME,{app}"),
+            "DOMAIN,other.example".to_owned(),
+        ] {
+            let profile = Profile::import_yaml(&format!(
+                "rules: ['{predicate},REJECT-NO-DROP', 'MATCH,REJECT-NO-DROP']"
+            ))
+            .unwrap();
+            router.install_rules(router.prepare_reload(&profile.config, vec![]).unwrap());
+            for n in 1..=2 {
+                check_head(false);
+                assert_eq!(
+                    router.rule_hits(),
+                    if predicate.starts_with("PROCESS") {
+                        [n, 0]
+                    } else {
+                        [0, n]
+                    }
+                );
+            }
+        }
+        server.stop();
+        let _ = closed.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
 }
 
 #[test]

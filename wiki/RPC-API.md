@@ -2,7 +2,7 @@
 
 [English](Home.en.md#control-plane) · [方法参考](Methods-Reference.md)
 
-本地 RPC 服务使用 Corduit 的 JSON 请求和响应格式。进程 API 绑定 `127.0.0.1`。除健康检查外，调用均需令牌。请求没有 ID，同一条 WebSocket 连接应依次发送调用并区分主动事件和普通响应。
+本地 RPC 服务使用 Corduit 的 JSON 请求和响应格式。进程 API 绑定 `127.0.0.1`。健康检查可直接访问，实际 RPC 调用均需令牌。请求没有 ID，同一条 WebSocket 连接应依次发送调用并区分主动事件和普通响应。
 
 ## 启动
 
@@ -34,10 +34,10 @@ fn listen() -> Result<(), Box<dyn std::error::Error>> {
 { "method": "get_version" }
 ```
 
-0.5.0 源码构建的成功响应如下。
+0.5.2 源码构建成功后，版本查询返回以下内容。
 
 ```json
-{ "code": 0, "data": "Corduit v0.5.0" }
+{ "code": 0, "data": "Corduit v0.5.2" }
 ```
 
 调用不存在的方法 `unknown` 时，错误信息位于 `error` 字段。
@@ -47,6 +47,18 @@ fn listen() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 HTTP 和 WebSocket 使用相同的请求格式。请求只接受 `method` 和 `params`，`params` 仅接受该方法声明的命名参数。无参数时可以省略 `params`、传 `null` 或传 `{}`。请求内每个对象的键名在 JSON 转义解码后必须唯一。未知字段、数组、非空标量和重复键在分发前返回 `code: 1`。
+
+## 线路诊断
+
+宿主应用负责显示测速结果。下表中的请求体可用于带令牌的 `POST /rpc` 或已鉴权的 WebSocket。
+
+| 操作 | 请求体 |
+|---|---|
+| 直连测速 | `{"method":"measure_speed","params":{"path":"direct"}}` |
+| 指定出站测速 | `{"method":"measure_speed","params":{"path":"proxy","tag":"office"}}` |
+| 查看分流结果 | `{"method":"explain_route","params":{"domain":"portal.corp.example","port":443,"network":"tcp"}}` |
+
+一次测速通过同一条 TLS 连接查询出口、下载 8 MiB 和上传 2 MiB。每个进程同时只运行一次测速。代理组实际选择直连时会返回错误。`explain_route` 最多返回 256 步，可能查询 DNS，不建立目标连接。`generate_mesh_key`、`mesh_status` 和系统代理设置接口限进程内调用。[字段和使用边界](Paths-and-Mesh.zh-CN.md)
 
 ## 外部控制器
 

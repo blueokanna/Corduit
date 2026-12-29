@@ -1,0 +1,59 @@
+ArcadiaPlus Windows 11 x64, local Corduit 0.5.2, Courierust 1.1.4, Rust 1.100.1.
+flutter test --no-pub --concurrency=2 --reporter=expanded
+9baa5c0ed6fbb9c09ddfa36b5bb0fd8cdf99f7c87784d5164f88ed31abe812f2  arcadia-052-flutter-end.log
+01:40 +761 ~14: All tests passed!
+cargo test --manifest-path rust/Cargo.toml --locked -j 1 --quiet
+9cdc6f2aaa6e5dff6922461d648b0161ac656591f601006dd909d95cb49699e0  arcadia-052-rust-gated.log
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 5 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 5.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.42s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.55s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.19s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+suites=15 passed=65 failed=0 ignored=5
+
+FRB native tests with real DLL and profile policy Wasm. Includes IPv4 and IPv6 HTTP CONNECT with the proxy hostname pinned to ::1.
+65e3cdeaa610eaafac35e7d75ad4108bfd53279b0bd96c1edddd2f1feed66069  arcadia-052-native-final.log
+00:15 +56: All tests passed!
+
+Rebuilt DLL with relay diagnostics compiled out. Live checks cancel a stalled TLS handshake before measuring.
+965ca77b944fdcde772d5f7f5ecc9ce072f49132c60e6831343e5525aaea26f1  rust_lib_arcadiaplus.dll
+221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6  sing-box.exe
+Combined native and public run. No direct result after about 45 seconds. The transport stage was not logged. Proxy phase did not run.
+e0e83c568399340783ddbe56fde925de7c86a876089de092ab8ad4ae9a004456  arcadia-052-live-gated.log
+00:15 +56: test/core_speed_live_test.dart: Home measures direct and IPv6 CONNECT through the real Rust bridge
+01:00 +56 -1: test/core_speed_live_test.dart: Home measures direct and IPv6 CONNECT through the real Rust bridge [E]
+Expected: SpeedTestPhase:<SpeedTestPhase.complete>
+Actual: SpeedTestPhase:<SpeedTestPhase.unavailable>
+01:00 +56 -1: Some tests failed.
+Isolated public retest, same DLL. Test wrapper reports only the operation and elapsed time on failure. No user address, ISP or city in the log.
+b5a25144cfd99d3d58fd4509901aa6e5da8f4b8302343d90d25280dd2b3acfd2  arcadia-052-live-observed.log
+{"path":"direct","site":"Cloudflare · Hong Kong · HKG","connects":0,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":65.91595656761328,"up_mbps":5.180451352090585,"latency_us":115488}
+{"path":"proxy","site":"Cloudflare · Los Angeles · LAX","connects":1,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":2.018375613464163,"up_mbps":12.944873311312593,"latency_us":179299}
+00:42 +1: All tests passed!
+
+ARM64 OHOS 3.41.10-ohos-1.0.0 / Dart 3.11.5, offline pub resolution in a separate copy.
+Rust libraries from windows-052-speed-hosts.txt, release opt-level=1, LTO off, 16 codegen units.
+flutter build hap --release --no-pub --no-codesign
+d1b2084de231f9bfe3f671a28daf5119bd941dc11f639b2097d8eef84048179a  entry-default-unsigned.hap
+bytes=159532857
+a505b3f43e9fce2d31b96f015602fa0ad9f81469224632eb31eadb26486368d6  arcadia-052-hap-analyze.log
+No issues found! (ran in 96.1s)
+6893d6a607ea68fe331ea7632796c25bb334a535d05bf7852c9a6e3cb9ecd7fe  arcadia-052-hap-tests.log
+00:15 +151: All tests passed!
+2b358d0295b548fc579c5ab7049709fb1e04b1b3c282cb7ac14f154b1d263f56  arcadia-052-hap-assemble.log
+Built build\ohos\hap\entry-default-unsigned.hap (152.1MB).
+c98bfbe795da022612df6314e198d2ffce809b50c5d64c6a3fc6e001c1a92ec2  arcadia-052-hap-verify_ohos_hap.log
+com.blueokanna.arcadiaplus 1.1.5+1, ARM64, 339 Flutter assets. Document channel, speed commands, VPN archive and Rust bridge checks passed.
+b408b770348ecbe79af85a09a7bdc9c75a2eeb19e1f2f303474bbef8f4a0e373  arcadia-052-hap-check_profile_assets.log
+entry-default-unsigned.hap contains the reviewed QuickJS WASM guest and its license
+hdc list targets returned [Empty]. No physical VPN test.

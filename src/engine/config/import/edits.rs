@@ -1,4 +1,5 @@
 //! Offline, transactional changes to a portable profile. No mutation of the running engine.
+mod files;
 mod hosts;
 mod repair;
 mod route;
@@ -19,6 +20,102 @@ const MAX_PROVIDERS: usize = 128;
 /// All preset effects are opt-in, including the network requests made on activation.
 pub mod presets {
     use super::*;
+    /// Offline application scopes. No account, provider download or default action.
+    pub const APPLICATIONS: &[(&str, &[&str], &[&str])] = &[
+        ("airlane", &["airlane.cloud"], &["AirLane", "AirLane.exe"]),
+        (
+            "openai",
+            &[
+                "openai.com",
+                "chatgpt.com",
+                "oaistatic.com",
+                "oaiusercontent.com",
+            ],
+            &["ChatGPT", "ChatGPT.exe", "com.openai.chatgpt"],
+        ),
+        (
+            "claude",
+            &[
+                "anthropic.com",
+                "claude.ai",
+                "claude.com",
+                "claudeusercontent.com",
+            ],
+            &["Claude", "Claude.exe", "com.anthropic.claude"],
+        ),
+        (
+            "github",
+            &[
+                "github.com",
+                "githubassets.com",
+                "githubusercontent.com",
+                "githubcopilot.com",
+                "ghcr.io",
+            ],
+            &["GitHubDesktop.exe", "GitHub Desktop"],
+        ),
+        (
+            "telegram",
+            &[
+                "telegram.org",
+                "telegram.me",
+                "t.me",
+                "telegra.ph",
+                "telegram-cdn.org",
+            ],
+            &["Telegram.exe", "Telegram", "org.telegram.messenger"],
+        ),
+        (
+            "discord",
+            &[
+                "discord.com",
+                "discord.gg",
+                "discordapp.com",
+                "discordapp.net",
+                "discord.media",
+            ],
+            &["Discord.exe", "Discord", "com.discord"],
+        ),
+        (
+            "steam",
+            &[
+                "steampowered.com",
+                "steamcommunity.com",
+                "steamstatic.com",
+                "steamcontent.com",
+                "steamserver.net",
+            ],
+            &["steam", "steam.exe", "steamwebhelper.exe"],
+        ),
+        (
+            "youtube",
+            &[
+                "youtube.com",
+                "youtu.be",
+                "ytimg.com",
+                "googlevideo.com",
+                "youtube-nocookie.com",
+            ],
+            &["com.google.android.youtube"],
+        ),
+        (
+            "netflix",
+            &[
+                "netflix.com",
+                "netflix.net",
+                "nflxvideo.net",
+                "nflximg.net",
+                "nflxso.net",
+                "nflxext.com",
+            ],
+            &["com.netflix.mediaclient"],
+        ),
+        (
+            "spotify",
+            &["spotify.com", "scdn.co", "spotifycdn.com", "spotifycdn.net"],
+            &["Spotify", "Spotify.exe", "com.spotify.music"],
+        ),
+    ];
     pub const DNS: &[(&str, &str)] = &[
         ("Cloudflare", "tls://1.1.1.1:853#cloudflare-dns.com"),
         ("Google", "tls://8.8.8.8:853#dns.google"),
@@ -220,12 +317,20 @@ impl ProfileEdits {
         target: Option<&str>,
         routes_only: bool,
     ) -> Result<Self> {
-        let bytes = codec::read_bounded(path.as_ref())?;
-        Self::parse(
-            std::str::from_utf8(&bytes).map_err(|_| invalid("rules", "expected UTF-8"))?,
-            target,
-            routes_only,
-        )
+        let path = path.as_ref();
+        let bytes = codec::read_bounded(path)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid("rules", "expected UTF-8"))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "json" | "yaml" | "yml" | "toml" | "json5" | "hjson" | "ndjson" | "jsonl" | "csv" => {
+                Self::parse_rules(text, &ext, target)
+            }
+            _ => Self::parse(text, target, routes_only),
+        }
     }
 
     pub fn from_url(
@@ -361,37 +466,7 @@ impl ProfileEdits {
             } else {
                 codec::profile_text(text)?
             };
-            let values = match doc {
-                Value::Object(mut map) if map.len() == 1 => {
-                    map.remove("rules").or_else(|| map.remove("payload"))
-                }
-                v @ Value::Array(_) => Some(v),
-                _ => None,
-            };
-            let Some(Value::Array(rows)) = values else {
-                return Err(invalid("rules", "expected an array, rules or payload"));
-            };
-            if rows.len() > MAX_RULES {
-                return Err(invalid("rules", "too many entries"));
-            }
-            let aliases = Map::new();
-            for (i, row) in rows.into_iter().enumerate() {
-                let path = format!("rules[{i}]");
-                let rule = match row {
-                    Value::String(s) => {
-                        let (line, adapted) = route::normalize(s.trim());
-                        if adapted {
-                            batch.report.adapted_rules.push(i + 1);
-                        }
-                        parse_line(&line, target, &path)?
-                    }
-                    Value::Object(ref fields) if fields.contains_key("match") => {
-                        rules::action(row, &path, &aliases)?
-                    }
-                    _ => rules::native(row, &path)?,
-                };
-                batch.push(rule)?;
-            }
+            batch.document(doc, target)?;
         } else {
             for (i, line) in text.lines().enumerate() {
                 let line = line.trim();
@@ -738,6 +813,22 @@ impl ProfileEdits {
 
     pub fn rule_preset(&mut self, name: &str, target: &str) -> Result<()> {
         check_target(target, "target")?;
+        if let Some(&(_, domains, apps)) =
+            presets::APPLICATIONS.iter().find(|(id, _, _)| *id == name)
+        {
+            if self.rules.len() + domains.len() + apps.len() > MAX_RULES {
+                return Err(invalid("rules", "too many entries"));
+            }
+            for (kind, values) in [
+                (RuleType::DomainSuffix, domains),
+                (RuleType::ProcessName, apps),
+            ] {
+                for &value in values {
+                    self.push(list_rule(kind, value.into(), target))?;
+                }
+            }
+            return Ok(());
+        }
         let &(_, url, behavior) = presets::RULES
             .iter()
             .find(|(id, _, _)| *id == name)

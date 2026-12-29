@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime
+import json
 import math
 import operator
 from pathlib import Path
@@ -102,7 +103,7 @@ def check_samples(row, protocol, index):
     return values
 
 
-def parse(lines, rounds, require_routes=False, udp_baseline=False):
+def parse(lines, rounds, require_routes=False, udp_baseline=False, *, route_only=False):
     series = {}
     peers = set()
     release = None
@@ -131,13 +132,18 @@ def parse(lines, rounds, require_routes=False, udp_baseline=False):
             release = header[1]
             if release in series or udp_baseline and series:
                 raise ValueError(f'duplicate release at line {index}')
-            series[release] = {'udp': []} if udp_baseline else {'tcp': [], 'udp': []}
+            if route_only:
+                series[release] = {'route': []}
+            elif udp_baseline:
+                series[release] = {'udp': []}
+            else:
+                series[release] = {'tcp': [], 'udp': []}
         elif line.startswith('protocol='):
             fields = line.split()
             row = dict(field.split('=', 1) for field in fields)
             count = len(row)
             protocol = row.pop('protocol', None)
-            if not release or protocol not in WORKLOAD:
+            if not release or protocol not in WORKLOAD or (route_only and protocol != 'route'):
                 raise ValueError(f'missing release or invalid protocol at line {index}')
             if any(key.endswith('_ns') and key not in TCP_TIMES for key in row):
                 raise ValueError(f'diagnostic sample in formal trials at line {index}')
@@ -192,32 +198,96 @@ def parse_four_tcp(lines, rounds, recovery=False):
     return parse_balanced_tcp(lines, rounds, TCP_ENGINES, recovery=recovery)
 
 
+def check_relay_io(text, fresh, index):
+    def unique(pairs):
+        row = dict(pairs)
+        if len(row) != len(pairs):
+            raise ValueError(f'repeated I/O counter at line {index}')
+        return row
+
+    io = json.loads(text, object_pairs_hook=unique)
+    expected = {'read_calls', 'write_calls', 'written_bytes', 'short_writes', 'blocked_writes',
+                'bulk_buffer_misses', 'ready_samples', 'ready_total_ns', 'ready_max_ns', 'backlog_drained',
+                'backlog_total_ns', 'backlog_max_ns', 'poll_waits', 'notification_waits'}
+    # Each verified tunnel sends a byte each way. The separate RTT tunnel
+    # carries another 32 warmups and 512 measured one-byte round trips.
+    tunnels = WORKLOAD['tcp']['connections'] + (3 if fresh else 0)
+    payload = sum(TCP_MIB.values()) * 2**20 + 2 * (tunnels + 32 + 512)
+    if (type(io) is not dict or io.keys() != expected
+            or any(type(v) is not int or not 0 <= v < 2**64 for v in io.values())
+            or io['written_bytes'] != payload or not io['read_calls']
+            or io['short_writes'] + io['blocked_writes'] >= io['write_calls']
+            or io['bulk_buffer_misses'] > io['read_calls']
+            or io['backlog_drained'] > io['write_calls']
+            or not io['poll_waits'] + io['notification_waits']
+            or any(not io[key + '_max_ns'] <= io[key + '_total_ns'] <= io[key + '_max_ns'] * io[count]
+                   for key, count in [('backlog', 'backlog_drained'), ('ready', 'ready_samples')])):
+        raise ValueError(f'inconsistent I/O counters at line {index}')
+    return io
+
+
 def parse_parallel_trace(lines, rounds):
-    """Check diagnostic runs separately, including traces from the original driver."""
-    digests = []
-    for header in ('Corduit', r'Concord v\S+'):
-        matches = [m[1].lower() for line in lines
-                   if (m := re.fullmatch(header + r' SHA-256: ([a-fA-F0-9]{64})', line))]
-        if len(matches) != 1 or matches[0] in digests:
-            raise ValueError('missing or repeated trace executable digest')
-        digests.extend(matches)
-    series = {name: [] for name in ENGINES}
+    """Keep instrumented TCP trials separate from throughput measurements."""
+    try:
+        return parse_trace_rows(lines, rounds)
+    except KeyError as error:
+        raise ValueError(f'missing trace field {error.args[0]}') from error
+
+
+def parse_trace_rows(lines, rounds):
+    paired = bool(lines and lines[0].startswith('mode=proxy-pair '))
+    engines = ('reference', 'candidate') if paired else ENGINES
+    if paired:
+        check_pair_header(lines)
+        mode = re.search(r' reference_mode=(fresh|reused) candidate_mode=\1$', lines[0])
+        reference, candidate, driver = (line.split()[-1].lower() for line in lines[1:4])
+        if not mode or reference == candidate or candidate != driver:
+            raise ValueError('expected matching transfer modes and the candidate as the shared driver')
+        lines = lines[4:]
+    else:
+        check_executables(lines, {'corduit': 'Corduit', 'concord': r'Concord v\S+'})
+    series = {name: [] for name in engines}
     count = 0
     first_tunnel = None
-    for index, line in enumerate(lines, 1):
+    awaiting_io = False
+    for index, line in enumerate(lines, 5 if paired else 1):
+        if awaiting_io:
+            prefix = f'diagnostic={len(series["candidate"])} name=candidate relay_io='
+            if not line.startswith(prefix):
+                raise ValueError(f'missing candidate I/O counters at line {index}')
+            series['candidate'][-1]['relay_io'] = check_relay_io(line[len(prefix):], mode[1] == 'fresh', index)
+            awaiting_io = False
+            continue
         if not line.startswith('round='):
+            if paired or line.startswith('diagnostic='):
+                raise ValueError(f'unexpected paired trace at line {index}')
             continue
         fields = line.split()
         row = dict(item.split('=', 1) for item in fields)
         turn, pos = divmod(count, 2)
-        name = ENGINES[(turn + pos) % 2]
+        name = engines[(turn + pos) % 2]
         if (len(fields) != len(row) or row.pop('round') != str(turn + 1) or row.pop('name') != name):
             raise ValueError(f'invalid trace order at line {index}')
         if not count:
             first_tunnel = row.get('parallel_first')
             timed = 'upload_ns' in row
-        elif first_tunnel != row.get('parallel_first') or timed != ('upload_ns' in row):
+            single = 'upload_read_start_ns' in row
+            if paired and (not single or not timed or first_tunnel != '1'):
+                raise ValueError('expected single-transfer timings and eight dedicated download tunnels')
+        elif (first_tunnel != row.get('parallel_first') or timed != ('upload_ns' in row)
+              or single != ('upload_read_start_ns' in row)):
             raise ValueError(f'mixed parallel workloads at line {index}')
+        stages = {}
+        if single:
+            for phase in ('upload', 'download'):
+                for op in ('write', 'read'):
+                    prefix = f'{phase}_{op}'
+                    start, end, longest, chunk = (int(row.pop(prefix + suffix)) for suffix in
+                                                   ('_start_ns', '_done_ns', '_max_ns', '_max_chunk'))
+                    if not (0 <= start < end <= int(row[phase + '_ns']) and 0 < longest <= end - start
+                            and 0 <= chunk < 4096):
+                        raise ValueError(f'inconsistent {prefix} timing at line {index}')
+                    stages[prefix + '_max_ns'] = longest
         times = []
         for lane in range(WORKLOAD['tcp']['parallel_downloads']):
             prefix = f'stream_{lane}_'
@@ -236,6 +306,7 @@ def parse_parallel_trace(lines, rounds):
         if first_tunnel is not None and max(times) != int(row['parallel_ns']):
             raise ValueError(f'inconsistent last stream at line {index}')
         values = check_samples(row, 'tcp', index)
+        values.update(stages)
         if not math.isclose(values['parallel_MiB_s'], 256e9 / max(times), rel_tol=0, abs_tol=0.050000001):
             raise ValueError(f'inconsistent trace throughput at line {index}')
         values['last_stream'] = times.index(max(times))
@@ -243,13 +314,23 @@ def parse_parallel_trace(lines, rounds):
         values['last_ms'] = max(times) / 1e6
         values['last_gap_ms'] = (max(times) - sorted(times)[-2]) / 1e6
         series[name].append(values)
+        awaiting_io = paired and name == 'candidate'
         count += 1
-    if rounds < 1 or count != 2 * rounds:
+    if awaiting_io or rounds < 1 or count != 2 * rounds:
         raise ValueError(f'expected {rounds} complete trace pairs')
     return series
 
 
 def report_parallel_trace(series):
+    for name, rows in series.items():
+        if 'upload_read_max_ns' in rows[0]:
+            for phase in ('upload', 'download'):
+                peaks = [median(r[f'{phase}_{op}_max_ns'] for r in rows) / 1e6 for op in ('read', 'write')]
+                print(f'{name} {phase} median of longest reads {peaks[0]:.3f} ms, writes {peaks[1]:.3f} ms')
+        if 'relay_io' in rows[0]:
+            for key in ('short_writes', 'blocked_writes', 'bulk_buffer_misses', 'ready_max_ns', 'backlog_max_ns',
+                        'poll_waits', 'notification_waits'):
+                print(f'{name} {key} median {median(r["relay_io"][key] for r in rows):g}')
     print('| Round | Proxy | MiB/s | First (ms) | Last (ms) | Last stream | Gap to seventh (ms) |')
     print('|---:|---|---:|---:|---:|---:|---:|')
     for turn, pair in enumerate(zip(*series.values(), strict=True), 1):
@@ -327,8 +408,9 @@ def check_process_samples(lines, samples, starts=None):
 
 def check_shutdown_samples(lines, samples):
     """Match successful stdin-driven exits to the measured Corduit processes."""
+    names = 'reference|candidate' if lines and lines[0].startswith('mode=proxy-pair ') else 'corduit|baseline'
     trials = [m.groups() for line in lines
-              if (m := re.match(r'round=(\d+) name=(corduit|baseline) ', line.removeprefix('protocol=udp ')))]
+              if (m := re.match(rf'round=(\d+) name=({names}) ', line.removeprefix('protocol=udp ')))]
     if not trials or len(samples) != len(trials):
         raise ValueError('expected one shutdown per Corduit trial')
     results = {}
@@ -379,6 +461,10 @@ def parse_balanced_tcp(lines, rounds, engines, recovery=False):
     for index, line in enumerate(lines, 1):
         # The archive includes the command and input file hashes. Some peers
         # also write startup messages to the same output stream as the runner.
+        if index == 1 and line in ('tcp_mode=fresh', 'tcp_mode=reused', 'tcp_mode=recovery'):
+            if (line == 'tcp_mode=recovery') != recovery:
+                raise ValueError('TCP log mode differs from the requested validation')
+            continue
         if not count and (line.startswith('powershell.exe ') or re.fullmatch(r'[a-f0-9]{64} \S+', line)):
             continue
         if startup_message(line):
@@ -446,9 +532,7 @@ def report_recovery(series):
                 print(f"\n{name}, round {turn}: {trial['failure']}")
 
 
-def parse_tcp_pair(lines, rounds):
-    if rounds < 1:
-        raise ValueError('expected at least one complete TCP pair')
+def check_pair_header(lines):
     if len(lines) < 4 or not re.fullmatch(
         r'mode=proxy-pair proxy_mask=\d+ driver_mask=\d+ reference_mode=\S* candidate_mode=\S*', lines[0]
     ):
@@ -456,6 +540,12 @@ def parse_tcp_pair(lines, rounds):
     for engine, line in zip(('reference', 'candidate', 'driver'), lines[1:4], strict=True):
         if not re.fullmatch(engine + r' SHA-256: [a-fA-F0-9]{64}', line):
             raise ValueError(f'missing or invalid executable digest for {engine}')
+
+
+def parse_tcp_pair(lines, rounds):
+    if rounds < 1:
+        raise ValueError('expected at least one complete TCP pair')
+    check_pair_header(lines)
     trials = lines[4:]
     if any('parallel_first=1' not in line.split() for line in trials):
         raise ValueError('TCP pairs must use the eight tunnels reserved for parallel download')
@@ -656,6 +746,8 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--require-routes', action='store_true',
                       help='require native and script trials for both engines in every round')
+    mode.add_argument('--route-only', action='store_true',
+                      help='verify a standalone balanced comparison of native and script rules')
     mode.add_argument('--udp-baseline', action='store_true',
                       help='verify three-way UDP rounds against a previous build and Concord')
     mode.add_argument('--four-tcp', action='store_true',
@@ -667,7 +759,7 @@ if __name__ == '__main__':
     mode.add_argument('--tcp-pair', action='store_true', help='verify paired TCP trials of an isolated candidate')
     mode.add_argument('--tcp-recovery', action='store_true', help='verify TCP reset and half-close trials')
     mode.add_argument('--parallel-trace', action='store_true',
-                      help='verify per-stream timings from -ConcordOnly -TraceStages')
+                      help='verify separate -TraceStages diagnostics with -ConcordOnly or -TcpPair')
     mode.add_argument('--shadowsocks-idle', action='store_true',
                       help='verify Windows trials with 400 idle Shadowsocks connections')
     args = parser.parse_args()
@@ -732,6 +824,7 @@ if __name__ == '__main__':
             report_launch_order(series, lines, ('rtt_p50_us', 'rtt_p95_us', 'rtt_p99_us', 'idle_private'))
             report_process_sensitivity(series, busy, lambda rows: report_tcp(rows, SHADOWSOCKS_IDLE_METRICS))
         else:
-            report(parse(lines, args.rounds, args.require_routes, args.udp_baseline), args.udp_baseline)
+            report(parse(lines, args.rounds, args.require_routes, args.udp_baseline,
+                         route_only=args.route_only), args.udp_baseline)
     except (OSError, ValueError, KeyError) as error:
         parser.error(f'invalid relay log ({error})')

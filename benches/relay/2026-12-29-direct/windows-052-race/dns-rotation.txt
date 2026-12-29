@@ -1,0 +1,94 @@
+Workload: relay --tun-dns, 65536 checked queries per trial
+baseline sha256=BA0D3B14141EE8B1CF63C3CD23D98B1F7246786C5F6C4537EF053FE48A8E94B0
+heap sha256=D4B69D3FC3114862694B2F5580054F026B8217B2D1FEF3A5675D57F27BE2DE20
+fast sha256=A14AEA66C37B89FA5D20FDABBE08107DDBED9CF003731CF8EA2E2620C5A42BD4
+round=1 build=baseline start_background_processes=cargo,cargo,qemu-system-x86_64,rustc
+dns_pid=8680
+dns_idle_checkpoint
+warm_private=1867776 loaded_private=6025216 idle_private=5828608 cleared_private=5222400 names=16384 queries=65536 batch=32 warm_rss=9089024 loaded_rss=13524992 idle_rss=13471744 cleared_rss=12972032 elapsed_ms=64 cpu_ms=313 queries_per_s=1016448
+round=1 build=baseline end_background_processes=cargo,cargo,qemu-system-x86_64,rustc
+round=1 build=heap start_background_processes=cargo,cargo,qemu-system-x86_64,rustc
+dns_pid=8172
+dns_idle_checkpoint
+warm_private=1851392 loaded_private=5668864 idle_private=5668864 cleared_private=5615616 names=16384 queries=65536 batch=32 warm_rss=9105408 loaded_rss=13017088 idle_rss=13017088 cleared_rss=12570624 elapsed_ms=96 cpu_ms=94 queries_per_s=676619
+round=1 build=heap end_background_processes=cargo,cargo,qemu-system-x86_64,rustc,rustc
+round=1 build=fast start_background_processes=cargo,cargo,qemu-system-x86_64,rustc,rustc
+dns_pid=24400
+dns_idle_checkpoint
+warm_private=1855488 loaded_private=6418432 idle_private=6418432 cleared_private=5623808 names=16384 queries=65536 batch=32 warm_rss=9109504 loaded_rss=13717504 idle_rss=13717504 cleared_rss=12599296 elapsed_ms=69 cpu_ms=78 queries_per_s=946549
+round=1 build=fast end_background_processes=cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc
+round=2 build=heap start_background_processes=cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc
+dns_pid=15640
+dns_idle_checkpoint
+warm_private=1802240 loaded_private=5619712 idle_private=5619712 cleared_private=5570560 names=16384 queries=65536 batch=32 warm_rss=9072640 loaded_rss=12984320 idle_rss=12984320 cleared_rss=12541952 elapsed_ms=194 cpu_ms=110 queries_per_s=336423
+round=2 build=heap end_background_processes=cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc
+round=2 build=fast start_background_processes=cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc
+dns_pid=5092
+dns_idle_checkpoint
+warm_private=1785856 loaded_private=6324224 idle_private=6324224 cleared_private=5558272 names=16384 queries=65536 batch=32 warm_rss=9039872 loaded_rss=13668352 idle_rss=13668352 cleared_rss=12537856 elapsed_ms=229 cpu_ms=94 queries_per_s=285549
+round=2 build=fast end_background_processes=cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc
+round=2 build=baseline start_background_processes=cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc
+dns_pid=4572
+dns_idle_checkpoint
+warm_private=1781760 loaded_private=6631424 idle_private=6434816 cleared_private=6057984 names=16384 queries=65536 batch=32 warm_rss=9015296 loaded_rss=14290944 idle_rss=14237696 cleared_rss=13119488 elapsed_ms=6114 cpu_ms=516 queries_per_s=10718
+round=2 build=baseline end_background_processes=cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+round=3 build=fast start_background_processes=cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+dns_pid=29028
+dns_idle_checkpoint
+warm_private=1855488 loaded_private=5648384 idle_private=5648384 cleared_private=5603328 names=16384 queries=65536 batch=32 warm_rss=9080832 loaded_rss=12992512 idle_rss=12992512 cleared_rss=12562432 elapsed_ms=144 cpu_ms=109 queries_per_s=454012
+round=3 build=fast end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc
+round=3 build=baseline start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc
+dns_pid=26688
+dns_idle_checkpoint
+warm_private=1855488 loaded_private=6021120 idle_private=5824512 cleared_private=5275648 names=16384 queries=65536 batch=32 warm_rss=9076736 loaded_rss=13529088 idle_rss=13475840 cleared_rss=13053952 elapsed_ms=78 cpu_ms=375 queries_per_s=830359
+round=3 build=baseline end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+round=3 build=heap start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+dns_pid=22292
+dns_idle_checkpoint
+warm_private=1847296 loaded_private=6344704 idle_private=6344704 cleared_private=5603328 names=16384 queries=65536 batch=32 warm_rss=9097216 loaded_rss=13684736 idle_rss=13684736 cleared_rss=12558336 elapsed_ms=116 cpu_ms=110 queries_per_s=563443
+round=3 build=heap end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+round=4 build=fast start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+dns_pid=33072
+dns_idle_checkpoint
+warm_private=1867776 loaded_private=5677056 idle_private=5677056 cleared_private=5615616 names=16384 queries=65536 batch=32 warm_rss=9109504 loaded_rss=13021184 idle_rss=13021184 cleared_rss=12636160 elapsed_ms=74 cpu_ms=78 queries_per_s=878020
+round=4 build=fast end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc
+round=4 build=heap start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc
+dns_pid=17700
+dns_idle_checkpoint
+warm_private=1855488 loaded_private=5652480 idle_private=5652480 cleared_private=5591040 names=16384 queries=65536 batch=32 warm_rss=9097216 loaded_rss=13000704 idle_rss=13000704 cleared_rss=12537856 elapsed_ms=107 cpu_ms=94 queries_per_s=612071
+round=4 build=heap end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc
+round=4 build=baseline start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc
+dns_pid=300
+dns_idle_checkpoint
+warm_private=1851392 loaded_private=6705152 idle_private=6508544 cleared_private=5689344 names=16384 queries=65536 batch=32 warm_rss=9068544 loaded_rss=14172160 idle_rss=14118912 cleared_rss=13357056 elapsed_ms=106 cpu_ms=453 queries_per_s=615898
+round=4 build=baseline end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+round=5 build=baseline start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+dns_pid=34772
+dns_idle_checkpoint
+warm_private=1863680 loaded_private=6742016 idle_private=6545408 cleared_private=5730304 names=16384 queries=65536 batch=32 warm_rss=9084928 loaded_rss=14262272 idle_rss=14209024 cleared_rss=13488128 elapsed_ms=226 cpu_ms=453 queries_per_s=289465
+round=5 build=baseline end_background_processes=cargo,cargo,cargo,cargo,link,link,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+round=5 build=fast start_background_processes=cargo,cargo,cargo,cargo,link,link,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc
+dns_pid=18900
+dns_idle_checkpoint
+warm_private=1847296 loaded_private=5668864 idle_private=5668864 cleared_private=5513216 names=16384 queries=65536 batch=32 warm_rss=9089024 loaded_rss=13012992 idle_rss=13012992 cleared_rss=12529664 elapsed_ms=113 cpu_ms=94 queries_per_s=578645
+round=5 build=fast end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc
+round=5 build=heap start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc
+dns_pid=24148
+dns_idle_checkpoint
+warm_private=1847296 loaded_private=5664768 idle_private=5664768 cleared_private=5607424 names=16384 queries=65536 batch=32 warm_rss=9101312 loaded_rss=13017088 idle_rss=13017088 cleared_rss=12566528 elapsed_ms=96 cpu_ms=94 queries_per_s=681390
+round=5 build=heap end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc
+round=6 build=heap start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc
+dns_pid=11060
+dns_idle_checkpoint
+warm_private=1847296 loaded_private=5668864 idle_private=5668864 cleared_private=5607424 names=16384 queries=65536 batch=32 warm_rss=9097216 loaded_rss=13012992 idle_rss=13012992 cleared_rss=12558336 elapsed_ms=109 cpu_ms=110 queries_per_s=597059
+round=6 build=heap end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc
+round=6 build=baseline start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc
+dns_pid=24488
+dns_idle_checkpoint
+warm_private=1839104 loaded_private=6725632 idle_private=6529024 cleared_private=5464064 names=16384 queries=65536 batch=32 warm_rss=9064448 loaded_rss=14192640 idle_rss=14139392 cleared_rss=13119488 elapsed_ms=109 cpu_ms=422 queries_per_s=599548
+round=6 build=baseline end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc
+round=6 build=fast start_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc,rustc
+dns_pid=21552
+dns_idle_checkpoint
+warm_private=1822720 loaded_private=5660672 idle_private=5660672 cleared_private=5607424 names=16384 queries=65536 batch=32 warm_rss=9060352 loaded_rss=13017088 idle_rss=13017088 cleared_rss=12582912 elapsed_ms=136 cpu_ms=94 queries_per_s=479052
+round=6 build=fast end_background_processes=cargo,cargo,cargo,cargo,qemu-system-x86_64,rustc,rustc,rustc,rustc,rustc,rustc

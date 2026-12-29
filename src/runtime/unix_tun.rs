@@ -374,6 +374,7 @@ fn launch(
             dns,
             credentials,
             filter,
+            device.config().broadcast(),
         )
         .map_err(network_error)?,
     );

@@ -790,9 +790,19 @@ impl TcpConnection {
         self.sender.finish();
     }
 
-    pub(super) fn next_response_packet(&mut self, now: Instant) -> Option<Result<Vec<u8>>> {
+    pub(super) fn next_response_packet(
+        &mut self,
+        now: Instant,
+        stats: &StackStats,
+    ) -> Option<Result<Vec<u8>>> {
         use super::packet::{TcpFlags, build_tcp_parts};
+        let next = self.snd_nxt;
         let segment = self.next_response_segment(now)?;
+        if segment.seq != next && (segment.fin || segment.len != 0) {
+            stats
+                .tcp_retransmitted_packets
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let flags = if segment.fin {
             TcpFlags::fin_ack()
         } else if segment.len == 0 {

@@ -120,6 +120,8 @@ fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<Outb
             }
             map.insert("tls".into(), Value::Bool(true));
         }
+    } else if !clash && map.contains_key("server_port") {
+        sing_box::outbound(&mut map, path, ty)?;
     }
     if let Some(port) = map.get("port")
         && !port.is_null()
@@ -262,7 +264,7 @@ pub(super) fn check_portable(node: &OutboundConfig) -> std::result::Result<(), &
     }
     for (field, value) in &node.options {
         let pem = match field.as_str() {
-            "mesh-inbound" if kind == Tailscale => {
+            "mesh-inbound" | "mesh" if kind == Tailscale => {
                 return Err("tailnet services must be declared in the local profile");
             }
             "state" | "state-file" | "stateFile" if kind == Tailscale => {
@@ -310,6 +312,9 @@ pub(in crate::engine) fn provider_candidates(input: &str) -> Result<Vec<Outbound
         Value::Array(values) => values,
         Value::Object(mut root) if root.len() == 1 && root.contains_key("proxies") => {
             array(&mut root, "proxies")?
+        }
+        Value::Object(mut root) if root.len() == 1 && root.contains_key("outbounds") => {
+            array(&mut root, "outbounds")?
         }
         _ => return Err(invalid("$", "expected a proxy array or a proxies document")),
     };
@@ -456,6 +461,7 @@ fn group(node: &OutboundConfig, path: &str) -> Result<()> {
         let valid = match key.as_str() {
             "use" | "outbounds" | "icon" => true,
             "disable-udp" => v.as_bool().is_some(),
+            "passive" => node.outbound_type == Fallback && v.is_bool(),
             "strategy" => {
                 node.outbound_type == Loadbalance
                     && matches!(

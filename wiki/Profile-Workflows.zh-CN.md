@@ -2,7 +2,7 @@
 
 [English](Profile-Workflows.md) · [文档首页](Home.md)
 
-本页对应 0.5.0 源码。`std` 包含配置转换和 WebDAV。读取文件、接受策略、启动监听是三个独立步骤。新配置通过校验并完成切换前，应保留上一份可用配置。
+本页对应 0.5.2 源码。`std` 包含配置转换和 WebDAV。读取文件、接受策略、启动监听是三个独立步骤。新配置通过校验并完成切换前，应保留上一份可用配置。参见[规则文件、代理链与决策树](Paths-and-Mesh.zh-CN.md)。
 
 ## 导入与启用
 
@@ -36,7 +36,7 @@ ArcadiaPlus 在保存导入结果前，使用当前内核编译进程正则和 W
 
 | 方法 | 输入与结果 |
 | --- | --- |
-| `profile_presets` | 传入 `{}`，返回 `catalogs`、`dns` 和 `rules`。DNS 项含名称和 DoT 地址，规则项含名称、HTTPS 地址和匹配类型。 |
+| `profile_presets` | 传入 `{}`，返回 `catalogs`、`dns`、`rules` 和 `applications`。DNS 项含名称和 DoT 地址，远程规则项含名称、HTTPS 地址和匹配类型，离线应用项依次给出名称、域名后缀列表和进程名列表。 |
 | `profile_catalog` | 从 `url`、`text`、`file` 中选择一个输入。返回按 URL 去重的类别、名称、说明、地址和标签。列目录时不会下载模块。 |
 | `profile_module_arguments` | 从 `text`、`file`、`url` 中选一个输入，按原文顺序列出最多 128 个参数。调用不会安装模块或运行脚本。 |
 | `profile_copy` | `source` 为原配置的 JSON 或 YAML 正文。返回原生配置字符串 `json`、导入报告 `report` 和可选的 WASM 用量 `usage`。失败时不写入文件或切换内核。 |
@@ -47,6 +47,8 @@ ArcadiaPlus 在保存导入结果前，使用当前内核编译进程正则和 W
 `https://son.zhiaon.top/` 和 `https://son.zhiaon.top/rules` 分别读取模块与规则集索引。`https://0x0021.github.io/ClashModule/` 从页面读取 `SNAPSHOT.lists`、`SNAPSHOT.qx.modules` 和 `EXTRA_MODS`，不执行网页脚本。也可单独指定 `qingr.json` 读取较短的索引。若站点限制直接访问，宿主可使用自己的 HTTPS 客户端获取索引或选中项的正文。内置下载要求 HTTPS、有效证书和 HTTP 200，拒绝重定向。每份文档上限 16 MiB。
 
 `profile_copy` 的规则来源可选 `text`、本地路径 `file` 或 `url`，一次只传一个。地址可使用直接链接、`surge:///install-module?url=…` 或 `loon://import?plugin=…`，嵌套 URL 应整体百分号编码。JSON/YAML 支持数组、`rules` 或 `payload`。TOML 可使用一个非空的 `rules` 或 `payload` 数组，也支持表数组。例如 `rules = ["DOMAIN,example.org,DIRECT"]` 与 YAML 的顺序一致。逐行列表可用 `target` 指定缺省出站，允许裸域名、`+.` 后缀、IP、CIDR 和无出站的条件。显式出站优先。
+
+规则文件按扩展名识别 JSON、YAML、TOML、CSV、NDJSON、JSON5 和 HJSON。传正文、直接 HTTPS 链接或需要覆盖扩展名时可指定 `rule_format`。显式格式解析失败会拒绝整个文档。各格式的字段、限制与应用示例见[配置网站和应用分流](Paths-and-Mesh.zh-CN.md#配置网站和应用分流)。
 
 ```toml
 [[rules]]
@@ -117,7 +119,7 @@ DNS 模式允许 `_msdcs` 等服务标签。这类标签不能用于授权 HTTP 
 }
 ```
 
-指定 `wasm_base64` 时，先以默认预算转换 `source`，再合并规则和预设。新规则在原规则之前，按输入顺序排列，随后是所选预设。`dns` 替换默认上游，保留分域策略和监听设置。规则预设引用 jsDelivr 分发的 MetaCubeX MRS 文件，启用配置后才加载。保存前请复核优先级、提供器和跳过的内容。返回值含明文凭据，不应写入日志。Rust 宿主可直接使用 `Config::import_portable_text`、`ProfileEdits` 和 `engine::resources`。
+指定 `wasm_base64` 时，先以默认预算转换 `source`，再合并规则和预设。匹配顺序为新导入的规则、所选预设、原配置规则。`dns` 替换默认上游，保留分域策略和监听设置。`rule_presets` 可按名称选择两类预设。`applications` 中的 `airlane` 等应用在本地展开，`rules` 中的远程规则引用 jsDelivr 分发的 MetaCubeX MRS 文件，启用配置后才加载。保存前请复核优先级、提供器和跳过的内容。返回值含明文凭据，不应写入日志。Rust 宿主可直接使用 `Config::import_portable_text`、`ProfileEdits` 和 `engine::resources`。
 
 `pre-matching` 拒绝规则先于普通规则判断。TUN 路径可在分配 Fake-IP 前拒绝 DNS 查询，也可在建立 TCP 连接前拒绝 SYN。DNS 阶段缺少端口时，依赖该字段的条件保持未定。`extended-matching` 可额外匹配已观察到的主机名或隧道内可见的 HTTP 请求 URL，原拨号目标保持不变。单凭 TLS SNI 无法获得加密路径。缺少协议识别结果时，同一传输上的协议否定条件也不会命中。
 

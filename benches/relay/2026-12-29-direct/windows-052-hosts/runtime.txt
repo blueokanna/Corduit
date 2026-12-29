@@ -1,0 +1,23 @@
+udp_trial=1
+mode=rule udp_clients=8 destinations=8 associations=512 requests=4096 first_batch_p99_us=7044 elapsed_ms=625 proxy_cpu_ms=1641
+udp_trial=2
+mode=rule udp_clients=8 destinations=8 associations=512 requests=4096 first_batch_p99_us=6111 elapsed_ms=622 proxy_cpu_ms=1781
+udp_trial=3
+mode=rule udp_clients=8 destinations=8 associations=512 requests=4096 first_batch_p99_us=5941 elapsed_ms=610 proxy_cpu_ms=1735
+resets=32 recovered=32 half_closes=8 reply_bytes=16777216 reset_median_ns=35000 reset_max_ns=450800 reconnect_median_ns=474000 reconnect_max_ns=640600
+backpressured_bytes=4194304 reverse_half_close_us=371
+solidtcp_pid=21748
+idle_checkpoint=1
+idle_checkpoint=2
+injected_losses=8 recovery_us=[76, 15, 16, 15, 16, 16, 18, 15]
+warm_private=1814528 idle_private=2482176 delta_private=667648 loaded_private=2625536 closed_private=2154496 connections=128 warm_rss=9592832 idle_rss=10108928 loaded_rss=10268672 closed_rss=10117120 echo_bytes_per_direction=16777216 elapsed_ms=117 cpu_ms=141
+mode=raw lane=0 connect_us=330 first_payload_us=404
+mode=raw lane=1 connect_us=223 first_payload_us=264
+mode=raw lane=2 connect_us=129 first_payload_us=165
+mode=raw lane=3 connect_us=131 first_payload_us=177
+mode=raw lanes=4 bytes=89171165184 workload_ms=15000 elapsed_ms=15061 harness_cpu_ms=59485 origin_retransmitted_bytes=0 short_tcp_ok=2756 short_tcp_failed=0 short_tcp_p99_us=173 dns_ok=2748 dns_failed=0 dns_p99_us=141
+mode=socks lane=0 connect_us=765 first_payload_us=999
+mode=socks lane=1 connect_us=572 first_payload_us=855
+mode=socks lane=2 connect_us=627 first_payload_us=830
+mode=socks lane=3 connect_us=565 first_payload_us=767
+mode=socks lanes=4 bytes=74340302848 workload_ms=15000 elapsed_ms=15060 harness_cpu_ms=50281 origin_retransmitted_bytes=0 proxy_cpu_ms=55406 rss=12263424 private=3117056 short_tcp_ok=2708 short_tcp_failed=0 short_tcp_p99_us=300 dns_ok=2683 dns_failed=0 dns_p99_us=445

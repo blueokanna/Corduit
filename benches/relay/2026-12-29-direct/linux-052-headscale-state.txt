@@ -1,0 +1,110 @@
+Linux guest with private state persistence, stale PeerGone filtering and the regional worker limit.
+Default features, offline cargo test --offline --locked -j 2 --lib --no-run.
+Each trial ran scripts/check_headscale.py in a new network namespace. The final 58 selected tests ran outside it.
+headscale version v0.29.9
+commit: 22e4ee9a40b2d2a2ed2c189c10465fbf2b197323
+build time: 2026-12-22T08:27:27Z
+built with: go1.27.5 linux/amd64
+
+Linux 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026 x86_64
+rustc 1.97.0 (2d8144b78 2026-07-07)
+936d338c1fa40a011d2bbe0130d12180363d53db43669f6d5b96727bd070aee0  corduit-tun-load/scripts/check_headscale.py
+f6fca420f957ebe2d36c1ca74f20c516cec4728aa22a59bb4f7cf8a2dbfcb0c1  guest-052-state.tar.gz
+trial=1
+b40becb5d94675a05fa7ec11a5ccd0c5c92ecaf03aee80afd3b0c05ef1cfe746 headscale_0.29.9_linux_amd64
+7e549da79e8d59578991354c24ffbed0bed7f6694f6e536a280691d54c72d379 corduit-1c9c32b0e8b00b84
+
+running 2 tests
+test engine::outbound::tailscale::static_tests::control_plane_interop_with_headscale ... ok
+test engine::outbound::tailscale::static_tests::derp_relay_interop_with_headscale ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2394 filtered out; finished in 8.05s
+
+
+Headscale passed with three registrations, verified clients and direct UDP blocked
+trial=2
+b40becb5d94675a05fa7ec11a5ccd0c5c92ecaf03aee80afd3b0c05ef1cfe746 headscale_0.29.9_linux_amd64
+7e549da79e8d59578991354c24ffbed0bed7f6694f6e536a280691d54c72d379 corduit-1c9c32b0e8b00b84
+
+running 2 tests
+test engine::outbound::tailscale::static_tests::control_plane_interop_with_headscale ... ok
+test engine::outbound::tailscale::static_tests::derp_relay_interop_with_headscale ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2394 filtered out; finished in 8.03s
+
+
+Headscale passed with three registrations, verified clients and direct UDP blocked
+trial=3
+b40becb5d94675a05fa7ec11a5ccd0c5c92ecaf03aee80afd3b0c05ef1cfe746 headscale_0.29.9_linux_amd64
+7e549da79e8d59578991354c24ffbed0bed7f6694f6e536a280691d54c72d379 corduit-1c9c32b0e8b00b84
+
+running 2 tests
+test engine::outbound::tailscale::static_tests::control_plane_interop_with_headscale ... ok
+test engine::outbound::tailscale::static_tests::derp_relay_interop_with_headscale ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2394 filtered out; finished in 7.97s
+
+
+Headscale passed with three registrations, verified clients and direct UDP blocked
+
+running 58 tests
+test common::driver_wake::derp_dual_stack_wait_keeps_both_inputs_and_coalesces_producers ... ok
+test engine::config::mesh_options::tailscale::private::tests::private_mesh_derp_fixed_addresses_preserve_the_tls_hostname ... ok
+test engine::config::mesh_options::tailscale::private::tests::private_mesh_service_grants_bind_keys_addresses_and_transport ... ok
+test engine::outbound::ip_stack::inbound::tests::mesh_tcp_drains_a_wrapped_window_over_multiple_polls_after_fin ... ok
+test engine::outbound::ip_stack::inbound::tests::mesh_udp_ready_reply_is_emitted_in_the_same_poll ... ok
+test engine::outbound::ip_stack::inbound::tests::mesh_udp_reclaims_idle_slots_without_evicting_live_associations ... ok
+test engine::outbound::tailscale::derp_tests::control_plane_derp_fallback_relays_wireguard ... ok
+test engine::outbound::tailscale::derp_tests::control_plane_derp_peer_only_region_works_without_a_local_home ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_checks_observed_endpoints_over_real_udp ... ignored, requires a local test IP and an isolated pinned Tailscale derpserver
+test engine::outbound::tailscale::discovery::tests::private_mesh_direct_data_needs_a_transport_reply_even_with_fresh_ice ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_go_peer_checks_ice_and_encrypted_lookup ... ignored, requires CORDUIT_MESH_PEER built from tests/fixtures/mesh/main.go
+test engine::outbound::tailscale::discovery::tests::private_mesh_ice_cannot_renew_an_unanswered_relay_session ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_ice_rechecks_a_changed_port_before_switching ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_simultaneous_handshakes_confirm_the_same_session ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ignored, requires CORDUIT_LOCAL_MESH_IP bound to a non-loopback interface
+test engine::outbound::tailscale::relay::tests::derp_official_bidirectional_batches ... ignored, requires an isolated pinned Tailscale derpserver
+test engine::outbound::tailscale::relay::tests::derp_official_idle_keepalive_queue_revocation_and_ordered_load ... ignored, requires an isolated pinned Tailscale derpserver and two idle keepalive intervals
+test engine::outbound::tailscale::relay::tests::derp_official_reconnect_switches_region_nodes_and_resumes_delivery ... ignored, requires two independent pinned Tailscale derpserver instances
+test engine::outbound::tailscale::relay::tests::derp_official_two_workers_sustain_simultaneous_traffic ... ignored, requires an isolated pinned Tailscale derpserver
+test engine::outbound::tailscale::relay::tests::derp_passive_keepalive_deadlines_cannot_slide_under_continuous_load ... ok
+test engine::outbound::tailscale::relay::tests::derp_peer_gone_and_health_only_change_the_affected_private_path ... ok
+test engine::outbound::tailscale::relay::tests::derp_queue_reuses_framed_packets_and_bounds_retained_capacity ... ok
+test engine::outbound::tailscale::relay::tests::derp_queued_service_packets_expire_and_follow_revocation ... ok
+test engine::outbound::tailscale::relay::tests::derp_replay_and_delayed_transport_cannot_rollback_the_active_session ... ok
+test engine::outbound::tailscale::relay::tests::derp_retiring_workers_still_count_against_the_region_limit ... ok
+test engine::outbound::tailscale::relay::tests::derp_stalled_tls_keeps_udp_responsive_and_shutdown_interrupts_the_worker ... ok
+test engine::outbound::tailscale::static_tests::tailscale_state_preserves_keys_and_rejects_invalid_files_before_dial ... ok
+test engine::outbound::tailscale::tests::mesh_tests::mesh_cancel_before_activation_does_not_dial_or_reactivate_a_stale_outbound ... ok
+test engine::outbound::tailscale::tests::mesh_tests::mesh_disconnect_interrupts_a_stalled_control_handshake ... ok
+test engine::outbound::tailscale::tests::mesh_tests::mesh_tcp_forwards_an_initiated_connection_and_reply_after_fin ... ok
+test engine::outbound::tailscale::tests::mesh_tests::mesh_udp_checks_identity_and_grants_preserves_multiple_replies_and_revokes_live_flows ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_initiator_disconnect ... ignored, requires two independent pinned Tailscale derpserver instances
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_publisher_disconnect ... ignored, requires two independent pinned Tailscale derpserver instances
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_publisher_reconnect ... ignored, requires an isolated pinned Tailscale derpserver
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_reconnect ... ignored, requires an isolated pinned Tailscale derpserver
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_initiator_loses_home_region ... ignored, requires two independent pinned Tailscale derpserver instances
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_remote_loses_home_region ... ignored, requires two independent pinned Tailscale derpserver instances
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_peer_restart_rekeys_before_first_new_datagram ... ignored, requires isolated Tailscale derpserver with certificate pin
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_cross_region ... ignored, requires two independent pinned Tailscale derpserver instances
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_dual_stack ... ignored, requires isolated Tailscale derpserver with certificate pin
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_failed_home_region ... ignored, requires two independent pinned Tailscale derpserver instances
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_direct_dual_stack ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_turn_dual_stack ... ignored, requires isolated UDP TURN server on CORDUIT_TURN_ENDPOINT
+test engine::private_file::tests::private_file_keeps_the_original_until_a_complete_write ... ok
+test engine::routing::tests::private_mesh_routes_only_the_chosen_rosters_exact_hosts_across_reload ... ok
+test protocol::tailscale::derp::tests::derp_client_upgrades_authenticates_and_relays_packets ... ok
+test protocol::tailscale::derp::tests::derp_coalesced_frames_release_large_buffers_and_observe_control_changes ... ok
+test protocol::tailscale::derp::tests::derp_dns_fallback_cannot_restore_a_disabled_or_fixed_family ... ok
+test protocol::tailscale::derp::tests::derp_official_two_clients ... ignored, requires isolated Tailscale derpserver with certificate pin
+test protocol::tailscale::derp::tests::derp_reauthenticates_server_updates_and_rejects_oversized_wire_packets ... ok
+test protocol::tailscale::derp::tests::derp_region_wake_resumes_tls_header_and_body_without_losing_replies ... ok
+test protocol::tailscale::derp::tests::derp_server_info_requires_an_authenticated_v2_object ... ok
+test protocol::tailscale::derp::tests::derp_stalled_ipv4_tls_leaves_time_to_authenticate_over_ipv6 ... ok
+test protocol::tailscale::derp::tests::derp_timeout_fallback_and_cancel_during_authenticated_read ... ok
+test protocol::tailscale::key::tests::typed_keys_reject_public_private_substitution ... ok
+test protocol::tailscale::key::tests::typed_keys_roundtrip ... ok
+test protocol::tailscale::map::tests::derp_map_respects_peer_only_regions_disabled_families_and_exact_ports ... ok
+test rpc::paths::tests::host_network_settings_and_private_mesh_are_in_process_only ... ok
+
+test result: ok. 39 passed; 0 failed; 19 ignored; 0 measured; 2338 filtered out; finished in 4.86s

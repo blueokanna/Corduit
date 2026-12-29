@@ -1,0 +1,194 @@
+Android API 35 x86_64 emulator, Rust 1.97.0, NDK 28.2.13676358 targeting API 24.
+cargo test --locked --target x86_64-linux-android --lib --no-default-features --features tailscale --no-run
+Fresh process for the first handover. The HTTPS checks use a private test origin.
+The shell process reads the installed CA store. Two independent Windows derper servers use ADB reverse.
+702b8a007871bfeb43a51268752a14350ca9c5761011c71afa996cf483b7e0ab  scripts/check_android_runtime.py
+b9295882ebf5ea0f30650746b2e23fb6c995be0ff7a2d0e94d4cc88e1993c7ea  scripts/check_derper.py
+0ca0ecad1fd1e19a92e1833d410f83b32ff096bcce36e22cd1b6fd016965490f  Corduit/src/dns/verification.rs
+62ebae732dc8b289327e8578479f0aa1c484264fdf87a2bf90295e66684c5a68  Corduit/src/common/roots.rs
+
+Initial unprivileged run. Creating the hard link in the snapshot test failed.
+55bc1001391043595bb56aa65074e9a8f94573ee74ddc07a270d6c9f4c4a5d8c  md1-runtime.log
+API 35 abi x86_64 network wlan0
+f3575d616c8013e27839a92350d8f505707cbef9fefed2204fbd9002f9b8fb86 corduit-7695a6975707d399
+thread 'dns::engine_resolver::verification::snapshot_store_rejects_shared_files_and_aliases' (2223) panicked at src\dns\verification.rs:1986:39:
+called `Result::unwrap()` on an `Err` value: Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
+test result: FAILED. 59 passed; 1 failed; 0 ignored; 0 measured; 2128 filtered out; finished in 38.53s
+ADB reverse mappings restored
+
+With snapshot link staging, the store rejected the test directory created by tempfile.
+e7859f504f48ecc2509f1d1dd3d77687e61e55ce9d1115420da804a3f5fe6832  md2-runtime.log
+API 35 abi x86_64 network wlan0
+e745cb49b97a825e8ce5dfc7d41c1501ee157b0fc1308b7a3a004ae29c65c919 corduit-7695a6975707d399
+thread 'dns::engine_resolver::verification::snapshot_store_rejects_shared_files_and_aliases' (2482) panicked at src\dns\verification.rs:1977:39:
+called `Result::unwrap()` on an `Err` value: Custom { kind: Other, error: "DNS cache directory must be owned by this account and protected from other writers" }
+test result: FAILED. 59 passed; 1 failed; 0 ignored; 0 measured; 2128 filtered out; finished in 29.86s
+ADB reverse mappings restored
+
+Rebuilt with the store creating its own private cache subdirectory. No SELinux changes.
+f6cadc2408b781e9c819be044a8c169aaf206fbf99da1a9261e8011722a12c9c  build3-compile.log
+3238435cd4716fb21edecda7f5ab0fbefae186b07cf0dce6b374326bb00c5d0f  md3-runtime.log
+Added six discovery cases. The three-device test timed out on the Gossip path.
+API 35 abi x86_64 network wlan0
+Snapshot fixture: shell UID 2000, only ln used su on the userdebug emulator
+2fecbfa6d44b8fef90c1a078d55881d060d6550675ad7582c33114bfedd71a5d corduit-7695a6975707d399
+thread 'engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp' (2525) panicked at src\engine\outbound\tailscale\tests\discovery_tests.rs:452:13:
+failed discovery via Gossip
+test result: FAILED. 65 passed; 1 failed; 0 ignored; 0 measured; 2122 filtered out; finished in 34.47s
+ADB reverse mappings restored
+
+Windows x64 control runs of the same three-device test.
+5c58c661ebb5fbc313e3d03bebb0b3874cacca9375b620508a2f580d2b00c9e1  suite-052-native.exe
+152097b8205096e3ecbe3f9f732284549bca70edf3b4876a2b2505d2d5cc42c8  windows-discover-corduit1.log
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2620 filtered out; finished in 3.71s
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2620 filtered out; finished in 4.14s
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2620 filtered out; finished in 4.14s
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2620 filtered out; finished in 3.65s
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2620 filtered out; finished in 3.69s
+
+The same Android build passed the 66 cases, then lost its ADB connection during the third DERP test.
+The shell command exited with status 255. The guest was disposed. Cleanup could not be verified on this attempt.
+2941ca75691f36d68e194bf31b318644201167cf3c249a880943dda6b84b237a  md4-runtime.log
+2fecbfa6d44b8fef90c1a078d55881d060d6550675ad7582c33114bfedd71a5d corduit-7695a6975707d399
+test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 2122 filtered out; finished in 32.19s
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_checks_observed_endpoints_over_real_udp ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_replies_in_the_callers_reachable_region ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_retries_an_unreachable_peer_home ...
+* daemon not running; starting now at tcp:5037
+adb.exe: error: device 'emulator-5588' not found
+
+Another run with a separate ADB 37.0.3 server lost the connection at the same test.
+Both runs registered two tcp:0 reverse mappings. Neither completed the DERP tests.
+The shell command exited with status 255. Mapping cleanup could not be verified.
+63dfd0f22d81c6bd79a2ffe0ea8c1fcafe61109a455d617051dafb283e66ce15  md5-runtime.log
+2fecbfa6d44b8fef90c1a078d55881d060d6550675ad7582c33114bfedd71a5d corduit-7695a6975707d399
+test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 2122 filtered out; finished in 28.78s
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_checks_observed_endpoints_over_real_udp ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_replies_in_the_callers_reachable_region ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_retries_an_unreachable_peer_home ...
+* daemon not running; starting now at tcp:localhost:50038
+adb.exe: error: device 'emulator-5584' not found
+2026/12/30 02:58:33 derper: serving on 127.0.0.1:60502 with TLS
+2026/12/30 02:58:33 derper: serving on 127.0.0.1:60495 with TLS
+Host adb.log excerpt
+12-30 02:58:35.573 25532 28244 F adb     : adb.cpp:525 handle_packet disallowed connect to tcp:60502 from emulator-5584
+
+Android retest on a fresh emulator using a separate ADB server.
+Explicit separate reverse ports, --no-rebind and --list checked before DERP.
+5d355c6b81ceda7c4556630758899756a2d711de117cd6054cd5189b751655f0  md6-runtime.log
+API 35 abi x86_64 network wlan0
+Snapshot fixture: shell UID 2000, only ln used su on the userdebug emulator
+2fecbfa6d44b8fef90c1a078d55881d060d6550675ad7582c33114bfedd71a5d corduit-7695a6975707d399
+test dns::persistence::network_change_before_first_persistent_profile_retires_unknown_files ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2187 filtered out; finished in 0.01s
+common::roots::tests::installed_mobile_root_store_has_parsed_anchors
+common::roots::tests::mobile_roots_load_hashed_pem_files_without_merging_stores
+crypto::age::tests::age_identities_reject_noncanonical_inputs_and_failed_entropy
+crypto::age::tests::ed25519_rfc8032_first_key
+dns::engine_resolver::tests::network_change_rebuilds_volatile_dns_and_cancels_bootstrap_backoff
+dns::engine_resolver::verification::imported_dns_qx_alias_cannot_bypass_live_dns_rejections
+dns::engine_resolver::verification::imported_dns_qx_alias_keeps_aaaa_and_negative_answer_owners
+dns::engine_resolver::verification::imported_dns_qx_alias_rejects_upstream_loops_including_cached_dials
+dns::engine_resolver::verification::imported_dns_qx_alias_uses_target_policy_and_retains_the_question
+dns::engine_resolver::verification::live_listener_checks_client_quota_before_dynamic_selection
+dns::engine_resolver::verification::network_change_keeps_udp_and_established_tcp_on_the_same_listener
+dns::engine_resolver::verification::network_change_rebuilds_listener_and_snapshots_and_rejects_late_answers
+dns::engine_resolver::verification::network_change_refreshes_physical_dns_without_default_leaks
+dns::engine_resolver::verification::network_change_retires_idle_snapshot_roles_and_separates_overlapping_writers
+dns::engine_resolver::verification::no_ipv6_keeps_ipv6_transport_but_sends_only_a_queries
+dns::engine_resolver::verification::physical_dns_accepts_only_bounded_snapshots_and_explicit_groups
+dns::engine_resolver::verification::snapshot_store_rejects_shared_files_and_aliases
+dns::engine_resolver::verification::snapshots_survive_restart_but_never_cross_roles_or_policies
+dns::system::no_ipv6_platform_lookup_constrains_the_address_family
+dns::trusted::tests::no_ipv6_hosts_only_uses_only_a_on_the_physical_network
+engine::config::import::tests::sniffer_exclusions_round_trip_and_match_ipv4_mapped_sources
+engine::config::import::tests::sniffer_ports_and_overrides_survive_import
+engine::inbound::mixed::tests::sniffer_connect_and_socks_tls_respect_both_denials_and_reload
+engine::inbound::protocol::tests::sniffer_quic_forwards_the_whole_flight_over_native_udp_and_uot
+engine::inbound::socks5::tests::sniffer_quic_queue_preserves_order_without_blocking_other_destinations
+engine::inbound::socks5::tests::sniffer_socks_routes_observations_and_changes_only_authorized_destinations
+engine::module_tasks::measure::peer::speed_path_direct_and_connect_use_one_verified_tls_session_each
+engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ipv4_recovers_when_both_acknowledgements_are_lost
+engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ipv6_recovers_when_both_acknowledgements_are_lost
+engine::outbound::tailscale::discovery::tests::private_mesh_direct_data_needs_a_transport_reply_even_with_fresh_ice
+engine::outbound::tailscale::discovery::tests::private_mesh_ice_cannot_renew_an_unanswered_relay_session
+engine::outbound::tailscale::discovery::tests::private_mesh_ice_rechecks_a_changed_port_before_switching
+engine::outbound::tailscale::discovery::tests::private_mesh_simultaneous_handshakes_confirm_the_same_session
+engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp
+engine::outbound::tailscale::discovery::tests::private_mesh_upgrade_limits_candidates_to_the_sender_and_one_per_family
+engine::outbound::tailscale::relay::tests::derp_stalled_tls_keeps_udp_responsive_and_shutdown_interrupts_the_worker
+engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_direct_dual_stack
+engine::routing::datagram::flight::sniffer_quic_pending_limits_are_independent_of_retransmits
+engine::routing::datagram::tests::sniffer_address_exclusions_use_original_tun_endpoints_before_quic_buffering
+engine::routing::datagram::tests::sniffer_quic_destination_and_replies_are_flow_scoped_and_revocable
+engine::routing::datagram::tests::sniffer_quic_flights_do_not_mix_versions_ids_or_reloads
+engine::routing::datagram::tests::sniffer_quic_reuses_initial_context_after_server_changes_id
+engine::routing::datagram::tests::sniffer_quic_skipped_or_missing_names_preserve_the_flight_and_conflicts_discard_it
+engine::speed::tests::cancelled_speed_test_never_opens_a_connection
+engine::speed::tests::speed_path_cancellation_during_direct_dns_discards_the_late_answer
+engine::speed::tests::speed_path_cancellation_follows_the_proxy_dial_but_not_the_next_request
+engine::speed::tests::speed_path_never_uses_a_nested_direct_selection
+engine::speed::tests::speed_path_rejects_redirects_short_bodies_and_ambiguous_framing
+ffi::tests::age_key_generation_is_local_and_checked_on_both_transports
+flow::sniff::initial::tests::quic_initial_reordering_overlap_and_bounds
+flow::sniff::initial::tests::quic_initial_rfc_9001_and_9369
+netstack::solidtcp::dns::tests::imported_dns_qx_alias_in_fake_ip_mode_keeps_the_original_observation
+netstack::solidtcp::dns::tests::late_real_dns_answers_fail_without_invalidating_fake_ip_leases
+netstack::solidtcp::dns::tests::observed_names_expire_and_shared_addresses_are_not_guessed
+netstack::solidtcp::stack::tests::download_survives_packet_loss_zero_window_and_client_half_close
+netstack::solidtcp::stack::tests::failed_sniffed_fake_ip_dials_release_slots_without_client_fin
+netstack::solidtcp::stack::tests::failed_socks_handshake_resets_an_ordinary_ip_flow
+netstack::solidtcp::stack::tests::fake_ip_udp_lease_is_pinned_only_while_the_original_flow_is_live
+netstack::solidtcp::stack::tests::late_tun_drop_discards_only_the_matching_connection_and_its_retransmissions
+platform::protection::tests::outbound_requires_a_successful_callback_when_registered_or_active
+platform::protection::tests::process_exemption_applies_to_one_session_even_when_reported_before_the_fd
+platform::protection::tests::unregister_waits_for_an_in_flight_host_call
+protocol::tailscale::derp::tests::derp_stalled_ipv4_tls_leaves_time_to_authenticate_over_ipv6
+rpc::server::tests::json_rpc_rejects_process_local_descriptor_methods
+runtime::config_conversion_tests::active_tun_reload_preserves_the_processor_settings
+runtime::config_conversion_tests::json_ffi_settings_use_the_engine_vocabulary
+test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 2122 filtered out; finished in 30.62s
+56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65 derper-1.104.4.exe
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_checks_observed_endpoints_over_real_udp ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_replies_in_the_callers_reachable_region ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_retries_an_unreachable_peer_home ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_bidirectional_batches ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_idle_keepalive_queue_revocation_and_ordered_load ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_reconnect_switches_region_nodes_and_resumes_delivery ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_two_workers_sustain_simultaneous_traffic ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_initiator_disconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_publisher_disconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_publisher_reconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_reconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_while_publisher_primary_is_registering ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_initiator_loses_home_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_remote_loses_home_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_peer_restart_rekeys_before_first_new_datagram ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_cross_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_dual_stack ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_failed_home_region ... ok
+test protocol::tailscale::derp::tests::derp_official_two_clients ... ok
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 2169 filtered out; finished in 96.00s
+
+Discovery repetitions on the same guest
+repeat 1 elapsed_ms 4182 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2187 filtered out; finished in 4.14s
+repeat 2 elapsed_ms 4198 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2187 filtered out; finished in 4.16s
+repeat 3 elapsed_ms 4197 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2187 filtered out; finished in 4.16s
+repeat 4 elapsed_ms 3684 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2187 filtered out; finished in 3.65s
+repeat 5 elapsed_ms 4197 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2187 filtered out; finished in 4.15s
+ADB reverse mappings restored

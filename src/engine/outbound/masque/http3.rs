@@ -77,20 +77,17 @@ pub(super) struct Session(h3::Session);
 
 impl Session {
     pub(super) fn connect(proxy: &MasqueOutbound, end: Instant) -> Result<Self> {
-        let addr = crate::common::socket::resolve_host(&proxy.host, proxy.port, remaining(end)?)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::network("No MASQUE proxy address"))?;
-        let mut config = ClientConfig::new(addr, proxy.identity.clone());
-        config.handshake_timeout = remaining(end)?;
-        config.idle_timeout = IDLE;
-        config.initial_max_stream_data = 128 * 1024;
-        config.initial_max_data = 512 * 1024;
-        #[cfg(test)]
-        {
-            config.fixture_root = proxy.fixture_root;
-        }
-        h3::Session::connect(config, true, end, None, &[]).map(Self)
+        super::super::quic_session::dial(&proxy.host, proxy.port, end, |addr, deadline| {
+            let mut config = ClientConfig::new(addr, proxy.identity.clone());
+            config.idle_timeout = IDLE;
+            config.initial_max_stream_data = 128 * 1024;
+            config.initial_max_data = 512 * 1024;
+            #[cfg(test)]
+            {
+                config.fixture_root = proxy.fixture_root;
+            }
+            h3::Session::connect(config, true, deadline, None, &[]).map(Self)
+        })
     }
 
     pub(super) fn open(self, proxy: &MasqueOutbound, path: &str, end: Instant) -> Result<Request> {

@@ -4,7 +4,7 @@ use super::{
     Arc, Duration, Error, Instant, Legacy, Method, Result, ShadowsocksOutbound, TargetAddr,
     UdpReplySink, sip022,
 };
-use crate::common::{datagram, socket};
+use crate::common::datagram;
 use crate::engine::outbound::udp_sessions::{SessionSink, matches_source, validate};
 use crate::protocol::shadowsocks::{open_in_place, seal_to};
 use parking_lot::Mutex;
@@ -79,25 +79,7 @@ impl Codec {
 
 impl ShadowsocksOutbound {
     fn open_socket(&self, end: Instant) -> Result<UdpSocket> {
-        let addresses = socket::resolve_host(&self.server, self.port, left(end)?)?;
-        let mut last = ErrorKind::NotFound.into();
-        for peer in addresses {
-            // Only retry setup. Never repeat a send on another address.
-            let connect = || -> std::io::Result<_> {
-                let socket = socket::udp_bind_for(([0; 4], 0).into(), POLL, Some(peer.ip()))?;
-                socket.set_write_timeout(Some(left(end)?))?;
-                socket.connect(peer)?;
-                Ok(socket)
-            };
-            match connect() {
-                Ok(socket) => return Ok(socket),
-                Err(e) => last = e,
-            }
-        }
-        Err(Error::network_io(
-            "Cannot open Shadowsocks UDP socket",
-            last,
-        ))
+        self.udp_server.open(&self.server, self.port, end, POLL)
     }
 
     fn check_datagram(&self, target: &TargetAddr, data: &[u8]) -> Result<()> {

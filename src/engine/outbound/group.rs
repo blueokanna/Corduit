@@ -43,6 +43,8 @@
 //!
 //! Smart backs off for the affected destination and transport, while periodic
 //! probes maintain group-wide health. A relay negotiates its hops in order.
+//! Passive fallback groups use real connections and retry retired members
+//! after a cooldown without starting a background probe loop.
 
 mod candidate;
 #[cfg(not(test))]
@@ -76,7 +78,7 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::engine::config::group_options::{
     DEFAULT_TEST_TIMEOUT, DEFAULT_TEST_URL, check_relay_members,
@@ -93,6 +95,7 @@ const MAX_PROBE_CONCURRENCY: usize = 8;
 
 /// Consecutive failures before a member is taken out of rotation.
 const FAILURES_BEFORE_DEAD: u32 = 2;
+const PASSIVE_RETRY: Duration = Duration::from_secs(30);
 
 /// How much better a rival must be before `url-test` abandons its current pick.
 ///
@@ -220,6 +223,7 @@ struct MemberHealth {
     latency: Option<Duration>,
     /// Failures since the last success.
     consecutive_failures: u32,
+    retry_at: Option<Instant>,
 }
 
 impl MemberHealth {
@@ -229,6 +233,7 @@ impl MemberHealth {
     /// counts as available — see the module note on why that is deliberate.
     fn is_available(&self) -> bool {
         self.consecutive_failures < FAILURES_BEFORE_DEAD
+            || self.retry_at.is_some_and(|time| Instant::now() >= time)
     }
 }
 
@@ -246,6 +251,7 @@ pub struct GroupOutbound {
     cursor: AtomicUsize,
     udp_cursor: AtomicUsize,
     disable_udp: bool,
+    passive: bool,
     chain_datagrams: parking_lot::Mutex<Option<Arc<chain::DatagramPath>>>,
     /// Hysteresis for `url-test`, and the choice it is currently sticking to.
     tolerance: Duration,
@@ -308,6 +314,15 @@ impl GroupOutbound {
             })?;
 
         let members = Self::configured_members(&config)?;
+        let passive = match config.options.get("passive") {
+            None => false,
+            Some(nextjson::Value::Bool(value)) if strategy == GroupStrategy::Fallback => *value,
+            Some(_) => {
+                return Err(Error::config(
+                    "passive requires a boolean on a fallback group",
+                ));
+            }
+        };
         let disable_udp = match config.options.get("disable-udp") {
             Some(v) => v
                 .as_bool()
@@ -389,6 +404,7 @@ impl GroupOutbound {
             cursor: AtomicUsize::new(0),
             udp_cursor: AtomicUsize::new(0),
             disable_udp,
+            passive,
             chain_datagrams: parking_lot::Mutex::new(None),
             tolerance,
             sticky: AtomicUsize::new(usize::MAX),
@@ -419,6 +435,9 @@ impl GroupOutbound {
     // Only called on a staged group before publication. Smart timings, pins,
     // retry backoff and active relay counters belong to their own generation.
     pub(super) fn inherit_health(&self, previous: &Self, unchanged: impl Fn(&str) -> bool) {
+        if self.passive != previous.passive {
+            return;
+        }
         let old = previous.health.read();
         if !old.is_empty() {
             let mut health = self.health.write();
@@ -467,14 +486,56 @@ impl GroupOutbound {
         if let Some(dialer) = self.tcp_dialer() {
             return dialer.dial_tcp(cancel, target);
         }
-        let proxy = self.resolved_for(Some(target))?;
+        if !self.passive {
+            let proxy = self.resolved_for(Some(target))?;
+            return self.dial_member(&proxy, cancel, target, proxy_only);
+        }
+        // The speed test and other engine-owned requests have no inbound
+        // stream. Retry only a failed dial, before sending any request bytes.
+        let end = Instant::now() + candidate::RETRY_WINDOW;
+        let mut attempted = Vec::new();
+        let mut last = None;
+        loop {
+            super::tcp::check_cancelled(cancel)?;
+            let (index, proxy) = self
+                .tcp_member(Some(target), &attempted)
+                .map_err(|e| last.take().unwrap_or(e))?;
+            let tag = &self.members[index];
+            let result = self.dial_member(&proxy, cancel, target, proxy_only);
+            super::tcp::check_cancelled(cancel)?;
+            match result {
+                Ok(stream) => {
+                    self.if_current(tag, &proxy, || self.record_success(tag, None));
+                    return Ok(stream);
+                }
+                // A nested automatic group owns its own retry budget.
+                Err(e) if proxy.tcp_dialer().is_some() && e.retryable_dial() => {
+                    self.if_current(tag, &proxy, || self.record_failure(tag));
+                    if attempted.len() + 1 >= self.attempt_limit() || Instant::now() >= end {
+                        return Err(e);
+                    }
+                    attempted.push(tag.clone());
+                    last = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn dial_member(
+        &self,
+        proxy: &Arc<dyn OutboundProxy>,
+        cancel: &CancellationToken,
+        target: &TargetAddr,
+        proxy_only: bool,
+    ) -> Result<BoxStream> {
         if let Some(group) = proxy.as_group() {
             return group.dial_selected_tcp(cancel, target, proxy_only);
         }
         if proxy_only && proxy.as_direct().is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "Explicit DNS proxy group selected DIRECT",
+                "Explicit proxy group selected DIRECT",
             )
             .into());
         }
@@ -503,6 +564,7 @@ impl GroupOutbound {
             None => health.entry(tag.to_owned()).or_default(),
         };
         state.consecutive_failures = 0;
+        state.retry_at = None;
         if let Some(latency) = latency {
             state.latency = Some(latency);
         }
@@ -516,6 +578,9 @@ impl GroupOutbound {
             None => health.entry(tag.to_owned()).or_default(),
         };
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        if self.passive && state.consecutive_failures >= FAILURES_BEFORE_DEAD {
+            state.retry_at = Some(Instant::now() + PASSIVE_RETRY);
+        }
         if state.consecutive_failures == FAILURES_BEFORE_DEAD && self.strategy.needs_probing() {
             tracing::warn!(
                 "Proxy group '{}': member '{}' retired after {} consecutive failures",
@@ -663,7 +728,7 @@ impl GroupOutbound {
     /// Start one probe loop per running generation for measurement-based policies.
     /// The manager calls this on startup and when installing a group while running.
     pub(crate) fn ensure_prober(self: &Arc<Self>) {
-        if !self.strategy.needs_probing() {
+        if self.passive || !self.strategy.needs_probing() {
             return;
         }
         let mut prober = self.prober.lock();

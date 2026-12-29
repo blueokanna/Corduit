@@ -1,0 +1,85 @@
+Windows x64, Rust stable, one build job. Debug information and incremental builds disabled.
+Checks after the ARM64 feature gates and mobile trust-store test.
+cargo check --locked -j 1 --quiet --message-format short --no-default-features
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-052-corduit1-check-0.log
+exit=0
+cargo check --locked -j 1 --quiet --message-format short --no-default-features --features tailscale-core,solidtcp-core
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-052-corduit1-check-1.log
+exit=0
+cargo check --locked -j 1 --quiet --message-format short --no-default-features --features tailscale
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-052-corduit1-check-2.log
+exit=0
+cargo check --locked -j 1 --quiet --message-format short --no-default-features --features solidtcp-core,wireguard-core,ikev2-core,sstp-core,tailscale-core,easytier-core,tls13-core,reality-core --target thumbv6m-none-eabi
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-052-corduit1-check-3.log
+exit=0
+cargo clippy --locked -j 1 --quiet --message-format short --workspace --all-features --all-targets -- -D warnings
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-052-corduit1-check-4.log
+exit=0
+cargo clippy --locked -j 1 --quiet --message-format short --all-targets -- -D warnings
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-052-corduit1-check-5.log
+exit=0
+cargo fmt --all -- --check
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-052-corduit1-fmt.log
+exit=0
+
+cargo test --locked --workspace -j 1 --quiet
+fd80af19d41447204495a8faba17e08e2c9b4926b840b438c0186d84a63139c9  final-052-corduit1-workspace-default.log
+test result: ok. 2324 passed; 0 failed; 130 ignored; 0 measured; 0 filtered out; finished in 20.41s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 7 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.63s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.42s
+test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 55 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 0.67s
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 12 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+suites=24 passed=2425 failed=0 ignored=171
+
+cargo test --locked --workspace -j 1 --quiet --all-features
+27fbb0c8c46b61d04bbd2d45e570c6e658a9e3c40533f73deaa3e0cb2d92fef1  final-052-corduit1-workspace-all.log
+test result: ok. 2469 passed; 0 failed; 152 ignored; 0 measured; 0 filtered out; finished in 20.14s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.58s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 7 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.67s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.53s
+test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 55 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 0.67s
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 12 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.71s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+suites=24 passed=2570 failed=0 ignored=193
+
+RUSTFLAGS=-D warnings
+cargo check --locked --all-features --lib --tests --target aarch64-unknown-linux-ohos --message-format short -j 1
+df80855126700affc0032b9e43731a38498a6d4beed5bc4b9bdcee02ec962f35  final-052-corduit1-cross.log
+Finished `dev` profile [unoptimized] target(s) in 1m 06s
+exit=0

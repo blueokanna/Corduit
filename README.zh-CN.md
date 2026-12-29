@@ -8,7 +8,7 @@
 
 Corduit 是可嵌入应用进程的同步 Rust 网络引擎。宿主可以离线校验订阅，管理代理监听、DNS 和报文隧道，在同一实例内完成路由、热重载及连接统计。协议编解码组件也可按 `no_std + alloc` 构建。
 
-本页对应 **0.5.0 源码**。crates.io 徽章和 [docs.rs](https://docs.rs/corduit) 指向已发布版本。集成新接口前请核对宿主的锁文件。
+本页对应 **0.5.2 源码**。crates.io 徽章和 [docs.rs](https://docs.rs/corduit) 指向已发布版本。集成新接口前请核对宿主的锁文件。
 
 ## 合法使用
 
@@ -78,6 +78,15 @@ rules:
 末跳为 SOCKS5 或无插件 Shadowsocks 且设置 `udp-over-tcp: true` 时，UDP 可沿整条链转发。末跳要求旧版封装时选用 v1。各条链独立维护 UDP 关联，前置节点只需支持 TCP。[多跳 UDP 配置](wiki/Transports.zh-CN.md#故障切换与多跳代理)
 
 转发 UDP 时，自动组先检查节点能否处理目标地址和回包来源。Snell 入口即使请求域名，回包也需要源 IP。UoT v2 在这种情况下逐包携带地址。对端要求见 [UDP 路径选择](wiki/Transports.zh-CN.md#udp-路径选择)。
+
+### 自定义分流、私有组网和线路诊断
+
+- `ProfileEdits::from_file` 可导入 JSON、YAML、TOML、CSV、NDJSON、JSON5 和 HJSON 规则。可为网站、进程或 `airlane` 等离线预设指定出站。`policy-tree` 支持共享分支，`explain_route` 可预览选路过程。
+- `chains` 指定前置入口、可选中间节点和固定出口。备用入口沿用相同的后续节点，遇到认证拒绝时停止尝试。
+- 本地 `tailscale` 出站的 `mesh` 模式使用 WireGuard，不需要注册账号。通过可信渠道交换设备公钥和初始端点。默认走 UDP 直连，Cloudflare STUN、DERP 区域和强制 TURN 都需显式配置。能否直连取决于实际网络。
+- Windows 宿主可显式调用 `enable_system_proxy` 选择正在运行的回环 HTTP 或混合监听器。Rust API 和鉴权 RPC 通过 `measure_speed` 提供直连和指定代理测速。每次测速会访问 Cloudflare，出口和测速节点信息由宿主应用展示。
+
+[配置、信任边界和十一项能力核对](wiki/Paths-and-Mesh.zh-CN.md) · [实测记录](wiki/Performance.md)
 
 ### 桌面流量接管与 DNS
 
@@ -172,6 +181,6 @@ Ubuntu 24.04 作业在隔离的 Linux 网络命名空间内启动 OpenSSH 和 Op
 
 只需本机访问时，监听地址应限制在回环接口。控制令牌、CA 私钥、订阅地址和提供器缓存均需限制访问。[TLS 检查](wiki/Profile-Workflows.zh-CN.md#授权范围内的-tls-检查)要求客户端授权、独立签发 CA 和上游证书校验。CONNECT 和显式关联的 TUN 流量可使用 HTTP/1.1 或按完整消息处理的 HTTP/2。检查范围不含 HTTP/3、协议升级和双向流式 RPC。
 
-在 Windows 回环的五轮对照中，SOCKS5 DIRECT 和 400 条空闲 Shadowsocks 隧道两项负载中，Corduit 的内存占用均低于 Concord、mihomo 和 sing-box。DIRECT 八路下载吞吐与 RTT P99 的中位数落后三个对端。性能记录附有程序摘要、CPU 绑定条件及复测命令。[验收与原始数据](wiki/Verification.zh-CN.md#socks5-回环测量)
+[12 月 27 日的 Windows 回环对照](wiki/Verification.zh-CN.md#socks5-回环测量)分别测量了 128 条空闲 SOCKS5 DIRECT 隧道和 400 条空闲 Shadowsocks 隧道。当天构建的私有提交中位数均低于 Concord、mihomo 和 sing-box，DIRECT 八路下载吞吐与 RTT P99 的中位数落后三个对端。[12 月 29 日复测](wiki/Performance.md)分别列出 TCP 独立连接与复用连接的结果，并附程序摘要、CPU 绑定条件、DNS 压测和真实 TUN 数据。
 
 可复现的缺陷请提交至 [GitHub Issues](https://github.com/blueokanna/Corduit/issues)，附上源码版本、编译特性、目标平台、地址族和脱敏配置。请移除令牌、密码、订阅地址和私钥。分发条款见 [LICENSE](LICENSE)。

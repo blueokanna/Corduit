@@ -36,7 +36,52 @@ pub use unix_tun::start_rooted_android_tun;
 ))]
 pub use unix_tun::{attach_tun_uid_policy, detach_tun_uid_policy};
 #[cfg(windows)]
+mod system_proxy;
+#[cfg(windows)]
 mod windows_metrics;
+
+/// Temporarily select a running loopback HTTP or mixed listener for the
+/// current Windows user's default WinINet connection. This is host opt-in.
+pub fn enable_system_proxy(port: u16) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let _lifecycle = TUN_LIFECYCLE_LOCK.lock();
+        with_instance(|engine| {
+            if !engine.is_running()? {
+                return Err(CorduitError::Config("Start the proxy engine first".into()));
+            }
+            system_proxy::enable(engine.config(), port)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        Err(CorduitError::Config(
+            "System proxy capture requires a Windows desktop host".into(),
+        ))
+    }
+}
+
+/// Restore the saved settings only while this process still owns the selection.
+pub fn disable_system_proxy() -> Result<()> {
+    #[cfg(windows)]
+    {
+        let _lifecycle = TUN_LIFECYCLE_LOCK.lock();
+        system_proxy::restore()
+    }
+    #[cfg(not(windows))]
+    Ok(())
+}
+
+/// True only when the current user still has this instance's proxy selected.
+pub fn is_system_proxy_enabled() -> Result<bool> {
+    #[cfg(windows)]
+    {
+        system_proxy::active()
+    }
+    #[cfg(not(windows))]
+    Ok(false)
+}
 
 static TRACING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -146,6 +191,42 @@ pub(crate) fn with_instance_or<T>(
     }
 }
 
+/// Snapshot the TCP-capable proxy tags, including provider entries and chains.
+/// Group availability is checked again at dial time, after any selection change.
+pub fn speed_proxy_tags() -> std::result::Result<Vec<String>, String> {
+    with_instance_legacy(|engine| {
+        let manager = engine.proxy_manager();
+        let outbounds = manager.outbound_manager();
+        let mut tags = outbounds.get_all_tags();
+        tags.retain(|tag| {
+            outbounds.get_proxy(tag).is_some_and(|proxy| {
+                proxy.as_direct().is_none()
+                    && !proxy.is_reject()
+                    && (proxy.as_group().is_some() || proxy.tcp_dialer().is_some())
+            })
+        });
+        Ok(tags)
+    })
+}
+
+/// Measure the direct path (`None`) or a named TCP proxy. Only the dial
+/// context or the selected outbound survives the instance read lock.
+pub fn measure_speed(
+    tag: Option<&str>,
+    cancel: &crate::common::CancellationToken,
+) -> std::result::Result<crate::engine::speed::Measurement, String> {
+    use crate::engine::speed::Path;
+    let path = match tag {
+        None => with_instance_or(Path::system(), |engine| Ok(Path::direct(engine)))
+            .map_err(|e| e.to_string())?,
+        Some(tag) if !tag.trim().is_empty() => {
+            with_instance(|engine| Ok(Path::proxy(engine, tag))).map_err(|e| e.to_string())??
+        }
+        Some(_) => return Err("empty speed test proxy tag".into()),
+    };
+    path.measure_cancellable(cancel)
+}
+
 /// Run `f` with a write-locked engine instance, for the calls that reconfigure
 /// or restart it.
 fn with_instance_mut<T>(f: impl FnOnce(&mut crate::engine::Corduit) -> Result<T>) -> Result<T> {
@@ -198,6 +279,8 @@ pub(crate) fn install_instance_locked(
     )?;
     corduit.proxy_manager().router().validate_resources()?;
     if let Some(running) = instance.as_ref() {
+        #[cfg(windows)]
+        system_proxy::restore()?;
         tracing::info!("Stopping the running engine before re-initialization");
         stop_replaced_controller();
         if let Err(error) = running.stop() {
@@ -855,6 +938,8 @@ pub fn stop_root_transparent_proxy() -> Result<()> {
 }
 
 pub(crate) fn stop_engine_locked() -> Result<()> {
+    #[cfg(windows)]
+    system_proxy::restore()?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
     unix_tun::stop(true)?;
     #[cfg(windows)]
@@ -1227,6 +1312,8 @@ fn general_snapshot_of(
 pub fn get_build_info() -> String {
     let target = if cfg!(target_os = "windows") {
         "windows"
+    } else if cfg!(target_env = "ohos") {
+        "harmonyos"
     } else if cfg!(target_os = "linux") {
         "linux"
     } else if cfg!(target_os = "macos") {
@@ -1235,8 +1322,6 @@ pub fn get_build_info() -> String {
         "ios"
     } else if cfg!(target_os = "android") {
         "android"
-    } else if cfg!(target_os = "ohos") {
-        "harmonyos"
     } else {
         "unknown"
     };
@@ -1502,6 +1587,8 @@ fn windows_route_hosts(config: &Config) -> std::collections::BTreeSet<&str> {
 }
 
 fn validate_tun_transition(current: &Config, new: &Config, attached: bool) -> Result<()> {
+    #[cfg(windows)]
+    system_proxy::validate_reload(new)?;
     if current.general.tun.enable != new.general.tun.enable {
         return Err(CorduitError::Config(
             "Changing tun.enable requires a restart".into(),
@@ -2110,6 +2197,7 @@ pub(crate) fn enable_tun_mode_locked(mode: String) -> Result<TunStatus> {
                 dns,
                 credentials,
                 filter,
+                config.broadcast(),
             )
             .map_err(|e| {
                 crate::dns::trusted::clear();
@@ -2363,6 +2451,15 @@ pub fn get_windows_tun_stats() -> Result<(u64, u64, u64, u64, usize, usize)> {
     }
 
     Ok((0, 0, 0, 0, 0, 0))
+}
+
+/// Latest completed Wintun I/O interval for the active adapter.
+#[cfg(windows)]
+pub fn get_windows_tun_io_stats() -> Option<crate::netstack::tun::WindowsTunIoSample> {
+    handles::WINDOWS_TUN_DEVICE
+        .read()
+        .as_ref()?
+        .windows_io_sample()
 }
 
 // ============== UWP Loopback ==============
@@ -2929,6 +3026,7 @@ fn start_android_vpn_inner() -> Result<bool> {
                 dns,
                 credentials,
                 filter,
+                config.broadcast(),
             )
             .map_err(|e| CorduitError::Network(e.to_string()))?,
         );

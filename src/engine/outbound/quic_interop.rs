@@ -646,6 +646,34 @@ mod tcp {
 
     #[cfg(feature = "hysteria2")]
     #[test]
+    #[ignore = "requires CORDUIT_SING_BOX with Hysteria2 and IPv6 loopback"]
+    fn sing_box_hysteria_v2_falls_back_from_silent_ipv4_to_ipv6() {
+        use crate::common::socket::{DialContext, HostResolver};
+        use std::net::SocketAddr;
+        struct Mixed;
+        impl HostResolver for Mixed {
+            fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+                assert_eq!(host, "dual.test");
+                Ok(vec![
+                    ([127, 0, 0, 1], port).into(),
+                    (std::net::Ipv6Addr::LOCALHOST, port).into(),
+                ])
+            }
+        }
+        let (_server, mut cfg) = launch(OutboundType::Hysteria2, false, false, Some(IPV6_ORIGIN));
+        let silent = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, cfg.port.unwrap())).unwrap();
+        silent.set_nonblocking(true).unwrap();
+        cfg.server = Some("dual.test".into());
+        let mut proxy = super::super::Hysteria2Outbound::new(cfg).unwrap();
+        proxy.fixture_root = Some(CERT);
+        DialContext::new(Some(std::sync::Arc::new(Mixed)), false).scope(|| {
+            verified(&proxy, [IPV6_ORIGIN; 2], true, 0);
+        });
+        assert!(silent.recv(&mut [0; 2048]).unwrap() >= 1200);
+    }
+
+    #[cfg(feature = "hysteria2")]
+    #[test]
     #[ignore = "requires CORDUIT_SING_BOX with Hysteria2"]
     fn sing_box_hysteria_v2_tcp_and_udp() {
         for origin in [IPV4_ORIGIN, IPV6_ORIGIN] {

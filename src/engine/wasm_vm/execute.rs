@@ -64,7 +64,8 @@ pub(crate) struct Instance<'a, H> {
     elements: Vec<&'a [u32]>,
     segments: Vec<&'a [u8]>,
     stack: Vec<u64>,
-    frames: Vec<Frame<'a>>,
+    frame: Option<Frame<'a>>,
+    callers: Vec<Frame<'a>>,
 }
 
 impl<'a, H> Instance<'a, H> {
@@ -109,7 +110,8 @@ impl<'a, H> Instance<'a, H> {
             elements,
             segments,
             stack: Vec::new(),
-            frames: Vec::new(),
+            frame: None,
+            callers: Vec::new(),
         };
         if let Some(start) = module.start {
             vm.run(start)?;
@@ -126,7 +128,11 @@ impl<'a, H> Instance<'a, H> {
             return None;
         };
         let sig = self.module.signature(index)?;
-        if !self.frames.is_empty() || sig.params.len() != values.len() || sig.results.len() != 1 {
+        if self.frame.is_some()
+            || sig.params.len() != values.len()
+            || sig.results.len() != 1
+            || values.len() > self.store.stack
+        {
             return None;
         }
         self.stack.clear();
@@ -146,17 +152,24 @@ impl<'a, H> Instance<'a, H> {
                 .store
                 .fuel
                 .checked_sub(1 + sig.results.len() as u64 / 8)?;
-            let mut output = reserve(sig.results.len(), 0u64)?;
+            let mut inline = [0u64; 8];
+            let mut allocated;
+            let output = if let Some(slice) = inline.get_mut(..sig.results.len()) {
+                slice
+            } else {
+                allocated = reserve(sig.results.len(), 0u64)?;
+                &mut allocated
+            };
             if !(import.call)(
                 &mut self.store.state,
                 &mut self.memory,
                 &self.stack[base..],
-                &mut output,
+                output,
             ) {
                 return None;
             }
             self.stack.truncate(base);
-            for (v, &ty) in output.into_iter().zip(&sig.results) {
+            for (&v, &ty) in output.iter().zip(&sig.results) {
                 self.stack.push(if matches!(ty, I32 | F32) {
                     v as u32 as u64
                 } else {
@@ -167,7 +180,8 @@ impl<'a, H> Instance<'a, H> {
         }
         let function = self.module.code.get(index - self.imports.len())?;
         let end = base.checked_add(function.locals)?;
-        if end > self.store.stack || self.frames.len() >= self.store.frames {
+        let depth = self.callers.len() + usize::from(self.frame.is_some());
+        if end > self.store.stack || depth >= self.store.frames {
             return None;
         }
         self.store.fuel = self
@@ -175,12 +189,18 @@ impl<'a, H> Instance<'a, H> {
             .fuel
             .checked_sub(function.locals as u64 / 8 + 1)?;
         self.stack.resize(end, 0);
-        self.frames.push(Frame {
+        if self.frame.is_some() {
+            self.callers.try_reserve(1).ok()?;
+        }
+        let next = Frame {
             function,
             base,
             pc: 0,
             results: sig.results.len(),
-        });
+        };
+        if let Some(caller) = self.frame.replace(next) {
+            self.callers.push(caller);
+        }
         Some(())
     }
 
@@ -227,7 +247,7 @@ impl<'a, H> Instance<'a, H> {
 
     fn run(&mut self, index: usize) -> Option<()> {
         self.enter(index)?;
-        while let Some(frame) = self.frames.last_mut() {
+        while let Some(frame) = &mut self.frame {
             let function = frame.function;
             if self.stack.len() > self.store.stack {
                 return None;
@@ -243,7 +263,7 @@ impl<'a, H> Instance<'a, H> {
                     self.stack.copy_within(from..end, frame.base);
                 }
                 self.stack.truncate(frame.base + frame.results);
-                self.frames.pop();
+                self.frame = self.callers.pop();
                 continue;
             }
             self.store.fuel = self.store.fuel.checked_sub(1)?;

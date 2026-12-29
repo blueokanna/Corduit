@@ -2,7 +2,7 @@
 
 [简体中文](Home.md) · [Profiles, WASM and WebDAV](Profile-Workflows.md) · [Integration tests](Verification.md) · [Source and build options](../README.md) · [Release API](https://docs.rs/corduit)
 
-This guide covers the 0.5.0 source tree. The host application owns the network service, user authorization and shutdown. Check the version in the application's `Cargo.lock` and the features for the target that will actually run it.
+This guide covers the 0.5.2 source tree. The host application owns the network service, user authorization and shutdown. Check the version in the application's `Cargo.lock` and the features for the target that will actually run it. See [routing, private mesh and speed tests](Paths-and-Mesh.md).
 
 ## First run
 

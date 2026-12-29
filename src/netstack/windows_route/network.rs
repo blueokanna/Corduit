@@ -41,7 +41,7 @@ pub(crate) struct Network {
     pub(super) v4: Option<(u32, Ipv4Addr)>,
     pub(super) v6: Option<u32>,
     pub(super) gateway6: Ipv6Addr,
-    pub(super) localsend: Option<Route>,
+    pub(super) multicast: Option<Route>,
     pub(crate) dns: Vec<SocketAddr>,
 }
 
@@ -283,7 +283,7 @@ fn read_network(tun: &str, egress: Option<&str>) -> Result<Network, String> {
     select(&adapters, rows, requested)
 }
 
-const LOCALSEND: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
+const MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 0);
 
 fn ipv4(addr: &SOCKADDR_INET) -> Option<Ipv4Addr> {
     // SAFETY: The family field is common to all initialized variants.
@@ -291,7 +291,7 @@ fn ipv4(addr: &SOCKADDR_INET) -> Option<Ipv4Addr> {
         .then(|| Ipv4Addr::from(unsafe { addr.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes()))
 }
 
-fn localsend_route(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Option<Route> {
+fn multicast_route(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Option<Route> {
     // Retain the winner among the system's on-link multicast routes. An exact
     // route from an older Corduit session can still be present in this snapshot.
     let (_, row) = rows
@@ -309,12 +309,12 @@ fn localsend_route(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Opt
             let dst = ipv4(&row.DestinationPrefix.Prefix)?;
             Ipv4Net::new(dst, 4)
                 .ok()?
-                .contains(&LOCALSEND)
+                .contains(&MULTICAST)
                 .then_some((u64::from(row.Metric) + u64::from(adapter.metrics[0]), row))
         })
         .min_by_key(|(cost, _)| *cost)?;
     Some(Route {
-        prefix: IpAddr::V4(LOCALSEND).into(),
+        prefix: Ipv4Net::new(MULTICAST, 4).ok()?.into(),
         // SAFETY: IP Helper fills the entire LUID on each returned row.
         interface: unsafe { row.InterfaceLuid.Value },
         via: ipv4(&row.NextHop)?.into(),
@@ -376,7 +376,7 @@ fn select(
         v4: selected[0].map(|a| (a.indices[0], gateway)),
         v6: selected[1].map(|a| a.indices[1]),
         gateway6,
-        localsend: localsend_route(adapters, rows),
+        multicast: multicast_route(adapters, rows),
         dns: Vec::new(),
     };
     for (family, adapter) in selected.into_iter().enumerate() {
@@ -506,15 +506,15 @@ mod tests {
         let selected = select(&adapters, &rows, Some(7)).unwrap();
         assert_eq!(selected.v4.unwrap().0, 7);
         assert_eq!(
-            selected.localsend,
+            selected.multicast,
             Some(Route {
                 interface: 8,
-                prefix: "224.0.0.167/32".parse().unwrap(),
+                prefix: "224.0.0.0/4".parse().unwrap(),
                 via: Ipv4Addr::UNSPECIFIED.into(),
             })
         );
         rows[2].DestinationPrefix.PrefixLength = 32;
-        assert_eq!(localsend_route(&adapters, &rows).unwrap().interface, 7);
+        assert_eq!(multicast_route(&adapters, &rows).unwrap().interface, 7);
     }
 
     #[test]

@@ -11,6 +11,126 @@ use std::net::TcpListener;
 
 const WAIT: Duration = Duration::from_secs(8);
 
+#[test]
+fn speed_path_direct_and_connect_use_one_verified_tls_session_each() {
+    use crate::engine::{Corduit, config::Config, speed::Path};
+    let peer = Peer::new();
+    for proxy in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config=Config::import_yaml(&format!("proxies:\n  - {{name: tunnel, type: http, server: 127.0.0.1, port: {}}}\nrules: ['MATCH,tunnel']",address.port())).unwrap();
+        let engine = Corduit::new(config.config).unwrap();
+        let dial = DialContext::new(Some(Arc::new(Local(address))), false);
+        let path = if proxy {
+            Path::proxy(&engine, "tunnel").unwrap()
+        } else {
+            dial.scope(Path::system)
+        };
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                path.measure_with(&peer.client, &crate::common::CancellationToken::new())
+            });
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + WAIT;
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && !client.is_finished()
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(e) => panic!(
+                        "speed test did not reach selected path: {e}: {:?}",
+                        client.join()
+                    ),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(WAIT)).unwrap();
+            socket.set_write_timeout(Some(WAIT)).unwrap();
+            if proxy {
+                let mut lines = std::io::BufReader::new(&socket).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    "CONNECT speed.cloudflare.com:443 HTTP/1.1"
+                );
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            }
+            let mut tls = peer.server.accept(&socket, &socket).unwrap();
+            let mut block = [0u8; 16384];
+            for (i, path) in [
+                "GET /meta",
+                "GET /__down?bytes=8388608",
+                "POST /__up",
+                "GET /locations",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut reader = BufReader::new(&mut tls, 4096);
+                assert_eq!(
+                    reader.read_until(b'\n', 1024).unwrap(),
+                    format!("{path} HTTP/1.1\r\n").as_bytes()
+                );
+                let headers = courierust::courierust_h1::read_headers(&mut reader).unwrap();
+                assert_eq!(
+                    headers.get("host").unwrap().to_str().unwrap(),
+                    "speed.cloudflare.com"
+                );
+                if i == 2 {
+                    assert_eq!(
+                        headers.get("content-length").unwrap().to_str().unwrap(),
+                        "2097152"
+                    );
+                    for _ in 0..128 {
+                        reader.read_exact_into(&mut block).unwrap();
+                    }
+                    tls.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+                } else if i == 1 {
+                    tls.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .unwrap();
+                    for _ in 0..512 {
+                        tls.write_all(b"4000\r\n").unwrap();
+                        tls.write_all(&block).unwrap();
+                        tls.write_all(b"\r\n").unwrap();
+                    }
+                    tls.write_all(b"0\r\n\r\n").unwrap();
+                } else {
+                    let body = if i == 0 {
+                        r#"{"clientIp":"2001:db8::1","asOrganization":"Test network","city":"Origin","colo":"XYZ"}"#
+                    } else {
+                        r#"[{"iata":"XYZ","city":"Destination"}]"#
+                    };
+                    tls.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                }
+                tls.flush().unwrap();
+            }
+            let result = client.join().unwrap().unwrap();
+            assert_eq!(result.tag.as_deref(), proxy.then_some("tunnel"));
+            assert_eq!(result.ip, "2001:db8::1");
+            assert_eq!(result.city.as_deref(), Some("Origin"));
+            assert_eq!(result.server_city.as_deref(), Some("Destination"));
+            assert_eq!(
+                (result.download_bytes, result.upload_bytes),
+                (8 << 20, 2 << 20)
+            );
+            assert!(result.download_mbps > 0. && result.upload_mbps > 0.);
+            assert!(listener.accept().is_err());
+        });
+    }
+}
+
 struct Local(SocketAddr);
 impl HostResolver for Local {
     fn resolve(&self, _: &str, port: u16) -> io::Result<Vec<SocketAddr>> {

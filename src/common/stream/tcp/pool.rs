@@ -360,8 +360,11 @@ fn run_on_caller(mut tunnel: Tunnel) -> io::Result<RelayStats> {
                 .saturating_duration_since(Instant::now())
                 .min(recheck)
         };
+        let result = poll.poll(delay);
+        #[cfg(all(windows, feature = "relay-diagnostics"))]
+        pump.probe.ready_after_wait(false);
         let polled = backoff
-            .complete(poll.poll(delay), deadline, |delay| {
+            .complete(result, deadline, |delay| {
                 tunnel.token.wait(delay);
             })?
             .is_some();
@@ -520,7 +523,10 @@ impl Worker {
             {
                 Ok(())
             } else {
-                poll.poll(delay())
+                let result = poll.poll(delay());
+                #[cfg(feature = "relay-diagnostics")]
+                pump.probe.ready_after_wait(false);
+                result
             };
             #[cfg(not(windows))]
             let result = poll.poll(delay());

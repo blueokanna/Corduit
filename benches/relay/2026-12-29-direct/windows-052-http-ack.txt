@@ -1,0 +1,57 @@
+Windows 11 x64. First all-feature workspace run. Earlier suites and the naming of the failing case are preserved.
+273fcebbeb9ddb169614bf749acb4c75783fa6377b61666470934c86f8eb9895  initial-workspace-ack-all.log
+test result: ok. 2468 passed; 0 failed; 152 ignored; 0 measured; 0 filtered out; finished in 21.30s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+literal_cidr_forwards_large_response_without_waiting_for_origin_eof
+Failed to bind Mixed listener to 127.0.0.1:60571 (os error 10048).
+Hold the test port until initialization is complete. Retry only after a second bind confirms an address collision.
+cargo test --locked -j 1 --all-features --test http_forwarding --no-run
+10e8105ef5804adf018377fad378050deca2a96c6296c32e285b51ea0316bf5c  http-ack-build.log
+80c25083c0ec1b27df4f42e0a5f303160180893c9025a9a3145d1d5464be104c  http_forwarding-97cd57d8332f1be4.exe
+Direct runs of that executable with --test-threads=2 --color=never.
+d5287bf272d68da9a6bd9f51a6c06334ae061dab1c8a65025fbc7c36c299670f  http-ack-1.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+suites=1 passed=2 failed=0 ignored=0
+5891b4a1cb9a5bc3f48f8361a63c25468b0b64364ffebb3f5bdbcec648972b24  http-ack-2.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+suites=1 passed=2 failed=0 ignored=0
+c3bc11d0ea7ce4b414db3b495f5510a2cfd0dd350effcf67d6ceaad6476f1261  http-ack-3.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+suites=1 passed=2 failed=0 ignored=0
+3e50984a47da81e7827b89717254c0ffe0614ce48abacce620c7607066b67d3b  http-ack-4.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+suites=1 passed=2 failed=0 ignored=0
+8c98168f972cbbaee99f17c779aac3c747aed083df34d1c304230b1e93b8ce00  http-ack-5.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+suites=1 passed=2 failed=0 ignored=0
+cad0755e2c6b3f168a6f9d14638814c9131b1b041e14fb6c269d53a67c6a9aee  http-ack-6.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+suites=1 passed=2 failed=0 ignored=0
+cfd8b2053e36074164cc68de57c1aed3b8ee3fdd4778e54d70ad48c84518e18e  http-ack-7.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+suites=1 passed=2 failed=0 ignored=0
+8c41e5fe3a8ca82d72a853b526039d7271fac9f5d8880b1c0ba16bf5a3142e4f  http-ack-8.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+suites=1 passed=2 failed=0 ignored=0
+7ce3011379e93a0314e5c06340d7e1cdcac371bc605ff0f8de967f233c8a7d30  http-ack-9.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+suites=1 passed=2 failed=0 ignored=0
+993518439a87d4f8c173a6e51b9dc149ce7be85f8d638efdda46fb5920187d53  http-ack-10.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+suites=1 passed=2 failed=0 ignored=0
+d63de035b31a9951c970c8035870756e5d687ce6c58f7ae4ec3dddf61400faaa  http-ack-11.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+suites=1 passed=2 failed=0 ignored=0
+31209ae7ebb8596ade75863b6b746e2ac10fbddbc68f6b3c7eaf80dd5f808488  http-ack-12.log
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+suites=1 passed=2 failed=0 ignored=0
+cargo clippy --locked --workspace -j 1 --all-features --all-targets --quiet --message-format short -- -D warnings
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  clippy-ack-all.log
+exit=0
+cargo clippy --locked --workspace -j 1 --all-targets --quiet --message-format short -- -D warnings
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  clippy-ack-default.log
+exit=0

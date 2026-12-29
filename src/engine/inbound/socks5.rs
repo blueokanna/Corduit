@@ -399,7 +399,7 @@ fn handle_connect(
         Default::default()
     };
 
-    let owner = router.flow_identity(flow, Network::Tcp);
+    let owner = router.tcp_identity(flow, peer_addr, &stream);
     let request = RouteRequest {
         domain,
         dst_ip: ip,
@@ -407,9 +407,6 @@ fn handle_connect(
         src_ip: Some(source.ip()),
         src_port: Some(source.port()),
         dscp: flow.map(|flow| flow.dscp),
-        uid: owner.uid,
-        process_name: owner.name.as_deref(),
-        process_path: owner.path.as_deref(),
         network: Network::Tcp,
         inbound: if flow.is_some() {
             InboundContext {
@@ -420,7 +417,8 @@ fn handle_connect(
             inbound
         },
         ..RouteRequest::default()
-    };
+    }
+    .with_owner(&owner);
     #[cfg(feature = "tls-mitm")]
     if let Some(scope) = cleartext
         && observation.http_head.is_some()
@@ -646,7 +644,6 @@ fn handle_udp_associate(
         name: Arc::from(tag),
         flow,
         bridge: bridge.and_then(|hint| hint.bridge),
-        owner: router.flow_identity(flow, Network::Udp),
         port: listen_port,
         user: user.map(Arc::from),
     };
@@ -683,7 +680,6 @@ struct UdpInboundIdentity {
     name: Arc<str>,
     flow: Option<Flow>,
     bridge: Option<Arc<UdpBridge>>,
-    owner: crate::engine::process::Identity,
     port: u16,
     user: Option<Arc<str>>,
 }
@@ -892,20 +888,28 @@ fn run_udp_relay(
             let reply_socket = Arc::clone(&udp_socket);
             let delivery = tracked.clone();
             let cancelled = cancel.clone();
-            let sink = UdpReplySink::nonblocking(tracker.clone(), move |target, payload| {
-                if cancelled.is_cancelled() {
-                    return;
-                }
-                match Packet::new(target, payload)
-                    .and_then(|p| p.send(&reply_socket, Some(src_addr)))
-                {
-                    Ok(()) => delivery.add_download(payload.len() as u64),
-                    Err(e) => tracing::debug!("Failed to send UDP reply to {src_addr}: {e}"),
-                }
-            });
+            let sink = UdpReplySink::nonblocking(
+                tracker.clone(),
+                Some(cancel.clone()),
+                move |target, payload| {
+                    if cancelled.is_cancelled() {
+                        return;
+                    }
+                    match Packet::new(target, payload)
+                        .and_then(|p| p.send(&reply_socket, Some(src_addr)))
+                    {
+                        Ok(()) => delivery.add_download(payload.len() as u64),
+                        Err(e) => tracing::debug!("Failed to send UDP reply to {src_addr}: {e}"),
+                    }
+                },
+            );
             UdpRelayPool::new(UdpAssociation {
                 tracked: tracked.clone(),
                 client: src_addr,
+                // Resolve only the pinned sender of a valid datagram. The TCP
+                // control connection may belong to a different application.
+                bound,
+                owner: Default::default(),
                 queue: Mutex::default(),
                 ready: parking_lot::Condvar::new(),
                 router: Arc::clone(&router),
@@ -954,6 +958,8 @@ struct UdpRelayJob {
 struct UdpAssociation {
     tracked: Arc<TrackedConnection>,
     client: SocketAddr,
+    bound: SocketAddr,
+    owner: crate::engine::process::ConnectionOwner,
     queue: Mutex<RelayQueue>,
     ready: parking_lot::Condvar,
     router: Arc<Router>,
@@ -1152,26 +1158,33 @@ fn relay_udp_datagram(association: &UdpAssociation, job: &UdpRelayJob) {
         Some([_, b, ..]) => b >> 2,
         _ => flow.dscp,
     });
-    let decision = association.router.route_observed(
-        &RouteRequest {
-            domain,
-            dst_ip: ip,
-            dst_port: Some(job.target.port()),
-            src_ip: Some(source.ip()),
-            src_port: Some(source.port()),
-            dscp,
-            uid: association.inbound.owner.uid,
-            process_name: association.inbound.owner.name.as_deref(),
-            process_path: association.inbound.owner.path.as_deref(),
-            network: Network::Udp,
-            inbound: InboundContext {
-                name: Some(&association.inbound.name),
-                inbound_type: Some(if flow.is_some() { "TUN" } else { "SOCKS5" }),
-                user: association.inbound.user.as_deref(),
-                port: Some(association.inbound.port),
-            },
-            ..RouteRequest::default()
+    let mut request = RouteRequest {
+        domain,
+        dst_ip: ip,
+        dst_port: Some(job.target.port()),
+        src_ip: Some(source.ip()),
+        src_port: Some(source.port()),
+        dscp,
+        network: Network::Udp,
+        inbound: InboundContext {
+            name: Some(&association.inbound.name),
+            inbound_type: Some(if flow.is_some() { "TUN" } else { "SOCKS5" }),
+            user: association.inbound.user.as_deref(),
+            port: Some(association.inbound.port),
         },
+        ..RouteRequest::default()
+    };
+    if let Some(owner) = association.router.cached_identity(
+        flow,
+        Network::Udp,
+        association.client,
+        || Some(association.bound),
+        &association.owner,
+    ) {
+        request = request.with_owner(owner);
+    }
+    let decision = association.router.route_observed(
+        &request,
         &association.outbound_manager,
         false,
         &job.protocol,
@@ -2231,7 +2244,6 @@ rules:
                     name: "test".into(),
                     flow: None,
                     bridge: None,
-                    owner: Default::default(),
                     port: endpoint.port(),
                     user: None,
                 },

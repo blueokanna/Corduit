@@ -34,6 +34,10 @@ fn serve_engine(engine: corduit::Corduit) {
     engine.start().unwrap();
     let _ = io::stdin().read(&mut [0]);
     engine.stop().unwrap();
+    #[cfg(all(windows, feature = "relay-diagnostics"))]
+    if let Some(stats) = corduit::common::stream::windows_relay_io_stats() {
+        eprintln!("relay_io={}", nextjson::to_string(&stats).unwrap());
+    }
 }
 
 struct Proxy(Child);
@@ -55,6 +59,10 @@ impl Drop for Proxy {
 }
 
 fn start_proxy() -> (SocketAddr, u32, Option<Proxy>) {
+    start_proxy_with_policy(None)
+}
+
+fn start_proxy_with_policy(policy: Option<&str>) -> (SocketAddr, u32, Option<Proxy>) {
     if let Ok(addr) = std::env::var("CORDUIT_BENCH_PROXY") {
         let addr: SocketAddr = addr.parse().expect("SOCKS5 socket address");
         assert!(
@@ -68,14 +76,15 @@ fn start_proxy() -> (SocketAddr, u32, Option<Proxy>) {
         .unwrap()
         .local_addr()
         .unwrap();
-    let mut proxy = Proxy(
-        Command::new(std::env::current_exe().unwrap())
-            .arg("--serve")
-            .arg(addr.port().to_string())
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .arg("--serve")
+        .arg(addr.port().to_string())
+        .stdin(Stdio::piped());
+    if let Some(policy) = policy {
+        command.arg(policy);
+    }
+    let mut proxy = Proxy(command.spawn().unwrap());
     let start = Instant::now();
     loop {
         assert!(proxy.0.try_wait().unwrap().is_none(), "proxy exited early");
@@ -235,15 +244,45 @@ fn round_trip_us(mut client: &TcpStream, mut server: &TcpStream) -> [f64; 3] {
 }
 
 fn transfer(from: &TcpStream, to: &TcpStream, marker: u8, chunks: usize) -> Duration {
+    transfer_observed(from, to, marker, chunks, None)
+}
+
+fn transfer_observed(
+    from: &TcpStream,
+    to: &TcpStream,
+    marker: u8,
+    chunks: usize,
+    trace: Option<&mut Download>,
+) -> Duration {
+    let (mut send, mut receive) = trace.map(|d| (&mut d.send, &mut d.receive)).unzip();
     let started = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut data = vec![0; CHUNK];
-            send_chunks(from, &mut data, marker, chunks, None);
+            if let Some(timing) = &mut send {
+                timing.start = started.elapsed();
+            }
+            send_chunks(from, &mut data, marker, chunks, send.as_deref_mut());
+            if let Some(timing) = send {
+                timing.done = started.elapsed();
+            }
         });
         let mut data = vec![0; CHUNK];
         let mut expected = vec![0; CHUNK];
-        check_chunks(to, &mut data, &mut expected, marker, chunks, None);
+        if let Some(timing) = &mut receive {
+            timing.start = started.elapsed();
+        }
+        check_chunks(
+            to,
+            &mut data,
+            &mut expected,
+            marker,
+            chunks,
+            receive.as_deref_mut(),
+        );
+        if let Some(timing) = receive {
+            timing.done = started.elapsed();
+        }
     });
     started.elapsed()
 }
@@ -392,6 +431,7 @@ fn parallel_download(
 
 mod relay {
     pub(super) mod dns;
+    pub(super) mod mixed;
     pub(super) mod recovery;
     pub(super) mod rules;
     pub(super) mod shadowsocks_idle;
@@ -461,6 +501,7 @@ fn main() {
         }
         Some("--shadowsocks-idle") => return relay::shadowsocks_idle::run(),
         Some("--tcp-recovery") => return relay::recovery::run(),
+        Some("--tcp-backpressure") => return relay::recovery::backpressure(),
         Some("--route-rules") => return relay::rules::run(trace),
         Some(mode @ ("--solidtcp-child" | "--solidtcp-loss-child")) => {
             return relay::solidtcp::child(
@@ -475,10 +516,16 @@ fn main() {
         }
         Some("--tun-dns") => return relay::dns::run(),
         Some("--socks5-udp") => return relay::udp::run(),
+        Some("--udp-rule-churn") => return relay::udp::run_churn(),
+        Some("--mixed-direct") => return relay::mixed::run(),
+        Some("--mixed-tun-child") => {
+            return relay::mixed::child(std::env::args().nth(2).unwrap().parse().unwrap());
+        }
         _ => (),
     }
     // Tunnel zero carries 1 GiB before the parallel phase. Reuse it only for historical comparisons.
     let first = usize::from(!std::env::args().any(|arg| arg == "--reuse-first-tunnel"));
+    let fresh = std::env::args().any(|arg| arg == "--fresh-transfers");
     let (addr, pid, _proxy) = start_proxy();
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     target.set_nonblocking(true).unwrap();
@@ -489,14 +536,37 @@ fn main() {
     std::thread::sleep(Duration::from_secs(1));
     let idle = sample(pid);
     let (client, server) = &connections[0];
-    let upload = transfer(client, server, 0, CHUNKS);
-    let download = transfer(server, client, 255, CHUNKS);
-    let start = Instant::now();
-    std::thread::scope(|scope| {
-        scope.spawn(|| transfer(client, server, 0, CHUNKS));
-        transfer(server, client, 255, CHUNKS);
-    });
-    let bidirectional = start.elapsed();
+    let separate = || fresh.then(|| tunnel(addr, &target));
+    let mut single = [Download::default(), Download::default()];
+    let upload = {
+        let flow = separate();
+        let (client, server) = flow
+            .as_ref()
+            .map(|(c, s)| (c, s))
+            .unwrap_or((client, server));
+        transfer_observed(client, server, 0, CHUNKS, trace.then_some(&mut single[0]))
+    };
+    let download = {
+        let flow = separate();
+        let (client, server) = flow
+            .as_ref()
+            .map(|(c, s)| (c, s))
+            .unwrap_or((client, server));
+        transfer_observed(server, client, 255, CHUNKS, trace.then_some(&mut single[1]))
+    };
+    let bidirectional = {
+        let flow = separate();
+        let (client, server) = flow
+            .as_ref()
+            .map(|(c, s)| (c, s))
+            .unwrap_or((client, server));
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| transfer(client, server, 0, CHUNKS));
+            transfer(server, client, 255, CHUNKS);
+        });
+        start.elapsed()
+    };
     let finished = parallel_download(connections[first..].first_chunk().unwrap(), trace);
     let elapsed = finished.iter().map(|lane| lane.receive.done).max().unwrap();
     let loaded = sample(pid);
@@ -517,6 +587,17 @@ fn main() {
     let duplex = rate(2 * CHUNK * CHUNKS, bidirectional);
     let parallel = rate(PARALLEL_BYTES, elapsed);
     if trace {
+        for (phase, d) in ["upload", "download"].into_iter().zip(single) {
+            for (op, timing) in [("read", d.receive), ("write", d.send)] {
+                print!(
+                    "{phase}_{op}_start_ns={} {phase}_{op}_done_ns={} {phase}_{op}_max_ns={} {phase}_{op}_max_chunk={} ",
+                    timing.start.as_nanos(),
+                    timing.done.as_nanos(),
+                    timing.longest.as_nanos(),
+                    timing.chunk
+                );
+            }
+        }
         for (i, Download { send, receive }) in finished.iter().enumerate() {
             print!(
                 "stream_{i}_ns={} stream_{i}_write_ns={} ",

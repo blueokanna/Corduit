@@ -22,6 +22,19 @@ pub struct StackStats {
     pub udp_sessions_active: AtomicU64,
     pub dns_queries: AtomicU64,
     pub dns_responses: AtomicU64,
+    pub dns_upstream_rejected: AtomicU64,
+    pub dns_upstream_deadlines: AtomicU64,
+    pub tcp_dns_flow_limit: AtomicU64,
+    pub tcp_retransmitted_packets: AtomicU64,
+    pub tcp_proxy_opened: AtomicU64,
+    pub tcp_proxy_queue_ns: AtomicU64,
+    pub tcp_proxy_connect_ns: AtomicU64,
+    pub tcp_proxy_socks_ns: AtomicU64,
+    pub udp_relay_admission_drops: AtomicU64,
+    pub udp_non_unicast_drops: AtomicU64,
+    pub udp_lease_drops: AtomicU64,
+    pub udp_relay_opened: AtomicU64,
+    pub udp_relay_open_ns: AtomicU64,
     pub fake_ip_allocations: AtomicU64,
     pub checksum_errors: AtomicU64,
     pub parse_errors: AtomicU64,
@@ -104,6 +117,14 @@ impl StackStats {
         self.dns_responses.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_dns_upstream_rejected(&self) {
+        self.dns_upstream_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_dns_upstream_deadline(&self) {
+        self.dns_upstream_deadlines.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_fake_ip(&self) {
         self.fake_ip_allocations.fetch_add(1, Ordering::Relaxed);
     }
@@ -143,6 +164,19 @@ impl StackStats {
             udp_sessions_active: self.udp_sessions_active.load(Ordering::Relaxed),
             dns_queries: self.dns_queries.load(Ordering::Relaxed),
             dns_responses: self.dns_responses.load(Ordering::Relaxed),
+            dns_upstream_rejected: self.dns_upstream_rejected.load(Ordering::Relaxed),
+            dns_upstream_deadlines: self.dns_upstream_deadlines.load(Ordering::Relaxed),
+            tcp_dns_flow_limit: self.tcp_dns_flow_limit.load(Ordering::Relaxed),
+            tcp_retransmitted_packets: self.tcp_retransmitted_packets.load(Ordering::Relaxed),
+            tcp_proxy_opened: self.tcp_proxy_opened.load(Ordering::Relaxed),
+            tcp_proxy_queue_ns: self.tcp_proxy_queue_ns.load(Ordering::Relaxed),
+            tcp_proxy_connect_ns: self.tcp_proxy_connect_ns.load(Ordering::Relaxed),
+            tcp_proxy_socks_ns: self.tcp_proxy_socks_ns.load(Ordering::Relaxed),
+            udp_relay_admission_drops: self.udp_relay_admission_drops.load(Ordering::Relaxed),
+            udp_non_unicast_drops: self.udp_non_unicast_drops.load(Ordering::Relaxed),
+            udp_lease_drops: self.udp_lease_drops.load(Ordering::Relaxed),
+            udp_relay_opened: self.udp_relay_opened.load(Ordering::Relaxed),
+            udp_relay_open_ns: self.udp_relay_open_ns.load(Ordering::Relaxed),
             fake_ip_allocations: self.fake_ip_allocations.load(Ordering::Relaxed),
             checksum_errors: self.checksum_errors.load(Ordering::Relaxed),
             parse_errors: self.parse_errors.load(Ordering::Relaxed),
@@ -164,6 +198,19 @@ impl StackStats {
         self.other_packets.store(0, Ordering::Relaxed);
         self.dns_queries.store(0, Ordering::Relaxed);
         self.dns_responses.store(0, Ordering::Relaxed);
+        self.dns_upstream_rejected.store(0, Ordering::Relaxed);
+        self.dns_upstream_deadlines.store(0, Ordering::Relaxed);
+        self.tcp_dns_flow_limit.store(0, Ordering::Relaxed);
+        self.tcp_retransmitted_packets.store(0, Ordering::Relaxed);
+        self.tcp_proxy_opened.store(0, Ordering::Relaxed);
+        self.tcp_proxy_queue_ns.store(0, Ordering::Relaxed);
+        self.tcp_proxy_connect_ns.store(0, Ordering::Relaxed);
+        self.tcp_proxy_socks_ns.store(0, Ordering::Relaxed);
+        self.udp_relay_admission_drops.store(0, Ordering::Relaxed);
+        self.udp_non_unicast_drops.store(0, Ordering::Relaxed);
+        self.udp_lease_drops.store(0, Ordering::Relaxed);
+        self.udp_relay_opened.store(0, Ordering::Relaxed);
+        self.udp_relay_open_ns.store(0, Ordering::Relaxed);
         self.fake_ip_allocations.store(0, Ordering::Relaxed);
         self.checksum_errors.store(0, Ordering::Relaxed);
         self.parse_errors.store(0, Ordering::Relaxed);
@@ -191,6 +238,28 @@ pub struct StatsSnapshot {
     pub udp_sessions_active: u64,
     pub dns_queries: u64,
     pub dns_responses: u64,
+    /// UDP DNS queries refused work because the upstream queue had no capacity.
+    pub dns_upstream_rejected: u64,
+    /// UDP DNS queries whose client deadline expired in the queue or during resolution.
+    pub dns_upstream_deadlines: u64,
+    pub tcp_dns_flow_limit: u64,
+    /// SolidTCP data and FIN retransmission attempts, excluding empty window probes and SYNs.
+    pub tcp_retransmitted_packets: u64,
+    /// Completed TUN TCP handoffs through the local SOCKS inbound.
+    pub tcp_proxy_opened: u64,
+    /// Stage time sums for the completed handoffs, in nanoseconds.
+    pub tcp_proxy_queue_ns: u64,
+    pub tcp_proxy_connect_ns: u64,
+    pub tcp_proxy_socks_ns: u64,
+    /// Datagrams rejected by the packet, flow or pending byte budgets.
+    pub udp_relay_admission_drops: u64,
+    /// Multicast, broadcast or unspecified endpoints rejected before DNS and SOCKS.
+    pub udp_non_unicast_drops: u64,
+    /// Datagrams without the matching Fake-IP lease or original live association.
+    pub udp_lease_drops: u64,
+    pub udp_relay_opened: u64,
+    /// Time from first datagram admission to publication, summed over opened flows.
+    pub udp_relay_open_ns: u64,
     pub fake_ip_allocations: u64,
     pub checksum_errors: u64,
     pub parse_errors: u64,

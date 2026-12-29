@@ -75,6 +75,7 @@ fn association(
         }),
         tracker: sink.tracker.clone(),
         address: ReplyAddress::RequireIp,
+        cancel: sink.cancel.clone(),
         mapped: Default::default(),
         #[cfg(any(unix, windows))]
         nonblocking: sink.nonblocking,

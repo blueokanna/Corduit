@@ -3,6 +3,50 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener};
 use std::time::{Duration, Instant};
 
+pub(crate) fn backpressure() {
+    let (proxy, _, _handle) = start_proxy();
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    target.set_nonblocking(true).unwrap();
+    let (mut client, mut server) = tunnel(proxy, &target);
+    socket2::SockRef::from(&client)
+        .set_recv_buffer_size(8192)
+        .unwrap();
+    let mut write = server.try_clone().unwrap();
+    let (started, begin) = std::sync::mpsc::sync_channel(0);
+    const BLOCKS: usize = 64;
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            started.send(()).unwrap();
+            for _ in 0..BLOCKS {
+                write.write_all(&[0xcd; CHUNK]).unwrap();
+            }
+            write.shutdown(Shutdown::Write).unwrap();
+        });
+        begin.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        client.write_all(b"upstream").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut probe = [0; 8];
+        server.read_exact(&mut probe).unwrap();
+        assert_eq!(&probe, b"upstream");
+        assert_eq!(server.read(&mut probe).unwrap(), 0);
+        let reverse = start.elapsed();
+        let mut block = [0; CHUNK];
+        for _ in 0..BLOCKS {
+            client.read_exact(&mut block).unwrap();
+            assert!(block.iter().all(|&byte| byte == 0xcd));
+        }
+        assert_eq!(client.read(&mut probe).unwrap(), 0);
+        writer.join().unwrap();
+        println!(
+            "backpressured_bytes={} reverse_half_close_us={}",
+            BLOCKS * CHUNK,
+            reverse.as_micros()
+        );
+    });
+}
+
 pub(crate) fn run() {
     const RESETS: usize = 32;
     const HALF_CLOSES: usize = 8;

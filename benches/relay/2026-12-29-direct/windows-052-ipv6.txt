@@ -1,0 +1,101 @@
+Windows x64, sing-box 1.14.11 listening only on ::1.
+Initial serial dual.test Shadowsocks failure at UDP receive after successful TCP. Runtime logs omitted.
+17956efd5212466f628219bffd6b1943b01764fe881c3a931d4265d29774678b  original-console-output
+{"proxy": "http", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 0}
+{"proxy": "http", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 0}
+{"proxy": "http", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0}
+{"proxy": "http", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0}
+{"proxy": "http", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 0}
+{"proxy": "socks5", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2}
+{"proxy": "socks5", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2}
+{"proxy": "socks5", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2}
+{"proxy": "socks5", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2}
+{"proxy": "socks5", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 2}
+{"proxy": "ss", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2}
+{"proxy": "ss", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2}
+{"proxy": "ss", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2}
+    udp(ingress, datagram)
+    actual, source = target.recvfrom(2048)
+TimeoutError: timed out
+
+3831ddad8b6fdd746e4e9fcc64b77c9e8cffd0e6f0f8284635897a3658006c2c  suite-052-v6.exe
+test common::socket::tests::ipv6_proxy_literals_and_serial_family_fallback ... ok
+test engine::outbound::quic_interop::tcp::sing_box_hysteria_v1_tcp_and_udp ... ok
+test engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_falls_back_from_silent_ipv4_to_ipv6 ... ok
+test engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_tcp_and_udp ... ok
+test engine::outbound::quic_interop::tcp::sing_box_tuic_v5_tcp_and_udp ... ok
+test engine::outbound::quic_session::tests::quic_dual_stack_shares_deadline_and_stops_on_policy_failures ... ok
+test engine::outbound::udp_sessions::udp_server_preference_is_scoped_to_dns_network_and_time ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 2598 filtered out; finished in 10.59s
+
+Three retests with bare IPv6, bracketed IPv6, AAAA only, dual-stack serial and concurrent, and a scoped IPv6 pin.
+2ca0ae611b92f66dbf5824828b89c93be04029fa84ce19c36dfae2c09d2bf1d4  scripts/check_ipv6_proxies.py
+
+7af02f68669f6c376f487ae244741fa2cae34ae6580083058a4d2c05ea8a4ef3  ipv6-pin-1.log
+trial=1
+69bb232366556ea0a27ecc55eb9197f76657b38317df05a62ea0146e7ec903a7 corduit-052-v6.dll
+221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6 sing-box.exe
+{"proxy": "http", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": true}
+{"proxy": "socks5", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": true}
+{"proxy": "ss", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": false, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": false, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": true}
+
+7af02f68669f6c376f487ae244741fa2cae34ae6580083058a4d2c05ea8a4ef3  ipv6-pin-2.log
+trial=2
+69bb232366556ea0a27ecc55eb9197f76657b38317df05a62ea0146e7ec903a7 corduit-052-v6.dll
+221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6 sing-box.exe
+{"proxy": "http", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": true}
+{"proxy": "socks5", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": true}
+{"proxy": "ss", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": false, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": false, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": true}
+
+7af02f68669f6c376f487ae244741fa2cae34ae6580083058a4d2c05ea8a4ef3  ipv6-pin-3.log
+trial=3
+69bb232366556ea0a27ecc55eb9197f76657b38317df05a62ea0146e7ec903a7 corduit-052-v6.dll
+221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6 sing-box.exe
+{"proxy": "http", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": true}
+{"proxy": "socks5", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": true}
+{"proxy": "ss", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": false, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": false, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": true}

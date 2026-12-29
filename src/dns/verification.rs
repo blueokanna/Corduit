@@ -1962,11 +1962,10 @@ fn invalid_tunnel_and_explicit_bootstrap_cannot_use_system_dns() {
 #[cfg(unix)]
 #[test]
 fn snapshot_store_rejects_shared_files_and_aliases() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    let dir = std::env::temp_dir().join(format!(
-        "corduit-private-{:016x}",
-        getrandom::u64().unwrap()
-    ));
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    // Let the store create its own 0700 directory even with a permissive umask.
+    let dir = temp.path().join("cache");
     let settings = EngineDnsSettings {
         persist: Some(DnsPersistence {
             path: dir.to_string_lossy().into_owned(),
@@ -1977,18 +1976,35 @@ fn snapshot_store_rejects_shared_files_and_aliases() {
     };
     let store = SnapshotStore::for_profile(&settings).unwrap();
     let path = store.config("engine").unwrap().path;
+    assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
     let alias = dir.join("alias");
     std::fs::write(&path, b"private").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(store.config("engine").is_err());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     store.config("engine").unwrap();
-    std::fs::hard_link(&path, &alias).unwrap();
+    // Some Android userdebug images deny link(2) to the shell. The emulator
+    // runner can stage a shell-owned pair before starting this unprivileged test.
+    let staged = cfg!(target_os = "android")
+        && std::env::var("CORDUIT_TEST_SNAPSHOT_LINK").as_deref() == Ok("1");
+    if staged {
+        let staging = std::env::temp_dir().join("snapshot-links");
+        std::fs::rename(staging.join("first"), &path).unwrap();
+        std::fs::rename(staging.join("second"), &alias).unwrap();
+    } else {
+        std::fs::hard_link(&path, &alias).unwrap();
+    }
+    let info = path.symlink_metadata().unwrap();
+    let other = alias.symlink_metadata().unwrap();
+    assert!(info.is_file() && other.is_file());
+    assert_eq!((info.dev(), info.ino()), (other.dev(), other.ino()));
+    assert_eq!(info.nlink(), 2);
     assert!(store.config("engine").is_err());
-    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    store.config("engine").unwrap();
+    std::fs::rename(&path, &alias).unwrap();
     symlink(&alias, &path).unwrap();
     assert!(store.config("engine").is_err());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -2551,7 +2567,7 @@ fn network_change_rebuilds_listener_and_snapshots_and_rejects_late_answers() {
         queued.family(RrType::A).unwrap_err().kind(),
         io::ErrorKind::Interrupted
     );
-    assert_eq!(queued.answer(&request).flags.rcode, Rcode::SERVFAIL);
+    assert_eq!(queued.answer(&request, None).flags.rcode, Rcode::SERVFAIL);
     check(22);
     assert_eq!(listener.answer(&request, ip).flags.rcode, Rcode::REFUSED);
     assert!(first.is_shutting_down());

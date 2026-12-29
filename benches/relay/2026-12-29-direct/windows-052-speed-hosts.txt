@@ -1,0 +1,28 @@
+Windows 11 x64. Each direct and proxy path fetched metadata, downloaded 8 MiB and uploaded 2 MiB in one Cloudflare TLS session.
+Only the server location is public. Client addresses, ISPs and cities are omitted. These samples include network, server and host load.
+
+Corduit authenticated RPC with a temporary sing-box 1.14.11 HTTP proxy
+46d6d43293c44766ccfe219b9274f0f356a1fe3e8e139f821e9e02a4c71a179e  scripts/check_speed.py
+69bb232366556ea0a27ecc55eb9197f76657b38317df05a62ea0146e7ec903a7 corduit-052-v6.dll
+221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6 sing-box.exe
+{"results": [{"path": "direct", "server_operator": "Cloudflare", "server_city": "Los Angeles", "colo": "LAX", "download_bytes": 8388608, "upload_bytes": 2097152, "download_mbps": 2.3537566607995486, "upload_mbps": 12.406297499583124, "latency_ms": 187.8311, "exit_family": 6, "exit_isp_present": true, "exit_city_present": true}, {"path": "proxy", "server_operator": "Cloudflare", "server_city": "Hong Kong", "colo": "HKG", "download_bytes": 8388608, "upload_bytes": 2097152, "download_mbps": 65.49194643290724, "upload_mbps": 14.657910766562953, "latency_ms": 102.1327, "exit_family": 6, "exit_isp_present": true, "exit_city_present": true}], "same_exit": false, "direct_connects": 0, "proxy_connects": 1}
+
+ArcadiaPlus Flutter to FRB to Corduit, sing-box 1.14.11 HTTP CONNECT listening on ::1, MATCH,REJECT with only a SOCKS listener.
+A separate stalling CONNECT peer also checks cancellation during TLS. Console prefixes removed. Site separators decoded as UTF-8.
+e113585bc9e506b376e49df084bb1c0e2e7149c1e0114a10b93696973171c705  rust_lib_arcadiaplus.dll
+65c316cf0d26cee0e62d29fb2bab2ae9bc4ca891c3f99957c56dc2dba95a49b1  earlier-console-output
+{"path":"direct","site":"Cloudflare · Hong Kong · HKG","connects":0,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":49.77337489516338,"up_mbps":1.3523410207251876,"latency_us":119744}
+{"path":"proxy","site":"Cloudflare · Los Angeles · LAX","connects":1,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":4.1197415444894405,"up_mbps":11.589674304433345,"latency_us":1032885}
+00:39 +1: All tests passed!
+
+4fa5d3e7b910bb2107705ada6471767699b2d3612b7bbe169c3ce24f1c8df521  rust_lib_arcadiaplus.dll
+416a1e97e4e538803947f4c5d475dcc7b8b026aa5947f87d5a84dc70ecc9053c  arcadia-052-final-speed.log
+{"path":"direct","site":"Cloudflare · Hong Kong · HKG","connects":0,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":68.30997885113312,"up_mbps":5.219414003958266,"latency_us":124071}
+{"path":"proxy","site":"Cloudflare · Hong Kong · HKG","connects":1,"family":"IPv6","isp_present":true,"city_present":true,"down_mbps":27.32583678189928,"up_mbps":19.451781489868786,"latency_us":244752}
+00:12 +1: All tests passed!
+
+ArcadiaPlus ARM64 OHOS artifacts, DevEco SDK Clang 15.0.4, OPT_LEVEL=1, LTO=false, CODEGEN_UNITS=16.
+Native CMake link only. HAP and device behavior were not checked by this command.
+acf6631e7b212e35a50e1e2df5137d05583d1803716f24c83e693e0b9a55319f  librust_lib_arcadiaplus.a
+57965fe6e39ea9abbb0dbe5695391a9ec441990b9f7567f5a60acf5ab7e23478  librust_lib_arcadiaplus.so
+fe9c0202a1dce6ec5fee53a4687c5ed3d59dda8cb35cc502dd43c8ae213be8d6  libarcadia_core.so

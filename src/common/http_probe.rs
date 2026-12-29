@@ -66,6 +66,19 @@ impl HttpProbe {
         Box::new(DeadlineStream {
             inner,
             deadline: self.deadline,
+            cancel: None,
+        })
+    }
+
+    pub fn cancellable_stream(
+        &self,
+        inner: BoxStream,
+        cancel: super::CancellationToken,
+    ) -> BoxStream {
+        Box::new(DeadlineStream {
+            inner,
+            deadline: self.deadline,
+            cancel: Some(cancel),
         })
     }
 
@@ -163,7 +176,7 @@ pub(crate) struct DeadlineSocket<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct ProbeStream<'a>(&'a RefCell<BoxStream>);
+pub(crate) struct ProbeStream<'a>(pub(crate) &'a RefCell<BoxStream>);
 
 impl CRead for ProbeStream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::result::Result<usize, IoError> {
@@ -183,25 +196,39 @@ impl CWrite for ProbeStream<'_> {
 struct DeadlineStream {
     inner: BoxStream,
     deadline: Instant,
+    cancel: Option<super::CancellationToken>,
+}
+
+impl DeadlineStream {
+    fn budget(&self) -> std::io::Result<Duration> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(super::CancellationToken::is_cancelled)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "probe cancelled",
+            ));
+        }
+        remaining(self.deadline)
+    }
 }
 
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner
-            .set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.inner.set_read_timeout(Some(self.budget()?))?;
         self.inner.read(buf)
     }
 }
 
 impl Write for DeadlineStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner
-            .set_write_timeout(Some(remaining(self.deadline)?))?;
+        self.inner.set_write_timeout(Some(self.budget()?))?;
         self.inner.write(buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner
-            .set_write_timeout(Some(remaining(self.deadline)?))?;
+        self.inner.set_write_timeout(Some(self.budget()?))?;
         self.inner.flush()
     }
 }

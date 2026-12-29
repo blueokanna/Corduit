@@ -133,9 +133,9 @@ impl Session {
 impl SslVpnOutbound {
     pub fn new(config: OutboundConfig) -> Result<Self> {
         let options = Options::parse(&config)?;
-        // Courierust 1.1.3 fails the TLS 1.2 ChaCha20-Poly1305 handshake
-        // with Go. Offer ECDHE with AES-GCM for 1.2, and all three 1.3
-        // suites. Never retry a failed handshake with reduced verification.
+        // Keep the TLS 1.2 ECDHE/AES-GCM profile verified with the Go peer
+        // and all three TLS 1.3 suites. Never retry a failed handshake with
+        // reduced verification.
         let profile = TlsProfile {
             supported_versions: vec![0x0304, 0x0303],
             ciphers: vec![0x1303, 0x1301, 0x1302, 0xc02b, 0xc02f, 0xc02c, 0xc030],

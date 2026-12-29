@@ -90,7 +90,7 @@ NextJson 原生解码 JSON、TOML 和 YAML。JSON 与 YAML 均按转义还原后
 | `mode` | string | `rule` | `rule` / `global` / `direct`，详见[三种路由模式](Rules.md#1-三种模式) |
 | `log_level` | string | `info` | `silent`、`error`、`warning`（或 `warn`）、`info`、`debug`。运行中可通过 `set_log_level` 调整。以 `silent` 启动时不安装日志订阅器，动态调整会返回错误 |
 | `ipv6` | bool | `false` | 启用 IPv6 |
-| `tcp_concurrent` | bool | `false` | 并发拨号。沿用首选地址族，交错尝试 IPv4 和 IPv6，每次拨号最多 4 个工作线程。后续地址和 DNS 解析共用本次连接时限 |
+| `tcp_concurrent` | bool | `false` | 沿用首选地址族，交错尝试 IPv4 和 IPv6，最多同时连接 4 个地址。Windows 和 Unix 由拨号线程统一等待并关闭落选套接字。后续地址和 DNS 解析共用本次连接时限 |
 | `tcp_idle_timeout_secs` | u32 | `90` | TCP 双向中继连续无有效载荷写入时的超时，范围 1–86400 秒 |
 | `udp_idle_timeout_secs` | u32 | `90` | 原生 UDP 入站、DIRECT、UDP-over-TCP 及使用通用预算的出站会话的空闲时限，范围 1–86400 秒 |
 | `external_controller` | string? | — | 外部控制器地址 |
@@ -158,6 +158,8 @@ Windows、macOS 和 Linux 自动接管保留现有局域网与 Tailscale 路由�
 LocalSend 默认通过 `224.0.0.167:53317/UDP` 发现设备，并在局域网地址间用 TCP 53317 传输。若 Windows 将发现组播选到 Wintun，Corduit 为该组播地址恢复原接口的路由，并清理 Wintun 上该地址的旧目标缓存。停机时移除本次添加的路由。宿主 Tailscale 保留 `100.64.0.0/10` 和 `fd7a:115c:a1e0::/48` 的路由，后者与 Corduit 的 TUN 地址分开。Corduit 内置的 `tailscale` 节点可用于显式代理规则。[LocalSend 协议](https://github.com/localsend/protocol) · [组网出站](#ikev2anyconnectglobalprotectsstptailscale-与-easytier)
 
 `auto-route: false` 及 Android、HarmonyOS 的宿主 VPN 由调用方配置路由。宿主可使用系统排除路由，或将捕获范围拆成避开上述网段的前缀。随附的 Apple 宿主配置已添加这些例外。开启自动接管或 Linux UID 标记时，Fake-IP 地址池需避开排除路由，默认池为 `198.18.0.0/16`。
+
+进入 TUN 的 UDP 报文若源地址或目的地址为组播、未指定地址、受限广播或已知定向广播，协议栈会在 DNS 和 SOCKS5 处理前丢弃，避免发现报文循环进入代理。IPv4 映射地址按 IPv4 检查。Fake-IP 地址池和 TUN 网卡各按自己的前缀排除定向广播，`/31` 和 `/32` 的网卡没有定向广播。例如 `198.18.0.0/22` 的广播是 `198.18.3.255`，`198.18.1.255` 仍可作为主机使用，除非它也是实际网卡的广播地址。[过滤与租约测试](../src/netstack/solidtcp/dns.rs)
 
 ## dns（DNS）
 

@@ -29,6 +29,10 @@ impl Workers {
         let mut workers = self.0.lock();
         workers.retain(|worker| !worker.is_finished());
         if workers.len() >= MAX_FLOWS {
+            stack
+                .stats
+                .tcp_dns_flow_limit
+                .fetch_add(1, Ordering::Relaxed);
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let proxy = stack.clone_for_proxy();
@@ -117,7 +121,7 @@ fn serve(proxy: &StackProxy, handler: &DnsHandler, flow: &RwLock<TcpConnection>)
         }
         let mut wake = now;
         for _ in 0..16 {
-            let Some(packet) = conn.next_response_packet(now) else {
+            let Some(packet) = conn.next_response_packet(now, &proxy.stats) else {
                 wake = conn.response_deadline().unwrap_or(idle).min(idle);
                 break;
             };

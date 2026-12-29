@@ -6,7 +6,7 @@ use crate::engine::outbound::udp_sessions::{SessionSink, UdpSessions, matches_so
 use crate::engine::socks5_udp::{Packet, decode};
 use parking_lot::Mutex;
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{TcpStream, UdpSocket};
 use std::time::Instant;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,7 +51,9 @@ impl Association {
         }
         let socket = socket::udp_bind_for(([0; 4], 0).into(), POLL, Some(peer.ip()))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
-        socket.connect(SocketAddr::new(peer.ip(), port))?;
+        let mut relay = peer;
+        relay.set_port(port);
+        socket.connect(relay)?;
         control.set_nonblocking(true)?;
         Ok(Self { control, socket })
     }

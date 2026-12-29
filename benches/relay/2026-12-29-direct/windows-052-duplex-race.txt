@@ -1,0 +1,112 @@
+Windows 11 x64, isolated derper 1.104.4 processes, independent certificates, no application retries.
+Two open streams survive both outages. Service listener closed after accept. Times include transfer completion.
+b0f36a600a88114df663e620a8366a8e416d2194c578426c8eefb6373670efe3  scripts/check_derp_stream.py
+b9295882ebf5ea0f30650746b2e23fb6c995be0ff7a2d0e94d4cc88e1993c7ea  scripts/check_derper.py
+7b0350cca0fcf03b84b696e314bbeb1f2df39235f83efffb38006152beffe86e  scripts/check_mesh_upgrade.py
+56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65  derper-1.104.4.exe
+6ee7b7ac3221301762bc181dacb5226d49956fa9ee836ef15c46d892e6ec2d3b  corduit-052-race.dll
+
+bfb5c7357c6cef65508b8df553f0905b5e3fc8a98947087f9fa79218d1fd360d  race-stream-1.log
+{"families": [4, 6], "selected": [1, 2, 1], "tcp_connections": 2, "bytes_each_way_per_cut": 262175, "client_tail_bytes": 97, "finish_ms": [3210, 3156], "regional_drops": [0, 1, 2], "both_fins": true}
+
+8d74742bada871e55b8e38ef533e4fc9ff0b30450e27664528b7ad4b0a130e16  race-stream-2.log
+{"families": [4, 6], "selected": [1, 2, 1], "tcp_connections": 2, "bytes_each_way_per_cut": 262175, "client_tail_bytes": 97, "finish_ms": [3177, 1177], "regional_drops": [0, 0, 4], "both_fins": true}
+
+4d8a39931a1ac2146b549db602b50fedd009867747c1c72f52fe961a0b813caa  race-stream-3.log
+{"families": [4, 6], "selected": [1, 2, 1], "tcp_connections": 2, "bytes_each_way_per_cut": 262175, "client_tail_bytes": 97, "finish_ms": [3399, 1355], "regional_drops": [0, 1, 4], "both_fins": true}
+
+Separate --in-flight trials. One new TCP connection per cut, 25 second limit.
+UDP counts are grouped by submission before termination and after process exit. Drops cover all region traffic.
+
+045dad18c17e450574d5b0ad662e2ac7b4aeeea9f4a5e123ce3086b2e624aaff  race-cut-1.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+RuntimeError: live TCP transfer stalled at [4528, 4528]
+
+73832a76ae50b51c647175272fd7982b08b84083b5bfe8159f2ec8dc2e1b91f3  race-cut-2.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1133, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1184, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 1}
+
+0e972346592324e13358d821a86d7868984efa4971fa9357be7cd1b94114a728  race-cut-3.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1167, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1180, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 1}
+
+Diagnostic runs add mesh_status reads about every two seconds while TCP is pending.
+First and last samples show seconds, sent, received, UDP delivered, echoed, then selected region, valid key and region state per device.
+ca8ab1260003a181b9d099b4f8e3bffaeb77c76e0e72f4193e24508519b2e80d  trace-cuts.py
+
+1370e708b73dbfdd2162b3a7de7d628a25d60273670e94d96b0374cb3b1b2930  trace-race-1.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1208, "udp_sent": [8, 8], "udp_delivered": [1, 8], "udp_echoed": [1, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 2}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1291, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 8}
+
+45496198dc86c93da6233e314028e65ac57ff6a16671a7d269d31a9a54ee89fa  trace-race-2.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1415, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1709, "udp_sent": [8, 8], "udp_delivered": [8, 5], "udp_echoed": [8, 0]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+319b53e979246a294732c5117e5f1a4b5d4816ec2b9f5941724e14681ab79837  trace-race-3.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1750, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1229, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+5307c6a23de820191f102904baa587b5023efd2eba55d5b104ddd58a7b255353  trace-race-4.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1171, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 1}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1171, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 6}
+
+6cc720fe28dda29019139a3db65ee8207159af6ed4c80e4b9e6d1ca95ffc4867  trace-race-5.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1134, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+diagnose 2.1 [262144, 327680] [4488, 4488] 15 13 [[1, true, [{"id": 1, "preferred": true, "state": "connected", "connections": 2, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]], [1, true, [{"id": 1, "preferred": true, "state": "connected", "connections": 2, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]]]
+diagnose 24.2 [262144, 327680] [4488, 4488] 15 13 [[1, true, [{"id": 1, "preferred": true, "state": "connected", "connections": 2, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]], [1, true, [{"id": 1, "preferred": true, "state": "connected", "connections": 2, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]]]
+RuntimeError: live TCP transfer stalled at [4488, 4488]
+
+90afeafe452f9a566294b53f67ab84418192e26262a5b549678b6705c9b0709e  trace-race-6.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1181, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1176, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 1}
+
+793b27cb6767021ea0c7dd4c17774b566402c614ff0c837a7be091c20bc4e79c  trace-race-7.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1195, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1200, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+ef65547f5bb492609488f8a3af0bd72d77445d92cdc4d7cf9293c90649aa319f  trace-race-8.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+diagnose 2.1 [262144, 327680] [5768, 5768] 8 8 [[2, true, [{"id": 1, "preferred": true, "state": "unavailable", "connections": 1, "send_drops": 1, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "connected", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]], [2, true, [{"id": 1, "preferred": true, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "connected", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]]]
+diagnose 24.2 [262144, 327680] [5768, 5768] 8 8 [[2, true, [{"id": 1, "preferred": true, "state": "unavailable", "connections": 1, "send_drops": 1, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "connected", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]], [2, true, [{"id": 1, "preferred": true, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "connected", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]]]
+RuntimeError: live TCP transfer stalled at [5768, 5768]
+
+66d7803ea99a7de6d8019c5118c403440310f771518e1f2897f75431b59b49f1  trace-race-9.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1170, "udp_sent": [8, 8], "udp_delivered": [5, 8], "udp_echoed": [5, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 3}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1170, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 5}
+
+302a771791d1b546b973b75d7ed2db68db4adb790f528153da7965874b8c5903  trace-race-10.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1182, "udp_sent": [8, 8], "udp_delivered": [0, 8], "udp_echoed": [0, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+diagnose 2.1 [262144, 327680] [4488, 4488] 15 15 [[1, true, [{"id": 1, "preferred": true, "state": "connected", "connections": 2, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]], [1, true, [{"id": 1, "preferred": true, "state": "connected", "connections": 2, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]]]
+diagnose 24.1 [262144, 327680] [4488, 4488] 15 15 [[1, true, [{"id": 1, "preferred": true, "state": "connected", "connections": 2, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]], [1, true, [{"id": 1, "preferred": true, "state": "connected", "connections": 2, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}, {"id": 2, "preferred": false, "state": "unavailable", "connections": 1, "send_drops": 0, "receive_drops": 0, "pings": 0, "peer_gone": 0}]]]
+RuntimeError: live TCP transfer stalled at [4488, 4488]

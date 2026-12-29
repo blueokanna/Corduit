@@ -1036,18 +1036,18 @@ impl NaiveOutbound {
 
     /// Wrap a dialled socket in the hop's TLS layer, offering `h2`.
     fn wrap_tls(&self, stream: SharedTcpStream) -> Result<BoxStream> {
-        let tls = match &self.transport {
-            Transport::H2(tls) => tls,
+        let (transport, _) = match &self.transport {
+            Transport::H2(tls) => {
+                tls.connect_checked(stream.socket(), &self.server, &[], &self.pins)
+            }
             #[cfg(feature = "quic")]
             Transport::H3(_) => {
                 return Err(Error::config(
                     "NaiveProxy HTTP/3 requires a QUIC connection",
                 ));
             }
-        };
-        let (transport, _) = tls
-            .connect_checked(stream.socket(), &self.server, &[], &self.pins)
-            .map_err(crate::engine::tls::handshake_error)?;
+        }
+        .map_err(crate::engine::tls::handshake_error)?;
         if transport.negotiated_protocol().as_deref() != Some(b"h2") {
             return Err(Error::protocol("NaiveProxy requires negotiated h2 ALPN"));
         }

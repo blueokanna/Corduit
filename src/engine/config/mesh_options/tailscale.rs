@@ -6,8 +6,11 @@ use nextjson::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+mod private;
+pub(in crate::engine) use private::PrivateMesh;
 
 const MAX_CA_BYTES: u64 = 4 << 20;
+const MAX_STATE_BYTES: usize = 16 << 10;
 const MAX_MAPPINGS: usize = 64;
 const CONTROL_URL: &[&str] = &[
     "control-url",
@@ -38,7 +41,7 @@ pub(in crate::engine) enum TailscaleOptions {
 }
 
 pub(in crate::engine) struct ControlOptions {
-    pub endpoint: ControlEndpoint,
+    pub source: MapSource,
     pub auth_key: Option<String>,
     pub hostname: String,
     pub state_file: Option<PathBuf>,
@@ -52,6 +55,11 @@ pub(in crate::engine) struct ControlOptions {
     pub mappings: Vec<PortMapping>,
 }
 
+pub(in crate::engine) enum MapSource {
+    Managed(ControlEndpoint),
+    Private(Box<PrivateMesh>),
+}
+
 pub(in crate::engine) struct PortMapping {
     pub protocol: u8,
     pub port: u16,
@@ -62,7 +70,10 @@ impl TailscaleOptions {
     pub(in crate::engine) fn parse(config: &OutboundConfig) -> Result<Self> {
         validate_node_options(config, &config.tag)?;
         let mappings = port_mappings(config)?;
-        if option(config, CONTROL_URL).is_none() && option(config, AUTH_KEY).is_none() {
+        if !config.options.contains_key("mesh")
+            && option(config, CONTROL_URL).is_none()
+            && option(config, AUTH_KEY).is_none()
+        {
             let peer = option(
                 config,
                 &[
@@ -174,9 +185,38 @@ fn endpoint(config: &OutboundConfig) -> Result<ControlEndpoint> {
         .map_err(|e| Error::config(format!("Tailscale control URL: {e}")))
 }
 
+pub(in crate::engine) fn mtu(config: &OutboundConfig) -> Result<usize> {
+    config
+        .options
+        .get("mtu")
+        .map_or(Some(1280), crate::common::json_map::exact_u64)
+        .filter(|n| (576..=65472).contains(n))
+        .map(|n| n as usize)
+        .ok_or_else(|| Error::config("Invalid Tailscale MTU"))
+}
+
 impl ControlOptions {
     fn parse(config: &OutboundConfig, mappings: Vec<PortMapping>) -> Result<Self> {
-        let endpoint = endpoint(config)?;
+        if config.options.contains_key("mesh")
+            && (config.server.is_some()
+                || config.port.is_some()
+                || config.options.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "mesh"
+                            | "mesh-inbound"
+                            | "node-key"
+                            | "hostname"
+                            | "icon"
+                            | "mtu"
+                            | "ca-cert"
+                    )
+                }))
+        {
+            return Err(Error::config(
+                "private mesh cannot use a control server, external identity or static peer options",
+            ));
+        }
         let auth_key = option(config, AUTH_KEY)
             .filter(|s| !s.is_empty() && !s.contains(char::is_control))
             .map(str::to_owned);
@@ -194,23 +234,42 @@ impl ControlOptions {
         let mut node_key = None;
         let mut disco_key = None;
         if let Some(path) = &state_file
-            && path.exists()
+            && path
+                .try_exists()
+                .map_err(|e| Error::config(format!("Tailscale state '{}': {e}", path.display())))?
         {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| Error::config(format!("Tailscale state '{}': {e}", path.display())))?;
-            let value: Value = nextjson::from_str(&text)
-                .map_err(|e| Error::config(format!("Tailscale state JSON: {e}")))?;
-            let parse_field = |name: &str| -> Result<Option<[u8; 32]>> {
-                match value.get(name).and_then(Value::as_str) {
-                    Some(text) => key::parse_private_key(text).map(Some).map_err(|_| {
-                        Error::config(format!("Tailscale state field '{name}' invalid"))
-                    }),
-                    None => Ok(None),
-                }
-            };
-            machine_key = parse_field("machine_key")?;
-            node_key = parse_field("node_key")?;
-            disco_key = parse_field("disco_key")?;
+            use zeroize::Zeroizing;
+            if !path.is_file() {
+                return Err(Error::config("Tailscale state must be a regular file"));
+            }
+            let bytes = Zeroizing::new(crate::engine::config::codec::read_limited(
+                path,
+                MAX_STATE_BYTES,
+            )?);
+            let fields = nextjson::from_slice::<crate::common::json_map::CheckedValue>(&bytes)
+                .and_then(|v| v.into_object())
+                .map_err(|_| Error::config("Invalid Tailscale state JSON or duplicate field"))?;
+            // Partial identities may omit a key. Never interpret corrupt or
+            // unrelated state as permission to generate a replacement identity.
+            if fields.is_empty() {
+                return Err(Error::config("Empty Tailscale state"));
+            }
+            for (name, value) in fields {
+                let slot = match name.as_str() {
+                    "machine_key" => &mut machine_key,
+                    "node_key" => &mut node_key,
+                    "disco_key" => &mut disco_key,
+                    _ => return Err(Error::config("Unknown Tailscale state field")),
+                };
+                let Value::String(text) = value else {
+                    return Err(Error::config(format!(
+                        "Tailscale state field '{name}' must be a string"
+                    )));
+                };
+                *slot = Some(key::parse_private_key(&Zeroizing::new(text)).map_err(|_| {
+                    Error::config(format!("Tailscale state field '{name}' invalid"))
+                })?);
+            }
         }
         if let Some(text) = option(config, &["machine-key", "machineKey"]) {
             machine_key = Some(
@@ -222,6 +281,14 @@ impl ControlOptions {
             config,
             &["node-key", "nodeKey", "private-key", "privateKey"],
         ) {
+            if config.options.contains_key("mesh")
+                && text.contains(':')
+                && !text.starts_with("privkey:")
+            {
+                return Err(Error::config(
+                    "private mesh node-key requires a private key",
+                ));
+            }
             node_key = Some(
                 key::parse_private_key(text)
                     .map_err(|_| Error::config("Invalid Tailscale node-key"))?,
@@ -234,14 +301,20 @@ impl ControlOptions {
             })
             .transpose()?;
         let extra_roots = read_roots(config)?;
-        let mtu = config
-            .options
-            .get("mtu")
-            .map_or(Some(1280), crate::common::json_map::exact_u64)
-            .filter(|n| (576..=65472).contains(n))
-            .ok_or_else(|| Error::config("Invalid Tailscale MTU"))?;
+        let mtu = mtu(config)?;
+        let source = match config.options.get("mesh") {
+            Some(mesh) => MapSource::Private(Box::new(PrivateMesh::parse(
+                mesh,
+                node_key
+                    .as_ref()
+                    .ok_or_else(|| Error::config("mesh requires a local node-key"))?,
+                mtu,
+                &mappings,
+            )?)),
+            None => MapSource::Managed(endpoint(config)?),
+        };
         Ok(Self {
-            endpoint,
+            source,
             auth_key,
             hostname: hostname(config, &["hostname"]),
             state_file,
@@ -251,7 +324,7 @@ impl ControlOptions {
             server_key_override,
             extra_roots,
             advertise_exit_node: option_bool(config, &["advertise-exit-node", "advertiseExitNode"]),
-            mtu: mtu as usize,
+            mtu,
             mappings,
         })
     }
@@ -321,7 +394,8 @@ pub(in crate::engine) fn port_mappings(config: &OutboundConfig) -> Result<Vec<Po
             "requires Tailscale control mode without static peer options",
         ));
     }
-    if endpoint(config)?.scheme == "http"
+    if !config.options.contains_key("mesh")
+        && endpoint(config)?.scheme == "http"
         && !option(config, CONTROL_KEY)
             .and_then(|text| key::parse_public_key(text).ok())
             .is_some_and(|key| key != [0; 32])

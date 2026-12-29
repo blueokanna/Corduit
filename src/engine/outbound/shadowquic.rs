@@ -105,19 +105,16 @@ impl ShadowQuicOutbound {
     fn connect_until(&self, end: Instant) -> Result<Arc<Session>> {
         self.session.get_or_connect(end, || {
             let network = crate::common::socket::transport::begin_dial();
-            let server =
-                crate::common::socket::resolve_host(&self.server, self.port, remaining(end)?)
-                    .map_err(|e| Error::network(format!("ShadowQUIC server resolution: {e}")))?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| Error::network("No address for ShadowQUIC server"))?;
-            let mut config = ClientConfig::new(server, self.sni.clone());
-            config.max_concurrent_bidi_streams = 0;
-            config.max_concurrent_uni_streams = 0;
-            config.handshake_timeout = config.handshake_timeout.min(remaining(end)?);
-            let connection = QuicClient::with_hello_auth(config, self.auth.clone())
-                .connect()
-                .map_err(super::tcp::quic_setup_error)?;
+            let connection =
+                super::quic_session::dial(&self.server, self.port, end, |server, deadline| {
+                    let mut config = ClientConfig::new(server, self.sni.clone());
+                    config.max_concurrent_bidi_streams = 0;
+                    config.max_concurrent_uni_streams = 0;
+                    config.handshake_timeout = config.handshake_timeout.min(remaining(deadline)?);
+                    QuicClient::with_hello_auth(config, self.auth.clone())
+                        .connect()
+                        .map_err(super::tcp::quic_setup_error)
+                })?;
             Ok(Session {
                 connection,
                 generation: network,

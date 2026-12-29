@@ -468,7 +468,15 @@ impl MitmCore {
             return Ok(());
         }
         if !tunnel {
-            let ctx = self.context(peer, host, port, user, slot, Channel::Proxy(&self.auth));
+            let owner = self.router.tcp_identity(None, peer, &stream);
+            let ctx = self.context(
+                (peer, &owner),
+                host,
+                port,
+                user,
+                slot,
+                Channel::Proxy(&self.auth),
+            );
             let mut reader = BufReader::new(&stream);
             return ctx
                 .serve(
@@ -513,8 +521,9 @@ impl MitmCore {
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .and_then(|()| stream.flush())
             .map_err(|e| format!("failed to answer CONNECT: {e}"))?;
+        let owner = self.router.tcp_identity(None, peer, &stream);
         let ctx = self.context(
-            peer,
+            (peer, &owner),
             host,
             port,
             user,
@@ -580,7 +589,7 @@ impl MitmCore {
 
     fn context<'a>(
         &'a self,
-        peer: std::net::SocketAddr,
+        (peer, owner): (std::net::SocketAddr, &'a crate::engine::process::Identity),
         host: String,
         port: u16,
         user: Option<String>,
@@ -604,7 +613,8 @@ impl MitmCore {
                     user: None,
                 },
                 ..RouteRequest::default()
-            },
+            }
+            .with_owner(owner),
             channel,
             host,
             port,

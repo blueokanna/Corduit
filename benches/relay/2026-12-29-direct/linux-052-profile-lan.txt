@@ -1,0 +1,19 @@
+6d10b5fdbef41741fa0bedf6e38bea8a88c24eb5867e7d231e5773ab55e2b5ec  profile-lan.txt
+222de04c31f0155fd08122960708f43bd5502180ba1c159c151e5a9df223cada  guest-052-lan.tar.gz
+dadaa8938bc1b357b6f44c852c26d521300d5b84471c355cf8b5dd19abfdd669  target/debug/libcorduit.so
+d231dc6c7aa5c30fd4f2071c120098f3aa069cbc2db49f531342fa7d533bc30f  scripts/check_profile_paths.py
+trial=1
+dadaa8938bc1b357b6f44c852c26d521300d5b84471c355cf8b5dd19abfdd669 libcorduit.so
+{"formats": ["json", "yaml", "toml", "csv", "ndjson", "json5", "hjson"], "applications": ["airlane", "openai", "claude", "github", "telegram", "discord", "steam", "youtube", "netflix", "spotify"], "domains": 44, "processes": 24}
+{"process_rule": "PROCESS-NAME", "fallback": "REJECT", "socks": 1, "connect": 1, "get": 1, "udp": 2, "denied_socks": 2, "denied_connect": 403, "other_process_rule": "DIRECT", "keep_alive": [200, 502, 502, 200]}
+{"udp_control_matches": false, "udp_sender_matches": true, "malformed_first": true, "echo": 128}
+trial=2
+dadaa8938bc1b357b6f44c852c26d521300d5b84471c355cf8b5dd19abfdd669 libcorduit.so
+{"formats": ["json", "yaml", "toml", "csv", "ndjson", "json5", "hjson"], "applications": ["airlane", "openai", "claude", "github", "telegram", "discord", "steam", "youtube", "netflix", "spotify"], "domains": 44, "processes": 24}
+{"process_rule": "PROCESS-NAME", "fallback": "REJECT", "socks": 1, "connect": 1, "get": 1, "udp": 2, "denied_socks": 2, "denied_connect": 403, "other_process_rule": "DIRECT", "keep_alive": [200, 502, 502, 200]}
+{"udp_control_matches": false, "udp_sender_matches": true, "malformed_first": true, "echo": 128}
+trial=3
+dadaa8938bc1b357b6f44c852c26d521300d5b84471c355cf8b5dd19abfdd669 libcorduit.so
+{"formats": ["json", "yaml", "toml", "csv", "ndjson", "json5", "hjson"], "applications": ["airlane", "openai", "claude", "github", "telegram", "discord", "steam", "youtube", "netflix", "spotify"], "domains": 44, "processes": 24}
+{"process_rule": "PROCESS-NAME", "fallback": "REJECT", "socks": 1, "connect": 1, "get": 1, "udp": 2, "denied_socks": 2, "denied_connect": 403, "other_process_rule": "DIRECT", "keep_alive": [200, 502, 502, 200]}
+{"udp_control_matches": false, "udp_sender_matches": true, "malformed_first": true, "echo": 128}

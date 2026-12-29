@@ -25,10 +25,9 @@
 //! ## `no_std`
 //!
 //! With `default-features = false`, the [`crypto`] primitives, [`common::url`],
-//! [`protocol::address`] and [`nat::stun`] codecs compile on `no_std + alloc`
-//! targets. Enable `solidtcp-core`, `ikev2-core`, `sstp-core`, `wireguard-core`, `tls13-core` or `reality-core` for their
-//! portable protocol code. The `std` feature enables the threaded networking
-//! layer.
+//! [`protocol::address`], [`nat::stun`], [`nat::ice`] and [`nat::turn`] compile
+//! on `no_std + alloc` targets. The `-core` features below add portable protocol
+//! code. The `std` feature enables the threaded networking layer.
 //!
 //! ## Cargo features
 //!
@@ -42,16 +41,18 @@
 //! | `naive-core` | no | no_std NaiveProxy padding negotiation and incremental framing |
 //! | `sudoku-core` | no | no_std Sudoku puzzle tables, fixed-buffer classic and packed codecs |
 //! | `wireguard-core` | no | no_std WireGuard Noise handshake and authenticated transport |
-//! | `tailscale-core` | no | no_std Tailscale key, Disco, netmap and ts2021 Noise primitives |
+//! | `tailscale-core` | no | no_std Tailscale keys, Disco, network maps, ts2021 Noise and private Mesh signalling |
 //! | `easytier-core` | no | no_std EasyTier framing, protobuf messages and packet crypto |
 //! | `tls` | yes | `protocol::tls` client/server layers |
 //! | `wireguard` | yes | desktop `protocol::wireguard` session layer and WireGuard outbound |
+//! | `tailscale` | yes | managed Tailscale and Headscale clients, private Mesh, DERP and UDP path selection |
+//! | `relay-diagnostics` | no | Windows TCP relay counters and timing |
 //! | `quic` | no | `protocol::quic`, the in-repo QUIC v1 client transport |
 //! | `tuic` | no | TUIC v4 and v5 TCP and UDP (implies `quic`) |
 //! | `hysteria` | no | Hysteria v1 TCP and UDP (implies `quic`) |
 //! | `hysteria2` | no | Hysteria2 TCP and negotiated UDP associations (implies `quic`) |
-//! | `tls13` | no | the in-repo TLS 1.3 client with profile-shaped `ClientHello` fingerprints |
-//! | `reality` | no | REALITY client authentication on top of `tls13` (implies `tls13`) |
+//! | `tls13` | yes | TLS 1.3 client with profile-shaped `ClientHello` fingerprints, enabled by `reality` |
+//! | `reality` | yes | REALITY client authentication on top of `tls13` |
 //!
 //! With `std`, Shadowsocks 2017 AEAD clients and listeners support TCP,
 //! native UDP and UDP-over-TCP v1/v2. Trojan, VLESS and GOST Relay listeners
@@ -83,8 +84,6 @@
 //! `127.0.0.1` on a high port (override via `CORDUIT_PORT` /
 //! `CORDUIT_RPC_PORT`) and makes no outbound network calls by default.
 
-// HarmonyOS uses a non-standard `target_os = "ohos"` value.
-#![allow(unexpected_cfgs)]
 // The protocol core is `no_std + alloc`; make the allocator crate available
 // crate-wide (also supplies `format!`, `vec!` etc. in no_std builds).
 #![cfg_attr(not(feature = "std"), no_std)]

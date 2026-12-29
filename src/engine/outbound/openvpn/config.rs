@@ -38,7 +38,7 @@ pub(super) fn connector(options: &Options) -> Result<TlsConnector> {
 }
 
 fn client_profile(curve: Option<Curve>) -> Option<TlsProfile> {
-    // Courierust 1.1.3 selects the TLS 1.3 ECDSA signing scheme from the
+    // Courierust selects the TLS 1.3 ECDSA signing scheme from the
     // suite hash. Offer only TLS 1.3 suites that can use this identity.
     let ciphers = match curve {
         Some(Curve::P256) => vec![0x1301, 0x1303], // SHA-256

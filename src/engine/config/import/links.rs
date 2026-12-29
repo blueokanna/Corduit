@@ -4,6 +4,8 @@ use crate::common::{domain::is_hostname, url::Url};
 use crate::engine::resources::unescape;
 use std::borrow::Cow;
 
+mod standard;
+
 const NAIVE: &str = "naive+https://";
 const NAIVE_QUIC: &str = "naive+quic://";
 
@@ -17,6 +19,7 @@ fn lines(input: &str) -> impl Iterator<Item = &str> {
 fn is_list(input: &str) -> bool {
     lines(input).next().is_some_and(|s| {
         vless_link::matches(s)
+            || standard::matches(s)
             || s.starts_with(sudoku_link::SCHEME)
             || s.starts_with(NAIVE)
             || s.starts_with(NAIVE_QUIC)
@@ -51,7 +54,7 @@ pub(super) fn valid_host(s: &str) -> bool {
 pub(super) fn document(input: &str, profile: bool) -> Result<Value> {
     let mut nodes = Vec::new();
     let mut names = HashSet::new();
-    let mut vless = false;
+    let mut select = false;
     for line in lines(input.trim_start_matches('\u{feff}')) {
         // Only the raw Base64URL format reserves a comma as a list separator.
         let count = if line.starts_with(sudoku_link::SCHEME) {
@@ -66,8 +69,8 @@ pub(super) fn document(input: &str, profile: bool) -> Result<Value> {
             let path = format!("proxies[{}]", nodes.len());
             let mut proxy = node(link, &path)?;
             if let Some(Value::String(name)) = proxy.get_mut("name") {
-                if vless_link::matches(link) {
-                    vless = true;
+                if vless_link::matches(link) || standard::matches(link) {
+                    select = true;
                     // A bare list has no external references. Match the app's
                     // deterministic numbering without renaming YAML targets.
                     while matches!(
@@ -88,7 +91,7 @@ pub(super) fn document(input: &str, profile: bool) -> Result<Value> {
         }
     }
     let mut root = Map::new();
-    if profile && vless {
+    if profile && select {
         let members: Vec<_> = nodes.iter().map(|node| node["name"].clone()).collect();
         root.insert(
             "proxy-groups".into(),
@@ -101,6 +104,10 @@ pub(super) fn document(input: &str, profile: bool) -> Result<Value> {
 }
 
 pub(super) fn node(link: &str, path: &str) -> Result<Map> {
+    if standard::matches(link) {
+        return standard::node(link)
+            .ok_or_else(|| invalid(path, "invalid or unsupported share link"));
+    }
     if vless_link::matches(link) {
         return vless_link::node(link)
             .ok_or_else(|| invalid(path, "invalid or unsupported VLESS link"));

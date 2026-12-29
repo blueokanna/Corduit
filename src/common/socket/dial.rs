@@ -222,9 +222,20 @@ impl DialContext {
         port: u16,
         timeout: Duration,
     ) -> io::Result<Vec<SocketAddr>> {
+        let cancel = super::DIAL_CANCEL.with_borrow(Clone::clone);
+        self.resolve_host_with_cancel(host, port, timeout, cancel.as_ref())
+    }
+
+    pub(crate) fn resolve_host_with_cancel(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        cancel: Option<&crate::common::CancellationToken>,
+    ) -> io::Result<Vec<SocketAddr>> {
         let resolver = self.active_settings()?.resolver;
         let role = self.1;
-        super::resolve_host_with(host, port, timeout, move |name, port| {
+        super::resolve_host_with(host, port, timeout, cancel, move |name, port| {
             resolver.map(|resolver| resolver.resolve_for(role, name, port))
         })
     }
@@ -248,6 +259,17 @@ impl DialContext {
         port: u16,
         timeout: Duration,
     ) -> io::Result<super::ConnectedTcp> {
+        let cancel = super::DIAL_CANCEL.with_borrow(Clone::clone);
+        self.connect_host_with_cancel(host, port, timeout, cancel.as_ref())
+    }
+
+    pub(crate) fn connect_host_with_cancel(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        cancel: Option<&crate::common::CancellationToken>,
+    ) -> io::Result<super::ConnectedTcp> {
         let settings = self.active_settings()?;
         let role = self.1;
         super::connect_host_with(
@@ -255,8 +277,9 @@ impl DialContext {
             port,
             timeout,
             settings.tcp_concurrent,
+            cancel,
             |name, port, budget| {
-                super::resolve_host_with(name, port, budget, move |name, port| {
+                super::resolve_host_with(name, port, budget, cancel, move |name, port| {
                     settings
                         .resolver
                         .map(|resolver| resolver.resolve_for(role, name, port))

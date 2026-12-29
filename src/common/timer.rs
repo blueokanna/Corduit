@@ -278,6 +278,10 @@ where
     timer().after(delay, f)
 }
 
+pub(crate) fn at(deadline: Instant, f: impl FnMut() + Send + 'static) -> TimerHandle {
+    timer().insert(deadline, None, f)
+}
+
 /// Fire `f` every `period` on the global timer.
 pub fn every<F>(period: Duration, f: F) -> TimerHandle
 where

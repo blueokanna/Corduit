@@ -1316,19 +1316,83 @@ fn shadowsocks_strict_import_rejects_ambiguous_or_unsupported_listener_options()
     }
 }
 
+fn tls13_acceptor() -> TlsAcceptor {
+    TlsAcceptor::new(ServerConfig {
+        identity: Identity::from_der(vec![CERT.to_vec()], KEY.to_vec()).unwrap(),
+        alpn: Vec::new(),
+        min_version: TlsVersion::Tls13,
+        max_version: TlsVersion::Tls13,
+        session_ticket_key: None,
+        client_auth: None,
+    })
+}
+
+#[test]
+fn fragmented_tls_retry_accepts_optional_dummy_ccs_and_rejects_malformed_records() {
+    fn hello(retry: bool) -> Vec<u8> {
+        // Offer X25519 with an empty client_shares vector to request a retry.
+        let mut extensions = vec![
+            0, 43, 0, 3, 2, 3, 4, // TLS 1.3
+            0, 10, 0, 4, 0, 2, 0, 29, // X25519
+            0, 13, 0, 4, 0, 2, 4, 3, // ECDSA P-256
+        ];
+        if retry {
+            extensions.extend([0, 51, 0, 38, 0, 36, 0, 29, 0, 32]);
+            extensions.extend(crate::crypto::dh::public_key(&[42; 32]));
+        } else {
+            extensions.extend([0, 51, 0, 2, 0, 0]);
+        }
+        let mut message = vec![1, 0, 0, 0, 3, 3];
+        message.extend([7; 32]);
+        message.extend([0, 0, 2, 0x13, 1, 1, 0, 0, extensions.len() as u8]);
+        message.extend(extensions);
+        message[3] = (message.len() - 4) as u8;
+        let mut records = Vec::new();
+        for part in [&message[..2], &message[2..]] {
+            records.extend([22, 3, 3, 0, part.len() as u8]);
+            records.extend(part);
+        }
+        records
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let acceptor = tls13_acceptor();
+    let retry_random = crate::crypto::hash::Sha256::digest(b"HelloRetryRequest");
+    for vision in [false, true] {
+        for ccs in [&[][..], &[20, 3, 3, 0, 1, 1], &[20, 3, 3, 0, 1, 2]] {
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            peer.set_read_timeout(Some(WAIT)).unwrap();
+            let raw = Arc::new(accept(&listener));
+            // Queue both hellos so the ordinary reader can buffer the CCS.
+            // Stop before Finished. Only a valid retry should elicit ServerHello.
+            peer.write_all(&[&hello(false)[..], ccs, &hello(true)].concat())
+                .unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            assert!(tls::Stream::accept(&acceptor, raw.clone(), vision).is_err());
+            raw.shutdown(Shutdown::Write).unwrap();
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).unwrap();
+            assert_eq!(&wire[..3], &[22, 3, 3]);
+            assert_eq!(&wire[11..43], &retry_random);
+            let end = 5 + usize::from(u16::from_be_bytes([wire[3], wire[4]]));
+            let rest = &wire[end..];
+            if ccs.last() == Some(&2) {
+                assert!(!rest.starts_with(&[22]));
+            } else {
+                assert_eq!(&rest[..3], &[22, 3, 3]);
+                assert_eq!(rest[5], 2);
+                assert_ne!(&rest[11..43], &retry_random);
+            }
+        }
+    }
+}
+
 fn nested_tls_via_sing_box(listen: SocketAddr, origin: &TcpListener) {
     use courierust::courierust_io::Write as CWrite;
     std::thread::scope(|scope| {
         let server = scope.spawn(|| {
             let socket = accept(origin);
-            let acceptor = TlsAcceptor::new(ServerConfig {
-                identity: Identity::from_der(vec![CERT.to_vec()], KEY.to_vec()).unwrap(),
-                alpn: Vec::new(),
-                min_version: TlsVersion::Tls13,
-                max_version: TlsVersion::Tls13,
-                session_ticket_key: None,
-                client_auth: None,
-            });
+            let acceptor = tls13_acceptor();
             let mut tls = acceptor.accept(&socket, &socket).unwrap();
             for _ in 0..3 {
                 let record = tls.read_record().unwrap();

@@ -11,6 +11,8 @@
 
 #[cfg(any(unix, windows))]
 mod tcp;
+#[cfg(all(windows, feature = "relay-diagnostics"))]
+pub use tcp::{WindowsRelayIoStats, windows_relay_io_stats};
 #[cfg(any(unix, windows))]
 pub(crate) use tcp::{handoff_framed, handoff_tcp};
 

@@ -433,7 +433,7 @@ fn write_attribute_header(out: &mut Vec<u8>, attribute_type: u16, length: usize)
     out.extend_from_slice(&(length as u16).to_be_bytes());
 }
 
-fn encode_address_attribute(
+pub(super) fn encode_address_attribute(
     out: &mut Vec<u8>,
     attribute_type: u16,
     address: SocketAddr,
@@ -483,7 +483,7 @@ fn xor_mask_v6(transaction_id: &TransactionId) -> [u8; 16] {
     mask
 }
 
-fn decode_address(
+pub(super) fn decode_address(
     value: &[u8],
     transaction_id: Option<&TransactionId>,
 ) -> Result<SocketAddr, StunError> {
@@ -674,6 +674,14 @@ impl Message {
     /// `MESSAGE-INTEGRITY` is returned as an opaque attribute. Credentialed
     /// callers must verify it before using the decoded attributes.
     pub fn decode(bytes: &[u8]) -> Result<Self, StunError> {
+        Self::decode_fields(bytes, &[], true)
+    }
+
+    pub(super) fn decode_fields(
+        bytes: &[u8],
+        known: &[u16],
+        report_error: bool,
+    ) -> Result<Self, StunError> {
         if bytes.len() < HEADER_LEN {
             return Err(StunError::Truncated);
         }
@@ -726,7 +734,14 @@ impl Message {
                 }
             }
 
-            attributes.push(Attribute::decode(attribute_type, value, &transaction_id)?);
+            if known.contains(&attribute_type) {
+                attributes.push(Attribute::Unknown {
+                    attribute_type,
+                    value: value.to_vec(),
+                });
+            } else {
+                attributes.push(Attribute::decode(attribute_type, value, &transaction_id)?);
+            }
             offset = next_offset;
         }
 
@@ -740,7 +755,8 @@ impl Message {
             attributes,
         };
 
-        if message.class == MessageClass::ErrorResponse
+        if report_error
+            && message.class == MessageClass::ErrorResponse
             && let Some((code, reason)) = message.error_code()
         {
             return Err(StunError::ServerError {

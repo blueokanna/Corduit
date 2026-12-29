@@ -1,8 +1,8 @@
 //! IPv4 SOCKS5 UDP ASSOCIATE. Measure one batch through the last verified
 //! reply, including the driver. Only the proxy process is sampled for CPU/RSS.
-use crate::{IO_TIMEOUT, configure, sample, start_proxy};
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use crate::{IO_TIMEOUT, configure, sample, start_proxy, start_proxy_with_policy};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 const CLIENTS: usize = 8;
@@ -19,14 +19,14 @@ fn local_socket() -> UdpSocket {
     socket
 }
 
-struct Client {
+pub(super) struct Client<const D: usize = DESTINATIONS> {
     _control: TcpStream,
     udp: UdpSocket,
-    peers: [Option<SocketAddr>; DESTINATIONS],
+    peers: [Option<SocketAddr>; D],
 }
 
-impl Client {
-    fn connect(proxy: SocketAddr) -> Self {
+impl<const D: usize> Client<D> {
+    pub(super) fn connect(proxy: SocketAddr) -> Self {
         assert!(proxy.is_ipv4() && proxy.ip().is_loopback());
         let udp = local_socket();
         let mut control = TcpStream::connect_timeout(&proxy, IO_TIMEOUT).unwrap();
@@ -58,8 +58,46 @@ impl Client {
         Self {
             _control: control,
             udp,
-            peers: [None; DESTINATIONS],
+            peers: [None; D],
         }
+    }
+
+    pub(super) fn exchange(
+        &self,
+        dst: SocketAddrV4,
+        query: &[u8],
+        reply: &mut [u8],
+    ) -> io::Result<usize> {
+        let mut frame = [0; 10 + 1232];
+        let header = [
+            0,
+            0,
+            0,
+            1,
+            dst.ip().octets()[0],
+            dst.ip().octets()[1],
+            dst.ip().octets()[2],
+            dst.ip().octets()[3],
+            dst.port().to_be_bytes()[0],
+            dst.port().to_be_bytes()[1],
+        ];
+        frame[..10].copy_from_slice(&header);
+        frame[10..10 + query.len()].copy_from_slice(query);
+        self.udp
+            .set_read_timeout(Some(Duration::from_millis(250)))?;
+        self.udp.send(&frame[..10 + query.len()])?;
+        let len = self.udp.recv(&mut frame)?;
+        let Some(payload) = frame
+            .get(10..len)
+            .filter(|payload| payload.len() <= reply.len())
+        else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        if frame[..10] != header {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        reply[..payload.len()].copy_from_slice(payload);
+        Ok(payload.len())
     }
 }
 
@@ -72,8 +110,8 @@ fn request(port: u16, index: usize, round: usize) -> [u8; HEADER + BODY] {
     bytes
 }
 
-fn batch(clients: &mut [Client], origins: &[UdpSocket; DESTINATIONS], round: usize) {
-    let destination = round % DESTINATIONS;
+fn batch<const D: usize>(clients: &mut [Client<D>], origins: &[UdpSocket; D], round: usize) {
+    let destination = round % D;
     let origin = &origins[destination];
     let port = origin.local_addr().unwrap().port();
     for (id, client) in clients.iter().enumerate() {
@@ -83,7 +121,9 @@ fn batch(clients: &mut [Client], origins: &[UdpSocket; DESTINATIONS], round: usi
     let mut received = [false; CLIENTS];
     let mut buf = [0; HEADER + BODY + 1];
     for _ in 0..CLIENTS {
-        let (n, peer) = origin.recv_from(&mut buf).unwrap();
+        let (n, peer) = origin
+            .recv_from(&mut buf)
+            .unwrap_or_else(|error| panic!("UDP batch {round} destination port {port}: {error}"));
         assert!(peer.ip().is_loopback());
         let index = buf[0] as usize;
         assert!(index < CLIENTS && !received[index]);
@@ -100,7 +140,7 @@ fn batch(clients: &mut [Client], origins: &[UdpSocket; DESTINATIONS], round: usi
             clients[index].peers[destination] = Some(peer);
         }
     }
-    // Respond in reverse client order. Either reply can arrive first.
+
     for marker in [1, 2] {
         for (id, client) in clients.iter().enumerate().rev() {
             let mut bytes = request(port, id, round);
@@ -117,7 +157,9 @@ fn batch(clients: &mut [Client], origins: &[UdpSocket; DESTINATIONS], round: usi
         let mut expected = request(port, id, round);
         let mut seen = 0;
         for _ in 0..2 {
-            let n = client.udp.recv(&mut buf).unwrap();
+            let n = client.udp.recv(&mut buf).unwrap_or_else(|error| {
+                panic!("UDP batch {round} destination port {port} client {id}: {error}")
+            });
             assert_eq!(n, expected.len());
             let marker = buf[HEADER + 5];
             assert!(matches!(marker, 1 | 2));
@@ -129,9 +171,39 @@ fn batch(clients: &mut [Client], origins: &[UdpSocket; DESTINATIONS], round: usi
     }
 }
 
+pub(crate) fn run_churn() {
+    const PEERS: usize = 8;
+    const ROUNDS: usize = 64;
+    let (proxy, pid, _child) = start_proxy_with_policy(Some("native"));
+    let origins: [UdpSocket; PEERS] = std::array::from_fn(|_| local_socket());
+    let before = sample(pid);
+    let total = Instant::now();
+    let mut openings = [Duration::ZERO; ROUNDS];
+    for (round, elapsed) in openings.iter_mut().enumerate() {
+        let start = Instant::now();
+        let mut clients: Vec<_> = (0..CLIENTS).map(|_| Client::connect(proxy)).collect();
+        batch(&mut clients, &origins, round * PEERS);
+        *elapsed = start.elapsed();
+        for peer in 1..PEERS {
+            batch(&mut clients, &origins, round * PEERS + peer);
+        }
+    }
+    let elapsed = total.elapsed();
+    let after = sample(pid);
+    openings.sort_unstable();
+    println!(
+        "mode=rule udp_clients={CLIENTS} destinations={PEERS} associations={} requests={} first_batch_p99_us={} elapsed_ms={} proxy_cpu_ms={}",
+        CLIENTS * ROUNDS,
+        CLIENTS * PEERS * ROUNDS,
+        openings[(ROUNDS * 99).div_ceil(100) - 1].as_micros(),
+        elapsed.as_millis(),
+        after.cpu_ms - before.cpu_ms
+    );
+}
+
 pub(crate) fn run() {
     let (proxy, pid, _child) = start_proxy();
-    let origins = std::array::from_fn(|_| local_socket());
+    let origins: [UdpSocket; DESTINATIONS] = std::array::from_fn(|_| local_socket());
     let mut clients: Vec<_> = (0..CLIENTS).map(|_| Client::connect(proxy)).collect();
     for round in 0..WARMUP {
         batch(&mut clients, &origins, round);

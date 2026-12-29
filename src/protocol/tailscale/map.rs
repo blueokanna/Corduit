@@ -10,7 +10,7 @@ use crate::protocol::ProtocolError;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::net::{IpAddr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use nextjson::Value;
 
 /// An IP prefix (address plus prefix length), used for allowed-IP routing.
@@ -62,7 +62,9 @@ impl IpPrefix {
 pub struct DerpNode {
     pub name: String,
     pub host_name: String,
+    /// `None` uses DNS. `DISABLED_IPV4` excludes this family, including DNS.
     pub ipv4: Option<IpAddr>,
+    /// `None` uses DNS. `DISABLED_IPV6` excludes this family, including DNS.
     pub ipv6: Option<IpAddr>,
     pub derp_port: u16,
     pub stun_port: i32,
@@ -70,11 +72,34 @@ pub struct DerpNode {
     pub cert_name: Option<String>,
 }
 
+impl DerpNode {
+    // Unspecified addresses are never dial targets. Preserve the distinction
+    // between an omitted address and the control server's explicit "none".
+    pub const DISABLED_IPV4: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    pub const DISABLED_IPV6: Option<IpAddr> = Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+
+    pub fn valid_ip(ip: IpAddr) -> bool {
+        ip.to_canonical() == ip
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !matches!(ip, IpAddr::V4(v) if v.is_broadcast())
+            && !matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local())
+    }
+}
+
 /// DERP region description from the netmap.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DerpRegion {
     pub id: i64,
     pub nodes: Vec<DerpNode>,
+    /// Peers may advertise this region, but we may not choose it as home.
+    pub no_measure_no_home: bool,
+}
+
+impl DerpRegion {
+    pub fn can_relay(&self) -> bool {
+        self.nodes.iter().any(|node| !node.stun_only)
+    }
 }
 
 /// Our own node information.
@@ -144,14 +169,14 @@ impl Netmap {
 
     /// Resolve a MagicDNS name or short hostname to a peer's IP address.
     pub fn resolve_name(&self, host: &str) -> Option<IpAddr> {
-        let wanted = host.trim_end_matches('.').to_ascii_lowercase();
+        let wanted = host.trim_end_matches('.');
         let matches = |peer_name: &str| {
-            let name = peer_name.trim_end_matches('.').to_ascii_lowercase();
-            if name == wanted {
+            let name = peer_name.trim_end_matches('.');
+            if name.eq_ignore_ascii_case(wanted) {
                 return true;
             }
             if let Some((label, _)) = name.split_once('.') {
-                label == wanted
+                label.eq_ignore_ascii_case(wanted)
             } else {
                 false
             }
@@ -183,7 +208,7 @@ impl Netmap {
         {
             let mut parsed = BTreeMap::new();
             for region in regions.values() {
-                if let Some(region) = parse_derp_region(region)? {
+                if let Some(region) = parse_derp_region(region) {
                     parsed.insert(region.id, region);
                 }
             }
@@ -207,7 +232,7 @@ impl Netmap {
         }
         if let Some(patches) = response.get("PeersChangedPatch").and_then(Value::as_array) {
             for patch in patches {
-                let Some(id) = patch.get("NodeID").and_then(Value::as_i64) else {
+                let Some(id) = patch.get("NodeID").and_then(integer) else {
                     continue;
                 };
                 let Some(peer) = self.peers.get_mut(&id) else {
@@ -218,9 +243,7 @@ impl Netmap {
                 {
                     peer.key = key;
                 }
-                if let Some(region) = patch.get("DERPRegion").and_then(Value::as_i64)
-                    && region != 0
-                {
+                if let Some(region) = patch.get("DERPRegion").and_then(region_id) {
                     peer.home_derp = region;
                 }
                 if let Some(endpoints) = patch.get("Endpoints").and_then(Value::as_array) {
@@ -243,7 +266,7 @@ impl Netmap {
         }
         if let Some(removed) = response.get("PeersRemoved").and_then(Value::as_array) {
             for id in removed {
-                if let Some(id) = id.as_i64() {
+                if let Some(id) = integer(id) {
                     self.peers.remove(&id);
                 }
             }
@@ -263,14 +286,11 @@ impl Netmap {
     /// Region id for self if known, else the first region with a usable node.
     pub fn home_region(&self) -> Option<&DerpRegion> {
         let preferred = self.self_node.as_ref().map(|n| n.home_derp).unwrap_or(0);
+        let eligible = |r: &&DerpRegion| !r.no_measure_no_home && r.can_relay();
         self.derp
             .get(&preferred)
-            .filter(|r| r.nodes.iter().any(|n| !n.stun_only))
-            .or_else(|| {
-                self.derp
-                    .values()
-                    .find(|r| r.nodes.iter().any(|n| !n.stun_only))
-            })
+            .filter(eligible)
+            .or_else(|| self.derp.values().find(eligible))
     }
 }
 
@@ -297,22 +317,28 @@ fn parse_addresses(value: Option<&Value>) -> Vec<IpPrefix> {
 }
 
 fn node_id(value: &Value) -> Option<i64> {
-    value
-        .get("ID")
-        .and_then(Value::as_i64)
-        .or_else(|| value.get("ID").and_then(Value::as_u64).map(|v| v as i64))
+    value.get("ID").and_then(integer)
+}
+
+fn integer(value: &Value) -> Option<i64> {
+    i64::try_from(value.as_number()?.as_i128()?).ok()
+}
+
+fn region_id(value: &Value) -> Option<i64> {
+    integer(value).filter(|id| (1..=9_007_199_254_740_991).contains(id))
 }
 
 fn home_derp(value: &Value) -> i64 {
-    if let Some(id) = value.get("HomeDERP").and_then(Value::as_i64) {
+    if let Some(id) = value.get("HomeDERP").and_then(region_id) {
         return id;
     }
     // Older control servers only send DERP: "127.3.3.40:<region>".
     value
         .get("DERP")
         .and_then(Value::as_str)
-        .and_then(|s| s.rsplit_once(':'))
-        .and_then(|(_, port)| port.parse().ok())
+        .and_then(|s| s.strip_prefix("127.3.3.40:"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .map(i64::from)
         .unwrap_or(0)
 }
 
@@ -377,14 +403,11 @@ fn parse_peer(value: &Value) -> Result<Peer, ProtocolError> {
     })
 }
 
-fn parse_derp_region(value: &Value) -> Result<Option<DerpRegion>, ProtocolError> {
-    let Some(id) = value.get("RegionID").and_then(Value::as_i64).or_else(|| {
-        value
-            .get("RegionID")
-            .and_then(Value::as_u64)
-            .map(|v| v as i64)
-    }) else {
-        return Ok(None);
+fn parse_derp_region(value: &Value) -> Option<DerpRegion> {
+    let id = region_id(value.get("RegionID")?)?;
+    let no_measure_no_home = match value.get("NoMeasureNoHome") {
+        None => false,
+        Some(flag) => flag.as_bool()?,
     };
     let mut nodes = Vec::new();
     if let Some(list) = value.get("Nodes").and_then(Value::as_array) {
@@ -397,24 +420,50 @@ fn parse_derp_region(value: &Value) -> Result<Option<DerpRegion>, ProtocolError>
             if host.is_empty() {
                 continue;
             }
-            let ip = |field: &str| -> Option<IpAddr> {
-                let text = node.get(field).and_then(Value::as_str)?;
-                if text.is_empty() || text == "none" {
+            let ip = |field: &str, v4: bool| -> Option<IpAddr> {
+                let value = node.get(field)?;
+                if value.as_str() == Some("") {
                     return None;
                 }
-                text.parse().ok()
+                value
+                    .as_str()
+                    .and_then(|text| text.parse::<IpAddr>().ok())
+                    .filter(|ip| ip.is_ipv4() == v4 && DerpNode::valid_ip(*ip))
+                    .or(if v4 {
+                        DerpNode::DISABLED_IPV4
+                    } else {
+                        DerpNode::DISABLED_IPV6
+                    })
             };
-            let derp_port = node
-                .get("DERPPort")
-                .and_then(Value::as_u64)
-                .filter(|&p| p != 0 && p <= 65535)
-                .map(|p| p as u16)
-                .unwrap_or(443);
-            let stun_port = node
-                .get("STUNPort")
-                .and_then(Value::as_i64)
-                .map(|p| if p == 0 { 3478 } else { p as i32 })
-                .unwrap_or(3478);
+            let ipv4 = ip("IPv4", true);
+            let ipv6 = ip("IPv6", false);
+            if ipv4 == DerpNode::DISABLED_IPV4 && ipv6 == DerpNode::DISABLED_IPV6 {
+                continue;
+            }
+            let port = |name| node.get(name).map_or(Some(0), integer);
+            let derp_port = match port("DERPPort") {
+                Some(0) => 443,
+                Some(p @ 1..=65535) => p as u16,
+                _ => continue,
+            };
+            let stun_port = match port("STUNPort") {
+                Some(0) => 3478,
+                Some(p @ 1..=65535) => p as i32,
+                _ => -1,
+            };
+            let stun_only = match node.get("STUNOnly") {
+                None => false,
+                Some(Value::Bool(v)) => *v,
+                _ => continue,
+            };
+            let cert_name = match node.get("CertName") {
+                None => None,
+                Some(v) => match v.as_str() {
+                    Some("") => None,
+                    Some(s) => Some(s.to_string()),
+                    None => continue,
+                },
+            };
             nodes.push(DerpNode {
                 name: node
                     .get("Name")
@@ -422,23 +471,20 @@ fn parse_derp_region(value: &Value) -> Result<Option<DerpRegion>, ProtocolError>
                     .unwrap_or("")
                     .to_string(),
                 host_name: host,
-                ipv4: ip("IPv4"),
-                ipv6: ip("IPv6"),
+                ipv4,
+                ipv6,
                 derp_port,
                 stun_port,
-                stun_only: node
-                    .get("STUNOnly")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                cert_name: node
-                    .get("CertName")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                stun_only,
+                cert_name,
             });
         }
     }
-    Ok(Some(DerpRegion { id, nodes }))
+    Some(DerpRegion {
+        id,
+        nodes,
+        no_measure_no_home,
+    })
 }
 
 /// Split a stream of size-prefixed MapResponse frames and decode them.
@@ -594,6 +640,36 @@ mod tests {
 
     fn json(text: &str) -> Value {
         nextjson::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn derp_map_respects_peer_only_regions_disabled_families_and_exact_ports() {
+        let mut map = Netmap::default();
+        map.apply(&json(r#"{
+          "Node":{"HomeDERP":1},
+          "DERPMap":{"Regions":{
+            "1":{"RegionID":1,"NoMeasureNoHome":true,"Nodes":[{"HostName":"remote.test","IPv4":"none"}]},
+            "2":{"RegionID":2,"Nodes":[{"HostName":"discovery.test","STUNOnly":true}]},
+            "3":{"RegionID":3,"Nodes":[
+              {"HostName":"disabled.test","IPv4":"none","IPv6":"none"},
+              {"HostName":"fraction.test","DERPPort":443.5},
+              {"HostName":"overflow.test","DERPPort":65536},
+              {"HostName":"relay.test","IPv6":"192.0.2.2","DERPPort":0,"STUNPort":-1}
+            ]},
+            "4":{"RegionID":4.5},"0":{"RegionID":0},"5":{"RegionID":9007199254740992}
+          }}
+        }"#)).unwrap();
+        assert_eq!(map.derp.len(), 3);
+        let remote = &map.derp[&1].nodes[0];
+        assert_eq!(remote.ipv4, DerpNode::DISABLED_IPV4);
+        assert_eq!(remote.ipv6, None);
+        let home = map.home_region().unwrap();
+        assert_eq!((home.id, home.nodes.len()), (3, 1));
+        let local = &home.nodes[0];
+        assert_eq!(local.ipv6, DerpNode::DISABLED_IPV6);
+        assert_eq!((local.derp_port, local.stun_port), (443, -1));
+        map.derp.remove(&3);
+        assert!(map.home_region().is_none() && map.derp[&1].can_relay());
     }
 
     #[test]

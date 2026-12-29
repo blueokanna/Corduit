@@ -1,0 +1,77 @@
+Three-path load, 15 seconds per path, Ubuntu QEMU guest
+
+guest_os=Ubuntu 24.04.5 LTS
+Linux 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026 x86_64
+guest_vcpus=4
+rustc 1.97.0 (2d8144b78 2026-07-07)
+6dfa1076796c51ae8802b8ee308651dea9bc0dc6ce5e290ad9e715d4929e6efb  /home/runner/corduit-tun-load/target/release/deps/relay-c773d19489619b65
+mode=raw lane=0 connect_us=79 first_payload_us=111
+mode=raw lane=1 connect_us=19 first_payload_us=30
+mode=raw lane=2 connect_us=13 first_payload_us=25
+mode=raw lane=3 connect_us=14 first_payload_us=23
+mode=raw lanes=4 bytes=66380496896 workload_ms=15000 elapsed_ms=15046 harness_cpu_ms=59960 origin_retransmitted_segments=6 short_tcp_ok=2883 short_tcp_failed=0 short_tcp_p99_us=1001 dns_ok=2805 dns_failed=0 dns_p99_us=1811
+mode=socks lane=0 connect_us=487 first_payload_us=802
+mode=socks lane=1 connect_us=260 first_payload_us=455
+mode=socks lane=2 connect_us=274 first_payload_us=454
+mode=socks lane=3 connect_us=298 first_payload_us=443
+mode=socks lanes=4 bytes=52278198272 workload_ms=15000 elapsed_ms=15047 harness_cpu_ms=50450 origin_retransmitted_segments=853 proxy_cpu_ms=9490 rss=13049856 short_tcp_ok=2626 short_tcp_failed=0 short_tcp_p99_us=3991 dns_ok=2624 dns_failed=0 dns_p99_us=3188
+mode=tun lane=0 connect_us=200 first_payload_us=1556
+mode=tun lane=1 connect_us=69 first_payload_us=1438
+mode=tun lane=2 connect_us=100 first_payload_us=1442
+mode=tun lane=3 connect_us=123 first_payload_us=1476
+mode=tun lanes=4 bytes=3889430528 workload_ms=15000 elapsed_ms=15203 harness_cpu_ms=10060 origin_retransmitted_segments=485 proxy_cpu_ms=32830 rss=16338944 short_tcp_ok=2254 short_tcp_failed=0 short_tcp_p99_us=3491 dns_ok=2359 dns_failed=1 dns_p99_us=2790
+tun_stack_rx=786363 tun_stack_submitted=3181286 tun_stack_drops=0 tun_egress_drops=0 tun_tcp_retransmissions=0 dns_upstream_rejected=0 dns_upstream_deadlines=0 tcp_dns_flow_limit=0
+tun_tcp_opened=5 tun_tcp_queue_ns=351901 tun_tcp_loopback_connect_ns=359502 tun_tcp_socks_ns=2108905 tun_udp_admission_drops=0 tun_udp_opened=0 tun_udp_open_ns=0
+1b07aabecb2880cbaa051db0989ff642e00473dfab76f04c03842236dfab0cbf  target/release/libcorduit.so
+Tsubasa v313.05 and yamabiko v313.05 carried four full-duplex Corduit TCP streams and two UDP destinations
+Nowhere v3.7.1 tcp4 carried Corduit TCP and two UDP destinations
+Nowhere v3.7.1 udp4 carried Corduit TCP and two UDP destinations
+
+Follow-up Linux TUN runs in an isolated network namespace
+
+followup_round=1
+mode=tun lane=0 connect_us=308 first_payload_us=2784
+mode=tun lane=1 connect_us=145 first_payload_us=1534
+mode=tun lane=2 connect_us=126 first_payload_us=1522
+mode=tun lane=3 connect_us=124 first_payload_us=1475
+link=ctload4078 elapsed_ms=1000 rx_packets=223237 rx_dropped=0 tx_packets=60968 tx_dropped=0
+link=ctload4078 elapsed_ms=2001 rx_packets=442574 rx_dropped=0 tx_packets=116426 tx_dropped=0
+link=ctload4078 elapsed_ms=3002 rx_packets=632784 rx_dropped=0 tx_packets=167046 tx_dropped=0
+link=ctload4078 elapsed_ms=4002 rx_packets=833485 rx_dropped=0 tx_packets=218532 tx_dropped=0
+link=ctload4078 elapsed_ms=5003 rx_packets=1090795 rx_dropped=0 tx_packets=283207 tx_dropped=0
+link=ctload4078 elapsed_ms=6003 rx_packets=1309411 rx_dropped=0 tx_packets=340065 tx_dropped=0
+link=ctload4078 elapsed_ms=7004 rx_packets=1555627 rx_dropped=0 tx_packets=402803 tx_dropped=0
+link=ctload4078 elapsed_ms=8004 rx_packets=1774651 rx_dropped=0 tx_packets=463024 tx_dropped=0
+link=ctload4078 elapsed_ms=9005 rx_packets=2015480 rx_dropped=0 tx_packets=524872 tx_dropped=0
+link=ctload4078 elapsed_ms=10006 rx_packets=2202503 rx_dropped=0 tx_packets=578232 tx_dropped=0
+link=ctload4078 elapsed_ms=11007 rx_packets=2409755 rx_dropped=0 tx_packets=633608 tx_dropped=0
+link=ctload4078 elapsed_ms=12007 rx_packets=2684193 rx_dropped=0 tx_packets=701096 tx_dropped=0
+link=ctload4078 elapsed_ms=13008 rx_packets=2902571 rx_dropped=0 tx_packets=757847 tx_dropped=0
+link=ctload4078 elapsed_ms=14008 rx_packets=3157581 rx_dropped=0 tx_packets=819249 tx_dropped=0
+link=ctload4078 elapsed_ms=15009 rx_packets=3380023 rx_dropped=0 tx_packets=878992 tx_dropped=0
+mode=tun lanes=4 bytes=4179755008 workload_ms=15000 elapsed_ms=15181 harness_cpu_ms=10050 origin_retransmitted_segments=578 proxy_cpu_ms=32950 rss=16265216 short_tcp_ok=2336 short_tcp_failed=0 short_tcp_p99_us=3111 dns_ok=2392 dns_failed=1 dns_p99_us=2770
+tun_stack_rx=889614 tun_stack_submitted=3423916 tun_stack_drops=0 tun_egress_drops=0 tun_tcp_retransmissions=0 dns_upstream_rejected=0 dns_upstream_deadlines=0 tcp_dns_flow_limit=0
+tun_tcp_opened=5 tun_tcp_queue_ns=327404 tun_tcp_loopback_connect_ns=407302 tun_tcp_socks_ns=2068119 tun_udp_admission_drops=0 tun_udp_opened=0 tun_udp_open_ns=0
+followup_round=2
+mode=tun lane=0 connect_us=343 first_payload_us=1619
+mode=tun lane=1 connect_us=122 first_payload_us=1345
+mode=tun lane=2 connect_us=130 first_payload_us=1367
+mode=tun lane=3 connect_us=115 first_payload_us=1341
+link=ctload4109 elapsed_ms=1000 rx_packets=211005 rx_dropped=0 tx_packets=57932 tx_dropped=0
+link=ctload4109 elapsed_ms=2001 rx_packets=403059 rx_dropped=0 tx_packets=109128 tx_dropped=0
+link=ctload4109 elapsed_ms=3001 rx_packets=631453 rx_dropped=0 tx_packets=167369 tx_dropped=0
+link=ctload4109 elapsed_ms=4002 rx_packets=820253 rx_dropped=0 tx_packets=218646 tx_dropped=0
+link=ctload4109 elapsed_ms=5002 rx_packets=1018267 rx_dropped=0 tx_packets=271585 tx_dropped=0
+link=ctload4109 elapsed_ms=6003 rx_packets=1289503 rx_dropped=0 tx_packets=336421 tx_dropped=0
+link=ctload4109 elapsed_ms=7003 rx_packets=1505174 rx_dropped=0 tx_packets=393392 tx_dropped=0
+link=ctload4109 elapsed_ms=8004 rx_packets=1719478 rx_dropped=0 tx_packets=449153 tx_dropped=0
+link=ctload4109 elapsed_ms=9004 rx_packets=1915277 rx_dropped=0 tx_packets=503096 tx_dropped=0
+link=ctload4109 elapsed_ms=10005 rx_packets=2130971 rx_dropped=0 tx_packets=557970 tx_dropped=0
+link=ctload4109 elapsed_ms=11005 rx_packets=2347834 rx_dropped=0 tx_packets=613049 tx_dropped=0
+link=ctload4109 elapsed_ms=12006 rx_packets=2567360 rx_dropped=0 tx_packets=667137 tx_dropped=0
+link=ctload4109 elapsed_ms=13007 rx_packets=2797498 rx_dropped=0 tx_packets=725060 tx_dropped=0
+link=ctload4109 elapsed_ms=14008 rx_packets=2975656 rx_dropped=0 tx_packets=775080 tx_dropped=0
+link=ctload4109 elapsed_ms=15008 rx_packets=3159670 rx_dropped=0 tx_packets=824581 tx_dropped=0
+mode=tun lanes=4 bytes=3902930944 workload_ms=15000 elapsed_ms=15162 harness_cpu_ms=9690 origin_retransmitted_segments=643 proxy_cpu_ms=32030 rss=16257024 short_tcp_ok=2304 short_tcp_failed=0 short_tcp_p99_us=3143 dns_ok=2398 dns_failed=0 dns_p99_us=2881
+tun_stack_rx=834106 tun_stack_submitted=3200807 tun_stack_drops=0 tun_egress_drops=0 tun_tcp_retransmissions=0 dns_upstream_rejected=0 dns_upstream_deadlines=0 tcp_dns_flow_limit=0
+tun_tcp_opened=5 tun_tcp_queue_ns=206703 tun_tcp_loopback_connect_ns=256201 tun_tcp_socks_ns=1530614 tun_udp_admission_drops=0 tun_udp_opened=0 tun_udp_open_ns=0

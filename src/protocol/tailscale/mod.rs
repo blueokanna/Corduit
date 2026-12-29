@@ -3,6 +3,8 @@
 //! * [`key`] provides typed Curve25519 key encodings and helpers.
 //! * [`map`] tracks network map (MapResponse) state and decodes streaming frames.
 //! * [`nacl_box`] implements the NaCl `crypto_box` used by DERP.
+//! * [`mesh`] implements Corduit's private roster signalling, contact lookup
+//!   and timers for upgrading a relayed path to direct UDP.
 //!
 //! The `tailscale` feature adds the `noise` transport adapter for ts2021,
 //! the `control` client for HTTP upgrade, key discovery, registration and map
@@ -21,6 +23,8 @@ pub mod h2;
 pub mod key;
 #[cfg(any(feature = "std", feature = "tailscale-core"))]
 pub mod map;
+#[cfg(any(feature = "tailscale-core", feature = "tailscale"))]
+pub mod mesh;
 #[cfg(all(test, feature = "tailscale"))]
 pub(crate) mod mock;
 pub mod nacl_box;

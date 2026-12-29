@@ -92,6 +92,10 @@ impl OutboundProxy for MeteredOutbound {
     fn as_group(&self) -> Option<&super::GroupOutbound> {
         self.inner.as_group()
     }
+    #[cfg(feature = "tailscale")]
+    fn as_tailscale(&self) -> Option<&super::TailscaleOutbound> {
+        self.inner.as_tailscale()
+    }
     fn supports_udp(&self) -> bool {
         self.inner.supports_udp()
     }

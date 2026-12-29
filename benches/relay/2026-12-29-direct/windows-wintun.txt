@@ -1,0 +1,8 @@
+Windows 11 x64 10.0.26300
+elevated=False
+Wintun 0.14.1 x64 SHA-256: e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce
+Relay SHA-256: f50b0f23a8d8ae4e8285208a7da6e558f95eb544f5d627ca7706e10c33ca002e
+relay --mixed-direct tun 2
+exit_code=101
+start the dedicated TUN adapter with elevated privileges: TunError("Failed to create adapter: WintunCreateAdapter failed \"No inner logs\"")
+called `Result::unwrap()` on an `Err` value: Error { kind: UnexpectedEof, message: "failed to fill whole buffer" }

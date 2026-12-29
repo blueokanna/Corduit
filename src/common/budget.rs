@@ -1,5 +1,5 @@
-//! Nonblocking admission for optional kernel buffers. Exhaustion always
-//! leaves the ordinary relay available.
+//! Nonblocking admission for process-wide resources. A permit follows the
+//! resource even when its original caller has stopped waiting.
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) struct Budget(AtomicUsize);

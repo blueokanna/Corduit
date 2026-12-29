@@ -6,6 +6,83 @@
 
 ## 内核回归
 
+### 0.5.2 双栈与协议互通
+
+ARM64 和移动端证书调整后的 [Windows 工作区复测](../benches/relay/2026-12-29-direct/windows-052-checks-final.txt)中，默认特性通过 2,425 项，全特性通过 2,570 项，分别另有 171 和 193 项忽略。四组关闭默认特性的检查、两组 Clippy 和格式检查均通过。鸿蒙 ARM64 全特性库及测试代码通过了 `-D warnings` 交叉编译，尚未在鸿蒙设备上运行。
+
+[Ubuntu 24.04 复测](../benches/relay/2026-12-29-direct/linux-052-dual.txt)用 Rust 1.97.0 构建默认特性动态库，三轮使用同一个库。中英文 Mesh 示例共验证 36 条双向 TCP 连接。官方 sing-box 1.14.11 的 HTTP、SOCKS5 和 Shadowsocks 监听器仅绑定 IPv6，共完成 108 条 TCP 流和 72 次 UDP 交换。每轮还核对七种规则格式、十组应用预设、实际进程归属及九个逐跳目标。主入口停止后，备用入口仍经过原中间节点和出口。
+
+首轮与另一次单独执行的 [Linux CI 网络命名空间步骤](../.github/workflows/ci.yml)各通过 19 项 DERP 互通。后者用管理员权限创建网络命名空间并配置本地双栈地址，两个独立的 Tailscale `derper` 及测试程序均以普通用户运行。[停机记录](Paths-and-Mesh.zh-CN.md#双向-tcp-重传与区域切换)分别统计了中继退出前后、双方确认恢复后的 UDP 回显。这些测试使用本地对端，公网 IPv6 连通性需另测。
+
+`native` 版将 TLS 入站握手交给 Courierust 1.1.4，并调整移动端系统证书加载。[Windows 联合测试](../benches/relay/2026-12-29-direct/windows-052-joint-native.txt)保留 `ack` 的 132 项，新增分片重试、系统证书目录及校验时间三项，合计 135 项全部通过。[三轮并发拨号](../benches/relay/2026-12-29-direct/windows-052-tcp-native.txt)使用仅监听 IPv6 的 sing-box。每轮确认两条阻塞的 IPv4 对照连接，24 次双向传输后均无残留 SYN。三轮结束时进程均有 14 个线程。
+
+[首次并行构建](../benches/relay/2026-12-29-direct/windows-052-native-initial.txt)耗尽 Windows 可用提交内存。关闭 Linux 来宾并分批构建后，[`native` 工作区](../benches/relay/2026-12-29-direct/windows-052-checks-native.txt)两种配置各完成 24 个套件。默认特性通过 2,425 项、忽略 171 项，全特性通过 2,570 项、忽略 193 项。59 项定向测试连续三轮通过。四组 `--no-default-features` 检查、格式检查和两组全目标 Clippy 均通过。`thumbv6m-none-eabi` 只检查协议核心。
+
+[同版 Windows 验收](../benches/relay/2026-12-29-direct/windows-052-interop-native.txt)通过默认 DLL 的 C11 和 C++17 接口合约，以及三个程序共 33 项官方 sing-box 互通。另有 [IPv6 代理](../benches/relay/2026-12-29-direct/windows-052-ipv6-native.txt)、[规则导入和代理链](../benches/relay/2026-12-29-direct/windows-052-profile-native.txt)及[六轮慢 DoH](../benches/relay/2026-12-29-direct/windows-052-dns-native.txt)记录。[Linux 来宾](../benches/relay/2026-12-29-direct/linux-052-dial-native.txt)通过 106 项、忽略 23 项，另测拨号取消、强制经 DERP 的 Headscale 和真实 TUN 上的 LocalSend。
+
+[较早的 `ack` 工作区](../benches/relay/2026-12-29-direct/windows-052-checks-ack.txt)默认特性通过 2,424 项、忽略 171 项，全特性通过 2,569 项、忽略 193 项。该版首次全特性运行出现 Winsock 10048 端口冲突。[HTTP 转发测试](../tests/http_forwarding.rs)已改为初始化期间保留端口，确认端口已被占用后才重新分配。[连续 12 轮双线程测试](../benches/relay/2026-12-29-direct/windows-052-http-ack.txt)和后续工作区复测均通过。
+
+[12 月 30 日联合测试](../benches/relay/2026-12-29-direct/windows-052-joint-ack.txt)用单个测试线程和 `--include-ignored --exact` 运行 132 项，全部通过。对端包括两个独立的 Tailscale `derper` 进程、Pion TURN、Go DNS 与 Mesh 对端和 sing-box 1.14.11。覆盖[此前的 123 项](../benches/relay/2026-12-29-direct/windows-052-hosts.txt)，另验收双向 TCP 恢复、Hysteria、TUIC 和并发拨号。[十一项能力、配置及限制](Paths-and-Mesh.zh-CN.md) · [DERP 在途停机](../benches/relay/2026-12-29-direct/windows-052-duplex-ack.txt) · [早期工作区与慢 DoH](../benches/relay/2026-12-29-direct/windows-052-checks-hosts.txt)
+
+在 Windows 执行 `python -B scripts/check_tcp_race.py --library "$env:LIBRARY" --sing-box "$env:SING_BOX"`，使用两条阻塞的 IPv4 路径和仅监听 IPv6 的代理。脚本先确认两条对照 SYN，24 次双向传输结束后立即读取一次 TCP 表。[六轮交替对照](../benches/relay/2026-12-29-direct/windows-052-tcp-race.txt)中，线程拨号版每轮残留 48 条 SYN，调用线程统一管理套接字后每轮均为零。加入 TCP ACK 修订后另测三轮，残留也均为零。首次没能观察到两条对照 SYN 的预检失败已保留。[同版 IPv6 代理测试](../benches/relay/2026-12-29-direct/windows-052-ipv6-ack.txt)
+
+`courierust 1.1.4` 的 `ThreadPool` 仍从 `courierust_pool` 导出。HTTP/2 连接级接收预算需主动启用。Corduit 的 [HTTP 入站](../src/engine/inbound/http/h2.rs)和 MITM 共享连接内存预算，[XHTTP](../src/engine/outbound/transport/h2.rs) 和 [Sudoku](../src/engine/outbound/sudoku/session/h2.rs) 按消费量归还流窗口。h2c 重载测试在收到 101 后继续读取流 1 的完整响应并核对规则计数，再热重载并发送下一条流。[此前的时序失败](../benches/relay/2026-12-29-direct/linux-052-h2-before.txt) · [Linux 复测与 Headscale 三轮注册](../benches/relay/2026-12-29-direct/linux-052-headscale-lan.txt)
+
+在 Windows 设置 `LIBRARY` 与 `SING_BOX` 为实际文件路径后，执行 `python -B scripts/check_ipv6_proxies.py --library "$env:LIBRARY" --sing-box "$env:SING_BOX"`。官方 sing-box 1.14.11 仅监听 `::1`。本地 DNS 为双栈名称返回两个无监听的 IPv4 地址及一个可用的 IPv6 地址。三轮共 54 个组合，校验 108 条双向 TCP 流和 72 次 UDP 交换。固定代理地址时不应向 DNS 对端发包。[首次 UDP 超时与复测](../benches/relay/2026-12-29-direct/windows-052-ipv6.txt)
+
+#### Android 原生运行时
+
+[0.5.2 原生验收与失败记录](../benches/relay/2026-12-29-direct/android-052-runtime.txt)来自 API 35 x86_64 模拟器。Rust 1.97.0 和 NDK 28.2.13676358 构建的测试程序以 UID 2000 运行。独立进程的首次切网测试通过，主套件 66 项用时 30.62 秒，两个官方 Tailscale `derper` 1.104.4 的 19 项互通用时 96.00 秒，均无失败或忽略。主套件检查了系统 CA、双路径 HTTPS 测速与取消、DNS 快照、Fake-IP、Mesh 漫游和双栈 TCP 在双向 ACK 丢失后的恢复。19 项用例名称与 Windows、Linux 一致，结束时 ADB 反向映射已恢复。
+
+前两次运行分别遇到硬链接权限和测试目录权限问题。使用[模拟器硬链接夹具](../scripts/check_android_runtime.py)，由快照存储创建 `0700` 子目录后，权限测试通过。第三次运行中，三设备发现的 Gossip 阶段曾超时一次。保持每种发现方式 6 秒的时限和同一份二进制，随后三个主套件和五次单独复测均通过，单独复测每次共用 3.65 至 4.16 秒。超时原因未确认。两次使用 `tcp:0` 注册两条映射时，ADB 在第三项 DERP 用例中断开，其中一次记录了 `disallowed connect`。改用不同的显式端口后完成了整套测试。
+
+#### ARM64 与 `no_std`
+
+[交叉编译记录](../benches/relay/2026-12-29-direct/windows-052-arm-checks.txt)保留了最初的 `pmull` 配置警告和软浮点 ABI 编译错误。Rust 的 AArch64 `aes` 编译特性包含 PMULL，运行时仍可分别检测。只有目标 ABI 允许 NEON 时才编译相应的硬件实现。`aarch64-unknown-none-softfloat` 使用软件路径。
+
+启用 `-D warnings` 后，关闭默认特性的六个 ARM64 目标及额外的 `+aes` 构建均通过，软浮点汇编中未发现 `aese`、`aesd` 或 `pmull`。鸿蒙还通过 Rust 1.97.0 的四个协议核心组合检查，以及 Rust 1.100.1 的全特性库和测试代码检查。这些结果仅覆盖编译与指令选择。
+
+#### Courierust 1.1.4 调用核对
+
+主锁与模糊测试锁使用同一份 crates.io 包，SHA-256 为 `433818930985eca7a3cbe6a5dee8e9292720f743fe0565c990f2573acb20ae41`。`src` 中有 159 份 Rust 文件直接引用 20 个 Courierust 模块，`tests` 中有 9 份，`benches` 中有 1 份。ArcadiaPlus 通过 Corduit 引用该库。对比 1.1.3 和 1.1.4 两个发行包的 `src` 目录，131 份 Rust 文件中 67 份有变化，含 11 份新增文件。
+
+| 调用位置 | 兼容性和资源限制 |
+| --- | --- |
+| [TLS 入站](../src/engine/inbound/protocol/tls.rs) | ServerHello 和 HelloRetryRequest 的记录版本、ClientHello 分片与重试时的兼容 ChangeCipherSpec 由 Courierust 处理。Vision 仍按记录读取，避免提前消费同一 TCP 报文中的直传内容。|
+| [证书与时间](../src/common/roots.rs) | 系统根证书按进程缓存，连接器按当前 Unix 秒更新 `ClientConfig::now`。HarmonyOS 读取系统目录 `/etc/security/certificates`。Android 优先使用 Conscrypt APEX，仅在目录不存在时读取旧目录。移动端只选择一处系统信任源。|
+| HTTP/1 与 VPN | HEAD 响应单独保留上游声明的内容长度。OpenVPN 按 ECDSA 证书曲线选择兼容的 TLS 1.3 套件。GPST 和 CSTP 的 TLS 1.2 继续使用 ECDHE 与 AES-GCM。|
+| [HTTP/2 入站](../src/engine/inbound/http/h2.rs)与[预算测试](../src/engine/inbound/http/h2/tests.rs) | 每连接最多 128 个并发流，初始流窗口 256 KiB，头部列表上限 64 KiB。应用层保留 64 MiB 共享正文预算。没有额外开启需逐次调用 `release_buffered` 的连接窗口预算，避免积攒到完整正文才消费的流停滞。|
+| XHTTP 与 Sudoku | `auto_release_credit: false` 配合 `release_data`。消费或丢弃数据后归还流窗口。连接窗口和流窗口独立。|
+| [代理 DNS](../src/dns/proxied/stream.rs)、[RPC](../src/rpc/server.rs) 与 [HTTP 头部](../src/engine/inbound/http.rs) | `HeaderName` 内部存储变化不影响 `get_all` 的重复字段校验。已缓冲的正文通过 `as_bytes` 读取。测速按块读取，下载不保留整份正文。|
+| [执行器](../src/common/exec.rs)与[网络切换](../src/common/socket/transport.rs) | `ThreadPool` 的实现移到 `threaded`，构造、提交及查询工作线程数量的公开接口不变。长时间阻塞的连接单独运行。首次安装套接字工厂会推进网络代次，拨号先安装再取代次。Windows TCP 转发使用自身的套接字通知和 WSAPoll。|
+
+#### 复现 TLS 1.3 重试握手
+
+`cargo test --locked --lib fragmented_tls_retry` 把两次 ClientHello 的握手头分别拆到两个记录中，覆盖没有兼容记录、合法兼容记录和错误的 ChangeCipherSpec 载荷。测试在 Finished 之前关闭写端，核对返回的明文握手记录版本、重试随机数及是否发出 ServerHello。
+
+另用 CPython 3.15 和 OpenSSL 3.5 执行 `python -B scripts/check_tls_retry.py --library "$env:LIBRARY"`，其中 `LIBRARY` 指向本地动态库。脚本验证 `localhost` 证书，在普通 VLESS 与 Vision 监听器上分别直发 X25519 或首轮仅发送 P-256 密钥共享。通过 OpenSSL 消息回调确认实际的 HelloRetryRequest，完成 TLS 1.3 握手、VLESS 身份认证和双向各 4,099 字节的数据核对。所有端点位于 IPv4 回环。
+
+[Windows 上的 OpenSSL 3.5.9 实测](../benches/relay/2026-12-29-direct/windows-052-tls-native.txt)交替运行三轮。保留 `HelloIo` 的 `ack` 版和移除该兼容层的 `native` 版各完成 12 次连接，其中各 6 次收到重试请求。24 次均完成证书验证和双向数据校验。
+
+### 局域网发现与文件传输
+
+[更换 TLS 读取逻辑和系统证书加载方式后](../benches/relay/2026-12-29-direct/linux-052-dial-native.txt)，Linux 通过 106 项定向测试、忽略 23 项。三轮 Headscale 各验证三台设备，九次阻断拨号后停机用时 92 至 97 ms，六次单侧阻断均无残留 SYN。LocalSend 在普通和严格路由下均能通过设备别名发现对端。四份双向传输的文件逐字节一致，双栈 DNS、IPv6 组播、ULA TCP 和路由恢复均通过。证书测试使用临时目录，移动端系统目录的读取权限仍需真机验证。
+
+[12 月 30 日 Linux 来宾](../benches/relay/2026-12-29-direct/linux-052-dial-ack.txt)通过 103 项定向测试、忽略 23 项。三轮 Headscale 测试均阻断 WireGuard 直连，每轮验证三台设备注册。阻断 DERP 的 SYN 后，九次停机耗时 94 至 97 ms，无残留连接。六次双栈拨号在收到首个 TLS 字节时和停止后都未发现落选的 SYN。[第一次打包](../benches/relay/2026-12-29-direct/linux-052-ack-initial.txt)漏掉 `check_profile_paths.py`，LocalSend 用例未启动。重新打包后动态库摘要一致，四次文件传输全部通过。[Mesh 与 SNAT 漫游](../benches/relay/2026-12-29-direct/linux-052-mesh-ack.txt) · [应用分流](../benches/relay/2026-12-29-direct/linux-052-profile-ack.txt)
+
+在一次性 Linux 系统中安装 Python 3.12+、iproute2、nftables 和 util-linux，确认 `/dev/net/tun` 可用。将 `LOCALSEND` 指向核对过摘要的 [LocalSend CLI 1.19.1](https://github.com/localsend/localsend/releases/tag/v1.19.1)。
+
+```sh
+cargo rustc --locked --lib --crate-type cdylib
+sudo python3 -B scripts/check_localsend.py --library target/debug/libcorduit.so --localsend "$LOCALSEND"
+```
+
+[脚本](../scripts/check_localsend.py)在两个独立网络命名空间中运行低权限官方客户端，仅一侧启用真实 TUN，使用 `MATCH,REJECT`。两端通过 veth 连接，按设备别名查找，统计接收接口的 `224.0.0.167:53317` 报文。普通路由与严格路由各做双向传输。三轮的 12 份随机文件每份 1,048,579 字节，逐字节一致。每次还检查 TUN 双栈接管、传输前后本地 A 和 AAAA 应答及停止后路由恢复。IPv6 `ff02::fb` 组播、单播回包和 ULA TCP 独立测试，不代表 LocalSend 使用了 IPv6 组播。[原始验收记录](../benches/relay/2026-12-29-direct/linux-052-localsend.txt)
+
+[Windows Server 2025 来宾](../benches/relay/2026-12-29-direct/windows-052-lan.txt)独立验证 WinINet 默认客户端直连私有 IPv4 与 ULA，WFP 过滤器随会话移除，Wintun 下的 LocalSend、mDNS、LLMNR 和 SSDP 组播接收及单播回复正常。该项使用同机 Winsock 回环，尚未覆盖真实无线接入点和两台实体设备。
+
+### 历史回归记录
+
 在 Corduit 根目录执行以下命令。测试使用本地监听和临时目录。依赖外部二进制或系统权限的项目单独运行。
 
 接收缓冲区候选在 Windows x86-64 通过 2,427 项全特性工作区测试，另有 167 项标记为忽略。45 项转发定向回归全部通过，覆盖 Windows 接收缓冲区预算和已有大缓冲区的保留。单独执行的 32 项 sing-box、3 项 Concord、mihomo 和 GOST 互通测试及 6 项 QUIC 对端测试均通过。此前加固构建在 Ubuntu 通过 2,421 项全特性工作区测试。两端均实际链接并运行了 C11 和 C++17 ABI 合约。[C ABI 测试](../tests/ffi_contract.c) · [转发实测](Performance.md#共享转发线程的配对复测)
@@ -56,7 +133,20 @@ cargo test --locked --all-features --lib inbound::mitm::policy::tests
 
 动态 DNS 测试在同一条 TCP 连接和 UDP 上切换上游，检查刷新失败后是否保留原索引，以及规则变化前后尚未完成的查询是否隔离。订阅下载使用待启用配置的域名提供器。TLS 路由测试核对请求方法、源地址、改写后的 URL 与 User-Agent，并检查实际命中次数。
 
-在已授权的 ARM64 Android 设备上执行 `python scripts/check_android_runtime.py --ndk <NDK目录> --serial <设备序列号>`。[脚本](../scripts/check_android_runtime.py)只在临时目录运行回环测试并清理文件。PLK110 上通过 45 项串行测试，另用新进程验证首次启用持久化前发生切网时会丢弃来源不明的快照。测试未安装 APK，也未切换手机的 Wi-Fi 或蜂窝网络。
+在已授权的 ARM64 Android 设备上执行 `python scripts/check_android_runtime.py --ndk <NDK目录> --serial <设备序列号>`。[脚本](../scripts/check_android_runtime.py)默认只在临时目录运行回环测试并清理文件。较早的 PLK110 实测通过 45 项串行测试，另用新进程验证首次启用持久化前发生切网时会丢弃来源不明的快照。测试未安装 APK，也未切换手机的 Wi-Fi 或蜂窝网络。
+
+复测 0.5.2 时应先安装相应的 Rust 目标，确保 `PATH` 中有 `adb`。默认 ABI 为 `arm64-v8a`。脚本核对上传程序的 SHA-256，以 ADB shell 身份检查系统信任库。直连与代理 HTTPS 测速使用私有测试 CA 和本地服务，不计入公网速率。
+
+需要验收 Mesh 时，指定设备的非回环 IPv4 地址和宿主机可执行的官方 Tailscale `derper` 路径。x86_64 模拟器的命令如下。
+
+```sh
+python3 -B scripts/check_android_runtime.py --ndk "$ANDROID_NDK_HOME" --serial "$ANDROID_SERIAL" \
+  --abi x86_64 --derper "$DERPER" --ipv4 "$DEVICE_IPV4"
+```
+
+两个中继在宿主机回环接口运行，身份和证书分别生成。脚本用 `adb reverse --no-rebind` 将两个临时宿主端口映射到设备上的同号端口，用 `--list` 核对两条映射，退出时清理自己创建的映射。若端口已占用，本次测试失败并保留原映射。发现流程使用设备的 UDP 接口。此环境覆盖 Android 客户端、TLS、区域选择和升级至 UDP 直连，未模拟运营商 NAT 或 VPN 服务的套接字保护。
+
+部分 API 35 镜像不允许 ADB shell 创建硬链接。在隔离的 `userdebug` 模拟器上，可追加 `--emulator-snapshot-link`。脚本核对模拟器序列号、构建类型、QEMU 属性和 shell UID，只有为临时文件创建第二个名称时使用 `su 0 ln`。测试程序以 UID 2000 运行，检查 inode 和链接数，确认快照存储拒绝双链接文件、移除别名后接受同一文件，并拒绝符号链接。该选项不适用于手机。
 
 - 连续模拟 2,050 次 Fake-IP 出站不可达。SOCKS5 已提前确认连接，客户端不发 FIN。每次复位后连接表都应为空，同一四元组可立即重试。另一项测试强制复用单地址池，核对旧 UDP 关联不会向重新分配后的地址转发数据。
 - 让两个回环 DNS 依次回答同一域名，再撤销物理 DNS。引擎和已有监听器应停止使用旧应答，分域查询不得进入默认组。测试还覆盖本地别名的 AAAA、否定应答和上游 CNAME 回环。复测可执行 `cargo test --locked --all-features --lib -- --include-ignored network_change_ imported_dns_qx_alias_ --test-threads=1`。
@@ -105,7 +195,9 @@ Fake-IP 回归测试涵盖提供器引用校验、GeoSite 匹配与规则集热�
 python3 scripts/check_sing_box.py
 ```
 
-验收脚本按名称核对三个测试程序中的 32 项测试。2026-12-27 在 Ubuntu 24.04.5 x86_64 和 Windows x64 上使用 sing-box 1.14.11 执行，32 项均通过。CI 先校验发行包，再启动对端。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。其他用例覆盖 Snell v6 双向互通、TUIC v5 和两个版本的 Hysteria。[验收脚本](../scripts/check_sing_box.py)
+[验收脚本](../scripts/check_sing_box.py)按名称核对三个测试程序中的 33 项测试。12 月 27 日，原有 32 项在 Ubuntu 24.04.5 x86_64 和 Windows x64 上使用 sing-box 1.14.11 全部通过。[12 月 30 日 Windows 复测](../benches/relay/2026-12-29-direct/windows-052-interop-ack.txt)的 33 项全部通过，新增 Hysteria2 从无应答的 IPv4 回退到 IPv6 的测试。CI 先校验发行包，再启动对端。Snell v4、Trojan、VLESS 和 Shadowsocks 入站测试使用 18 组 sing-box 客户端配置，覆盖 VLESS 普通 UDP、PacketAddr、XUDP、Vision 搭配 XUDP，以及 Shadowsocks 2017 和 2022。每组均校验 TCP 双向数据、连续两次 UDP 提交、首个请求的两份应答，以及目标端看到的源地址与端口是否稳定。其他用例覆盖 Snell v6 双向互通、TUIC v5 和两个版本的 Hysteria。
+
+同一份 Windows 记录还包括链接默认 DLL 的 C11 和 C++17 客户端、65 项通过和 18 项忽略的隧道回归，以及 11 项策略测试。重建的 Wasm 模块与 [ArcadiaPlus 原生联调](../benches/relay/2026-12-29-direct/windows-052-bridge-ack.txt)使用的摘要一致。测试覆盖 512 个端点的订阅、可信输入上限及 FFI 编辑后保留提供方。
 
 [VLESS 测试](../src/engine/outbound/vless/interop.rs)使用独立的本地 TLS 1.3 服务作为 REALITY 握手目标，覆盖 TCP、Vision、gRPC、HTTP/2、WebSocket 和 HTTPUpgrade 搭配 XUDP。TCP 和 Vision 还会分别验证错误公钥及错误 short ID 被拒绝。Vision 在隧道内建立 TLS 连接，逐字节核验三轮 12,000 字节的往返传输。其余用例覆盖显式关闭 TLS 的 VLESS 以及 VMess、Trojan 共用的 HTTP/2 传输。
 
@@ -648,24 +740,41 @@ Windows 当前入口使用系统 WFP 与 Wintun。签名原生 BPF 驱动属于�
 
 ## ArcadiaPlus 联调
 
-以下 Windows 命令假设 ArcadiaPlus 和 Corduit 位于同一父目录，Flutter 工作区已初始化，策略模块已编译。在 ArcadiaPlus 根目录执行。第一次检查使用发行锁文件，第二次检查使用本地内核与独立锁文件。
+当前 ArcadiaPlus 的 `rust/Cargo.toml` 通过 `../../Corduit` 使用 0.5.2 源码。以下 Windows 命令在 ArcadiaPlus 根目录执行，要求相邻的两个仓库和已初始化的 Flutter 工作区。设置 `SING_BOX` 为已验证的官方可执行文件路径。公网测速合计传输 20 MiB 测速载荷。
 
 ```powershell
 python scripts/check_engine_dependencies.py
-$lock = '.build/sibling-corduit/Cargo.lock'
-if (!(Test-Path $lock)) {
-    New-Item -ItemType Directory -Force (Split-Path $lock) | Out-Null
-    Copy-Item rust/Cargo.lock $lock
-}
-cargo +stable --config .cargo/sibling-corduit.toml update --manifest-path rust/Cargo.toml -p corduit --precise 0.4.9
-python scripts/check_engine_dependencies.py --sibling-corduit
-cargo +stable --config .cargo/sibling-corduit.toml build --locked --manifest-path rust/Cargo.toml
+cargo build --locked --manifest-path rust/Cargo.toml
 $lib = (Resolve-Path rust/target/debug/rust_lib_arcadiaplus.dll).Path
-$wasm = (Resolve-Path ../Corduit/scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm).Path
-flutter test --no-pub -j 1 "--dart-define=RULESET_NATIVE_LIBRARY=$lib" "--dart-define=PROFILE_POLICY_WASM=$wasm" test/ordered_routes_test.dart test/profile_import_test.dart test/profile_download_test.dart
+flutter test --no-pub "--dart-define=ARCADIA_SPEED_LIBRARY=$lib" "--dart-define=ARCADIA_SING_BOX=$env:SING_BOX" test/core_speed_live_test.dart
 ```
 
-附加 `--dart-define=PROFILE_POLICY_MRS_DIR=PATH` 并指定快照根目录，可通过测试 HTTP 客户端向缓存服务提供真实文件，再由原生库校验完整配置。加上 `--dart-define=EXPECT_EXTENDED_TRANSPORTS=true` 时，本地内核必须接受两种 Vision 流控、XUDP、AnyTLS、GOST Relay、SSH、Mieru、OpenVPN 和 ShadowQUIC。每一项都对比脱敏节点与实际转换结果。核对发行版 0.4.8 时，构建命令去掉 `--config .cargo/sibling-corduit.toml`，Flutter 命令只保留原生库参数与测试文件。发行版应拒绝上述九项扩展。
+首页通过 Flutter Rust Bridge 调用两条测速路径。测试只启用 SOCKS 入站，兜底规则为 `REJECT`。先在 TLS 握手期间取消，再分别核对直连和指定代理的结果，HTTP 代理分别收到 0 和 1 次 CONNECT。两次均核对出口 IP、运营商、用户城市和测速节点城市，公开记录省略出口身份。[早期公网低速样本、复测和产物摘要](../benches/relay/2026-12-29-direct/windows-052-speed-hosts.txt)
+
+12 月 30 日使用 Rust 1.97.0 分别构建 [Windows 默认和全特性 DLL](../benches/relay/2026-12-29-direct/windows-052-bridge-native.txt)。两版各通过 65 项 Rust 测试、忽略 5 项，并各通过 56 项加载实际 DLL 和策略 Wasm 的 Flutter 原生联调。全特性 Clippy、[依赖校验、格式与 111 项脚本测试](../benches/relay/2026-12-29-direct/windows-052-arcadia-native.txt)均通过。
+
+[实际路径复测](../benches/relay/2026-12-29-direct/windows-052-arcadia-routes.txt)将协议测试的版本条件改为 0.5.1 及以上。每版 DLL 各通过 56 项联调和 1 项独立的打包 Wasm 校验。三个源站分别占用不同端口，在回复前读取实时连接。使用静态映射的域名先经过 Shadowsocks 2022，热重载后经过 Snell 6。数字回环地址只产生 `front/DIRECT`，单凭该地址的 HTTP 成功响应无法证明请求经过代理。独立 Flutter 全套测试通过 761 项、跳过 14 项，静态分析未发现问题。
+
+[Android Debug APK](../benches/relay/2026-12-29-direct/android-052-arcadia.txt) 的签名以及 ARMv7、ARM64、x86_64 三种 ABI 的导出校验通过，两种 64 位 ABI 的 19 个库均满足 16 KiB 对齐。API 35 x86_64 模拟器上的独立应用 UID 验证了 15 次 CONNECT 回显。关闭 Wi-Fi 后，首次重新解析前即可使用原有 Fake-IP。VPN 网络编号保持不变，停机后释放。20 个 IPv4 发现标记全部从 `wlan0` 或 `eth0` 发出，`tun+` 零命中。IPv6 mDNS 只检查排除路由，未验证物理设备收到报文。
+
+在全新模拟器上，使用同一 APK 从设置页[开启严格 DNS](../benches/relay/2026-12-29-direct/android-052-strict.txt)，唯一的 DoT 上游故意不可用。通过 TCP 和 UDP 向 `10.0.2.2` 与 `fd00::53` 各查询两轮，共收到 8 次静态记录和 8 次 `SERVFAIL`。探测期间，`tun+` 外的 IPv4 和 IPv6 发往 53 端口的报文均为零。宿主收到全部 4 个 IPv4 对照标记，TCP 和 UDP 853 均为零。关闭 Wi-Fi 前后，VPN 保留双栈默认路由，仅排除组播与受限广播。20 个 IPv4 发现标记全部走 VPN 外接口。脚本确认停机释放了 VPN，并清理了计数链和 ADB 反向映射。
+
+[公网复测](../benches/relay/2026-12-29-direct/windows-052-speed-native.txt)在两版 DLL 和 Corduit RPC 上各保留了两组结果。系统 DNS 下直连 TCP 超时，代理在 CONNECT 后的 TLS 阶段失败。给上面的 Flutter 命令增加 `--dart-define=ARCADIA_SPEED_ALIDNS_IPV4=true`，仅在临时配置使用 AliDNS 加密解析和 IPv4 出口。两版 DLL 均通过两路 HTTPS 测速，代理仅监听 IPv6 `::1`。默认版的直连和代理分别命中伦敦和香港，全特性版顺序相反。机房不同，速率差不能代表代理开销。此前的 [`ack` 桥接测试](../benches/relay/2026-12-29-direct/windows-052-bridge-ack.txt)和[公网记录](../benches/relay/2026-12-29-direct/windows-052-speed-ack.txt)单独保留。
+
+在[较早的 ARM64 构建](../benches/relay/2026-12-29-direct/windows-052-arcadia-ack-ohos.txt)之后，[加入鸿蒙系统证书的首版](../benches/relay/2026-12-29-direct/windows-052-arcadia-native-ohos.txt)暴露了 `pmull` 编译条件警告。[修订后的未签名 HAP](../benches/relay/2026-12-29-direct/windows-052-arcadia-arm-ohos.txt)使用 Rust 1.97.0 和 Flutter `3.41.10-ohos-1.0.0`，Rust 构建无警告，静态分析、151 项测试和两项产物校验通过。包大小为 159,751,241 字节，SHA-256 为 `8a1fd5c3c33985efcc9c8b44a8340f4d6fd4fcee4906e45c73493790a52c5cd7`。两个包内原生库均包含 `/etc/security/certificates`。`hdc` 未检测到设备，签名安装、系统证书实际读取、VPN 授权、套接字保护与网络切换仍需真机验证。
+
+[ArcadiaPlus 验收记录](../benches/relay/2026-12-29-direct/windows-052-arcadia.txt)包含 Flutter 全量测试 761 项通过、14 项跳过，Rust 默认特性 65 项通过、5 项忽略，56 项原生联调用例全部通过。公网直连在一次联合运行中约 45 秒后失败，同一 DLL 单独复测两条路径均成功。HarmonyOS 分支的 Flutter 3.41.10 与 Dart 3.11.5 通过静态分析和 151 项定向测试，生成了 ARM64 未签名 HAP。校验覆盖 339 项 Flutter 资源、VPN 扩展、两端测速命令、Rust 导出和 QuickJS Wasm 许可。`hdc` 未检测到设备。
+
+构建策略模块后可另行验证规则导入、路由持久化、IPv4 和固定到 `::1` 的 IPv6 代理。环境变量让需要真实动态库的 Windows 用例参与运行。
+
+```powershell
+$wasm = (Resolve-Path ../Corduit/scripts/profile-policy/target/wasm32-unknown-unknown/release/corduit_profile_policy.wasm).Path
+$env:FRB_DART_LOAD_EXTERNAL_LIBRARY_NATIVE_LIB_DIR = Split-Path $lib
+flutter test --no-pub -j 1 "--dart-define=RULESET_NATIVE_LIBRARY=$lib" "--dart-define=PROFILE_POLICY_WASM=$wasm" test/configured_proxy_engine_test.dart test/routing_mode_persistence_test.dart test/ordered_routes_test.dart test/profile_import_test.dart test/profile_download_test.dart
+flutter test --no-pub -j 1 "--dart-define=RULESET_NATIVE_LIBRARY=$lib" "--dart-define=PROFILE_POLICY_WASM=$wasm" --plain-name 'packaged WASM policy and native transport validation' test/profile_resources_test.dart
+```
+
+附加 `--dart-define=PROFILE_POLICY_MRS_DIR=PATH` 并指定快照根目录，可通过测试 HTTP 客户端向缓存服务提供真实文件，再由原生库校验完整配置。
 
 节点样本覆盖 SS、VMess WebSocket、VLESS gRPC、Trojan WebSocket、带认证的 IPv6 SOCKS5 和 Hysteria2。各链接单独导入后，再组合为明文和 Base64 列表。测试核对必需节点、组成员顺序、最终路由和原生校验结果。这八份样本只代表所列参数组合，无法据此推算线上订阅成功率。
 

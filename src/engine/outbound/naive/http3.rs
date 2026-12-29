@@ -35,38 +35,25 @@ impl Endpoint {
         end: Instant,
         cancel: Option<&CancellationToken>,
     ) -> Result<h3::Session> {
-        let addresses = crate::common::socket::resolve_host(&proxy.server, proxy.port, left(end)?)?;
-        let mut error = Error::network("No NaiveProxy HTTP/3 address");
-        for (index, addr) in addresses.iter().enumerate() {
-            if let Some(token) = cancel {
-                tcp::check_cancelled(token)?;
-            }
-            let mut config = ClientConfig::new(*addr, self.identity.clone());
-            config.initial_max_data = 1024 * 1024;
-            config.initial_max_stream_data = 512 * 1024;
-            config.idle_timeout = Duration::from_secs(120);
-            #[cfg(test)]
-            {
-                config.fixture_root = self.fixture_root;
-            }
-            let share = left(end)? / (addresses.len() - index) as u32;
-            let result = h3::Session::connect(
-                config,
-                false,
-                end.min(Instant::now() + share),
-                cancel,
-                &proxy.pins,
-            );
-            if let Some(token) = cancel {
-                tcp::check_cancelled(token)?;
-            }
-            match result {
-                Ok(session) => return Ok(session),
-                Err(e @ (Error::Tls { .. } | Error::Protocol { .. })) => return Err(e),
-                Err(e) => error = e,
-            }
+        let result =
+            super::super::quic_session::dial(&proxy.server, proxy.port, end, |addr, deadline| {
+                if let Some(token) = cancel {
+                    tcp::check_cancelled(token)?;
+                }
+                let mut config = ClientConfig::new(addr, self.identity.clone());
+                config.initial_max_data = 1024 * 1024;
+                config.initial_max_stream_data = 512 * 1024;
+                config.idle_timeout = Duration::from_secs(120);
+                #[cfg(test)]
+                {
+                    config.fixture_root = self.fixture_root;
+                }
+                h3::Session::connect(config, false, deadline, cancel, &proxy.pins)
+            });
+        if let Some(token) = cancel {
+            tcp::check_cancelled(token)?;
         }
-        Err(error)
+        result
     }
 
     pub(super) fn open(

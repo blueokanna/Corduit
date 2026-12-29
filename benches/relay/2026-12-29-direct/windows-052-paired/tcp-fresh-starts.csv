@@ -1,0 +1,16 @@
+2026-12-29T19:59:57.1195378+08:00,1,reference,3,cargo qemu-system-x86_64 rustc
+2026-12-29T20:00:40.8903954+08:00,1,candidate,3,cargo qemu-system-x86_64 rustc
+2026-12-29T20:01:21.6118980+08:00,2,candidate,3,cargo qemu-system-x86_64 rustc
+2026-12-29T20:02:01.0126862+08:00,2,reference,4,cargo cl qemu-system-x86_64 rustc
+2026-12-29T20:02:43.9882911+08:00,3,reference,4,cargo cl qemu-system-x86_64 rustc
+2026-12-29T20:03:23.7035684+08:00,3,candidate,4,cargo cl qemu-system-x86_64 rustc
+2026-12-29T20:03:58.5622461+08:00,4,candidate,1,qemu-system-x86_64
+2026-12-29T20:04:11.1307097+08:00,4,reference,1,qemu-system-x86_64
+2026-12-29T20:04:20.4220724+08:00,5,reference,1,qemu-system-x86_64
+2026-12-29T20:04:30.0015818+08:00,5,candidate,1,qemu-system-x86_64
+2026-12-29T20:04:40.2681080+08:00,6,candidate,1,qemu-system-x86_64
+2026-12-29T20:04:50.7821376+08:00,6,reference,1,qemu-system-x86_64
+2026-12-29T20:05:07.4469947+08:00,7,reference,1,qemu-system-x86_64
+2026-12-29T20:05:19.5289321+08:00,7,candidate,1,qemu-system-x86_64
+2026-12-29T20:05:35.5003957+08:00,8,candidate,1,qemu-system-x86_64
+2026-12-29T20:06:20.5195870+08:00,8,reference,7,cargo cargo cargo link qemu-system-x86_64 rustc rustc

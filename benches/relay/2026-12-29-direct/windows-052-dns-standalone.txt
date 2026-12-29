@@ -1,0 +1,47 @@
+Windows 11 x64. Same all-features debug executable as windows-052-checks-hosts.txt.
+Direct execution with --nocapture --test-threads=1 --color=never. Build and VM processes sampled at both boundaries.
+First pass. The console grouped stderr before stdout. Each stream is in execution order.
+18411930681f6d6e71397c27eac31f0968bda9e77eca86d62b5ddbae37b4df0b  first-console-output
+local_a_idle_p99_us=91 local_aaaa_idle_p99_us=67 local_a_saturated_p99_us=61 local_aaaa_saturated_p99_us=44
+upstream_budget_ms=1500 answers_drained_ms=1508 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+local_a_idle_p99_us=83 local_aaaa_idle_p99_us=74 local_a_saturated_p99_us=61 local_aaaa_saturated_p99_us=53
+upstream_budget_ms=1500 answers_drained_ms=1515 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+local_a_idle_p99_us=84 local_aaaa_idle_p99_us=70 local_a_saturated_p99_us=41 local_aaaa_saturated_p99_us=38
+upstream_budget_ms=1500 answers_drained_ms=1510 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+sha256=4ABEFC7354C2E97F6BE96FBBC3182AE1F37B10AEABB5A0269EFEA42ECA9A6B8F
+observed_names=cargo,rustc,clang,clang++,link,ld.lld,cl,qemu-system-x86_64,dart,flutter_tester,java,hvigor,ninja,cmake,node,relay,candidate-052-hosts
+trial=1
+start=2026-12-29T23:17:10.9085473+08:00 processes=java
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+end=2026-12-29T23:17:12.5589216+08:00 processes=java
+trial=2
+start=2026-12-29T23:17:12.5766962+08:00 processes=java
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+end=2026-12-29T23:17:14.1996313+08:00 processes=java
+trial=3
+start=2026-12-29T23:17:14.2040797+08:00 processes=java
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+end=2026-12-29T23:17:15.8218127+08:00 processes=java
+
+Second pass. CPU ticks for observed processes are cumulative, in units of 100 ns.
+d6528e38c4c57979e1fbc826d94608b6a30ff6dba8f200e890007ef58cbc3a02  dns-052-standalone.log
+sha256=4ABEFC7354C2E97F6BE96FBBC3182AE1F37B10AEABB5A0269EFEA42ECA9A6B8F
+observed_names=cargo,rustc,clang,clang++,link,ld.lld,cl,qemu-system-x86_64,dart,flutter_tester,java,hvigor,ninja,cmake,node,relay,candidate-052-hosts
+trial=1
+start=2026-12-29T23:17:28.4519331+08:00 cpu_ticks=java=162343750
+local_a_idle_p99_us=169 local_aaaa_idle_p99_us=71 local_a_saturated_p99_us=77 local_aaaa_saturated_p99_us=55
+upstream_budget_ms=1500 answers_drained_ms=1502 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+end=2026-12-29T23:17:30.0825225+08:00 cpu_ticks=java=162343750
+trial=2
+start=2026-12-29T23:17:30.0890369+08:00 cpu_ticks=java=162343750
+local_a_idle_p99_us=458 local_aaaa_idle_p99_us=84 local_a_saturated_p99_us=65 local_aaaa_saturated_p99_us=49
+upstream_budget_ms=1500 answers_drained_ms=1509 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+end=2026-12-29T23:17:31.7112222+08:00 cpu_ticks=java=162343750
+trial=3
+start=2026-12-29T23:17:31.7330975+08:00 cpu_ticks=java=162343750
+local_a_idle_p99_us=43 local_aaaa_idle_p99_us=64 local_a_saturated_p99_us=56 local_aaaa_saturated_p99_us=49
+upstream_budget_ms=1500 answers_drained_ms=1503 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+end=2026-12-29T23:17:33.3458621+08:00 cpu_ticks=java=162343750

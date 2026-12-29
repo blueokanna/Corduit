@@ -351,7 +351,7 @@ impl Flow {
         }
         let mut exhausted = true;
         for _ in 0..16 {
-            let Some(packet) = conn.next_response_packet(now) else {
+            let Some(packet) = conn.next_response_packet(now, &proxy.stats) else {
                 exhausted = false;
                 break;
             };

@@ -1,0 +1,18 @@
+Corduit server and shared client driver SHA-256: D3A21563E14D0F575227BE53507D7D59032F4C6D34099BC5D90AC98764846A44
+Concord v0.1.1+3 SHA-256: F1F4BDC92FA0B06CF4CD639998FE8493A400C2288C431529C981D642D58D674B
+protocol=route round=1 name=corduit policy=native warmup=32 echoes=256 rejected=1 connect_p50_us=542.5 connect_p95_us=698.2 connect_p99_us=776.2 cpu_ms=94 loaded_rss=12517376
+protocol=route round=1 name=corduit policy=script warmup=32 echoes=256 rejected=1 connect_p50_us=586.5 connect_p95_us=946.9 connect_p99_us=993.9 cpu_ms=125 loaded_rss=11669504
+protocol=route round=1 name=concord policy=script warmup=32 echoes=256 rejected=1 connect_p50_us=1137.8 connect_p95_us=1341.0 connect_p99_us=1501.1 cpu_ms=266 loaded_rss=34566144
+protocol=route round=1 name=concord policy=native warmup=32 echoes=256 rejected=1 connect_p50_us=508.1 connect_p95_us=680.2 connect_p99_us=770.3 cpu_ms=94 loaded_rss=19238912
+protocol=route round=2 name=corduit policy=script warmup=32 echoes=256 rejected=1 connect_p50_us=506.1 connect_p95_us=628.1 connect_p99_us=763.4 cpu_ms=78 loaded_rss=11640832
+protocol=route round=2 name=concord policy=native warmup=32 echoes=256 rejected=1 connect_p50_us=487.7 connect_p95_us=667.1 connect_p99_us=750.7 cpu_ms=109 loaded_rss=19230720
+protocol=route round=2 name=corduit policy=native warmup=32 echoes=256 rejected=1 connect_p50_us=534.5 connect_p95_us=599.8 connect_p99_us=692.7 cpu_ms=110 loaded_rss=11636736
+protocol=route round=2 name=concord policy=script warmup=32 echoes=256 rejected=1 connect_p50_us=1102.5 connect_p95_us=1246.9 connect_p99_us=1412.8 cpu_ms=281 loaded_rss=20185088
+protocol=route round=3 name=concord policy=native warmup=32 echoes=256 rejected=1 connect_p50_us=481.4 connect_p95_us=660.8 connect_p99_us=845.2 cpu_ms=94 loaded_rss=19161088
+protocol=route round=3 name=concord policy=script warmup=32 echoes=256 rejected=1 connect_p50_us=1116.1 connect_p95_us=1256.8 connect_p99_us=1452.1 cpu_ms=297 loaded_rss=20074496
+protocol=route round=3 name=corduit policy=script warmup=32 echoes=256 rejected=1 connect_p50_us=491.8 connect_p95_us=604.5 connect_p99_us=709.6 cpu_ms=94 loaded_rss=11685888
+protocol=route round=3 name=corduit policy=native warmup=32 echoes=256 rejected=1 connect_p50_us=479.5 connect_p95_us=622.2 connect_p99_us=760.0 cpu_ms=63 loaded_rss=11673600
+protocol=route round=4 name=concord policy=script warmup=32 echoes=256 rejected=1 connect_p50_us=1114.6 connect_p95_us=1247.6 connect_p99_us=1366.7 cpu_ms=313 loaded_rss=20303872
+protocol=route round=4 name=corduit policy=native warmup=32 echoes=256 rejected=1 connect_p50_us=496.8 connect_p95_us=733.4 connect_p99_us=821.9 cpu_ms=94 loaded_rss=11665408
+protocol=route round=4 name=concord policy=native warmup=32 echoes=256 rejected=1 connect_p50_us=472.2 connect_p95_us=598.7 connect_p99_us=725.6 cpu_ms=93 loaded_rss=19267584
+protocol=route round=4 name=corduit policy=script warmup=32 echoes=256 rejected=1 connect_p50_us=537.6 connect_p95_us=896.7 connect_p99_us=1069.5 cpu_ms=125 loaded_rss=11681792

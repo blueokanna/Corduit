@@ -1025,6 +1025,10 @@ impl EngineResolver {
         self.plan.aliases.contains(name)
     }
 
+    pub(crate) fn query_budget(&self) -> Duration {
+        Duration::from_millis(self.plan.query_budget_ms)
+    }
+
     pub(crate) fn requires_empty_answer(&self, name: &Name) -> io::Result<bool> {
         if self.dispatch.empty_answers.is_empty() {
             return Ok(false);
@@ -1084,10 +1088,24 @@ impl EngineResolver {
     }
 
     pub(crate) fn address_answer(&self, host: &str, want_v6: bool) -> io::Result<AddressAnswer> {
-        on_current_network(|| self.address_answer_inner(host, want_v6))
+        self.address_answer_before(host, want_v6, None)
     }
 
-    fn address_answer_inner(&self, host: &str, want_v6: bool) -> io::Result<AddressAnswer> {
+    pub(crate) fn address_answer_before(
+        &self,
+        host: &str,
+        want_v6: bool,
+        deadline: Option<Instant>,
+    ) -> io::Result<AddressAnswer> {
+        on_current_network(|| self.address_answer_inner(host, want_v6, deadline))
+    }
+
+    fn address_answer_inner(
+        &self,
+        host: &str,
+        want_v6: bool,
+        deadline: Option<Instant>,
+    ) -> io::Result<AddressAnswer> {
         if want_v6 && !self.plan.ipv6 {
             return Err(NegativeDnsAnswer::NoData.into_error());
         }
@@ -1135,18 +1153,27 @@ impl EngineResolver {
         let mut answer = self
             .routed_query(name)?
             .with_alias_owner(owner)
-            .family(rr_type)?;
+            .family_before(rr_type, deadline)?;
         answer.ttl = answer.ttl.min(self.plan.cache.max_ttl_cap);
         Ok(answer)
     }
 
     /// Preserve DNSSEC and EDNS for native TUN queries that need no address synthesis.
+    #[cfg(test)]
     pub(crate) fn answer_record(&self, request: &recurse_x::Message) -> recurse_x::Message {
+        self.answer_record_before(request, None)
+    }
+
+    pub(crate) fn answer_record_before(
+        &self,
+        request: &recurse_x::Message,
+        deadline: Option<Instant>,
+    ) -> recurse_x::Message {
         let network = courierust::courierust_net::outbound::generation();
         let reply = self.plan.aliases.answer(
             request,
             |source| matches!(self.select(source), Ok(Selection::Default)),
-            |query| self.answer_canonical_record(query),
+            |query| self.answer_canonical_record(query, deadline),
         );
         if network != courierust::courierust_net::outbound::generation() {
             return request.error_response(Rcode::SERVFAIL);
@@ -1154,7 +1181,11 @@ impl EngineResolver {
         reply
     }
 
-    fn answer_canonical_record(&self, request: &recurse_x::Message) -> recurse_x::Message {
+    fn answer_canonical_record(
+        &self,
+        request: &recurse_x::Message,
+        deadline: Option<Instant>,
+    ) -> recurse_x::Message {
         let Some(question) = request.question() else {
             return request.error_response(Rcode::FORMERR);
         };
@@ -1171,7 +1202,7 @@ impl EngineResolver {
             }
             Err(_) => return request.error_response(Rcode::SERVFAIL),
         };
-        let mut reply = route.answer(request);
+        let mut reply = route.answer(request, deadline);
         // RecurseX caps cached records, but a freshly forwarded RRset can carry the original TTL.
         let ttl = if reply.answers.is_empty() {
             self.plan.cache.negative_ttl_cap

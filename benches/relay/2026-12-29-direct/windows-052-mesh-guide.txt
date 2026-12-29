@@ -1,0 +1,14 @@
+Windows 11 x64. Two processes, independent keys, fixed publisher UDP listener and ephemeral client.
+Repeated each bilingual guide three times over IPv4 and IPv6 loopback. Summaries agreed byte for byte.
+TCP service uses random bytes in each direction. Endpoints and the published local TCP port are replaced for the test.
+2594524ad8c0b348e24f850da375d352a398fb29d3e81c24ffcfcf430bede718  scripts/check_mesh_guide.py
+c94cba1f63c5f0dbe1cb814a6959fcd235de3354d958277370264e40537e4b25  Paths-and-Mesh.md (publisher and client YAML)
+d8e205ad02d40b1ec4d4eabc1c80e6e193975f04d5e174ac200e527a1bbad88c  Paths-and-Mesh.zh-CN.md (publisher and client YAML)
+28a7f742e4c160617efb6a50bb2d4b08985b75d9f3326652520dde30638ad323  native-guide-1.log
+28a7f742e4c160617efb6a50bb2d4b08985b75d9f3326652520dde30638ad323  native-guide-2.log
+28a7f742e4c160617efb6a50bb2d4b08985b75d9f3326652520dde30638ad323  native-guide-3.log
+a874308d36bc0e3037db39c373e9599762b721beca486de25adce5eecd745477 corduit-052-native.dll
+{"guide": "Paths-and-Mesh.md", "udp_family": 4, "tcp_targets": ["office.mesh", "100.64.7.1", "fd01:7::1"], "bytes_each_way": 32771, "server_fin": true}
+{"guide": "Paths-and-Mesh.md", "udp_family": 6, "tcp_targets": ["office.mesh", "100.64.7.1", "fd01:7::1"], "bytes_each_way": 32771, "server_fin": true}
+{"guide": "Paths-and-Mesh.zh-CN.md", "udp_family": 4, "tcp_targets": ["office.mesh", "100.64.7.1", "fd01:7::1"], "bytes_each_way": 32771, "server_fin": true}
+{"guide": "Paths-and-Mesh.zh-CN.md", "udp_family": 6, "tcp_targets": ["office.mesh", "100.64.7.1", "fd01:7::1"], "bytes_each_way": 32771, "server_fin": true}

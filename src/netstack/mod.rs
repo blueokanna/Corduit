@@ -1,52 +1,23 @@
-//! Corduit Network Stack
+//! SolidTCP packet handling and TUN integration.
 //!
-//! A userspace TCP/IP stack for TUN-based transparent proxying.
+//! With `solidtcp-core` and no default features, [`solidtcp`] provides packet
+//! parsing and construction, NAT state, TCP reassembly and send queues. The
+//! host supplies the packet transport and a monotonic clock.
 //!
-//! This module provides:
-//! - TUN device management (cross-platform, using wintun on Windows)
-//! - the userspace TCP/IP stack ([`solidtcp`]): TCP connections and UDP
-//!   sessions with NAT, fake-IP DNS interception, and per-connection
-//!   proxying through the local SOCKS5 inbound
-//! - the platform bridges ([`vpn`], `android_vpn`, `windows_vpn`) that move
-//!   packets between a TUN descriptor and that stack
-//! - routing helpers ([`route`], `windows_route`) for capturing traffic
+//! The `std` feature adds TUN devices, platform routes, DNS interception,
+//! TCP connections and UDP sessions through the local SOCKS5 inbound.
 //!
-//! Packet parsing and construction use `smoltcp`'s wire types throughout;
-//! there is no second, parallel stack implementation.
+//! # TUN requirements with `std`
 //!
-//! # Platform Requirements
-//!
-//! ## Windows
-//! Requires `wintun.dll` in the executable directory.
-//! The library will attempt to download it automatically if not present.
-//! Manual download: <https://www.wintun.net/>
-//!
-//! ## Linux
-//! Requires `/dev/net/tun` and the CAP_NET_ADMIN capability or root privileges.
-//!
-//! ## macOS
-//! Requires root privileges.
-//!
-//! ## Android
-//! Requires VpnService permission.
-//!
-//! # Example
-//!
-//! ```rust,no_run
-//! use corduit::netstack::{DEFAULT_TUN_MTU, TunPacketProcessor};
-//!
-//! fn run(packet: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-//!     // `tun_tx` receives the bytes to write back into the TUN device.
-//!     let (tun_tx, tun_rx) = std::sync::mpsc::channel::<bytes::BytesMut>();
-//!     let processor = TunPacketProcessor::new(17890, DEFAULT_TUN_MTU, tun_tx);
-//!
-//!     // Read a packet from the TUN descriptor and hand it to the stack;
-//!     // its connections leave through the local SOCKS5 inbound on 17890.
-//!     processor.process_packet(packet)?;
-//!     let _ = tun_rx;
-//!     Ok(())
-//! }
-//! ```
+//! - Windows requires administrator rights and [Wintun](https://www.wintun.net/).
+//!   Install `wintun.dll` next to the executable or in its `wintun` subdirectory.
+//! - Linux requires `/dev/net/tun` and `CAP_NET_ADMIN` or root privileges.
+//! - Native macOS `utun` setup requires root privileges.
+//! - Android requires `VpnService` authorization.
+#![cfg_attr(
+    feature = "std",
+    doc = "\nSee [`vpn::TunPacketProcessor`] for a bounded packet queue example and [`route`] for platform routes."
+)]
 
 #[cfg(all(feature = "std", target_os = "android"))]
 pub mod android_vpn;

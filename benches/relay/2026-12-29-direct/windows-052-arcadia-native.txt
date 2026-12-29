@@ -1,0 +1,15 @@
+ArcadiaPlus, pinned toolchain, local dependencies. Python tests include HAP rejection cases.
+3a4ec714edcb97cbe3a2895908d8855d042e6f694ff9865d031cdc856a634ebd  arcadia-native-check-deps.log
+fastun 0.2.0: one checksummed crates.io package
+recurse-x 0.2.7: one checksummed crates.io package
+courierust 1.1.4: one checksummed crates.io package
+nextjson 0.1.6: one checksummed crates.io package
+nextjson-derive 0.1.6: one checksummed crates.io package
+tokio 1.55.1: one checksummed crates.io package
+Corduit tunnel backend, shared NextJson, RecurseX, Courierust, Android JNI and Tokio verified
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  arcadia-native-format.log
+exit=0
+578655576f02cbda458c568ebbac80af44235f23d5a803d037c537a9fef32ffe  arcadia-native-python.log
+Ran 111 tests in 11.755s
+OK

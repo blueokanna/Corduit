@@ -1,0 +1,11 @@
+Linux earlier h2c reload trial. The test changed the rules after status 101 and before stream 1 had completed.
+6583e49176d3c938635094e4b3ca851c43fe14c090ccebad30368c54f8cf7813  routing-guest.log
+03d199eb6067dd5cc5e1e0338e645c450c6de75a290a9b3cacc44cb316d6b763  guest-052-routing.tar.gz
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2404 filtered out; finished in 7.98s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2404 filtered out; finished in 7.99s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2404 filtered out; finished in 7.99s
+---- engine::inbound::http::h2::tests::proxy_owner_h2_rechecks_rules_between_authenticated_streams stdout ----
+  left: 1
+ right: 3
+test result: FAILED. 52 passed; 1 failed; 21 ignored; 0 measured; 2332 filtered out; finished in 4.11s
+The fixed test consumes and checks the first HEAD response before reload. See linux-052-headscale-routing.txt.

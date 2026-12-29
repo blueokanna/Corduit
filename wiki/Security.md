@@ -22,11 +22,13 @@ Corduit 同时做**依赖图审计**与**源码加固**。
 
 ## 订阅与驱动下载
 
-Courierust 1.1.3 处理 HTTP 下载、常规 TLS 和 gRPC 的 protobuf、元数据及状态码。需要指定 DNS 时，内核先通过当前出口拨号，再把套接字交给 Courierust 的 HTTP/1.1 连接，保留域名、Host 和 TLS 证书校验。重定向链共用截止时间，最多跟随 8 次跳转，拒绝 URL 凭据和 HTTPS 到 HTTP 的降级。常规 TLS 连接器按当前 Unix 秒刷新验证时间，系统时钟回拨也会刷新。Xray 增量分帧、REALITY 和特定 ClientHello 扩展仍由协议实现处理。
+Courierust 1.1.4 处理 HTTP 下载、常规 TLS 和 gRPC 的 protobuf、元数据及状态码。需要指定 DNS 时，内核先通过当前出口拨号，再把套接字交给 Courierust 的 HTTP/1.1 连接，保留域名、Host 和 TLS 证书校验。重定向链共用截止时间，最多跟随 8 次跳转，拒绝 URL 凭据和 HTTPS 到 HTTP 的降级。常规 TLS 连接器按当前 Unix 秒刷新证书验证时间，系统时钟回拨也会刷新。TLS 入站由 Courierust 处理重试握手与 ClientHello 分片，Vision 在切换到直接转发前按记录限制读取范围。Xray 增量分帧、REALITY 和特定 ClientHello 扩展仍由协议实现处理。
 
 Windows 自动下载仅接受固定的 Wintun 0.14.1 官方归档，上限为 8 MiB。内核在内存中核对整个 ZIP 的 SHA-256，再使用 Courierust 解压目标架构对应的固定 DEFLATE 字节段，复核 DLL 长度和 SHA-256，最后以不覆盖已有文件的方式发布。升级时须同时更新 URL、归档摘要和四种架构的字节范围、长度与摘要。可将 `CORDUIT_WINTUN_ARCHIVE` 指向官方 ZIP 后执行 `cargo test --locked --all-features --lib verified_wintun_members -- --ignored` 验证归档。
 
 ## 监听器和组网服务
+
+[系统根证书](../src/common/roots.rs)按进程加载一次，系统更新信任列表后应重启相关进程。Windows 枚举 `ROOT`，Unix 读取系统 PEM 包。Android 优先读取 Conscrypt APEX，仅在目录不存在时才使用旧系统目录。HarmonyOS 采用 [OpenHarmony 网络栈的系统目录](https://github.com/openharmony/communication_netstack/blob/master/frameworks/native/tls_socket/include/tls_utils.h) `/etc/security/certificates`。移动端不扫描用户安装的 CA 目录。系统信任库不可读时，依赖该库的证书验证会失败。
 
 将本地配置、可移植配置和远程节点订阅分开管理。外部节点不得指定本地 Tailscale 状态文件、证书路径、OpenVPN 控制密钥路径或 `mesh-inbound` 映射。OpenVPN 的 `tls-auth` 和 `tls-crypt` v1 保护外层控制报文。两者都不能替代服务端证书校验与客户端认证。内嵌密钥的订阅也需要按凭据保管。
 

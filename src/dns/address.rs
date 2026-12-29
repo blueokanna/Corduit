@@ -7,6 +7,7 @@ use recurse_x::{Name, Resolver, RrType};
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 #[derive(Clone)]
 pub(super) struct RoutedQuery {
@@ -126,24 +127,42 @@ impl RoutedQuery {
         self
     }
 
-    pub(super) fn answer(&self, request: &recurse_x::Message) -> recurse_x::Message {
-        if generation() != self.network {
+    pub(super) fn answer(
+        &self,
+        request: &recurse_x::Message,
+        deadline: Option<Instant>,
+    ) -> recurse_x::Message {
+        if self
+            .check_network()
+            .and_then(|()| check_deadline(deadline))
+            .is_err()
+        {
             return request.error_response(recurse_x::Rcode::SERVFAIL);
         }
         match &self.filter {
             AddressFilter::Proxied(dns, cache, range) => {
-                dns.answer(request, &self.resolver, cache, range.clone())
+                dns.answer(request, &self.resolver, cache, range.clone(), deadline)
             }
             _ => self.resolver.handle_query(request, None),
         }
     }
 
     pub(super) fn family(&self, rr_type: RrType) -> io::Result<AddressAnswer> {
+        self.family_before(rr_type, None)
+    }
+
+    pub(super) fn family_before(
+        &self,
+        rr_type: RrType,
+        deadline: Option<Instant>,
+    ) -> io::Result<AddressAnswer> {
         // An A lookup may still be waiting for a worker when the AAAA leg
         // finishes. Never start that work on a retired route.
         self.check_network()?;
-        let result = self.lookup(rr_type);
+        check_deadline(deadline)?;
+        let result = self.lookup(rr_type, deadline);
         self.check_network()?;
+        check_deadline(deadline)?;
         result
     }
 
@@ -157,11 +176,12 @@ impl RoutedQuery {
         Ok(())
     }
 
-    fn lookup(&self, rr_type: RrType) -> io::Result<AddressAnswer> {
+    fn lookup(&self, rr_type: RrType, deadline: Option<Instant>) -> io::Result<AddressAnswer> {
         let aliases = self.alias_owner.as_ref().map(|plan| &plan.aliases);
         if let AddressFilter::Proxied(dns, cache, range) = &self.filter {
             let request = recurse_x::Message::query(0, self.name.clone(), rr_type, true);
-            let reply = dns.resolve(&request, &self.resolver, cache, range.clone())?;
+            let reply =
+                dns.resolve_before(&request, &self.resolver, cache, range.clone(), deadline)?;
             let mut result = super::address_result(&self.name, &reply.data, aliases)?;
             result.ttl = result.ttl.min(reply.ttl);
             return Ok(result);
@@ -186,6 +206,7 @@ impl RoutedQuery {
                 }
                 let fallback = retry.as_ref().ok_or_else(|| unavailable(&self.name))?;
                 self.check_network()?;
+                check_deadline(deadline)?;
                 (
                     &plan.suspect,
                     query(fallback, &self.name, rr_type, aliases)?,
@@ -229,6 +250,13 @@ impl RoutedQuery {
             (Err(error), Err(_)) => Err(error),
         }
     }
+}
+
+fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
 }
 
 fn unavailable(name: &Name) -> io::Error {

@@ -5,10 +5,119 @@ use crate::engine::error::{Error, Result};
 use courierust::courierust_net::outbound::generation;
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_SESSIONS: usize = 1024;
+
+/// UDP connect only chooses a local route. For a native SS/SSR endpoint,
+/// prefer a recent TCP winner if this lookup still authorizes the address.
+/// Keep no extra allocation for IP literals, UDP-only or unused outbounds.
+#[derive(Default)]
+pub(super) struct ServerPreference(parking_lot::Mutex<Option<Box<RecentPeer>>>);
+
+struct RecentPeer {
+    address: SocketAddr,
+    network: u64,
+    at: Instant,
+}
+
+impl ServerPreference {
+    pub(super) fn connected(&self, address: SocketAddr, network: u64) {
+        if generation() != network {
+            return;
+        }
+        let peer = RecentPeer {
+            address,
+            network,
+            at: Instant::now(),
+        };
+        let mut recent = self.0.lock();
+        if let Some(slot) = recent.as_deref_mut() {
+            *slot = peer;
+        } else {
+            *recent = Some(Box::new(peer));
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        self.0.lock().take();
+    }
+
+    fn order(&self, addresses: &mut [SocketAddr], network: u64, now: Instant) {
+        if addresses.len() > 1
+            && let Some(peer) = self.0.lock().as_deref()
+            && peer.network == network
+            && now.saturating_duration_since(peer.at) < Duration::from_secs(60)
+            && let Some(pos) = addresses.iter().position(|addr| addr == &peer.address)
+        {
+            addresses[..=pos].rotate_right(1);
+        }
+    }
+
+    pub(super) fn open(
+        &self,
+        server: &str,
+        port: u16,
+        end: Instant,
+        poll: Duration,
+    ) -> Result<UdpSocket> {
+        use crate::common::socket;
+        use std::io::{Error as IoError, ErrorKind};
+        let left = || {
+            end.checked_duration_since(Instant::now())
+                .filter(|t| !t.is_zero())
+                .ok_or_else(|| IoError::from(ErrorKind::TimedOut))
+        };
+        let network = socket::transport::begin_dial();
+        let mut addresses = socket::resolve_host(server, port, left()?)?;
+        self.order(&mut addresses, network, Instant::now());
+        let mut last = IoError::from(ErrorKind::NotFound);
+        for peer in addresses {
+            // Setup errors are safe to retry. The caller sends exactly once.
+            let connect = || -> std::io::Result<_> {
+                let socket = socket::udp_bind_for(([0; 4], 0).into(), poll, Some(peer.ip()))?;
+                socket.set_write_timeout(Some(left()?))?;
+                socket.connect(peer)?;
+                Ok(socket)
+            };
+            match connect() {
+                Ok(_) if generation() != network => {
+                    return Err(Error::network("Network changed during UDP setup"));
+                }
+                Ok(socket) => return Ok(socket),
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(e.into()),
+                Err(e) => last = e,
+            }
+        }
+        Err(Error::network_io("Cannot open proxy UDP socket", last))
+    }
+}
+
+#[test]
+fn udp_server_preference_is_scoped_to_dns_network_and_time() {
+    let preference = ServerPreference::default();
+    let v4 = "127.0.0.1:8080".parse().unwrap();
+    let v6 = "[::1]:8080".parse().unwrap();
+    let other = "[::1]:8081".parse().unwrap();
+    let network = crate::common::socket::transport::begin_dial();
+    preference.connected(v6, network);
+    let order = |mut candidates: [SocketAddr; 2], net, age| {
+        preference.order(
+            &mut candidates,
+            net,
+            Instant::now() + Duration::from_secs(age),
+        );
+        candidates
+    };
+    assert_eq!(order([v4, v6], network, 0), [v6, v4]);
+    assert_eq!(order([v4, other], network, 0), [v4, other]);
+    assert_eq!(order([v4, v6], network.wrapping_add(1), 0), [v4, v6]);
+    assert_eq!(order([v4, v6], network, 60), [v4, v6]);
+    preference.clear();
+    assert_eq!(order([v4, v6], network, 0), [v4, v6]);
+}
 
 /// Compare an encapsulated source to a single-destination association. Only
 /// the relay sees the result of remote DNS. Do not repeat its lookup here.
@@ -40,6 +149,7 @@ type Association = (usize, u64);
 
 pub(super) struct SessionSink {
     owner: std::sync::Weak<UdpReplySink>,
+    pub(super) cancel: Option<crate::common::CancellationToken>,
     network: u64,
     lifetime: Option<Weak<()>>,
     idle_timeout: Duration,
@@ -50,6 +160,7 @@ impl SessionSink {
     pub fn new(owner: &Arc<UdpReplySink>) -> Self {
         Self {
             owner: Arc::downgrade(owner),
+            cancel: owner.cancel.clone(),
             // ShadowQUIC creates the recipient before dialing its first session.
             network: crate::common::socket::transport::begin_dial(),
             lifetime: None,
@@ -59,6 +170,10 @@ impl SessionSink {
 
     fn current(&self) -> bool {
         self.network == generation()
+            && !self
+                .cancel
+                .as_ref()
+                .is_some_and(crate::common::CancellationToken::is_cancelled)
             && self
                 .lifetime
                 .as_ref()
@@ -200,6 +315,17 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         open: impl FnOnce(SessionSink) -> Result<(T, R)>,
         schedule: impl FnOnce(Arc<T>, R, Register<T>) -> Result<()>,
     ) -> Result<Arc<T>> {
+        let ensure_active = || -> Result<()> {
+            if sink
+                .cancel
+                .as_ref()
+                .is_some_and(crate::common::CancellationToken::is_cancelled)
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+            }
+            Ok(())
+        };
+        ensure_active()?;
         let generation = crate::common::socket::transport::begin_dial();
         let id = (Arc::as_ptr(sink) as usize, generation);
         let lifetime = {
@@ -215,10 +341,12 @@ impl<T: Send + Sync + 'static> UdpSessions<T> {
         let (session, read) = open(SessionSink {
             idle_timeout: sink.tracker.udp_idle_timeout(),
             owner: Arc::downgrade(sink),
+            cancel: sink.cancel.clone(),
             network: generation,
             lifetime: Some(lifetime.clone()),
         })?;
         let mut table = self.0.write();
+        ensure_active()?;
         if lifetime.strong_count() == 0 {
             return Err(Error::network("UDP outbound disconnected during setup"));
         }

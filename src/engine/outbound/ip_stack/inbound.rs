@@ -25,7 +25,7 @@ impl IpLink {
 }
 
 struct Tcp {
-    handle: SocketHandle,
+    tcp: TcpFlow,
     target: SocketAddr,
     stream: Option<TcpStream>,
     connected: bool,
@@ -76,8 +76,19 @@ fn transfer(result: io::Result<usize>) -> (usize, io::Result<Option<usize>>) {
 }
 
 impl Tcp {
-    fn advance(&mut self, socket: &mut tcp::Socket<'_>, now: Instant) -> io::Result<bool> {
-        if matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait) {
+    fn advance(
+        &mut self,
+        socket: &mut tcp::Socket<'_>,
+        now: Instant,
+        flush: &mut bool,
+    ) -> io::Result<bool> {
+        // A FIN can arrive with the last application bytes, including while
+        // the loopback writer is blocked. Drain that receive window even if
+        // the TCP state machine has already finished the close handshake.
+        // An aborted stream must never cause a new loopback connection.
+        if matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait)
+            && (self.stream.is_none() || !socket.can_recv())
+        {
             return Ok(false);
         }
         let timeout = if self.connected {
@@ -119,7 +130,10 @@ impl Tcp {
                 .map_err(|_| io::ErrorKind::ConnectionReset)??
             {
                 Some(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Some(_) => self.active = now,
+                Some(_) => {
+                    self.active = now;
+                    *flush = true;
+                }
                 None => (),
             }
         }
@@ -127,15 +141,17 @@ impl Tcp {
             stream.shutdown(Shutdown::Write)?;
             self.write_closed = true;
         }
-        if socket.can_send() {
-            match socket
+        if socket.can_send()
+            && let Some(n) = socket
                 .send(|bytes| transfer(stream.read(bytes)))
                 .map_err(|_| io::ErrorKind::BrokenPipe)??
-            {
-                Some(0) => socket.close(),
-                Some(_) => self.active = now,
-                None => (),
+        {
+            if n == 0 {
+                socket.close();
+            } else {
+                self.active = now;
             }
+            *flush = true;
         }
         Ok(true)
     }
@@ -174,6 +190,41 @@ pub(crate) struct Inbound {
 }
 
 impl Inbound {
+    /// Only watch directions that can progress. In particular, do not keep
+    /// polling a half-closed service or a stream with a full tunnel window.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn watch(&self, set: &mut crate::common::readiness::PollSet) {
+        use crate::common::readiness::Events;
+        for flow in &self.streams {
+            if let Some(stream) = &flow.stream {
+                let socket = self.stack.sockets.get::<tcp::Socket>(flow.tcp.handle);
+                set.watch(
+                    stream,
+                    Events {
+                        read: flow.connected && socket.can_send(),
+                        write: !flow.connected || (!flow.write_closed && socket.can_recv()),
+                    },
+                );
+            }
+        }
+        for flow in self.datagrams.values() {
+            if self
+                .stack
+                .sockets
+                .get::<udp::Socket>(flow.handle)
+                .can_send()
+            {
+                set.watch(
+                    &flow.socket,
+                    Events {
+                        read: true,
+                        write: false,
+                    },
+                );
+            }
+        }
+    }
+
     pub(crate) fn new(local: IpAddr, mtu: usize, services: &[Service]) -> Self {
         let mut stack = Stack::new(local, mtu);
         let mut listeners = Vec::new();
@@ -199,7 +250,7 @@ impl Inbound {
             listeners,
             streams: Vec::new(),
             datagrams: HashMap::new(),
-            scratch: vec![0; 65536],
+            scratch: Vec::new(),
         }
     }
 
@@ -214,8 +265,9 @@ impl Inbound {
         stack.sockets.add(socket)
     }
 
-    pub(crate) fn poll(&mut self, packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-        let (output, _, _) = self.stack.poll(packets);
+    pub(crate) fn poll(&mut self, packets: impl IntoIterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
+        let (mut output, _, _) = self.stack.poll(packets);
+        let mut flush = false;
         let now = Instant::now();
         let local = self.stack.local;
         self.datagrams
@@ -226,17 +278,20 @@ impl Inbound {
                 if socket.state() == tcp::State::Listen {
                     continue;
                 }
-                if self.streams.len() + self.datagrams.len() >= MAX_SESSIONS {
-                    self.stack.sockets.remove(*handle);
-                } else {
+                if self.streams.len() + self.datagrams.len() < MAX_SESSIONS
+                    && let (Some(local), Some(remote)) =
+                        (socket.local_endpoint(), socket.remote_endpoint())
+                {
                     self.streams.push(Tcp {
-                        handle: *handle,
+                        tcp: self.stack.sequences.register(*handle, local, remote),
                         target: service.target,
                         stream: None,
                         connected: false,
                         write_closed: false,
                         active: now,
                     });
+                } else {
+                    self.stack.sockets.remove(*handle);
                 }
                 *handle = Self::listen(&mut self.stack, SocketAddr::new(local, service.port));
                 continue;
@@ -267,21 +322,45 @@ impl Inbound {
             }
         }
         self.streams.retain_mut(|flow| {
-            let socket = self.stack.sockets.get_mut::<tcp::Socket>(flow.handle);
-            match flow.advance(socket, now) {
+            let socket = self.stack.sockets.get_mut::<tcp::Socket>(flow.tcp.handle);
+            match flow.advance(socket, now, &mut flush) {
                 Ok(true) => true,
                 Ok(false) => {
-                    self.stack.sockets.remove(flow.handle);
+                    self.stack.sequences.remove(flow.tcp);
+                    self.stack.sockets.remove(flow.tcp.handle);
                     false
                 }
                 Err(_) => {
                     // Keep the socket for one more poll to emit its reset.
                     socket.abort();
+                    flush = true;
                     flow.stream.take();
                     true
                 }
             }
         });
+        if self.datagrams.is_empty() {
+            self.scratch = Vec::new();
+        } else {
+            flush |= self.receive_replies(local, now);
+        }
+        // Service data, resets and window updates were queued after the
+        // input poll. Emit them before the driver parks on the next event.
+        if flush {
+            let (replies, _, _) = self.stack.poll([]);
+            if output.is_empty() {
+                return replies;
+            }
+            output.extend(replies);
+        }
+        output
+    }
+
+    fn receive_replies(&mut self, local: IpAddr, now: Instant) -> bool {
+        let mut flush = false;
+        // A truncated UDP reply must never look like an in-MTU datagram.
+        // Keep one full-size read buffer only while UDP mappings are live.
+        self.scratch.resize(65536, 0);
         let max_payload = self.stack.mtu - if local.is_ipv4() { 28 } else { 48 };
         self.datagrams.retain(|&(_, remote), flow| {
             let socket = self.stack.sockets.get_mut::<udp::Socket>(flow.handle);
@@ -295,6 +374,7 @@ impl Inbound {
                             break;
                         }
                         flow.active = now;
+                        flush = true;
                     }
                     Ok(_) => (),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -303,13 +383,135 @@ impl Inbound {
             }
             true
         });
-        output
+        flush
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn mesh_tcp_drains_a_wrapped_window_over_multiple_polls_after_fin() {
+        // Hold back application reads while real smoltcp peers exchange the
+        // last segment and FIN. The remaining bytes straddle the ring boundary.
+        let endpoint = SocketAddr::from(([100, 64, 0, 1], 443));
+        let mut inbound = Inbound::new(endpoint.ip(), 1280, &[]);
+        let mut peer = Stack::new(IpAddr::from([100, 64, 0, 2]), 1280);
+        let socket = || {
+            let window = || tcp::SocketBuffer::new(vec![0; 1536]);
+            let mut s = tcp::Socket::new(window(), window());
+            s.set_ack_delay(None);
+            s.set_nagle_enabled(false);
+            s
+        };
+        let mut listener = socket();
+        listener.listen(endpoint).unwrap();
+        let handle = inbound.stack.sockets.add(listener);
+        let mut sender = socket();
+        sender
+            .connect(peer.interface.context(), endpoint, 40000)
+            .unwrap();
+        let remote = peer.sockets.add(sender);
+        let exchange = |peer: &mut Stack, receiver: &mut Stack| {
+            let mut replies = Vec::new();
+            for _ in 0..6 {
+                replies = receiver.poll(peer.poll(replies).0).0;
+            }
+            assert!(replies.is_empty());
+        };
+        exchange(&mut peer, &mut inbound.stack);
+        let sender = peer.sockets.get_mut::<tcp::Socket>(remote);
+        assert_eq!(sender.send_slice(&[1; 1024]).unwrap(), 1024);
+        exchange(&mut peer, &mut inbound.stack);
+        let receiver = inbound.stack.sockets.get_mut::<tcp::Socket>(handle);
+        assert_eq!(receiver.recv_slice(&mut [0; 1000]).unwrap(), 1000);
+        receiver.close();
+        exchange(&mut peer, &mut inbound.stack);
+        let sender = peer.sockets.get_mut::<tcp::Socket>(remote);
+        assert_eq!(sender.state(), tcp::State::CloseWait);
+        assert_eq!(sender.send_slice(&[2; 1024]).unwrap(), 1024);
+        sender.close();
+        exchange(&mut peer, &mut inbound.stack);
+        let receiver = inbound.stack.sockets.get::<tcp::Socket>(handle);
+        assert_eq!(receiver.state(), tcp::State::TimeWait);
+        assert_eq!(receiver.recv_queue(), 1048);
+
+        let service = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = service.local_addr().unwrap();
+        let stream = TcpStream::connect(target).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let (mut sink, _) = service.accept().unwrap();
+        let limit = Duration::from_secs(2);
+        sink.set_read_timeout(Some(limit)).unwrap();
+        inbound.streams.push(Tcp {
+            tcp: inbound.stack.sequences.register(
+                handle,
+                endpoint.into(),
+                (peer.local, 40000).into(),
+            ),
+            target,
+            stream: Some(stream),
+            connected: true,
+            write_closed: false,
+            active: Instant::now(),
+        });
+        inbound.poll([]);
+        assert!(!inbound.streams[0].write_closed);
+        assert_eq!(
+            inbound
+                .stack
+                .sockets
+                .get::<tcp::Socket>(handle)
+                .recv_queue(),
+            512
+        );
+        let mut set = crate::common::readiness::PollSet::default();
+        inbound.watch(&mut set);
+        set.poll(limit).unwrap();
+        assert!(set.ready(Some(0)).write);
+        inbound.poll([]);
+        assert!(inbound.streams[0].write_closed);
+        let mut tail = Vec::new();
+        sink.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, [&[1; 24][..], &[2; 1024]].concat());
+        inbound.poll([]);
+        assert!(inbound.streams.is_empty());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn mesh_udp_ready_reply_is_emitted_in_the_same_poll() {
+        let service = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        service
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let rule = Service {
+            protocol: 17,
+            port: 5300,
+            target: service.local_addr().unwrap(),
+        };
+        let local = IpAddr::from([100, 64, 0, 1]);
+        let mut inbound = Inbound::new(local, 1280, &[rule]);
+        let mut peer = Stack::new(IpAddr::from([100, 64, 0, 2]), 1280);
+        let (handle, _) = peer.open_udp(peer.local).unwrap();
+        peer.send_udp(handle, SocketAddr::new(local, rule.port), b"question")
+            .unwrap();
+        assert!(inbound.poll(peer.poll([]).0).is_empty());
+        let mut buf = [0; 8];
+        let (n, source) = service.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"question");
+        let mut set = crate::common::readiness::PollSet::default();
+        inbound.watch(&mut set);
+        service.send_to(b"answer", source).unwrap();
+        set.poll(Duration::from_secs(2)).unwrap();
+        assert!(set.ready(Some(0)).read);
+        let replies = inbound.poll([]);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(&replies[0][28..], b"answer");
+        assert!(inbound.poll([]).is_empty());
+    }
 
     #[test]
     fn mesh_udp_reclaims_idle_slots_without_evicting_live_associations() {
@@ -322,6 +524,7 @@ mod tests {
         let local = IpAddr::from([100, 64, 0, 1]);
         let remote = IpAddr::from([100, 64, 0, 2]);
         let mut inbound = Inbound::new(local, 1280, &[rule]);
+        assert_eq!(inbound.scratch.capacity(), 0);
         let mut peer = Stack::new(remote, 1280);
         let mut request = |inbound: &mut Inbound| {
             let (socket, port) = peer.open_udp(peer.local).unwrap();
@@ -332,6 +535,7 @@ mod tests {
             (rule.port, SocketAddr::new(remote, port))
         };
         let idle = request(&mut inbound);
+        assert_eq!(inbound.scratch.len(), 65536);
         let live = request(&mut inbound);
         for _ in 2..MAX_SESSIONS {
             request(&mut inbound);
@@ -344,5 +548,11 @@ mod tests {
         assert!(!inbound.datagrams.contains_key(&idle));
         assert!(inbound.datagrams.contains_key(&live));
         assert!(inbound.datagrams.contains_key(&replacement));
+        for flow in inbound.datagrams.values_mut() {
+            flow.active -= UDP_IDLE;
+        }
+        assert!(inbound.poll([]).is_empty());
+        assert!(inbound.datagrams.is_empty());
+        assert_eq!(inbound.scratch.capacity(), 0);
     }
 }

@@ -1,0 +1,42 @@
+Optimized Linux x86_64 driver, isolated TUN namespace. The build path is relative to the workspace.
+41851000ecc8c4a85e6af4cac82d303982b01ae8543cebd03dcfa585cae68da1  guest-052-registered.tar.gz
+48a072121d18980fbf01dd5fe71f853fe606aab93c8f97f93a1283d97a0d7a03  bench-052-routing.tar.gz
+779ec88b3eca38491bb46746b277979a036ca7de0ada8488749c32678db113a2  target/release/deps/relay-6e28fd94961b925b
+Linux 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026 x86_64
+rustc 1.97.0 (2d8144b78 2026-07-07)
+trial=1
+mode=tun lane=0 connect_us=129 first_payload_us=1384
+mode=tun lane=1 connect_us=152 first_payload_us=1431
+mode=tun lane=2 connect_us=130 first_payload_us=1397
+mode=tun lane=3 connect_us=91 first_payload_us=1266
+mode=tun lanes=4 bytes=6201999360 workload_ms=15000 elapsed_ms=15078 harness_cpu_ms=10430 origin_retransmitted_segments=780 proxy_cpu_ms=30820 rss=16433152 short_tcp_ok=2426 short_tcp_failed=0 short_tcp_p99_us=2479 dns_ok=2573 dns_failed=0 dns_p99_us=2205
+tun_udp_packets=2574 tun_udp_non_unicast_drops=0 tun_udp_lease_drops=0
+tun_dns_queries=2574 tun_dns_responses=2574
+fastun_ingress_drops=763 fastun_ingress_dns_drops=0
+linux_tun_rx_dropped=0 linux_tun_tx_dropped=0
+tun_stack_rx=1050217 tun_stack_submitted=5063939 tun_stack_drops=0 tun_egress_drops=0 tun_tcp_retransmissions=0 dns_upstream_rejected=0 dns_upstream_deadlines=0 tcp_dns_flow_limit=0
+tun_tcp_opened=5 tun_tcp_queue_ns=379400 tun_tcp_loopback_connect_ns=253100 tun_tcp_socks_ns=1152500 tun_udp_admission_drops=0 tun_udp_opened=0 tun_udp_open_ns=0
+trial=2
+mode=tun lane=0 connect_us=117 first_payload_us=1377
+mode=tun lane=1 connect_us=75 first_payload_us=1282
+mode=tun lane=2 connect_us=65 first_payload_us=1352
+mode=tun lane=3 connect_us=58 first_payload_us=1301
+mode=tun lanes=4 bytes=6639321088 workload_ms=15000 elapsed_ms=15075 harness_cpu_ms=10940 origin_retransmitted_segments=953 proxy_cpu_ms=31220 rss=16424960 short_tcp_ok=2520 short_tcp_failed=0 short_tcp_p99_us=2338 dns_ok=2606 dns_failed=0 dns_p99_us=1941
+tun_udp_packets=2607 tun_udp_non_unicast_drops=0 tun_udp_lease_drops=0
+tun_dns_queries=2607 tun_dns_responses=2607
+fastun_ingress_drops=410 fastun_ingress_dns_drops=0
+linux_tun_rx_dropped=0 linux_tun_tx_dropped=0
+tun_stack_rx=1114444 tun_stack_submitted=5412504 tun_stack_drops=0 tun_egress_drops=0 tun_tcp_retransmissions=0 dns_upstream_rejected=0 dns_upstream_deadlines=0 tcp_dns_flow_limit=0
+tun_tcp_opened=5 tun_tcp_queue_ns=293200 tun_tcp_loopback_connect_ns=254900 tun_tcp_socks_ns=1454700 tun_udp_admission_drops=0 tun_udp_opened=0 tun_udp_open_ns=0
+trial=3
+mode=tun lane=0 connect_us=125 first_payload_us=1493
+mode=tun lane=1 connect_us=110 first_payload_us=1384
+mode=tun lane=2 connect_us=63 first_payload_us=1235
+mode=tun lane=3 connect_us=69 first_payload_us=1340
+mode=tun lanes=4 bytes=6687686656 workload_ms=15000 elapsed_ms=15132 harness_cpu_ms=10950 origin_retransmitted_segments=580 proxy_cpu_ms=31360 rss=16494592 short_tcp_ok=2486 short_tcp_failed=0 short_tcp_p99_us=2207 dns_ok=2611 dns_failed=0 dns_p99_us=1846
+tun_udp_packets=2612 tun_udp_non_unicast_drops=0 tun_udp_lease_drops=0
+tun_dns_queries=2612 tun_dns_responses=2612
+fastun_ingress_drops=646 fastun_ingress_dns_drops=0
+linux_tun_rx_dropped=0 linux_tun_tx_dropped=0
+tun_stack_rx=1092495 tun_stack_submitted=5450838 tun_stack_drops=0 tun_egress_drops=0 tun_tcp_retransmissions=0 dns_upstream_rejected=0 dns_upstream_deadlines=0 tcp_dns_flow_limit=0
+tun_tcp_opened=5 tun_tcp_queue_ns=265300 tun_tcp_loopback_connect_ns=198700 tun_tcp_socks_ns=1336000 tun_udp_admission_drops=0 tun_udp_opened=0 tun_udp_open_ns=0

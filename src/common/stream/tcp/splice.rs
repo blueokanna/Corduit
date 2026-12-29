@@ -1,9 +1,9 @@
 //! Linux bulk TCP. Only an empty pipe may cross a tunnel boundary. On
 //! backpressure the unsent tail moves to the ordinary bounded write queue.
-use super::budget::{Budget, Permit};
 use super::{
     BURST, CancellationToken, Direction, Pending, RELAY_WRITE_TIMEOUT, StreamHandle, TCP_BUFFERS,
 };
+use crate::common::budget::{Budget, Permit};
 use std::io::{self, PipeReader, PipeWriter, Read};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsFd, AsRawFd};

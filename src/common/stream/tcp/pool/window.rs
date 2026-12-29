@@ -1,9 +1,9 @@
 //! Reserve a larger receive queue only on busy, owned loopback sockets.
 //! Leave Windows receive window autotuning alone on network paths.
 
-use super::super::budget::{Budget, Permit};
 use super::super::{BULK_SIZE, TCP_BUFFERS};
 use super::Duplex;
+use crate::common::budget::{Budget, Permit};
 use socket2::SockRef;
 use std::net::{IpAddr, TcpStream};
 use std::num::NonZeroU16;
@@ -346,6 +346,8 @@ mod tests {
             offset: 0,
             end: 1,
             deadline: duplex.idle,
+            #[cfg(feature = "relay-diagnostics")]
+            started: Instant::now(),
         });
         assert_eq!(queues.reclaim_at(&duplex), None);
         queues.reclaim(&sockets, &mut duplex, at);

@@ -33,6 +33,7 @@ TESTS = (
     'engine::outbound::naive::tests::reference_server_naive_h3',
     'engine::outbound::quic_interop::tcp::loss::sing_box_recovers_streams_through_loss_reordering_and_duplication',
     'engine::outbound::quic_interop::tcp::sing_box_hysteria_v1_tcp_and_udp',
+    'engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_falls_back_from_silent_ipv4_to_ipv6',
     'engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_tcp_and_udp',
     'engine::outbound::quic_interop::tcp::sing_box_tuic_v5_tcp_and_udp',
     'engine::outbound::shadowtls::interop::reference_server_shadowtls_udp',

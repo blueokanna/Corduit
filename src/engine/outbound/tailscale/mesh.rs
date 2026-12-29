@@ -104,6 +104,15 @@ pub(super) struct Forwarder {
 }
 
 impl Forwarder {
+    #[cfg(any(unix, windows))]
+    pub(super) fn watch(&self, set: &mut crate::common::readiness::PollSet) {
+        for family in &self.families {
+            if let Some(inbound) = &family.inbound {
+                inbound.watch(set);
+            }
+        }
+    }
+
     pub(super) fn new(
         keys: &DriverKeys,
         v4: &Option<Arc<IpLink>>,
@@ -194,7 +203,12 @@ impl Forwarder {
                 .inbound
                 .get_or_insert_with(|| Inbound::new(family.address, self.mtu, &self.services));
             family.bytes = 0;
-            outgoing.extend(stack.poll(std::mem::take(&mut family.pending)));
+            let packets = stack.poll(family.pending.drain(..));
+            if outgoing.is_empty() {
+                outgoing = packets;
+            } else {
+                outgoing.extend(packets);
+            }
         }
         outgoing
     }
@@ -203,9 +217,6 @@ impl Forwarder {
 impl DataDriver {
     // Return only traffic for the ordinary outbound socket set.
     pub(super) fn intercept(&mut self, key: [u8; 32], packet: Vec<u8>) -> Option<Vec<u8>> {
-        let Some(policy) = &self.runtime.policy else {
-            return Some(packet);
-        };
         // Check the reverse route as well as the exact host address in the
         // control map. A subnet route is never an inbound peer identity.
         let source = match packet[0] >> 4 {
@@ -216,6 +227,9 @@ impl DataDriver {
         if self.route_for(source) != Some(key) {
             return None;
         }
+        let Some(policy) = &self.runtime.policy else {
+            return Some(packet);
+        };
         self.forwarder
             .as_mut()?
             .intercept(&mut policy.lock(), key, source, packet)
@@ -248,9 +262,18 @@ impl DataDriver {
             };
             // Never put service bytes into the outbound handshake backlog,
             // where they could outlive a grant or an address reassignment.
+            let now = Instant::now();
+            if peer.activity.stale(now)
+                || peer.tunnel.is_session_expired()
+                || self.derp.needs_handshake(peer)
+            {
+                if now >= peer.next_handshake && peer.tunnel.handshake_state.is_none() {
+                    self.start_handshake(&key, now);
+                }
+                continue;
+            }
             if packet.len() <= self.keys.mtu
                 && let Some(session) = &peer.tunnel.session
-                && !session.is_expired()
                 && session.encrypt_packet_in_place(&mut packet).is_ok()
             {
                 {
@@ -265,7 +288,17 @@ impl DataDriver {
                         continue;
                     }
                 }
-                self.send_message(&key, peer.use_derp, peer.direct, &packet);
+                let rekey = now >= peer.next_handshake
+                    && peer.tunnel.handshake_state.is_none()
+                    && session.needs_rekey();
+                if peer.use_derp {
+                    self.enqueue_relay(&key, packet, revision);
+                } else {
+                    self.send_message(&key, false, peer.direct, packet);
+                }
+                if rekey {
+                    self.start_handshake(&key, now);
+                }
             }
         }
     }

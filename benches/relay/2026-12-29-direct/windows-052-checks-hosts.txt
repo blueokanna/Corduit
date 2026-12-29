@@ -1,0 +1,44 @@
+Windows 11 x64, Rust 1.100.1, Corduit 0.5.2, courierust 1.1.4.
+cargo check --locked -j 1 --no-default-features --quiet --message-format short
+exit=0
+cargo check --locked -j 1 --no-default-features --quiet --message-format short --features tailscale-core,solidtcp-core
+exit=0
+cargo check --locked -j 1 --no-default-features --quiet --message-format short --features tailscale
+exit=0
+cargo check --locked -j 1 --no-default-features --quiet --message-format short --features solidtcp-core,wireguard-core,ikev2-core,sstp-core,tailscale-core,easytier-core,tls13-core,reality-core --target thumbv6m-none-eabi
+exit=0
+cargo clippy --locked -j 1 --workspace --all-features --all-targets --quiet --message-format short -- -D warnings
+exit=0
+cargo test --locked --workspace --all-features -j 1 --quiet
+0e8d60b3c87b27112f76a0f5baa45035b05790eb4571e4f76962d8ac2d48e951  workspace-052-hosts.log
+test result: ok. 2453 passed; 0 failed; 152 ignored; 0 measured; 0 filtered out; finished in 19.76s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 7 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.67s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 55 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 0.65s
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 12 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+suites=24 passed=2554 failed=0 ignored=193
+cargo test --locked -j 1 --all-features --test tun_dns_pressure -- --nocapture --test-threads=1 --color=never
+After guest shutdown. A Flutter analysis and formatting checks were running on the host.
+9e24bda35bafaabff9fdf820758e429319f4e2186061af492a4d4bdaa44e4d8a  dns-052-hosts.log
+local_a_idle_p99_us=179 local_aaaa_idle_p99_us=115 local_a_saturated_p99_us=116 local_aaaa_saturated_p99_us=62
+upstream_budget_ms=1500 answers_drained_ms=1505 upstream_rejected=1 upstream_deadlines=68 tcp_dns_flow_limit=1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
