@@ -5,7 +5,7 @@ use crate::common::socket::udp_bind_for;
 use crate::netstack::windows_route::{
     DISCOVERY, DiscoveryPath, Network, OwnedAddress, Route, WindowsRouteManager, luid, native,
 };
-use crate::netstack::{TunConfig, TunDevice, solidtcp, wfp::AppRouteGuard, wintun_embed};
+use crate::netstack::{TunConfig, TunDevice, solidtcp, wfp::AppRouteGuard};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -155,7 +155,7 @@ fn discovery_pins_are_scoped_to_the_group_and_owner() {
 }
 
 #[test]
-#[ignore = "requires a disposable elevated Windows host with Wintun and BFE"]
+#[ignore = "requires a disposable elevated Windows host with BFE and permission to stage the driver"]
 fn wintun_egress_and_restoration() {
     if let Ok(mode) = std::env::var(CHILD) {
         return client(&mode);
@@ -165,9 +165,8 @@ fn wintun_egress_and_restoration() {
     std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
     let name = format!("CorduitTest{}", std::process::id());
     let network = Network::snapshot(&name).unwrap();
-    let wintun = wintun_embed::load_wintun().unwrap();
-    let adapter = wintun_bindings::Adapter::create(wintun, &name, "Corduit", None).unwrap();
-    let id = luid(adapter.get_adapter_index().unwrap()).unwrap();
+    let adapter = crate::wintun::Adapter::create(&name).unwrap();
+    let id = adapter.luid();
     let snapshot = || {
         [AF_INET, AF_INET6].map(|family| {
             let row = read(id, family).unwrap().unwrap();
@@ -197,6 +196,7 @@ fn wintun_egress_and_restoration() {
     assert_eq!(dns.read().unwrap(), [resolver]);
     let mut receiver = tun.take_receiver().unwrap();
     let mut routes = WindowsRouteManager::for_adapter(&name, V4, id);
+
     // Exercise the real egress guard without replacing the runner's default routes.
     routes
         .enable_with_network(&[], &network, false, &[])

@@ -131,6 +131,8 @@ mod rule_index;
 mod signal;
 #[cfg(feature = "std")]
 mod tun_config;
+#[cfg(all(feature = "std", windows))]
+mod wintun;
 
 #[cfg(all(feature = "std", target_os = "android"))]
 pub mod android_jni;

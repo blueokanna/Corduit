@@ -19,6 +19,7 @@ const LAYERS: &[(&str, &[&str])] = &[
     ("signal", &[]),
     ("platform", &["signal"]),
     ("tun_config", &[]),
+    ("wintun", &[]),
     ("common", &["platform", "signal"]),
     ("rule_index", &["common"]),
     ("geodata", &["common", "rule_index"]),
@@ -29,7 +30,15 @@ const LAYERS: &[(&str, &[&str])] = &[
     ("dns", &["common", "crypto", "geodata"]),
     (
         "netstack",
-        &["common", "crypto", "dns", "flow", "platform", "tun_config"],
+        &[
+            "common",
+            "crypto",
+            "dns",
+            "flow",
+            "platform",
+            "tun_config",
+            "wintun",
+        ],
     ),
     (
         "engine",

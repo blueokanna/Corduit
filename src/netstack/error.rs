@@ -6,7 +6,7 @@ pub enum NetStackError {
     #[error("TUN device error: {0}")]
     TunError(String),
 
-    #[error("TUN device not found or wintun.dll missing")]
+    #[error("TUN device unavailable")]
     TunNotAvailable,
 
     #[error("TCP stack error: {0}")]

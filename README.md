@@ -59,6 +59,10 @@ fn start_engine(path: &Path) -> Result<Corduit, Box<dyn std::error::Error>> {
 
 Validate the loopback listener before enabling capture. SolidTCP needs a SOCKS5 or mixed listener on loopback. Strict dual-stack routing requires both default routes. `Config::endpoint_capabilities()` reports transport support for the selected build. [Desktop configuration](wiki/Configuration.md#tun) · [Capability checks](wiki/Home.en.md#transport-checks)
 
+**Windows TUN deployment.** Native x64 and ARM64 builds with `std` compile the [Rust Wintun backend](src/wintun/mod.rs) into Corduit. Ship the engine alone. On first use, Windows can stage the matching signed driver package from the executable. Creating an adapter and configuring routes require administrator rights. Proxy-only operation leaves the driver store untouched.
+
+The `is_wintun_available` RPC checks the native architecture without creating an adapter. [Windows verification](wiki/Verification.md#native-traffic-policy)
+
 <details>
 <summary>Dual-stack desktop profile with DNS over TLS</summary>
 
@@ -108,5 +112,7 @@ On Windows 11 x64, the TCP relay with up to eight reads per turn delivered **9.7
 ## License and support
 
 Use Corduit with the authorization of the network and device owners and in accordance with applicable law. The PolyForm Noncommercial License 1.0.0 governs use and distribution. [License](LICENSE)
+
+[Wintun](src/wintun/mod.rs) carries its own GPL-2.0-only notice. The embedded driver packages retain the WireGuard LLC copyright and GPL-2.0 terms. Review the [upstream source and license](https://git.zx2c4.com/wintun/) before redistributing Windows builds.
 
 Include the revision, target, features, and a redacted configuration in defect reports. [GitHub Issues](https://github.com/blueokanna/Corduit/issues)

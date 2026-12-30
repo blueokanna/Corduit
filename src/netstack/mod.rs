@@ -9,8 +9,8 @@
 //!
 //! # TUN requirements with `std`
 //!
-//! - Windows requires administrator rights and [Wintun](https://www.wintun.net/).
-//!   Install `wintun.dll` next to the executable or in its `wintun` subdirectory.
+//! - Native Windows x64 and ARM64 builds include the Rust Wintun backend and
+//!   signed driver packages. Adapter creation and route management require elevation.
 //! - Linux requires `/dev/net/tun` and `CAP_NET_ADMIN` or root privileges.
 //! - Native macOS `utun` setup requires root privileges.
 //! - Android requires `VpnService` authorization.
@@ -48,8 +48,6 @@ pub mod wfp;
 pub mod windows_route;
 #[cfg(all(feature = "std", windows))]
 pub mod windows_vpn;
-#[cfg(all(feature = "std", windows))]
-pub mod wintun_embed;
 
 // Re-exports
 #[cfg(feature = "std")]
@@ -103,45 +101,20 @@ pub use windows_vpn::{
 #[cfg(all(feature = "std", windows))]
 pub use windows_route::{WindowsRouteManager, flush_dns_cache, set_tun_dns};
 
-#[cfg(all(feature = "std", windows))]
+/// Whether the built-in backend supports this process and native Windows machine.
+/// This does not stage a driver or request elevation.
+#[cfg(feature = "std")]
 pub fn check_wintun_available() -> bool {
-    wintun_embed::is_wintun_available()
+    cfg!(windows) && ensure_wintun().is_ok()
 }
 
-/// Check if wintun.dll is available (non-Windows)
-#[cfg(all(feature = "std", not(windows)))]
-pub fn check_wintun_available() -> bool {
-    true // Not needed on non-Windows platforms
-}
-
-/// Get the path where wintun.dll should be placed
-#[cfg(all(feature = "std", windows))]
-pub fn get_wintun_path() -> Option<std::path::PathBuf> {
-    wintun_embed::get_wintun_dll_path().ok()
-}
-
-/// Get the path where wintun.dll should be placed (non-Windows)
-#[cfg(all(feature = "std", not(windows)))]
-pub fn get_wintun_path() -> Option<std::path::PathBuf> {
-    None
-}
-
-/// Ensure wintun.dll is available, downloading if necessary (Windows only)
-#[cfg(all(feature = "std", windows))]
-pub fn ensure_wintun() -> Result<std::path::PathBuf> {
-    // First try to use existing or embedded
-    if let Ok(path) = wintun_embed::ensure_wintun_available() {
-        return Ok(path);
-    }
-
-    // Try to download
-    wintun_embed::download_wintun_dll()
-}
-
-/// Ensure wintun.dll is available (non-Windows - always succeeds)
-#[cfg(all(feature = "std", not(windows)))]
-pub fn ensure_wintun() -> Result<std::path::PathBuf> {
-    Ok(std::path::PathBuf::new())
+/// Validate the Windows architecture before changing network state. Driver staging
+/// is deferred to adapter creation. Other platforms use their own TUN backends.
+#[cfg(feature = "std")]
+pub fn ensure_wintun() -> Result<()> {
+    #[cfg(windows)]
+    crate::wintun::check_platform()?;
+    Ok(())
 }
 
 #[cfg(all(test, feature = "std"))]

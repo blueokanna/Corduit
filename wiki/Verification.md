@@ -130,6 +130,13 @@ Two Android API 35 x86_64 emulators ran LocalSend 1.19.1 on virtual Wi-Fi. Each 
 | Android | An API 35 emulator passed rooted TUN DNS and teardown. The UID-marking trial reached `BPF_LINK_CREATE` and returned `EPERM`. UID capture requires a compatible device. [UID policy tests](../tests/linux_tun/ebpf.rs) |
 | Apple | Earlier cross-checks covered macOS and iOS. Portable Swift tests on Windows covered packet batching, backpressure, and app scope. Signed-device traffic and per-app MDM assignment need runtime verification. [Packet Tunnel](Apple-Packet-Tunnel.md) |
 
+The native Windows backend has two test levels. `cargo test --locked --all-features --lib wintun::` checks ring layout, wraparound, publication order and shutdown without creating a network interface. Run the following cases in an elevated PowerShell session on a disposable Windows machine. The first checks a local ICMP exchange on a temporary adapter. The second verifies dual-stack egress and restoration of the adapter settings. Both can stage a signed driver in the Windows driver store.
+
+```powershell
+cargo test --locked --all-features --lib -- --ignored --exact wintun::verification::live_adapter_round_trip
+cargo test --locked --all-features --lib -- --ignored --exact netstack::windows_route::adapter::integration::wintun_egress_and_restoratio
+```
+
 ### ArcadiaPlus
 
 Earlier Windows integration runs passed 65 Rust tests, 57 Flutter integration tests, and one packaged WASM check per default and all-feature DLL. The Flutter suite passed 768 tests with 14 skips. Android emulator checks covered discovery, VPN handover, and strict DNS. The ARM64 HarmonyOS package and bridge were inspected on Windows. Device authorization, trust-store access, and VPN traffic await a signed-device run. [Windows client record](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/windows-hot24-arcadia.txt) · [HarmonyOS package record](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/ohos-hot15-arm64.txt)

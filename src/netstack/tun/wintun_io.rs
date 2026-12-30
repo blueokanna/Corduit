@@ -1,12 +1,15 @@
 use crate::common::timer::{self, TimerHandle};
 use crate::netstack::packet_queue::{PacketSender, QueueDepth};
+use crate::wintun::{Packet, Session};
 use nextjson::NsonSerialize;
 use parking_lot::Mutex;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_HANDLE_EOF, WIN32_ERROR};
-use wintun_bindings::{Error, Packet, Session};
+use windows_sys::Win32::Foundation::{
+    ERROR_BUFFER_OVERFLOW, ERROR_HANDLE_EOF, ERROR_OPERATION_ABORTED,
+};
 
 #[derive(Clone, Copy, Debug, Default, NsonSerialize)]
 pub struct WindowsTunIoCounters {
@@ -18,7 +21,7 @@ pub struct WindowsTunIoCounters {
     pub egress_oversized: u64,
     pub driver_send_ring_full: u64,
     pub driver_send_errors: u64,
-    /// Packets committed by WintunSendPacket. This counts delivery to the driver.
+    /// Packets published to the outgoing ring. This counts delivery to the driver.
     pub driver_sent: u64,
     pub driver_sent_bytes: u64,
 }
@@ -50,9 +53,9 @@ pub(super) struct IoStats {
 }
 
 impl IoStats {
-    pub(super) fn receive(&self, session: &Arc<Session>) -> Result<Packet, Error> {
+    pub(super) fn receive<'a>(&self, session: &'a Session) -> io::Result<Packet<'a>> {
         loop {
-            // Match the bindings' spin budget before waiting on the read event.
+            // Drain short bursts before crossing the kernel wait boundary.
             for _ in 0..5 {
                 if let Some(packet) = session.try_receive()? {
                     return Ok(packet);
@@ -136,32 +139,31 @@ impl IoStats {
     }
 }
 
-fn has_code(error: &Error, code: WIN32_ERROR) -> bool {
-    matches!(error, Error::Io(error) if error.raw_os_error() == Some(code.0 as i32))
+pub(super) fn session_ended(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_HANDLE_EOF | ERROR_OPERATION_ABORTED)
+    )
 }
 
-pub(super) fn session_ended(error: &Error) -> bool {
-    matches!(error, Error::ShuttingDown) || has_code(error, ERROR_HANDLE_EOF)
-}
-
-pub(super) fn ring_full(error: &Error) -> bool {
-    has_code(error, ERROR_BUFFER_OVERFLOW)
+pub(super) fn ring_full(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
 
     #[test]
     fn classifies_driver_status_without_rendering_localized_errors() {
-        let eof = Error::from(io::Error::from_raw_os_error(ERROR_HANDLE_EOF.0 as i32));
-        let overflow = Error::from(io::Error::from_raw_os_error(ERROR_BUFFER_OVERFLOW.0 as i32));
-        assert!(session_ended(&eof));
-        assert!(session_ended(&Error::ShuttingDown));
-        assert!(!session_ended(&overflow));
+        for code in [ERROR_HANDLE_EOF, ERROR_OPERATION_ABORTED] {
+            let error = io::Error::from_raw_os_error(code as i32);
+            assert!(session_ended(&error));
+            assert!(!ring_full(&error));
+        }
+        let overflow = io::Error::from_raw_os_error(ERROR_BUFFER_OVERFLOW as i32);
         assert!(ring_full(&overflow));
-        assert!(!ring_full(&eof));
-        assert!(!ring_full(&Error::from("ERROR_BUFFER_OVERFLOW")));
+        assert!(!session_ended(&overflow));
+        assert!(!ring_full(&io::Error::other("ERROR_BUFFER_OVERFLOW")));
     }
 }

@@ -59,6 +59,10 @@ fn start_engine(path: &Path) -> Result<Corduit, Box<dyn std::error::Error>> {
 
 启用接管前先验证回环监听。SolidTCP 需要本机 SOCKS5 或 mixed 入站。严格双栈路由要求 IPv4 和 IPv6 默认路由均可用。`Config::endpoint_capabilities()` 可核对当前构建的协议能力。[桌面配置](wiki/Configuration.md#tun) · [UDP 路径选择](wiki/Transports.zh-CN.md#udp-路径选择)
 
+**Windows TUN 部署**　原生 x64 和 ARM64 构建启用 `std` 后，[Rust 版 Wintun 后端](src/wintun/mod.rs) 随内核一起编译。部署时只需分发内核。首次创建适配器时，Windows 可从内核内置的资源中安装匹配架构的签名驱动包。创建适配器和配置路由需要管理员权限。仅使用代理入站时不会安装驱动。
+
+宿主可先调用 `is_wintun_available` 核对架构。该检查不会创建适配器。[Windows 验证流程](wiki/Verification.zh-CN.md#系统流量策略)
+
 <details>
 <summary>使用 DNS over TLS 的双栈桌面配置</summary>
 
@@ -108,5 +112,7 @@ rules: ["MATCH,DIRECT"]
 ## 许可证与问题反馈
 
 使用 Corduit 须取得网络及设备所有者授权，并遵守适用法律。使用与分发适用 PolyForm Noncommercial 1.0.0 许可证。[许可证全文](LICENSE)
+
+[Wintun 用户态实现](src/wintun/mod.rs) 标注为 GPL-2.0-only，内置驱动包保留 WireGuard LLC 的版权声明与 GPL-2.0 许可。分发 Windows 构建前请核对[上游源码及许可](https://git.zx2c4.com/wintun/)。
 
 报告缺陷时请提供修订号、目标平台、编译特性与脱敏配置。[GitHub Issues](https://github.com/blueokanna/Corduit/issues)

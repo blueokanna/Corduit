@@ -135,9 +135,7 @@ curl -s -X POST http://127.0.0.1:8765/rpc -H "Authorization: Bearer $T" -H "Cont
 |---|---|---|---|
 | `start_tun_mode` | `tun_name,tun_address,tun_netmask` | `null` | Windows 仅创建设备。Linux、macOS 和 iOS 使用平台隧道入口。桌面全局接管可用 `tun.enable` 或 `enable_tun_mode_with_mode` |
 | `stop_tun_mode` | — | `null` | 停止隧道并报告清理错误 |
-| `is_wintun_available` | — | `bool` | Windows |
-| `get_wintun_dll_path` | — | `string?` | Windows |
-| `ensure_wintun_dll` | — | `string` | Windows，返回驱动路径 |
+| `is_wintun_available` | — | `bool` | 检查当前 Windows 进程和系统架构是否受支持，不检查管理员权限 |
 | `enable_tun_mode` | — | `TunStatus` | Windows、Linux、macOS、iOS、Android。Linux 默认 `global`，其他平台默认 `rule` |
 | `enable_tun_mode_with_mode` | `mode: string` | `TunStatus` | `global`、`rule` 或 `direct`。检查 `enabled` 与 `error` 确认接管结果 |
 | `disable_tun_mode` | — | `TunStatus` | 停止接管并报告清理错误 |

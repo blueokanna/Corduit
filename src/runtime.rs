@@ -841,7 +841,7 @@ pub fn start_tun_mode(
         })
         .map_err(|e| e.to_string())?;
         crate::netstack::ensure_wintun()
-            .map_err(|e| format!("Failed to load wintun.dll: {}", e))?;
+            .map_err(|e| format!("Windows TUN backend unavailable: {}", e))?;
         let config = TunConfig {
             name: tun_name,
             address,
@@ -1923,10 +1923,6 @@ pub fn is_wintun_available() -> bool {
     crate::netstack::check_wintun_available()
 }
 
-pub fn get_wintun_dll_path() -> Option<String> {
-    crate::netstack::get_wintun_path().map(|p| p.to_string_lossy().to_string())
-}
-
 /// Whether this process holds an elevated (administrator) token.
 ///
 /// Creating a Wintun adapter requires it, and the app needs the answer before
@@ -1966,12 +1962,6 @@ pub fn is_process_elevated() -> bool {
     {
         false
     }
-}
-
-pub fn ensure_wintun_dll() -> Result<String> {
-    let path = crate::netstack::ensure_wintun()
-        .map_err(|e| CorduitError::Internal(format!("Failed to ensure wintun: {}", e)))?;
-    Ok(path.to_string_lossy().to_string())
 }
 
 pub fn enable_tun_mode() -> Result<TunStatus> {
@@ -2041,7 +2031,7 @@ pub(crate) fn enable_tun_mode_locked(mode: String) -> Result<TunStatus> {
                 Err(error) => return tun_status_with_error(error.to_string()),
             };
         if let Err(error) = crate::netstack::ensure_wintun() {
-            return tun_status_with_error(format!("Failed to load wintun.dll: {error}"));
+            return tun_status_with_error(format!("Windows TUN backend unavailable: {error}"));
         }
         if let Err(error) =
             crate::netstack::solidtcp::stack::verify_socks_inbound(proxy_addr, credentials.as_ref())

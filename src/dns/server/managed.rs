@@ -74,7 +74,6 @@ impl Handler {
     }
 
     fn udp(&self, socket: &UdpSocket) {
-        // The kernel receive queue absorbs bursts. Workers never enqueue a copy.
         let mut packet = [0; UDP_CAPACITY + 1];
         while !self.stopped.load(Ordering::Acquire) {
             match socket.recv_from(&mut packet) {
@@ -210,12 +209,22 @@ impl Drop for ManagedServer {
 
 #[test]
 fn tcp_can_choose_the_shared_port_when_udp_picks_a_reserved_tcp_range() {
+    use crate::common::socket::reserve_test_port;
+
     let listen = SocketAddr::from(([127, 0, 0, 1], 0));
-    let (udp, tcp) = bind_pair(listen, |addr, first| match first {
-        BindFirst::Udp => Err(io::ErrorKind::PermissionDenied.into()),
-        BindFirst::Tcp => bind_sockets(addr, first),
+    let mut attempts = Vec::new();
+    let (udp, tcp) = bind_pair(listen, |addr, first| {
+        assert_eq!(addr, listen);
+        attempts.push(first);
+        if first == BindFirst::Udp {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(reserve_test_port(|port| {
+            bind_sockets(SocketAddr::new(addr.ip(), port), first)
+        }))
     })
     .unwrap();
+    assert_eq!(attempts, [BindFirst::Udp, BindFirst::Tcp]);
     let addr = tcp.local_addr().unwrap();
     assert_ne!(addr.port(), 0);
     assert_eq!(addr, udp.local_addr().unwrap());

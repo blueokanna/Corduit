@@ -82,7 +82,6 @@ impl PacketSlab {
         match sender.try_send(self.take(len)) {
             Ok(()) => Ok(true),
             Err(mpsc::TrySendError::Full(mut packet)) => {
-                // The rejected prefix is still adjacent to the unused slab tail.
                 packet.unsplit(std::mem::take(&mut self.0));
                 self.0 = packet;
                 Ok(false)
@@ -338,7 +337,7 @@ pub struct TunDevice {
     ))]
     pub(crate) native: Option<fastun::Tun>,
     #[cfg(windows)]
-    windows_session: Option<Arc<wintun_bindings::Session>>,
+    windows_session: Option<Arc<crate::wintun::Session>>,
     #[cfg(windows)]
     windows_io: Option<(Arc<wintun_io::IoStats>, crate::common::timer::TimerHandle)>,
     #[cfg(windows)]
@@ -542,44 +541,19 @@ impl TunDevice {
 
     #[cfg(windows)]
     fn start_windows(&mut self) -> Result<()> {
-        use crate::netstack::wintun_embed;
-        use wintun_bindings::Adapter;
         const RING_CAPACITY: u32 = 4 * 1024 * 1024;
-
-        let dll_path = match wintun_embed::ensure_wintun_available() {
-            Ok(path) => path,
-            Err(_) => wintun_embed::download_wintun_dll()?,
-        };
-
-        info!("Loading wintun.dll from {:?}", dll_path);
-
-        let wintun = unsafe {
-            wintun_bindings::load_from_path(&dll_path)
-                .map_err(|e| NetStackError::TunError(format!("Failed to load wintun.dll: {}", e)))?
-        };
-
-        let adapter = match Adapter::open(&wintun, &self.config.name) {
-            Ok(adapter) => {
-                info!("Opened existing adapter: {}", self.config.name);
-                adapter
-            }
-            Err(_) => {
-                info!("Creating new adapter: {}", self.config.name);
-                Adapter::create(&wintun, &self.config.name, "Corduit", None).map_err(|e| {
-                    NetStackError::TunError(format!("Failed to create adapter: {}", e))
-                })?
-            }
-        };
-
-        let session = adapter
-            .start_session(RING_CAPACITY)
-            .map_err(|e| NetStackError::TunError(format!("Failed to start session: {}", e)))?;
-
-        // Acquire the exclusive session before touching a reusable adapter.
-        // Keep the adapter alive through rollback, including worker failures.
-        self.windows_session = Some(session.clone());
-        // SAFETY: WintunGetAdapterLUID initializes the full union.
-        let id = unsafe { adapter.get_luid().Value };
+        let adapter =
+            crate::wintun::Adapter::open_or_create(&self.config.name).map_err(|error| {
+                NetStackError::TunError(format!(
+                    "Cannot open or create adapter {:?}: {error}",
+                    self.config.name
+                ))
+            })?;
+        let id = adapter.luid();
+        let session = Arc::new(adapter.start_session(RING_CAPACITY).map_err(|error| {
+            NetStackError::TunError(format!("Cannot register Wintun rings: {error}"))
+        })?);
+        self.windows_session = Some(Arc::clone(&session));
         let settings = self
             .windows_settings
             .insert(Box::new(super::windows_route::AdapterSettings::new(id)));
@@ -688,10 +662,8 @@ impl TunDevice {
                                 warn!("Discarding oversized Wintun packet");
                                 continue;
                             };
-                            match session_write.allocate_send_packet(len) {
-                                Ok(mut send_packet) => {
-                                    send_packet.bytes_mut().copy_from_slice(&packet);
-                                    session_write.send_packet(send_packet);
+                            match session_write.send_packet(&packet) {
+                                Ok(()) => {
                                     write_stats.driver_sent.fetch_add(1, Ordering::Relaxed);
                                     write_stats
                                         .driver_sent_bytes
@@ -708,7 +680,7 @@ impl TunDevice {
                                         .driver_send_errors
                                         .fetch_add(1, Ordering::Relaxed);
                                     if let Some(suppressed) = failures.admit() {
-                                        warn!(%error, suppressed, "Wintun send allocation failed");
+                                        warn!(%error, suppressed, "Wintun send failed");
                                     }
                                 }
                             }
@@ -719,7 +691,9 @@ impl TunDevice {
                 }
                 shutdown_write.cancel();
                 running_write.store(false, Ordering::Release);
-                let _ = session_write.shutdown();
+                if let Err(error) = session_write.shutdown() {
+                    warn!(%error, "Failed to wake the Wintun reader");
+                }
                 info!("TUN write task stopped");
             })
             .map_err(NetStackError::Io)?;
@@ -1190,7 +1164,9 @@ impl TunDevice {
 
         #[cfg(windows)]
         if let Some(session) = &self.windows_session {
-            let _ = session.shutdown();
+            if let Err(error) = session.shutdown() {
+                warn!(%error, "Failed to signal Wintun shutdown");
+            }
             if self.windows_settings.is_none() {
                 self.windows_session = None;
             }

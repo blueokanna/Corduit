@@ -130,6 +130,13 @@ Ubuntu 上两个非特权 LocalSend CLI 1.19.1 对端在由 veth 连接的网络
 | Android | API 35 模拟器通过 root TUN 的 DNS 及停机验证。UID 标记试验在 `BPF_LINK_CREATE` 返回 `EPERM`，仍需支持该操作的设备。[UID 策略测试](../tests/linux_tun/ebpf.rs) |
 | Apple | 较早的交叉编译覆盖 macOS 与 iOS。Windows 上的可移植 Swift 测试通过分批收包、背压和应用范围校验。签名设备上的实际流量及 MDM 按应用配置仍需验证。[Packet Tunnel](Apple-Packet-Tunnel.zh-CN.md) |
 
+Windows 原生后端分两层验证。`cargo test --locked --all-features --lib wintun::` 检查环形缓冲区布局、跨界读写、发布顺序和停机唤醒，运行时不会创建网卡。以下两项需要在可重置的 Windows 测试机中使用管理员 PowerShell 执行。第一项通过临时网卡收发本地 ICMP 回显报文。第二项验证双栈转发及适配器配置恢复。测试可能将签名驱动包导入系统驱动存储区。
+
+```powershell
+cargo test --locked --all-features --lib -- --ignored --exact wintun::verification::live_adapter_round_trip
+cargo test --locked --all-features --lib -- --ignored --exact netstack::windows_route::adapter::integration::wintun_egress_and_restoratio
+```
+
 ### ArcadiaPlus 联调
 
 较早的 Windows 联调中，默认与全特性动态库均通过 65 项 Rust 测试、57 项 Flutter 集成测试及一项独立的打包 WASM 测试。Flutter 全量测试通过 768 项、跳过 14 项。Android 模拟器覆盖发现、VPN 切网及严格 DNS。鸿蒙 ARM64 安装包与桥接库已在 Windows 检查，设备授权、系统信任源及 VPN 流量仍需签名设备验证。[Windows 联调记录](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/windows-hot24-arcadia.txt) · [鸿蒙打包记录](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/ohos-hot15-arm64.txt)

@@ -41,7 +41,7 @@ flowchart LR
 
 | 平台 | 宿主要求 |
 | --- | --- |
-| Windows | 提供 Wintun，并具备配置适配器和路由的权限。 |
+| Windows | 内置 Rust Wintun 后端，支持原生 x64 与 ARM64。创建适配器和配置路由需要管理员权限。 |
 | Linux、macOS 与 BSD | 提供 TUN 访问权限及路由管理权限。 |
 | Android 与鸿蒙 | 取得 VPN 授权，提供描述符和上游套接字保护。 |
 | Apple 网络扩展 | 使用已签名的 Packet Tunnel 扩展，由系统管理隧道设置。iOS 和 iPadOS 按应用选流需 MDM。[集成方式](Apple-Packet-Tunnel.zh-CN.md) |

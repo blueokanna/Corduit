@@ -386,12 +386,13 @@ jobs:
             exec python3 scripts/check_tunnel_peers.py --assets "$1" --library "$2"
           ' sh "$assets" "$PWD/target/debug/libcorduit.so"
 
-      - name: Verify Windows WFP sessions and dual-stack traffic on a disposable Wintun
+      - name: Verify native Wintun packet I/O, WFP sessions and dual-stack routing
         if: runner.os == 'Windows' && !cancelled() && steps.native_all_features.outcome == 'success'
         shell: pwsh
         timeout-minutes: 5
         run: |
           $cases = @(
+            'wintun::verification::live_adapter_round_trip',
             'netstack::wfp::tests::dynamic_session_installs_and_removes_only_its_own_filters',
             'netstack::windows_route::adapter::integration::wintun_egress_and_restoration'
           )

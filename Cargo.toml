@@ -62,8 +62,7 @@ std = [
     "dep:libc",
     "dep:fastun",
     "dep:xxhash-rust",
-    "dep:wintun-bindings",
-    "dep:tempfile",
+    "dep:windows-sys",
     "dep:windows",
     "dep:jni",
     "dep:tracing-android",
@@ -158,7 +157,9 @@ curve25519-dalek = { version = "5.1.1", default-features = false, features = [
     "zeroize",
 ], optional = true }
 zeroize = { version = "1.9", optional = true }
-ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"], optional = true }
+ml-kem = { version = "0.3.4", default-features = false, features = [
+    "zeroize",
+], optional = true }
 
 # --- networking / system (std only) -----------------------------------------
 bytes = { version = "1", default-features = false, optional = true }
@@ -202,8 +203,25 @@ sysinfo = { version = "0.40.5", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
-wintun-bindings = { version = "0.7.41", default-features = false, optional = true }
-tempfile = { version = "3.27", optional = true }
+windows-sys = { version = "0.101.0", default-features = false, optional = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Enumeration_Pnp",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 libc = { version = "0.2", default-features = false, optional = true }
 windows = { version = "0.101.0", default-features = false, optional = true, features = [
     "std",

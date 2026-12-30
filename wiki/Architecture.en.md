@@ -22,6 +22,7 @@ The diagram shows runtime calls. Run `cargo test --locked --no-default-features 
 | `runtime` | Own the default instance and coordinate process APIs, platform sockets, and routes. |
 | `engine` | Build listeners, rules, and outbounds. Refreshes reuse unchanged nodes and rebuild the affected group dependencies. |
 | `dns` | Compile split DNS, proxy-node, and direct policies. Cache entries by resolver role and upstream group, and retire old answers on network change. |
+| `wintun` | Own the Windows software adapter, signed driver package and packet rings. Expose a session and borrowed receive packets to `netstack`. |
 | `netstack` | Handle TUN, IPv4 and IPv6 reassembly, userspace forwarding, and Fake-IP leases. |
 | `protocol`, `common` | Frame protocols and handle handshakes, dialing, sockets, and relays. |
 

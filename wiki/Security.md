@@ -24,7 +24,7 @@
 
 Courierust 1.1.4 处理 HTTP 下载、常规 TLS 和 gRPC 的 protobuf、元数据及状态码。需要指定 DNS 时，内核先通过当前出口拨号，再把套接字交给 Courierust 的 HTTP/1.1 连接，保留域名、Host 和 TLS 证书校验。重定向链共用截止时间，最多跟随 8 次跳转，拒绝 URL 凭据和 HTTPS 到 HTTP 的降级。常规 TLS 连接器按当前 Unix 秒刷新证书验证时间，系统时钟回拨也会刷新。TLS 入站由 Courierust 处理重试握手与 ClientHello 分片，Vision 在切换到直接转发前按记录限制读取范围。Xray 增量分帧、REALITY 和特定 ClientHello 扩展仍由协议实现处理。
 
-Windows 自动下载仅接受固定的 Wintun 0.14.1 官方归档，上限为 8 MiB。内核在内存中核对整个 ZIP 的 SHA-256，再使用 Courierust 解压目标架构对应的固定 DEFLATE 字节段，复核 DLL 长度和 SHA-256，最后以不覆盖已有文件的方式发布。升级时须同时更新 URL、归档摘要和四种架构的字节范围、长度与摘要。可将 `CORDUIT_WINTUN_ARCHIVE` 指向官方 ZIP 后执行 `cargo test --locked --all-features --lib verified_wintun_members -- --ignored` 验证归档。
+Windows TUN 的用户态代码直接编入内核。构建时内置 x64 和 ARM64 两套 Wintun 0.14 驱动包。仅在创建适配器且驱动存储区缺少兼容版本时，内核才会将当前架构的目录文件、驱动和安装信息写入仅系统与管理员可访问的临时目录，并交由 Windows SetupAPI 验证和导入。临时文件随操作结束清理，已安装的驱动包可被其他适配器复用。
 
 ## 监听器和组网服务
 

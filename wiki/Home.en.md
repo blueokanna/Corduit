@@ -74,7 +74,7 @@ Verify routing exclusions, bootstrap DNS, and the physical gateway before starti
 
 | Platform | Host requirements |
 | --- | --- |
-| Windows | Wintun and permission to configure the adapter and routes. |
+| Windows | Native x64 or ARM64 process. The built-in Rust Wintun backend requires elevation to create adapters and configure routes. |
 | Linux, macOS, and BSD | TUN access and route permissions. |
 | Android and HarmonyOS | VPN authorization, descriptor, and upstream socket protection. |
 | Apple Network Extension | Signed Packet Tunnel extension and platform-managed tunnel settings. iOS and iPadOS per-app routing requires MDM. [Integration](Apple-Packet-Tunnel.md) |

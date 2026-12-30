@@ -408,8 +408,6 @@ fn dispatch_with_context(
 
         // ---- wintun / TUN status ----
         "is_wintun_available" => value(&runtime::is_wintun_available()),
-        "get_wintun_dll_path" => value(&runtime::get_wintun_dll_path()),
-        "ensure_wintun_dll" => call(runtime::ensure_wintun_dll()),
         "enable_tun_mode" => call(runtime::enable_tun_mode()),
         "enable_tun_mode_with_mode" ["mode"] => {
             let mode = args.string("mode")?;
@@ -612,8 +610,6 @@ pub const CORDUIT_METHODS: &[&str] = &[
     "get_connection_stats",
     // wintun / TUN status
     "is_wintun_available",
-    "get_wintun_dll_path",
-    "ensure_wintun_dll",
     "enable_tun_mode",
     "enable_tun_mode_with_mode",
     "disable_tun_mode",

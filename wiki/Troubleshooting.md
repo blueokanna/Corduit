@@ -6,9 +6,9 @@
 
 若 Rust 报告 `no_std` 属性位于非 crate 根模块，核对检出的修订及本地补丁。Corduit 在 `src/lib.rs` 根据 `std` 特性设置该属性。[构建边界](Architecture.md#协议库与构建边界)
 
-### Windows 无法加载 Wintun
+### Windows 无法启动 TUN
 
-Windows TUN 需要与进程架构匹配的 `wintun.dll`。`netstack::ensure_wintun` 会在缺失时尝试下载。离线部署请从 [Wintun 官网](https://www.wintun.net/) 获取驱动并放在可执行文件目录。仅使用代理入站时无需 Wintun。
+先调用 `is_wintun_available` 核对架构，再检查宿主进程是否已提升权限。Windows 10/11 需要原生 x64 或 ARM64 进程。创建适配器时，系统会按需从内置包安装签名驱动。若被设备安装策略拒绝，请查看 `%SystemRoot%\INF\setupapi.dev.log` 中对应的 `Wintun` 条目。仅使用本地代理入站时无需安装驱动。
 
 ### 交叉编译缺少编译器或头文件
 
