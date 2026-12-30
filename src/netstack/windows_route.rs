@@ -79,8 +79,29 @@ fn restore(
     Ok(())
 }
 
-fn needs_discovery_route(table_interface: Option<u32>, tun: u32, socket_uses_tun: bool) -> bool {
-    table_interface.map_or(socket_uses_tun, |index| index == tun)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscoveryPath {
+    Tunnel,
+    Loopback,
+    Other,
+}
+
+impl DiscoveryPath {
+    fn from_source(source: IpAddr, tun: u64) -> Result<Self, String> {
+        if source.is_loopback() {
+            Ok(Self::Loopback)
+        } else if native::source_on_adapter(source, tun)? {
+            Ok(Self::Tunnel)
+        } else {
+            Ok(Self::Other)
+        }
+    }
+
+    fn needs_route(self, table_interface: Option<u32>, tun: u32) -> bool {
+        // Locally joined groups can return interface zero and a loopback source.
+        // Preserve a real route selected by another application.
+        table_interface.map_or(self != Self::Other, |index| index == tun)
+    }
 }
 
 impl WindowsRouteManager {
@@ -263,15 +284,17 @@ impl WindowsRouteManager {
         route: Route,
     ) -> Result<(), String> {
         let table_interface = native::best_ipv4_interface(destination)?;
-        let socket_uses_tun = native::multicast_uses_adapter(destination, tun).unwrap_or(false);
-        if needs_discovery_route(table_interface, index, socket_uses_tun) {
+        let path = native::multicast_source(destination)
+            .and_then(|source| DiscoveryPath::from_source(source, tun))
+            .unwrap_or(DiscoveryPath::Other);
+        if path.needs_route(table_interface, index) {
             let route = Route {
                 prefix: IpAddr::V4(destination).into(),
                 ..route
             };
             self.record_route(route, true)?;
         }
-        if socket_uses_tun {
+        if path == DiscoveryPath::Tunnel {
             refresh_group(index, destination)?;
         }
         Ok(())

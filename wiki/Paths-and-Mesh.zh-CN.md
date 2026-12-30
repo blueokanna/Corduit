@@ -219,7 +219,7 @@ Windows 宿主先启动回环 HTTP 或 mixed 监听，再经进程内 FFI 调用
 
 保持默认的局域网绕过策略以便附近设备发现和直连。Linux 上的[官方 LocalSend 双向传输](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/linux-052-localsend.txt)同时验证了普通路由和严格路由。若显式捕获局域网单播，需另行检查访问策略。跨 VLAN、无线客户端隔离或主机防火墙仍可能阻断发现或文件传输。
 
-在 Windows 上，Corduit 会在启动 Wintun 前记录原有的 IPv4 组播网卡。找到这张网卡时，Corduit 发往 LocalSend、mDNS、LLMNR 和 SSDP 的 UDP 套接字通过 `IP_MULTICAST_IF` 选择它。启用自动路由时，Corduit 还会修复受影响的主机路由并刷新 Wintun 上相应地址的目标缓存，停用时只删除自己添加的路由。Windows 可能将已加入的组播组视为本机地址，导致其他应用仍选中 Wintun。若其他应用无法发现设备，可在该应用的网络设置中手动选择局域网网卡。
+在 Windows 上，Corduit 会在启动 Wintun 前记录原有的 IPv4 组播网卡。找到这张网卡时，Corduit 发往 LocalSend、mDNS、LLMNR 和 SSDP 的 UDP 套接字通过 `IP_MULTICAST_IF` 选择它。启用自动路由后，若系统路由指向 Wintun，或系统未返回接口号且套接字选中了 Wintun 或回环地址，Corduit 会补充物理网卡的主机路由。Corduit 会刷新 Wintun 的旧目标缓存，停用时只删除自己添加的路由。Windows 可能将已加入的组播组视为本机地址，导致其他应用仍选中 Wintun 或回环地址。若其他应用无法发现设备，可在该应用的网络设置中手动选择局域网网卡。
 
 TUN 收到组播、未指定地址和已知广播地址的 UDP 包时会先过滤，避免这些包进入 DNS 或 SOCKS5 处理流程。Fake-IP 不分配地址池和网卡前缀的定向广播地址。在较大的子网中，以 `.255` 结尾的地址仍可能是有效主机地址。[四轮 Wintun 交替测试](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-unicast.txt)中，更新后每轮过滤 20 个非单播包。相同的 DNS 和 TCP 负载每轮创建的 UDP 中继关联从 1,024 个降到 0 个，该虚拟机的进程私有提交内存中位数从 147,812,352 字节降到 13,576,192 字节。
 

@@ -45,16 +45,12 @@ pub(in crate::netstack) fn alias(index: u32) -> Result<String, String> {
     String::from_utf16(&name[..len]).map_err(|e| e.to_string())
 }
 
-pub(super) fn multicast_uses_adapter(
-    destination: Ipv4Addr,
-    interface: u64,
-) -> Result<bool, String> {
+pub(super) fn multicast_source(destination: Ipv4Addr) -> Result<IpAddr, String> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|error| error.to_string())?;
     socket
         .connect((destination, 53317))
         .map_err(|error| error.to_string())?;
-    let source = socket.local_addr().map_err(|error| error.to_string())?.ip();
-    source_on_adapter(source, interface)
+    Ok(socket.local_addr().map_err(|error| error.to_string())?.ip())
 }
 
 pub(super) fn source_on_adapter(source: IpAddr, interface: u64) -> Result<bool, String> {

@@ -3,7 +3,7 @@
 use super::{AF_INET, AF_INET6, Dns, read};
 use crate::common::socket::udp_bind_for;
 use crate::netstack::windows_route::{
-    DISCOVERY, Network, OwnedAddress, Route, WindowsRouteManager, luid, native,
+    DISCOVERY, DiscoveryPath, Network, OwnedAddress, Route, WindowsRouteManager, luid, native,
 };
 use crate::netstack::{TunConfig, TunDevice, solidtcp, wfp::AppRouteGuard, wintun_embed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
@@ -58,9 +58,9 @@ fn client(mode: &str) {
     }
 }
 
-// Check the connected sender's own source before joining on that address.
-// A second, unconnected socket can have a different multicast interface.
-fn discovery_exchange(group: Ipv4Addr, physical: u64, sender: UdpSocket) {
+// Use one socket for both the route probe and the exchange. Report an
+// off-interface source before joining, so the listener cannot mask it.
+fn discovery_exchange(group: Ipv4Addr, physical: u64, sender: UdpSocket) -> Result<(), Ipv4Addr> {
     let listener = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let timeout = Duration::from_secs(3);
     listener.set_read_timeout(Some(timeout)).unwrap();
@@ -70,10 +70,9 @@ fn discovery_exchange(group: Ipv4Addr, physical: u64, sender: UdpSocket) {
     let IpAddr::V4(source) = sender.local_addr().unwrap().ip() else {
         unreachable!()
     };
-    assert!(
-        native::source_on_adapter(source.into(), physical).unwrap(),
-        "{group} used {source} outside the original adapter"
-    );
+    if !native::source_on_adapter(source.into(), physical).unwrap() {
+        return Err(source);
+    }
     listener.join_multicast_v4(&group, &source).unwrap();
     sender.set_multicast_loop_v4(true).unwrap();
     sender.set_multicast_ttl_v4(1).unwrap();
@@ -92,6 +91,7 @@ fn discovery_exchange(group: Ipv4Addr, physical: u64, sender: UdpSocket) {
     let (n, from) = reply.recv_from(&mut data).unwrap();
     assert_eq!(&data[..n], &probe);
     assert_eq!(from.port(), port);
+    Ok(())
 }
 
 fn discovery_socket(group: Ipv4Addr) -> UdpSocket {
@@ -138,7 +138,7 @@ fn discovery_pins_are_scoped_to_the_group_and_owner() {
     for group in DISCOVERY {
         let sender = discovery_socket(group);
         assert_eq!(multicast_index(&sender), 1);
-        discovery_exchange(group, loopback, sender);
+        discovery_exchange(group, loopback, sender).unwrap();
     }
     for other in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 1, 2, 3)] {
         assert_eq!(multicast_index(&discovery_socket(other)), 0);
@@ -214,8 +214,8 @@ fn wintun_egress_and_restoration() {
         );
         for group in DISCOVERY {
             println!(
-                "initial group={group} Wintun={} route={:?}",
-                native::multicast_uses_adapter(group, id).unwrap(),
+                "initial group={group} path={:?} route={:?}",
+                DiscoveryPath::from_source(native::multicast_source(group).unwrap(), id).unwrap(),
                 native::best_ipv4_interface(group).unwrap()
             );
         }
@@ -226,28 +226,32 @@ fn wintun_egress_and_restoration() {
         assert_eq!(dns.read().unwrap(), [resolver]);
         for group in DISCOVERY {
             let table = native::best_ipv4_interface(group).unwrap();
-            let default_tun = native::multicast_uses_adapter(group, id).unwrap();
-            if default_tun {
+            let unpinned = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+            let default = discovery_exchange(group, route.interface, unpinned);
+            if let Err(source) = default {
                 // Winsock may treat joined groups as local even with a physical /32.
-                assert_eq!(table, None, "{group} still routed through Wintun");
+                let path = DiscoveryPath::from_source(source.into(), id).unwrap();
+                assert!(matches!(
+                    path,
+                    DiscoveryPath::Tunnel | DiscoveryPath::Loopback
+                ));
+                assert_eq!(table, None, "unexpected route for {group} via {path:?}");
                 let host = Route {
                     prefix: IpAddr::V4(group).into(),
                     ..route
                 };
                 assert!(host.exists().unwrap(), "missing physical route for {group}");
-            } else {
-                discovery_exchange(
-                    group,
-                    route.interface,
-                    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap(),
-                );
+                println!("local group={group} default={path:?} physical_host_route=verified");
             }
             let sender = discovery_socket(group);
             let interface = multicast_index(&sender);
             assert_eq!(interface, physical.InterfaceIndex);
-            discovery_exchange(group, route.interface, sender);
+            discovery_exchange(group, route.interface, sender).unwrap_or_else(|source| {
+                panic!("Corduit sent {group} via off-interface source {source}")
+            });
             println!(
-                "discovery={group} multicast=received unicast=received default_tun={default_tun} route={table:?} interface={interface}"
+                "discovery={group} multicast=received unicast=received default_lan={} route={table:?} interface={interface}",
+                default.is_ok()
             );
         }
         owned

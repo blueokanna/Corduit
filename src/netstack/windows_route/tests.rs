@@ -4,10 +4,14 @@ use super::*;
 fn discovery_uses_the_socket_path_when_windows_has_no_route_interface() {
     let tun = 17;
     let physical = 9;
-    assert!(needs_discovery_route(None, tun, true));
-    assert!(!needs_discovery_route(None, tun, false));
-    assert!(needs_discovery_route(Some(tun), tun, false));
-    assert!(!needs_discovery_route(Some(physical), tun, true));
+    let local = DiscoveryPath::from_source(Ipv4Addr::LOCALHOST.into(), 0).unwrap();
+    assert_eq!(local, DiscoveryPath::Loopback);
+    for path in [local, DiscoveryPath::Tunnel] {
+        assert!(path.needs_route(None, tun));
+        assert!(!path.needs_route(Some(physical), tun));
+    }
+    assert!(!DiscoveryPath::Other.needs_route(None, tun));
+    assert!(DiscoveryPath::Other.needs_route(Some(tun), tun));
 }
 
 #[test]
