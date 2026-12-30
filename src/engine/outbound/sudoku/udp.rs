@@ -12,19 +12,25 @@ pub(super) struct Association {
 
 impl Drop for Association {
     fn drop(&mut self) {
-        if matches!(
-            self.tunnel.options.mask,
-            HttpMask::WebSocket { .. } | HttpMask::StreamOne { .. }
-        ) && !self.tunnel.failed
-        {
-            // A one-shot exchange has no relay loop to end the framed request.
-            if self
+        let websocket = match self.tunnel.options.mask {
+            HttpMask::WebSocket { .. } => true,
+            HttpMask::StreamOne { .. } => false,
+            _ => return,
+        };
+        if self.tunnel.failed
+            || self
                 .tunnel
                 .set_write_timeout(Some(Duration::from_millis(100)))
-                .is_ok()
-            {
-                let _ = self.tunnel.finish_write();
-            }
+                .is_err()
+        {
+            return;
+        }
+        // No replies remain after the association is dropped. WebSocket needs
+        // a full Close here, while stream-one ends its chunked HTTP upload.
+        if websocket {
+            let _ = self.tunnel.shutdown(Shutdown::Both);
+        } else {
+            let _ = self.tunnel.finish_write();
         }
     }
 }

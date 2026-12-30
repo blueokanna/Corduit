@@ -585,11 +585,9 @@ fn native_sudoku_tcp_and_datagrams() {
         let mut data = vec![0; 65534];
         getrandom::fill(&mut data).unwrap();
         stream.write_all(&data).unwrap();
-        if ws {
-            stream.flush().unwrap();
-        } else {
-            stream.finish_write().unwrap();
-        }
+        // An upload EOF must leave the WebSocket open for the echo, unlike
+        // dropping the completed UDP associations below.
+        stream.finish_write().unwrap();
         let mut echoed = Vec::new();
         stream.read_to_end(&mut echoed).unwrap();
         assert_eq!(proxy.table.get().is_some(), !packed_up || mode == "pure");
