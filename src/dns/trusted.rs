@@ -350,28 +350,6 @@ mod tests {
         });
     }
 
-    // A port selected for one transport may already be reserved for the other.
-    // Acquire both sockets before starting any worker or arming the resolver.
-    fn loopback_pair() -> (std::net::TcpListener, std::net::UdpSocket) {
-        for attempt in 1..=16 {
-            let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            match std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
-                Ok(udp) => return (tcp, udp),
-                Err(err)
-                    if attempt < 16
-                        && matches!(
-                            err.kind(),
-                            io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                        ) =>
-                {
-                    continue;
-                }
-                Err(err) => panic!("cannot reserve a shared DNS port: {err}"),
-            }
-        }
-        unreachable!()
-    }
-
     fn poisoned_answer() -> recurse_x::Record {
         recurse_x::Record {
             name: Name::from_ascii("example.test").expect("a record name"),
@@ -537,7 +515,7 @@ mod tests {
     fn truncated_udp_uses_the_same_tcp_endpoint() {
         use std::io::{Read, Write};
         let _exclusive = exclusive();
-        let (server, udp) = loopback_pair();
+        let (_, (server, udp)) = crate::common::socket::reserve_tcp_udp();
         serve_udp(udp, |query| {
             let mut reply = Message::new(query.id);
             reply.flags.qr = true;

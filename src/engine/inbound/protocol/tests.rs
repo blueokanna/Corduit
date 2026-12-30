@@ -2,7 +2,7 @@ mod sip022;
 mod snell;
 
 use super::*;
-use crate::common::socket::reserve_test_port;
+use crate::common::socket::{reserve_tcp_udp, reserve_test_port};
 use crate::engine::config::{Config, InboundType, listener_options::TlsOptions as Settings};
 use crate::engine::network::InstanceNetwork;
 use crate::engine::outbound::TargetAddr;
@@ -245,10 +245,8 @@ fn rejects_truncation_unsupported_commands_and_invalid_addresses() {
 }
 
 fn loopback_pair() -> (TcpListener, SocketAddr, UdpSocket) {
-    reserve_test_port(|port| {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        Ok((TcpListener::bind(addr)?, addr, UdpSocket::bind(addr)?))
-    })
+    let (port, (tcp, udp)) = reserve_tcp_udp();
+    (tcp, SocketAddr::from(([127, 0, 0, 1], port)), udp)
 }
 
 #[test]

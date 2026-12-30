@@ -72,6 +72,7 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Test all features
+        id: native_all_features
         run: cargo test --locked --workspace --all-features
 
       - name: Link and run the C ABI contract
@@ -384,7 +385,7 @@ jobs:
           ' sh "$assets" "$PWD/target/debug/libcorduit.so"
 
       - name: Verify Windows WFP sessions and dual-stack traffic on a disposable Wintun
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !cancelled() && steps.native_all_features.outcome == 'success'
         shell: pwsh
         timeout-minutes: 5
         run: |

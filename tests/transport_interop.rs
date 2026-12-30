@@ -15,25 +15,9 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[path = "../src/engine/outbound/test_peer.rs"]
 mod test_peer;
-
-fn reserve_tcp_udp() -> (u16, (TcpListener, UdpSocket)) {
-    // TCP and UDP have independent port allocations. A TCP-only reservation
-    // can collide with the UDP origin or a peer's previous association.
-    for _ in 0..32 {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = udp.local_addr().unwrap();
-        match TcpListener::bind(addr) {
-            Ok(tcp) => return (addr.port(), (tcp, udp)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::AddrInUse | ErrorKind::PermissionDenied
-                ) => {}
-            Err(error) => panic!("Cannot reserve TCP port at {addr}: {error}"),
-        }
-    }
-    panic!("Could not reserve a loopback port for both TCP and UDP");
-}
+#[path = "../src/common/socket/test_port.rs"]
+mod test_port;
+use test_port::reserve_tcp_udp;
 
 fn check_tcp(proxy: &dyn OutboundProxy, http: &TcpListener, chained: bool) {
     probe_tcp(proxy, http, chained, WAIT).unwrap();
@@ -603,8 +587,7 @@ fn check_clash_client(binary: &str, args: &[&str], uot: Option<u8>) {
         .outbound_manager()
         .get_proxy("peer")
         .unwrap();
-    // mihomo binds the SOCKS port before its tunnel starts accepting work.
-    // Probe a separate origin so a startup reset cannot consume a test case.
+
     let deadline = Instant::now() + WAIT;
     loop {
         assert!(peer.0.try_wait().unwrap().is_none(), "{binary} exited");

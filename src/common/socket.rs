@@ -26,9 +26,13 @@ use super::CancellationToken;
 mod dial;
 #[cfg(any(unix, windows))]
 mod race;
+#[cfg(test)]
+mod test_port;
 pub mod transport;
 pub use dial::{DialContext, DnsRole, HostResolver, set_tcp_concurrent, tcp_concurrent};
 pub(crate) use dial::{DialSettings, register_default_resolver, register_physical_dns};
+#[cfg(test)]
+pub(crate) use test_port::{reserve_tcp_udp, reserve_test_port};
 
 /// Ceiling on how many addresses are dialled concurrently.
 ///
@@ -380,10 +384,7 @@ pub(crate) fn connect_addr_with_cancel(
     }
     let (sock, addr) = tcp_socket(*addr)?;
     sock.connect_timeout(&addr.into(), timeout)?;
-    // Winsock can report writability before a duplicate inherits the connected
-    // state. As in race::Attempt::finish, confirm the peer on the original
-    // socket. Otherwise the duplicate can send data but fail SD_SEND with
-    // WSAENOTCONN, leaving a peer that reads through FIN waiting indefinitely.
+
     #[cfg(windows)]
     sock.peer_addr()?;
     finish_tcp(sock, addr)
@@ -479,8 +480,6 @@ fn connect_host_with(
         return connect_first(&addrs, remaining, cancel);
     }
 
-    // Serial mode still needs an early attempt on the other family. In
-    // particular, a long list of unreachable A records must not starve AAAA.
     let dual_stack = promote_alternate_family(&mut addrs);
     let mut last = None;
     for (index, addr) in addrs.iter().enumerate() {
@@ -697,7 +696,6 @@ fn dispatch_cancellable_lookup<T: Send + 'static>(
             "too many pending diagnostic or relay lookups",
         )
     })?;
-    // A weak sender preserves disconnection if the resolver unwinds.
     let tx = std::sync::Arc::new(tx);
     let wake = std::sync::Arc::downgrade(&tx);
     let registration = token.on_cancel_scoped(move || {
@@ -881,7 +879,6 @@ fn resolve_host_all_with(
     timeout: Duration,
     engine: impl FnOnce(&str, u16) -> Option<io::Result<Vec<SocketAddr>>> + Send + 'static,
 ) -> io::Result<Vec<IpAddr>> {
-    // A single engine lookup pins both families to the same resolver across reloads.
     let cancel = DIAL_CANCEL.with_borrow(Clone::clone);
     let sockets = resolve_host_with(host, 0, timeout, cancel.as_ref(), engine)?;
     Ok(unique_addresses(sockets.into_iter().map(|s| s.ip())))
@@ -948,8 +945,6 @@ pub fn udp_bind_for(
     read_timeout: Duration,
     destination: Option<IpAddr>,
 ) -> io::Result<UdpSocket> {
-    // DIRECT and some transports supply an IPv4 wildcard even for IPv6 peers.
-    // The caller still passes the original (possibly mapped) address to connect.
     let bind = match destination {
         Some(peer) if bind.ip().is_unspecified() && bind.is_ipv6() != peer.is_ipv6() => {
             if peer.is_ipv6() {
@@ -967,7 +962,7 @@ pub fn udp_bind_for(
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     protect_socket2(&sock)?;
-    // Darwin limits each UDP send to SO_SNDBUF, typically 9 KiB by default.
+
     #[cfg(target_vendor = "apple")]
     if sock.send_buffer_size()? < u16::MAX as usize {
         sock.set_send_buffer_size(u16::MAX as usize)?;
@@ -978,8 +973,7 @@ pub fn udp_bind_for(
         }
         apply_outbound_interface(&sock, addr)?;
     }
-    // Unicast associations must own their return address. Sharing it can
-    // deliver one session's replies to a different socket.
+
     if bind.ip().is_multicast() {
         sock.set_reuse_address(true)?;
     }
@@ -1024,8 +1018,7 @@ pub(crate) fn udp_dont_fragment_v4(socket: &UdpSocket) -> io::Result<()> {
         use windows::Win32::Networking::WinSock::{
             IP_DONTFRAGMENT, IPPROTO_IP, SOCKET, setsockopt,
         };
-        // SAFETY: Winsock copies the four-byte BOOL synchronously. The
-        // borrowed socket remains valid for the duration of the call.
+
         let result = unsafe {
             setsockopt(
                 SOCKET(socket.as_raw_socket() as usize),
@@ -1050,8 +1043,6 @@ pub(crate) fn udp_dont_fragment_v4(socket: &UdpSocket) -> io::Result<()> {
         let (option, value) = (libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_DO);
         #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
         let (option, value) = (libc::IP_DONTFRAG, 1 as libc::c_int);
-        // SAFETY: both options accept a native int. The socket and scalar
-        // are borrowed until setsockopt returns and no pointer is retained.
         let result = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
@@ -1127,29 +1118,6 @@ pub fn recv_udp_timeout(sock: &UdpSocket, buf: &mut [u8], timeout: Duration) -> 
             Err(e) => return Err(e),
         }
     }
-}
-
-/// Tests that release and rebind a port race with automatic port selection.
-/// Spread initial reservations below the usual ephemeral range so one excluded
-/// block cannot exhaust all candidates. A rebind must use the original port.
-#[cfg(test)]
-pub(crate) fn reserve_test_port<T>(mut bind: impl FnMut(u16) -> io::Result<T>) -> T {
-    use std::sync::atomic::AtomicU32;
-    static OFFSET: AtomicU32 = AtomicU32::new(0);
-    for _ in 0..32 {
-        let slot = std::process::id().wrapping_add(OFFSET.fetch_add(509, Ordering::Relaxed));
-        let port = 16_384 + (slot % 16_384) as u16;
-        match bind(port) {
-            Ok(bound) => return bound,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                ) => {}
-            Err(e) => panic!("cannot reserve loopback port {port}: {e}"),
-        }
-    }
-    panic!("no available loopback port")
 }
 
 /// Hold the resolver until the caller has returned. Its late answer points
@@ -1258,8 +1226,7 @@ mod tests {
             7
         );
         release.send(()).unwrap();
-        // Only this abandoned channel could receive the late answer. The real
-        // caller would have dropped it as soon as it observed cancellation.
+
         assert_eq!(rx.recv_timeout(DIAL_TEST_TIMEOUT).unwrap().unwrap(), 42);
         let (tx, rx) = mpsc::sync_channel(1);
         let _registration = dispatch_cancellable_lookup(&LIMIT, &next, tx, || Ok(15)).unwrap();
@@ -1516,8 +1483,6 @@ mod tests {
         let mut peer = accept_dial(&listener);
         assert_round_trip(&mut connected.stream, &mut peer);
 
-        // Darwin drops SYNs that match a bound-only TCP socket in TCPS_CLOSED.
-        // An established client reserves the port without matching a new tuple.
         let destination = connected.stream.local_addr().unwrap();
         let error =
             connect_addr_with_cancel(&destination, DIAL_TEST_TIMEOUT, Some(&token)).unwrap_err();
@@ -1608,7 +1573,6 @@ mod tests {
                 drop(dial);
                 copy.set_nonblocking(true).unwrap();
                 copy.write_all(b"query").unwrap();
-                // Check the raw Winsock result before any peer lookup on the copy.
                 copy.shutdown(Shutdown::Write).unwrap();
 
                 let mut peer = accept_dial(&listener);
@@ -1701,7 +1665,6 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn racing_refills_after_asynchronous_refusals_and_reports_the_socket_error() {
-        // Keep all four non-listening client ports reserved throughout the race.
         let listener = dial_listener();
         let live = listener.local_addr().unwrap();
         let mut guards = Vec::with_capacity(MAX_CONCURRENT_DIALS);
