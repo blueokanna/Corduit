@@ -1,4 +1,6 @@
 //! The ML-KEM-768 flight over Tsubasa's authenticated initial key phase.
+use super::symbols::{Row, add_scaled, coefficients};
+use super::wire::Wire;
 use super::{Error, Result, Session, UdpSocket, check, remaining, transient};
 use crate::common::cancel::CancellationToken;
 use crate::protocol::tsubasa::{KEM, Key, OVERHEAD};
@@ -26,60 +28,9 @@ const HAVE: u8 = 5;
 
 type Symbol = [u8; SYMBOL];
 
-// Tsubasa §5.5 specifies GF(256) with polynomial 0x11d. All input to
-// these tables is public key or ciphertext material from authenticated frames.
-const fn tables() -> ([usize; 256], [u8; 510]) {
-    let mut log = [0; 256];
-    let mut exp = [0; 510];
-    let mut x = 1u16;
-    let mut i = 0;
-    while i < 255 {
-        exp[i] = x as u8;
-        exp[i + 255] = x as u8;
-        log[x as usize] = i;
-        x <<= 1;
-        if x > 255 {
-            x ^= 0x11d;
-        }
-        i += 1;
-    }
-    (log, exp)
-}
-
-static GF: ([usize; 256], [u8; 510]) = tables();
-
-fn multiply(a: u8, b: u8) -> u8 {
-    if a == 0 || b == 0 {
-        0
-    } else {
-        GF.1[GF.0[usize::from(a)] + GF.0[usize::from(b)]]
-    }
-}
-
-fn add_scaled(out: &mut [u8], input: &[u8], scale: u8) {
-    for (out, &input) in out.iter_mut().zip(input) {
-        *out ^= multiply(input, scale);
-    }
-}
-
-fn coefficients<const N: usize>(seed: u32) -> [u8; N] {
-    let mut state = (u64::from(seed) << 1) | 1;
-    std::array::from_fn(|_| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state as u8).max(1)
-    })
-}
-
-struct Row {
-    coefficients: [u8; CIPHERTEXT_COUNT],
-    symbol: Symbol,
-}
-
 #[derive(Default)]
 struct CiphertextFlight {
-    rows: [Option<Row>; CIPHERTEXT_COUNT],
+    rows: [Option<Row<CIPHERTEXT_COUNT, Symbol>>; CIPHERTEXT_COUNT],
     rank: u8,
 }
 
@@ -94,7 +45,7 @@ impl CiphertextFlight {
         let Some(payload) = rest.get(..usize::from(header[8])) else {
             return;
         };
-        let mut row = match (header[1], payload.len()) {
+        let row = match (header[1], payload.len()) {
             (CIPHERTEXT_SOURCE, PIECE) => {
                 let mut coefficients = [0; CIPHERTEXT_COUNT];
                 let Some(coefficient) = coefficients.get_mut(usize::from(header[3])) else {
@@ -112,23 +63,8 @@ impl CiphertextFlight {
             },
             _ => return,
         };
-        for (i, slot) in self.rows.iter_mut().enumerate() {
-            let scale = row.coefficients[i];
-            if scale == 0 {
-                continue;
-            }
-            if let Some(old) = slot {
-                add_scaled(&mut row.coefficients[i..], &old.coefficients[i..], scale);
-                add_scaled(&mut row.symbol, &old.symbol, scale);
-                continue;
-            }
-            let inverse = GF.1[255 - GF.0[usize::from(scale)]];
-            for value in row.coefficients[i..].iter_mut().chain(&mut row.symbol) {
-                *value = multiply(*value, inverse);
-            }
-            *slot = Some(row);
+        if row.insert(&mut self.rows) {
             self.rank += 1;
-            return;
         }
     }
 
@@ -163,8 +99,9 @@ fn source(data: &[u8]) -> Symbol {
     symbol
 }
 
-struct Exchange<'a> {
+pub(super) struct Exchange<'a> {
     socket: &'a UdpSocket,
+    wire: &'a mut Wire,
     session: &'a mut Session,
     end: Instant,
     cancel: &'a CancellationToken,
@@ -174,7 +111,28 @@ struct Exchange<'a> {
     next_padding: usize,
 }
 
-impl Exchange<'_> {
+impl<'a> Exchange<'a> {
+    pub(super) fn new(
+        socket: &'a UdpSocket,
+        wire: &'a mut Wire,
+        session: &'a mut Session,
+        end: Instant,
+        cancel: &'a CancellationToken,
+        network: u64,
+    ) -> Self {
+        Self {
+            socket,
+            wire,
+            session,
+            end,
+            cancel,
+            network,
+            packet: Vec::with_capacity(MAX_DATAGRAM),
+            padding: [0; 64],
+            next_padding: 64,
+        }
+    }
+
     fn send(&mut self, kind: u8, count: u8, index: u8, seed: u32, data: &[u8]) -> Result<()> {
         check(self.cancel, self.network)?;
         self.socket
@@ -202,7 +160,7 @@ impl Exchange<'_> {
                 &[],
             )
             .ok_or_else(|| Error::protocol("Tsubasa key exchange state invalid"))?;
-        self.socket.send(bytes)?;
+        self.wire.send(self.socket, bytes)?;
         Ok(())
     }
 
@@ -227,84 +185,74 @@ impl Exchange<'_> {
         }
         Ok(())
     }
-}
-
-pub(super) fn upgrade(
-    socket: &UdpSocket,
-    session: &mut Session,
-    chain: &Key,
-    buffer: &mut [u8],
-    end: Instant,
-    cancel: &CancellationToken,
-    network: u64,
-) -> Result<()> {
-    check(cancel, network)?;
-    let mut seed = Zeroizing::new(Seed::default());
-    getrandom::fill(seed.as_mut_slice())
-        .map_err(|_| Error::protocol("Tsubasa entropy unavailable"))?;
-    let private = DecapsulationKey::from_seed(*seed);
-    drop(seed);
-    let public = private.encapsulation_key().to_bytes();
-    let sources: [Symbol; KEY_COUNT] = std::array::from_fn(|i| {
-        let start = i * PIECE;
-        source(&public[start..(start + PIECE).min(KEY_SIZE)])
-    });
-    let mut exchange = Exchange {
-        socket,
-        session,
-        end,
-        cancel,
-        network,
-        packet: Vec::with_capacity(MAX_DATAGRAM),
-        padding: [0; 64],
-        next_padding: 64,
-    };
-    let mut flight = CiphertextFlight::default();
-    exchange.send_sources(&sources)?;
-    exchange.send_repairs(&sources, 1..KEY_COUNT as u32 + 1)?;
-    let mut retry = Duration::from_millis(250);
-    for attempt in 0..=u8::MAX {
-        let until = Instant::now() + retry.min(remaining(end)?);
-        while Instant::now() < until {
-            check(cancel, network)?;
-            socket.set_read_timeout(Some(remaining(until)?.min(super::SLICE)))?;
-            match socket.recv(buffer) {
-                Ok(n) if n <= MAX_DATAGRAM => {
-                    let Some(frame) = exchange.session.open(0, &mut buffer[..n]) else {
-                        continue;
-                    };
-                    flight.insert(frame.body);
-                    if usize::from(flight.rank) == CIPHERTEXT_COUNT {
-                        let ciphertext = flight
-                            .finish()
-                            .ok_or_else(|| Error::protocol("Invalid Tsubasa KEM symbols"))?;
-                        let secret = Zeroizing::new(private.decapsulate(&ciphertext));
-                        exchange
-                            .session
-                            .upgrade(chain, &secret[..], &public, &ciphertext)
-                            .ok_or_else(|| Error::protocol("Tsubasa key upgrade failed"))?;
-                        let confirm = exchange
-                            .session
-                            .seal(0, &mut exchange.packet, &[&[0]], 0, &[])
-                            .ok_or_else(|| Error::protocol("Tsubasa key confirmation failed"))?;
-                        socket.send(confirm)?;
-                        return Ok(());
+    pub(super) fn upgrade(mut self, chain: &Key, buffer: &mut [u8]) -> Result<()> {
+        check(self.cancel, self.network)?;
+        let mut seed = Zeroizing::new(Seed::default());
+        getrandom::fill(seed.as_mut_slice())
+            .map_err(|_| Error::protocol("Tsubasa entropy unavailable"))?;
+        let private = DecapsulationKey::from_seed(*seed);
+        drop(seed);
+        let public = private.encapsulation_key().to_bytes();
+        let sources: [Symbol; KEY_COUNT] = std::array::from_fn(|i| {
+            let start = i * PIECE;
+            source(&public[start..(start + PIECE).min(KEY_SIZE)])
+        });
+        let mut flight = CiphertextFlight::default();
+        self.send_sources(&sources)?;
+        self.send_repairs(&sources, 1..KEY_COUNT as u32 + 1)?;
+        let mut retry = Duration::from_millis(250);
+        for attempt in 0..=u8::MAX {
+            let until = Instant::now() + retry.min(remaining(self.end)?);
+            while Instant::now() < until {
+                check(self.cancel, self.network)?;
+                let wait = until
+                    .saturating_duration_since(Instant::now())
+                    .min(super::SLICE)
+                    .max(Duration::from_micros(1));
+                self.socket.set_read_timeout(Some(wait))?;
+                match self.socket.recv(buffer) {
+                    Ok(n) if n <= MAX_DATAGRAM + self.wire.overhead() => {
+                        let Some(frame) = self
+                            .wire
+                            .decode(&mut buffer[..n])
+                            .and_then(|packet| self.session.open(0, packet))
+                        else {
+                            continue;
+                        };
+                        flight.insert(frame.body);
+                        if usize::from(flight.rank) == CIPHERTEXT_COUNT {
+                            let ciphertext = flight
+                                .finish()
+                                .ok_or_else(|| Error::protocol("Invalid Tsubasa KEM symbols"))?;
+                            let secret = Zeroizing::new(private.decapsulate(&ciphertext));
+                            self.session
+                                .upgrade(chain, &secret[..], &public, &ciphertext)
+                                .ok_or_else(|| Error::protocol("Tsubasa key upgrade failed"))?;
+                            let confirm = self
+                                .session
+                                .seal(0, &mut self.packet, &[&[0]], 0, &[])
+                                .ok_or_else(|| {
+                                Error::protocol("Tsubasa key confirmation failed")
+                            })?;
+                            self.wire.send(self.socket, confirm)?;
+                            return Ok(());
+                        }
                     }
+                    Ok(_) => (),
+                    Err(e) if transient(&e) => (),
+                    Err(e) => return Err(e.into()),
                 }
-                Ok(_) => (),
-                Err(e) if transient(&e) => (),
-                Err(e) => return Err(e.into()),
             }
+            if flight.rank == 0 {
+                self.send_sources(&sources)?;
+                let start = (u32::from(attempt) + 1) * KEY_COUNT as u32 + 1;
+                self.send_repairs(&sources, start..start + KEY_COUNT as u32)?;
+            }
+            self.send(HAVE, flight.rank, attempt, 0, &[])?;
+            retry = (retry * 2).min(Duration::from_secs(1));
         }
-        if flight.rank == 0 {
-            exchange.send_sources(&sources)?;
-            let start = (u32::from(attempt) + 1) * KEY_COUNT as u32 + 1;
-            exchange.send_repairs(&sources, start..start + KEY_COUNT as u32)?;
-        }
-        exchange.send(HAVE, flight.rank, attempt, 0, &[])?;
-        retry = (retry * 2).min(Duration::from_secs(1));
+        Err(Error::network("Tsubasa key exchange expired"))
     }
-    Err(Error::network("Tsubasa key exchange expired"))
 }
 
 #[cfg(test)]

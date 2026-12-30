@@ -1,5 +1,7 @@
 //! Declarations and reassembly belong to the authenticated IP session.
+use super::fec::{self, Fec};
 use super::paths::{self, Paths};
+use super::wire::Wire;
 use super::{Error, IpAddr, Options, Result, Session, transient};
 use crate::protocol::tsubasa::{OVERHEAD, field};
 use std::time::{Duration, Instant};
@@ -13,7 +15,7 @@ const KEEPALIVE: Duration = Duration::from_secs(20);
 const PROBES_PER_SECOND: u8 = 32;
 const DECLARATION_KINDS: usize = 10;
 const MAX_REPLY: usize = 2 + 3 * DECLARATION_KINDS + 2 + 37;
-const MAX_DECLARATIONS: usize = 5 + 10 + 9 + 21; // carry, sizes, IPv4 and IPv6
+const MAX_DECLARATIONS: usize = 5 + 10 + 9 + 21 + 9; // carry, sizes, addresses and repairs
 
 struct Sizes {
     limit: usize,
@@ -105,8 +107,8 @@ fn fragment(pending: &mut Vec<Assembly>, packet: &[u8], mtu: usize) -> Option<Ve
 }
 
 fn decode(mut body: &[u8], pending: &mut Vec<Assembly>, mtu: usize) -> Option<Vec<u8>> {
-    if body.first()? & 0x3f == 7 {
-        body = body.get(7..)?;
+    if body.first()? & 0x3f == fec::SOURCE {
+        body = body.get(fec::SOURCE_HEADER..)?;
     }
     match body.first()? & 0x3f {
         1 => {
@@ -126,6 +128,8 @@ pub(super) struct Driver {
     pub(super) paths: Paths,
     pub(super) mtu: usize,
     session: Session,
+    wire: Wire,
+    fec: Option<Box<Fec>>,
     output: Vec<u8>,
     sequence: u32,
     pending: Vec<Assembly>,
@@ -144,7 +148,7 @@ pub(super) struct Driver {
 }
 
 impl Driver {
-    pub(super) fn new(mut session: Session, paths: Paths, options: &Options) -> Self {
+    pub(super) fn new(mut session: Session, wire: Wire, paths: Paths, options: &Options) -> Self {
         let now = Instant::now();
         session.add_paths(paths.len());
         let mut declarations = Vec::with_capacity(MAX_DECLARATIONS);
@@ -178,10 +182,16 @@ impl Driver {
                 }
             }
         }
+        let fec = options.fec.then(|| {
+            declarations.extend_from_slice(&[0x10, 7, 0, 1, 0, 1, 0, 0, 0]);
+            Box::new(Fec::default())
+        });
         Self {
             paths,
             mtu: options.mtu,
             session,
+            wire,
+            fec,
             output: Vec::with_capacity(WIRE),
             sequence: 0,
             pending: Vec::new(),
@@ -203,8 +213,13 @@ impl Driver {
         }
     }
 
+    fn overhead(&self) -> usize {
+        OVERHEAD + self.wire.overhead()
+    }
+
     fn send(&mut self, path: usize, parts: &[&[u8]], fields: &[u8]) -> Result<bool> {
-        let size = OVERHEAD + parts.iter().map(|s| s.len()).sum::<usize>();
+        let overhead = self.overhead();
+        let size = overhead + parts.iter().map(|s| s.len()).sum::<usize>();
         let mut combined = [0; MAX_REPLY + MAX_DECLARATIONS];
         let mut fields = fields;
         if !self.declarations.is_empty() {
@@ -217,7 +232,7 @@ impl Driver {
                 // Standalone declarations can always be padded. On a DATA or
                 // FRAG frame defer an extension that would hit the loss range.
                 if wire > self.sizes.limit
-                    || (size > OVERHEAD + 1 && self.sizes.avoid.contains(&wire))
+                    || (size > overhead + 1 && self.sizes.avoid.contains(&wire))
                 {
                     continue;
                 }
@@ -250,8 +265,8 @@ impl Driver {
             .session
             .seal(path, &mut self.output, parts, padding, fields)
             .ok_or_else(|| Error::protocol("Tsubasa key exhausted"))?;
-        match self.paths[path].socket.send(datagram) {
-            Ok(_) => {
+        match self.wire.send(&self.paths[path].socket, datagram) {
+            Ok(()) => {
                 let now = Instant::now();
                 self.sent = now;
                 if parts[0][0] == 0x43 {
@@ -281,9 +296,10 @@ impl Driver {
             self.probe_reset = now + Duration::from_secs(1);
             self.probe_budget = PROBES_PER_SECOND;
         }
+        let overhead = self.overhead();
         for entry in entries.as_chunks::<3>().0 {
             let size = number(entry);
-            if !(OVERHEAD + 7..=self.sizes.limit).contains(&size)
+            if !(overhead + 7..=self.sizes.limit).contains(&size)
                 || self.sizes.avoid.contains(&size)
             {
                 continue;
@@ -293,7 +309,7 @@ impl Driver {
                 self.emit(
                     path,
                     &[&[5], &request[1..5], &entry[..2]],
-                    size - OVERHEAD - 7,
+                    size - overhead - 7,
                     &[],
                 )?;
             }
@@ -310,6 +326,10 @@ impl Driver {
             return Err(Error::network("Tsubasa session expired"));
         }
         self.pending.retain(|a| now < a.expires);
+        if let Some(fec) = &mut self.fec {
+            fec.decoder.expire(now);
+            self.send_repair(now)?;
+        }
         if !self.declarations.is_empty() && now >= self.retry {
             let path = self.paths.select(now).unwrap_or(0);
             self.send(path, &[&[0x43]], &[])?;
@@ -356,6 +376,9 @@ impl Driver {
                 next = next.min(path.probe_due);
             }
         }
+        if let Some(deadline) = self.fec.as_ref().and_then(|fec| fec.encoder.deadline()) {
+            next = next.min(deadline);
+        }
         next.saturating_duration_since(now)
     }
 
@@ -374,6 +397,40 @@ impl Driver {
         Ok(())
     }
 
+    fn send_repair(&mut self, now: Instant) -> Result<()> {
+        if let Some((header, coded)) = self.fec.as_mut().and_then(|fec| fec.encoder.repair(now))
+            && header.len() + coded.len() + self.overhead() <= self.sizes.limit
+            && let Some(mut path) = self.paths.select(now)
+        {
+            self.send_data(&mut path, &[&header, &coded])?;
+        }
+        Ok(())
+    }
+
+    fn send_ip_frame(&mut self, path: &mut usize, parts: &[&[u8]]) -> Result<()> {
+        let overhead = self.overhead();
+        let Some(fec) = &mut self.fec else {
+            return self.send_data(path, parts);
+        };
+        let size = parts.iter().map(|part| part.len()).sum::<usize>();
+        let padding = self.sizes.padding(overhead + fec::SOURCE_HEADER + size);
+        if overhead + fec::REPAIR_OVERHEAD + size + padding > self.sizes.limit {
+            return self.send_data(path, parts);
+        }
+        // Include loss-window padding in the symbol, since peers see it as
+        // part of the frame inside FECDATA. Fields remain outside the symbol.
+        static PADDING: [u8; WIRE] = [0; WIRE];
+        let end = parts.len() + 1;
+        let mut carried = [&[][..]; 9];
+        carried[1..end].copy_from_slice(parts);
+        carried[end] = &PADDING[..padding];
+        let now = Instant::now();
+        let header = fec.encoder.source(&carried[1..=end], now);
+        carried[0] = &header;
+        self.send_data(path, &carried[..=end])?;
+        self.send_repair(now)
+    }
+
     pub(super) fn transmit(&mut self, ip: &[u8]) -> Result<()> {
         if ip.is_empty() || ip.len() > self.mtu {
             return Err(Error::protocol("Invalid Tsubasa IP datagram size"));
@@ -384,12 +441,15 @@ impl Driver {
         let seq = self.sequence.to_be_bytes();
         self.sequence = self.sequence.wrapping_add(1);
         let length = (ip.len() as u16).to_be_bytes();
-        if ip.len() + OVERHEAD + DATA <= self.sizes.limit {
-            return self.send_data(&mut path, &[&[1], &length, &seq, ip]);
+        // The repair must fit the path budget even when its longest source
+        // needs a full FRAG frame.
+        let overhead = self.overhead() + usize::from(self.fec.is_some()) * fec::REPAIR_OVERHEAD;
+        if ip.len() + overhead + DATA <= self.sizes.limit {
+            return self.send_ip_frame(&mut path, &[&[1], &length, &seq, ip]);
         }
-        let chunk = self.sizes.limit - OVERHEAD - FRAG;
+        let chunk = self.sizes.limit - overhead - FRAG;
         for (n, bytes) in ip.chunks(chunk).enumerate() {
-            self.send_data(
+            self.send_ip_frame(
                 &mut path,
                 &[
                     &[2],
@@ -417,10 +477,18 @@ impl Driver {
         }
     }
 
-    pub(super) fn receive(&mut self, path: usize, packet: &mut [u8]) -> Result<Option<Vec<u8>>> {
+    pub(super) fn receive(
+        &mut self,
+        path: usize,
+        packet: &mut [u8],
+        incoming: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        let Some(packet) = self.wire.decode(packet) else {
+            return Ok(());
+        };
         let size = packet.len();
         let Some(frame) = self.session.open(path, packet) else {
-            return Ok(None);
+            return Ok(());
         };
         let now = Instant::now();
         self.heard = now;
@@ -521,7 +589,17 @@ impl Driver {
         if kind == 4 {
             self.probe_request(path, frame.body, now)?;
         }
-        Ok(decode(frame.body, &mut self.pending, self.mtu))
+        let mut deliver = |body: &[u8]| {
+            if let Some(ip) = decode(body, &mut self.pending, self.mtu) {
+                incoming.push(ip);
+            }
+        };
+        if let Some(fec) = &mut self.fec {
+            fec.decoder.receive(frame.body, now, deliver);
+        } else {
+            deliver(frame.body);
+        }
+        Ok(())
     }
 }
 
@@ -539,7 +617,39 @@ mod tests {
         let opts = Options::parse(&nextjson::from_str(r#"{"type":"tsubasa","tag":"vpn","server":"127.0.0.1","port":12345,"ip":"10.9.1.2","ipv6":"fd09::2","password":"test"}"#).unwrap()).unwrap();
         let (client, server) = Session::test_pair();
         let paths = Paths::open(a, b.local_addr().unwrap(), 1).unwrap();
-        (Driver::new(client, paths, &opts), b, server)
+        (
+            Driver::new(client, Wire::default(), paths, &opts),
+            b,
+            server,
+        )
+    }
+
+    #[test]
+    fn tsubasa_fec_preserves_source_length_when_padding_around_a_loss_range() {
+        let (mut client, socket, mut peer) = pair();
+        client.fec = Some(Box::new(Fec::default()));
+        client.declarations.clear();
+        client.sizes = Sizes::new(70, 115, 512).unwrap();
+        client.transmit(&[7; 64]).unwrap();
+        client
+            .send_repair(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let mut buf = [0; WIRE];
+        let source_size = socket.recv(&mut buf).unwrap();
+        assert_eq!(source_size, 116);
+        let frame = peer.open(0, &mut buf[..source_size]).unwrap();
+        assert_eq!(frame.body[0], fec::SOURCE);
+        let inner_len = frame.body.len() - fec::SOURCE_HEADER;
+        let repair_size = socket.recv(&mut buf).unwrap();
+        let frame = peer.open(0, &mut buf[..repair_size]).unwrap();
+        assert_eq!(frame.body[0], 8);
+        assert_eq!(number(&frame.body[7..]), inner_len + 2);
+
+        client.sizes = Sizes::new(100, 127, 128).unwrap();
+        client.transmit(&[7; 64]).unwrap();
+        let size = socket.recv(&mut buf).unwrap();
+        let frame = peer.open(0, &mut buf[..size]).unwrap();
+        assert_eq!(frame.body[0], 1);
     }
 
     #[test]
@@ -561,7 +671,9 @@ mod tests {
             fields[7] += 1;
             fields[12..14].copy_from_slice(&(limit as u16).to_be_bytes());
             peer.seal(0, &mut request, &[&[0x43]], 0, &fields).unwrap();
-            assert!(client.receive(0, &mut request).unwrap().is_none());
+            let mut incoming = Vec::new();
+            client.receive(0, &mut request, &mut incoming).unwrap();
+            assert!(incoming.is_empty());
             let n = socket.recv(&mut buf).unwrap();
             assert!(n <= limit);
             let mut reply = peer.open(0, &mut buf[..n]).unwrap().fields;
@@ -570,7 +682,7 @@ mod tests {
             let (tag, report) = field(&mut reply).unwrap();
             assert_eq!((tag, report.len()), (1, 37));
             let expected = if limit == WIRE {
-                MAX_DECLARATIONS
+                client.declarations.len()
             } else {
                 5 + 10 + 9
             };
@@ -590,7 +702,9 @@ mod tests {
         ];
         for body in [&requests[..20], &requests[..]] {
             peer.seal(0, &mut data, &[body], 0, &[]).unwrap();
-            assert!(client.receive(0, &mut data).unwrap().is_none());
+            let mut incoming = Vec::new();
+            client.receive(0, &mut data, &mut incoming).unwrap();
+            assert!(incoming.is_empty());
         }
         for expected in [100, 100, 512] {
             let n = socket.recv(&mut out).unwrap();
@@ -605,7 +719,7 @@ mod tests {
         client.probe_budget = 1;
         client.probe_reset = Instant::now() + Duration::from_secs(1);
         peer.seal(0, &mut data, &[&requests], 0, &[]).unwrap();
-        client.receive(0, &mut data).unwrap();
+        client.receive(0, &mut data, &mut Vec::new()).unwrap();
         assert_eq!(socket.recv(&mut out).unwrap(), 100);
         assert_eq!(client.probe_budget, 0);
         socket.set_nonblocking(true).unwrap();
@@ -658,8 +772,10 @@ mod tests {
         ];
         peer.seal(0, &mut packet, &[&[0x43]], 0, &values).unwrap();
         let mut duplicate = packet.clone();
-        assert!(client.receive(0, &mut packet).unwrap().is_none());
-        assert!(client.receive(0, &mut duplicate).unwrap().is_none());
+        let mut incoming = Vec::new();
+        client.receive(0, &mut packet, &mut incoming).unwrap();
+        client.receive(0, &mut duplicate, &mut incoming).unwrap();
+        assert!(incoming.is_empty());
         assert!(client.declarations.is_empty());
         assert_eq!(client.report_interval, Duration::from_millis(250));
         assert_eq!(client.sizes.limit, 512);
@@ -685,7 +801,7 @@ mod tests {
             &[0x11, 8, 0, 1, 0, 0, 0, 0, 0, 0],
         )
         .unwrap();
-        client.receive(0, &mut packet).unwrap();
+        client.receive(0, &mut packet, &mut Vec::new()).unwrap();
         assert_eq!(client.sizes.limit, 512);
         let n = socket.recv(&mut buf).unwrap();
         assert_eq!(
@@ -712,10 +828,12 @@ mod tests {
         let (mut client, socket, mut peer) = pair();
         let mut packet = Vec::new();
         peer.seal(0, &mut packet, &[&[3]], 0, &[2, 255]).unwrap();
-        assert!(client.receive(0, &mut packet).unwrap().is_none());
+        let mut incoming = Vec::new();
+        client.receive(0, &mut packet, &mut incoming).unwrap();
+        assert!(incoming.is_empty());
         assert_eq!(client.paths[0].packets, 0);
         peer.seal(0, &mut packet, &[&[3, 2, 1]], 0, &[]).unwrap();
-        assert!(client.receive(0, &mut packet).is_err());
+        assert!(client.receive(0, &mut packet, &mut incoming).is_err());
         client.heard -= Duration::from_secs(90);
         assert!(client.maintain().is_err());
         let network = crate::common::socket::transport::begin_dial();

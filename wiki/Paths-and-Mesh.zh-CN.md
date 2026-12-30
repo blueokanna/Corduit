@@ -6,7 +6,7 @@
 
 | 能力 | 支持范围与核对依据 |
 |---|---|
-| TUN | SolidTCP、Linux fastun 和 Windows Wintun。Ubuntu 和 Windows Server 2025 来宾均实测持续下载、TCP 回显和 DNS。Windows 另验收了 WFP 动态过滤器和 Wintun 路由恢复。[Wintun 四轮交替对照](Performance.md#windows-server-2025-来宾) |
+| TUN | SolidTCP、Linux fastun 和 Windows Wintun。Ubuntu 和 Windows Server 2025 来宾均实测持续下载、TCP 回显和 DNS。Windows 另验收了 WFP 动态过滤器和 Wintun 路由恢复。[Wintun 四轮交替对照](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/wiki/Performance.md#windows-server-2025-来宾) |
 | System Proxy | Windows 当前用户默认连接的 WinINet HTTP 与 HTTPS 代理。一次性来宾已验证真实写入、默认 WinINet 客户端访问、拒绝不兼容重载、保留外部改写和正常停机恢复。通知失败与恢复重试另有[状态测试](../src/runtime/system_proxy.rs)。|
 | Mesh / WireGuard | 本地名单、双栈主机、服务端口授权、UDP 直连、认证 ICE 和可选中继。另有托管 Tailscale / Headscale 模式。私有联系人消息使用 Corduit 自定义格式。|
 | DERP Relay | 已用 Tailscale `v1.104.4` 的两个独立 `derpserver` 验证跨区域、节点重连、单侧主区域故障、对端重启后首包恢复、证书固定、Ping/Pong、大包及撤权。下文说明区域和队列边界。|
@@ -219,29 +219,22 @@ Windows 宿主先启动回环 HTTP 或 mixed 监听，再经进程内 FFI 调用
 
 保持默认的局域网绕过策略以便附近设备发现和直连。Windows Wintun 为 LocalSend、mDNS、LLMNR 和 SSDP 保留物理组播出口。Linux 上的[官方 LocalSend 双向传输](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/linux-052-localsend.txt)同时验证了普通路由和严格路由。若显式捕获局域网单播，需另行检查访问策略。跨 VLAN、无线客户端隔离或主机防火墙仍可能阻断发现或文件传输。
 
-鉴权 RPC 的 `measure_speed` 接收 `{"path":"direct"}` 或 `{"path":"proxy","tag":"office"}`。Rust 宿主在阻塞工作线程调用 `corduit::api::measure_speed(None, &cancel)`，指定代理时传入 `Some("office")`。每次测速单独创建 `corduit::common::CancellationToken`。界面由 ArcadiaPlus 等宿主应用提供。代理组实际选择 DIRECT 会报错。同一进程同时只运行一项。
+### HTTPS 测速
 
-每次使用同一条校验证书的 TLS 会话访问 `speed.cloudflare.com`，查询 `/meta`，下载 8 MiB，上传 2 MiB，必要时按 `/locations` 的 IATA 代码查城市。`latency_ms` 为元数据请求耗时，速率按有效字节和实际传输时间计算。`ip`、`isp`、`city` 属于出口，`server_operator`、`server_city`、`colo` 属于测速节点。缺失字段保留为空。受控 HTTPS 已核对两种路径、字节数和异常响应。
+`measure_speed` 使用一条已验证证书的 TLS 连接访问 `speed.cloudflare.com`，在 45 秒预算内下载 8 MiB、上传 2 MiB。`latency_ms` 记录 `/meta` 请求耗时。`ip`、`isp`、`city` 表示出口信息，`server_operator`、`server_city`、`colo` 表示测速节点。宿主负责显示结果和管理取消令牌。同一进程同时运行一项测速。
 
-[三次公网验收](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-speed.txt)使用真实 DLL 和鉴权 RPC。本机临时 sing-box 1.14.11 代理在直连时均记录到 0 次 CONNECT，代理时恰好 1 次。首次验收分别命中香港和洛杉矶节点，观察到不同的 IPv6 出口。后两次两条路径都命中香港，每次共用同一 IPv6 出口。记录省略出口地址、运营商名称和用户城市。速率受公网和测速节点状况影响。填写动态库和 sing-box 的实际路径后，执行 `python -B scripts/check_speed.py --library "$LIBRARY" --sing-box "$SING_BOX"` 可以复测，两条路径合计传输 20 MiB 测速载荷。
+| 路径 | 鉴权 RPC 参数 | Rust 工作线程调用 |
+| --- | --- | --- |
+| 直连 | `{"path":"direct"}` | `corduit::api::measure_speed(None, &cancel)` |
+| 指定代理 | `{"path":"proxy","tag":"office"}` | `corduit::api::measure_speed(Some("office"), &cancel)` |
 
-宿主可用 `corduit::api::speed_proxy_tags()` 填充代理选线列表。[公网记录](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-speed-hosts.txt)保留了直连下载 2.35 Mbps 的样本和两次 ArcadiaPlus 经 Flutter Rust Bridge 的实测。每次应用测试还检查了 TLS 握手停滞时的取消行为。测速界面由应用提供，内核没有 `/speed` 页面。
-
-一次测速共用 45 秒预算。连接过慢或停滞时可能无法完成 10 MiB 传输，失败时不显示估算速率。[后续联调](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-arcadia.txt)中直连在约 45 秒后失败，未记录具体阶段。使用同一 DLL 单独复测，直连香港、代理洛杉矶的下载分别为 65.92、2.02 Mbps。两条路径选到了不同机房，不能用这次速率之比推算代理开销。
-
-[2026-12-30 公网复测](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-speed-ack.txt)分别记录两条路径的结果。系统 DNS 返回了一个回环 IPv4 和两个无法建立连接的 IPv6 地址，直连在建连阶段超时，代理路径在 CONNECT 后的 TLS 阶段失败。给 `check_speed.py` 添加 `--alidns-ipv4` 后，临时内核和 sing-box 均使用 `https://223.5.5.5/dns-query` 查询 IPv4。两次都通过域名证书验证，命中香港 HKG，直连下载和上传为 94.88、36.68 Mbps，代理为 93.90、28.65 Mbps。两条路径共用公网出口，代理记录的 CONNECT 次数分别为 0、1。此选项只影响测试进程，产品不会自动更换用户的 DNS。
-
-测速取消和 DERP 区域退出时会唤醒 DNS 等待方。系统解析可能继续执行，迟到的结果无法触发拨号。每个进程为这些可取消查询提供 32 个名额，解析实际结束才释放。名额用尽立即报错，普通代理查询不占用这组名额。Windows 和 Unix 上，带取消令牌的 TCP 建连每次等待就绪最多 100 ms。完整停机还包含线程调度和清理时间。测速通过同步代理拨号时，取消信号只作用于本次调用，覆盖域名和 IP 字面量。异步协议和复用连接还取决于各自的取消实现。
-
-[较早的取消修订版](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-speed-cancel.txt)的直连和代理均使用 IPv6。直连香港下载/上传为 57.49/28.99 Mbps，代理洛杉矶为 2.51/11.66 Mbps。两次出口不同，临时 HTTP 代理分别记录了 0 次和 1 次 CONNECT。
-
-[TLS 调整后复测](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-speed-native.txt)，系统 DNS 下两条路径仍失败。启用 `--alidns-ipv4` 后，RPC 直连下载/上传为 83.29/76.29 Mbps，代理为 97.41/72.96 Mbps，共用 IPv4 出口，均命中香港测速节点。ArcadiaPlus 两版 DLL 的两路测速也都完成。代理仅监听 IPv6 回环，公网出口为 IPv4。这次复测无法确认当前公网 IPv6 连通性。
+宿主可通过 `corduit::api::speed_proxy_tags()` 获取可选出站标签。代理测速要求选用代理节点。启用 `dns.concurrent-encrypted-dns` 后，内核先解析目标再经指定出站建连。查询取消后，迟到结果不会启动连接。公网记录包含 IP 字面量 CONNECT 和系统 DNS 对照。[DNS 设置](Configuration.md#并发加密-dns) · [实测与复现](Verification.zh-CN.md#公网-https-测速)
 
 ## 复测入口
 
 使用 Python 3.12 或更高版本，设置 `LIBRARY` 为动态库路径，在 PowerShell 执行 `python -B scripts/check_mesh_guide.py --library "$env:LIBRARY"`。[脚本](../scripts/check_mesh_guide.py)在两个独立进程中加载上面的发布端和访问端 YAML，只为发布端固定 UDP 端口。测试生成临时密钥、分配端口，用本机 TCP 服务代替 HTTPS，无需外网。[Windows 三轮实测](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-mesh-guide.txt)分别通过 IPv4 和 IPv6 回环运行中英文示例。使用 `.mesh` 域名及两种组网地址共建立 36 条 TCP 连接，双向各 32,771 字节和服务端 FIN 均正确。
 
-[Windows 故障恢复复测](../benches/records/2026-12-30-recovery/windows-hot11-network.txt)通过 156 项联合测试。[Linux 复测](../benches/records/2026-12-30-recovery/linux-hot11-network.txt)覆盖端口保持、端口改写、首次 ICE 探测丢失、IPv6 及会话期间更换 SNAT 端口。两端均通过同一组 19 项 `derper` 互通。跨区用例核对认证后的回程，发布端延迟注册用例单独检查主区域尚未就绪时的备用路径。
+Windows 故障恢复通过 156 项联合测试。Linux 覆盖端口保持、端口改写、首次 ICE 探测超时、IPv6 以及会话期间更换 SNAT 端口。两端均通过 19 项 `derper` 互通。发布端延迟注册用例验证主区域就绪前的备用路径。[Windows 记录](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/windows-hot11-network.txt) · [Linux 记录](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/linux-hot11-network.txt)
 
 早期记录包括 [135 项联合测试](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-joint-native.txt)、[123 项联合测试](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-hosts.txt)、[注册时序问题](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-routing.txt)、[独立 derper](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/windows-052-derper-hosts.txt)、[Headscale](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/linux-052-headscale-lan.txt)、[双栈发现](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/linux-052-mesh-lan.txt)和[应用分流](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/linux-052-profile-lan.txt)。
 
@@ -249,7 +242,7 @@ Windows 宿主先启动回环 HTTP 或 mixed 监听，再经进程内 FFI 调用
 
 在映射随目的端变化的测试中，第一个网关对本地 STUN 服务器使用端口 42000，对另一台设备使用 42011。设备清单只列出 42000。第二个网关向某个 IP 发包后，在 30 秒内允许该 IP 回包。测试要求对端先通过 ICE 验证 42011 的回程，再发送业务数据。若两侧网关都要求回包地址和端口精确匹配，仍可能无法直连。
 
-[Linux 六种拓扑复测](../benches/records/2026-12-30-recovery/linux-hot15-network.txt)通过 72 次 UDP 交换和 36 条 TCP 流，全程未使用中继。另测漫游时，对端在 8,007 ms 内确认了从 42000 到 42011 的端口变化。确认期间没有发送业务数据。
+Linux 六种拓扑共通过 72 次 UDP 交换和 36 条 TCP 直连。空闲漫游试验中，对端在 8,007 ms 内确认端口从 42000 切换到 42011。[Linux 记录](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/linux-hot15-network.txt)
 
 保持端口的双 SNAT、外部端口分别改为 42001 和 42002 的双 SNAT、路由 IPv6 各完成五轮。每轮两端都通过认证 ICE 并同时发起业务，校验 12 次双栈 UDP 交换和 6 条经 IPv4、IPv6 与 `.mesh` 访问的 TCP 流，每条 TCP 流发送 32 KiB 并核对回包设备编号及完整载荷。[15 轮原始记录与库摘要](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/linux-private-mesh.txt) · [同一动态库的官方隧道客户端互通记录](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/linux-tunnel-peers.txt)。早期试验中，网关将源端口随机改写为未通告端口时，双方无法取得 ICE 应答。固定端点验收无法证明未知映射下的连通性。
 
@@ -290,13 +283,13 @@ python -B scripts/check_derp_idle.py --derper "$DERPER" --library "$LIBRARY"
 
 | 测试 | 区域停机次数 | UDP 回显 / 请求 | TCP 完成耗时中位数（范围），ms | 每轮队列丢弃数 |
 | --- | ---: | ---: | ---: | ---: |
-| [Linux 首组完整记录](../benches/records/2026-12-30-recovery/linux-derp-history.txt) | 24 | 384 / 384 | 1,207.5（1,120–3,222） | 0–10 |
-| [Linux 连接代次修订](../benches/records/2026-12-30-recovery/linux-hot11-outages.txt) | 24 | 384 / 384 | 1,195.5（176–3,151） | 0–11 |
-| [Windows 连接代次修订](../benches/records/2026-12-30-recovery/windows-hot11-outages.txt) | 16 | 256 / 256 | 1,152（1,129–1,184） | 1–6 |
-| [Windows 共享密文](../benches/records/2026-12-30-recovery/windows-hot14-outages.txt) | 16 | 256 / 256 | 1,166（1,145–1,214） | 0–7 |
-| [Linux 共享密文](../benches/records/2026-12-30-recovery/linux-hot15-outages.txt) | 24 | 384 / 384 | 1,227（332–3,204） | 0–10 |
-| [Windows 同一动态库复测](../benches/records/2026-12-30-recovery/windows-hot15-outages.txt) | 16 | 256 / 256 | 1,172.5（1,145–1,216） | 0–7 |
-| [Windows TCP 半关闭修复后](../benches/records/2026-12-30-recovery/windows-hot24-outages.txt) | 16 | 256 / 256 | 1,164.5（1,142–3,134） | 0–10 |
+| [Linux 首组完整记录](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/linux-derp-history.txt) | 24 | 384 / 384 | 1,207.5（1,120–3,222） | 0–10 |
+| [Linux 连接代次修订](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/linux-hot11-outages.txt) | 24 | 384 / 384 | 1,195.5（176–3,151） | 0–11 |
+| [Windows 连接代次修订](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/windows-hot11-outages.txt) | 16 | 256 / 256 | 1,152（1,129–1,184） | 1–6 |
+| [Windows 共享密文](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/windows-hot14-outages.txt) | 16 | 256 / 256 | 1,166（1,145–1,214） | 0–7 |
+| [Linux 共享密文](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/linux-hot15-outages.txt) | 24 | 384 / 384 | 1,227（332–3,204） | 0–10 |
+| [Windows 同一动态库复测](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/windows-hot15-outages.txt) | 16 | 256 / 256 | 1,172.5（1,145–1,216） | 0–7 |
+| [Windows TCP 半关闭修复后](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/benches/records/2026-12-30-recovery/windows-hot24-outages.txt) | 16 | 256 / 256 | 1,164.5（1,142–3,134） | 0–10 |
 
 Linux 首组记录保留了早期失败。首轮 16 个请求全部送达，丢失 1 个回包。后一版在 13 次有记录的中断中送达 188/208 个请求，另有一轮在停机前即未通过回程校验。IP 栈现按已有套接字容量分批收包。发送队列满时，工作线程最多等待 100 ms，唤醒后重新核对关联。收包循环不等待队列腾出空间。以下历史测量中，每个数据报只走一条中继路径。
 

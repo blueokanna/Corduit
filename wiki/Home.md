@@ -1,53 +1,68 @@
-# Corduit
+# 集成指南
 
-[English guide](Home.en.md) · [配置导入与 WebDAV](Profile-Workflows.zh-CN.md) · [WASM and WebDAV](Profile-Workflows.md)
+[English](Home.en.md) · [源码与构建](../README.zh-CN.md) · [已发布 API](https://docs.rs/corduit)
 
-Corduit 是同步 Rust 网络引擎。宿主进程通过类型化 API 或 C ABI 管理代理、规则、DNS 和用户态 TCP/IP 协议栈。网页控制台可以按需启动本地 RPC 服务。转发流量无需经过独立的控制进程。
+![Corduit](assets/corduit.webp)
 
-0.5.2 的[线路与私有组网指南](Paths-and-Mesh.zh-CN.md)包含十一项能力的验证范围、设备授权、DERP 故障切换、决策树、多跳代理和双路径测速。
+Corduit 将同步网络引擎嵌入宿主进程。宿主管理引擎实例、监听器、凭据及平台流量接管。本指南对应 0.5.2 源码，集成时应核对依赖版本和编译特性。
 
-## 运行与接入
+## 本地自检
 
-在源码目录使用 Rust 1.95 或更高版本和目标平台的 C 工具链运行以下命令。
+使用 Rust 1.95 或更高版本及目标平台的 C 工具链，在源码目录分别执行两项检查。
 
 ```sh
+cargo run --locked --example minimal
 cargo run --locked --example rpc_server
 ```
 
-[本地 RPC 自检](../examples/rpc_server.rs)在 `127.0.0.1:17895` 启动服务，依次验证 `/health`、带令牌的 `POST /rpc` 和进程内 `get_version` 调用，随后关闭监听器。可用 `CORDUIT_RPC_PORT` 指定其他空闲端口。
+代理自检使用 `127.0.0.1:17890`，RPC 自检使用 `127.0.0.1:17895`。两项均在结束前关闭监听。端口可通过 `CORDUIT_PORT` 和 `CORDUIT_RPC_PORT` 分别设置。[示例源码](../examples/)
 
-| 宿主 | 接入方式 | 文档 |
-| --- | --- | --- |
-| Rust 应用 | 调用 `api` 或直接管理引擎实例 | [Rust API](Rust-API.md) |
-| 原生应用 | 通过 `corduit_call` 或 `corduit_call_binary` 调用 C ABI | [FFI API](FFI-API.md) |
-| 网页与外部客户端 | 在回环地址使用 HTTP 或 WebSocket | [RPC API](RPC-API.md) |
-| Apple 网络扩展 | 双栈 Packet Tunnel、macOS 应用签名规则、iOS 和 iPadOS 受管应用映射 | [集成与签名](Apple-Packet-Tunnel.zh-CN.md) |
+## 引擎生命周期
 
-## 选择传输与规则
+```mermaid
+flowchart LR
+    Import["导入配置"] --> Build["构建引擎"] --> Start["绑定并启动"] --> Serve["转发流量"]
+    Serve -->|配置更新| Reload["校验并热重载"] --> Serve
+    Serve -->|结束服务| Stop["停止并释放资源"]
+```
 
-[协议与转发](Transports.zh-CN.md)列出各出站的数据报格式、入站认证、链式代理顺序和 tailnet 服务配置。
+`Config::import_file` 读取不超过 16 MiB 的 JSON、YAML、TOML 或 RustBinary，并返回 `ImportedConfig`。构建和热重载时保留完整对象，以保留提供器声明。并行实例应使用不同的监听地址和缓存路径。需要兼容进程级接口时，由一个实例调用 `new_process_default`。图形应用应在工作线程执行同步调用。[Rust API](Rust-API.md) · [配置导入](Profile-Workflows.zh-CN.md#导入与启用) · [架构](Architecture.md)
 
-| 需求 | 配置与限制 |
+| 宿主 | 接入方式 |
 | --- | --- |
-| SOCKS5 | 入站与出站均支持 CONNECT 和 UDP ASSOCIATE。上游 UDP 默认启用。服务器的 UDP 中继地址须与控制连接对端一致，分片报文不转发。 |
-| 订阅处理 | [WASM 配置策略](Profile-Workflows.zh-CN.md)可重建节点组、DNS 和规则。WebDAV 用强 ETag 保护覆盖写入。 |
-| 多跳 TCP | `relay` 按顺序连接 2 至 8 个不同的静态节点。首跳和后续各跳的协议与地址约束见[协议与转发](Transports.zh-CN.md#故障切换与多跳代理)。 |
-| MASQUE UDP | HTTP/2 和 HTTP/1.1 使用 Capsule。HTTP/3 需要 `quic`，优先使用双方协商的 QUIC DATAGRAM。RecurseX 的 MASQUE DNS 上游单独使用 HTTP/1.1。 |
-| MASQUE IP | `connect-ip` 通过 HTTP/2 或 HTTP/1.1 协商地址和路由，IPv4 与 IPv6 分别建立进程内 TCP、UDP 隧道。需启用 `ip-tunnel`。 |
-| QUIC 代理 | `tuic`、`hysteria` 和 `hysteria2` 均为可选特性，启用时同时启用 `quic`。通过 `Config::endpoint_capabilities()` 检查当前构建的版本和 UDP 回包方式。 |
-| 按规则分流 | 支持有序规则、结构化 `route`、`direct`、`reject` 动作、MRS 和 SRS。受限 WebAssembly 条件仅访问当前连接元数据。 |
-| 地址与域名分类 | `GEOIP`、`GEOSITE` 使用外部数据库。`LAN` 和 `PRIVATE` 由本地地址规则判定。 |
+| Rust 应用 | 通过 `Corduit::from_profile` 或 `Corduit::new` 建立实例，依次管理 `start`、运行期间的持有和 `stop`。[类型化示例](../examples/typed_config.rs) |
+| 原生应用或 Flutter | 在工作线程调用 `corduit_call` 或 `corduit_call_binary`。[FFI API](FFI-API.md) |
+| 本地控制面板 | 通过鉴权 HTTP 或 WebSocket 使用回环 RPC 服务。[RPC API](RPC-API.md) |
+| Apple 网络扩展 | 在扩展进程接入报文流 ABI。[Packet Tunnel](Apple-Packet-Tunnel.zh-CN.md) |
+
+## 流量接管
+
+启动前检查排除路由、引导 DNS 与物理出口。系统路由的安装与回滚应由单一组件负责。[桌面配置](Configuration.md#tun) · [系统流量策略](Verification.zh-CN.md#系统流量策略)
+
+| 平台 | 宿主要求 |
+| --- | --- |
+| Windows | 提供 Wintun，并具备配置适配器和路由的权限。 |
+| Linux、macOS 与 BSD | 提供 TUN 访问权限及路由管理权限。 |
+| Android 与鸿蒙 | 取得 VPN 授权，提供描述符和上游套接字保护。 |
+| Apple 网络扩展 | 使用已签名的 Packet Tunnel 扩展，由系统管理隧道设置。iOS 和 iPadOS 按应用选流需 MDM。[集成方式](Apple-Packet-Tunnel.zh-CN.md) |
+
+## 验收结果
+
+| 测试环境 | 实测结果 |
+| --- | --- |
+| Windows x64 工作区 | Rust 1.97.0 与 1.100.1 均通过默认特性 2,457 项、全特性 2,603 项。 |
+| Windows IPv4 回环 | 独立单路下载 +8.10%，独立八路下载 −3.19%，复用连接 RTT P99 从 130.75 降至 123.10 µs。 |
+| Tsubasa v313.05 独立转发端 | 通过内层双栈 UDP、路径切换、双向前向纠错及 16 条全双工 TCP 连接。 |
+| Cloudflare 公网 HTTPS | 一次使用两个 DoH 上游的 IPv4 测试中，直连 22.32 Mbit/s，经 sing-box 代理 28.45 Mbit/s。 |
+
+[测试范围与复现](Verification.zh-CN.md) · [配对测量](Performance.md)
 
 ## 文档索引
 
-| 页面 | 内容 |
+| 主题 | 参考 |
 | --- | --- |
-| [快速开始](Getting-Started.md) | 安装、启动和接口验证 |
-| [集成验收](Verification.zh-CN.md) | 客户端导入、规则互通、实例隔离与设备验证 |
-| [架构](Architecture.md) | 线程调度、路由、QUIC 换钥和出站生命周期 |
-| [配置](Configuration.md) | 节点、协议参数、解析器和 TUN |
-| [规则](Rules.md) | 匹配顺序、规则集格式与策略组 |
-| [方法参考](Methods-Reference.md) | 调用参数及返回值 |
-| [性能](Performance.md) | 测量环境、复测方法和原始数据 |
-| [安全](Security.md) | 信任边界与运行限制 |
-| [故障排查](Troubleshooting.md) | 构建、解析、连接与接口错误 |
+| 安装、启动与接口 | [快速开始](Getting-Started.md) · [方法参考](Methods-Reference.md) |
+| 路由、代理链与私有组网 | [线路与私有组网](Paths-and-Mesh.zh-CN.md) · [规则参考](Rules.md) |
+| 配置导入、WebAssembly 与 WebDAV | [配置工作流](Profile-Workflows.zh-CN.md) |
+| 监听、出站、DNS 与 TUN | [配置参考](Configuration.md) · [协议与转发](Transports.zh-CN.md) |
+| 凭据、信任边界与故障定位 | [安全](Security.md) · [故障排查](Troubleshooting.md) |

@@ -32,12 +32,14 @@ jobs:
           fetch-depth: 2
 
       - name: Validate README and wiki links
-        run: python3 scripts/prepare_wiki.py
+        run: python3 -B scripts/prepare_wiki.py --check
 
       - name: Verify published relay trials and parser checks
         run: |
-          history=$(PYTHONPATH=scripts python3 -c 'from benchmark_records import HISTORY; print(HISTORY)')
-          git cat-file -e "${history}^{commit}" || git fetch --no-tags --depth=1 origin "$history"
+          revisions=$(PYTHONPATH=scripts python3 -B -c 'from benchmark_records import ARCHIVES; print(*ARCHIVES)')
+          for revision in $revisions; do
+            git cat-file -e "${revision}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$revision"
+          done
           python3 -B scripts/benchmark_records.py
 
       - name: Report Rust file sizes against the first parent
@@ -364,7 +366,7 @@ jobs:
           sudo -n env CORDUIT_TEST_SSH_PAM=yes unshare --net -- \
             sh scripts/check_native_peers.sh "$TEST_LIBRARY" "$(id -un)"
 
-      - name: Verify Tsubasa IP mode with hybrid keys and two paths, yamabiko streams and Nowhere
+      - name: Verify Tsubasa IP mode and UDP extensions, yamabiko streams and Nowhere
         if: runner.os == 'Linux'
         timeout-minutes: 5
         run: |

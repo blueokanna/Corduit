@@ -3,18 +3,18 @@
 from datetime import datetime
 from hashlib import sha256
 import json
-from pathlib import Path
 import re
 from statistics import median
 import unittest
 
 import check_android_runtime as android
+from benchmark_records import RECOVERY_PATH, historical_root
 from check_derper import DERP_TESTS, checked_tests
 from check_tunnel_peers import RELEASES
 from summarize_relay import TCP_MIB, check_process_samples, check_shutdown_samples, parse_tcp_pair
 
 
-from benchmark_records import RECOVERY as RECORDS
+RECORDS = historical_root() / RECOVERY_PATH
 
 
 def trials(text):

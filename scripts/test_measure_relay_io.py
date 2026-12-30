@@ -4,7 +4,6 @@ import json
 import errno
 from contextlib import ExitStack
 from hashlib import sha256
-from pathlib import Path
 import socket
 from statistics import median
 import unittest

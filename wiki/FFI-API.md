@@ -131,7 +131,7 @@ void main() {
 
 `corduit_call_binary` 单独接收方法名。使用 `rustbinary::serialize` 对参数对象（`nextjson::Value`）编码，并传入其地址及长度。无参数调用可传入空指针和零长度。解码器限制请求字节数、集合大小和嵌套深度，并拒绝尾随字节。当响应 `code == 0` 时，使用 `rustbinary::deserialize` 解码；其他响应携带 UTF-8 错误文本。两类返回缓冲区均通过 `corduit_binary_free` 释放。
 
-Kotlin/Swift 若没有 rustbinary 绑定，直接用 JSON 版 `corduit_call` 即可——两边共享同一张分发表。
+Kotlin 与 Swift 客户端可以通过 JSON 接口 `corduit_call` 调用同一组方法。JSON 和 RustBinary 共用分发表。
 
 ## 方法列表
 

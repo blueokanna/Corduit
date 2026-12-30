@@ -61,13 +61,18 @@ Snell v4 and v5 TCP clients can send application data before the first response.
 
 The `ip-tunnel` feature includes a native Tsubasa v2 outbound. Set `type: tsubasa`, `server`, `port`, `password` and at least one inner host address (`ip` for IPv4, `ipv6` for IPv6). Assign each client a unique address on the tunnel network. Use plain addresses without prefix lengths. The inner `mtu` defaults to 1280 bytes and accepts 576–1500 for IPv4 or 1280–1500 with IPv6. In a `relay` chain Tsubasa must be the first hop. The next hop must use a unicast IP in a configured family.
 
-The native client carries IP packets over UDP with full Tsubasa headers, X25519 and AES-256-GCM. `post-quantum: true` requires ML-KEM-768 in the authenticated handshake and activates the post-quantum traffic keys before sending IP data. The first connection derives the key with Argon2id. Derivations share a process-wide limit of one 64 MiB workspace at a time. Assign each client a high-entropy password and keep clocks within 120 seconds.
+The native client uses X25519 for key exchange and protects IP packets over UDP with AES-256-GCM. The first connection derives its key with Argon2id, using at most one 64 MiB workspace across the process at a time. Assign each client a high-entropy password and keep clocks within 120 seconds.
 
-`paths` defaults to one and accepts 1–16. Additional flows use separate UDP source ports to the selected server. The client admits a flow after authenticated feedback, schedules across flows with comparable RTT, and removes a silent flow from selection after six seconds. All flows share the IP session, with independent replay tracking. Use yamabiko for the Tsubasa stream layer, forward error correction for IP traffic, or alternative wire carriers.
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `post-quantum` | `false` | Requires ML-KEM-768 in the authenticated handshake when enabled. The client installs hybrid traffic keys before sending IP data. |
+| `paths` | `1` | Accepts 1–16 UDP paths in one session, each with a separate source port and replay window. Authenticated feedback admits a path. A path without authenticated traffic for six seconds leaves the data scheduler. |
+| `obfuscation` | Disabled | `random` adds a random prefix and `tls` adds a TLS record prefix. Both add 17 bytes. The inner packet remains authenticated by AES-GCM. Enable `-obfs` on `tsubasa-tun` and set `-obfs-prefix=tls` for TLS-prefixed replies. |
+| `fec` | `false` | Sends one repair per group of up to eight IP source frames, after the group fills or 25 ms elapse. The receiver retains four groups with up to 128 sources each and can recover up to eight missing frames per group with enough independent repairs. Enable `-fec` on the official peer. |
 
 The native client caps the outer UDP payload at 1,200 bytes and honors smaller peer limits. It fragments inner packets when needed, avoids the loss range announced by the peer and answers up to 32 authenticated size probes per second per session. Reassembly holds at most 16 partial packets for up to three seconds. A peer that stays silent for 90 seconds expires. The next dial starts a new session.
 
-For yamabiko or Nowhere, configure `type: socks5`, `server: 127.0.0.1`, the client's listener `port` and `udp: true`. Start the official client before selecting its outbound. It handles authentication, protocol negotiation and reconnects.
+Use yamabiko for the Tsubasa stream layer and alternative carriers. For yamabiko or Nowhere, configure `type: socks5`, `server: 127.0.0.1`, the client's listener `port`, and `udp: true`. The official client handles authentication, negotiation, and reconnects.
 
 - Tsubasa 313.05 uses yamabiko in `mode = "proxy"` with `socks-listen` on loopback. Enable `-streams` on `tsubasa-tun` for the TCP stream path. [yamabiko setup](https://github.com/AFK-in-RL/yamabiko/tree/v313.05) · [Tsubasa 313.05](https://github.com/AFK-in-RL/tsubasa/tree/v313.05)
 - Nowhere 3.7.1 uses Vector with a loopback `in` endpoint. Choose TLS or QUIC to match Portal and verify the server certificate through the system roots or a verified certificate pin. [Nowhere configuration](https://github.com/NodePassProject/Nowhere/blob/v3.7.1/docs/configuration.md)

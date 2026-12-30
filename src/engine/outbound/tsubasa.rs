@@ -1,7 +1,10 @@
 //! Tsubasa IP mode. One IP stack and authenticated UDP session per active node.
+mod fec;
 mod key_exchange;
 mod packets;
 mod paths;
+mod symbols;
+mod wire;
 
 use super::ip_stack::{self, IpLink};
 use super::{OutboundProxy, RelayEntry, TargetAddr, TcpDialer, TcpHop, UdpReplySink};
@@ -94,16 +97,13 @@ impl Outbound {
         if let Some(link) = slot.take() {
             link.stop();
         }
-        // Only the setup owner registers callbacks. Cancelling a waiting dial
-        // must never stop a shared link or another caller's handshake.
         let pending = CancellationToken::new();
         let stop = pending.clone();
         let _caller = cancel.on_cancel_scoped(move || stop.cancel());
         let stop = pending.clone();
         let _shutdown = shutdown.on_cancel_scoped(move || stop.cancel());
         let cancel = &pending;
-        // Argon2id needs 64 MiB. Derive only on first use, serializing this
-        // allocation across nodes, including concurrent group health checks.
+
         if self.key.get().is_none() {
             static DERIVING: Mutex<()> = Mutex::new(());
             let _guard = loop {
@@ -133,7 +133,8 @@ impl Outbound {
             check(cancel, network)?;
             let share = remaining(end)? / (endpoints.len() - i) as u32;
             let deadline = Instant::now() + share.min(Duration::from_secs(5));
-            let (socket, session) = match self.handshake(endpoint, deadline, cancel, network) {
+            let (socket, session, wire) = match self.handshake(endpoint, deadline, cancel, network)
+            {
                 Ok(result) => result,
                 Err(e) => {
                     error = e;
@@ -151,7 +152,7 @@ impl Outbound {
             let paths = paths::Paths::open(socket, endpoint, opts.paths)?;
             check(cancel, network)?;
             remaining(end)?;
-            let driver = packets::Driver::new(session, paths, opts);
+            let driver = packets::Driver::new(session, wire, paths, opts);
             std::thread::Builder::new()
                 .name("corduit-tsubasa".into())
                 .spawn(move || {
@@ -178,19 +179,16 @@ impl Outbound {
         end: Instant,
         cancel: &CancellationToken,
         network: u64,
-    ) -> Result<(UdpSocket, Session)> {
+    ) -> Result<(UdpSocket, Session, wire::Wire)> {
         let key = self
             .key
             .get()
             .ok_or_else(|| Error::protocol("Missing Tsubasa key"))?;
         let socket = path_socket(addr)?;
+        let mut wire = wire::Wire::new(key, self.options.obfuscation)?;
         socket.set_write_timeout(Some(remaining(end)?.min(SLICE)))?;
         let mut retry = Duration::from_millis(250);
         let mut flights = Vec::with_capacity(5);
-        // Handshake padding is independent of the data path MTU. The reply
-        // authenticates through the end of the UDP datagram, so a truncated
-        // receive would turn a valid extended response into a timeout. This
-        // buffer only lives during setup, outside the driver's receive loop.
         let mut response = vec![0; u16::MAX as usize];
         loop {
             check(cancel, network)?;
@@ -202,7 +200,7 @@ impl Outbound {
                 Initiation::start(key, timestamp()?, &entropy, self.options.post_quantum)
                     .ok_or_else(|| Error::protocol("Tsubasa initiation failed"))?;
             flights.push(flight);
-            socket.send(&packet)?;
+            wire.send(&socket, &packet)?;
             retry *= 2;
             while Instant::now() < until {
                 check(cancel, network)?;
@@ -213,26 +211,29 @@ impl Outbound {
                 ))?;
                 match socket.recv(&mut response) {
                     Ok(n) => {
+                        let Some(packet) = wire.decode(&mut response[..n]) else {
+                            continue;
+                        };
                         let now = timestamp()?;
                         if let Some(mut handshake) = flights
                             .iter()
                             .rev()
-                            .find_map(|f| f.finish(key, now, &response[..n]))
+                            .find_map(|f| f.finish(key, now, packet))
                         {
                             if let Some(chain) = handshake.chain.take() {
-                                key_exchange::upgrade(
+                                key_exchange::Exchange::new(
                                     &socket,
+                                    &mut wire,
                                     &mut handshake.session,
-                                    &chain,
-                                    &mut response,
                                     end,
                                     cancel,
                                     network,
-                                )?;
+                                )
+                                .upgrade(&chain, &mut response)?;
                             }
                             socket.set_read_timeout(Some(POLL))?;
                             socket.set_write_timeout(Some(POLL))?;
-                            return Ok((socket, handshake.session));
+                            return Ok((socket, handshake.session, wire));
                         }
                     }
                     Err(e) if transient(&e) => (),
@@ -254,8 +255,6 @@ fn path_socket(addr: SocketAddr) -> Result<UdpSocket> {
 
 fn drive(link: &IpLink, mut driver: packets::Driver) -> Result<()> {
     let mut incoming = Vec::with_capacity(4);
-    // Allow full-MTU packets sent before the peer receives our size limit.
-    // Larger datagrams must never reach the decoder as a truncated prefix.
     let mut buffer = [0; 2048 + 1];
     let mut path_poll = paths::Poll::default();
     'active: while link.active() {
@@ -308,11 +307,7 @@ fn drive(link: &IpLink, mut driver: packets::Driver) -> Result<()> {
                     break;
                 }
                 match recv_bounded_udp(socket, &mut buffer, false) {
-                    Ok(Some(packet)) => {
-                        if let Some(data) = driver.receive(path, packet)? {
-                            incoming.push(data);
-                        }
-                    }
+                    Ok(Some(packet)) => driver.receive(path, packet, &mut incoming)?,
                     Ok(None) => continue,
                     Err(e) if transient(&e) => break,
                     Err(e) if driver.paths.len() > 1 && paths::unreachable(&e) => {

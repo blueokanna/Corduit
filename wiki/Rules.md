@@ -123,16 +123,16 @@ rules:
 | `wasm` | 模块十六进制 | [WebAssembly 路由条件](#webassembly-路由条件)返回非零值时命中 |
 | `in-port` | 入站监听端口 | 端口语法同 `src-port` |
 | `in-type` | 如 `HTTP/SOCKS`、`TUN` | 按 `/` 分隔可选类型，`SOCKS` 可匹配 `SOCKS5` |
-| `in-name` | 入站 tag | 连接落在哪个入站上 |
+| `in-name` | 入站标签 | 匹配接收该连接的监听器 |
 | `in-user` | 入站认证用户名 | 该入站认证通过的用户名 |
-| `proxy-mode` | `rule` / `global` / `direct` | 命中当前生效模式。注意 `global` / `direct` 模式下规则表根本不参与匹配（模式短路），所以真正可达的只有 `rule`：有些 profile 方言用它表达模式，本引擎的模式是原生的，两者殊途同归 |
+| `proxy-mode` | `rule` / `global` / `direct` | 匹配当前模式。只有 `rule` 模式进入规则表。 |
 | `and` / `or` / `not` | 子规则数组 | 逻辑组合，见下 |
 | `sub-rule` | 一个守卫条件与命名表 | 守卫命中后进入子表，子表未命中则回到调用处继续 |
-| `match` | 忽略 | 永远命中，一般放最后做兜底 |
+| `match` | 忽略 | 匹配所有流量，用于末条规则。 |
 
-逻辑组合规则把条件写在 `rules` 数组里（`payload` 留空）：`and` 要求**全部**子规则命中，`or` 要求**任一**命中，`not` 取反且**恰好**一个子规则。没有子规则的 `and`/`or`、子规则数不为 1 的 `not`、嵌套超过 **8 层**，都在加载时报配置错误——这几种组合要么恒真要么恒假，没有一种能猜出作者本意。
+逻辑规则将条件声明在 `rules` 数组中，`payload` 留空。`and` 要求全部子规则命中，`or` 要求至少一条命中，`not` 对唯一的子规则取反。校验拒绝空的 `and` 或 `or`、子规则数量无效的 `not` 及超过八层的嵌套。
 
-> `geosite` 和 `rule-set` 也容易混淆：前者查的是 `geosite.dat` 里的分类，后者查的是你在 `rule_providers` 里定义并命名的规则集。名字撞车不会互相兜底——引擎在 `Router::new` 时就检查每个 `rule-set` 引用的名字必须存在。
+`geosite` 查找 `geosite.dat` 或配置提供的域名分类。`rule-set` 查找 `rule_providers` 声明的命名规则集。`Router::new` 校验每个规则集引用，各类型独立解析名称。
 
 Clash 端口条件可写 `53`、`80-90` 或 `53/80-90/443`。`IN-USER` 也可用 `/` 分隔多个用户名。
 
@@ -315,17 +315,17 @@ Corduit 对 `GEOSITE` 条目的匹配方式如下。
 
 ---
 
-## 3. 模式怎么切（运行时）
+## 3. 运行时模式
 
-RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLOBAL、`2`=DIRECT、`3`=RULE。非法值会被归一化回 `0`（跟随配置），不会进入未定义状态。查询用 `get_proxy_mode()`，返回当前生效的运行时模式。
+通过 RPC 或 FFI 调用 `set_proxy_mode(mode)` 设置模式。整数值 `0`、`1`、`2`、`3` 分别对应 CONFIG、GLOBAL、DIRECT 和 RULE。其他值按 CONFIG 处理。`get_proxy_mode()` 返回当前生效模式。
 
 ---
 
-## 4. Provider：把外部规则和节点拉进来
+## 4. 规则与节点提供器
 
 ### 4.1 rule-provider（规则集）
 
-纯文本、YAML `payload` 和 JSON `payload` 共用相同的规则校验和索引构建流程。精确域名与后缀直接写入压缩构建器，IP 范围排序合并后用于匹配。更新在构建和校验完成后替换整个索引。加载和匹配的基准分别记录。 [文本规则集加载](Performance.md#文本规则集加载)
+纯文本、YAML `payload` 和 JSON `payload` 共用校验与索引构建流程。精确域名及后缀直接写入压缩构建器，IP 范围经排序与合并后用于匹配。新索引构建并校验成功后发布。[文本规则集加载实测](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/wiki/Performance.md#文本规则集加载)
 
 配置 JSON 顶层的 `rule_providers` 数组（与 `rules`/`outbounds` 平级，引擎启动或重载时读取）：
 
@@ -347,9 +347,9 @@ RPC / FFI 提供 `set_proxy_mode(mode)`，参数是整数：`0`=CONFIG、`1`=GLO
 
 | 字段 | 说明 |
 |---|---|
-| `name` | 规则集名，`rule-set` 规则用它引用；必须唯一 |
-| `type` | `http` 或 `file`；`http` 必须配 `url` 且 **必须 https**（明文 http 拒绝），`file` 必须配 `path` |
-| `behavior` | `domain` / `ip-cidr` / `classical`，决定怎么解析文件内容，见下 |
+| `name` | `rule-set` 引用的唯一规则集名称。 |
+| `type` | `http` 需要 HTTPS `url`，`file` 需要 `path`。 |
+| `behavior` | `domain`、`ip-cidr` 或 `classical`，决定条目的解析语义。 |
 | `interval` | 自动更新间隔（秒），**最小 60**，小于 60 拒绝 |
 | `url` / `path` | 数据来源 |
 
@@ -472,10 +472,10 @@ extra length    i64 大端：保留字段长度，随后跳过该字节数
 payload         域集 / 地址集
 ```
 
-两种载荷的布局（均以大端定长整数，不是变长整数）：
+两种载荷均使用大端定长整数。
 
-- **域集**：`0x01` + `i64`(leaves 个数) + `u64`×N + `i64`(labelBitmap 个数) + `u64`×N + `i64`(labels 字节数) + 原始字节。这就是本引擎与 sing-box 共用的那棵压缩树的另一种序列化，读取时复用同一套 rank/select 索引；
-- **地址集**：`0x01` + `i64`(区间数) + 每区间 `(16 字节起, 16 字节止)`，IPv4 以映射形态存放，读取时反映射回 IPv4 再与目标比较。
+- **域集**由 `0x01`、`i64` 叶数、`u64` 叶数组、`i64` 标签位图长度、`u64` 位图数组、`i64` 标签字节数和标签组成。读入后复用 rank/select 索引。
+- **地址集**由 `0x01`、`i64` 区间数及每个区间的两个 16 字节端点组成。IPv4 使用映射地址存储，匹配时还原为 IPv4。
 
 域集的键用的是另一套标记：`+` 表示「该域名之下任意深度」（后缀），`*` 表示「任意一个标签」（并带回溯）。因此 `.mrs` 的域集走 `SuccinctSet::has_wildcards`，单标签通配、后缀通配与精确匹配都在同一次遍历里判定，语义与写它的工具一致（包括它的回溯栈）。
 
@@ -489,7 +489,7 @@ payload         域集 / 地址集
 
 ## 5. 对照第三方规则集
 
-公开的规则集大多以「一行一条（可带 `payload:` 前缀）」的形式分发。Corduit 的 rule-provider 三种 behavior 正好一一对应：
+根据外部列表的条目类型选择 `behavior`。文本列表每行声明一个条目，YAML 列表使用 `payload`。
 
 | 文件内容 | Corduit `behavior` |
 |---|---|
@@ -497,7 +497,7 @@ payload         域集 / 地址集
 | CIDR 列表（`telegramcidr.txt`、`cncidr.txt`、`lancidr.txt`、`private.txt` 等） | `ip-cidr` |
 | 逐行写全类型的混合文件（`DOMAIN,...`） | `classical` |
 
-**典型配置**（rules 顺序即优先级：直连 → 广告/私网 → 需要代理的 → 兜底）：
+此配置依次匹配直连、私网、CN 地址和代理规则，最后以 `MATCH` 指定其他流量的出站。
 
 ```json
 {
@@ -521,12 +521,7 @@ payload         域集 / 地址集
 }
 ```
 
-两个注意点：
-
-- 这类文件的域名条目是「后缀」语义（`example.com` 匹配自身与子域），正好是 Corduit `domain` behavior 的默认处理，**不需要改文件**；
-- 想彻底复刻「国内直连、其余走代理」的顺序，就按上面这样把 `cncidr`/`private` 挂在最前面（直连）、`proxy` 挂在代理组前面（走代理）、最后 `MATCH` 兜底。规则表非空后，内置的「大陆直连」兜底自动让位。
-
-> 上面的 URL 是占位地址。任何按这三种格式之一分发、且能通过 **HTTPS** 拉取的规则集都可以直接换进去（明文 http 会被拒绝加载）。
+示例 URL 应替换为经核验的 HTTPS 地址，并按供应方格式确认域名条目的精确或后缀语义。非空规则表按声明顺序执行。[规则集格式](#41-rule-provider规则集)
 
 ---
 

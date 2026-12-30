@@ -1,9 +1,10 @@
-# 排查（Troubleshooting）
+# 故障排查
 
-## 编译 / 环境
+[文档首页](Home.md) · [English guide](Home.en.md#reference) · [集成验收](Verification.zh-CN.md)
 
-**Q: `cargo build` 报 `error: the `no_std` attribute may only be used at the crate root`？**
-不会——`no_std` 只出现在 crate 根（`lib.rs` 的 `#![cfg_attr(not(feature = "std"), no_std)]`），子模块里没有这个属性。若遇到，确认你在 `main` 最新代码上。
+## 构建环境
+
+若 Rust 报告 `no_std` 属性位于非 crate 根模块，核对检出的修订及本地补丁。Corduit 在 `src/lib.rs` 根据 `std` 特性设置该属性。[构建边界](Architecture.md#协议库与构建边界)
 
 ### Windows 无法加载 Wintun
 
@@ -15,8 +16,11 @@ Windows TUN 需要与进程架构匹配的 `wintun.dll`。`netstack::ensure_wint
 
 ## 启动
 
-**Q: `start_corduit` 返回 `Invalid config ...`？**
-先核对入口和配置结构。`test_config` 接收 `CorduitConfig` JSON，构建出站时可能访问订阅源。原生和 Clash 配置可用 `Config::import_file` 离线定位字段错误。
+| 症状 | 检查 |
+| --- | --- |
+| `start_corduit` 返回 `Invalid config` | 核对入口对应的配置结构。`test_config` 接收 `CorduitConfig` JSON，构建出站时可能访问订阅源。原生及 Clash 配置可用 `Config::import_file` 离线定位字段错误。 |
+| `Address already in use` | 检查端口归属并确认此前的监听器已关闭。Windows 可用 `netstat -ano` 查询本地地址和进程。 |
+| `At least one inbound must be configured` | 在 `inbounds` 中声明至少一个监听器，包含类型、标签、地址和端口。 |
 
 下面的命令用 `jq` 将本地 `corduit-config.json` 的内容编码为 `config_json` 字符串。该文件须采用 `CorduitConfig` 结构。
 
@@ -26,27 +30,14 @@ jq -Rs '{method:"test_config",params:{config_json:.}}' < corduit-config.json | \
     -H "Content-Type: application/json" --data-binary @-
 ```
 
-**Q: 端口被占用 / `Address already in use`？**
-换端口，或先确认旧进程已退出。Windows 上 `netstat -ano | findstr :7890` 查占用。
-
-**Q: 报 `At least one inbound must be configured`？**
-`inbounds` 数组不能为空；至少要一个监听（如 `{"type":"mixed","tag":"in","listen":"127.0.0.1","port":7890}`）。
-
 ## RPC 服务
 
-**Q: curl 返回 `401 unauthorized`？**
-token 不对或没带。HTTP 用 `Authorization: Bearer <token>`；WebSocket 用 `?token=<token>`。token 不记得了？重启服务并让服务端生成新的（或自己在代码里固定一个）。
-
-**Q: `POST /rpc` 返回 404？**
-确认路径是 `/rpc`，且方法是 `POST`。`GET /health` 只探活。
-
-**Q: WebSocket 连不上？**
-- 检查 URL 是否带 `?token=`；
-- 浏览器控制台看握手是否 101；401 说明 token 错；
-- 服务器只绑 127.0.0.1，跨机器连不上是**预期行为**。
-
-**Q: 请求体太大返回 413？**
-RPC 请求体上限为 16 MiB。文件入口能省去 JSON 转义和封装开销，配置文件和每份节点订阅本身仍各限 16 MiB。
+| 症状 | 检查 |
+| --- | --- |
+| `401 Unauthorized` | HTTP 请求使用 `Authorization: Bearer <token>`，WebSocket 握手使用 `?token=<token>`。令牌遗失时重启服务并由宿主提供新令牌。 |
+| RPC 返回 `404` | 核对 `POST /rpc` 的方法和路径。独立的 `GET /health` 用于服务存活检查。 |
+| WebSocket 握手失败 | 从服务所在主机连接回环地址，并核对响应状态。成功升级返回 `101`，鉴权失败返回 `401`。 |
+| `413 Content Too Large` | RPC 正文上限为 16 MiB。文件入口可以省去 JSON 封装，配置文件与每份节点订阅仍分别受 16 MiB 上限约束。 |
 
 ### 订阅有缓存却加载失败，或刷新后节点未变化
 
@@ -56,16 +47,11 @@ RPC 请求体上限为 16 MiB。文件入口能省去 JSON 转义和封装开销
 
 ## 代理行为
 
-**Q: 流量不走代理（直连了）？**
-检查规则：`match` 兜底规则有没有指向想要的出站；`mode` 是 `rule` 时规则优先，`global` 时全走选中节点，`direct` 全直连。
-
-**Q: 某个节点 `alive=false` / 测速失败？**
-- 服务器地址/端口/凭据是否正确；
-- `skip-cert-verify` 是否必要（不要对不信任节点开）；
-- 目标测速 URL 是否可达（`http://www.gstatic.com/generate_204`）。
-
-**Q: DNS 走 fake-ip 后连不上？**
-fake-ip 需要 TUN/透明代理配合映射回真实 IP；纯本地代理请用 `enhanced_mode: "normal"`。
+| 症状 | 检查 |
+| --- | --- |
+| 预期代理的流量走直连 | 检查当前 `mode` 与出站。`rule` 采用首条匹配规则，`global` 采用所选节点，`direct` 从直连出站发送。 |
+| 节点 `alive=false` 或探测失败 | 核对服务器地址、端口、凭据、证书链及探测 URL 可达性。 |
+| Fake-IP 应答后建连失败 | 检查 TUN 或透明代理是否能够恢复域名映射。仅使用本地显式代理时采用 `enhanced_mode: "normal"`。 |
 
 ### 日志出现 `No active Fake-IP lease` 或旧版的 `fake-IP address has no domain mapping`
 
@@ -92,7 +78,7 @@ EOF 只表示对端关闭了流。按连接建立顺序检查，先确认节点�
 - 检查 VMess 的 `alterId`、加密方式和 UDP 开关。需要稳定的源端口或多次回包时，使用 `udp_submit` 并为同一客户端复用 `UdpReplySink`。阻塞请求按目标串行，每次独立建流，只返回首份回复。
 - `VMess UDP session limit reached` 表示 1,024 个阻塞请求目标槽位都在使用，需检查并发目标数和积压。`UDP session limit reached (1024)` 表示当前出站的持久关联已满。检查是否为每个报文新建接收端，并在客户端关闭时释放对应接收端。
 
-可使用[本机 Xray 互通套件](Performance.md#vlessvmess-和-trojan-互通验证)分别检查三种协议的 TCP、UDP 和 HTTP 探测。
+可通过本机 Xray 互通套件分别检查三种协议的 TCP、UDP 和 HTTP 探测。[测试环境与测量结果](https://github.com/blueokanna/Corduit/blob/1e7c77293d3871b64456f69530b8998734c4b67c/wiki/Performance.md#vlessvmess-和-trojan-互通验证)
 
 ### 系统能解析节点域名，启用 TUN 后解析失败
 
@@ -123,36 +109,18 @@ CONNECT-IP 返回 401 时，确认服务端接受 `Authorization` 中的 Basic �
 - `persist_dns_cache` 返回 0 时，先确认是否只命中了静态映射或独立监听器。写入失败时检查目录所有者、权限和空间。重启后未命中时，核对 TTL、`frame-limit` 及上下两次的解析策略。损坏文件将按冷缓存处理。
 - `strict-route` 启动失败时，分别检查指定接口的 IPv4 与 IPv6 默认路由。单栈网络应关闭严格路由。停用失败时保留进程并重试 `disable_tun_mode`，以便清理尚未撤销的路由。
 
-**Q: 节点在别的客户端里能用（延迟测试正常），在引擎里却"秒连秒断"，日志同样没有任何错误？**
+### VMess 握手后立即断开
 
-这是 **legacy（pre-AEAD）VMess 服务器**的典型特征。订阅里的 `alterId > 0` 不是历史包袱——它意味着服务器（多为老版本 v2ray 或兼容配置）只接受**旧版握手**：客户端发送 `HMAC-MD5` 鉴权块 + AES-128-CFB 封装的请求头，服务器才认；而纯 AEAD 握手（现代客户端默认）会被服务器**直接关闭连接**，不回任何错误——表现就是零点几秒的静默断开，连参考实现 Xray 的最新版（同样只发 AEAD）打不通这类节点，只有按 `alterId>0` 发 legacy 握手的客户端能连。
-
-引擎的行为是：**`alterId > 0` 自动选择 legacy 握手**，`alterId = 0` 走 AEAD：
-
-- 鉴权块 = `HMAC-MD5(选中的 alter UUID, u64be(时间戳))`；
-- 请求头 = 版本/密钥/指令/目标/校验和整体用 **AES-128-CFB** 加密，key = `MD5(uuid ‖ "c48619fe-…")`（即 cmd_key），IV = `MD5(u64be(ts) × 4)`；
-- alter 链 = `MD5(uuid ‖ "16167dc8-…")` 迭代 N 次、主 UUID 兜底，每个连接随机选一个（服务器按同样的链逐一验证）；
-- 响应头 = 4 字节 CFB 解密块（key/IV 为请求密钥/IV 的 MD5），首字节回显请求、第三字节必须为 0；
-- 数据帧两种模式共用（GCM 分块，nonce = 计数器 ‖ IV 切片），只有响应密钥派生由 SHA-256 改为 MD5。
-
-日志里会看到 `alterId=N, using the pre-AEAD handshake (legacy mode)` 的启动提示。验证：NIST SP 800-38A 的 CFB 向量、独立钉死的 MD5 向量（时间戳 IV / alter 链首跳）、按服务端视角解码 legacy 头的回归测试、legacy 下行分帧测试，以及针对真实 legacy 订阅的端到端实测（curl 返回节点出口 IP）。
+核对订阅中的 `alterId` 与服务端启用的握手版本。Corduit 在 `alterId > 0` 时选择旧版 VMess 握手，`alterId = 0` 时使用 AEAD。版本不兼容时，对端可能在应用数据到达前关闭连接。旧版模式会记录 `using the pre-AEAD handshake`，可据此确认导入值。[传输配置](Configuration.md#vlessvmess-和-trojan-传输)
 
 ## FFI
 
-**Q: `corduit_call` 返回 `code != 0`？**
-`data` 里是错误消息，先打印它。常见：方法名拼错、参数类型不对（比如端口传了字符串）、引擎未初始化。
-
-**Q: 忘记释放返回的指针？**
-`corduit_call` 的 `data` 必须 `corduit_string_free`；`corduit_call_binary` 的响应必须 `corduit_binary_free`。不释放会泄漏。
+`corduit_call` 返回非零 `code` 时，从 `data` 读取诊断文本，核对方法名、参数类型和引擎状态。复制结果后，使用 `corduit_string_free` 或 `corduit_binary_free` 释放各自的原始响应。[C ABI 内存管理](FFI-API.md)
 
 ## 日志
 
-**Q: 怎么开 debug 日志？**
-`set_log_level("debug")`，或环境变量 `RUST_LOG=debug,corduit=debug`。日志缓冲区最大 5000 条，`get_logs` 可取。
+调用 `set_log_level("debug")` 或设置 `RUST_LOG=debug,corduit=debug` 可启用调试日志。缓冲区最多保留 5,000 条记录，时间戳采用 UTC。通过 `get_logs` 读取近期日志。
 
-**Q: 日志时间戳时区？**
-日志时间戳是 UTC（`common::clock`），不是本地时区——这是有意的，避免歧义。
+## 缺陷报告
 
-## 还有问题？
-
-带上这些信息开 issue：`get_version` / `get_build_info` 输出、`get_logs(Some(200))`、`test_config` 报错、复现步骤。
+报告包括 `get_version` 与 `get_build_info` 输出、脱敏后的近期日志、`test_config` 诊断及复现步骤。[GitHub Issues](https://github.com/blueokanna/Corduit/issues)

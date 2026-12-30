@@ -50,17 +50,21 @@ def measure(rpc_port, token, path):
     return ip, record
 
 
-def check(library, sing_box, directory, alidns_ipv4=False):
+def check(library, sing_box, directory, alidns_ipv4=False, doh=()):
     for program in (library, sing_box):
         with program.open('rb') as binary:
             print(file_digest(binary, 'sha256').hexdigest(), program.name, flush=True)
     upstream = port()
+    target = dict(ip_cidr=['0.0.0.0/0', '::/0']) if doh else dict(domain=['speed.cloudflare.com'])
     config = dict(log=dict(level='info'),
                   inbounds=[dict(type='http', tag='speed', listen=HOST, listen_port=upstream)],
                   outbounds=[dict(type='direct', tag='exit')],
-                  route=dict(rules=[dict(domain=['speed.cloudflare.com'], port=443, action='route', outbound='exit'),
+                  route=dict(rules=[dict(**target, port=443, action='route', outbound='exit'),
                                     dict(action='reject')]))
-    if alidns_ipv4:
+    if doh:
+        family = 'IPv4' if alidns_ipv4 else 'dual-stack'
+        print(f'fixture_doh_upstreams={len(doh)} family={family}', flush=True)
+    elif alidns_ipv4:
         print('fixture_dns=https://223.5.5.5/dns-query family=IPv4', flush=True)
         config['dns'] = dict(servers=[dict(type='https', tag='speed-dns', server='223.5.5.5')],
                              strategy='ipv4_only')
@@ -69,8 +73,9 @@ def check(library, sing_box, directory, alidns_ipv4=False):
     log = directory / 'sing-box.log'
 
     def tunnels():
-        return sum('inbound/http[speed]' in line and 'speed.cloudflare.com:443' in line
-                   for line in log.read_text(encoding='utf-8', errors='replace').splitlines())
+        marker = 'inbound/http[speed]: inbound connection to '
+        return [line.split(marker, 1)[1] for line in log.read_text(encoding='utf-8', errors='replace').splitlines()
+                if marker in line]
 
     with ExitStack() as stack:
         stack.enter_context(process([sing_box, 'run', '-c', 'peer.json'], directory,
@@ -78,7 +83,10 @@ def check(library, sing_box, directory, alidns_ipv4=False):
         call = corduit_api(library)
         profile = {'mixed-port': port(), 'log-level': 'warn', 'rules': ['MATCH,REJECT'],
                    'proxies': [dict(name='test-connect', type='http', server=HOST, port=upstream)]}
-        if alidns_ipv4:
+        if doh:
+            profile['dns'] = {'enable': False, 'ipv6': not alidns_ipv4, 'concurrent-encrypted-dns': True,
+                              'nameserver': list(doh)}
+        elif alidns_ipv4:
             profile['dns'] = dict(enable=True, ipv6=False, nameserver=['https://223.5.5.5/dns-query'])
         call('start_proxy_from_yaml', dict(yaml_config=json.dumps(profile)))
         stack.callback(call, 'stop_proxy')
@@ -93,7 +101,7 @@ def check(library, sing_box, directory, alidns_ipv4=False):
             except (OSError, RuntimeError, ValueError) as error:
                 # A failed direct connection must not mask the proxy result.
                 # Do not publish transport messages or client identification.
-                stages = (('direct connect', 'connect'), ('speed test tunnel', 'tunnel'),
+                stages = (('direct connect', 'connect'), ('speed test DNS', 'dns'), ('speed test tunnel', 'tunnel'),
                           ('speed test TLS', 'tls'), ('speed test /meta', 'metadata'),
                           ('speed test /__down', 'download'), ('speed test /__up', 'upload'),
                           ('timed out', 'timeout'))
@@ -105,12 +113,21 @@ def check(library, sing_box, directory, alidns_ipv4=False):
                 exits.append(ip)
             results.append(record)
             if path == 'direct':
-                require(tunnels() == 0, 'direct test reached sing-box')
-        count = tunnels()
+                require(not tunnels(), 'direct test reached sing-box')
+        targets = tunnels()
+        count = len(targets)
         if len(exits) == 2:
             require(count == 1, 'expected exactly one CONNECT to Cloudflare')
+            host, connect_port = targets[0].rsplit(':', 1)
+            require(connect_port == '443', 'unexpected CONNECT port')
+            if doh:
+                ip = ip_address(host.strip('[]'))
+                require(ip.is_global and not ip.is_multicast, 'expected a public CONNECT target')
+            else:
+                require(host == 'speed.cloudflare.com', 'unexpected CONNECT host')
             print(json.dumps(dict(results=results, same_exit=exits[0] == exits[1],
-                                  direct_connects=0, proxy_connects=count)), flush=True)
+                                  direct_connects=0, proxy_connects=count,
+                                  proxy_target='ip' if doh else 'hostname')), flush=True)
         else:
             print(json.dumps(dict(results=results, direct_connects=0, proxy_connects=count)), flush=True)
     require(len(exits) == 2, 'one or more speed paths failed')
@@ -121,7 +138,10 @@ if __name__ == '__main__':
     parser.add_argument('--library', type=Path, required=True)
     parser.add_argument('--sing-box', type=Path, required=True)
     parser.add_argument('--alidns-ipv4', action='store_true',
-                        help='use the AliDNS DoH preset for IPv4 in the temporary engine and peer only')
+                        help='use IPv4 for the temporary profile and the AliDNS preset when no --doh is supplied')
+    parser.add_argument('--doh', action='append', default=[], metavar='URL',
+                        help='repeat to race DoH upstreams and verify a CONNECT to the selected IP')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        check(args.library.resolve(strict=True), args.sing_box.resolve(strict=True), Path(temp), args.alidns_ipv4)
+        check(args.library.resolve(strict=True), args.sing_box.resolve(strict=True), Path(temp),
+              args.alidns_ipv4, args.doh)

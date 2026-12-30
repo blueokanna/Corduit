@@ -1,4 +1,6 @@
-# 配置（Configuration）
+# 配置参考
+
+[文档首页](Home.md) · [English profile guide](Profile-Workflows.md) · [协议与转发](Transports.zh-CN.md)
 
 配置文件支持 JSON、单文档 YAML、TOML 和 RustBinary。四种格式共用一套离线校验逻辑，每份配置上限为 16 MiB。`.json`、`.toml` 和 `.rbin` 按扩展名选择解码器，其他文件按 JSON 或 YAML 文本识别。原生配置和 Clash 风格配置分别使用下列字段，同一份配置不能混用两套结构。
 
@@ -214,15 +216,26 @@ TCP DNS、DoT、DoH、DoQ 和 DoH3 支持两种互斥的选路方式。DoQ 和 D
 
 离线校验会拒绝缺少静态映射和独立引导地址的自动选路域名端点。同组的其他代理上游 IP 和节点专用的 `proxy-server-nameserver` 都不能作为引导地址。清理内存缓存会同时更换拨号使用的引导解析器，独立监听器保留自己的缓存。
 
+代理 DNS 配置禁止同组明文与加密上游混用、额外的 `fallback` 和本地 DNSSEC 验证。每个解析器同时最多执行 32 次代理交换，`query_budget_ms` 包含上游引导、拨号和重试。[代理缓存与端点限制](Profile-Workflows.zh-CN.md#导入与启用)
+
 ### 并发加密 DNS
 
 `dns.concurrent-encrypted-dns` 默认为 `false`。启用后，最多 16 个主上游在同一预算内查询。地址解析按 A 和 AAAA 分别选择，首个含有请求记录的有效应答结束该类型的查询。其余应答按 NODATA、NXDOMAIN、服务端错误的顺序保留。上游须由同一信任策略管理，因为每个参与查询的端点都会收到域名。启用后可在 `nameserver` 列表配置多个 DoH 或 DoT 端点，无需开启 DNS 监听器。
 
 测速直连使用直连 DNS 策略，配置 `direct-nameserver` 时优先使用该组。测速走代理时，并发模式按通用 DNS 策略解析测速域名，将选出的地址交给指定代理，仍以 `speed.cloudflare.com` 为 TLS 和 HTTP 身份。关闭并发模式时，代理继续接收域名并自行解析。普通代理流量沿用其自身的域名处理策略。
 
-两种方式均禁止同组明文与加密上游混用、额外的 `fallback` 和本地 DNSSEC 验证。每个解析器同时最多执行 32 次代理交换，`query_budget_ms` 包含上游引导、拨号和重试。详见[代理缓存与端点限制](Profile-Workflows.zh-CN.md#导入与启用)。
+以下配置仅使用两组 DoH 上游。`enable: false` 关闭独立 DNS 监听器，测速和内核拨号仍可访问解析器。
 
-如果已有专用代理组 `DNS-EXIT`，可将 TUN 截获的公开 DNS 查询送往该组。选择有可用远端节点的组，局域网域名可单独配置分域策略。
+```yaml
+dns:
+  enable: false
+  concurrent-encrypted-dns: true
+  nameserver:
+    - https://223.5.5.5/dns-query
+    - https://1.1.1.1/dns-query
+```
+
+专用代理组 `DNS-EXIT` 可承载 TUN 截获的公开 DNS 查询。为该组指定可用的远端节点，局域网域名可通过独立的分域策略查询。[并发应答选取](Architecture.md#解析与选路) · [公网测速结果](Verification.zh-CN.md#公网-https-测速)
 
 ```yaml
 tun:
@@ -609,15 +622,15 @@ DNS 解析、匹配顺序和 `match` 兜底规则见[规则表](Rules.md#2-规�
 | `process-name` | 进程名 | `"chrome"` |
 | `protocol` | `TCP`、`UDP`、`HTTP`、`HTTPS`、`QUIC` 或 `STUN` | `"QUIC"` |
 | `rule-set` | 规则集名（见 rule_providers） | `"proxy"` |
-| `match` | 兜底（所有流量） | `""` |
+| `match` | 匹配所有流量 | `""` |
 
-每条规则都需要 `outbound` 指向已定义的出站标签，`match` 放最后兜底。
+规则中的 `outbound` 指向已定义的出站标签。将 `match` 置于规则表末尾，以指定其余流量的出站。
 
 `PROTOCOL` 按实际传输和可见的协议元数据匹配。HTTP 和 HTTPS 可根据可见 URL 识别。TCP 隧道还可使用 HTTP 请求头或 TLS ClientHello 中的 HTTP ALPN。QUIC 识别使用 v1/v2 长头和同一关联内的短期记录，STUN 检查报文头、固定标识与长度。UDP 443 端口本身不能确认 QUIC。协议未识别时，`NOT` 不会将同一传输上的未知协议判为匹配。`pre-matching` 与 `extended-matching` 的作用见[配置副本](Profile-Workflows.zh-CN.md#模块规则与本地副本)。
 
 ## rule_providers / proxy_providers（外部数据源）
 
-字段约束、第三方规则集兼容性与后台刷新机制见 [Provider 配置](Rules.md#4-provider把外部规则和节点拉进来)。
+字段约束、第三方规则集兼容性与后台刷新机制见[提供器参考](Rules.md#4-规则与节点提供器)。
 
 ## 校验规则（边界处一次性执行）
 

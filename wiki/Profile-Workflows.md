@@ -2,9 +2,20 @@
 
 [简体中文](Profile-Workflows.zh-CN.md) · [Integration guide](Home.en.md)
 
-These interfaces describe the 0.5.2 source tree. `std` includes profile transforms and WebDAV. Loading a document, accepting its policy and opening listeners are separate operations. Keep the last working profile until all three succeed. See [rule documents, chains and the policy tree](Paths-and-Mesh.md).
+In the 0.5.2 source tree, `std` includes profile transforms and WebDAV. The host validates imported policy and controls when it takes effect. [Rule files, chains, and policy trees](Paths-and-Mesh.md)
 
 ## Import and activation
+
+```mermaid
+flowchart LR
+    Source["Local file or subscription"] --> Import["Import and validate"]
+    Import -->|Accepted| Review["Review routes, listeners, and providers"]
+    Review -->|Approved| Apply["Start or reload the engine"]
+    Import -->|Rejected| Error["Report field or policy errors"]
+    Apply -->|Activated| Save["Save the active profile"]
+```
+
+Keep the last working profile until the replacement activates. The host can apply a metered WASM transform before validating the replacement.
 
 Proxy subscriptions, WebDAV transfers and the default WASM transform reject endpoint references to local certificate files, private key files, Tailscale state and inbound tailnet services. This check precedes credential parsing. Local VPN profiles can read certificate and key files during validation, before the engine creates an outbound. Use inline PEM for supported tunnel credentials and keep TLS listeners that require local files in the host configuration. Review provider paths, DNS persistence, listeners and routes separately before activation. Inline credentials travel with the document.
 

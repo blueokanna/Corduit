@@ -6,6 +6,12 @@ use crate::protocol::tsubasa::MAX_PATHS;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use zeroize::Zeroizing;
 
+#[derive(Clone, Copy)]
+pub(in crate::engine) enum Obfuscation {
+    Random,
+    Tls,
+}
+
 pub(in crate::engine) struct Options {
     pub server: String,
     pub port: u16,
@@ -15,6 +21,8 @@ pub(in crate::engine) struct Options {
     pub mtu: usize,
     pub post_quantum: bool,
     pub paths: usize,
+    pub obfuscation: Option<Obfuscation>,
+    pub fec: bool,
 }
 
 impl Options {
@@ -65,6 +73,12 @@ impl Options {
             .filter(|n| (1..=MAX_PATHS as u64).contains(n))
             .ok_or_else(|| Error::config("Tsubasa paths must be between 1 and 16"))?
             as usize;
+        let obfuscation = match text("obfuscation") {
+            None => None,
+            Some("random") => Some(Obfuscation::Random),
+            Some("tls") => Some(Obfuscation::Tls),
+            _ => return Err(Error::config("Tsubasa obfuscation must be random or tls")),
+        };
         Ok(Self {
             server: server.to_owned(),
             port,
@@ -74,6 +88,8 @@ impl Options {
             mtu,
             post_quantum: node.options.get("post-quantum").and_then(|v| v.as_bool()) == Some(true),
             paths,
+            obfuscation,
+            fec: node.options.get("fec").and_then(|v| v.as_bool()) == Some(true),
         })
     }
 
@@ -107,6 +123,9 @@ mod tests {
             ("1280", "1279"),
             ("1280", "1501"),
             ("1280", "1280,\"streams\":true"),
+            ("1280", "1280,\"paths\":17"),
+            ("1280", "1280,\"post-quantum\":1"),
+            ("1280", "1280,\"obfuscation\":\"other\""),
             ("secret", ""),
         ] {
             assert!(parse(&json.replace(from, to)).is_err(), "{to}");

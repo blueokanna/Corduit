@@ -200,7 +200,7 @@ impl Direction {
         #[cfg(windows)]
         let burst = if S::PLAIN_TCP && limit <= SEGMENT_BUFFERS.size {
             // One-MSS reads should get the same byte budget as wide reads.
-            // Even when the pool is busy, a turn remains bounded to eight calls.
+            // Even when the pool is busy, a turn remains bounded to eight iterations.
             2 * burst
         } else {
             burst

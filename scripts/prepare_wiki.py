@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Check repository documentation and stage Markdown for the separate GitHub wiki."""
+"""Check repository documentation and prepare pages for the separate GitHub wiki."""
 
+from argparse import ArgumentParser
 from pathlib import Path
 import re
 from urllib.parse import quote, unquote, urlsplit
@@ -9,6 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 WIKI = ROOT / 'wiki'
 REPOSITORY = 'https://github.com/blueokanna/Corduit'
+RAW_REPOSITORY = 'https://raw.githubusercontent.com/blueokanna/Corduit/main'
 LINK = re.compile(r'(?<=\]\()([^()\s]+)(?=\))')
 HEADING = re.compile(r'^#{1,6}\s+(.+)$')
 
@@ -60,6 +62,8 @@ def render(path, text, anchors):
             return href
         if target.parent == WIKI and target in anchors:
             base = f'{REPOSITORY}/wiki/{page_id(target)}'
+        elif target.suffix in ('.png', '.webp'):
+            base = f'{RAW_REPOSITORY}/{quote(target.relative_to(ROOT).as_posix())}'
         else:
             kind = 'tree' if target.is_dir() else 'blob'
             base = f'{REPOSITORY}/{kind}/main/{quote(target.relative_to(ROOT).as_posix())}'
@@ -69,6 +73,9 @@ def render(path, text, anchors):
 
 
 def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', help='validate links without writing the wiki archive')
+    args = parser.parse_args()
     paths = sorted(WIKI.glob('*.md')) + sorted(ROOT.glob('README*.md'))
     pages = {path: path.read_text(encoding='utf-8') for path in paths}
     anchors = {path: headings(text) for path, text in pages.items()}
@@ -80,12 +87,15 @@ def main():
             if name in output:
                 raise ValueError(f'Duplicate wiki page {name}')
             output[name] = rendered
+    print(f'Checked links in {len(paths)} documents')
+    if args.check:
+        return
     destination = ROOT / 'target' / 'github-wiki.zip'
     destination.parent.mkdir(exist_ok=True)
     with ZipFile(destination, 'w', compression=ZIP_DEFLATED) as archive:
         for name, text in output.items():
             archive.writestr(name, text)
-    print(f'Checked {len(paths)} documents and staged {len(output)} wiki pages in {destination}')
+    print(f'Staged {len(output)} wiki pages in {destination}')
 
 
 if __name__ == '__main__':

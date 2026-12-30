@@ -275,7 +275,7 @@ mode = "proxy"
           'carried four full-duplex Corduit TCP streams and two UDP destinations', flush=True)
 
 
-def check_native_tsubasa(assets, library, directory, outer, *, hybrid=False):
+def check_native_tsubasa(assets, library, directory, outer, *, hybrid=False, obfuscation=None, fec=False):
     udp, password = port(socket.SOCK_DGRAM, host=outer), secrets.token_hex(32)
     listen = f'[{outer}]:{udp}' if ':' in outer else f'{outer}:{udp}'
     server = [assets / 'tsubasa-tun', '-mode', 'server', '-listen', listen,
@@ -283,9 +283,21 @@ def check_native_tsubasa(assets, library, directory, outer, *, hybrid=False):
     client = dict(type='tsubasa', server=outer, port=udp, ip='10.9.1.2', ipv6='fd09:1::2', password=password)
     if hybrid:
         client.update({'post-quantum': True, 'paths': 2})
+    if obfuscation:
+        server.append('-obfs')
+        if obfuscation == 'tls':
+            server.append('-obfs-prefix=tls')
+        client['obfuscation'] = obfuscation
+    if fec:
+        server.extend(['-fec', '-fec-min=1'])
+        client['fec'] = True
     ingress = port()
     version = ip_address(outer).version
     trial = f'native-tsubasa-{version}' + ('-hybrid' if hybrid else '')
+    if obfuscation:
+        trial += f'-{obfuscation}'
+    if fec:
+        trial += '-fec'
     with process(server, directory, trial, env=dict(os.environ, TSUBASA_PASSWORD=password)), \
          corduit(library, client, ingress):
         # Keep the same outbound alive across address families. Both origins
@@ -293,6 +305,10 @@ def check_native_tsubasa(assets, library, directory, outer, *, hybrid=False):
         for destination, source in [(ORIGIN, client['ip']), (ORIGIN6, client['ipv6'])]:
             check_origin(ingress, destination, 4, source)
             prefix = 'Native Tsubasa hybrid (2 paths)' if hybrid else 'Native Tsubasa'
+            if obfuscation:
+                prefix += f' with {obfuscation} obfuscation'
+            if fec:
+                prefix += ' with FEC'
             print(f"{prefix} {RELEASES['tsubasa-tun'][1]} outer=IPv{version} "
                   f'source={source} destination={destination} tcp_duplex=4 udp=3 largest_udp_payload=1220', flush=True)
 
@@ -318,6 +334,7 @@ def main():
         for outer in (HOST, '::1'):
             check_native_tsubasa(assets, library, directory, outer)
             check_native_tsubasa(assets, library, directory, outer, hybrid=True)
+        check_native_tsubasa(assets, library, directory, HOST, hybrid=True, obfuscation='tls', fec=True)
         check_tsubasa(assets, library, directory)
         check_nowhere(assets / 'nowhere', library, directory)
 

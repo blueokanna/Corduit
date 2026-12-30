@@ -66,7 +66,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             .map_err(|e| invalid(path, &e.to_string()));
     }
     let extended = match node.outbound_type {
-        Tsubasa => Some("ip ipv6 mtu password post-quantum paths"),
+        Tsubasa => Some("ip ipv6 mtu password post-quantum paths obfuscation fec"),
         AnyConnect => Some("cookie sni server-name mtu ca-cert skip-cert-verify"),
         GlobalProtect => Some(
             "username authcookie portal domain computer sni server-name mtu ca-cert skip-cert-verify",
@@ -110,6 +110,7 @@ pub(in crate::engine) fn validate_node_options(node: &OutboundConfig, path: &str
             "secure-mode",
             "secureMode",
             "post-quantum",
+            "fec",
         ];
         let numbers = ["mtu", "paths"];
         for (key, value) in &node.options {

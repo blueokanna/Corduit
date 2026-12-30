@@ -15,5 +15,4 @@ tests/data/zstd/** -text -diff
 benches/relay/linux-x64-*.txt -text
 benches/relay/windows-x64-*.txt -text
 benches/relay/windows-x64-*.jsonl -text
-benches/relay/2026-12-30-recovery/*.txt text eol=lf
 benches/relay/*.patch text eol=lf

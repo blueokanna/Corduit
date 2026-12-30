@@ -16,7 +16,7 @@ import compare_quic_datagrams
 import compare_quic_receive
 import compare_solidtcp
 import check_sing_box
-from benchmark_records import RECOVERY, historical_relay
+from benchmark_records import RECOVERY_PATH, SPEED_SCRIPT, historical_relay, historical_root
 from summarize_relay import (BUILD_PROCESSES, RECOVERY_TIMES, TCP_MIB, TRIAL_PROCESSES, check_process_samples,
                              check_recovery, check_samples, check_shutdown_samples, parse, parse_five_tcp,
                              parse_four_tcp, parse_parallel_trace, parse_shadowsocks_idle, parse_tcp_pair,
@@ -36,6 +36,8 @@ def driver(name):
 
 
 DIRECT = log_path('').parent / '2026-12-29-direct'
+RECOVERY = historical_root() / RECOVERY_PATH
+SPEED_DIGEST = sha256((historical_root() / SPEED_SCRIPT).read_bytes().replace(b'\r\n', b'\n')).hexdigest()
 ROUTING_DLL = '0b26808feece1b59e8cbf5bc79091117c9f8c81bc196ec197b73c836b9f0f869 corduit-052-routing.dll'
 IPV6_DLL = '69bb232366556ea0a27ecc55eb9197f76657b38317df05a62ea0146e7ec903a7 corduit-052-v6.dll'
 CANCEL_DLL = '852d184539c851a056e02cfb0737e58736a6bb2046e6268bcacc4467af314ff6 corduit-052-cancel.dll'
@@ -1161,7 +1163,7 @@ class RelayLogs(unittest.TestCase):
         self.assertNotRegex(text, r'"(ip|isp|city|organization|location)"\s*:')
         self.assertEqual(text.count('fixture_dns=https://223.5.5.5/dns-query family=IPv4'), 3)
         self.assertIn(SING_BOX.replace(' ', '  '), text)
-        self.assertIn(sha256(Path(__file__).with_name('check_speed.py').read_bytes().replace(b'\r\n', b'\n')).hexdigest(), text)
+        self.assertIn(SPEED_DIGEST, text)
         rpc, app = text.split('ArcadiaPlus tests use the Rust bridge.')
         for dll in [RACE_DLL, ACK_DLL]:
             self.assertIn(dll.replace(' ', '  '), rpc)
@@ -1223,8 +1225,7 @@ class RelayLogs(unittest.TestCase):
                            rpc_sites, default_sites, full_sites):
         self.assertNotRegex(text, r'"(ip|isp|city|organization|location)"\s*:')
         self.assertIn(SING_BOX.replace(' ', '  '), header)
-        script = Path(__file__).with_name('check_speed.py')
-        self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest(), header)
+        self.assertIn(SPEED_DIGEST, header)
         fixture = 'fixture_dns=https://223.5.5.5/dns-query family=IPv4\n'
 
         def records(section):

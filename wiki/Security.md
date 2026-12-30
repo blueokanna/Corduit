@@ -1,8 +1,8 @@
-# 安全（Security）
+# 安全模型
 
-Corduit 同时做**依赖图审计**与**源码加固**。
+[文档首页](Home.md) · [架构](Architecture.md) · [集成验收](Verification.zh-CN.md)
 
-## 依赖面
+## 依赖与输入限制
 
 - NextJson 0.1.6 原生解析 JSON、TOML 和 YAML。YAML 键在构树前按出现顺序隔离，解码后按原始语义判重，防止同名键被覆盖。RustBinary 0.1.10 用于 `.rbin` 配置、二进制 C ABI 和 RecurseX 快照。
 - `cargo tree --locked --all-features --edges normal,build --target <目标三元组>` 列出指定平台的运行和构建依赖。锁文件还包含开发依赖与其他平台的包。RecurseX 的 DNSSEC 使用 `ring`，标准库构建需配备目标 C 工具链。`scripts/check_dependency_policy.py` 检查 Serde 系列包、本地依赖、源码属性和仓库内的第三方源码分发目录。
@@ -70,11 +70,11 @@ IKEv2 证书认证要求配置的网关身份、签名覆盖的 `IDr` 和叶证�
 | 项 | 状态 |
 |---|---|
 | CWE-78 命令注入 | Windows 通过 IP Helper 按接口标识配置地址、路由、MTU、跃点数与 DNS。刷新缓存时直接调用系统目录下的 `ipconfig.exe`，参数固定。 |
-| CWE-74 URL 注入 | `Url::parse` 统一拒绝全部原始控制字节（CR/LF/NUL 等）：`path()` 会被拼进多处探测请求行（`GET {path} HTTP/1.1`），此前任何一处都可能被 CRLF 注入头；现在一类问题在解析器一层关掉 |
-| CWE-190 整数截断 | SOCKS5 凭据按 RFC 1929 校验长度；WebSocket 帧长与分片上限由 `courierust_ws` 会话强制（≤16 MiB） |
-| CWE-345 伪装升级 | 出站 WebSocket 握手校验 `Sec-WebSocket-Accept`（`base64(SHA-1(key‖GUID))`），不匹配即硬失败，绝不“告警后继续” |
-| CWE-93 头注入 | 所有"把名字拼进文本行"的边界共用同一条判定（`common::text::has_line_breaking_byte`）：出站 WS 握手头（token 名称、值中不得含 CR/LF 或 NUL，保留头不允许被配置覆盖）、Snell obfs 与 SIP003 simple-obfs 的伪造请求（host/uri/method 校验，host 长度上限保证 `ClientHello` 的 16 位长度字段不溢出）、SSR 的 `obfs-host`、SOCKS5 入站的域名（CR/LF/NUL/空白直接拒绝并回失败应答） |
-| CWE-295 TLS 校验 | `skip_cert_verify` 默认关；只有显式配置才绕过；默认用系统根证书；QUIC 出站（TUIC/Hysteria/Hysteria2）在装 1-RTT 密钥前要求证书链**且**通过验证的 `CertificateVerify`，仓库内 TLS 1.3 客户端同样强制 |
+| CWE-74 URL 注入 | `Url::parse` 拒绝原始控制字节，供请求行与探测地址共用。 |
+| CWE-190 整数截断 | SOCKS5 凭据按 RFC 1929 校验长度。`courierust_ws` 限制帧长及分片。 |
+| CWE-345 升级握手 | WebSocket 出站校验 `Sec-WebSocket-Accept`，校验失败时终止握手。 |
+| CWE-93 字段边界 | WebSocket、Snell、SIP003 simple-obfs、SSR 与 SOCKS5 在各自协议边界校验文本字段。WebSocket 保留头由实现管理。 |
+| CWE-295 TLS 校验 | 默认使用系统根证书校验证书链和服务端名称。QUIC 与 TLS 1.3 在安装流量密钥前检查 `CertificateVerify`。 |
 | CWE-345 DNS 应答 | RecurseX 校验上游响应，物理 DNS 的 UDP 截断应答向同一端点重试 TCP。切换物理网络后丢弃旧快照的迟到结果。仅配置分域上游时，未命中策略的查询不会发往根服务器。 |
 | CWE-532 DNS 上游日志 | 上游地址解析错误和引导解析告警按字段和下标定位，省略 DoH 路径、查询参数和原始地址。`Upstream` 的 `Debug` 仅显示协议和端口。`Display`、`render`、配置导出和 `get_dns_config` 仍包含完整地址，分享前须移除凭据。 |
 | CWE-400 资源耗尽 | RecurseX 校验 DNS 压缩指针和报文边界。MMDB 读取检查偏移与长度。HTTP 响应体最大 64 MiB，RPC 请求体和 WebSocket 消息最大 16 MiB。重定向最多 8 次。DIRECT 和 Shadowsocks 的 UDP 会话并发上限为 1,024，QUIC 流表最多 1,024 条，datagram 队列最多 64 条。Hysteria2 和 TUIC 分片重组上限为 4 MiB、64 条。 |
@@ -91,32 +91,20 @@ IKEv2 证书认证要求配置的网关身份、签名覆盖的 `IDr` 和叶证�
 
 ## 加密实现
 
-- AEAD 标签校验、GHASH、X25519 全部避免数据相关分支/索引；AES 轮函数在有 AES-NI（x86/x86_64）或 ARMv8 AES 指令（aarch64）的 CPU 上按运行时检测走硬件指令（不碰查表），软件回退是经典固定表实现（无数据相关分支；表按数据索引，属无可硬件支持的通用可移植 AES 的固有取舍）；GHASH 的域乘法同样按运行时检测走 PCLMULQDQ（x86/x86_64）/ PMULL（aarch64）（3 次 carry-less 乘法 + 移位约简），软件回退为无分支掩码实现，两条路径由逐位对拍的一致性测试钉死；
-- MAC 比较用常数时间；
-- 哈希/加密原语在仓库内实现（熵源 `getrandom` 除外）；文本编解码中的 base64 复用
-  `courierust_crypto::base64`，全工作区只有一份实现，不做第二遍；
-- MD5/SHA-1 仅用于协议兼容（SS/VMess 派生），不用于抗碰撞场景。
+MAC 验证采用常数时间比较。AES 和 GHASH 根据处理器能力选择硬件路径，硬件与软件路径均通过一致性测试。软件 AES 使用数据相关的查表。运行时熵由 `getrandom` 提供，Base64 编解码复用 Courierust。MD5 与 SHA-1 保留用于旧版协议兼容。[实现源码](../src/crypto) · [集成验收](Verification.zh-CN.md)
 
-## 给使用者的提醒
+## 部署边界
 
-1. RPC token 属于敏感信息，别写进前端仓库/日志；
-2. `allow_lan` 或把入站 `bind_address` 设成 `0.0.0.0` 会暴露代理给局域网——按需开启；
-3. `skip-cert-verify` 只在你信任的节点上开；
-4. 规则文件/订阅走 HTTPS 拉取（`HttpClient` 默认校验证书）。
+将 RPC 令牌保留在私有进程或私有通道，避免写入前端仓库及日志。仅面向本机时监听回环地址。启用 `allow_lan` 或绑定 `0.0.0.0` 会扩大可访问范围。订阅和规则文件使用经证书验证的 HTTPS。[控制接口](RPC-API.md) · [配置参考](Configuration.md)
 
----
+## 规则集来源与限额
 
-## 规则集投毒：能做什么、不能做什么
+规则内容可决定业务出站或拒绝动作。生产环境应从受控路径或已核验版本导入规则集。严格导入要求 HTTP 类型的规则提供器使用 HTTPS。[规则集配置](Rules.md#41-rule-provider规则集)
 
-规则集的接口仅接受规则数据。解码、索引和匹配会消耗内存与 CPU，已加载的规则可以改变路由决策。
-
-| 攻击面 | 现在被什么挡住 |
-|---|---|
-| 解压炸弹（几 KB 索取几百 MB） | 规则集解压后硬上限 **64 MiB**；zstd 解码器另加**放大比例上限**（输入长度 × 128，外加 1 MiB 的底），所以小文件拿不到与自身体量不符的输出 |
-| 海量条目耗尽内存或索引时间 | 单份规则集条目上限 **2,097,152**；二进制解码器读到 `count` 就核对，不等分配；Geo 分类同受此限 |
-| 正则表达式耗尽编译资源 | 单份规则集最多 **4096** 条表达式，每条编译后大小上限 **1 MiB**（`size_limit` 显式设定，不用默认值）；Geo 分类里的表达式同样受约束 |
-| 关键词拖慢每条连接 | `DOMAIN-KEYWORD` 是逐条子串扫描，因此上限 **65,536** 条关键词，超出直接拒绝 |
-| 结构不一致（截断、计数与剩余字节矛盾、位流未精确耗尽、FSE/Huffman 表不完整） | 一律硬错误；不存在「解出一半」的规则集，因为半份规则集比一份坏规则集更难发现 |
-| 路由投毒（把流量导向错误出口或 REJECT） | 这本来就是规则集的职责，格式校验无法区分「恶意」与「正常」；边界因此在**信任**上，见下 |
-
-规则来源属于部署的信任边界。`type: file` 应使用受部署方控制的路径，远程来源宜固定版本或校验内容指纹。严格配置导入要求 HTTP 类型的规则提供器使用 HTTPS。解码和匹配上限约束资源消耗，规则内容仍决定流量如何转发。
+| 项目 | 限额或校验 |
+| --- | --- |
+| 解压输出 | 64 MiB。Zstandard 另有与压缩输入长度相关的膨胀上限。 |
+| 规则与 Geo 分类条目 | 每份最多 2,097,152 条，在分配前校验二进制计数。 |
+| 正则表达式 | 每份规则集最多 4,096 条，单条编译大小最多 1 MiB。 |
+| 域名关键词 | 最多 65,536 条。 |
+| 二进制结构 | 检查计数、剩余字节、位流及熵编码表的一致性。损坏的索引在发布前被拒绝。 |

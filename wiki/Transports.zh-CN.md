@@ -61,13 +61,18 @@ Snell v4、v5 的 TCP 客户端可以先发送业务数据。服务端可能将�
 
 `ip-tunnel` 特性包含原生 Tsubasa v2 出站。配置 `type: tsubasa`、`server`、`port`、`password`，并通过 `ip` 或 `ipv6` 指定至少一个隧道内地址。每台客户端应使用独立的主机地址，不带前缀长度。内层 `mtu` 默认 1280 字节，仅使用 IPv4 时可设为 576–1500，启用 IPv6 后可设为 1280–1500。在 `relay` 链中，Tsubasa 仅限首跳，下一跳须使用已配置地址族的单播 IP。
 
-原生客户端通过 UDP 承载 IP 包，采用完整 Tsubasa 包头、X25519 和 AES-256-GCM。设置 `post-quantum: true` 后，握手必须完成 ML-KEM-768 交换，切换到混合密钥派生的流量密钥后才传送 IP 数据。首次连接通过 Argon2id 派生密钥，进程内同时只分配一个 64 MiB 派生工作区。各客户端应使用独立的高熵密码，两端时钟偏差应控制在 120 秒以内。
+原生客户端以 X25519 交换密钥，并通过 AES-256-GCM 保护 UDP 承载的 IP 包。首次连接通过 Argon2id 派生密钥，进程内同时最多使用一个 64 MiB 派生工作区。各客户端应使用独立的高熵密码，两端时钟偏差应控制在 120 秒以内。
 
-`paths` 默认值为 1，范围为 1–16。额外路径使用不同的 UDP 源端口连接已选服务器。收到认证反馈后纳入调度，在往返时延接近的路径间分配流量，连续六秒收不到认证报文的路径退出数据调度。各路径共享同一 IP 会话，并独立维护重放窗口。Tsubasa 流模式、IP 数据前向纠错及其他外层传输方式可通过 yamabiko 使用。
+| 选项 | 默认值 | 行为 |
+| --- | --- | --- |
+| `post-quantum` | `false` | 启用后握手须完成 ML-KEM-768 交换，切换到混合流量密钥后才传送 IP 数据。 |
+| `paths` | `1` | 同一会话支持 1 至 16 条 UDP 路径，各有独立源端口和重放窗口。路径在收到认证反馈后纳入调度，连续六秒未收到认证流量时退出数据调度。 |
+| `obfuscation` | 关闭 | `random` 使用随机前缀，`tls` 使用 TLS 记录前缀，两种模式均增加 17 字节。内层报文由 AES-GCM 认证。对端启用 `-obfs`，使用 TLS 前缀回复时另设 `-obfs-prefix=tls`。 |
+| `fec` | `false` | 每组最多八个 IP 源帧，组满或等待 25 ms 后发送一个修复帧。接收端保留四组，每组最多 128 个源帧。独立修复帧足够时，每组最多恢复八个缺失帧。官方对端启用 `-fec`。 |
 
 原生客户端将外层 UDP 载荷限制在 1,200 字节以内，对端声明更小的上限时以对端为准。客户端按需拆分内层 IP 包，避开对端报告的丢包长度区间。每个会话每秒最多响应 32 个已认证的尺寸探测。重组队列最多保留 16 个未收齐的包，每个包最多保留 3 秒。对端连续 90 秒无响应时会话失效，下次拨号重新建立会话。
 
-接入 yamabiko 或 Nowhere 时，出站设置 `type: socks5`、`server: 127.0.0.1`、客户端的监听 `port` 和 `udp: true`。先启动官方客户端，再选用该出站。认证、协议协商和重连由官方客户端负责。
+Tsubasa 流模式和其他外层传输通过 yamabiko 接入。接入 yamabiko 或 Nowhere 时，出站设置 `type: socks5`、`server: 127.0.0.1`、客户端监听 `port` 和 `udp: true`。认证、协议协商和重连由官方客户端负责。
 
 - Tsubasa 313.05 使用 yamabiko 的 `mode = "proxy"`，将 `socks-listen` 绑定在回环地址。服务端 `tsubasa-tun` 启用 `-streams` 后可使用 TCP 流模式。[yamabiko 配置](https://github.com/AFK-in-RL/yamabiko/tree/v313.05) · [Tsubasa 313.05](https://github.com/AFK-in-RL/tsubasa/tree/v313.05)
 - Nowhere 3.7.1 使用 Vector，把 `in` 绑定在回环地址。TLS 或 QUIC 与 Portal 配置对应，同时使用系统信任根或核验过的证书指纹。[Nowhere 配置](https://github.com/NodePassProject/Nowhere/blob/v3.7.1/docs/configuration.md)
