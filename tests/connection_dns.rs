@@ -68,24 +68,32 @@ fn dns_reply(query: &Message, address: Ipv4Addr) -> Vec<u8> {
 
 struct Nameserver {
     stop: Arc<AtomicBool>,
+    wake: UdpSocket,
     worker: Option<JoinHandle<[bool; 2]>>,
 }
 
 impl Nameserver {
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(endpoint) = self.wake.local_addr() {
+            let _ = self.wake.send_to(&[], endpoint);
+        }
+    }
+
     fn finish(self) {
         self.finish_with_ipv6(true);
     }
 
     fn finish_with_ipv6(mut self, ipv6: bool) {
-        self.stop.store(true, Ordering::Release);
+        self.signal_stop();
         assert_eq!(self.worker.take().unwrap().join().unwrap(), [true, ipv6]);
     }
 }
 
 impl Drop for Nameserver {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
+            self.signal_stop();
             let _ = worker.join();
         }
     }
@@ -93,8 +101,10 @@ impl Drop for Nameserver {
 
 fn nameserver(address: Ipv4Addr) -> (SocketAddr, Nameserver) {
     let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
-    dns.set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
+    // On Windows a datagram can be lost when it races a receive timeout.
+    // Wake the fixture explicitly and keep a timeout only as a shutdown fallback.
+    dns.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let wake = dns.try_clone().unwrap();
     let endpoint = dns.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let running = stop.clone();
@@ -105,6 +115,7 @@ fn nameserver(address: Ipv4Addr) -> (SocketAddr, Nameserver) {
         // answering while the test uses this upstream across roles and dials.
         while !running.load(Ordering::Acquire) {
             let (n, from) = match dns.recv_from(&mut buf) {
+                Ok((0, from)) if from == endpoint && running.load(Ordering::Acquire) => break,
                 Ok(packet) => packet,
                 Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                     continue;
@@ -127,6 +138,7 @@ fn nameserver(address: Ipv4Addr) -> (SocketAddr, Nameserver) {
         endpoint,
         Nameserver {
             stop,
+            wake,
             worker: Some(worker),
         },
     )
