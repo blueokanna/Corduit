@@ -49,6 +49,7 @@ pub struct WindowsRouteManager {
     egress: Option<crate::common::socket::EgressGuard>,
     added_routes: Mutex<Vec<Route>>,
     ipv6_address: Option<OwnedAddress>,
+    discovery_metric: Option<adapter::InterfaceChange>,
 }
 
 fn ipv4_prefix(destination: &str, mask: &str) -> Result<IpNet, String> {
@@ -101,6 +102,7 @@ impl WindowsRouteManager {
             egress: None,
             added_routes: Mutex::default(),
             ipv6_address: None,
+            discovery_metric: None,
         }
     }
 
@@ -153,6 +155,7 @@ impl WindowsRouteManager {
         if self.is_active()
             || !self.added_routes.get_mut().is_empty()
             || self.ipv6_address.is_some()
+            || self.discovery_metric.is_some()
         {
             return Err("Restore the current routes before enabling TUN routing".into());
         }
@@ -251,6 +254,36 @@ impl WindowsRouteManager {
         for destination in DISCOVERY {
             self.preserve_group(tun, index, destination, route)?;
         }
+        // Windows can treat a joined group as a local address (index zero).
+        // Check Winsock again after installing all host routes and refreshing
+        // their cache entries. Ordinary unicast capture uses longer prefixes.
+        let Some(group) = DISCOVERY.into_iter().find(|&group| {
+            native::multicast_uses_adapter(group, tun).unwrap_or(false)
+                && matches!(native::best_ipv4_interface(group), Ok(None))
+        }) else {
+            return Ok(());
+        };
+        adapter::prefer_multicast_interface(tun, route.interface, &mut self.discovery_metric)?;
+        if self.discovery_metric.is_none() {
+            return Ok(());
+        }
+        for destination in DISCOVERY {
+            if native::multicast_uses_adapter(destination, tun).unwrap_or(false) {
+                refresh_group(index, destination)?;
+            }
+        }
+        if !native::multicast_uses_adapter(group, route.interface).unwrap_or(false) {
+            self.restore_discovery_metric()?;
+            tracing::warn!(%group, "Windows multicast still bypasses the physical route");
+        }
+        Ok(())
+    }
+
+    fn restore_discovery_metric(&mut self) -> Result<(), String> {
+        if let Some(change) = &self.discovery_metric {
+            change.restore(self.tun.ok_or("Missing TUN adapter for metric rollback")?)?;
+            self.discovery_metric = None;
+        }
         Ok(())
     }
 
@@ -271,19 +304,7 @@ impl WindowsRouteManager {
             self.record_route(route, true)?;
         }
         if socket_uses_tun {
-            let output = system_command("netsh.exe")?
-                .creation_flags(CREATE_NO_WINDOW.0)
-                .args(["interface", "ipv4", "delete", "destinationcache"])
-                .arg(format!("interface={index}"))
-                .arg(format!("address={destination}"))
-                .output()
-                .map_err(|e| format!("Cannot refresh TUN multicast path: {e}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "Cannot refresh TUN multicast path: {}",
-                    output.status
-                ));
-            }
+            refresh_group(index, destination)?;
         }
         Ok(())
     }
@@ -315,6 +336,7 @@ impl WindowsRouteManager {
             address.remove()?;
             self.ipv6_address = None;
         }
+        self.restore_discovery_metric()?;
         self.egress = None;
         self.tun = None;
         self.physical = None;
@@ -352,6 +374,23 @@ impl WindowsRouteManager {
         let (interface, gateway) = self.physical.ok_or("No original IPv4 gateway")?;
         self.add(IpAddr::V4(addr).into(), interface, gateway.into())
     }
+}
+
+fn refresh_group(index: u32, destination: Ipv4Addr) -> Result<(), String> {
+    let output = system_command("netsh.exe")?
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .args(["interface", "ipv4", "delete", "destinationcache"])
+        .arg(format!("interface={index}"))
+        .arg(format!("address={destination}"))
+        .output()
+        .map_err(|e| format!("Cannot refresh TUN multicast path: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Cannot refresh TUN multicast path to {destination}: {}",
+            output.status
+        ));
+    }
+    Ok(())
 }
 
 impl Drop for WindowsRouteManager {

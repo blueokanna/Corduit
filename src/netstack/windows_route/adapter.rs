@@ -48,7 +48,7 @@ impl<T: PartialEq> Change<T> {
     }
 }
 
-struct InterfaceChange {
+pub(super) struct InterfaceChange {
     family: ADDRESS_FAMILY,
     mtu: Option<Change<u32>>,
     metric: Option<Change<(u8, u32)>>,
@@ -56,20 +56,24 @@ struct InterfaceChange {
 
 impl InterfaceChange {
     fn prepare(row: &mut Row, mtu: Option<u16>) -> Option<Self> {
+        Self::settings(row, mtu, 1)
+    }
+
+    fn settings(row: &mut Row, mtu: Option<u16>, metric: u32) -> Option<Self> {
         let mtu = mtu.and_then(|mtu| Change::new(row.NlMtu, u32::from(mtu)));
-        let metric = Change::new((row.UseAutomaticMetric, row.Metric), (0, 1));
-        if mtu.is_none() && metric.is_none() {
+        let change = Change::new((row.UseAutomaticMetric, row.Metric), (0, metric));
+        if mtu.is_none() && change.is_none() {
             return None;
         }
         if let Some(change) = &mtu {
             row.NlMtu = change.installed;
         }
         row.UseAutomaticMetric = 0;
-        row.Metric = 1;
+        row.Metric = metric;
         Some(Self {
             family: row.Family,
             mtu,
-            metric,
+            metric: change,
         })
     }
 
@@ -96,6 +100,45 @@ impl InterfaceChange {
                 .as_ref()
                 .is_none_or(|m| m.installed == (live.UseAutomaticMetric, live.Metric))
     }
+
+    pub(super) fn restore(&self, id: u64) -> Result<(), String> {
+        if let Some(mut row) = read(id, self.family)?
+            && self.revert(&mut row)
+        {
+            write(&mut row)?;
+            // Windows can recompute automatic metrics during restoration.
+            if let Some(mut live) = read(id, self.family)?
+                && self.revert(&mut live)
+            {
+                return Err(format!(
+                    "TUN interface override still active for {:?}",
+                    self.family
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// A locally joined multicast address can bypass a more specific physical
+// route. Only adjust the manual IPv4 metric installed by this adapter.
+pub(super) fn prefer_multicast_interface(
+    tun: u64,
+    physical: u64,
+    journal: &mut Option<InterfaceChange>,
+) -> Result<(), String> {
+    let Some(lan) = read(physical, AF_INET)? else {
+        return Err("Multicast interface disappeared".into());
+    };
+    let mut row = read(tun, AF_INET)?.ok_or("TUN IPv4 interface is missing")?;
+    if journal.is_some() || row.UseAutomaticMetric != 0 || row.Metric != 1 {
+        return Ok(());
+    }
+    if let Some(change) = InterfaceChange::settings(&mut row, None, lan.Metric.saturating_add(1)) {
+        write(&mut row)?;
+        *journal = Some(change);
+    }
+    Ok(())
 }
 
 pub(in crate::netstack) struct AdapterSettings {
@@ -190,21 +233,7 @@ impl AdapterSettings {
             self.dns = None;
         }
         while let Some(change) = self.interfaces.last() {
-            if let Some(mut row) = read(self.id, change.family)?
-                && change.revert(&mut row)
-            {
-                write(&mut row)?;
-                // Automatic metrics can be recomputed by Windows. A property
-                // still carrying our override needs another cleanup attempt.
-                if let Some(mut live) = read(self.id, change.family)?
-                    && change.revert(&mut live)
-                {
-                    return Err(format!(
-                        "TUN interface override still active for {:?}",
-                        change.family
-                    ));
-                }
-            }
+            change.restore(self.id)?;
             self.interfaces.pop();
         }
         if let Some(address) = &self.address {
@@ -263,6 +292,27 @@ mod tests {
         let dns = Change::new(Vec::new(), vec![Ipv4Addr::new(198, 18, 0, 2)]).unwrap();
         assert!(dns.original(&dns.installed).unwrap().is_empty());
         assert!(dns.original(&vec![Ipv4Addr::LOCALHOST]).is_none());
+    }
+
+    #[test]
+    fn multicast_metric_restores_only_its_own_ipv4_override() {
+        let mut row = Row {
+            Family: AF_INET,
+            NlMtu: 1380,
+            Metric: 1,
+            ..Default::default()
+        };
+        let change = InterfaceChange::settings(&mut row, None, 26).unwrap();
+        assert_eq!(row.Metric, 26);
+        let mut other = row;
+        row.NlMtu = 1450;
+        assert!(change.revert(&mut row));
+        assert_eq!((row.Metric, row.NlMtu), (1, 1450));
+        other.UseAutomaticMetric = 1;
+        assert!(!change.revert(&mut other));
+        other.UseAutomaticMetric = 0;
+        other.Metric = 5;
+        assert!(!change.revert(&mut other));
     }
 
     #[test]

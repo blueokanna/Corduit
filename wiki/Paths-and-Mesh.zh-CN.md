@@ -219,6 +219,8 @@ Windows 宿主先启动回环 HTTP 或 mixed 监听，再经进程内 FFI 调用
 
 保持默认的局域网绕过策略以便附近设备发现和直连。Windows Wintun 为 LocalSend、mDNS、LLMNR 和 SSDP 保留物理组播出口。Linux 上的[官方 LocalSend 双向传输](https://github.com/blueokanna/Corduit/blob/f08fd6d11a11d13a25adf496866370d4129021fa/benches/relay/2026-12-29-direct/linux-052-localsend.txt)同时验证了普通路由和严格路由。若显式捕获局域网单播，需另行检查访问策略。跨 VLAN、无线客户端隔离或主机防火墙仍可能阻断发现或文件传输。
 
+Windows 可能把已加入的组播组当作本机目的地址。如果添加主机路由并刷新目标缓存后 Winsock 仍选择 Wintun，Corduit 会尝试将 Wintun 的 IPv4 接口跃点数设为比局域网网卡高 1。这可能改变 Windows 尝试各网卡 DNS 的顺序。仅当探测确认流量回到原网卡时才保留这项调整，停用后恢复原值。若其他程序已修改跃点数，Corduit 会保留外部修改。
+
 ### HTTPS 测速
 
 `measure_speed` 使用一条已验证证书的 TLS 连接访问 `speed.cloudflare.com`，在 45 秒预算内下载 8 MiB、上传 2 MiB。`latency_ms` 记录 `/meta` 请求耗时。`ip`、`isp`、`city` 表示出口信息，`server_operator`、`server_city`、`colo` 表示测速节点。宿主负责显示结果和管理取消令牌。同一进程同时运行一项测速。

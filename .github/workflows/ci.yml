@@ -394,7 +394,7 @@ jobs:
             'netstack::windows_route::adapter::integration::wintun_egress_and_restoration'
           )
           foreach ($case in $cases) {
-            $result = cargo test --locked --all-features --lib -- --ignored --exact $case --color=never
+            $result = cargo test --locked --all-features --lib -- --ignored --exact $case --color=never --show-output
             $result
             if ($LASTEXITCODE -ne 0 -or -not ($result -match '^test result: ok\. 1 passed;')) {
               throw "Failed Windows networking test $case"

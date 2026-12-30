@@ -136,10 +136,27 @@ fn wintun_egress_and_restoration() {
     let mut receiver = tun.take_receiver().unwrap();
     let mut routes = WindowsRouteManager::for_adapter(&name, V4, id);
     if let Some(route) = network.multicast {
+        let physical = read(route.interface, AF_INET).unwrap().unwrap();
+        println!(
+            "physical index={} metric={} Wintun index={}",
+            physical.InterfaceIndex,
+            physical.Metric,
+            native::index(id).unwrap()
+        );
         for group in DISCOVERY {
-            let _ = native::multicast_uses_adapter(group, id);
+            println!(
+                "initial group={group} Wintun={} route={:?}",
+                native::multicast_uses_adapter(group, id).unwrap(),
+                native::best_ipv4_interface(group).unwrap()
+            );
         }
         routes.preserve_discovery(id, Some(route)).unwrap();
+        println!(
+            "discovery metric={} owned routes={:?}",
+            read(id, AF_INET).unwrap().unwrap().Metric,
+            routes.added_routes.get_mut()
+        );
+        assert_eq!(dns.read().unwrap(), [resolver]);
         for group in DISCOVERY {
             assert!(
                 !native::multicast_uses_adapter(group, id).unwrap(),
@@ -204,6 +221,8 @@ fn wintun_egress_and_restoration() {
     run("restored");
     routes.disable_global_mode().unwrap();
     routes.disable_global_mode().unwrap();
+    assert_eq!(snapshot(), [(1380, 0, Some(1)); 2]);
+    assert_eq!(dns.read().unwrap(), [resolver]);
     // Successful re-creation proves the original entries were removed.
     other.add_route("192.0.2.117", "255.255.255.255").unwrap();
     other
