@@ -258,9 +258,9 @@ mod tests {
 
     #[test]
     fn repeated_panel_fields_must_describe_the_same_endpoint_and_transport() {
-        let vm = r#"{"add":"vm.example","port":"443","id":"186d9288-78d7-48a7-9415-49aca63c5cc6","aid":"0","net":"grpc","type":"grpc","path":"echo","tls":"tls","fp":"chrome","ps":"VM"}"#;
+        let vm = r#"{"add":"vm.example","port":"443","id":"186d9288-78d7-48a7-9415-49aca63c5cc6","aid":"0","net":"grpc","type":"grpc","path":"echo","tls":"tls","ps":"VM"}"#;
         let mixed = format!(
-            "trojan://test@tr.example:443?peer=tr.example&sni=tr.example&allowInsecure=0&fp=chrome&type=ws&path=%2Fup#TR\nvmess://{}\nanytls://a%40b%3A%2B@a.example:443?sni=tls.example&insecure=0#AT",
+            "trojan://test@tr.example:443?peer=tr.example&sni=tr.example&allowInsecure=0&type=ws&path=%2Fup#TR\nvmess://{}\nanytls://a%40b%3A%2B@a.example:443?sni=tls.example&insecure=0#AT",
             encode(vm.as_bytes())
         );
         let nodes = provider_nodes(&mixed).unwrap();
@@ -277,6 +277,25 @@ mod tests {
             Some("echo")
         );
         assert_eq!(nodes[2].options["password"].as_str(), Some("a@b:+"));
+        let fingerprinted = [
+            mixed.replace("&type=ws", "&fp=chrome&type=ws"),
+            format!(
+                "vmess://{}",
+                encode(
+                    vm.replace(r#""ps":"VM""#, r#""fp":"chrome","ps":"VM""#)
+                        .as_bytes()
+                )
+            ),
+        ];
+        for link in fingerprinted {
+            if cfg!(feature = "tls13") {
+                let nodes = provider_nodes(&link).unwrap();
+                assert_eq!(nodes[0].options["fingerprint"].as_str(), Some("chrome"));
+            } else {
+                assert!(provider_nodes(&link).is_err());
+                assert!(Config::import_portable_text(&link).is_err());
+            }
+        }
         for bad in [
             mixed.replace("peer=tr", "peer=other"),
             mixed.replace("peer=", "sni="),
