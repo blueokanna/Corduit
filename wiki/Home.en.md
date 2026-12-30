@@ -2,20 +2,18 @@
 
 [简体中文](Home.md) · [Source and build](../README.md) · [Release API](https://docs.rs/corduit)
 
-![Corduit](assets/corduit.webp)
-
-Corduit embeds a synchronous network engine in the host process. The host owns the engine, listeners, credentials, and platform capture. Use the 0.5.2 source documentation with the corresponding dependency and feature set.
+Start with the local proxy and RPC examples, then embed Corduit in your app. Your app manages the listening ports and credentials. For system-wide routing, check the [packet capture requirements](#packet-capture) for your platform.
 
 ## First run
 
-Use Rust 1.95 or newer and the target's C toolchain. Run the two checks independently from the repository root.
+These examples use [Corduit 0.5.2](../Cargo.toml). Install Rust 1.95 or later and a C toolchain for your target, then run the commands from the repository root.
 
 ```sh
 cargo run --locked --example minimal
 cargo run --locked --example rpc_server
 ```
 
-The local proxy check uses `127.0.0.1:17890` and the RPC check uses `127.0.0.1:17895`. The commands close their listeners on completion. Use `CORDUIT_PORT` and `CORDUIT_RPC_PORT` to change the ports. [Examples](../examples/)
+Both examples exit on their own. If a port is busy, set `CORDUIT_PORT` to change the [proxy](../examples/minimal.rs) port from `17890` or `CORDUIT_RPC_PORT` to change the [RPC server](../examples/rpc_server.rs) port from `17895`.
 
 ## Engine lifecycle
 

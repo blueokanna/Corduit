@@ -1,26 +1,29 @@
-# ![Corduit](wiki/assets/corduit.webp)
+# Corduit
 
-[简体中文](README.zh-CN.md) · [Integration guide](wiki/Home.en.md) · [Protocols](wiki/Transports.md) · [Benchmarks](wiki/Performance.en.md) · [GitHub Wiki](https://github.com/blueokanna/Corduit/wiki)
+<img align="right" src="wiki/assets/switch-cat.png" width="22%" alt="An orange tabby asleep on a network switch">
 
-[![Crates.io](https://img.shields.io/crates/v/corduit)](https://crates.io/crates/corduit)
+[![crates.io](https://img.shields.io/crates/v/corduit)](https://crates.io/crates/corduit)
 [![CI](https://github.com/blueokanna/Corduit/actions/workflows/ci.yml/badge.svg)](https://github.com/blueokanna/Corduit/actions/workflows/ci.yml)
 
-Corduit is a synchronous Rust network engine for embedding proxy listeners, DNS policy, and packet tunnels in an application process. A host can validate a profile offline, route TCP and UDP traffic, reload policy, and inspect live connections through the same engine instance.
+Corduit runs a proxy inside your app. HTTP and SOCKS5 can share one port. The synchronous Rust API lets you configure DNS, route TCP and UDP through tunnels, and reload rules without restarting the app.
 
-This guide covers the **0.5.2 source tree**, which requires Rust **1.95 or later**. The published API follows the version in the host's `Cargo.lock`. [Release API](https://docs.rs/corduit)
+[简体中文](README.zh-CN.md) · [Guide](wiki/Home.en.md) · [Protocols](wiki/Transports.md) · [Benchmarks](wiki/Performance.en.md) · [Wiki](https://github.com/blueokanna/Corduit/wiki)
 
-## Local checks
+## Try it locally
 
-Install Rust and the target's C toolchain. Run the examples independently from the repository root.
+Install **Rust 1.95+** and a C toolchain for your target. Run either [example](examples/) from the repository root.
 
 ```sh
 cargo run --locked --example minimal
 cargo run --locked --example rpc_server
 ```
 
-The first example starts a mixed HTTP/SOCKS5 listener on `127.0.0.1:17890` and checks its lifecycle. The second checks health, authenticated RPC, and an in-process method on port `17895`. Both close their listeners before exiting. Use `CORDUIT_PORT` or `CORDUIT_RPC_PORT` to select another port. [Examples](examples/)
+- [`minimal`](examples/minimal.rs) starts an HTTP and SOCKS5 proxy on `127.0.0.1:17890`, prints its status, then exits.
+- [`rpc_server`](examples/rpc_server.rs) checks `/health` and makes an authenticated `get_version` call on port `17895`.
 
 ## Embed the engine
+
+This example targets [Corduit 0.5.2](Cargo.toml). Use the [API docs](https://docs.rs/corduit) for the version in your `Cargo.lock`.
 
 ```rust
 use corduit::engine::{Config, Corduit};
@@ -33,7 +36,7 @@ fn start_engine(path: &Path) -> Result<Corduit, Box<dyn std::error::Error>> {
 }
 ```
 
-Keep the instance for the lifetime of the service. Pass a complete `ImportedConfig` to `reload_profile` to retain provider declarations, and call `stop` during shutdown. Assign one owner to the process-wide compatibility API and system routes.
+`Config::import_file` validates the profile offline. Keep the engine instance to inspect connections and call `stop` at shutdown. When you reload, pass the entire `ImportedConfig` to `reload_profile` so the engine keeps the provider declarations. Give system routes and the process-wide compatibility API a single owner each.
 
 | Host | Interface | Reference |
 | --- | --- | --- |

@@ -1,26 +1,29 @@
-# ![Corduit](wiki/assets/corduit.webp)
+# Corduit
 
-[English](README.md) · [集成指南](wiki/Home.md) · [协议与转发](wiki/Transports.zh-CN.md) · [性能实测](wiki/Performance.md) · [GitHub Wiki](https://github.com/blueokanna/Corduit/wiki)
+<img align="right" src="wiki/assets/switch-cat.png" width="22%" alt="一只趴在交换机上睡觉的橘猫">
 
-[![Crates.io](https://img.shields.io/crates/v/corduit)](https://crates.io/crates/corduit)
+[![crates.io](https://img.shields.io/crates/v/corduit)](https://crates.io/crates/corduit)
 [![CI](https://github.com/blueokanna/Corduit/actions/workflows/ci.yml/badge.svg)](https://github.com/blueokanna/Corduit/actions/workflows/ci.yml)
 
-Corduit 是可嵌入应用进程的同步 Rust 网络引擎，提供代理监听、DNS 策略及报文隧道。宿主可以离线校验配置，在同一实例内转发 TCP 与 UDP 流量、热重载策略并读取连接统计。
+Corduit 是一个 Rust 代理内核，直接运行在你的应用里。HTTP 和 SOCKS5 可以共用一个端口。通过同步 API，你可以配置 DNS、指定 TCP 和 UDP 流量走哪条隧道。改完规则后，直接重载配置即可。
 
-本页对应 **0.5.2 源码**，要求 Rust **1.95 或更高版本**。集成时以宿主 `Cargo.lock` 固定的版本为准。[已发布 API](https://docs.rs/corduit)
+[English](README.md) · [集成指南](wiki/Home.md) · [协议](wiki/Transports.zh-CN.md) · [性能](wiki/Performance.md) · [Wiki](https://github.com/blueokanna/Corduit/wiki)
 
-## 本地自检
+## 运行示例
 
-安装 Rust 及目标平台的 C 工具链，在源码目录分别运行两个示例。
+安装 **Rust 1.95+** 和目标平台的 C 工具链后，在仓库根目录运行下面任一[示例](examples/)。
 
 ```sh
 cargo run --locked --example minimal
 cargo run --locked --example rpc_server
 ```
 
-第一项在 `127.0.0.1:17890` 启动 HTTP 与 SOCKS5 混合监听并检查其生命周期。第二项使用端口 `17895`，检查健康端点、鉴权 RPC 和进程内调用。两项均在结束前关闭监听，可分别用 `CORDUIT_PORT` 和 `CORDUIT_RPC_PORT` 调整端口。[示例源码](examples/)
+- [`minimal`](examples/minimal.rs) 在 `127.0.0.1:17890` 同时监听 HTTP 和 SOCKS5，打印代理状态后退出。
+- [`rpc_server`](examples/rpc_server.rs) 在 `17895` 端口检查 `/health`，再用带令牌的请求调用 `get_version`。
 
 ## 嵌入应用
+
+下面的示例使用 [Corduit 0.5.2](Cargo.toml)。查阅 [API 文档](https://docs.rs/corduit)时，请选择 `Cargo.lock` 中的版本。
 
 ```rust
 use corduit::engine::{Config, Corduit};
@@ -33,7 +36,7 @@ fn start_engine(path: &Path) -> Result<Corduit, Box<dyn std::error::Error>> {
 }
 ```
 
-宿主在服务运行期间持有实例。更新时将完整的 `ImportedConfig` 传入 `reload_profile`，以保留提供器声明。退出时调用 `stop`。进程级兼容接口和系统路由分别由单一宿主组件管理。
+`Config::import_file` 会离线校验配置。保留引擎实例就能查看当前连接，退出时调用 `stop`。重载时把完整的 `ImportedConfig` 传给 `reload_profile`，以保留提供器声明。系统路由和进程级兼容接口应各自由一个组件管理。
 
 | 宿主 | 接口 | 参考 |
 | --- | --- | --- |

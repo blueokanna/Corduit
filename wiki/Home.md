@@ -2,20 +2,18 @@
 
 [English](Home.en.md) · [源码与构建](../README.zh-CN.md) · [已发布 API](https://docs.rs/corduit)
 
-![Corduit](assets/corduit.webp)
-
-Corduit 将同步网络引擎嵌入宿主进程。宿主管理引擎实例、监听器、凭据及平台流量接管。本指南对应 0.5.2 源码，集成时应核对依赖版本和编译特性。
+第一次接入 Corduit，先在本机跑通代理和 RPC 示例，再把引擎嵌入应用。应用负责管理监听端口和凭据。需要接管系统流量时，再按[目标平台的要求](#流量接管)配置 TUN。
 
 ## 本地自检
 
-使用 Rust 1.95 或更高版本及目标平台的 C 工具链，在源码目录分别执行两项检查。
+下面的示例对应 [Corduit 0.5.2](../Cargo.toml)。安装 Rust 1.95 或更高版本及目标平台的 C 工具链，在仓库根目录运行以下命令。
 
 ```sh
 cargo run --locked --example minimal
 cargo run --locked --example rpc_server
 ```
 
-代理自检使用 `127.0.0.1:17890`，RPC 自检使用 `127.0.0.1:17895`。两项均在结束前关闭监听。端口可通过 `CORDUIT_PORT` 和 `CORDUIT_RPC_PORT` 分别设置。[示例源码](../examples/)
+两个示例都会自行退出。端口被占用时，可用 `CORDUIT_PORT` 更改[代理示例](../examples/minimal.rs)的默认端口 `17890`，用 `CORDUIT_RPC_PORT` 更改 [RPC 示例](../examples/rpc_server.rs)的默认端口 `17895`。
 
 ## 引擎生命周期
 
