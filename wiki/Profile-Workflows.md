@@ -2,7 +2,7 @@
 
 [简体中文](Profile-Workflows.zh-CN.md) · [Integration guide](Home.en.md)
 
-In the 0.5.2 source tree, `std` includes profile transforms and WebDAV. The host validates imported policy and controls when it takes effect. [Rule files, chains, and policy trees](Paths-and-Mesh.md)
+The `std` feature includes profile transforms and WebDAV. The host validates imported policy and controls when it takes effect. [Rule files, chains, and policy trees](Paths-and-Mesh.md)
 
 ## Import and activation
 
@@ -27,7 +27,32 @@ On first import, ArcadiaPlus reports the position and affected field of an inval
 
 Copy the full subscription URL from the provider dashboard. If it returns a sign-in page, check that the address is complete and the token is current. Treat both subscription URLs and share links as credentials.
 
-Corduit's `Config::import_portable_text` and proxy providers accept newline-separated `vless://` links as plain text, standard Base64 or URL-safe Base64. A standalone VLESS list gets a `Proxy` selector and `MATCH,Proxy`. A provider loads only the nodes. Clash profiles keep their groups and rules. REALITY Vision uses `security=reality`, `flow=xtls-rprx-vision` and raw TCP (`type=tcp` or `type=raw`). Supply the public key in `pbk` and an even number of hex digits (0 to 16) in `sid`. Quote short IDs in Clash `reality-opts` to preserve leading zeroes, for example `short-id: '0012'`. Corduit treats `spx` as metadata and closes the connection if authentication fails.
+### Custom nodes
+
+In ArcadiaPlus, open **Profiles → + → Custom nodes**. Choose a protocol and enter the endpoint, credentials and transport, or paste a Clash node, a YAML list, a JSON array or one share link per line. Both `socks://` and `socks5://` accept plain user information, Base64 credentials and a Base64 authority.
+
+Choose an exit from the new profile’s `Proxy` selector. Use **Edit** to change its name or node definitions and **Delete** to remove the local profile. Refreshing a provider replaces only its own document.
+
+### OpenVPN clients
+
+Open an `.ovpn` or `.conf` file, paste the client document, or import an HTTP(S) URL that returns the profile. Each `remote` becomes a selectable node in declaration order. A port or protocol on a remote overrides the global setting. The defaults are UDP and port 1194.
+
+| Setting | Supported values |
+| --- | --- |
+| Tunnel | `client` or `tls-client`, TUN, UDP or client TCP, AES-128-GCM and AES-256-GCM |
+| Authentication | Two lines inside `<auth-user-pass>`, a matching `<cert>` and `<key>`, or both |
+| Server certificate | The engine verifies the server name. An inline `<ca>` replaces the system roots. |
+| Control channel | One inline `<tls-auth>` or `<tls-crypt>` key. Only `tls-auth` accepts `key-direction`. |
+
+For a bare `auth-user-pass`, ArcadiaPlus shows the destination servers before asking for credentials and saves them with the local profile. Manual refresh can prompt again. A background refresh that needs a login keeps the previous revision. Corduit’s offline importer requires self-contained credentials. Scripts, plugins, file references, compression and unsupported certificate constraints fail import. The client applies its own routing policy and DNS settings.
+
+### Share links and client fingerprints
+
+`client-fingerprint: ios` in Clash and `fp=ios` in a link select an iOS-compatible TLS 1.3 parameter set. The engine advertises only negotiable versions and verifies the certificate or REALITY server identity. This option requires an engine build that recognizes `ios`.
+
+`Config::import_portable_text` and proxy providers accept one share link per line, as plain text, standard Base64 or URL-safe Base64. A standalone list of common share links gets a `Proxy` selector and `MATCH,Proxy`. A provider loads only the nodes. Clash profiles keep their groups and rules.
+
+VLESS REALITY Vision uses `security=reality`, `flow=xtls-rprx-vision` and raw TCP (`type=tcp` or `type=raw`). Supply the public key in `pbk` and an even number of hex digits (0 to 16) in `sid`. Quote short IDs in Clash `reality-opts` to preserve leading zeroes, for example `short-id: '0012'`. Corduit treats `spx` as metadata and closes the connection if authentication fails.
 
 VLESS links require an explicit `security` value. Plain TCP, WebSocket and HTTPUpgrade accept `security=none`, which leaves the transport without TLS protection. gRPC, HTTP/2 and XHTTP require TLS or REALITY. The `mode=multi` option selects the gRPC request mode. XBoard also emits this default on transports such as TCP, where it has no effect. If both `sni` and `servername` are present, they must identify the same host. A Clash node with `network: ws` and `ws-opts.v2ray-http-upgrade: true` uses HTTPUpgrade.
 

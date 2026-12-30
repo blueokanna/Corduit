@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 WIKI = ROOT / 'wiki'
 REPOSITORY = 'https://github.com/blueokanna/Corduit'
 RAW_REPOSITORY = 'https://raw.githubusercontent.com/blueokanna/Corduit/main'
-LINK = re.compile(r'(?<=\]\()([^()\s]+)(?=\))')
+CAT = WIKI / 'assets' / 'switch-cat.gif'
+LINK = re.compile(r'(?<=\]\()[^()\s]+(?=\))|(?<=<img align="right" src=")[^"\s]+(?=")')
 HEADING = re.compile(r'^#{1,6}\s+(.+)$')
 
 
@@ -62,7 +63,7 @@ def render(path, text, anchors):
             return href
         if target.parent == WIKI and target in anchors:
             base = f'{REPOSITORY}/wiki/{page_id(target)}'
-        elif target.suffix in ('.png', '.webp'):
+        elif target.suffix in ('.png', '.webp', '.gif'):
             base = f'{RAW_REPOSITORY}/{quote(target.relative_to(ROOT).as_posix())}'
         else:
             kind = 'tree' if target.is_dir() else 'blob'
@@ -78,6 +79,17 @@ def main():
     args = parser.parse_args()
     paths = sorted(WIKI.glob('*.md')) + sorted(ROOT.glob('README*.md'))
     pages = {path: path.read_text(encoding='utf-8') for path in paths}
+    # The two READMEs and both wiki landing pages share one looping GIF.
+    gif = CAT.read_bytes()
+    if (not gif.startswith(b'GIF89a')
+            or b'NETSCAPE2.0\x03\x01\x00\x00\x00' not in gif
+            or gif.count(b'\x21\xf9\x04') < 2):
+        raise ValueError('The switch cat requires a looping, multi-frame GIF')
+    for name in ('README.md', 'README.zh-CN.md', 'wiki/Home.md', 'wiki/Home.en.md'):
+        page = ROOT / name
+        href = CAT.relative_to(page.parent).as_posix()
+        if href not in LINK.findall(pages[page]):
+            raise ValueError(f'{name} is missing the animated switch cat')
     anchors = {path: headings(text) for path, text in pages.items()}
     output = {}
     for path, text in pages.items():

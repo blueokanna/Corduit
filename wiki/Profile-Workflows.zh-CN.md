@@ -2,7 +2,7 @@
 
 [English](Profile-Workflows.md) · [文档首页](Home.md)
 
-0.5.2 源码的 `std` 构建包含配置转换与 WebDAV。宿主负责审查导入策略并决定启用时机。[规则文件、代理链与决策树](Paths-and-Mesh.zh-CN.md)
+启用 `std` 即可使用配置转换与 WebDAV。宿主负责审查导入策略并决定启用时机。[规则文件、代理链与决策树](Paths-and-Mesh.zh-CN.md)
 
 ## 导入与启用
 
@@ -27,7 +27,32 @@ ArcadiaPlus 支持 Clash 配置、逐行分享链接和 Base64 列表。常见�
 
 请从服务商后台复制完整订阅地址。若返回登录页，请检查地址是否完整以及令牌是否有效。订阅地址和节点链接都可能包含凭据。
 
-Corduit 的 `Config::import_portable_text` 和代理提供方都能读取逐行 `vless://` 链接，支持明文、标准 Base64 和 URL 安全 Base64。独立的 VLESS 链接列表会生成 `Proxy` 和 `MATCH,Proxy`，代理提供方只加载节点。已有 Clash 配置沿用原策略组和规则。REALITY Vision 使用 `security=reality`、`flow=xtls-rprx-vision` 和原始 TCP（`type=tcp` 或 `type=raw`）。`pbk` 为公钥，`sid` 为最多 16 位的偶数长度十六进制短 ID，允许留空。Clash 的 `reality-opts` 中建议给 `short-id` 加引号，例如 `short-id: '0012'`。`spx` 仅作元数据，认证失败时关闭连接。
+### 自定义节点
+
+在 ArcadiaPlus 的「配置」页点「＋」→「自定义节点」。选协议填写服务器、端口、凭据和传输参数，或粘贴分享链接、Clash 节点、YAML 列表或 JSON 数组。每行可放一条分享链接。`socks://` 和 `socks5://` 支持明文、Base64 用户信息和整段 Base64 地址。
+
+导入后，在新配置的 `Proxy` 组中选择出口。配置菜单中的「编辑」可修改名称和节点内容，「删除」可移除这份本地配置。自定义节点独立保存，更新其他订阅时无需重复添加。
+
+### OpenVPN 客户端配置
+
+文件入口接受 `.ovpn` 和 `.conf`。也可粘贴配置正文或导入返回原始配置的 HTTP(S) 地址。每条 `remote` 生成一个节点，按文件顺序加入 `Proxy` 组。远端条目可单独指定端口和协议，缺省使用全局设置。两者都省略时使用 UDP 1194。
+
+| 配置项 | 支持范围 |
+| --- | --- |
+| 隧道 | `client` 或 `tls-client`，TUN，UDP 或 TCP 客户端，AES-128-GCM 和 AES-256-GCM |
+| 身份验证 | `<auth-user-pass>` 中的两行账号密码，或配对的 `<cert>` 和 `<key>`。可同时使用两种方式。 |
+| 服务端证书 | 按服务端名称验证。`<ca>` 指定信任根，省略时使用系统信任根。 |
+| 控制通道 | 内嵌 `<tls-auth>` 或 `<tls-crypt>` 二选一。`key-direction` 仅用于 `tls-auth`。 |
+
+ArcadiaPlus 遇到单独的 `auth-user-pass` 时会列出目标服务器，确认后将输入的凭据随本地配置保存。手动更新可重新输入，后台更新缺少凭据时保留上一版。Corduit 的离线导入需要完整的内嵌身份材料。脚本、插件、外部文件、压缩以及无法执行的证书约束会使导入失败。应用按代理规则分流，`.ovpn` 中的系统路由和 DNS 脚本不适用。
+
+### 分享链接和客户端指纹
+
+`client-fingerprint: ios` 与链接参数 `fp=ios` 选择独立的 iOS 兼容 TLS 1.3 握手参数。内核只声明可协商的协议版本，保留 TLS 证书或 REALITY 服务端身份校验。该参数需要包含 `ios` 支持的内核。
+
+Corduit 的 `Config::import_portable_text` 和代理提供方都能读取逐行分享链接，支持明文、标准 Base64 和 URL 安全 Base64。独立导入常用分享链接列表时，内核会生成 `Proxy` 选择组和 `MATCH,Proxy` 规则。代理提供方只加载节点。已有 Clash 配置沿用原策略组和规则。
+
+VLESS REALITY Vision 使用 `security=reality`、`flow=xtls-rprx-vision` 和原始 TCP（`type=tcp` 或 `type=raw`）。`pbk` 为公钥，`sid` 为最多 16 位的偶数长度十六进制短 ID，允许留空。Clash 的 `reality-opts` 中建议给 `short-id` 加引号，例如 `short-id: '0012'`。`spx` 仅作元数据，认证失败时关闭连接。
 
 VLESS 分享链接须显式填写 `security`。普通 TCP、WebSocket 和 HTTPUpgrade 允许显式指定 `security=none`，此时传输没有 TLS 保护。gRPC、HTTP/2 和 XHTTP 需要 TLS 或 REALITY。gRPC 的 `mode=multi` 决定请求方式。XBoard 在 TCP 等传输上附带的同名默认参数不改变传输方式。`sni` 和 `servername` 同时出现时必须指向同一主机。Clash 中 `network: ws` 配合 `ws-opts.v2ray-http-upgrade: true` 会转换为 HTTPUpgrade。
 

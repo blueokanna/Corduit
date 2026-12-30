@@ -165,10 +165,14 @@ pub(super) fn document(input: &str, profile: bool) -> Result<Value> {
                 names.insert(name.clone());
             }
             nodes.push(Value::Object(proxy));
+    Ok(proxy_document(nodes, profile && select))
+}
+
+pub(super) fn proxy_document(nodes: Vec<Value>, select: bool) -> Value {
         }
     }
     let mut root = Map::new();
-    if profile && select {
+    if select {
         let members: Vec<_> = nodes.iter().map(|node| node["name"].clone()).collect();
         root.insert(
             "proxy-groups".into(),
@@ -177,7 +181,7 @@ pub(super) fn document(input: &str, profile: bool) -> Result<Value> {
         root.insert("rules".into(), nextjson::json!(["MATCH,Proxy"]));
     }
     root.insert("proxies".into(), Value::Array(nodes));
-    Ok(Value::Object(root))
+    Value::Object(root)
 }
 
 pub(super) fn node(link: &str, path: &str) -> Result<Map> {

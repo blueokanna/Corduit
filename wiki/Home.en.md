@@ -1,12 +1,14 @@
 # Integration guide
 
+<img align="right" src="assets/switch-cat.gif" width="22%" alt="An orange tabby dozing on a switch, with the port LEDs blinking below">
+
 [简体中文](Home.md) · [Source and build](../README.md) · [Release API](https://docs.rs/corduit)
 
 Start with the local proxy and RPC examples, then embed Corduit in your app. Your app manages the listening ports and credentials. For system-wide routing, check the [packet capture requirements](#packet-capture) for your platform.
 
 ## First run
 
-These examples use [Corduit 0.5.2](../Cargo.toml). Install Rust 1.95 or later and a C toolchain for your target, then run the commands from the repository root.
+These examples use the [current source tree](../Cargo.toml). Install Rust 1.95 or later and a C toolchain for your target, then run the commands from the repository root.
 
 ```sh
 cargo run --locked --example minimal

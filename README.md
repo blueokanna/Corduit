@@ -1,11 +1,11 @@
 # Corduit
 
-<img align="right" src="wiki/assets/switch-cat.png" width="22%" alt="An orange tabby asleep on a network switch">
+<img align="right" src="wiki/assets/switch-cat.gif" width="22%" alt="An orange tabby dozing on a network switch with blinking port LEDs">
 
 [![crates.io](https://img.shields.io/crates/v/corduit)](https://crates.io/crates/corduit)
 [![CI](https://github.com/blueokanna/Corduit/actions/workflows/ci.yml/badge.svg)](https://github.com/blueokanna/Corduit/actions/workflows/ci.yml)
 
-Corduit runs a proxy inside your app. HTTP and SOCKS5 can share one port. The synchronous Rust API lets you configure DNS, route TCP and UDP through tunnels, and reload rules without restarting the app.
+Corduit is an embeddable Rust proxy engine. HTTP and SOCKS5 can share a listener. Applications use the synchronous API to configure DNS, select TCP and UDP outbounds, and reload rules while the proxy is running.
 
 [简体中文](README.zh-CN.md) · [Guide](wiki/Home.en.md) · [Protocols](wiki/Transports.md) · [Benchmarks](wiki/Performance.en.md) · [Wiki](https://github.com/blueokanna/Corduit/wiki)
 
@@ -23,7 +23,7 @@ cargo run --locked --example rpc_server
 
 ## Embed the engine
 
-This example targets [Corduit 0.5.2](Cargo.toml). Use the [API docs](https://docs.rs/corduit) for the version in your `Cargo.lock`.
+The example uses the [current source tree](Cargo.toml). Match the [API documentation](https://docs.rs/corduit) to the version in your `Cargo.lock`.
 
 ```rust
 use corduit::engine::{Config, Corduit};
@@ -49,7 +49,7 @@ fn start_engine(path: &Path) -> Result<Corduit, Box<dyn std::error::Error>> {
 
 | Area | Scope | Reference |
 | --- | --- | --- |
-| Profiles | JSON, YAML, TOML, RustBinary, and supported Clash, Mihomo, sing-box, and share-link imports. Metered WebAssembly transforms and WebDAV updates with strong ETags. | [Profile workflows](wiki/Profile-Workflows.md) |
+| Profiles | JSON, YAML, TOML, RustBinary, Clash, Mihomo, sing-box, share links and self-contained OpenVPN clients. WebAssembly transforms have resource limits. WebDAV updates use strong ETags. | [Import a profile](wiki/Profile-Workflows.md#import-and-activation) |
 | Routing | Ordered domain, address, process, and rule-set matching. Manual selection, latency testing, fallback, load balancing, `smart`, and ordered relay chains. | [Routing and private networks](wiki/Paths-and-Mesh.md) |
 | Proxy transports | HTTP and SOCKS, Shadowsocks, Snell, VMess, VLESS, Trojan, NaiveProxy, and QUIC outbounds. UDP delivery depends on the protocol, peer, and build features. | [Protocol reference](wiki/Transports.md) |
 | IP tunnels | Dual-stack userspace forwarding through WireGuard, MASQUE CONNECT-IP, OpenVPN, Tsubasa v2 and other supported tunnels. Tsubasa IP mode offers ML-KEM-768, up to 16 UDP paths, FEC, and UDP wrappers. | [Tsubasa and Nowhere](wiki/Transports.md#tsubasa-and-nowhere) |
@@ -91,19 +91,19 @@ rules: ["MATCH,DIRECT"]
 
 `dns.concurrent-encrypted-dns` is opt-in. On a cache miss, the first valid positive answer wins for each record type. A proxied `measure_speed` request connects through the named outbound to the selected IP and verifies TLS for `speed.cloudflare.com`. [DNS selection](wiki/Configuration.md#并发加密-dns)
 
-## Measured results
+## Performance and verification
 
-![Windows loopback download changes and reused-connection RTT P99](wiki/assets/windows-tcp.en.webp)
+On Windows 11 x64, the TCP relay with up to eight reads per turn delivered **9.75% more throughput on one stream** and **6.48% less on eight** when connections were reused. Each connection mode had 24 paired loopback trials against `6a6464f`.
 
-| Test | Result |
-| --- | --- |
-| Windows TCP, fresh connections | Single download **+8.10%** and eight-stream download **−3.19%** against `6a6464f` |
-| Windows TCP, reused connections | Median RTT P99 **130.75 → 123.10 µs** and eight-stream download **−6.48%** |
-| Public HTTPS speed test | **22.32 Mbit/s** direct and **28.45 Mbit/s** through sing-box 1.14.11, with 8 MiB downloaded and 2 MiB uploaded per path |
-| Windows workspace | **2,457** default-feature and **2,603** all-feature tests passed on both Rust 1.97.0 and 1.100.1 |
-| Tsubasa v313.05 relay | Dual-stack inner UDP, path failover, bidirectional FEC recovery, and **16** full-duplex TCP connections |
+![TCP loopback. Fresh connections gained 8.10% on one stream and lost 3.19% on eight. With reuse, median P99 RTT fell from 130.75 to 123.10 microseconds.](wiki/assets/windows-tcp.en.webp)
 
-The Windows loopback comparison used 24 pairs per connection mode. The public rates describe a single IPv4 run with concurrent AliDNS and Cloudflare DoH. [Benchmark methodology](wiki/Performance.en.md) · [Verification and pending checks](wiki/Verification.md)
+[Reproduction, memory and filtered samples](wiki/Performance.en.md) · [Raw records](benches/records/2026-12-30.zip)
+
+| Test | Observations |
+| :--- | :--- |
+| [Public HTTPS](wiki/Verification.md#public-https-speed-test) | One run per path on the same host. Direct traffic reached 22.32 Mbit/s down and 8.66 up. The sing-box 1.14.11 path reached 28.45 down and 1.87 up. |
+| [Windows workspace](wiki/Verification.md) | The archived runs on Rust 1.97.0 and 1.100.1 each passed 2,457 default-feature and 2,603 all-feature tests. |
+| [Tsubasa v313.05 peer](wiki/Verification.md) | Verified dual-stack UDP, path failover, bidirectional FEC recovery and 16 concurrent full-duplex TCP connections. |
 
 ## License and support
 

@@ -1,11 +1,11 @@
 # Corduit
 
-<img align="right" src="wiki/assets/switch-cat.png" width="22%" alt="一只趴在交换机上睡觉的橘猫">
+<img align="right" src="wiki/assets/switch-cat.gif" width="22%" alt="趴在交换机上打盹的橘猫，端口灯在闪烁">
 
 [![crates.io](https://img.shields.io/crates/v/corduit)](https://crates.io/crates/corduit)
 [![CI](https://github.com/blueokanna/Corduit/actions/workflows/ci.yml/badge.svg)](https://github.com/blueokanna/Corduit/actions/workflows/ci.yml)
 
-Corduit 是一个 Rust 代理内核，直接运行在你的应用里。HTTP 和 SOCKS5 可以共用一个端口。通过同步 API，你可以配置 DNS、指定 TCP 和 UDP 流量走哪条隧道。改完规则后，直接重载配置即可。
+Corduit 是可嵌入应用的 Rust 代理内核。HTTP 与 SOCKS5 可共用一个监听端口。应用通过同步 API 管理 DNS、选择 TCP 和 UDP 出站，并在运行时重载规则。
 
 [English](README.md) · [集成指南](wiki/Home.md) · [协议](wiki/Transports.zh-CN.md) · [性能](wiki/Performance.md) · [Wiki](https://github.com/blueokanna/Corduit/wiki)
 
@@ -23,7 +23,7 @@ cargo run --locked --example rpc_server
 
 ## 嵌入应用
 
-下面的示例使用 [Corduit 0.5.2](Cargo.toml)。查阅 [API 文档](https://docs.rs/corduit)时，请选择 `Cargo.lock` 中的版本。
+下面的示例使用[当前源码](Cargo.toml)。查阅 [API 文档](https://docs.rs/corduit)时，请选择 `Cargo.lock` 中的版本。
 
 ```rust
 use corduit::engine::{Config, Corduit};
@@ -49,7 +49,7 @@ fn start_engine(path: &Path) -> Result<Corduit, Box<dyn std::error::Error>> {
 
 | 领域 | 支持范围 | 参考 |
 | --- | --- | --- |
-| 配置 | 支持 JSON、YAML、TOML、RustBinary，以及 Clash、Mihomo、sing-box 和分享链接的兼容字段。支持限额 WebAssembly 转换及基于强 ETag 的 WebDAV 更新。 | [配置工作流](wiki/Profile-Workflows.zh-CN.md) |
+| 配置 | 可导入 JSON、YAML、TOML、RustBinary、Clash、Mihomo、sing-box、节点分享链接及内嵌凭据的 OpenVPN 客户端配置。WebAssembly 转换有资源上限，WebDAV 更新使用强 ETag。 | [导入与启用](wiki/Profile-Workflows.zh-CN.md#导入与启用) |
 | 路由 | 支持域名、地址、进程和规则集的有序匹配。策略组支持手动选择、延迟测试、故障转移、负载均衡、`smart` 和顺序中继。 | [线路与私有组网](wiki/Paths-and-Mesh.zh-CN.md) |
 | 代理传输 | 支持 HTTP、SOCKS、Shadowsocks、Snell、VMess、VLESS、Trojan、NaiveProxy 及 QUIC 出站。UDP 能力取决于协议、对端与编译特性。 | [协议与转发](wiki/Transports.zh-CN.md) |
 | IP 隧道 | 支持 WireGuard、MASQUE CONNECT-IP、OpenVPN、Tsubasa v2 等双栈用户态出站。Tsubasa IP 模式支持 ML-KEM-768、最多 16 条 UDP 路径、前向纠错和 UDP 外层封装。 | [Tsubasa 与 Nowhere](wiki/Transports.zh-CN.md#tsubasa-与-nowhere) |
@@ -91,19 +91,19 @@ rules: ["MATCH,DIRECT"]
 
 `dns.concurrent-encrypted-dns` 需显式启用。缓存未命中时，各记录类型采用首个有效正应答。`measure_speed` 的代理路径通过指定出站连接选出的 IP，TLS 继续校验 `speed.cloudflare.com`。[DNS 配置](wiki/Configuration.md#并发加密-dns)
 
-## 实测结果
+## 性能与验证
 
-![Windows 回环下载吞吐变化与复用连接 RTT P99](wiki/assets/windows-tcp.zh-CN.webp)
+在 Windows 11 x64 上，TCP 转发每轮最多读取八次。与 `6a6464f` 相比，复用连接时单路下载吞吐量**提高了 9.75%**，八路并发下载**降低了 6.48%**。新建连接和复用连接各测了 24 对回环样本。
 
-| 测试 | 结果 |
-| --- | --- |
-| Windows TCP 独立连接 | 相对 `6a6464f`，单路下载 **+8.10%**，八路下载 **−3.19%** |
-| Windows TCP 复用连接 | RTT P99 中位数 **130.75 → 123.10 µs**，八路下载 **−6.48%** |
-| 公网 HTTPS 测速 | 直连 **22.32 Mbit/s**，经 sing-box 1.14.11 代理 **28.45 Mbit/s**，每路下载 8 MiB、上传 2 MiB |
-| Windows 工作区 | Rust 1.97.0 与 1.100.1 均通过默认特性 **2,457 项**、全特性 **2,603 项** |
-| Tsubasa v313.05 对端 | 通过内层双栈 UDP、路径切换、双向前向纠错与 **16 条**全双工 TCP 连接 |
+![TCP 回环测试。新建连接单路下载提高 8.10%，八路下降 3.19%。复用连接的 RTT P99 中位数从 130.75 降到 123.10 微秒。](wiki/assets/windows-tcp.zh-CN.webp)
 
-Windows 回环对照每种连接模式各测 24 对。公网速率来自启用 AliDNS 与 Cloudflare DoH 并发查询的一次 IPv4 测试。[测量方法](wiki/Performance.md) · [集成验收与待验证项](wiki/Verification.zh-CN.md)
+[复现实验、内存与筛选结果](wiki/Performance.md) · [原始记录](benches/records/2026-12-30.zip)
+
+| 测试环境 | 结果 |
+| :--- | :--- |
+| [公网 HTTPS](wiki/Verification.zh-CN.md#公网-https-测速) | 同一台主机各测一次。直连下载 22.32、上传 8.66 Mbit/s。经 sing-box 1.14.11 下载 28.45、上传 1.87 Mbit/s。 |
+| [Windows 工作区](wiki/Verification.zh-CN.md) | 存档记录显示，Rust 1.97.0 和 1.100.1 均通过默认特性 2,457 项、全特性 2,603 项。 |
+| [Tsubasa v313.05 互通](wiki/Transports.zh-CN.md#tsubasa-与-nowhere) | 验证了双栈 UDP、路径切换、双向前向纠错恢复和 16 条并行的全双工 TCP 连接。 |
 
 ## 许可证与问题反馈
 

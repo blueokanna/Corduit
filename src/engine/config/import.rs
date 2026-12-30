@@ -7,6 +7,7 @@ pub use edits::{
 };
 mod links;
 mod nodes;
+mod openvpn;
 mod policy;
 use super::fields::{invalid, text, unknown};
 pub(in crate::engine) use nodes::provider_candidates;
@@ -81,7 +82,8 @@ impl Config {
         import_value(codec::profile_text(input)?)
     }
 
-    /// Decode JSON, YAML or proxy links without opening endpoint credentials on disk.
+    /// Decode JSON, YAML, proxy links or a self-contained OpenVPN client file
+    /// without opening endpoint credentials on disk.
     pub fn import_portable_text(input: &str) -> Result<ImportedConfig> {
         Self::import_portable(codec::profile_text(input)?)
     }
@@ -95,7 +97,7 @@ impl Config {
         Ok(profile)
     }
 
-    /// Read a .toml, .rbin, .json or YAML profile with a bounded allocation.
+    /// Read a .toml, .rbin, .json, YAML, share list or .ovpn profile with a bounded allocation.
     pub fn import_file(path: impl AsRef<std::path::Path>) -> Result<ImportedConfig> {
         let path = path.as_ref();
         let bytes = codec::read_bounded(path)?;

@@ -1,12 +1,14 @@
 # 集成指南
 
+<img align="right" src="assets/switch-cat.gif" width="22%" alt="趴在交换机上打盹的橘猫，身旁的端口灯偶尔闪烁">
+
 [English](Home.en.md) · [源码与构建](../README.zh-CN.md) · [已发布 API](https://docs.rs/corduit)
 
 第一次接入 Corduit，先在本机跑通代理和 RPC 示例，再把引擎嵌入应用。应用负责管理监听端口和凭据。需要接管系统流量时，再按[目标平台的要求](#流量接管)配置 TUN。
 
 ## 本地自检
 
-下面的示例对应 [Corduit 0.5.2](../Cargo.toml)。安装 Rust 1.95 或更高版本及目标平台的 C 工具链，在仓库根目录运行以下命令。
+以下示例对应[当前源码](../Cargo.toml)。安装 Rust 1.95 或更高版本及目标平台的 C 工具链，在仓库根目录运行以下命令。
 
 ```sh
 cargo run --locked --example minimal

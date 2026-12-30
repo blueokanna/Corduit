@@ -14,10 +14,11 @@
 //! |---|---|
 //! | [`Fingerprint::Off`] | the minimal modern client: TLS 1.3, X25519, SNI, ALPN |
 //! | [`Fingerprint::Chrome`] | `courierust_fingerprint::chrome_tls_profile()` — the parameter set documented in the JA4 specification |
+//! | [`Fingerprint::Ios`] | TLS 1.3 subset of the iOS 14 preset used by subscription clients |
 //! | [`Fingerprint::Randomized`] | the Chrome set with per-connection randomized extension order, GREASE values and padding |
 //! | [`Fingerprint::Custom`] | caller-supplied [`TlsProfile`], for shapes verified against a real capture |
 //!
-//! Named profiles for other browsers (`firefox`, `safari`, `ios`, …) are
+//! Named profiles for other browsers (`firefox`, `safari`, …) are
 //! **not** shipped: their parameter sets change per release and this crate
 //! has no verified capture to derive them from. [`Fingerprint::parse`]
 //! rejects those names with an explicit error instead of silently sending
@@ -79,6 +80,9 @@ pub enum Fingerprint {
     Off,
     /// The Chrome parameter set from `courierust_fingerprint`.
     Chrome,
+    /// iOS 14 extension and signature order, restricted to this client's
+    /// TLS 1.3 capabilities. The profile never enables legacy TLS versions.
+    Ios,
     /// The Chrome parameter set with randomized extension order, GREASE
     /// placement and padding — the shape varies per connection, so no stable
     /// JA3/JA4 is presented.
@@ -90,18 +94,17 @@ pub enum Fingerprint {
 impl Fingerprint {
     /// Parse a configuration spelling.
     ///
-    /// Only the shipped profiles are accepted; `firefox` / `safari` / `ios` /
+    /// Only the shipped profiles are accepted; `firefox` / `safari` /
     /// `edge` and friends are rejected with a message that says why, rather
     /// than being silently mapped to a different shape.
     pub fn parse(name: &str) -> Result<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "" | "off" | "none" => Ok(Fingerprint::Off),
             "chrome" | "chromium" => Ok(Fingerprint::Chrome),
+            "ios" => Ok(Fingerprint::Ios),
             "randomized" | "random" => Ok(Fingerprint::Randomized),
             other => Err(Tls13Error::InvalidConfig(format!(
-                "unsupported fingerprint '{other}': shipped profiles are 'chrome', 'randomized' and \
-                 'off'; other browsers are not shipped because their parameter sets are not \
-                 verified against a capture (use Fingerprint::Custom in the API)"
+                "unsupported fingerprint '{other}': expected 'chrome', 'ios', 'randomized' or 'off'"
             ))),
         }
     }
@@ -111,6 +114,7 @@ impl Fingerprint {
         match self {
             Fingerprint::Off => "off",
             Fingerprint::Chrome => "chrome",
+            Fingerprint::Ios => "ios",
             Fingerprint::Randomized => "randomized",
             Fingerprint::Custom(_) => "custom",
         }
@@ -121,6 +125,7 @@ impl Fingerprint {
         match self {
             Fingerprint::Off => None,
             Fingerprint::Chrome | Fingerprint::Randomized => Some(chrome_tls_profile()),
+            Fingerprint::Ios => Some(ios_profile()),
             Fingerprint::Custom(p) => Some(p.clone()),
         }
     }
@@ -132,6 +137,42 @@ impl Fingerprint {
         self.base_profile()
             .map(|p| p.signature_algorithms)
             .unwrap_or_default()
+    }
+}
+
+/// Parameter order from the `HelloIOS_Auto` / `HelloIOS_14` interoperability
+/// preset in uTLS v1.8.2, `u_parrots.go`. Keep only TLS 1.3 suites and versions
+/// that the record layer can negotiate. The encoder inserts GREASE values and
+/// a fresh X25519 share. The application retains control of ALPN.
+fn ios_profile() -> TlsProfile {
+    use super::codec::*;
+    TlsProfile {
+        protocol: 't',
+        tls_version: 0x0303,
+        supported_versions: alloc::vec![0x0304],
+        has_sni: true,
+        ciphers: alloc::vec![0x1301, 0x1302, 0x1303],
+        extensions: alloc::vec![
+            EXT_SERVER_NAME,
+            EXT_EXTENDED_MASTER_SECRET,
+            EXT_RENEGOTIATION_INFO,
+            EXT_SUPPORTED_GROUPS,
+            EXT_EC_POINT_FORMATS,
+            EXT_ALPN,
+            EXT_STATUS_REQUEST,
+            EXT_SIGNATURE_ALGORITHMS,
+            EXT_SIGNED_CERTIFICATE_TIMESTAMP,
+            EXT_KEY_SHARE,
+            EXT_PSK_KEY_EXCHANGE_MODES,
+            EXT_SUPPORTED_VERSIONS,
+            EXT_PADDING,
+        ],
+        signature_algorithms: alloc::vec![
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+        ],
+        groups: alloc::vec![GROUP_X25519, 23, 24, 25],
+        point_formats: alloc::vec![0],
+        alpn: alloc::vec!["h2".into(), "http/1.1".into()],
     }
 }
 
@@ -662,6 +703,7 @@ mod tests {
         for fp in [
             Fingerprint::Off,
             Fingerprint::Chrome,
+            Fingerprint::Ios,
             Fingerprint::Randomized,
         ] {
             let (hello, offered) =
@@ -888,7 +930,7 @@ mod tests {
     /// replaced by a different shape.
     #[test]
     fn unshipped_fingerprint_names_are_rejected() {
-        for name in ["firefox", "safari", "ios", "edge", "android"] {
+        for name in ["firefox", "safari", "edge", "android"] {
             let err = Fingerprint::parse(name).unwrap_err();
             assert!(err.to_string().contains(name), "error names the profile");
         }
@@ -897,6 +939,30 @@ mod tests {
             Fingerprint::Chrome
         ));
         assert!(matches!(Fingerprint::parse("").unwrap(), Fingerprint::Off));
+    }
+
+    #[test]
+    fn ios_preserves_extension_order_and_negotiable_versions() {
+        let ios = Fingerprint::parse("iOS").unwrap();
+        assert_eq!(ios.canonical_name(), "ios");
+        let offered = alloc::vec!["http/1.1".to_string()];
+        let hello = build_client_hello(&spec(ios, &[0x39; 32], &offered)).unwrap();
+        let profile = profile_from_bytes(&hello.raw, 't');
+        let grease = |v: &u16| v & 0x0f0f == 0x0a0a;
+        assert!(grease(&profile.ciphers[0]));
+        assert_eq!(&profile.ciphers[1..], &[0x1301, 0x1302, 0x1303]);
+        assert!(grease(&profile.extensions[0]));
+        assert_eq!(
+            &profile.extensions[1..13],
+            &[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43]
+        );
+        assert_eq!(&profile.groups[1..], &[29, 23, 24, 25]);
+        assert_eq!(&profile.supported_versions[1..], &[0x0304]);
+        assert_eq!(profile.alpn, offered);
+        assert_eq!(
+            profile.signature_algorithms,
+            ios_profile().signature_algorithms
+        );
     }
 
     /// A custom profile gets exactly its declared shape for the extensions we

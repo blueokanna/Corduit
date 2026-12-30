@@ -52,6 +52,8 @@ pub(crate) fn profile_text(input: &str) -> Result<Value> {
 fn text(input: &str, profile: bool) -> Result<Value> {
     if is_json(input) {
         json(input)
+    } else if super::openvpn::matches(input) {
+        super::openvpn::document(input, profile)
     } else if input.trim_start().starts_with('<') {
         Err(invalid(
             "$",

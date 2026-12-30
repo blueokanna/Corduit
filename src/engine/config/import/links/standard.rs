@@ -5,10 +5,11 @@ use super::{Map, Value, alpn, stream, unescape, valid_host};
 use crate::common::json_map::exact_u64;
 use crate::crypto::codec::base64url_decode;
 
-const SCHEMES: [&str; 8] = [
+const SCHEMES: [&str; 9] = [
     "ss",
     "trojan",
     "socks5",
+    "socks",
     "vmess",
     "hy2",
     "hysteria2",
@@ -171,12 +172,13 @@ pub(super) fn node(link: &str) -> Option<Map> {
     }
     let (raw, name) = raw.split_once('#').unwrap_or((raw, ""));
     let (authority, query) = raw.split_once('?').unwrap_or((raw, ""));
+    let kind = if kind == "socks" { "socks5" } else { kind };
     if matches!(kind, "ss" | "socks5") && !query.is_empty() {
         return None;
     }
-    // Legacy Shadowsocks wraps the complete method:password@host:port. Its
-    // credentials are literal bytes and may themselves contain ':' or '@'.
-    let legacy = if kind == "ss" && !authority.contains('@') {
+    let legacy = if !authority.contains('@')
+        && (kind == "ss" || kind == "socks5" && !authority.contains(':'))
+    {
         Some(decode(authority)?)
     } else {
         None
@@ -188,6 +190,9 @@ pub(super) fn node(link: &str) -> Option<Map> {
     if legacy.is_none()
         && (user.contains(['@', '/', '\\']) || (user.is_empty() && authority.contains('@')))
     {
+        return None;
+    }
+    if addr.contains(['@', '/', '?', '#', '\\']) || authority.starts_with('@') {
         return None;
     }
     let (host, port) = addr.rsplit_once(':')?;
@@ -238,12 +243,27 @@ pub(super) fn node(link: &str) -> Option<Map> {
         }
         "socks5" => {
             if !user.is_empty() {
-                let (username, password) = user.split_once(':')?;
-                if username.is_empty() || password.is_empty() {
+                let (username, password) = if let Some((username, password)) = user.split_once(':')
+                {
+                    if legacy.is_some() {
+                        (username.to_owned(), password.to_owned())
+                    } else {
+                        (escaped(username)?, escaped(password)?)
+                    }
+                } else {
+                    let decoded = decode(&escaped(user)?)?;
+                    let (username, password) = decoded.split_once(':')?;
+                    (username.to_owned(), password.to_owned())
+                };
+                if username.is_empty()
+                    || password.is_empty()
+                    || username.contains(char::is_control)
+                    || password.contains(char::is_control)
+                {
                     return None;
                 }
-                map.insert("username".into(), escaped(username)?.into());
-                map.insert("password".into(), escaped(password)?.into());
+                map.insert("username".into(), username.into());
+                map.insert("password".into(), password.into());
             }
         }
         _ => return None,
@@ -255,6 +275,26 @@ pub(super) fn node(link: &str) -> Option<Map> {
 mod tests {
     use super::super::super::{Config, provider_nodes};
     use courierust::courierust_crypto::base64::encode;
+
+    #[test]
+    fn socks_credentials_have_an_unambiguous_boundary() {
+        for source in [
+            "socks5://u:p%40ss%3A%2B@edge.example:1080".to_owned(),
+            format!("socks://{}@edge.example:1080", encode(b"u:p@ss:+")),
+            format!("socks://{}", encode(b"u:p@ss:+@edge.example:1080")),
+        ] {
+            let node = provider_nodes(&source).unwrap().remove(0);
+            assert_eq!(node.options["username"].as_str(), Some("u"));
+            assert_eq!(node.options["password"].as_str(), Some("p@ss:+"));
+        }
+        for bad in [
+            "socks://@host:7",
+            "socks://secret@host:7",
+            "socks5://host:7?tls=1",
+        ] {
+            assert!(provider_nodes(bad).is_err());
+        }
+    }
 
     #[test]
     fn repeated_panel_fields_must_describe_the_same_endpoint_and_transport() {

@@ -464,6 +464,21 @@ fn run_protected(udp: bool, case: Case, mode: Option<&str>) {
         )
     };
     conf.port = Some(endpoint.port());
+    if mode == Some("tls-auth") {
+        // Exercise the actual client-file path before dialing the peer, with
+        // generated inline material and an independently bound loopback port.
+        let source = format!(
+            "client\ndev tun\nremote 127.0.0.1 {} tcp-client\nremote-cert-tls server\n\
+             <auth-user-pass>\nalice\npass\n</auth-user-pass>\n\
+             <ca>\n{}\n</ca>\nkey-direction 1\nauth SHA256\n<tls-auth>\n{}\n</tls-auth>\n",
+            endpoint.port(),
+            ca.certificate_pem(),
+            static_key()
+        );
+        let profile = crate::engine::config::Config::import_portable_text(&source).unwrap();
+        conf = profile.config.outbounds.into_iter().next().unwrap();
+        conf.options.insert("sni".into(), "vpn.test".into());
+    }
     if udp {
         let key = include_bytes!("../../../protocol/tls13/testdata/ec_key.der");
         conf.options.remove("username");

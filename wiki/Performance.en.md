@@ -6,7 +6,7 @@
 
 ![Aggregate single and eight-stream download changes, and reused-connection RTT P99](assets/windows-tcp.en.webp)
 
-The candidate permits eight iterations for Windows single-segment reads. It was built before the Tsubasa extensions and compared with `6a6464f` on Windows 11 x64 with a Core i7-11850H and Rust 1.100.1. The same candidate driver ran three IPv4 loopback SOCKS5 DIRECT batches, with eight pairs per connection mode in each batch. The proxy used processor mask `255`. The driver and origin used `65280`. All 96 proxy processes exited cleanly.
+The Windows relay reads up to eight single-segment buffers per turn in the candidate build. It was built before the Tsubasa extensions and compared with `6a6464f` on Windows 11 x64 with a Core i7-11850H and Rust 1.100.1. The same candidate driver ran three IPv4 loopback SOCKS5 DIRECT batches, with eight pairs per connection mode in each batch. The proxy used processor mask `255`. The driver and origin used `65280`. All 96 proxy processes exited cleanly.
 
 Each trial opened 128 connections. The fresh mode used separate connections for upload, download, and full duplex. The reused mode ran those phases on one connection. Both modes measured eight other connections in parallel. Each one-way phase and the eight-stream test transferred 256 MiB. Full duplex transferred 512 MiB. Throughput timing began after connection setup.
 
@@ -16,8 +16,8 @@ Changes compare aggregate throughput against the baseline, using the total bytes
 
 | Connections and sample | Pairs | Upload | Single download | Full duplex | Eight-stream download |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Fresh, all | 24 | +9.52% | +8.10% | −17.11% | −3.19% |
-| Reused, all | 24 | +5.40% | +9.75% | +2.44% | −6.48% |
+| Fresh | 24 | +9.52% | +8.10% | −17.11% | −3.19% |
+| Reused | 24 | +5.40% | +9.75% | +2.44% | −6.48% |
 | Fresh, filtered | 16 | +3.90% | +10.06% | −3.23% | −1.88% |
 | Reused, filtered | 21 | +11.51% | +11.18% | +7.18% | −1.14% |
 
@@ -29,8 +29,8 @@ RTT P99 is the 99th percentile round-trip time in each trial. The table shows th
 
 | Connections and sample | RTT P99, baseline → candidate (µs) | Private commit, baseline → candidate (MiB) |
 | --- | ---: | ---: |
-| Fresh, all | 130.95 → 133.90 | 3.467 → 3.475 |
-| Reused, all | 130.75 → 123.10 | 3.457 → 3.477 |
+| Fresh | 130.95 → 133.90 | 3.467 → 3.475 |
+| Reused | 130.75 → 123.10 | 3.457 → 3.477 |
 | Fresh, filtered | 131.40 → 134.55 | 3.467 → 3.496 |
 | Reused, filtered | 129.80 → 121.20 | 3.465 → 3.477 |
 

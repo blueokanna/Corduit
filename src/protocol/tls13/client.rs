@@ -1224,8 +1224,10 @@ mod tests {
     #[test]
     fn handshake_roundtrips_all_combinations() {
         run_roundtrip(RSA_CERT, RSA_KEY, Fingerprint::Chrome, "rsa/chrome");
+        run_roundtrip(RSA_CERT, RSA_KEY, Fingerprint::Ios, "rsa/ios");
         run_roundtrip(RSA_CERT, RSA_KEY, Fingerprint::Off, "rsa/off");
         run_roundtrip(EC_CERT, EC_KEY, Fingerprint::Chrome, "ec/chrome");
+        run_roundtrip(EC_CERT, EC_KEY, Fingerprint::Ios, "ec/ios");
         run_roundtrip(EC_CERT, EC_KEY, Fingerprint::Off, "ec/off");
     }
 
