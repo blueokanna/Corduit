@@ -83,7 +83,7 @@ impl Config {
     }
 
     /// Decode JSON, YAML, proxy links or a self-contained OpenVPN client file
-    /// without opening endpoint credentials on disk.
+    /// without opening endpoint credentials or accepting provider file paths.
     pub fn import_portable_text(input: &str) -> Result<ImportedConfig> {
         Self::import_portable(codec::profile_text(input)?)
     }
@@ -91,7 +91,25 @@ impl Config {
     /// Check endpoint references before protocol constructors can open files.
     /// A host still has to review listeners, providers and routes before activation.
     pub(in crate::engine) fn import_portable(doc: Value) -> Result<ImportedConfig> {
-        let (profile, clash_nodes) = parse_profile(doc)?;
+        let (mut profile, clash_nodes) = parse_profile(doc)?;
+        for provider in &mut profile.proxy_providers {
+            if provider.provider_type == subscriptions::ProxyProviderType::File {
+                return Err(invalid(
+                    "proxy-providers",
+                    "file sources require a local profile",
+                ));
+            }
+            provider.path = None;
+        }
+        for provider in &mut profile.rule_providers {
+            if provider.provider_type == subscriptions::RuleProviderType::File {
+                return Err(invalid(
+                    "rule-providers",
+                    "file sources require a local profile",
+                ));
+            }
+            provider.path = None;
+        }
         profile.check_portable_endpoints()?;
         profile.check(clash_nodes)?;
         Ok(profile)

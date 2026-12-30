@@ -388,6 +388,25 @@ pub(super) fn inline_pem(value: &Value) -> bool {
 /// key material, unlike IKEv2's `private-key` path alias.
 pub(super) fn check_portable(node: &OutboundConfig) -> std::result::Result<(), &'static str> {
     let kind = node.outbound_type;
+    for key in ["skip-cert-verify", "tls-insecure", "insecure"] {
+        for flag in [
+            node.options.get(key),
+            node.options.get("plugin-opts").and_then(|opts| opts.get(key)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if flag.as_bool() != Some(false)
+                && !flag.as_str().is_some_and(|s| {
+                    ["0", "false", "no", "off"]
+                        .iter()
+                        .any(|v| s.trim().eq_ignore_ascii_case(v))
+                })
+            {
+                return Err("subscriptions require TLS certificate verification");
+            }
+        }
+    }
     if !matches!(
         kind,
         Ikev2 | Sstp | AnyConnect | GlobalProtect | OpenVpn | Tailscale

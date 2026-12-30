@@ -269,6 +269,50 @@ fn material_symbol_axes_round_trip_on_nodes_and_groups() {
 }
 
 #[test]
+fn portable_providers_cannot_select_local_sources_or_cache_destinations() {
+    for section in ["proxy-providers", "rule-providers"] {
+        let behavior = if section == "rule-providers" { ", behavior: domain" } else { "" };
+        let file = format!(
+            "{section}: {{feed: {{type: file{behavior}, path: private.list}}}}\nrules: ['MATCH,REJECT']"
+        );
+        let local = Config::import_yaml(&file).unwrap();
+        assert!(local.to_yaml().unwrap().contains("private.list"));
+        let error = Config::import_portable_text(&file).unwrap_err().to_string();
+        assert!(error.contains("local profile") && !error.contains("private.list"));
+
+        let http = file.replace("type: file", "type: http, url: https://rules.example/list");
+        let portable = Config::import_portable_text(&http).unwrap();
+        let yaml = portable.to_yaml().unwrap();
+        assert!(!yaml.contains("private.list"));
+        assert!(yaml.contains("https://rules.example/list"));
+    }
+}
+
+#[test]
+fn portable_nodes_require_verified_tls_including_plugin_options() {
+    for option in [
+        "skip-cert-verify: true",
+        "insecure: on",
+        "tls-insecure: '1'",
+        "plugin-opts: {skip-cert-verify: 'TRUE'}",
+    ] {
+        let profile = format!(
+            "proxies: [{{name: edge, type: http, server: node.example, port: 443, tls: true, {option}}}]"
+        );
+        for error in [
+            Config::import_portable_text(&profile).unwrap_err(),
+            provider_nodes(&profile).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("certificate verification"));
+            assert!(!error.to_string().contains("node.example"));
+        }
+    }
+    let verified = "proxies: [{name: edge, type: http, server: node.example, port: 443, tls: true, skip-cert-verify: false}]";
+    assert!(Config::import_portable_text(verified).is_ok());
+    assert!(provider_nodes(verified).is_ok());
+}
+
+#[test]
 fn portable_nodes_cannot_select_local_identity_files_or_tailnet_services() {
     for (kind, field) in [
         ("ikev2", "privateKey"),
