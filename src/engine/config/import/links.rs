@@ -6,6 +6,83 @@ use std::borrow::Cow;
 
 mod standard;
 
+/// Map the transport portion of Xray-style links to the same options that
+/// imported Clash nodes use. The transport parser validates paths and hosts.
+pub(super) fn stream(map: &mut Map, network: &str, fields: &Map) -> Option<()> {
+    let field = |k| fields.get(k).and_then(Value::as_str).unwrap_or("");
+    let (host, path) = (field("host"), field("path"));
+    let (authority, service, mode) = (field("authority"), field("serviceName"), field("mode"));
+    let network = match network.to_ascii_lowercase().as_str() {
+        "" | "tcp" | "raw" => "tcp",
+        "ws" | "websocket" => "ws",
+        "httpupgrade" | "http-upgrade" => "httpupgrade",
+        "grpc" | "gun" => "grpc",
+        "h2" | "http2" | "http" => "h2",
+        "xhttp" | "splithttp" => "xhttp",
+        _ => return None,
+    };
+    // XBoard includes the gRPC default even on TCP, WS and HTTP links.
+    if network != "grpc" && (!service.is_empty() || !authority.is_empty())
+        || !matches!(network, "grpc" | "xhttp") && !matches!(mode, "" | "multi")
+    {
+        return None;
+    }
+    if network == "tcp" {
+        return (host.is_empty() && matches!(path, "" | "/")).then_some(());
+    }
+    let mut opts = Map::new();
+    if network == "grpc" {
+        if !service.is_empty() && !path.is_empty() || !host.is_empty() && !authority.is_empty() {
+            return None;
+        }
+        let service = if service.is_empty() { path } else { service };
+        let authority = if authority.is_empty() {
+            host
+        } else {
+            authority
+        };
+        opts.insert("grpc-service-name".into(), service.into());
+        if !authority.is_empty() {
+            opts.insert("authority".into(), authority.into());
+        }
+        if !mode.is_empty() {
+            opts.insert("grpc-mode".into(), mode.into());
+        }
+    } else {
+        if !path.is_empty() {
+            opts.insert("path".into(), path.into());
+        }
+        if !host.is_empty() {
+            let value = if network == "h2" {
+                Value::Array(host.split(',').map(|s| Value::from(s.trim())).collect())
+            } else {
+                Value::from(host)
+            };
+            opts.insert("host".into(), value);
+        }
+        if network == "xhttp" && !mode.is_empty() {
+            opts.insert("mode".into(), mode.into());
+        }
+    }
+    map.insert("network".into(), network.into());
+    map.insert(format!("{network}-opts"), Value::Object(opts));
+    Some(())
+}
+
+pub(super) fn alpn(map: &mut Map, protocols: &str) -> Option<()> {
+    if !protocols.is_empty() {
+        let values = protocols
+            .split(',')
+            .map(|s| Value::from(s.trim()))
+            .collect::<Vec<_>>();
+        if values.len() > 32 || values.iter().any(|s| s.as_str() == Some("")) {
+            return None;
+        }
+        map.insert("alpn".into(), Value::Array(values));
+    }
+    Some(())
+}
+
 const NAIVE: &str = "naive+https://";
 const NAIVE_QUIC: &str = "naive+quic://";
 

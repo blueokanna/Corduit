@@ -16,7 +16,7 @@
 | IPv4 / IPv6 双栈 | DNS 双查询、独立 UDP 套接字、私有网双栈地址和服务双向回包。覆盖的测试网络见本文末尾。|
 | Clash / Mihomo | 支持已实现的代理、代理组、规则、提供器和 DNS 配置。可通过[导入测试](../src/engine/config/import/tests.rs)核对兼容字段。完整配置应先离线校验。|
 | sing-box | 严格转换监听、部分出站、选择组和路由条件。以 `1.14.11` 核对配置和代理链。未知字段或无法保持的语义会报错。|
-| Base64 / URI | 支持明文列表和一层标准 Base64 或 Base64URL 包装。每份文档最多 16 MiB、10,000 个链接。列表中的不支持项会使整次导入失败。|
+| Base64 / URI | 支持明文列表和一层标准 Base64 或 Base64URL 包装。可混合使用 Shadowsocks、Trojan、SOCKS5、VMess v2、VLESS、AnyTLS、Hysteria2、TUIC v5、数独和 Naive 的受支持链接。每份文档最多 16 MiB、10,000 个链接。列表中的不支持项会使整次导入失败。|
 
 导入 sing-box 时，只有出站的节点列表缺省使用 `127.0.0.1:7890` 的 mixed 监听。显式空入站会报错。未指定 `route.final` 时保留原列表的首个出站，内部补充的直连节点不参与用户引用解析。VLESS 省略 TLS 块时使用明文 TCP，省略 `packet_encoding` 时使用 XUDP，显式空字符串关闭该封装。VMess 默认使用普通模式。详见[转换器与测试](../src/engine/config/import/sing_box.rs)。
 

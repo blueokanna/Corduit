@@ -21,11 +21,15 @@ flowchart LR
 
 `Config::import_json`、`import_yaml`、`import_toml`、`import_binary` 和 `import_file` 返回 `ImportedConfig`。含有规则集或节点提供器的配置需要完整保留这个值。仅取 `.config` 会丢失提供器声明。首次创建使用 `Corduit::from_profile`，更新使用 `reload_profile`。文档上限为 16 MiB。离线校验能发现字段和引用错误，远端可达性、账号有效性需要单独验证。
 
-ArcadiaPlus 支持 Clash 配置、按行排列的分享链接及其 Base64 编码。解析器识别 `ss`、`vmess`、`vless`、`trojan`、`socks5`、`hy2` 和 `hysteria2`。各协议仅支持部分分享参数。列表中存在不支持的链接时，整次替换失败。转换结果包含 `Proxy` 手动组和 `MATCH,Proxy` 兜底规则。单条节点链接在本地解析。定时刷新仅适用于 HTTP(S) 订阅。
+ArcadiaPlus 支持 Clash 配置、逐行分享链接和 Base64 列表。常见链接包括 `ss`、`vmess`、`vless`、`trojan`、`socks5`、`anytls`、`hy2`、`hysteria2` 和 `tuic`。TUIC v5 使用 UUID 和密码，当前内核支持 NewReno。链接列表会生成 `Proxy` 手动组和 `MATCH,Proxy` 兜底规则。单条节点链接在本地解析。定时刷新仅适用于 HTTP(S) 订阅。
+
+首次导入时，如果某个 VLESS 节点无效，ArcadiaPlus 会提示节点序号和出错字段。其余节点和路由通过校验后，可以确认仅导入这些节点。若移除节点会使策略组为空、缩短代理链、破坏规则引用或使默认代理变成直连，导入会停止。刷新仍会检查完整订阅，失败时保留上一份配置。Corduit 的独立导入接口和代理提供器始终整份校验。
 
 请从服务商后台复制完整订阅地址。若返回登录页，请检查地址是否完整以及令牌是否有效。订阅地址和节点链接都可能包含凭据。
 
 Corduit 的 `Config::import_portable_text` 和代理提供方都能读取逐行 `vless://` 链接，支持明文、标准 Base64 和 URL 安全 Base64。独立的 VLESS 链接列表会生成 `Proxy` 和 `MATCH,Proxy`，代理提供方只加载节点。已有 Clash 配置沿用原策略组和规则。REALITY Vision 使用 `security=reality`、`flow=xtls-rprx-vision` 和原始 TCP（`type=tcp` 或 `type=raw`）。`pbk` 为公钥，`sid` 为最多 16 位的偶数长度十六进制短 ID，允许留空。Clash 的 `reality-opts` 中建议给 `short-id` 加引号，例如 `short-id: '0012'`。`spx` 仅作元数据，认证失败时关闭连接。
+
+VLESS 分享链接须显式填写 `security`。普通 TCP、WebSocket 和 HTTPUpgrade 允许显式指定 `security=none`，此时传输没有 TLS 保护。gRPC、HTTP/2 和 XHTTP 需要 TLS 或 REALITY。gRPC 的 `mode=multi` 决定请求方式。XBoard 在 TCP 等传输上附带的同名默认参数不改变传输方式。`sni` 和 `servername` 同时出现时必须指向同一主机。Clash 中 `network: ws` 配合 `ws-opts.v2ray-http-upgrade: true` 会转换为 HTTPUpgrade。
 
 导入器接受布尔类型的可选能力标记 `reality-opts.support-x25519mlkem768`。当前 Corduit 使用 X25519 并验证 REALITY 服务端身份，尚不提供 X25519MLKEM768 混合密钥交换。
 

@@ -1,11 +1,20 @@
 //! Convert the supported URI dialects to the normal, validated node schema.
 //! Decode delimiters only after splitting their enclosing grammar. Neither
 //! credentials nor encoded links belong in diagnostics.
-use super::{Map, Value, unescape, valid_host};
+use super::{Map, Value, alpn, stream, unescape, valid_host};
 use crate::common::json_map::exact_u64;
 use crate::crypto::codec::base64url_decode;
 
-const SCHEMES: [&str; 4] = ["ss", "trojan", "socks5", "vmess"];
+const SCHEMES: [&str; 8] = [
+    "ss",
+    "trojan",
+    "socks5",
+    "vmess",
+    "hy2",
+    "hysteria2",
+    "anytls",
+    "tuic",
+];
 
 fn split(link: &str) -> Option<(&'static str, &str)> {
     let (scheme, rest) = link.split_once("://")?;
@@ -61,80 +70,38 @@ fn endpoint(kind: &str, host: &str, port: u16, name: &str) -> Option<Map> {
     Some(map)
 }
 
-fn transport(map: &mut Map, network: &str, host: &str, path: &str, service: &str) -> Option<()> {
-    match network {
-        "tcp" | "raw" | "" if host.is_empty() && matches!(path, "" | "/") && service.is_empty() => {
-        }
-        "ws" if service.is_empty() => {
-            let mut opts = Map::new();
-            if !path.is_empty() {
-                opts.insert("path".into(), path.into());
-            }
-            if !host.is_empty() {
-                opts.insert("host".into(), host.into());
-            }
-            map.insert("network".into(), "ws".into());
-            map.insert("ws-opts".into(), Value::Object(opts));
-        }
-        "grpc" if host.is_empty() && path.is_empty() && !service.is_empty() => {
-            map.insert("network".into(), "grpc".into());
-            map.insert(
-                "grpc-opts".into(),
-                nextjson::json!({"grpc-service-name":service}),
-            );
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
-fn alpn(map: &mut Map, protocols: &str) -> Option<()> {
-    if !protocols.is_empty() {
-        let values = protocols
-            .split(',')
-            .map(|s| Value::from(s.trim()))
-            .collect::<Vec<_>>();
-        if values.len() > 32 || values.iter().any(|s| s.as_str() == Some("")) {
-            return None;
-        }
-        map.insert("alpn".into(), Value::Array(values));
-    }
-    Some(())
-}
-
-fn trojan(map: &mut Map, query: &str) -> Option<()> {
-    let mut options = Map::new();
-    for pair in query.split_terminator('&') {
+fn tls_query(map: &mut Map, query: &str, kind: &str) -> Option<()> {
+    let mut seen = super::HashSet::new();
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, raw) = pair.split_once('=')?;
         let key = escaped(key)?;
         let key = match key.as_str() {
             "peer" | "serverName" => "sni",
-            "insecure" => "allowInsecure",
+            "insecure" | "allow_insecure" => "allowInsecure",
+            "congestion_control" | "congestion_controller" => "congestion-controller",
+            "udp_relay_mode" => "udp-relay-mode",
+            "fp" => "fingerprint",
             k => k,
         };
-        let value = escaped(raw)?;
-        match key {
-            "security" if value == "tls" => (),
-            "allowInsecure" if matches!(value.as_str(), "0" | "false") => (),
-            "type" | "sni" | "alpn" | "host" | "path" | "serviceName" => (),
-            _ => return None,
-        }
-        if options.insert(key.into(), value.into()).is_some() {
+        if !seen.insert(key.to_owned()) {
             return None;
         }
+        let value = escaped(raw)?;
+        match key {
+            "allowInsecure" if matches!(value.as_str(), "0" | "false") => continue,
+            "alpn" => {
+                alpn(map, &value)?;
+                continue;
+            }
+            "sni" if !value.is_empty() => (),
+            "obfs" | "obfs-password" if kind == "hysteria2" && !value.is_empty() => (),
+            "fingerprint" if kind == "anytls" => (),
+            "congestion-controller" | "udp-relay-mode" if kind == "tuic" => (),
+            _ => return None,
+        }
+        map.insert(key.into(), value.into());
     }
-    let field = |k| options.get(k).and_then(Value::as_str).unwrap_or("");
-    if !field("sni").is_empty() {
-        map.insert("sni".into(), field("sni").into());
-    }
-    alpn(map, field("alpn"))?;
-    transport(
-        map,
-        field("type"),
-        field("host"),
-        field("path"),
-        field("serviceName"),
-    )
+    Some(())
 }
 
 fn vmess(raw: &str) -> Option<Map> {
@@ -145,7 +112,7 @@ fn vmess(raw: &str) -> Option<Map> {
         match key {
             "v" | "port" | "aid" => (),
             "ps" | "add" | "id" | "net" | "type" | "host" | "path" | "tls" | "sni" | "alpn"
-            | "scy"
+            | "scy" | "fp"
                 if value
                     .as_str()
                     .is_some_and(|s| !s.contains(char::is_control)) => {}
@@ -157,7 +124,12 @@ fn vmess(raw: &str) -> Option<Map> {
         None => u16::try_from(exact_u64(v)?).ok(),
     };
     let field = |k| obj.get(k).and_then(Value::as_str).unwrap_or("");
-    if integer(obj.get("v")?)? != 2 || !matches!(field("type"), "" | "none") {
+    // XBoard repeats the selected transport in the legacy header field.
+    let redundant = matches!(field("net"), "ws" | "grpc" | "h2" | "httpupgrade" | "xhttp")
+        && field("type") == field("net");
+    if obj.get("v").is_some_and(|v| integer(v) != Some(2))
+        || !redundant && !matches!(field("type"), "" | "none")
+    {
         return None;
     }
     let mut map = endpoint(
@@ -179,13 +151,13 @@ fn vmess(raw: &str) -> Option<Map> {
     if let Some(aid) = obj.get("aid") {
         map.insert("alter-id".into(), integer(aid)?.into());
     }
-    for (src, dst) in [("scy", "cipher"), ("sni", "sni")] {
+    for (src, dst) in [("scy", "cipher"), ("sni", "sni"), ("fp", "fingerprint")] {
         if !field(src).is_empty() {
             map.insert(dst.into(), field(src).into());
         }
     }
     alpn(&mut map, field("alpn"))?;
-    transport(&mut map, field("net"), field("host"), field("path"), "")?;
+    stream(&mut map, field("net"), &obj)?;
     Some(map)
 }
 
@@ -199,7 +171,7 @@ pub(super) fn node(link: &str) -> Option<Map> {
     }
     let (raw, name) = raw.split_once('#').unwrap_or((raw, ""));
     let (authority, query) = raw.split_once('?').unwrap_or((raw, ""));
-    if kind != "trojan" && !query.is_empty() {
+    if matches!(kind, "ss" | "socks5") && !query.is_empty() {
         return None;
     }
     // Legacy Shadowsocks wraps the complete method:password@host:port. Its
@@ -228,6 +200,7 @@ pub(super) fn node(link: &str) -> Option<Map> {
     } else {
         host
     };
+    let kind = if kind == "hy2" { "hysteria2" } else { kind };
     let mut map = endpoint(kind, host, decimal(port)?, &escaped(name)?)?;
     match kind {
         "ss" => {
@@ -250,7 +223,18 @@ pub(super) fn node(link: &str) -> Option<Map> {
         }
         "trojan" if !user.is_empty() => {
             map.insert("password".into(), escaped(user)?.into());
-            trojan(&mut map, query)?;
+            super::vless_link::stream_query(&mut map, query, true)?;
+        }
+        "hysteria2" | "anytls" | "tuic" if !user.is_empty() => {
+            let password = if kind == "tuic" {
+                let (id, password) = user.split_once(':')?;
+                map.insert("uuid".into(), escaped(id)?.into());
+                password
+            } else {
+                user
+            };
+            map.insert("password".into(), escaped(password)?.into());
+            tls_query(&mut map, query, kind)?;
         }
         "socks5" => {
             if !user.is_empty() {
@@ -271,6 +255,69 @@ pub(super) fn node(link: &str) -> Option<Map> {
 mod tests {
     use super::super::super::{Config, provider_nodes};
     use courierust::courierust_crypto::base64::encode;
+
+    #[test]
+    fn repeated_panel_fields_must_describe_the_same_endpoint_and_transport() {
+        let vm = r#"{"add":"vm.example","port":"443","id":"186d9288-78d7-48a7-9415-49aca63c5cc6","aid":"0","net":"grpc","type":"grpc","path":"echo","tls":"tls","fp":"chrome","ps":"VM"}"#;
+        let mixed = format!(
+            "trojan://test@tr.example:443?peer=tr.example&sni=tr.example&allowInsecure=0&fp=chrome&type=ws&path=%2Fup#TR\nvmess://{}\nanytls://a%40b%3A%2B@a.example:443?sni=tls.example&insecure=0#AT",
+            encode(vm.as_bytes())
+        );
+        let nodes = provider_nodes(&mixed).unwrap();
+        assert_eq!(
+            nodes,
+            Config::import_portable_text(&mixed)
+                .unwrap()
+                .config
+                .outbounds[..3]
+        );
+        assert_eq!(nodes[0].options["sni"].as_str(), Some("tr.example"));
+        assert_eq!(
+            nodes[1].options["grpc-opts"]["grpc-service-name"].as_str(),
+            Some("echo")
+        );
+        assert_eq!(nodes[2].options["password"].as_str(), Some("a@b:+"));
+        for bad in [
+            mixed.replace("peer=tr", "peer=other"),
+            mixed.replace("peer=", "sni="),
+            mixed.replace("insecure=0", "insecure=1"),
+            format!(
+                "vmess://{}",
+                encode(
+                    vm.replace("\"type\":\"grpc\"", "\"type\":\"ws\"")
+                        .as_bytes()
+                )
+            ),
+        ] {
+            assert!(provider_nodes(&bad).is_err());
+        }
+    }
+
+    #[cfg(all(feature = "tuic", feature = "hysteria2"))]
+    #[test]
+    fn quic_links_preserve_auth_and_reject_unsupported_wire_settings() {
+        let mixed = "hy2://token%40x@h.example:443/?alpn=h3&insecure=0&obfs=salamander&obfs-password=pa%2Bss#HY\ntuic://186d9288-78d7-48a7-9415-49aca63c5cc6:pa%3Ass@t.example:443?alpn=h3&congestion_control=new_reno&udp_relay_mode=quic#TU";
+        let nodes = provider_nodes(mixed).unwrap();
+        assert_eq!(
+            nodes,
+            Config::import_portable_text(mixed)
+                .unwrap()
+                .config
+                .outbounds[..2]
+        );
+        assert_eq!(nodes[0].options["obfs-password"].as_str(), Some("pa+ss"));
+        assert_eq!(nodes[1].options["password"].as_str(), Some("pa:ss"));
+        assert_eq!(nodes[1].options["udp-relay-mode"].as_str(), Some("quic"));
+        for bad in [
+            mixed.replace("insecure=0", "insecure=1"),
+            mixed.replace("new_reno", "cubic"),
+            mixed.replace("quic#", "quic&udp-relay-mode=native#"),
+            mixed.replace("salamander", "other"),
+            mixed.replace("186d9288", "zzzzzzzz"),
+        ] {
+            assert!(provider_nodes(&bad).is_err());
+        }
+    }
 
     #[test]
     fn share_links_mixed_plain_and_base64_lists_preserve_credentials_and_routing() {

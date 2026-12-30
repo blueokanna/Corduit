@@ -58,6 +58,9 @@ fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<Outb
         }
         if let Some(Value::String(ty)) = map.get_mut("type") {
             ty.make_ascii_lowercase();
+            if !group && ty == "hy2" {
+                *ty = "hysteria2".into();
+            }
             if group && ty == "smart" {
                 *ty = "load-balance".into();
                 if map
@@ -123,6 +126,14 @@ fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<Outb
     } else if !clash && map.contains_key("server_port") {
         sing_box::outbound(&mut map, path, ty)?;
     }
+    if clash
+        && !group
+        && let Some(Value::String(raw)) = map.get("port")
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(port) = raw.parse::<u16>()
+    {
+        map.insert("port".into(), port.into());
+    }
     if let Some(port) = map.get("port")
         && !port.is_null()
         && !matches!(exact_u64(port), Some(1..=65535))
@@ -156,9 +167,9 @@ fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<Outb
     }
     if clash && matches!(ty, Vless | Vmess | Trojan) {
         rename(&mut map, "client-fingerprint", "fingerprint", path)?;
+        clash_stream(&mut map, path)?;
         if ty == Vless {
-            rename(&mut map, "packetEncoding", "packet-encoding", path)?;
-            rename(&mut map, "serverName", "sni", path)?;
+            clash_vless(&mut map, path)?;
             reality_aliases(&mut map, path)?;
             for field in ["flow", "security", "packet-encoding", "fingerprint"] {
                 if let Some(Value::String(value)) = map.get_mut(field) {
@@ -208,6 +219,124 @@ fn parse_node(mut map: Map, path: &str, clash: bool, group: bool) -> Result<Outb
     Ok(node)
 }
 
+fn clash_stream(map: &mut Map, path: &str) -> Result<()> {
+    let mut network = map
+        .get("network")
+        .and_then(Value::as_str)
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    // Marzban emits empty per-transport maps even for raw TCP.
+    if matches!(network.as_str(), "raw" | "tcp") {
+        for key in ["tcp-opts", "raw-opts"] {
+            if map
+                .get(key)
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+            {
+                map.remove(key);
+            }
+        }
+    }
+    if network == "gun" {
+        network = "grpc".into();
+        map.insert("network".into(), Value::from("grpc"));
+        rename(map, "gun-opts", "grpc-opts", path)?;
+    }
+    if matches!(network.as_str(), "ws" | "websocket")
+        && let Some(opts) = map.get_mut("ws-opts").and_then(Value::as_object_mut)
+    {
+        let mut flag = |key| match opts.remove(key) {
+            None => Ok(false),
+            Some(Value::Bool(value)) => Ok(value),
+            _ => Err(invalid(path, "expected a boolean HTTPUpgrade flag")),
+        };
+        let upgrade = flag("v2ray-http-upgrade")?;
+        // Marzban also requests a client-side scheduling optimization. Always
+        // verify the 101 response before sending any proxy credentials.
+        if flag("v2ray-http-upgrade-fast-open")? && !upgrade {
+            return Err(invalid(path, "HTTPUpgrade fast open requires HTTPUpgrade"));
+        }
+        if upgrade {
+            rename(map, "ws-opts", "httpupgrade-opts", path)?;
+            map.insert("network".into(), Value::from("httpupgrade"));
+        }
+    }
+    if map.get("alpn").is_some_and(Value::is_string)
+        && let Some(Value::String(protocols)) = map.remove("alpn")
+    {
+        links::alpn(map, &protocols).ok_or_else(|| invalid(path, "invalid ALPN list"))?;
+    }
+    // Panels often supply the same browser ALPN pair to every node. Only
+    // advertise the protocol usable by this transport, if actually offered.
+    let required = match network.as_str() {
+        "ws" | "websocket" | "httpupgrade" | "http-upgrade" => "http/1.1",
+        "grpc" | "h2" | "http2" | "xhttp" | "splithttp" => "h2",
+        _ => return Ok(()),
+    };
+    if let Some(Value::Array(list)) = map.get_mut("alpn")
+        && list.len() == 2
+        && list.iter().any(|v| v.as_str() == Some("h2"))
+        && list.iter().any(|v| v.as_str() == Some("http/1.1"))
+    {
+        list.retain(|v| v.as_str() == Some(required));
+    }
+    Ok(())
+}
+
+fn clash_vless(map: &mut Map, path: &str) -> Result<()> {
+    // Shared VMess/VLESS panel templates add these inactive VMess defaults.
+    rename(map, "alter-id", "alterId", path)?;
+    if map
+        .remove("alterId")
+        .is_some_and(|v| exact_u64(&v) != Some(0) && v.as_str() != Some("0"))
+        || map
+            .remove("cipher")
+            .is_some_and(|v| !matches!(v.as_str(), Some("auto" | "none" | "")))
+    {
+        return Err(invalid(path, "unexpected VMess settings for VLESS"));
+    }
+    if map.get("flow").is_some_and(Value::is_null) {
+        map.remove("flow");
+    }
+    rename(map, "serverName", "sni", path)?;
+    if let (Some(sni), Some(alias)) = (
+        map.get("sni").and_then(Value::as_str),
+        map.get("servername").and_then(Value::as_str),
+    ) && sni.eq_ignore_ascii_case(alias)
+    {
+        map.remove("servername");
+    }
+    rename(map, "packetEncoding", "packet-encoding", path)?;
+    rename(map, "packet_encoding", "packet-encoding", path)?;
+    for (key, encoding) in [("xudp", "xudp"), ("packet-addr", "packetaddr")] {
+        if let Some(value) = map.remove(key) {
+            let enabled = value
+                .as_bool()
+                .ok_or_else(|| invalid(path, "invalid UDP encoding flag"))?;
+            if enabled
+                && map
+                    .insert("packet-encoding".into(), encoding.into())
+                    .is_some()
+            {
+                return Err(invalid(path, "conflicting UDP encodings"));
+            }
+        }
+    }
+    for key in ["mux", "smux", "multiplex"] {
+        if let Some(value) = map.remove(key)
+            && value.as_bool() != Some(false)
+            && value
+                .as_object()
+                .and_then(|m| m.get("enabled"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        {
+            return Err(invalid(path, "unsupported VLESS multiplexing"));
+        }
+    }
+    Ok(())
+}
+
 fn reality_aliases(map: &mut Map, path: &str) -> Result<()> {
     for (alias, key) in [
         ("publicKey", "public-key"),
@@ -218,6 +347,9 @@ fn reality_aliases(map: &mut Map, path: &str) -> Result<()> {
         ("spider_x", "spider-x"),
     ] {
         rename(map, alias, key, path)?;
+    }
+    if map.get("short-id").is_some_and(Value::is_null) {
+        map.insert("short-id".into(), Value::from(""));
     }
     Ok(())
 }
@@ -418,10 +550,7 @@ pub(super) fn validate(profile: &ImportedConfig, clash: Option<usize>) -> Result
             validate_node_options(node, &p)?;
             validator::ConfigValidator::validate_protocol(node).map_err(|_| {
                 if node.outbound_type == Vless {
-                    invalid(
-                        &p,
-                        &format!("invalid VLESS configuration for outbound '{}'", node.tag),
-                    )
+                    invalid(&p, "invalid VLESS configuration")
                 } else {
                     invalid(&p, "invalid protocol settings or credentials")
                 }
