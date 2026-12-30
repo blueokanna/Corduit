@@ -8,7 +8,7 @@ from check_dependency_policy import REGISTRY, dependency_errors
 
 
 class DependencyPolicyTests(unittest.TestCase):
-    def check_project(self, project, dependency, *, source=REGISTRY, name='html5gum'):
+    def check_project(self, project, dependency, *, source=REGISTRY, name='html5gum', version='0.9.2'):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             manifest = Path(project) / 'Cargo.toml'
@@ -16,7 +16,7 @@ class DependencyPolicyTests(unittest.TestCase):
             (root / manifest.parent).mkdir(parents=True, exist_ok=True)
             (root / manifest).write_text(f'[dependencies]\n{dependency}\n', encoding='utf-8')
             (root / lock).write_text(
-                f'[[package]]\nname = "{name}"\nversion = "0.9.2"\nsource = "{source}"\n',
+                f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{source}"\n',
                 encoding='utf-8',
             )
             errors, _, _ = dependency_errors(root, [manifest, lock])
@@ -41,6 +41,17 @@ class DependencyPolicyTests(unittest.TestCase):
         for change in ({'source': 'registry+https://example.invalid'}, {'name': 'unreviewed'}):
             with self.subTest(change=change):
                 self.assertIn('unreviewed package or source', self.check_project(project, dependency, **change))
+
+    def test_ml_kem_is_direct_only_in_the_engine(self):
+        dependency = 'ml-kem = { version = "0.3.4", optional = true }'
+        self.assertEqual(self.check_project('.', dependency, name='ml-kem', version='0.3.8'), '')
+        self.assertIn('adds direct dependency ml-kem',
+                      self.check_project('fuzz', dependency, name='ml-kem', version='0.3.8'))
+
+    def test_ml_kem_lockfile_dependencies_stay_indirect(self):
+        sha3 = dict(name='sha3', version='0.12.0')
+        self.assertEqual(self.check_project('.', 'ml-kem = "0.3.4"', **sha3), '')
+        self.assertIn('adds direct dependency sha3', self.check_project('.', 'sha3 = "0.12"', **sha3))
 
 
 if __name__ == '__main__':

@@ -11,23 +11,24 @@ from subprocess import check_output
 # review. Each guest and the fuzz harness have separate direct dependencies.
 DIRECT = frozenset('''
     brotli-decompressor bytes courierust curve25519-dalek dashmap fastun flate2
-    getrandom ipnet jni libc mach2 nextjson parking_lot proptest recurse-x regex
+    getrandom ipnet jni libc mach2 ml-kem nextjson parking_lot proptest recurse-x regex
     regex-automata regex-syntax ring roxmltree rustbinary smoltcp socket2 sysinfo
     tempfile thiserror tracing tracing-android tracing-subscriber windows
     wintun-bindings xxhash-rust zeroize
 '''.split())
 PACKAGES = DIRECT.union('''
     aho-corasick alloc-no-stdlib alloc-stdlib android_log-sys android_system_properties
-    autocfg bitflags byteorder cc cfg-if chacha20 core_detect cpufeatures crossbeam-utils
-    curve25519-dalek-derive defmt defmt-macros defmt-parser errno fastrand fiat-crypto
-    find-msvc-tools fnv hash32 hashbrown heapless html5gum
-    jni-macros jni-sys jni-sys-macros lazy_static libloading linux-raw-sys lock_api
-    log managed matchers memchr nextjson-derive ntapi nu-ansi-term num-traits
+    autocfg bitflags byteorder cc cfg-if chacha20 cmov core_detect cpufeatures
+    crossbeam-utils crypto-common ctutils curve25519-dalek-derive defmt defmt-macros
+    defmt-parser digest errno fastrand fiat-crypto find-msvc-tools fnv hash32 hashbrown
+    heapless html5gum hybrid-array jni-macros jni-sys jni-sys-macros keccak kem
+    lazy_static libloading linux-raw-sys lock_api log managed matchers memchr
+    module-lattice nextjson-derive ntapi nu-ansi-term num-traits
     objc2-core-foundation objc2-io-kit once_cell parking_lot_core pin-project-lite
     proc-macro2 quick-error quote r-efi rand rand_core rand_xorshift redox_syscall
-    rustc_version rustix rusty-fork scopeguard semver sharded-slab shlex simd_cesu8
-    simdutf8 smallvec stable_deref_trait subtle syn thiserror-impl
-    thread_local tracing-attributes tracing-core tracing-log tzcraft unarray
+    rustc_version rustix rusty-fork scopeguard semver sha3 shake sharded-slab shlex
+    simd_cesu8 simdutf8 smallvec sponge-cursor stable_deref_trait subtle syn thiserror-impl
+    thread_local tracing-attributes tracing-core tracing-log typenum tzcraft unarray
     unicode-ident untrusted valuable wait-timeout wasi winapi winapi-i686-pc-windows-gnu
     winapi-x86_64-pc-windows-gnu windows-collections windows-core windows-future
     windows-implement windows-interface windows-link windows-numerics windows-reference

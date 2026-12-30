@@ -56,6 +56,36 @@ Keep the instance for the lifetime of the service. Pass a complete `ImportedConf
 
 Validate the loopback listener before enabling capture. SolidTCP needs a SOCKS5 or mixed listener on loopback. Strict dual-stack routing requires both default routes. `Config::endpoint_capabilities()` reports transport support for the selected build. [Desktop configuration](wiki/Configuration.md#tun) · [Capability checks](wiki/Home.en.md#transport-checks)
 
+<details>
+<summary>Dual-stack desktop profile with DNS over TLS</summary>
+
+Use the process-wide startup API to install the desktop routes. This profile validates DNSSEC locally and saves the resolver cache once a minute.
+
+```yaml
+mixed-port: 17890
+mode: rule
+ipv6: true
+dns:
+  nameserver: ["tls://1.1.1.1:853#cloudflare-dns.com"]
+  dnssec: true
+  persist:
+    path: ./corduit-cache/dns
+    save-interval-ms: 60000
+tun:
+  enable: true
+  stack: solidtcp
+  mtu: 1500
+  auto-route: true
+  strict-route: true
+  auto-detect-interface: true
+  dns-mode: native
+  dns-hijack: ["any:53"]
+  route-exclude-address: ["192.168.0.0/16", "fd00::/8"]
+rules: ["MATCH,DIRECT"]
+```
+
+</details>
+
 `dns.concurrent-encrypted-dns` is opt-in. On a cache miss, the first valid positive answer wins for each record type. A proxied `measure_speed` request connects through the named outbound to the selected IP and verifies TLS for `speed.cloudflare.com`. [DNS selection](wiki/Configuration.md#并发加密-dns)
 
 ## Measured results

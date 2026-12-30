@@ -56,6 +56,36 @@ fn start_engine(path: &Path) -> Result<Corduit, Box<dyn std::error::Error>> {
 
 启用接管前先验证回环监听。SolidTCP 需要本机 SOCKS5 或 mixed 入站。严格双栈路由要求 IPv4 和 IPv6 默认路由均可用。`Config::endpoint_capabilities()` 可核对当前构建的协议能力。[桌面配置](wiki/Configuration.md#tun) · [UDP 路径选择](wiki/Transports.zh-CN.md#udp-路径选择)
 
+<details>
+<summary>使用 DNS over TLS 的双栈桌面配置</summary>
+
+通过进程级启动接口安装桌面路由。此配置启用本地 DNSSEC 校验，并每分钟保存一次解析缓存。
+
+```yaml
+mixed-port: 17890
+mode: rule
+ipv6: true
+dns:
+  nameserver: ["tls://1.1.1.1:853#cloudflare-dns.com"]
+  dnssec: true
+  persist:
+    path: ./corduit-cache/dns
+    save-interval-ms: 60000
+tun:
+  enable: true
+  stack: solidtcp
+  mtu: 1500
+  auto-route: true
+  strict-route: true
+  auto-detect-interface: true
+  dns-mode: native
+  dns-hijack: ["any:53"]
+  route-exclude-address: ["192.168.0.0/16", "fd00::/8"]
+rules: ["MATCH,DIRECT"]
+```
+
+</details>
+
 `dns.concurrent-encrypted-dns` 需显式启用。缓存未命中时，各记录类型采用首个有效正应答。`measure_speed` 的代理路径通过指定出站连接选出的 IP，TLS 继续校验 `speed.cloudflare.com`。[DNS 配置](wiki/Configuration.md#并发加密-dns)
 
 ## 实测结果
