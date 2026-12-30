@@ -252,25 +252,31 @@ fn loopback_pair() -> (TcpListener, SocketAddr, UdpSocket) {
 }
 
 #[test]
-fn ephemeral_pair_releases_tcp_and_reselects_on_udp_conflict() {
-    let (reserved, conflict, _busy) = loopback_pair();
-    let mut first = Some(reserved);
-    let (tcp, addr, udp) = bind_pair(0, || {
-        if let Some(socket) = first.take() {
-            return Ok((socket, conflict));
-        }
-        let _released = TcpListener::bind(conflict)?;
-        bind_tcp_listener("127.0.0.1", 0, "test")
-    })
+fn ephemeral_pair_releases_udp_and_reselects_on_tcp_conflict() {
+    let (_busy, conflict, first_udp) = loopback_pair();
+    let (tcp_reservation, available, next_udp) = loopback_pair();
+    drop(tcp_reservation);
+    let mut first_udp = Some(first_udp);
+    let mut next_udp = Some(next_udp);
+    let (tcp, addr, udp) = bind_ephemeral_pair(
+        || {
+            if let Some(socket) = first_udp.take() {
+                return Ok(socket);
+            }
+            let _released = UdpSocket::bind(conflict)?;
+            Ok(next_udp.take().expect("expected one retry"))
+        },
+        |port| bind_tcp_listener("127.0.0.1", port, "test"),
+    )
     .unwrap();
-    assert_ne!(addr, conflict);
+    assert_eq!(addr, available);
     assert_eq!(tcp.local_addr().unwrap(), addr);
     assert_eq!(udp.local_addr().unwrap(), addr);
 }
 
 #[cfg(windows)]
 #[test]
-fn exclusive_udp_wildcard_only_retries_ephemeral_pairs() {
+fn windows_port_conflicts_preserve_fixed_ports_and_bound_ephemeral_retries() {
     use socket2::{Domain, Socket, Type};
     let (conflict, _busy) = reserve_test_port(|port| {
         let wildcard = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
@@ -279,29 +285,24 @@ fn exclusive_udp_wildcard_only_retries_ephemeral_pairs() {
         let _tcp = TcpListener::bind(("127.0.0.1", port))?;
         Ok((port, wildcard))
     });
-    // Windows reports WSAEACCES when an exclusive wildcard owns the UDP port.
-    for (port, expected) in [(conflict, 1), (0, 16)] {
-        let mut attempts = 0;
-        let error = bind_pair(port, || {
+    let error = bind_pair("127.0.0.1", conflict, "test").unwrap_err();
+    assert!(matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    let _released = TcpListener::bind(("127.0.0.1", conflict)).unwrap();
+
+    let mut attempts = 0;
+    let error = bind_ephemeral_pair(
+        || UdpSocket::bind("127.0.0.1:0"),
+        |_| {
             attempts += 1;
-            bind_tcp_listener("127.0.0.1", conflict, "test")
-        })
-        .unwrap_err();
-        assert!(matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
-        assert_eq!(attempts, expected);
-    }
-    let mut first = true;
-    let (_, addr, udp) = bind_pair(0, || {
-        let port = if std::mem::take(&mut first) {
-            conflict
-        } else {
-            0
-        };
-        bind_tcp_listener("127.0.0.1", port, "test")
-    })
-    .unwrap();
-    assert_ne!(addr.port(), conflict);
-    assert_eq!(udp.local_addr().unwrap(), addr);
+            Err(Error::network_io(
+                "test TCP bind",
+                io::Error::from_raw_os_error(10013),
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.io_cause().unwrap().raw_os_error(), Some(10013));
+    assert_eq!(attempts, 16);
 }
 
 struct Fixture {

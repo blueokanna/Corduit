@@ -1542,12 +1542,13 @@ mod tests {
         use crate::engine::routing::{proxy_mode, tests::ModeGuard};
         let _mode = ModeGuard::pin(proxy_mode::RULE);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dst = listener.local_addr().unwrap();
-        let origin = TcpStream::connect(dst).unwrap();
+        let tcp_dst = listener.local_addr().unwrap();
+        let origin = TcpStream::connect(tcp_dst).unwrap();
         let (_accepted, src) = listener.accept().unwrap();
         assert_eq!(src, origin.local_addr().unwrap());
         let udp_origin = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let udp_dst = UdpSocket::bind(dst).unwrap();
+        let udp_dst = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_addr = udp_dst.local_addr().unwrap();
         let udp_src = udp_origin.local_addr().unwrap();
         let exe = std::env::current_exe().unwrap();
         let name = exe.file_name().unwrap().to_str().unwrap();
@@ -1576,6 +1577,7 @@ rules:
         for udp in [false, true] {
             let (server, mut client) = socket_pair();
             let data = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let dst = if udp { udp_addr } else { tcp_dst };
             let flow = Flow {
                 src: if udp { udp_src } else { src },
                 dst,

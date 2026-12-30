@@ -9,7 +9,7 @@ mod udp;
 pub(super) use wire::UotHeader;
 mod wire;
 
-use super::{InboundListener, bind_tcp_listener, session::Session};
+use super::{InboundListener, bind_tcp_listener, parse_listen_addr, session::Session};
 use crate::common::CancellationToken;
 use crate::common::listener::{Accepted, ConnectionListener};
 use crate::engine::config::InboundConfig;
@@ -99,27 +99,38 @@ fn pem(path: &str) -> Result<String> {
     Ok(text)
 }
 
-fn bind_pair(
-    port: u16,
-    mut bind_tcp: impl FnMut() -> Result<(TcpListener, SocketAddr)>,
+fn bind_pair(listen: &str, port: u16, name: &str) -> Result<(TcpListener, SocketAddr, UdpSocket)> {
+    if port != 0 {
+        let (tcp, addr) = bind_tcp_listener(listen, port, name)?;
+        return Ok((tcp, addr, UdpSocket::bind(addr)?));
+    }
+    let addr = parse_listen_addr(listen, 0)?;
+    bind_ephemeral_pair(
+        || UdpSocket::bind(addr),
+        |port| bind_tcp_listener(listen, port, name),
+    )
+}
+
+fn bind_ephemeral_pair(
+    mut bind_udp: impl FnMut() -> std::io::Result<UdpSocket>,
+    mut bind_tcp: impl FnMut(u16) -> Result<(TcpListener, SocketAddr)>,
 ) -> Result<(TcpListener, SocketAddr, UdpSocket)> {
     use std::io::ErrorKind;
-    // TCP and UDP have separate port spaces. Only an ephemeral request may move.
-    // On Windows an exclusive wildcard UDP bind can reject a specific address
-    // with WSAEACCES even though the TCP bind succeeded.
-    let mut retries = if port == 0 { 15 } else { 0 };
+    let mut attempts_left = 16;
     loop {
-        let (tcp, addr) = bind_tcp()?;
-        match UdpSocket::bind(addr) {
-            Ok(udp) => return Ok((tcp, addr, udp)),
+        let udp = bind_udp()?;
+        match bind_tcp(udp.local_addr()?.port()) {
+            Ok((tcp, addr)) => return Ok((tcp, addr, udp)),
             Err(e)
-                if retries > 0
-                    && (e.kind() == ErrorKind::AddrInUse
-                        || cfg!(windows) && e.kind() == ErrorKind::PermissionDenied) =>
+                if attempts_left > 1
+                    && e.io_cause().is_some_and(|cause| {
+                        cause.kind() == ErrorKind::AddrInUse
+                            || cfg!(windows) && cause.kind() == ErrorKind::PermissionDenied
+                    }) =>
             {
-                retries -= 1;
+                attempts_left -= 1;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -161,14 +172,13 @@ impl InboundListener for ProtocolInbound {
             _ => return Err(Error::config("Unexpected replay state for listener")),
         };
         let label = access.label();
-        let bind_tcp = || bind_tcp_listener(&self.config.listen, self.config.port, label);
         let (socket, addr, udp) = match &access {
             Access::Shadowsocks(service) if service.udp => {
-                let (tcp, addr, udp) = bind_pair(self.config.port, bind_tcp)?;
+                let (tcp, addr, udp) = bind_pair(&self.config.listen, self.config.port, label)?;
                 (tcp, addr, Some(service.listen(udp, self)?))
             }
             _ => {
-                let (tcp, addr) = bind_tcp()?;
+                let (tcp, addr) = bind_tcp_listener(&self.config.listen, self.config.port, label)?;
                 (tcp, addr, None)
             }
         };

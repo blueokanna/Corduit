@@ -155,7 +155,6 @@ fn snell_fallback_uses_the_remote_udp_source_across_xudp_trojan_and_uot() {
     health.set_nonblocking(true).unwrap();
     let health_addr = health.local_addr().unwrap();
     for mode in ["xudp", "trojan", "1", "2"] {
-        let upstream = local();
         let (inbound, outbound) = if mode == "trojan" {
             let auth = format!(r#""type":"trojan","password":"{PASSWORD}""#);
             (
@@ -176,6 +175,7 @@ fn snell_fallback_uses_the_remote_udp_source_across_xudp_trojan_and_uot() {
                 format!(r#"{ss},"udp-over-tcp":true,"udp-over-tcp-version":{mode}"#),
             )
         };
+        let (tcp_reservation, upstream, udp_reservation) = super::loopback_pair();
         let remote = Corduit::from_profile(
             Config::import_json(&format!(
                 r#"{{
@@ -190,6 +190,7 @@ fn snell_fallback_uses_the_remote_udp_source_across_xudp_trojan_and_uot() {
             .unwrap(),
         )
         .unwrap();
+        drop((tcp_reservation, udp_reservation));
         remote.start().unwrap();
         let addr = local();
         let node = format!(
