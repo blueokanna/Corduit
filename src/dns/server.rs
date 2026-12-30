@@ -46,33 +46,39 @@ pub(crate) use managed::ManagedServer;
 const MAX_TCP_CONNECTIONS: usize = 64;
 
 /// How many ephemeral ports the listener tries before giving up.
-///
-/// A `:0` bind picks the two transports independently, and Windows can hand out
-/// a UDP port whose TCP twin sits inside a reserved range; that second bind then
-/// fails with `WSAEACCES`. The caller asked for "a port", not for that one, so a
-/// bounded retry is the answer — otherwise a listener that should have been
-/// ephemeral fails for a reason only a Windows user ever sees.
 const EPHEMERAL_BIND_ATTEMPTS: usize = 8;
 
-/// An ephemeral port chosen for UDP may already be occupied for TCP. Drop
-/// both sockets before retrying. Never change a port chosen by the operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindFirst {
+    Udp,
+    Tcp,
+}
+
+/// Windows can allocate consecutive UDP ports inside a busy or reserved TCP
+/// range. On conflict, let the other transport pick the next ephemeral port.
+/// Each attempt releases both sockets on error. Fixed ports never move.
 fn bind_pair<T>(
     listen: SocketAddr,
-    mut bind: impl FnMut(SocketAddr) -> std::io::Result<T>,
+    mut bind: impl FnMut(SocketAddr, BindFirst) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     use std::io::ErrorKind;
+    let mut first = BindFirst::Udp;
     let mut remaining = if listen.port() == 0 {
         EPHEMERAL_BIND_ATTEMPTS
     } else {
         1
     };
     loop {
-        match bind(listen) {
+        match bind(listen, first) {
             Err(e)
                 if remaining > 1
                     && matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) =>
             {
                 remaining -= 1;
+                first = match first {
+                    BindFirst::Udp => BindFirst::Tcp,
+                    BindFirst::Tcp => BindFirst::Udp,
+                };
             }
             result => return result,
         }
@@ -97,7 +103,7 @@ struct Listener {
 /// A running client-facing DNS listener.
 pub struct DnsServer {
     listener: parking_lot::Mutex<Listener>,
-    /// The addresses it actually bound, in the order it bound them.
+    /// Actual addresses in UDP, TCP order, whichever picked the port.
     ///
     /// Recorded rather than assumed: a configured port of `0` is resolved by the
     /// binder, and keeping what it chose is what makes the listener testable
@@ -134,12 +140,17 @@ impl DnsServer {
         listen: SocketAddr,
         allow_lan: bool,
     ) -> std::io::Result<Self> {
-        bind_pair(listen, |listen| {
+        bind_pair(listen, |listen, first| {
             let server = Server::with_config((*resolver).clone(), server_config(allow_lan));
-            match server
-                .bind_udp(listen)
-                .and_then(|udp| server.bind_tcp(udp).map(|tcp| (udp, tcp)))
-            {
+            let pair = match first {
+                BindFirst::Udp => server
+                    .bind_udp(listen)
+                    .and_then(|udp| server.bind_tcp(udp).map(|tcp| (udp, tcp))),
+                BindFirst::Tcp => server
+                    .bind_tcp(listen)
+                    .and_then(|tcp| server.bind_udp(tcp).map(|udp| (udp, tcp))),
+            };
+            match pair {
                 Ok((udp, tcp)) => {
                     let bound = vec![udp, tcp];
                     info!(
@@ -168,7 +179,7 @@ impl DnsServer {
         })
     }
 
-    /// The addresses the listener is bound to.
+    /// The UDP and TCP addresses the listener is bound to, in that order.
     pub fn bound(&self) -> &[SocketAddr] {
         &self.bound
     }
@@ -248,11 +259,13 @@ mod tests {
             (0, PermissionDenied, EPHEMERAL_BIND_ATTEMPTS),
             (0, InvalidInput, 1),
             (5353, AddrInUse, 1),
+            (5353, PermissionDenied, 1),
         ] {
             let mut calls = 0;
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
-            let err = bind_pair::<()>(addr, |target| {
+            let err = bind_pair::<()>(addr, |target, first| {
                 assert_eq!(target, addr);
+                assert_eq!(first, [BindFirst::Udp, BindFirst::Tcp][calls % 2]);
                 calls += 1;
                 Err(error.into())
             })

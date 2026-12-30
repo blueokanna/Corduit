@@ -1,6 +1,6 @@
 //! Select the current network's resolver for each UDP datagram or TCP frame,
 //! including queries on TCP connections established before a handover.
-use super::{MAX_TCP_CONNECTIONS, allowed_client_networks, bind_pair};
+use super::{BindFirst, MAX_TCP_CONNECTIONS, allowed_client_networks, bind_pair};
 use crate::common::listener::ConnectionListener;
 use crate::dns::engine_resolver::{ClientPolicy, EngineResolver};
 use recurse_x::{Message, Rcode};
@@ -150,13 +150,25 @@ pub(crate) struct ManagedServer {
     workers: Vec<JoinHandle<()>>,
 }
 
-impl ManagedServer {
-    fn bind(policy: ClientPolicy, listen: SocketAddr, lan: bool) -> io::Result<Self> {
-        let (udp, tcp) = bind_pair(listen, |listen| {
+fn bind_sockets(listen: SocketAddr, first: BindFirst) -> io::Result<(UdpSocket, TcpListener)> {
+    match first {
+        BindFirst::Udp => {
             let udp = UdpSocket::bind(listen)?;
             let tcp = TcpListener::bind(udp.local_addr()?)?;
-            Ok((Arc::new(udp), tcp))
-        })?;
+            Ok((udp, tcp))
+        }
+        BindFirst::Tcp => {
+            let tcp = TcpListener::bind(listen)?;
+            let udp = UdpSocket::bind(tcp.local_addr()?)?;
+            Ok((udp, tcp))
+        }
+    }
+}
+
+impl ManagedServer {
+    fn bind(policy: ClientPolicy, listen: SocketAddr, lan: bool) -> io::Result<Self> {
+        let (udp, tcp) = bind_pair(listen, bind_sockets)?;
+        let udp = Arc::new(udp);
         udp.set_read_timeout(Some(POLL))?;
         udp.set_write_timeout(Some(POLL))?;
         let handler = Arc::new(Handler {
@@ -194,6 +206,19 @@ impl Drop for ManagedServer {
             let _ = worker.join();
         }
     }
+}
+
+#[test]
+fn tcp_can_choose_the_shared_port_when_udp_picks_a_reserved_tcp_range() {
+    let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+    let (udp, tcp) = bind_pair(listen, |addr, first| match first {
+        BindFirst::Udp => Err(io::ErrorKind::PermissionDenied.into()),
+        BindFirst::Tcp => bind_sockets(addr, first),
+    })
+    .unwrap();
+    let addr = tcp.local_addr().unwrap();
+    assert_ne!(addr.port(), 0);
+    assert_eq!(addr, udp.local_addr().unwrap());
 }
 
 #[test]
