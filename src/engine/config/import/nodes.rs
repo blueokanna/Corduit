@@ -391,7 +391,9 @@ pub(super) fn check_portable(node: &OutboundConfig) -> std::result::Result<(), &
     for key in ["skip-cert-verify", "tls-insecure", "insecure"] {
         for flag in [
             node.options.get(key),
-            node.options.get("plugin-opts").and_then(|opts| opts.get(key)),
+            node.options
+                .get("plugin-opts")
+                .and_then(|opts| opts.get(key)),
         ]
         .into_iter()
         .flatten()

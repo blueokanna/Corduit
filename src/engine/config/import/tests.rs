@@ -271,7 +271,11 @@ fn material_symbol_axes_round_trip_on_nodes_and_groups() {
 #[test]
 fn portable_providers_cannot_select_local_sources_or_cache_destinations() {
     for section in ["proxy-providers", "rule-providers"] {
-        let behavior = if section == "rule-providers" { ", behavior: domain" } else { "" };
+        let behavior = if section == "rule-providers" {
+            ", behavior: domain"
+        } else {
+            ""
+        };
         let file = format!(
             "{section}: {{feed: {{type: file{behavior}, path: private.list}}}}\nrules: ['MATCH,REJECT']"
         );
