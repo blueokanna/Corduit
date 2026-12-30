@@ -19,7 +19,12 @@ RECOVERY_PATH = 'benches/records/2026-12-30-recovery'
 RECENT_RECORDS = ROOT / 'benches' / 'records' / '2026-12-30.zip'
 HISTORY_DIRECTORY = 'CORDUIT_BENCHMARK_HISTORY'
 SPEED_SCRIPT = 'scripts/check_speed.py'
-ARCHIVES = {HISTORY: ('benches/relay', SPEED_SCRIPT), RECOVERY_REVISION: (RECOVERY_PATH,)}
+MESH_GUIDE_SCRIPT = 'scripts/check_mesh_guide.py'
+MESH_GUIDES = ('wiki/Paths-and-Mesh.md', 'wiki/Paths-and-Mesh.zh-CN.md')
+ARCHIVES = {
+    HISTORY: ('benches/relay', SPEED_SCRIPT, MESH_GUIDE_SCRIPT, *MESH_GUIDES),
+    RECOVERY_REVISION: (RECOVERY_PATH,),
+}
 
 
 @cache

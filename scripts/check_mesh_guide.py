@@ -58,11 +58,15 @@ def publisher(pipe, library, template, client, origin):
     with pipe:
         call = corduit_api(library)
         keys = call('generate_mesh_key')
-        udp = port(socket.SOCK_DGRAM)
         source = profile(template, keys['node_key'], client, port())
         require(source.count('127.0.0.1:443') == source.count('listen-port: 42000') == 1,
                 'unexpected published service or listen port')
-        source = source.replace('127.0.0.1:443', f'{HOST}:{origin}').replace('listen-port: 42000', f'listen-port: {udp}')
+        source = source.replace('127.0.0.1:443', f'{HOST}:{origin}')
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as reservation:
+            reservation.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            reservation.bind(('::', 0))
+            udp = reservation.getsockname()[1]
+            source = source.replace('listen-port: 42000', f'listen-port: {udp}')
         with running(call, source):
             state = status(call)
             require(state['listen_v4'] == state['listen_v6'] == udp, 'expected two UDP listeners')

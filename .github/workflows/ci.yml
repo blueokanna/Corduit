@@ -88,7 +88,11 @@ jobs:
       - name: Exercise the documented private Mesh profiles over IPv4 and IPv6
         if: runner.os == 'Linux'
         timeout-minutes: 2
-        run: python3 scripts/check_mesh_guide.py --library target/debug/libcorduit.so
+        run: |
+          sudo -n unshare --net -- sh -ec '
+            ip link set lo up
+            exec setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups --no-new-privs --reset-env "$@"
+          ' sh python3 -B scripts/check_mesh_guide.py --library target/debug/libcorduit.so
 
       - name: Check private Mesh with two independent Tailscale DERP servers
         if: runner.os == 'Linux'

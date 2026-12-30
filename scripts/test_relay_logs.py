@@ -16,7 +16,8 @@ import compare_quic_datagrams
 import compare_quic_receive
 import compare_solidtcp
 import check_sing_box
-from benchmark_records import RECOVERY_PATH, SPEED_SCRIPT, historical_relay, historical_root
+from benchmark_records import (MESH_GUIDE_SCRIPT, MESH_GUIDES, RECOVERY_PATH, SPEED_SCRIPT,
+                               historical_relay, historical_root)
 from summarize_relay import (BUILD_PROCESSES, RECOVERY_TIMES, TCP_MIB, TRIAL_PROCESSES, check_process_samples,
                              check_recovery, check_samples, check_shutdown_samples, parse, parse_five_tcp,
                              parse_four_tcp, parse_parallel_trace, parse_shadowsocks_idle, parse_tcp_pair,
@@ -38,6 +39,7 @@ def driver(name):
 DIRECT = log_path('').parent / '2026-12-29-direct'
 RECOVERY = historical_root() / RECOVERY_PATH
 SPEED_DIGEST = sha256((historical_root() / SPEED_SCRIPT).read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+MESH_GUIDE_DIGEST = sha256((historical_root() / MESH_GUIDE_SCRIPT).read_bytes().replace(b'\r\n', b'\n')).hexdigest()
 ROUTING_DLL = '0b26808feece1b59e8cbf5bc79091117c9f8c81bc196ec197b73c836b9f0f869 corduit-052-routing.dll'
 IPV6_DLL = '69bb232366556ea0a27ecc55eb9197f76657b38317df05a62ea0146e7ec903a7 corduit-052-v6.dll'
 CANCEL_DLL = '852d184539c851a056e02cfb0737e58736a6bb2046e6268bcacc4467af314ff6 corduit-052-cancel.dll'
@@ -68,10 +70,10 @@ LOAD_BUILDS = {
 
 
 def previous_relay_script(name):
-    # The non-redundant outage trials used the scripts at f08fd6d. Keep the
-    # recorded inputs immutable when the live test acquires stricter assertions.
+    # The outage and Mesh guide records preserve their inputs from f08fd6d.
     archived = {
         'check_derper.py': 'b9295882ebf5ea0f30650746b2e23fb6c995be0ff7a2d0e94d4cc88e1993c7ea',
+        'check_mesh_guide.py': MESH_GUIDE_DIGEST,
         'check_tunnel_peers.py': '6ab79935fa0da6e08a9880d1466ebde60c410386d30f216231dcd97755b51222',
     }
     if name in archived:
@@ -453,20 +455,19 @@ class RelayLogs(unittest.TestCase):
     def test_documented_publisher_and_client_exchange_data_with_one_fixed_endpoint(self):
         text = (DIRECT / 'windows-052-mesh-guide.txt').read_text(encoding='ascii')
         prefix, records = text.split(NATIVE_DLL + '\n')
-        script = Path(__file__).with_name('check_mesh_guide.py')
-        self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest(), prefix)
-        guides = ['Paths-and-Mesh.md', 'Paths-and-Mesh.zh-CN.md']
-        for name in guides:
-            doc = (script.parents[1] / 'wiki' / name).read_text(encoding='utf-8')
+        self.assertIn(f'{MESH_GUIDE_DIGEST}  {MESH_GUIDE_SCRIPT}', prefix)
+        guides = [historical_root() / path for path in MESH_GUIDES]
+        for guide in guides:
+            doc = guide.read_text(encoding='utf-8')
             templates = re.findall(r'^```yaml\n(socks-port: .*?)^```$', doc, re.M | re.S)
             self.assertEqual(len(templates), 2)
-            self.assertIn(sha256(''.join(templates).encode()).hexdigest() + '  ' + name, prefix)
+            self.assertIn(sha256(''.join(templates).encode()).hexdigest() + '  ' + guide.name, prefix)
         raw = (NATIVE_DLL + '\n' + records).replace('\n', '\r\n').encode()
         for n in range(1, 4):
             self.assertIn(f'{sha256(raw).hexdigest()}  native-guide-{n}.log', prefix)
         self.assertEqual(list(map(json.loads, records.splitlines())), [
-            dict(guide=name, udp_family=family, tcp_targets=['office.mesh', '100.64.7.1', 'fd01:7::1'],
-                 bytes_each_way=32771, server_fin=True) for name in guides for family in (4, 6)])
+            dict(guide=guide.name, udp_family=family, tcp_targets=['office.mesh', '100.64.7.1', 'fd01:7::1'],
+                 bytes_each_way=32771, server_fin=True) for guide in guides for family in (4, 6)])
 
     def test_standalone_slow_doh_records_every_reply_and_process_boundary(self):
         text = (DIRECT / 'windows-052-dns-standalone.txt').read_text(encoding='ascii')
