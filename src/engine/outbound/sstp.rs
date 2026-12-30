@@ -844,9 +844,9 @@ mod tests {
         ip
     }
 
-    type ParsedUdp = ([u8; 4], [u8; 4], u16, u16, Vec<u8>);
+    type ParsedUdp<'a> = ([u8; 4], [u8; 4], u16, u16, &'a [u8]);
 
-    fn parse_udp(packet: &[u8]) -> Option<ParsedUdp> {
+    fn parse_udp(packet: &[u8]) -> Option<ParsedUdp<'_>> {
         if packet.len() < 28 || packet[0] >> 4 != 4 || packet[9] != 17 {
             return None;
         }
@@ -864,13 +864,7 @@ mod tests {
         if len < 8 || ihl + len > packet.len() {
             return None;
         }
-        Some((
-            src,
-            dst,
-            src_port,
-            dst_port,
-            packet[ihl + 8..ihl + len].to_vec(),
-        ))
+        Some((src, dst, src_port, dst_port, &packet[ihl + 8..ihl + len]))
     }
 
     fn ctrl(code: u8, id: u8, data: &[u8]) -> Vec<u8> {
@@ -975,6 +969,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let (echo, echo_received) = std::sync::mpsc::sync_channel(1);
         let server = std::thread::spawn(move || {
             while !stop_thread.load(Ordering::Acquire) {
                 let Ok((tcp, _)) = listener.accept() else {
@@ -1031,8 +1026,6 @@ mod tests {
                     let handle = stack.test_sockets().add(socket);
                     (stack, handle)
                 });
-                let mut echo_received = false;
-                let mut sample_message: Vec<u8> = Vec::new();
                 loop {
                     if stop_thread.load(Ordering::Acquire) {
                         break;
@@ -1047,7 +1040,9 @@ mod tests {
                             break;
                         };
                         match message.msg_type {
-                            smsg::ECHO_RESPONSE => echo_received = true,
+                            smsg::ECHO_RESPONSE => {
+                                let _ = echo.try_send(());
+                            }
                             smsg::CALL_CONNECT_REQUEST => {
                                 let mut value = vec![0, 0, 0, 0x03];
                                 value.extend_from_slice(&nonce);
@@ -1262,28 +1257,19 @@ mod tests {
                                 .unwrap();
                         }
                         ppp_proto::IPV4 => {
-                            let payload = ppp.payload.clone();
                             if let Some((src_ip, dst_ip, src_port, dst_port, data)) =
-                                parse_udp(&payload)
+                                parse_udp(&ppp.payload)
                             {
-                                sample_message = data.clone();
-                                let reply =
-                                    udp_reply([10, 0, 0, 9], src_ip, dst_port, src_port, b"pong");
-                                let _ = (src_ip, dst_ip);
+                                assert_eq!(
+                                    (dst_ip, dst_port, data),
+                                    ([10, 0, 0, 9], 9999, &b"ping"[..])
+                                );
+                                let reply = udp_reply(dst_ip, src_ip, dst_port, src_port, b"pong");
                                 sstp.write_data(&PppFrame::new(ppp_proto::IPV4, reply).encode())
                                     .unwrap();
                             }
                         }
                         _ => {}
-                    }
-                }
-                if sample_message == b"ping" {
-                    assert!(
-                        echo_received,
-                        "lost the frame coalesced with the last IPCP ACK"
-                    );
-                    if !ipv6 {
-                        break;
                     }
                 }
             }
@@ -1312,6 +1298,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reply, b"pong");
+        // The worker can send queued IP data before reading the buffered Echo Request.
+        echo_received
+            .recv_timeout(Duration::from_secs(3))
+            .expect("missing response to the Echo Request coalesced with the last IPCP ACK");
         if ipv6 {
             for address in [remote_global, remote_link_local] {
                 let target = TargetAddr::Ip((address, 9999).into());
