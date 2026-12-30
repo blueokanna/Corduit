@@ -13,6 +13,7 @@ FEATURES = ('sstp-core', 'ip-tunnel', 'sstp', 'quic', 'tuic', 'hysteria', 'hyste
 
 
 def commands(windows):
+    yield 'stable', 'tree --locked --manifest-path fuzz/Cargo.toml --depth 1'
     yield 'stable', 'clippy --locked --workspace --all-targets --all-features -- -D warnings'
     yield 'stable', 'fmt --all -- --check'
     yield 'stable', 'test --locked --no-default-features --test module_layers'
