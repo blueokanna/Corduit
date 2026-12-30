@@ -16,10 +16,12 @@
 //! "system"` boundary aborts the process, and a panic in the bridge must not
 //! take the Android app down.
 
-use jni::objects::{Global, JObject, JValue};
-use jni::sys::jint;
-use jni::{Env, EnvUnowned, JavaVM, Outcome, jni_sig, jni_str};
+mod service;
+
+use jni::objects::JObject;
+use jni::{Env, EnvUnowned, JavaVM, Outcome};
 use parking_lot::RwLock;
+use service::VpnService;
 use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +38,7 @@ unsafe extern "C" {
 /// `JavaVM` and the `VpnService` reference are process-wide and swapped on
 /// restart, so they live behind `RwLock` rather than `OnceLock`.
 static JAVA_VM: RwLock<Option<JavaVM>> = RwLock::new(None);
-static VPN_SERVICE: RwLock<Option<Global<JObject<'static>>>> = RwLock::new(None);
+static VPN_SERVICE: RwLock<Option<VpnService>> = RwLock::new(None);
 static JNI_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Store the VM and the service, replacing whatever a previous VPN session
@@ -103,12 +105,12 @@ pub extern "system" fn Java_com_blueokanna_corduit_CorduitVpnService_nativeClear
 }
 
 /// Perform the store half of initialization.
-fn init_bridge(env: &Env, vpn_service: JObject) -> jni::errors::Result<()> {
+fn init_bridge(env: &mut Env, vpn_service: JObject) -> jni::errors::Result<()> {
     // Clear first: a restarted VPN service must not keep the old instance.
     clear_state();
 
     let vm = env.get_java_vm()?;
-    let service = env.new_global_ref(vpn_service)?;
+    let service = VpnService::new(env, vpn_service)?;
 
     {
         let mut vm_slot = JAVA_VM.write();
@@ -156,15 +158,7 @@ pub fn protect_socket_via_jni(fd: i32) -> bool {
         return false;
     };
 
-    let result: jni::errors::Result<bool> = vm.attach_current_thread(|env| {
-        env.call_method(
-            service.as_obj(),
-            jni_str!("protect"),
-            jni_sig!("(I)Z"),
-            &[JValue::Int(fd as jint)],
-        )?
-        .z()
-    });
+    let result = vm.attach_current_thread(|env| service.protect(env, fd));
     match result {
         Ok(true) => {
             debug!("Socket fd={fd} protected");
@@ -187,7 +181,7 @@ pub fn protect_socket_via_jni(fd: i32) -> bool {
 
 /// Describe and clear a pending Java exception, then log the failure.
 fn report_java_exception(env: &mut Env, context: &str) {
-    if env.exception_check() {
+    if env.exception_occurred().is_some() {
         env.exception_describe();
         env.exception_clear();
     }
