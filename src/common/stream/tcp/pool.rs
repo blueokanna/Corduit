@@ -436,6 +436,36 @@ fn handoff(mut tunnel: Tunnel) -> io::Result<()> {
     Ok(())
 }
 
+fn watch_active(
+    active: &mut Vec<Tunnel>,
+    poll: &mut PollSet,
+    mut deadline: Instant,
+) -> (Instant, bool) {
+    let mut buffered = false;
+    #[cfg(windows)]
+    let now = Instant::now();
+    active.retain_mut(|tunnel| {
+        // A cancellation wake may have been drained while this tunnel was still queued.
+        if tunnel.token.is_cancelled() {
+            return false;
+        }
+        #[cfg(windows)]
+        tunnel.reclaim(now);
+        deadline = deadline.min(tunnel.poll_deadline());
+        match tunnel.watch(poll) {
+            Ok(ready) => {
+                buffered |= ready;
+                true
+            }
+            Err(error) => {
+                tracing::debug!(%error, "TCP relay lost its readiness source");
+                false
+            }
+        }
+    });
+    (deadline, buffered)
+}
+
 struct Worker(Arc<UdpSocket>);
 
 impl Worker {
@@ -488,24 +518,8 @@ impl Worker {
                     write: false,
                 },
             );
-            let mut deadline = next_check;
-            let mut buffered = false;
-            #[cfg(windows)]
-            let now = Instant::now();
             let before = active.len();
-            active.retain_mut(|tunnel| {
-                #[cfg(windows)]
-                tunnel.reclaim(now);
-                deadline = deadline.min(tunnel.poll_deadline());
-                match tunnel.watch(&mut poll) {
-                    Ok(ready) => buffered |= ready,
-                    Err(error) => {
-                        tracing::debug!(%error, "TCP relay lost its readiness source");
-                        return false;
-                    }
-                }
-                true
-            });
+            let (deadline, buffered) = watch_active(&mut active, &mut poll, next_check);
             if active.len() != before {
                 collect = true;
                 continue;
@@ -708,7 +722,7 @@ mod tests {
             let (good, mut client, mut server) = connection(Fault::Buffered, 1);
             let mut active = vec![bad, good];
             let mut poll = PollSet::default();
-            active.retain_mut(|tunnel| tunnel.watch(&mut poll).is_ok());
+            watch_active(&mut active, &mut poll, Instant::now() + TIMEOUT);
             assert_eq!(active.len(), 1);
             assert_eq!(active[0].indices, [Some(0), Some(1)]);
             client.write_all(b"a").unwrap();
@@ -720,6 +734,26 @@ mod tests {
             server.read_exact(&mut data).unwrap();
             assert_eq!(data, [b'a']);
         }
+    }
+
+    #[test]
+    fn cancelled_handoff_drops_lifetime_before_polling() {
+        let (mut cancelled, _cancelled_client, _cancelled_server) = connection(Fault::Missing, 1);
+        let (live, _live_client, _live_server) = connection(Fault::Missing, 1);
+        let (permit, released) = std::sync::mpsc::channel::<()>();
+        cancelled._lifetime = Box::new(permit);
+        // Model a cancellation whose wake was already drained before collection.
+        cancelled.token.cancel();
+        let mut active = vec![cancelled, live];
+        let mut poll = PollSet::default();
+        watch_active(&mut active, &mut poll, Instant::now() + TIMEOUT);
+
+        assert_eq!(
+            released.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].indices, [Some(0), Some(1)]);
     }
 
     #[cfg(windows)]

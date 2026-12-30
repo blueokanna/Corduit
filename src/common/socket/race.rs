@@ -66,6 +66,17 @@ pub(super) fn connect(
     timeout: Duration,
     cancel: Option<&CancellationToken>,
 ) -> io::Result<ConnectedTcp> {
+    connect_with(addresses, timeout, cancel, |address, start, expires| {
+        Attempt::start(address, start, expires, cancel)
+    })
+}
+
+fn connect_with(
+    addresses: &[SocketAddr],
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+    mut start_attempt: impl FnMut(SocketAddr, Instant, Duration) -> io::Result<Attempt>,
+) -> io::Result<ConnectedTcp> {
     if timeout.is_zero() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -85,7 +96,7 @@ pub(super) fn connect(
                 // Reserve a share of the remaining time for each later wave.
                 let waves = 1 + candidates.len() / MAX_CONCURRENT_DIALS;
                 let expires = elapsed + left / u32::try_from(waves).unwrap_or(u32::MAX);
-                match Attempt::start(addr, start, expires, cancel) {
+                match start_attempt(addr, start, expires) {
                     Ok(attempt) => {
                         *slot = Some(attempt);
                         break;
@@ -133,6 +144,37 @@ pub(super) fn connect(
                 *slot = None;
                 last = io::ErrorKind::TimedOut.into();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn racing_starts_no_more_than_one_wave_when_it_finds_a_winner() {
+        for count in [2, MAX_CONCURRENT_DIALS + 1] {
+            let listeners: Vec<_> = (0..count)
+                .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+                .collect();
+            let addresses: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+            let mut started = Vec::new();
+            // A losing SYN can be cancelled before it reaches the listener's accept queue.
+            let winner = connect_with(
+                &addresses,
+                Duration::from_secs(5),
+                None,
+                |addr, start, end| {
+                    let attempt = Attempt::start(addr, start, end, None)?;
+                    started.push(addr);
+                    Ok(attempt)
+                },
+            )
+            .unwrap();
+            assert_eq!(started, addresses[..count.min(MAX_CONCURRENT_DIALS)]);
+            assert!(started.contains(&winner.address));
         }
     }
 }

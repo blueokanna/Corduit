@@ -440,15 +440,16 @@ pub(crate) mod tests {
     #[test]
     fn sniff_leaves_fragmented_header_and_pipelined_body_for_relay() {
         let (mut server, mut client) = socket_pair();
-        // Let the test control the interval between fragments without Nagle's delay.
         client.set_nodelay(true).unwrap();
         let first = b"POST / HTTP/1.1\r\nHost: app.ex";
         let last = b"ample\r\nContent-Length: 4\r\n\r\nbody";
         client.write_all(first).unwrap();
-        let sender = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
-            client.write_all(last).unwrap();
-        });
+        let mut prefix = [0; 64];
+        let available = server.peek(&mut prefix).unwrap();
+        assert!(available > 0);
+        assert_eq!(probe(&prefix[..available]), Probe::NeedMore);
+
+        client.write_all(last).unwrap();
         let info = peek(&server).unwrap();
         assert_eq!(info.name.as_deref(), Some("app.example"));
         assert_eq!(info.protocol, Some(ObservedProtocol::Http));
@@ -457,7 +458,6 @@ pub(crate) mod tests {
         let mut received = vec![0; expected.len()];
         server.read_exact(&mut received).unwrap();
         assert_eq!(received, expected);
-        sender.join().unwrap();
     }
 
     #[test]
