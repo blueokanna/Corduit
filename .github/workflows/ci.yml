@@ -6,7 +6,7 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    - cron: '39 3 * * 2'
+    - cron: "39 3 * * 2"
 
 permissions:
   contents: read
@@ -19,7 +19,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
   RUSTDOCFLAGS: "-D warnings"
-  CORDUIT_RUST_STABLE: '1.97.0'
+  CORDUIT_RUST_STABLE: "1.97.0"
 
 jobs:
   repository:
@@ -101,7 +101,7 @@ jobs:
         shell: bash
         env:
           GOTOOLCHAIN: go1.27.4
-          CGO_ENABLED: '0'
+          CGO_ENABLED: "0"
           RUST_LOG: warn
         run: |
           work=$(mktemp -d)
@@ -138,7 +138,7 @@ jobs:
       - name: Build and execute the WebAssembly profile policy
         if: runner.os == 'Linux'
         env:
-          RUST_MIN_STACK: '16777216'
+          RUST_MIN_STACK: "16777216"
         run: |
           rustup target add wasm32-unknown-unknown
           cargo test --locked --manifest-path scripts/profile-policy/Cargo.toml
@@ -233,7 +233,7 @@ jobs:
         timeout-minutes: 12
         shell: pwsh
         env:
-          RUST_MIN_STACK: '16777216'
+          RUST_MIN_STACK: "16777216"
         run: |
           $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'clash-peers')
           function Get-PeerAsset($url, $file, $sha256) {
@@ -489,9 +489,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-linux-android, clang: aarch64-linux-android21-clang }
-          - { target: armv7-linux-androideabi, clang: armv7a-linux-androideabi21-clang }
-          - { target: x86_64-linux-android, clang: x86_64-linux-android21-clang }
+          - {
+              target: aarch64-linux-android,
+              clang: aarch64-linux-android21-clang,
+            }
+          - {
+              target: armv7-linux-androideabi,
+              clang: armv7a-linux-androideabi21-clang,
+            }
+          - {
+              target: x86_64-linux-android,
+              clang: x86_64-linux-android21-clang,
+            }
           - { target: i686-linux-android, clang: i686-linux-android21-clang }
     runs-on: ubuntu-24.04
     steps:
@@ -715,7 +724,7 @@ jobs:
           toolchain: ${{ env.CORDUIT_RUST_STABLE }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: '. -> target'
+          workspaces: ". -> target"
           shared-key: fuzz-${{ matrix.target }}
       - name: Verify the compiler-rt fuzzing runtime
         run: |
@@ -753,7 +762,8 @@ jobs:
 
   wiki:
     name: Publish Wiki
-    needs: [repository, native, msrv, android, ios, harmonyos, lint, features, fuzz]
+    needs:
+      [repository, native, msrv, android, ios, harmonyos, lint, features, fuzz]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

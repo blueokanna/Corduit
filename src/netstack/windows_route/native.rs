@@ -13,7 +13,6 @@ use windows::Win32::Networking::WinSock::{
 
 pub(in crate::netstack) fn luid(index: u32) -> Result<u64, String> {
     let mut id = NET_LUID_LH::default();
-    // SAFETY: the API initializes the entire union on success.
     unsafe {
         ip::ConvertInterfaceIndexToLuid(index, &mut id)
             .ok()
@@ -25,7 +24,6 @@ pub(in crate::netstack) fn luid(index: u32) -> Result<u64, String> {
 pub(super) fn index(interface: u64) -> Result<u32, String> {
     let luid = NET_LUID_LH { Value: interface };
     let mut index = 0;
-    // SAFETY: the initialized LUID and writable index live throughout the call.
     unsafe { ip::ConvertInterfaceLuidToIndex(&luid, &mut index) }
         .ok()
         .map_err(|e| format!("Cannot get Windows adapter index: {e}"))?;
@@ -37,7 +35,6 @@ pub(in crate::netstack) fn alias(index: u32) -> Result<String, String> {
         Value: luid(index)?,
     };
     let mut name = [0; 257];
-    // SAFETY: IP Helper receives the buffer length in UTF-16 code units.
     unsafe { ip::ConvertInterfaceLuidToAlias(&id, &mut name) }
         .ok()
         .map_err(|e| e.to_string())?;
@@ -53,13 +50,11 @@ pub(super) fn multicast_uses_adapter(
     interface: u64,
 ) -> Result<bool, String> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|error| error.to_string())?;
-    // UDP connect selects a source using the real multicast path without sending data.
     socket
         .connect((destination, 53317))
         .map_err(|error| error.to_string())?;
     let source = socket.local_addr().map_err(|error| error.to_string())?.ip();
     let mut row = unicast(interface, source);
-    // SAFETY: the row supplies a valid LUID and source address for the synchronous lookup.
     match unsafe { ip::GetUnicastIpAddressEntry(&mut row) } {
         ERROR_SUCCESS => Ok(true),
         ERROR_NOT_FOUND => Ok(false),
@@ -73,7 +68,6 @@ pub(super) fn multicast_uses_adapter(
 pub(super) fn best_ipv4_interface(destination: Ipv4Addr) -> Result<Option<u32>, String> {
     let mut index = 0;
     let address = u32::from_ne_bytes(destination.octets());
-    // SAFETY: GetBestInterface takes an IPv4 address in network byte order and a writable index.
     WIN32_ERROR(unsafe { ip::GetBestInterface(address, &mut index) })
         .ok()
         .map_err(|e| format!("Cannot find Windows route to {destination}: {e}"))?;
@@ -124,7 +118,6 @@ impl Route {
             return Err(format!("Invalid Windows route {self:?}"));
         }
         let mut row = ip::MIB_IPFORWARD_ROW2::default();
-        // SAFETY: the output row is valid and exclusively borrowed.
         unsafe { ip::InitializeIpForwardEntry(&mut row) };
         row.InterfaceLuid.Value = self.interface;
         row.DestinationPrefix.Prefix = address(self.prefix.addr());
@@ -137,22 +130,18 @@ impl Route {
 
     pub fn install(self, allow_existing: bool) -> Result<bool, String> {
         let row = self.row()?;
-        // SAFETY: row contains fully initialized, same-family addresses. This
-        // call fails on duplicates. No existing route is adopted or replaced.
         let status = unsafe { ip::CreateIpForwardEntry2(&row) };
         if allow_existing && matches!(status, ERROR_OBJECT_ALREADY_EXISTS | ERROR_ALREADY_EXISTS) {
             return Ok(false);
         }
         status
             .ok()
-            .map_err(|e| format!("Cannot install {self:?}: {e}"))?;
-        Ok(true)
+            .map(|()| true)
+            .map_err(|e| format!("Cannot install {self:?}: {e}"))
     }
 
     pub fn remove(self) -> Result<(), String> {
         let mut row = self.row()?;
-        // SAFETY: the row contains the original full key. IP Helper fills
-        // current attributes on success and retains no pointer to the row.
         let result = unsafe { ip::GetIpForwardEntry2(&mut row) };
         if result == ERROR_NOT_FOUND {
             return Ok(());
@@ -164,7 +153,6 @@ impl Route {
             tracing::warn!(?self, "Leaving externally modified Windows route intact");
             return Ok(());
         }
-        // SAFETY: row is the initialized result of the matching lookup.
         removed(unsafe { ip::DeleteIpForwardEntry2(&row) }).map_err(|e| format!("{self:?}: {e}"))
     }
 }
@@ -176,7 +164,6 @@ pub(super) fn gateway(interface: u64, gateway: Ipv4Addr) -> Result<Ipv4Addr, Str
         return Ok(gateway);
     }
     let mut row = unicast(interface, gateway.into());
-    // SAFETY: the LUID and address identify a single unicast entry.
     match unsafe { ip::GetUnicastIpAddressEntry(&mut row) } {
         ERROR_SUCCESS => Ok(Ipv4Addr::UNSPECIFIED),
         ERROR_NOT_FOUND => Ok(gateway),
@@ -213,7 +200,7 @@ impl OwnedAddress {
         row.PrefixOrigin = IpPrefixOriginManual;
         row.SuffixOrigin = IpSuffixOriginManual;
         row.DadState = IpDadStatePreferred;
-        // SAFETY: this row names a unicast address on a specific adapter.
+
         let status = unsafe { ip::CreateUnicastIpAddressEntry(&row) };
         match status {
             ERROR_SUCCESS => *owned = Some(Self { row }),
@@ -225,8 +212,7 @@ impl OwnedAddress {
                 ));
             }
         }
-        // SAFETY: the lookup uses the same address and LUID. Record the
-        // creation timestamp so that later recreation is distinguishable.
+
         unsafe { ip::GetUnicastIpAddressEntry(&mut row) }
             .ok()
             .map_err(|e| format!("Cannot inspect TUN address: {e}"))?;
@@ -241,7 +227,6 @@ impl OwnedAddress {
 
     pub fn remove(&self) -> Result<(), String> {
         let mut current = self.row;
-        // SAFETY: the stored row is a copy, with no borrowed storage.
         let status = unsafe { ip::GetUnicastIpAddressEntry(&mut current) };
         if status == ERROR_NOT_FOUND {
             return Ok(());
@@ -253,7 +238,6 @@ impl OwnedAddress {
             tracing::warn!("Leaving externally changed TUN address intact");
             return Ok(());
         }
-        // SAFETY: only the original LUID and address are submitted for deletion.
         removed(unsafe { ip::DeleteUnicastIpAddressEntry(&current) })
     }
 
@@ -301,7 +285,6 @@ mod tests {
         }
         .row()
         .unwrap();
-        // SAFETY: the builder initializes these union variants from typed addresses.
         unsafe {
             assert_eq!(v4.InterfaceLuid.Value, id);
             assert_eq!(v4.InterfaceIndex, 0);

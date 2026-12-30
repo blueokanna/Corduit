@@ -44,8 +44,7 @@ pub(crate) fn capture(servers: Vec<SocketAddr>) {
             }
         }
     }
-    // RecurseX endpoints carry an IP and port. A scoped Windows link-local
-    // endpoint is usable only through its matching IPV6_UNICAST_IF pin.
+
     let build = |include_scoped: bool| {
         let nameservers = unique
             .iter()
@@ -82,7 +81,6 @@ fn physical_servers(text: &str, darwin: bool, available: [bool; 2]) -> Vec<Socke
     let mut servers = Vec::new();
     for line in text.lines().map(str::trim) {
         let address = if darwin {
-            // The scoped section can repeat the same servers on other links.
             if line.starts_with("DNS configuration (for scoped queries)")
                 || (line.starts_with("resolver #") && line != "resolver #1")
             {
@@ -313,7 +311,6 @@ mod tests {
         let found = resolve("example.test", false).expect("the armed server answers");
         assert_eq!(found, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
 
-        // The second call is answered from the cache, which must agree.
         let again = resolve("example.test", false).expect("cached answer");
         assert_eq!(again, found);
     }
