@@ -156,8 +156,6 @@ impl ImportedConfig {
     }
 
     /// Export native YAML with provider declarations. The text contains credentials.
-    /// NextJson 0.1.6 may emit numeric-looking strings as plain scalars. Use
-    /// quoted YAML flow style for any document that would change on import.
     pub fn to_yaml(&self) -> Result<String> {
         self.validate()?;
         let native = nextjson::to_value(self).map_err(|_| invalid("$", "cannot encode profile"))?;
@@ -201,7 +199,7 @@ impl ImportedConfig {
             clash_nodes.is_some(),
         )?;
         settings::validate(config)?;
-        // Several outbound constructors trace protocol details, including credentials.
+
         let tags = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
             nodes::validate(self, clash_nodes)
         })?;
@@ -278,7 +276,6 @@ fn import_value(doc: Value) -> Result<ImportedConfig> {
 }
 
 fn parse_profile(doc: Value) -> Result<(ImportedConfig, Option<usize>)> {
-    // Clash proxy generators also emit the contents of `proxies` directly.
     let mut root = match doc {
         Value::Array(nodes) if !nodes.is_empty() && nodes.len() <= 10_000 => {
             let mut root = Map::new();

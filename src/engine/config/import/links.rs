@@ -148,8 +148,6 @@ pub(super) fn document(input: &str, profile: bool) -> Result<Value> {
             if let Some(Value::String(name)) = proxy.get_mut("name") {
                 if vless_link::matches(link) || standard::matches(link) {
                     select = true;
-                    // A bare list has no external references. Match the app's
-                    // deterministic numbering without renaming YAML targets.
                     while matches!(
                         name.to_ascii_uppercase().as_str(),
                         "DIRECT" | "REJECT" | "GLOBAL"

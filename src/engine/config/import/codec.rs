@@ -120,8 +120,6 @@ fn check_toml(input: &str) -> Result<std::borrow::Cow<'_, str>> {
     let mut value_depth = 0;
     let mut i = 0;
     while i < bytes.len() {
-        // The NextJson document parser only skips one run of separators
-        // between statements. Omit complete blank and comment-only lines.
         if depth == 0 && (i == 0 || bytes[i - 1] == b'\n') {
             let mut first = i;
             while matches!(bytes.get(first), Some(b' ' | b'\t' | b'\r')) {
@@ -229,7 +227,6 @@ fn check_toml(input: &str) -> Result<std::borrow::Cow<'_, str>> {
                     if value_depth > MAX_DEPTH {
                         return Err(invalid("$", "TOML path is too deep"));
                     }
-                    // NextJson clones the active table path on every assignment.
                     path_budget = path_budget
                         .checked_sub(table_bytes)
                         .ok_or_else(|| invalid("$", "TOML table path budget exceeded"))?;

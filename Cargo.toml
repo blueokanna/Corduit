@@ -1,6 +1,6 @@
 [package]
 name = "corduit"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.95"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -24,8 +24,6 @@ default = [
     "tls-mitm",
 ]
 
-# Opt in for Windows relay diagnostics. Normal builds omit the counters and
-# timestamps from the forwarding loop and the per-tunnel queues.
 relay-diagnostics = ["std"]
 
 std = [
@@ -302,7 +300,5 @@ required-features = ["sudoku-core"]
 [package.metadata.docs.rs]
 all-features = true
 
-# Exercise full-size compressed HTTP bodies within the socket deadline on
-# emulated CPUs. Keep debug assertions and overflow checks in the test profile.
 [profile.test.package.zlib-rs]
 opt-level = 2
