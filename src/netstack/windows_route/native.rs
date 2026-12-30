@@ -70,14 +70,14 @@ pub(super) fn multicast_uses_adapter(
     }
 }
 
-pub(super) fn best_ipv4_interface(destination: Ipv4Addr) -> Result<u32, String> {
+pub(super) fn best_ipv4_interface(destination: Ipv4Addr) -> Result<Option<u32>, String> {
     let mut index = 0;
     let address = u32::from_ne_bytes(destination.octets());
     // SAFETY: GetBestInterface takes an IPv4 address in network byte order and a writable index.
     WIN32_ERROR(unsafe { ip::GetBestInterface(address, &mut index) })
         .ok()
         .map_err(|e| format!("Cannot find Windows route to {destination}: {e}"))?;
-    Ok(index)
+    Ok((index != 0).then_some(index))
 }
 
 fn address(ip: IpAddr) -> SOCKADDR_INET {
@@ -135,13 +135,18 @@ impl Route {
         Ok(row)
     }
 
-    pub fn install(self) -> Result<(), String> {
+    pub fn install(self, allow_existing: bool) -> Result<bool, String> {
         let row = self.row()?;
         // SAFETY: row contains fully initialized, same-family addresses. This
         // call fails on duplicates. No existing route is adopted or replaced.
-        unsafe { ip::CreateIpForwardEntry2(&row) }
+        let status = unsafe { ip::CreateIpForwardEntry2(&row) };
+        if allow_existing && matches!(status, ERROR_OBJECT_ALREADY_EXISTS | ERROR_ALREADY_EXISTS) {
+            return Ok(false);
+        }
+        status
             .ok()
-            .map_err(|e| format!("Cannot install {self:?}: {e}"))
+            .map_err(|e| format!("Cannot install {self:?}: {e}"))?;
+        Ok(true)
     }
 
     pub fn remove(self) -> Result<(), String> {

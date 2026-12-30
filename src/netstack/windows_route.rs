@@ -87,6 +87,10 @@ fn restore(
     Ok(())
 }
 
+fn needs_discovery_route(table_interface: Option<u32>, tun: u32, socket_uses_tun: bool) -> bool {
+    table_interface.map_or(socket_uses_tun, |index| index == tun)
+}
+
 impl WindowsRouteManager {
     pub fn new(interface_name: &str, gateway: Ipv4Addr) -> Self {
         Self {
@@ -257,13 +261,16 @@ impl WindowsRouteManager {
         destination: Ipv4Addr,
         route: Route,
     ) -> Result<(), String> {
-        // Winsock can reuse a path whose interface differs from the route table.
-        // Keep Wintun's DNS preference and route only the discovery group to the LAN.
-        if native::best_ipv4_interface(destination)? == index {
-            self.add(IpAddr::V4(destination).into(), route.interface, route.via)?;
+        let table_interface = native::best_ipv4_interface(destination)?;
+        let socket_uses_tun = native::multicast_uses_adapter(destination, tun).unwrap_or(false);
+        if needs_discovery_route(table_interface, index, socket_uses_tun) {
+            let route = Route {
+                prefix: IpAddr::V4(destination).into(),
+                ..route
+            };
+            self.record_route(route, true)?;
         }
-        if native::multicast_uses_adapter(destination, tun).unwrap_or(false) {
-            // IP Helper can flush an entire address family. netsh can drop this single path.
+        if socket_uses_tun {
             let output = system_command("netsh.exe")?
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .args(["interface", "ipv4", "delete", "destinationcache"])
@@ -282,15 +289,22 @@ impl WindowsRouteManager {
     }
 
     fn add(&mut self, prefix: IpNet, interface: u64, via: IpAddr) -> Result<(), String> {
-        let route = Route {
-            prefix,
-            interface,
-            via,
-        };
+        self.record_route(
+            Route {
+                prefix,
+                interface,
+                via,
+            },
+            false,
+        )
+    }
+
+    fn record_route(&mut self, route: Route, allow_existing: bool) -> Result<(), String> {
         let journal = self.added_routes.get_mut();
         journal.try_reserve(1).map_err(|error| error.to_string())?;
-        route.install()?;
-        journal.push(route);
+        if route.install(allow_existing)? {
+            journal.push(route);
+        }
         Ok(())
     }
 
@@ -351,7 +365,6 @@ impl Drop for WindowsRouteManager {
 /// Explicit one-shot configuration. TunDevice keeps its own rollback journal.
 pub fn set_tun_dns(interface_name: &str, dns_servers: &[Ipv4Addr]) -> Result<(), String> {
     let luid = network::interface_luid(sanitize_interface_name(interface_name)?)?;
-    // SAFETY: the successful lookup initializes the entire union.
     let mut settings = AdapterSettings::new(unsafe { luid.Value });
     settings
         .apply(None, dns_servers)
@@ -365,7 +378,6 @@ fn system_command(executable: &str) -> Result<Command, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut dir = [0u16; 512];
-    // SAFETY: the wrapper passes the size of this writable buffer in WCHARs.
     let len = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
     if len == 0 || len >= dir.len() {
         return Err("Cannot locate the Windows system directory".into());

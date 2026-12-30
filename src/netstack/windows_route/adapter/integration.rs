@@ -143,7 +143,9 @@ fn wintun_egress_and_restoration() {
         for group in DISCOVERY {
             assert!(
                 !native::multicast_uses_adapter(group, id).unwrap(),
-                "{group} selected Wintun"
+                "{group} selected Wintun with route interface {:?} and TUN index {}",
+                native::best_ipv4_interface(group).unwrap(),
+                native::index(id).unwrap()
             );
             discovery_exchange(group, route.interface);
             println!("discovery={group} multicast=received unicast=received");

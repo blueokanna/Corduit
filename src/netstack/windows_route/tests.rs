@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn discovery_uses_the_socket_path_when_windows_has_no_route_interface() {
+    let tun = 17;
+    let physical = 9;
+    assert!(needs_discovery_route(None, tun, true));
+    assert!(!needs_discovery_route(None, tun, false));
+    assert!(needs_discovery_route(Some(tun), tun, false));
+    assert!(!needs_discovery_route(Some(physical), tun, true));
+}
+
+#[test]
 fn exclusions_only_suppress_fully_covered_capture_routes() {
     use crate::tun_config::capture_prefixes;
     let exclusions = ["128.0.0.0/1", "::/0"].map(|text| text.parse().unwrap());
