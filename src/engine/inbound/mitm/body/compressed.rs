@@ -5,18 +5,38 @@ use brotli_decompressor::{
     Allocator, BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc,
 };
 use flate2::{Decompress, FlushDecompress, Status};
+use std::io::Read;
 
 fn invalid() -> Error {
     Error::protocol("Invalid compressed HTTP body")
 }
 
-// Grow only as needed. The extra byte distinguishes overflow from a stream
-// that just fits and still needs to consume its checksum or end marker.
-fn grow(plain: &mut Vec<u8>, limit: usize) {
-    plain.resize(
-        (plain.len() * 2).clamp(4096, BODY_LIMIT + 1).min(limit + 1),
-        0,
-    );
+// Include the overflow byte in the last allocation. Asking Vec for just one
+// more byte at the cap would double its capacity while checking the trailer.
+fn grow(plain: &mut Vec<u8>, limit: usize) -> Result<()> {
+    let next = (plain.len() * 2).max(4096);
+    let size = if next >= limit { limit + 1 } else { next };
+    plain
+        .try_reserve_exact(size - plain.len())
+        .map_err(std::io::Error::other)?;
+    plain.resize(size, 0);
+    Ok(())
+}
+
+pub(super) fn gzip(input: &[u8], plain: &mut Vec<u8>, limit: usize) -> Result<()> {
+    let mut decoder = flate2::bufread::MultiGzDecoder::new(input);
+    let mut written = 0;
+    loop {
+        if written == plain.len() {
+            grow(plain, limit)?;
+        }
+        let n = decoder.read(&mut plain[written..])?;
+        written += n;
+        if n == 0 || written > limit {
+            plain.truncate(written);
+            return Ok(());
+        }
+    }
 }
 
 pub(super) fn deflate(input: &[u8], plain: &mut Vec<u8>, limit: usize) -> Result<()> {
@@ -24,7 +44,7 @@ pub(super) fn deflate(input: &[u8], plain: &mut Vec<u8>, limit: usize) -> Result
     loop {
         let (read, written) = (decoder.total_in() as usize, decoder.total_out() as usize);
         if written == plain.len() {
-            grow(plain, limit);
+            grow(plain, limit)?;
         }
         let status = decoder
             .decompress(&input[read..], &mut plain[written..], FlushDecompress::None)
@@ -80,7 +100,7 @@ pub(super) fn brotli(input: &[u8], plain: &mut Vec<u8>, limit: usize) -> Result<
     decoder.set_initial_ring_buffer_size(1024);
     let (mut remaining, mut offset, mut written, mut total) = (input.len(), 0, 0, 0);
     loop {
-        grow(plain, limit);
+        grow(plain, limit)?;
         let mut available = plain.len() - written;
         let status = BrotliDecompressStream(
             &mut remaining,

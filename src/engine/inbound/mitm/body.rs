@@ -54,11 +54,7 @@ impl Coding {
         let mut plain = Vec::new();
         match self {
             Self::Identity => return Ok(bytes.len() <= limit),
-            Self::Gzip => {
-                flate2::read::MultiGzDecoder::new(bytes.as_slice())
-                    .take(limit as u64 + 1)
-                    .read_to_end(&mut plain)?;
-            }
+            Self::Gzip => compressed::gzip(bytes, &mut plain, limit)?,
             Self::Deflate => compressed::deflate(bytes, &mut plain, limit)?,
             Self::Brotli => {
                 if !compressed::brotli(bytes, &mut plain, limit)? {
@@ -186,6 +182,32 @@ mod tests {
     }
 
     #[test]
+    fn gzip_checks_all_members_and_the_trailer_at_the_limit() {
+        use flate2::{Compression, write::GzEncoder};
+        let member = |bytes: &[u8]| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        };
+        let mut empty = member(b"");
+        assert!(Coding::Gzip.decode(&mut empty, 0).unwrap());
+        assert!(empty.is_empty());
+        let mut wire = member(b"first");
+        wire.extend(member(b"second"));
+        let mut exact = wire.clone();
+        assert!(Coding::Gzip.decode(&mut exact, 11).unwrap());
+        assert_eq!(exact, b"firstsecond");
+        for limit in [0, 5, 10] {
+            let mut bytes = wire.clone();
+            assert!(!Coding::Gzip.decode(&mut bytes, limit).unwrap());
+            assert_eq!(bytes, wire);
+        }
+        let crc = wire.len() - 8;
+        wire[crc] ^= 1;
+        assert!(Coding::Gzip.decode(&mut wire, 11).is_err());
+    }
+
+    #[test]
     fn compressed_bodies_obey_the_exact_decoded_cap() {
         use flate2::{Compression, write::ZlibEncoder};
         for (size, hex) in [
@@ -208,6 +230,7 @@ mod tests {
                     size == BODY_LIMIT
                 );
                 assert_eq!(&encoded, if size == BODY_LIMIT { &data } else { &original });
+                assert!(encoded.capacity() <= BODY_LIMIT + 1);
             }
         }
     }
@@ -313,6 +336,7 @@ mod tests {
                 Prepared::Transform(bytes) => {
                     assert_eq!(size, BODY_LIMIT);
                     assert_eq!(bytes, payload[..size]);
+                    assert!(bytes.capacity() <= BODY_LIMIT + 1);
                 }
                 _ => panic!("the compressed message fit in the wire budget"),
             }

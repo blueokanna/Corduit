@@ -1126,11 +1126,12 @@ fn cleartext_origin_metadata_compressed_bodies_and_limits() {
         client.write_all(body).unwrap();
         client
     };
-    let finish = |mut client: TcpStream| {
+    #[track_caller]
+    fn finish(mut client: TcpStream) -> String {
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         response.to_ascii_lowercase()
-    };
+    }
     for path in ["content", "untouched"] {
         for length in ["Content-Length: 4000000000\r\n", ""] {
             let client = start("HEAD", path, "", &[]);

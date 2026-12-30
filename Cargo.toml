@@ -301,3 +301,8 @@ required-features = ["sudoku-core"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+# Exercise full-size compressed HTTP bodies within the socket deadline on
+# emulated CPUs. Keep debug assertions and overflow checks in the test profile.
+[profile.test.package.zlib-rs]
+opt-level = 2
