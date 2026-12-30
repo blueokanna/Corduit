@@ -2,7 +2,7 @@ mod sip022;
 mod snell;
 
 use super::*;
-use crate::common::socket::{reserve_tcp_udp, reserve_test_port};
+use crate::common::socket::reserve_tcp_udp;
 use crate::engine::config::{Config, InboundType, listener_options::TlsOptions as Settings};
 use crate::engine::network::InstanceNetwork;
 use crate::engine::outbound::TargetAddr;
@@ -275,6 +275,7 @@ fn ephemeral_pair_releases_udp_and_reselects_on_tcp_conflict() {
 #[cfg(windows)]
 #[test]
 fn windows_port_conflicts_preserve_fixed_ports_and_bound_ephemeral_retries() {
+    use crate::common::socket::reserve_test_port;
     use socket2::{Domain, Socket, Type};
     let (conflict, _busy) = reserve_test_port(|port| {
         let wildcard = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
