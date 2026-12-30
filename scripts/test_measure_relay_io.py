@@ -13,9 +13,10 @@ from unittest.mock import Mock, patch
 import compare_relay_reads as reads
 import measure_relay_io as relay
 import measure_relay_openings as openings
+from benchmark_records import historical_relay
 
 
-ARCHIVE = Path(__file__).resolve().parents[1] / 'benches/relay'
+ARCHIVE = historical_relay()
 
 
 class RelayIo(unittest.TestCase):

@@ -174,7 +174,7 @@ impl DriverWake {
     #[cfg(any(
         test,
         feature = "quic",
-        feature = "wireguard",
+        feature = "ip-tunnel",
         feature = "ikev2",
         feature = "tailscale"
     ))]
@@ -188,6 +188,40 @@ impl DriverWake {
         } else {
             Ok(true)
         }
+    }
+
+    /// Collect readiness for up to 16 nonblocking UDP paths and the producer.
+    #[cfg(all(feature = "ip-tunnel", any(unix, windows)))]
+    pub(crate) fn readable_paths<'a>(
+        &self,
+        poll: &mut super::readiness::PollSet,
+        sockets: impl Iterator<Item = &'a UdpSocket>,
+        delay: Duration,
+    ) -> io::Result<u16> {
+        poll.clear();
+        let mut paths = [None; 16];
+        for (slot, socket) in paths.iter_mut().zip(sockets) {
+            *slot = poll.watch(socket, READ);
+        }
+        let wake = self
+            .socket
+            .as_ref()
+            .and_then(|socket| poll.watch(socket, READ));
+        let result = poll.poll(delay);
+        self.armed.store(false, Ordering::Release);
+        match result {
+            Ok(()) => (),
+            Err(error) if transient(&error) => return Ok(0),
+            Err(error) => return Err(error),
+        }
+        if poll.ready(wake).read
+            && let Some(socket) = &self.socket
+        {
+            let _ = socket.recv(&mut [0]);
+        }
+        Ok(paths.into_iter().enumerate().fold(0, |ready, (i, socket)| {
+            ready | (u16::from(poll.ready(socket).read) << i)
+        }))
     }
 
     /// Wait until either the UDP transport or an optional raw protocol socket
@@ -246,7 +280,7 @@ pub(crate) fn transient(err: &io::Error) -> bool {
 #[cfg(any(
     test,
     feature = "quic",
-    feature = "wireguard",
+    feature = "ip-tunnel",
     feature = "ikev2",
     feature = "tailscale"
 ))]

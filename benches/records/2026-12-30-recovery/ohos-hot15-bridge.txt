@@ -1,0 +1,12 @@
+HarmonyOS ARM64, unsigned HAP. Offline verification on Windows.
+llvm-objcopy --strip-all, same OpenHarmony SDK on both copies.
+e1e8a1e01ec3091290eabf825d11433d83b0c98e53635e8ab9357152de34c6e9  entry-default-unsigned.hap
+26bf6bfcc465202208e54cb62d43b191917155ee7e21931cb240b7d67aad91d5  librust_lib_arcadiaplus.a
+6621313e331f2cee0e992e0edf39033bab0d761113e9be3f05a95ddc170ef849  librust_lib_arcadiaplus.so
+3f1cfac374f78c144fedd7b3c85a3e77b6945ae55fb1c09fd9a3b3e8eaeeebdc  packaged.so
+7db7f57e77b1a892292f98db4449830eab686e0fe01f9ed0887c8cd5a06b7e26  verify_ohos_hap.py
+assets=339 staged_bytes=23667376 packaged_bytes=23667136 rodata_bytes=1225084
+staged_stripped=3f1cfac374f78c144fedd7b3c85a3e77b6945ae55fb1c09fd9a3b3e8eaeeebdc
+packaged_stripped=3f1cfac374f78c144fedd7b3c85a3e77b6945ae55fb1c09fd9a3b3e8eaeeebdc
+changed_stripped=db03416f92ea00e778f04b300b4c623c133dfea8bfe57e3ac3a26d09b6b24bca
+One-byte change in .rodata at file offset 2580120 rejected. Original files unchanged.

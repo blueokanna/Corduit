@@ -233,9 +233,9 @@ impl OutboundConfig {
                 Association
             }
             Direct | Socks5 | Vless | Shadowsocks | Wireguard | Masque | ConnectIp | Ikev2
-            | Sstp | AnyConnect | GlobalProtect | Tailscale | Easytier | OpenVpn | Trojan
-            | Tuic | Hysteria | Snell | ShadowsocksR | Mieru | Sudoku | GostRelay | ShadowQuic
-            | Vmess => Association,
+            | Sstp | AnyConnect | GlobalProtect | Tailscale | Easytier | OpenVpn | Tsubasa
+            | Trojan | Tuic | Hysteria | Snell | ShadowsocksR | Mieru | Sudoku | GostRelay
+            | ShadowQuic | Vmess => Association,
             Hysteria2 => NegotiatedAssociation,
             Selector | Urltest | Fallback | Loadbalance
                 if self.options.get("disable-udp").and_then(|v| v.as_bool()) == Some(true) =>

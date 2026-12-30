@@ -1,7 +1,0 @@
-dfd23918e734c4f868be9084d72412ac6c9e91ffdc398c442933616d9e934a54  target/release/libcorduit.so
-91ba6ddd45490612c52e9e4bfb13578160e9c0ea996968098ecaac9f1aaf6c3c  peer-assets/nowhere-x86_64-unknown-linux-gnu.tar.gz
-1f933f51f209799c05dcd6e185f9537d0cee3c7579fdb1b1594e8083e575e0b9  peer-assets/tsubasa-313.05-linux-amd64.tar.gz
-2dfc2746a93dcf909f3d229eafbb46022ce53f380f08b3fcd45cd9d1eaedbccd  peer-assets/yamabiko-313.05-linux-amd64.tar.gz
-Tsubasa v313.05 and yamabiko v313.05 carried four full-duplex Corduit TCP streams and two UDP destinations
-Nowhere v3.7.1 tcp4 carried Corduit TCP and two UDP destinations
-Nowhere v3.7.1 udp4 carried Corduit TCP and two UDP destinations

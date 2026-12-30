@@ -30,8 +30,8 @@ impl ControlOutbound {
                         return;
                     }
                 }
-                // Serialize activation with shutdown. A concurrent shutdown
-                // holds this mutex while cancelling and joining the worker.
+                // Shutdown holds the supervisor lock while joining this thread.
+                // Do not wait indefinitely for activation during cancellation.
                 while !stop.is_cancelled() {
                     if let Some(_guard) = control.supervisor.try_lock_for(Duration::from_millis(10)) {
                         control.serving.store(true, Ordering::Release);
@@ -40,8 +40,6 @@ impl ControlOutbound {
                 }
                 let mut retry = Duration::from_secs(1);
                 while !stop.is_cancelled() {
-                    // Snapshot the live profile only after activation and again
-                    // on each network change or control-stream reconnect.
                     let result = dial.scope(|| control.connected(Instant::now() + SETUP, &stop));
                     match result {
                         Ok(link) => {
@@ -133,8 +131,8 @@ impl Forwarder {
     fn refresh(&mut self, policy: &mut Policy) -> bool {
         let revision = policy.revision();
         if self.revision != revision {
-            // Retire every old tuple, including in-flight SYNs, queued replies
-            // and UDP associations, before using a new ownership/filter set.
+            // Retire in-flight SYNs, queued replies and UDP associations before
+            // applying new service grants or address ownership.
             for family in &mut self.families {
                 family.inbound = None;
                 family.pending.clear();
@@ -217,9 +215,9 @@ impl Forwarder {
 impl DataDriver {
     // Return only traffic for the ordinary outbound socket set.
     pub(super) fn intercept(&mut self, key: [u8; 32], packet: Vec<u8>) -> Option<Vec<u8>> {
-        // Check the reverse route as well as the exact host address in the
-        // control map. A subnet route is never an inbound peer identity.
-        let source = match packet[0] >> 4 {
+        // Check the reverse route here. The service policy also requires the
+        // exact host address, since a subnet route does not identify a peer.
+        let source = match packet.first()? >> 4 {
             4 if packet.len() >= 20 => IpAddr::from(<[u8; 4]>::try_from(&packet[12..16]).unwrap()),
             6 if packet.len() >= 40 => IpAddr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap()),
             _ => return None,
@@ -260,12 +258,12 @@ impl DataDriver {
             let Some(peer) = self.peers.get(&key) else {
                 continue;
             };
-            // Never put service bytes into the outbound handshake backlog,
-            // where they could outlive a grant or an address reassignment.
+            // Service bytes must not outlive their grant in a handshake queue.
             let now = Instant::now();
+            let redundant = self.derp.protects_udp(&packet) && self.derp.has_udp_path(peer);
             if peer.activity.stale(now)
                 || peer.tunnel.is_session_expired()
-                || self.derp.needs_handshake(peer)
+                || (!redundant && self.derp.needs_handshake(peer))
             {
                 if now >= peer.next_handshake && peer.tunnel.handshake_state.is_none() {
                     self.start_handshake(&key, now);
@@ -291,7 +289,9 @@ impl DataDriver {
                 let rekey = now >= peer.next_handshake
                     && peer.tunnel.handshake_state.is_none()
                     && session.needs_rekey();
-                if peer.use_derp {
+                if redundant {
+                    self.enqueue_redundant_udp(&key, packet, revision);
+                } else if peer.use_derp {
                     self.enqueue_relay(&key, packet, revision);
                 } else {
                     self.send_message(&key, false, peer.direct, packet);

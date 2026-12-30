@@ -1,0 +1,184 @@
+Windows x64, Rust 1.97.0 and MSRV 1.95.0. Local dependency cache. All checks used --locked.
+RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=3
+Incremental builds and debug info disabled. SHA-256 refers to the complete logs.
+f3c960598a5e9037c4cf8e4aa06c018171abf07c381d165c3986c6a954dea1bb  hot23-pin-version.log
+rustc 1.97.0 (2d8144b78 2026-07-07)
+binary: rustc
+commit-hash: 2d8144b7880597b6e6d3dfd63a9a9efae3f533d3
+commit-date: 2026-07-07
+host: x86_64-pc-windows-msvc
+release: 1.97.0
+LLVM version: 22.1.6
+975db5a5f52716133adbbdeaa195daaf7ab5c276433aaa981a9cf30dc0810027  src/common/socket.rs
+d30cd2f0b27611e2eced4471b304848083769618369489a583f5b9f33d841d8d  src/engine/outbound/group/failover_tests.rs
+13a27d51b401cc95ed7c14e6633ef67fc9ae448a8ea2906a762b10679f8a66e0  corduit-6a0f27cb6a359ada.exe
+6297d756e711a1d4f973d5167e52ef44d3e02d9bbb83937df0a7e6edd62a1e68  corduit-4bc174e4367970a5.exe
+cb06d2d4a72e677bd687e73092987343ed6a248566c200a8ebdc466dc0388213  corduit-d950378699338bce.exe
+
+[check]
+cargo check --locked --workspace --all-targets --all-features
+0ee4a2a2e8995aa0b52cf4a239dd9d8f547ce446e263ebf1d71e0bc1190cd313  hot23-pin-check.log
+Finished `dev` profile [unoptimized] target(s) in 1m 14s
+
+[clippy]
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+d1339686af2cec8a4c8e0291e6fdd4998b382255ac5fd7d54063eba7b0db7fef  hot23-pin-clippy.log
+Finished `dev` profile [unoptimized] target(s) in 1m 34s
+
+[profile-policy]
+cargo clippy --locked --manifest-path scripts/profile-policy/Cargo.toml --all-targets -- -D warnings
+da617cec9cb409cc7d90040e129ad90b46ac0d3bfc0d87a5184fe72f43403805  hot23-pin-profile-policy.log
+Finished `dev` profile [unoptimized] target(s) in 0.05s
+
+[traffic-panel]
+cargo clippy --locked --manifest-path scripts/traffic-panel/Cargo.toml --all-targets -- -D warnings
+492249c9f550482a9a491739745144c5a474b15b27fd7de5717f8cd83c68916d  hot23-pin-traffic-panel.log
+Finished `dev` profile [unoptimized] target(s) in 0.03s
+
+[response-filter]
+cargo clippy --locked --manifest-path scripts/response-filter/Cargo.toml --all-targets -- -D warnings
+a11a1de8037a032bda7e33f88e31dc898d0129cfe94956add639cd289d2ce985  hot23-pin-response-filter.log
+Finished `dev` profile [unoptimized] target(s) in 0.06s
+
+[std-check]
+cargo check --locked --no-default-features --features std --all-targets
+f77c85c51a3245f26ddc33f6a67e2ae4740d62f3f7045f15c9eef9de26d239c6  hot23-pin-std-check.log
+Finished `dev` profile [unoptimized] target(s) in 50.62s
+
+[default]
+cargo test --locked --workspace --quiet
+0dabe8593f7eb399d32a3e7772c0b7c729b6d6cb0e1b1147ec3402b94262f991  hot23-pin-default.log
+test result: ok. 2350 passed; 0 failed; 130 ignored; 0 measured; 0 filtered out; finished in 96.84s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.92s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+test result: ok. 7 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.75s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 55 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 0.69s
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.92s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 12 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+suites=25 passed=2452 failed=0 ignored=171
+
+[all]
+cargo test --locked --workspace --quiet --all-features
+63e19860f64462051da130dd90cfbf70646ff20b9b8ffbc827e8e27c82140b40  hot23-pin-all.log
+test result: ok. 2496 passed; 0 failed; 152 ignored; 0 measured; 0 filtered out; finished in 93.90s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.91s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 7 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.81s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s
+test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 55 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 0.68s
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 12 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+suites=25 passed=2598 failed=0 ignored=193
+
+[layers]
+cargo test --locked --no-default-features --test module_layers
+31cabf18b9d5e1fe244d6fe7472ebd68c1dc398bf3ce192f599e4791ebbfdc38  hot23-pin-layers.log
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.16s
+suites=1 passed=8 failed=0 ignored=0
+
+[derp-map]
+cargo test --locked --no-default-features --features tailscale-core --test derp_map
+21d5893f1a262392df80b700b6c3f37579eba8f6db2c917030ce9c0103613b59  hot23-pin-derp-map.log
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+suites=1 passed=1 failed=0 ignored=0
+
+[std]
+cargo test --locked --workspace --no-default-features --features std --quiet
+61fa4e909ae0b3fd552ccf8919e57507227791da1587de4e09e15dfe1c770434  hot23-pin-std.log
+test result: ok. 2026 passed; 0 failed; 35 ignored; 0 measured; 0 filtered out; finished in 91.60s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 55 passed; 0 failed; 13 ignored; 0 measured; 0 filtered out; finished in 0.71s
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 12 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+suites=25 passed=2120 failed=0 ignored=71
+
+[reality]
+cargo test --locked --no-default-features --features reality-core --lib
+61f5f5c6dbfd0e9cf58d16b731b6172f65c6ef020ee1382d51b2b5dc3a9ffd46  hot23-pin-reality.log
+test result: ok. 204 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+suites=1 passed=204 failed=0 ignored=0
+
+[msrv]
+cargo +1.95.0 test --locked --workspace --all-features --quiet
+7c407be789454c2c12a5f80d2489263532d0eaad66a3470f157951654835f8cc  hot23-pin-msrv.log
+test result: ok. 2496 passed; 0 failed; 152 ignored; 0 measured; 0 filtered out; finished in 98.16s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 7 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.85s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.53s
+test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 55 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 0.68s
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 12 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+suites=25 passed=2598 failed=0 ignored=193

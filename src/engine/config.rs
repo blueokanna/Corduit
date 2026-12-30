@@ -899,6 +899,7 @@ pub enum OutboundType {
     Mieru,
     Sudoku,
     OpenVpn,
+    Tsubasa,
     ShadowQuic,
     Masque,
     ConnectIp,
@@ -946,6 +947,7 @@ impl_config_enum!(OutboundType {
     Mieru => "mieru",
     Sudoku => "sudoku",
     OpenVpn => "openvpn",
+    Tsubasa => "tsubasa",
     ShadowQuic => "shadowquic",
     Masque => "masque" | "connect-udp",
     ConnectIp => "connect-ip",
@@ -998,6 +1000,7 @@ impl OutboundType {
             OutboundType::Wireguard if !cfg!(feature = "wireguard") => Some("wireguard"),
             OutboundType::ConnectIp
             | OutboundType::OpenVpn
+            | OutboundType::Tsubasa
             | OutboundType::AnyConnect
             | OutboundType::GlobalProtect
                 if !cfg!(feature = "ip-tunnel") =>

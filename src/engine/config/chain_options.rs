@@ -137,6 +137,11 @@ pub(crate) fn validate_chains(nodes: &[OutboundConfig]) -> Result<()> {
                 }
                 #[cfg(feature = "ip-tunnel")]
                 OpenVpn if index == 0 => openvpn_hop(&hops[1].1),
+                #[cfg(feature = "ip-tunnel")]
+                Tsubasa if index == 0 => {
+                    let options = super::vpn_options::tsubasa::Options::parse(node)?;
+                    matches!(&hops[1].1, TargetAddr::Ip(addr) if options.accepts(*addr))
+                }
                 #[cfg(feature = "sstp")]
                 Sstp if index == 0 => {
                     use super::vpn_options::sstp::{Ipv6Mode, accepts_hop};

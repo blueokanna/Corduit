@@ -53,7 +53,9 @@ fn load(path: &std::path::Path) -> Result<Corduit, Box<dyn std::error::Error>> {
 
 `Config::import_file` 读取 JSON、YAML、TOML 和 RustBinary（`.rbin`）。每份配置上限为 16 MiB。需要保留节点或规则提供器时，应传递完整的 `ImportedConfig`。
 
-导入器接受原生配置及支持的 Clash 字段，检查字段类型、策略组引用、规则目标和协议参数。离线校验与运行时共用协议解析器，校验期间不创建出站或连接池。本地 VPN 配置可能需要读取证书和密钥文件。[订阅导入](wiki/Profile-Workflows.zh-CN.md#导入与启用)会在读取文件前拒绝此类引用。
+导入器接受原生配置及支持的 Clash 和 Mihomo 字段，检查字段类型、策略组引用、规则目标和协议参数。离线校验与运行时共用协议解析器，校验期间不创建出站或连接池。本地 VPN 配置可能需要读取证书和密钥文件。[订阅导入](wiki/Profile-Workflows.zh-CN.md#导入与启用)会在读取文件前拒绝此类引用。
+
+[URI 订阅](src/engine/config/import/links.rs)每行写一条分享链接，也可将整个列表用 Base64 或 Base64URL 编码一次。支持 `ss://`、`trojan://`、`socks5://`、`vmess://` 和 `vless://` 等格式，最多 10,000 条。导入器不会继续下载解码后列表中的 URL。
 
 ```yaml
 mixed-port: 17890
@@ -73,7 +75,7 @@ rules:
 
 节点和策略组可携带 Material Symbols 元数据，包括字形系列、填充、字重、粗细和光学尺寸。Rust 宿主通过 `OutboundConfig::icon_metadata()` 读取设置，并在自己的界面中渲染。[图标配置](wiki/Configuration.md#图标元数据)
 
-`relay` 按顺序连接 2 至 8 个不同的静态 TCP 节点，本机只拨号首跳。Snell、ShadowsocksR、Mieru 和未启用 TLS 的 GOST Relay 可用于任意一跳。启用 TLS 的 GOST Relay、OpenVPN、AnyConnect、GlobalProtect 和 SSTP 仅限首跳。上述 IP 隧道的第二跳填写单播 IP 地址。使用 IPv6 时，须配置并成功协商相应地址族。[各跳协议说明](wiki/Transports.zh-CN.md#故障切换与多跳代理)
+`relay` 按顺序连接 2 至 8 个不同的静态 TCP 节点，本机只拨号首跳。Snell、ShadowsocksR、Mieru 和未启用 TLS 的 GOST Relay 可用于任意一跳。启用 TLS 的 GOST Relay、OpenVPN、AnyConnect、GlobalProtect、SSTP 和 Tsubasa 仅限首跳。上述 IP 隧道的第二跳填写单播 IP 地址。使用 IPv6 时，须配置并成功协商相应地址族。[各跳协议说明](wiki/Transports.zh-CN.md#故障切换与多跳代理)
 
 末跳为 SOCKS5 或无插件 Shadowsocks 且设置 `udp-over-tcp: true` 时，UDP 可沿整条链转发。末跳要求旧版封装时选用 v1。各条链独立维护 UDP 关联，前置节点只需支持 TCP。[多跳 UDP 配置](wiki/Transports.zh-CN.md#故障切换与多跳代理)
 
@@ -84,9 +86,12 @@ rules:
 - `ProfileEdits::from_file` 可导入 JSON、YAML、TOML、CSV、NDJSON、JSON5 和 HJSON 规则。可为网站、进程或 `airlane` 等离线预设指定出站。`policy-tree` 支持共享分支，`explain_route` 可预览选路过程。
 - `chains` 指定前置入口、可选中间节点和固定出口。备用入口沿用相同的后续节点，遇到认证拒绝时停止尝试。
 - 本地 `tailscale` 出站的 `mesh` 模式使用 WireGuard，不需要注册账号。通过可信渠道交换设备公钥和初始端点。默认走 UDP 直连，Cloudflare STUN、DERP 区域和强制 TURN 都需显式配置。能否直连取决于实际网络。
+- UDP 故障切换可配置两个独立的 DERP 区域，并在两端启用 `mesh.derp.redundant-udp: true`。设备保持所有已配置区域在线。未分片的 UDP 数据报经至多两条健康链路发送，副本共用同一 WireGuard 计数器，接收端至多接收一次。中继流量最高可增至两倍。[停机测试与限制](wiki/Paths-and-Mesh.zh-CN.md#双向-tcp-重传与区域切换)
+- sing-box 导入器支持部分监听、出站和 `route` 规则，加载前检查 TLS、UDP 封装和传输选项。同一方向的端口与端口范围取并集，源端口和目标端口条件须同时满足。
+- `type: tsubasa` 通过 Tsubasa v2 会话承载 IPv4 和 IPv6。`post-quantum: true` 要求使用 X25519 与 ML-KEM-768 混合密钥交换，`paths` 可为同一会话建立最多 16 条 UDP 流。Tsubasa 流模式通过 yamabiko 接入。[传输配置](wiki/Transports.zh-CN.md#tsubasa-与-nowhere)
 - Windows 宿主可显式调用 `enable_system_proxy` 选择正在运行的回环 HTTP 或混合监听器。Rust API 和鉴权 RPC 通过 `measure_speed` 提供直连和指定代理测速。每次测速会访问 Cloudflare，出口和测速节点信息由宿主应用展示。
 
-[配置、信任边界和十一项能力核对](wiki/Paths-and-Mesh.zh-CN.md) · [实测记录](wiki/Performance.md)
+[配置与信任边界](wiki/Paths-and-Mesh.zh-CN.md) · [验收范围与限制](wiki/Verification.zh-CN.md) · [实测记录](wiki/Performance.md)
 
 ### 桌面流量接管与 DNS
 
@@ -115,11 +120,19 @@ tun:
 rules: ["MATCH,DIRECT"]
 ```
 
-`native` 返回真实地址，`hijack` 遵循 `dns.enhanced-mode`，`auto` 默认处理 UDP 53 的 A 和 AAAA 查询，`disabled` 将 DNS 交给普通路由。显式设置的拦截选择器会替换默认值。详见 [TUN 配置](wiki/Configuration.md#tun)。
+`native` 返回真实地址，`hijack` 遵循 `dns.enhanced-mode`。`auto` 默认拦截 UDP 53，启用 Fake-IP 后同时拦截 TCP 53。需要真实记录的查询使用配置的解析器，转发前清除客户端 ECS。`disabled` 将 DNS 交给普通路由。显式设置的拦截选择器会替换默认值。详见 [TUN 配置](wiki/Configuration.md#tun)。
+
+桌面端可单独启用 TUN，保持系统代理关闭。SolidTCP 需要一个监听回环地址的 SOCKS5 或 mixed 入站。[TUN 与代理 DoH 配置](wiki/Configuration.md#仅使用-tun)
+
+LocalSend 默认向 `224.0.0.167:53317` 发送 UDP 组播发现设备，文件传输则通过 TCP 单播连接对端。组播应保留在局域网接口。若 VPN 接管了对端地址，请在兜底规则之前将该地址分流至 `DIRECT`。[Linux TUN](wiki/Verification.zh-CN.md#局域网发现与文件传输) 与 [Android 双模拟器](wiki/Verification.zh-CN.md#android-localsend)均通过双向文件传输。Android 覆盖普通 VPN 和严格 DNS 两种配置。
 
 普通查询使用 `nameserver-policy`，代理节点使用 `proxy-server-nameserver-policy`。两者都支持域名模式、`rule-set:<域名规则提供器>` 和 `geosite:<类别>`，用逗号分隔的选择器共用同一组上游。直连拨号可配置 `direct-nameserver`。[DNS 分流配置](wiki/Configuration.md#节点和直连分流)
 
 TCP DNS、DoT 和 DoH 可跟随出站规则或显式指定策略组。DoQ 和 DoH3 还需启用 `quic` 特性并使用支持 UDP 的出站。Surge 模块通过 `encrypted-dns-follow-outbound-mode = true` 启用自动选路。代理节点域名可通过独立的 `proxy-server-nameserver` 解析。代理失败时不回退直连。[端点写法与缓存限制](wiki/Profile-Workflows.zh-CN.md#导入与启用)
+
+设置 `dns.concurrent-encrypted-dns: true`，并在 `dns.nameserver` 中列出加密上游。缓存未命中时，内核并发查询，按记录类型采用首个有效正应答。查询预算内没有正应答时，才采用空应答或域名不存在结果。启用此选项后，直连和代理测速均使用配置的解析策略。代理测速经指定出站连接选出的 IP，TLS 仍按 `speed.cloudflare.com` 校验证书。[上游选择与引导解析](wiki/Configuration.md#并发加密-dns)
+
+设置 `dns.dnssec: true` 可在本地验证 DNS 签名链。自定义信任锚通过 `dnssec-trust-anchors` 指定 DS 记录。本地验证与显式代理组、跟随出站模式及加密上游并发查询互斥。[DNSSEC 配置](wiki/Configuration.md#dnssec-与-masque)
 
 TUN 使用 Fake-IP 时，`fake-ip-filter` 支持域名模式、`rule-set:<域名规则提供器>` 和 `geosite:<类别>`。每次查询使用当前规则数据。默认命中时走真实解析，`whitelist` 模式只对命中项分配合成地址。[Fake-IP 过滤配置](wiki/Configuration.md#fake-ip-过滤)
 
@@ -181,6 +194,6 @@ Ubuntu 24.04 作业在隔离的 Linux 网络命名空间内启动 OpenSSH 和 Op
 
 只需本机访问时，监听地址应限制在回环接口。控制令牌、CA 私钥、订阅地址和提供器缓存均需限制访问。[TLS 检查](wiki/Profile-Workflows.zh-CN.md#授权范围内的-tls-检查)要求客户端授权、独立签发 CA 和上游证书校验。CONNECT 和显式关联的 TUN 流量可使用 HTTP/1.1 或按完整消息处理的 HTTP/2。检查范围不含 HTTP/3、协议升级和双向流式 RPC。
 
-[12 月 27 日的 Windows 回环对照](wiki/Verification.zh-CN.md#socks5-回环测量)分别测量了 128 条空闲 SOCKS5 DIRECT 隧道和 400 条空闲 Shadowsocks 隧道。当天构建的私有提交中位数均低于 Concord、mihomo 和 sing-box，DIRECT 八路下载吞吐与 RTT P99 的中位数落后三个对端。[12 月 29 日复测](wiki/Performance.md)分别列出 TCP 独立连接与复用连接的结果，并附程序摘要、CPU 绑定条件、DNS 压测和真实 TUN 数据。
+Windows 明文 TCP 转发线程共用最多 512 KiB 大块缓冲。修复半关闭后，与 `6a6464f` 的[两组回环测试](wiki/Performance.md#修复-windows-tcp-半关闭后的复测)各测 16 对，复用连接和独立连接的全双工合计吞吐分别提高 11.73% 和 14.29%。复用下载合计提高 1.45%，16 对中赢 8 对。该组 RTT P99 中位数从 89.65 升至 99.70 µs。独立组单路和八路下载分别下降 4.36% 和 8.48%。[空闲内存及同类程序对照](wiki/Verification.zh-CN.md#socks5-回环测量) · [TUN 与 DNS 负载测试](wiki/Performance.md)
 
 可复现的缺陷请提交至 [GitHub Issues](https://github.com/blueokanna/Corduit/issues)，附上源码版本、编译特性、目标平台、地址族和脱敏配置。请移除令牌、密码、订阅地址和私钥。分发条款见 [LICENSE](LICENSE)。

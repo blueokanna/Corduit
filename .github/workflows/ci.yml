@@ -36,22 +36,9 @@ jobs:
 
       - name: Verify published relay trials and parser checks
         run: |
-          python3 -m unittest discover -s scripts -p 'test_*.py'
-          python3 scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-relay-followup-tcp.txt --tcp-baseline --rounds 5
-          python3 scripts/summarize_relay.py benches/relay/windows-x64-2026-12-27-relay-followup-shadowsocks.txt --shadowsocks-idle --rounds 5
-          relay_trials=benches/relay/windows-x64-2026-12-28-prefix-index
-          python3 scripts/summarize_relay.py "${relay_trials}-tcp.txt" --tcp-baseline --rounds 5 \
-            --start-process-log "${relay_trials}-tcp-starts.txt" --process-log "${relay_trials}-tcp-processes.txt" \
-            --shutdown-log "${relay_trials}-tcp-shutdown.txt"
-          python3 scripts/summarize_relay.py "${relay_trials}-udp.txt" --udp-baseline --rounds 6
-          relay_trials=benches/relay/windows-x64-2026-12-28-tun-dns
-          for tcp_trials in "${relay_trials}-tcp" "${relay_trials}-tcp-repeat"; do
-            python3 scripts/summarize_relay.py "${tcp_trials}.txt" --tcp-baseline --rounds 5 \
-              --start-process-log "${tcp_trials}-starts.txt" --process-log "${tcp_trials}-processes.txt" \
-              --shutdown-log "${tcp_trials}-shutdown.txt"
-          done
-          python3 scripts/summarize_relay.py "${relay_trials}-udp.txt" --udp-baseline --rounds 6 \
-            --start-process-log "${relay_trials}-udp-starts.txt" --process-log "${relay_trials}-udp-processes.txt"
+          history=$(PYTHONPATH=scripts python3 -c 'from benchmark_records import HISTORY; print(HISTORY)')
+          git cat-file -e "${history}^{commit}" || git fetch --no-tags --depth=1 origin "$history"
+          python3 -B scripts/benchmark_records.py
 
       - name: Report Rust file sizes against the first parent
         run: python3 scripts/source_sizes.py --base HEAD^ >> "$GITHUB_STEP_SUMMARY"
@@ -350,6 +337,20 @@ jobs:
             "$library" --ignored --exact "$test_name" --nocapture
           echo "library=$library" >> "$GITHUB_OUTPUT"
 
+      - name: Verify direct Mesh through SNAT and LocalSend over a captured dual-stack LAN
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          work=$(mktemp -d)
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            https://github.com/localsend/localsend/releases/download/v1.19.1/LocalSend-CLI-1.19.1-linux-x86-64-musl.tar.gz \
+            --output "$work/localsend.tar.gz"
+          echo "62a1d957737e3fbaad5dfdff9d8c527f09e05c1164a185cdaa61b8c2602ededa  $work/localsend.tar.gz" | sha256sum --check
+          tar -xzf "$work/localsend.tar.gz" -C "$work" localsend-cli
+          sudo -n env RUST_LOG=warn python3 -B scripts/check_private_mesh.py --library target/debug/libcorduit.so
+          sudo -n env RUST_LOG=warn python3 -B scripts/check_localsend.py --library target/debug/libcorduit.so --localsend "$work/localsend-cli"
+
       - name: Verify OpenSSH and OpenVPN 2.6 with independent servers
         if: runner.os == 'Linux'
         timeout-minutes: 10
@@ -363,7 +364,7 @@ jobs:
           sudo -n env CORDUIT_TEST_SSH_PAM=yes unshare --net -- \
             sh scripts/check_native_peers.sh "$TEST_LIBRARY" "$(id -un)"
 
-      - name: Verify Tsubasa and Nowhere through their official SOCKS5 clients
+      - name: Verify Tsubasa IP mode with hybrid keys and two paths, yamabiko streams and Nowhere
         if: runner.os == 'Linux'
         timeout-minutes: 5
         run: |
@@ -372,6 +373,7 @@ jobs:
           sudo -n unshare --net -- sh -ec '
             ip link set lo up
             ip addr add 192.0.2.91/32 dev lo
+            ip -6 addr add 2001:db8::91/128 dev lo nodad
             exec python3 scripts/check_tunnel_peers.py --assets "$1" --library "$2"
           ' sh "$assets" "$PWD/target/debug/libcorduit.so"
 
@@ -651,6 +653,9 @@ jobs:
 
       - name: Check module layers across feature and target branches
         run: cargo test --locked --no-default-features --test module_layers
+
+      - name: Test DERP map compatibility with the standalone Tailscale core
+        run: cargo test --locked --no-default-features --features tailscale-core --test derp_map
 
       - name: Check (all features, all targets)
         run: cargo check --locked --workspace --all-targets --all-features

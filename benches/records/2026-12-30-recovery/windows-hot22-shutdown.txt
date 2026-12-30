@@ -1,0 +1,61 @@
+Windows x64, Rust 1.97.0. Diagnostic builds are separate from the workspace tests.
+The instrumented group fallback ran with three test threads. The origin read all five bytes of query.
+At timeout the relay had read EOF and was waiting for a response. No response bytes were counted.
+
+b0910a59a7503adc78db1ce4625577fc7ad15dcbd3a7512d870b2dbe3b958884  watch-0.log
+test result: ok. 989 passed; 0 failed; 70 ignored; 0 measured; 1420 filtered out; finished in 27.77s
+
+c8b3f726d61ba5184373e62dad76dff7327f8e8045acc0e173a46f829337163b  watch-1.log
+test result: FAILED. 988 passed; 1 failed; 70 ignored; 0 measured; 1420 filtered out; finished in 30.23s
+blocked at 105003100 after 3.0115878s with [113, 117, 101, 114, 121] and (5, 0, 0, 0), os error 10060
+
+f0606411d5fcad6b1b871a6596496dfa11194c1dad8f516cef00cec7a5155227  trace-0.log
+test result: ok. 989 passed; 0 failed; 70 ignored; 0 measured; 1420 filtered out; finished in 28.29s
+
+e5035d53feba9a8ac60e28ef316537cc78c822ec6b36a69df89e53477ba42164  trace-1.log
+test result: ok. 989 passed; 0 failed; 70 ignored; 0 measured; 1420 filtered out; finished in 27.57s
+
+5418020d2b065dd3cd0d7ad97e1b6665fb54212b1ea873aff416daabf770438c  trace-2.log
+test result: ok. 989 passed; 0 failed; 70 ignored; 0 measured; 1420 filtered out; finished in 27.89s
+
+96cd685c8235e716cf31f985c304fea2fae462f8c81e435ac0e9f80e71e52831  trace-3.log
+test result: ok. 989 passed; 0 failed; 70 ignored; 0 measured; 1420 filtered out; finished in 27.92s
+
+770e5502e01bfd9840e1f43ce1d8fa0590e98cdf13cece6de22356793345f35c  trace-4.log
+test result: ok. 989 passed; 0 failed; 70 ignored; 0 measured; 1420 filtered out; finished in 27.77s
+
+f1019e33a5a461dac1d43754fc09c8e18583cb5631d1ea0e0738b0581cda5041  trace-5.log
+test result: ok. 989 passed; 0 failed; 70 ignored; 0 measured; 1420 filtered out; finished in 28.28s
+
+Independent loopback probe. Both configurations used the same socket2 0.6.7 executable.
+Connect with a two-second timeout, clone immediately, drop the original, write query and shut down the write half.
+before = shutdown before accept, race = no ordering, drained = shutdown after the peer read the request.
+Stop after four timeouts per ordering or 256 attempts. The origin required the five request bytes and EOF.
+On a shutdown error, retry SD_SEND for 80 ms. The read timeout on the origin was 360 ms.
+The confirmed run called peer_addr on the original before duplication.
+5d4588e21d9621d7a98489909b7055c10fbb7e656fff8bfc17061d863bebc816  fin-socket2.rs
+e7801f3811a56661c6601c9dcd066e729c202cced28513520c4c2fe36d2cc902  fin-socket2.exe
+
+[old]
+91066ba91ea71424dc59e05f6be1ab1dcd00b4d0e1e8a82417c87e5c79800a70  fin-socket2-old.log
+before attempt=5 shutdown=10057 retries=53 retry_ms=80.0501 read=10060
+before attempt=6 shutdown=10057 retries=50 retry_ms=80.5524 read=10060
+before attempt=11 shutdown=10057 retries=50 retry_ms=81.3645 read=10060
+before attempt=12 shutdown=10057 retries=52 retry_ms=81.0578 read=10060
+race attempt=3 shutdown=10057 retries=52 retry_ms=80.8453 read=10060
+race attempt=5 shutdown=10057 retries=54 retry_ms=80.6328 read=10060
+race attempt=10 shutdown=10057 retries=54 retry_ms=80.1148 read=10060
+race attempt=14 shutdown=10057 retries=54 retry_ms=80.848 read=10060
+drained attempt=1 shutdown=10057 retries=54 retry_ms=81.2033 read=10060
+drained attempt=2 shutdown=10057 retries=54 retry_ms=81.4609 read=10060
+drained attempt=4 shutdown=10057 retries=53 retry_ms=81.1753 read=10060
+drained attempt=5 shutdown=10057 retries=53 retry_ms=80.296 read=10060
+before cloned=true nonblock=true n=12 failed=4 elapsed=1.8598844s
+race cloned=true nonblock=true n=14 failed=4 elapsed=1.5812953s
+drained cloned=true nonblock=true n=5 failed=4 elapsed=1.491219s
+
+[confirmed]
+1287c8f6f467fe044f76f170b3168224b3af13f351cfed642d7c084c8b9badc4  fin-socket2-confirmed.log
+before cloned=true nonblock=true n=256 failed=0 elapsed=1.9910847s
+race cloned=true nonblock=true n=256 failed=0 elapsed=2.6131924s
+drained cloned=true nonblock=true n=256 failed=0 elapsed=2.7707288s

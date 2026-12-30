@@ -23,6 +23,7 @@ use std::{
 };
 
 const HOST: &str = "speed.cloudflare.com";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(45);
 const DOWN: usize = 8 * 1024 * 1024;
 const UP: usize = 2 * 1024 * 1024;
@@ -55,7 +56,10 @@ pub struct Measurement {
 pub struct Path(Transport);
 enum Transport {
     Direct(DialContext),
-    Proxy(Arc<dyn OutboundProxy>),
+    Proxy {
+        outbound: Arc<dyn OutboundProxy>,
+        dns: Option<DialContext>,
+    },
 }
 impl Path {
     pub fn system() -> Self {
@@ -77,26 +81,63 @@ impl Path {
         if proxy.as_direct().is_some() || proxy.is_reject() {
             return Err("speed test requires a proxy outbound".into());
         }
-        Ok(Self(Transport::Proxy(proxy)))
+        let dns = if engine.config().dns.concurrent_encrypted_dns {
+            let resolver = engine
+                .dns_resolver()
+                .ok_or("speed test DNS is unavailable")?;
+            Some(DialContext::new(Some(resolver), false))
+        } else {
+            None
+        };
+        Ok(Self(Transport::Proxy {
+            outbound: proxy,
+            dns,
+        }))
     }
 
     fn open(&self, cancel: &CancellationToken) -> Result<BoxStream, String> {
         match &self.0 {
             Transport::Direct(dial) => dial
-                .connect_host_with_cancel(HOST, 443, Duration::from_secs(10), Some(cancel))
+                .connect_host_with_cancel(HOST, 443, CONNECT_TIMEOUT, Some(cancel))
                 .map(|dial| Box::new(dial.stream) as BoxStream)
                 .map_err(|e| format!("direct connect: {e}")),
-            Transport::Proxy(p) => crate::common::socket::with_dial_cancel(cancel, || {
-                let target = TargetAddr::Domain(HOST.to_owned(), 443);
-                if let Some(group) = p.as_group() {
-                    group.dial_selected_tcp(cancel, &target, true)
-                } else {
-                    p.tcp_dialer()
-                        .ok_or("proxy does not support a TCP tunnel")?
-                        .dial_tcp(cancel, &target)
+            Transport::Proxy { outbound, dns } => {
+                let dial = |target: &TargetAddr| {
+                    crate::common::socket::with_dial_cancel(cancel, || {
+                        if let Some(group) = outbound.as_group() {
+                            group.dial_selected_tcp(cancel, target, true)
+                        } else {
+                            outbound
+                                .tcp_dialer()
+                                .ok_or_else(|| {
+                                    super::error::Error::config("proxy requires a TCP tunnel")
+                                })?
+                                .dial_tcp(cancel, target)
+                        }
+                    })
+                };
+                let Some(dns) = dns else {
+                    return dial(&TargetAddr::Domain(HOST.to_owned(), 443))
+                        .map_err(|e| format!("speed test tunnel: {e}"));
+                };
+                let addresses = dns
+                    .resolve_host_with_cancel(HOST, 443, CONNECT_TIMEOUT, Some(cancel))
+                    .map_err(|e| format!("speed test DNS: {e}"))?;
+                let mut failure = "speed test DNS returned no addresses".to_owned();
+                for address in addresses.into_iter().take(8) {
+                    if cancel.is_cancelled() {
+                        return Err("speed test cancelled".into());
+                    }
+                    match dial(&TargetAddr::Ip(address)) {
+                        Ok(stream) => return Ok(stream),
+                        Err(error) if error.retryable_dial() => {
+                            failure = format!("speed test tunnel: {error}");
+                        }
+                        Err(error) => return Err(format!("speed test tunnel: {error}")),
+                    }
                 }
-                .map_err(|e| format!("speed test tunnel: {e}"))
-            }),
+                Err(failure)
+            }
         }
     }
 
@@ -141,7 +182,7 @@ impl Path {
             .map_err(|e| format!("speed test TLS: {e}"))?;
         let tag = match &self.0 {
             Transport::Direct(_) => None,
-            Transport::Proxy(p) => Some(p.tag().to_owned()),
+            Transport::Proxy { outbound, .. } => Some(outbound.tag().to_owned()),
         };
         let result = measure(&mut tls, tag)?;
         if cancel.is_cancelled() {
@@ -397,9 +438,10 @@ mod tests {
                     .into_iter()
                     .find(|x| x.tag == "tunnel")
                     .unwrap();
-                let proxy = Path(Transport::Proxy(Arc::new(
-                    HttpOutbound::new(entry).unwrap(),
-                )));
+                let proxy = Path(Transport::Proxy {
+                    outbound: Arc::new(HttpOutbound::new(entry).unwrap()),
+                    dns: None,
+                });
                 let dial = DialContext::current().for_role(DnsRole::ProxyServer);
                 let result = dial.scope(|| proxy.open(token));
                 assert!(result.is_err() && token.is_cancelled());

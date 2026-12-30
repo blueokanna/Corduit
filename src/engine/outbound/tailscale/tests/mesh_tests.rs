@@ -285,7 +285,9 @@ fn private_pair(path: Path) {
         registered(&client, 1);
         Some(bridge)
     } else {
-        if delayed {
+        if delayed || cross {
+            // Cross-region routing requires a registered publisher in its
+            // advertised home. Before that, fallback to region 1 is valid.
             registered(&server, 2);
         }
         None
@@ -442,6 +444,11 @@ fn private_pair(path: Path) {
     let peer = &status.peers[0];
     assert_eq!(peer.name, "host2.mesh");
     assert!(peer.session_valid);
+    if cross {
+        let status = server.mesh_status().unwrap();
+        assert_eq!(status.peers[0].selected_derp, Some(2));
+        assert!(status.peers[0].session_valid);
+    }
     assert_eq!(
         peer.selected_derp,
         match path {

@@ -1,0 +1,66 @@
+Windows x64 with two separate Tailscale derper 1.104.4 servers on loopback.
+Each run stops region 1 during IPv4 traffic and region 2 during IPv6 traffic.
+Datagram counts are grouped by submission before termination and after exit.
+Every JSON line follows the digest of its original log. Queue drops count link copies.
+
+cf7b098850d14e5c93252f9d91b92a60f78ed98daecef47554e52188b7f7f3fc  corduit-052-hot14.dll
+5a88fed1d5b95dcb7933c334df5c32ed4f7a6e12cced08a3badf268abadc7ce8  suite-052-hot14.exe
+
+56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65 derper-1.104.4.exe
+cf7b098850d14e5c93252f9d91b92a60f78ed98daecef47554e52188b7f7f3fc corduit-052-hot14.dll
+
+131b099aed03e36c0b3df2ad3c7dd7c0d6ee36a947548d204240148d3d201e6e  hot14-cut-1.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1165, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1152, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+b836fc7c812bcba0617e883ea5a7f0f91e610071727c00920fe18b37ec14fe96  hot14-cut-2.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1179, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1196, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 1}
+
+ca0d8b2502fb1c30ec3606c5c043edb4710ea43a76f2c1894ca80aabf16f59ba  hot14-cut-3.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1175, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1151, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+5fcda2dbb59f1a92215b79a985c9b1c3c66f76a7c8c8a05911638be7c6d3d694  hot14-cut-4.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1185, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 1}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1145, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 3}
+
+5dde220cb3761ea401be461e97fd7bd1a5cf01724a13bafdd149a66677a25092  hot14-cut-5.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1191, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 1}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1160, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 7}
+
+a0ab2655d86d7a595a577c18a2065ba3ad33fdda013de463a16c865bf3ca1cfc  hot14-cut-6.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1162, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 2}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1165, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 5}
+
+8d63b7b2baf1c918b56ee747c5fac0ac6c7a85b03ed392818fedcf12070ba03b  hot14-cut-7.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1214, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1167, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 1}
+
+aa8007e1fd863b66fd8f67f96ffbf5c7d4ce92ecc1e1587ef7b13667dbac7c20  hot14-cut-8.log
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"stopped": 1, "host": "100.64.7.2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1180, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 3}
+{"stopped": 2, "host": "fd01:7::2", "tcp_bytes_each": 524319, "tcp_finish_ms": 1157, "udp_sent": [8, 8], "udp_delivered": [8, 8], "udp_echoed": [8, 8]}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 6}

@@ -1,0 +1,56 @@
+Android API 35 x86_64. IPv4 default routes captured immediately before the discovery probe.
+Each snapshot contains ip addr, all IPv4 route tables, ip rule and dumpsys connectivity.
+Only the default route on the expected interface is reproduced. Full snapshots remain local.
+The hot15 strict run predates snapshot capture. Its probes are in android-hot15-strict.txt.
+The strict runs used the same Java probe. They predate --discovery-interface in the Python verifier.
+
+[hot15-radio-normal]
+b2df7d967fac7bd0b3e675425d5c9b3cbaa40b3b00e830980492f054c0cd5d9e  app-debug.apk
+2b0de316b25009450bc93a2c5cd4ffbe25ea896fa0ebfd4ae711da1fbbd037c0  hot15-radio-normal-vpn.log
+6c69694191a63145df1abd50af071a6ba17d39ba3ae7c8cb9c81eab8e2b29ad7  cellular-before-app.txt
+Cellular network connected before APK installation
+No mobile registration yet, resetting emulator radio before installation 1
+Removed probe and verified empty reverse mappings and counter chains
+812ba347e4ab1cb5c72da1daa83a327ac25a41cf9f4871cbd4a899a223cb1754  wlan0-underlay.json
+VPN network 103
+WIFI default network 102
+default via 10.0.2.2 dev wlan0 table wlan0 proto static
+c33ca4125020955aae86ce78b05aacce33e21d072bda70a4644c18e936da294e  wifi-discovery.json
+59a92f5d1de7da6fe2ecab6ea856187fb6d44159a15ef1382946110e22ae23b3  eth0-underlay.json
+VPN network 103
+MOBILE default network 101
+default via 10.0.2.2 dev eth0 table eth0 proto static mtu 1500
+b5f76bf35d205b6c0d6815dc190eeea73e9485f06cd9cf2bdffb4c973a0ab9ad  cellular-discovery.json
+
+[hot19-ready-normal]
+79cea5fcee11027fb1bb412198d7a43fdc6a61958706ab20f1e7492ea8d4beb4  app-debug.apk
+1dfd6b1dd44e4d17ca997ef4069a31faa84f28fde98cdbad5d2280aa7562c6a3  hot19-ready-normal-vpn.log
+5985162a77fb199d96a069a44c982a9a8b6cc2d6c693e14b2cdc9b6ebbf2dd90  cellular-before-app.txt
+Cellular network connected before APK installation
+Phone service and SIM ready
+Verified both physical networks before installing VPN
+Removed probe and verified empty reverse mappings and counter chains
+f086c17a9a4b601c8b0432d3f42cfe5f4342ac4156a6a2244ce05a74e4290b6f  wlan0-underlay.json
+VPN network 103
+WIFI default network 102
+default via 10.0.2.2 dev wlan0 table wlan0 proto static
+41ed77481d438aeeb4c89f398d70dc858fe77ef8dac8c39da912f0793947afa0  wifi-discovery.json
+749aeb483789f684d64afca51dee304649cfd0dde4760f5f950f48b3f5818f60  eth0-underlay.json
+VPN network 103
+MOBILE default network 101
+default via 10.0.2.2 dev eth0 table eth0 proto static mtu 1500
+1b5b64d76f9e87bfe352cdf96b31f52253060ddf6099a351b7f24ef498910e1e  cellular-discovery.json
+
+[hot19-strict]
+79cea5fcee11027fb1bb412198d7a43fdc6a61958706ab20f1e7492ea8d4beb4  app-debug.apk
+8b85add28090c664f874a60460c32fe1d5c7066ed08e091154e3da9c27780368  hot19-strict-strict.log
+2b12ef7a65edaa8cfaa7249612d16756a1fad6cd0bfdc2085d47f755123f3dcc  wlan0-underlay.json
+VPN network 102
+WIFI default network 100
+default via 10.0.2.2 dev wlan0 table wlan0 proto static
+7d55d3cbf464cd2fa4eb30042705984021175bb7a0288f1963163fb6c2f2f93d  wifi-discovery.json
+11cd06dafd5045a1da832ebd50c5a6d71a497916d6f01d9ea12b995b203f09d5  eth0-underlay.json
+VPN network 102
+MOBILE default network 101
+default via 10.0.2.2 dev eth0 table eth0 proto static mtu 1500
+79fbdb6856f4d20d0e49c07ecf0e16cd656917352616d7ff3d44494752cfbdf1  cellular-discovery.json

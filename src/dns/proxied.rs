@@ -7,7 +7,7 @@ use crate::common::stream::BoxStream;
 use crate::common::stream::handshake::left;
 use parking_lot::Mutex;
 use recurse_x::query::QueryKey;
-use recurse_x::{Message, Resolution, Resolver};
+use recurse_x::{Message, RData, Rcode, Resolution, Resolver, RrType};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -396,7 +396,7 @@ impl ProxiedDns {
             let _ = wake.try_send(Err(io::ErrorKind::Interrupted.into()));
         });
         let mut running = 0;
-        let mut result = Err(io::Error::other("no usable DNS outbound"));
+        let mut failure = io::Error::other("no usable DNS outbound");
         for index in range {
             if cancel.is_cancelled() {
                 break;
@@ -404,7 +404,7 @@ impl ProxiedDns {
             let permit = match self.acquire() {
                 Ok(permit) => permit,
                 Err(error) => {
-                    result = Err(error);
+                    failure = error;
                     break;
                 }
             };
@@ -424,34 +424,34 @@ impl ProxiedDns {
             });
             match scheduled {
                 Ok(()) => running += 1,
-                Err(error) => result = Err(error),
+                Err(error) => failure = error,
             }
         }
-        let mut failure_reply = None;
+        let mut best = None;
         for _ in 0..running {
-            result = rx
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-            if cancel.is_cancelled() || Instant::now() >= end {
-                break;
-            }
-            if let Ok(answer) = &result {
-                // A fast SERVFAIL or REFUSED must not preempt a usable answer.
-                // Preserve the upstream error for wire clients if every peer fails.
-                if matches!(
-                    answer.data.rcode,
-                    recurse_x::Rcode::NOERROR | recurse_x::Rcode::NXDOMAIN
-                ) {
-                    failure_reply = None;
+            match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(Ok(answer)) if !cancel.is_cancelled() && Instant::now() < end => {
+                    let quality = reply_quality(&answer.data);
+                    if best
+                        .as_ref()
+                        .is_none_or(|(previous, _)| quality > *previous)
+                    {
+                        best = Some((quality, answer));
+                    }
+                    if quality == ReplyQuality::Positive {
+                        break;
+                    }
+                }
+                Ok(Err(error)) if !cancel.is_cancelled() => failure = error,
+                _ => {
+                    failure = io::ErrorKind::TimedOut.into();
                     break;
                 }
-                failure_reply.get_or_insert_with(|| answer.clone());
             }
         }
         cancel.cancel();
         self.check_network(network)?;
-        left(end)?;
-        failure_reply.map_or(result, Ok)
+        best.map(|(_, answer)| answer).ok_or(failure)
     }
 
     fn resolve_range(
@@ -799,6 +799,39 @@ impl ProxiedDns {
                 Err(io::ErrorKind::TimedOut.into())
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReplyQuality {
+    Error,
+    NxDomain,
+    NoData,
+    Positive,
+}
+
+fn reply_quality(answer: &Resolution) -> ReplyQuality {
+    match answer.rcode {
+        Rcode::NXDOMAIN => ReplyQuality::NxDomain,
+        Rcode::NOERROR => {
+            let positive = match answer.rr_type {
+                RrType::A | RrType::AAAA => answer.answers.iter().any(|rr| {
+                    rr.class == answer.class
+                        && matches!(
+                            (answer.rr_type, rr.rr_type, &rr.rdata),
+                            (RrType::A, RrType::A, RData::A(_))
+                                | (RrType::AAAA, RrType::AAAA, RData::Aaaa(_))
+                        )
+                }),
+                _ => !answer.answers.is_empty(),
+            };
+            if positive {
+                ReplyQuality::Positive
+            } else {
+                ReplyQuality::NoData
+            }
+        }
+        _ => ReplyQuality::Error,
     }
 }
 

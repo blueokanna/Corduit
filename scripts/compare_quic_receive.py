@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 BASE = '4a4aeb9c424d7961d0f752416d04a9a51fab4c9e'
 BASE_HASH = '08f911f4a78457794e2907b5791b4448e93c43951786c407a32a61eaa83643e6'
-DRIVER = ROOT / 'benches/relay/quic_receive.rs'
+DRIVER = ROOT / 'benches/relay/Code/quic_receive.rs'
 QUEUE = ROOT / 'src/protocol/quic/transport/receive.rs'
 CASES = {'single': (1152, 1, 65536), 'burst': (1152, 32, 2048),
          'reverse': (1152, 512, 8), 'small': (64, 64, 4096), 'tiny': (1, 512, 512)}

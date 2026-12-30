@@ -96,9 +96,25 @@ pub struct RegionStatus {
     pub peer_gone: u64,
 }
 
+// Only redundant datagrams cross two worker queues. Share their existing
+// allocation without adding reference counting to ordinary relay traffic.
+enum Payload {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl AsRef<[u8]> for Payload {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
 struct Packet {
     dst: [u8; 32],
-    data: Vec<u8>,
+    data: Payload,
     // Only private WireGuard transport is bound to an authenticated link.
     connection: u64,
     created: Instant,
@@ -166,6 +182,7 @@ struct WorkerIo {
 #[derive(Default)]
 pub(super) struct Relays {
     home: Option<i64>,
+    pub(super) redundant_udp: bool,
     // Private rosters have no control server to announce a home change.
     // Both sides try the same configured region order during an outage.
     private_regions: Vec<i64>,
@@ -178,6 +195,24 @@ pub(super) struct Relays {
 }
 
 impl Relays {
+    // Both local IP stacks emit UDP directly after the IP header. Never
+    // replicate TCP, keepalives, discovery or handshake traffic.
+    pub(super) fn protects_udp(&self, packet: &[u8]) -> bool {
+        self.redundant_udp
+            && self.private_regions.len() >= 2
+            && match packet.first().map(|b| b >> 4) {
+                Some(4) => {
+                    packet.len() >= 28
+                        && packet[0] == 0x45
+                        && packet[9] == 17
+                        && packet[6] & 0x3f == 0
+                        && packet[7] == 0
+                }
+                Some(6) => packet.len() >= 48 && packet[6] == 17,
+                _ => false,
+            }
+    }
+
     pub(super) fn available(&self) -> bool {
         self.home.is_some()
     }
@@ -213,19 +248,28 @@ impl Relays {
         self.retiring.push(link.worker);
     }
 
-    pub(super) fn sync(&mut self, map: &Netmap, private: bool) {
+    pub(super) fn sync(&mut self, snapshot: &ControlMap, private: bool) {
+        let map = &snapshot.network;
         self.home = map.home_region().map(|r| r.id);
         self.private_regions.clear();
         self.managed_regions.clear();
         if private {
             self.private_regions.extend(map.derp.keys().copied());
         } else {
-            self.managed_regions
-                .extend(map.derp.values().filter(|r| r.can_relay()).map(|r| r.id));
+            self.managed_regions.extend(
+                map.derp
+                    .values()
+                    .chain(snapshot.peer_only.values())
+                    .filter(|r| r.can_relay())
+                    .map(|r| r.id),
+            );
+            if !snapshot.peer_only.is_empty() {
+                self.managed_regions.sort_unstable();
+            }
         }
         for i in (0..self.links.len()).rev() {
             let l = &self.links[i];
-            if map.derp.get(&l.region.id) != Some(l.region.as_ref())
+            if snapshot.region(l.region.id) != Some(l.region.as_ref())
                 || l.preferred != (Some(l.region.id) == self.home)
             {
                 self.retire(i);
@@ -266,14 +310,36 @@ impl Relays {
     /// region. Managed peers continue using their advertised home region.
     pub(super) fn confirmed(&self, peer: &mut PeerState, source: Option<Source>) {
         peer.relay_connection = 0;
+        peer.relay_region = 0;
         if let Some(from) = source.filter(|s| self.private_regions.contains(&s.region)) {
             peer.relay_connection = from.connection;
+            peer.relay_region = from.region;
             peer.relay_override = if from.region == peer.info.home_derp {
                 0
             } else {
                 from.region
             };
         }
+    }
+
+    pub(super) fn confirm_responder(&self, peer: &mut PeerState, mut source: Option<Source>) {
+        let connection = std::mem::take(&mut peer.unconfirmed_connection);
+        // Confirmation authenticates the keypair. Which copy wins the race
+        // must not change the region that completed the handshake. A retired
+        // connection cannot be revived, even under the same region ID.
+        if self.redundant_udp
+            && connection != 0
+            && let Some(from) = &mut source
+            && from.connection != connection
+            && let Some(link) = self.links.iter().find(|link| {
+                link.stats.connection.load(Ordering::Acquire) == connection
+                    && link.stats.state.load(Ordering::Acquire) == CONNECTED
+            })
+        {
+            from.region = link.region.id;
+            from.connection = connection;
+        }
+        self.confirmed(peer, source);
     }
 
     /// Losing our TLS connection may have delivered PeerGone to the other
@@ -289,6 +355,36 @@ impl Relays {
                 link.region.id == region
                     && link.stats.connection.load(Ordering::Acquire) == peer.relay_connection
             })
+    }
+
+    // A service reply can outlive the primary connection that carried its
+    // request. An alternate can still deliver the existing session's UDP
+    // ciphertext. Do not bind that reply to a replacement TLS connection
+    // in the original region or change the peer's negotiated return path.
+    fn udp_paths(&self, peer: &PeerState) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let selected = self.selected(peer);
+        let original = peer.relay_region;
+        let confirmed = peer.relay_connection;
+        std::iter::once(selected)
+            .chain(
+                self.private_regions
+                    .iter()
+                    .copied()
+                    .filter(move |&id| id != selected),
+            )
+            .filter_map(move |id| {
+                let i = self.links.iter().position(|l| l.region.id == id)?;
+                let stats = &self.links[i].stats;
+                let connection = stats.connection.load(Ordering::Acquire);
+                (connection != 0
+                    && (id != original || (connection == confirmed && id == selected))
+                    && stats.state.load(Ordering::Acquire) == CONNECTED)
+                    .then_some((i, connection))
+            })
+    }
+
+    pub(super) fn has_udp_path(&self, peer: &PeerState) -> bool {
+        peer.use_derp && peer.relay_connection != 0 && self.udp_paths(peer).next().is_some()
     }
 
     pub(super) fn route(&self, peer: &PeerState) -> Option<i64> {
@@ -323,15 +419,21 @@ impl Relays {
     /// routes or a direct path. The queue outlives a TLS reconnect, so a
     /// notification must match both the selected region and its live socket.
     pub(super) fn peer_gone(&self, index: usize, connection: u64, peer: &mut PeerState) {
-        if !self.private_regions.is_empty()
+        if connection != 0
+            && !self.private_regions.is_empty()
             && peer.use_derp
             && self.links[index].stats.connection.load(Ordering::Acquire) == connection
             && self.links[index].region.id == self.selected(peer)
         {
-            if peer.tunnel.session.is_some() {
+            let lost = self.links[index].region.id;
+            self.advance_peer(peer);
+            let alternate = self.redundant_udp
+                && lost == peer.relay_region
+                && self.selected(peer) != lost
+                && self.has_udp_path(peer);
+            if peer.tunnel.session.is_some() && !alternate {
                 peer.activity = Activity::Departed;
             }
-            self.advance_peer(peer);
         }
     }
 
@@ -357,7 +459,7 @@ impl Relays {
             }
             return None;
         }
-        let region = Arc::new(runtime.netmap.lock().derp.get(&id)?.clone());
+        let region = Arc::new(runtime.netmap.lock().region(id)?.clone());
         let preferred = self.home == Some(id);
         let limit = (keys.mtu + 48).max(1500);
         let capacity = (QUEUE_BYTES / limit).clamp(1, 128);
@@ -486,7 +588,8 @@ impl Relays {
                 let _ = self.retiring.swap_remove(i).join();
             }
         }
-        let serving = !self.private_regions.is_empty() && !keys.services.is_empty();
+        let serving =
+            !self.private_regions.is_empty() && (!keys.services.is_empty() || self.redundant_udp);
         for i in (0..self.links.len()).rev() {
             let l = &self.links[i];
             if l.worker.is_finished() || (!serving && !l.preferred && l.used.elapsed() > IDLE) {
@@ -559,8 +662,8 @@ fn pump(
     };
     publish(unhealthy);
     while !stop.is_cancelled() && !client.is_closed() {
-        // Neither incoming datagrams nor an endless stream of PeerGone events
-        // prove that the write path works. Only a matching Pong clears a ping.
+        // Inbound traffic alone cannot confirm that our writes reach DERP.
+        // Only a matching Pong clears an outstanding ping.
         let now = Instant::now();
         if now >= next_ping {
             if client.keepalive().is_err() {
@@ -576,15 +679,16 @@ fn pump(
             if stop.is_cancelled() {
                 return;
             }
-            if !p.current(runtime, connection) || client.send_packet(&p.dst, &p.data).is_err() {
+            if !p.current(runtime, connection)
+                || client.send_packet(&p.dst, p.data.as_ref()).is_err()
+            {
                 stats.send_drops.fetch_add(1, Ordering::Relaxed);
                 if client.is_closed() {
                     return;
                 }
             }
             if n == 32 || Instant::now() >= send_until {
-                // The sender may already have more work queued. Give input
-                // one turn without waiting for another send notification.
+                // A single wake can cover more packets than one send turn.
                 io.wake.disarm();
                 break;
             }
@@ -626,6 +730,66 @@ fn pump(
 }
 
 impl DataDriver {
+    /// Queue the same authenticated WireGuard datagram on two live TLS links.
+    /// Each copy carries the same receiver index and counter, so only the first
+    /// can pass the session's replay window, even across a concurrent rekey.
+    pub(super) fn enqueue_redundant_udp(
+        &mut self,
+        dst: &[u8; 32],
+        data: Vec<u8>,
+        service_revision: Option<u64>,
+    ) {
+        let Some(generation) = self.seen_generation else {
+            return;
+        };
+        let Some(peer) = self.peers.get_mut(dst) else {
+            return;
+        };
+        if peer.relay_connection == 0
+            || !self.derp.redundant_udp
+            || !peer.use_derp
+            || self.derp.private_regions.len() < 2
+            || peer.activity.stale(Instant::now())
+        {
+            return;
+        }
+        let Some(data) = Packet::payload(data, (self.keys.mtu + 48).max(1500)) else {
+            return;
+        };
+        let (first, second) = {
+            let mut paths = self.derp.udp_paths(peer);
+            let Some(first) = paths.next() else { return };
+            (first, paths.next())
+        };
+        let created = Instant::now();
+        let mut send = |(i, connection): (usize, u64), data| {
+            let link = &mut self.derp.links[i];
+            link.used = created;
+            if link
+                .send(Packet {
+                    dst: *dst,
+                    data,
+                    connection,
+                    created,
+                    generation,
+                    service_revision,
+                })
+                .is_ok()
+            {
+                peer.activity.sent(created);
+            } else {
+                link.stats.send_drops.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        if let Some(other) = second {
+            let data = Arc::new(data);
+            send(first, Payload::Shared(data.clone()));
+            send(other, Payload::Shared(data));
+        } else {
+            send(first, Payload::Owned(data));
+        }
+    }
+
     pub(super) fn enqueue_relay(
         &mut self,
         dst: &[u8; 32],
@@ -670,7 +834,7 @@ impl DataDriver {
         let admitted = link
             .send(Packet {
                 dst: *dst,
-                data,
+                data: Payload::Owned(data),
                 connection,
                 created: link.used,
                 generation,
@@ -679,11 +843,8 @@ impl DataDriver {
             .is_ok();
         if !admitted {
             link.stats.send_drops.fetch_add(1, Ordering::Relaxed);
-        } else if expects_reply {
-            // Only nonempty transport data expects a passive keepalive.
-            if let Some(peer) = self.peers.get_mut(dst) {
-                peer.activity.sent(link.used);
-            }
+        } else if expects_reply && let Some(peer) = self.peers.get_mut(dst) {
+            peer.activity.sent(link.used);
         }
         admitted
     }
@@ -754,14 +915,12 @@ pub(super) mod tests {
             courierust::courierust_net::outbound::generation(),
             serving,
         ));
-        runtime.netmap.lock().derp.insert(
-            1,
-            DerpRegion {
-                id: 1,
-                nodes,
-                no_measure_no_home: false,
-            },
-        );
+        runtime
+            .netmap
+            .lock()
+            .network
+            .derp
+            .insert(1, DerpRegion { id: 1, nodes });
         let node_private = key::generate_private_key().unwrap();
         let keys = DriverKeys {
             node_private,
@@ -803,7 +962,7 @@ pub(super) mod tests {
     fn queued() -> Packet {
         Packet {
             dst: [1; 32],
-            data: vec![0; 1500],
+            data: Payload::Owned(vec![0; 1500]),
             connection: 0,
             created: Instant::now(),
             generation: 0,
@@ -859,7 +1018,7 @@ pub(super) mod tests {
         let addr = client.local_addr().unwrap();
         let private = key::generate_private_key().unwrap();
         let remote = key::public_from_private(&private);
-        d.runtime.netmap.lock().peers.insert(
+        d.runtime.netmap.lock().network.peers.insert(
             2,
             Peer {
                 id: 2,
@@ -985,11 +1144,9 @@ pub(super) mod tests {
         assert!(d.handshake_indices.is_empty() && d.timer_work.is_empty());
     }
 
-    #[test]
-    fn derp_peer_gone_and_health_only_change_the_affected_private_path() {
-        let mut d = driver(vec![]);
+    fn install_remote(d: &mut DataDriver) -> [u8; 32] {
         let remote = key::public_from_private(&key::generate_private_key().unwrap());
-        d.runtime.netmap.lock().peers.insert(
+        d.runtime.netmap.lock().network.peers.insert(
             2,
             Peer {
                 id: 2,
@@ -1004,7 +1161,205 @@ pub(super) mod tests {
         );
         d.runtime.generation.fetch_add(1, Ordering::Release);
         d.sync_netmap();
-        // Only the receiver and the region state are needed for this test.
+        remote
+    }
+
+    #[test]
+    fn derp_peer_only_destination_survives_deltas_but_not_revocation() {
+        let mut d = driver(vec![]);
+        let remote = install_remote(&mut d);
+        let mut snapshot = ControlMap::default();
+        let json = |s: &str| nextjson::from_str(s).unwrap();
+        snapshot
+            .apply(&json(
+                r#"{"DERPMap":{"Regions":{
+            "1":{"RegionID":1,"NoMeasureNoHome":true,"Nodes":[{"HostName":"peer.example"}]},
+            "2":{"RegionID":2,"Nodes":[{"HostName":"local.example"}]}
+        }}}"#,
+            ))
+            .unwrap();
+        snapshot.apply(&json(r#"{"Node":{"HomeDERP":1}}"#)).unwrap();
+        d.derp.sync(&snapshot, false);
+        assert_eq!(d.derp.home, Some(2));
+        assert_eq!(d.derp.route(&d.peers[&remote]), Some(1));
+        snapshot.apply(&json(r#"{"DERPMap":{"Regions":{"2":{"RegionID":2,"Nodes":[{"HostName":"local.example"}]}}}}"#)).unwrap();
+        d.derp.sync(&snapshot, false);
+        assert_eq!(d.derp.route(&d.peers[&remote]), Some(2));
+        assert!(snapshot.region(1).is_none());
+    }
+
+    #[test]
+    fn derp_redundancy_only_covers_unfragmented_private_udp() {
+        let mut relays = Relays::default();
+        relays.private_regions.extend([1, 2]);
+        let mut v4 = [0u8; 28];
+        let mut v6 = [0u8; 48];
+        v4[0] = 0x45;
+        v6[0] = 0x60;
+        v4[9] = 17;
+        v6[6] = 17;
+        assert!(!relays.protects_udp(&v4));
+        relays.redundant_udp = true;
+        assert!(relays.protects_udp(&v4) && relays.protects_udp(&v6));
+        assert!(!relays.protects_udp(&v4[..27]) && !relays.protects_udp(&v6[..47]));
+        v4[6] = 0x20;
+        v6[6] = 44;
+        assert!(!relays.protects_udp(&v4) && !relays.protects_udp(&v6));
+        v4[6] = 0;
+        v4[9] = 6;
+        v6[6] = 6;
+        assert!(!relays.protects_udp(&v4) && !relays.protects_udp(&v6));
+        assert!(!relays.protects_udp(&[]) && !relays.protects_udp(&[4; 32]));
+        relays.private_regions.pop();
+        v4[9] = 17;
+        assert!(!relays.protects_udp(&v4));
+    }
+
+    fn redundant_links(d: &mut DataDriver) -> [mpsc::Receiver<Packet>; 3] {
+        d.derp.private_regions = vec![1, 2, 3];
+        d.derp.redundant_udp = true;
+        [1, 2, 3].map(|id| {
+            let (outbound, rx) = mpsc::sync_channel(1);
+            let stats = Arc::new(RegionStats::default());
+            stats.connection.store(40 + id as u64, Ordering::Release);
+            stats.state.store(CONNECTED, Ordering::Release);
+            d.derp.links.push(Link {
+                region: Arc::new(DerpRegion { id, nodes: vec![] }),
+                preferred: id == 1,
+                stats,
+                used: Instant::now(),
+                outbound,
+                wake: Arc::new(DriverWake::default()),
+                inbound: mpsc::sync_channel(1).1,
+                cancel: CancellationToken::new(),
+                worker: std::thread::spawn(|| {}),
+            });
+            rx
+        })
+    }
+
+    #[test]
+    fn derp_redundant_departures_preserve_only_a_live_alternate() {
+        let mut d = driver(vec![]);
+        let remote = install_remote(&mut d);
+        let _links = redundant_links(&mut d);
+        let peer = d.peers.get_mut(&remote).unwrap();
+        peer.tunnel.session = Some(Arc::new(WireguardSession::new(
+            crate::protocol::wireguard::TransportKeys {
+                send_key: [1; 32],
+                recv_key: [2; 32],
+                send_index: 3,
+                recv_index: 4,
+            },
+        )));
+        let primary = Some(Source {
+            key: remote,
+            region: 1,
+            connection: 41,
+        });
+        d.derp.confirmed(peer, primary);
+        d.derp.peer_gone(0, 40, peer);
+        assert!(!d.derp.needs_handshake(peer));
+        for _ in 0..2 {
+            d.derp.peer_gone(0, 41, peer);
+            assert_eq!(d.derp.selected(peer), 2);
+            assert!(d.derp.needs_handshake(peer));
+            assert!(!peer.activity.stale(Instant::now()));
+            assert_eq!(
+                d.derp.udp_paths(peer).collect::<Vec<_>>(),
+                [(1, 42), (2, 43)]
+            );
+        }
+        d.derp.links[2]
+            .stats
+            .state
+            .store(UNAVAILABLE, Ordering::Release);
+        d.derp.peer_gone(1, 42, peer);
+        assert!(matches!(peer.activity, Activity::Departed));
+        d.derp.confirmed(peer, primary);
+        d.derp.peer_gone(0, 41, peer);
+        assert!(matches!(peer.activity, Activity::Departed));
+        for state in [UNHEALTHY, UNAVAILABLE, CONNECTED] {
+            d.derp.links[1].stats.state.store(state, Ordering::Release);
+            d.derp.links[1].stats.connection.store(0, Ordering::Release);
+            d.derp.confirmed(peer, primary);
+            peer.activity = Activity::Idle;
+            d.derp.peer_gone(0, 41, peer);
+            assert!(matches!(peer.activity, Activity::Departed));
+        }
+        d.derp.links.truncate(1);
+        d.derp.confirmed(peer, primary);
+        peer.activity = Activity::Idle;
+        d.derp.peer_gone(0, 41, peer);
+        assert!(matches!(peer.activity, Activity::Departed));
+    }
+
+    #[test]
+    fn derp_redundant_copies_are_bounded_and_revoked_together() {
+        let mut d = driver_with_service(vec![], Some(Arc::new(AtomicBool::new(true))));
+        let remote = install_remote(&mut d);
+        let policy = d.runtime.policy.as_ref().unwrap();
+        *policy.lock() = Policy::private(&Netmap::default(), &HashMap::new());
+        let [primary, backup, spare] = redundant_links(&mut d);
+        let send = |d: &mut DataDriver| d.enqueue_redundant_udp(&remote, vec![4; 60], Some(0));
+        send(&mut d);
+        assert!(primary.try_recv().is_err() && backup.try_recv().is_err());
+        let first_copy = Some(Source {
+            key: remote,
+            region: 2,
+            connection: 42,
+        });
+        let peer = d.peers.get_mut(&remote).unwrap();
+        peer.unconfirmed_connection = 41;
+        d.derp.confirm_responder(peer, first_copy);
+        assert_eq!(d.derp.selected(peer), 1);
+        assert_eq!(peer.relay_connection, 41);
+        assert_eq!(peer.unconfirmed_connection, 0);
+        send(&mut d);
+        let b = backup.try_recv().unwrap();
+        assert!(spare.try_recv().is_err());
+        send(&mut d);
+        assert!(backup.try_recv().is_ok());
+        assert_eq!(d.derp.status()[0].send_drops, 1);
+        let a = primary.try_recv().unwrap();
+        assert_eq!((a.created, a.dst), (b.created, b.dst));
+        assert_eq!(a.data.as_ref(), &[4; 60]);
+        assert!(std::ptr::eq(a.data.as_ref(), b.data.as_ref()));
+        assert!(a.current(&d.runtime, 41) && b.current(&d.runtime, 42));
+        assert!(!a.current(&d.runtime, 43));
+        *d.runtime.policy.as_ref().unwrap().lock() = Policy::default();
+        assert!(!a.current(&d.runtime, 41) && !b.current(&d.runtime, 42));
+        d.derp.links[0]
+            .stats
+            .connection
+            .store(44, Ordering::Release);
+        d.derp.links[2]
+            .stats
+            .state
+            .store(UNHEALTHY, Ordering::Release);
+        send(&mut d);
+        assert!(primary.try_recv().is_err() && spare.try_recv().is_err());
+        assert_eq!(backup.try_recv().unwrap().connection, 42);
+        let peer = d.peers.get_mut(&remote).unwrap();
+        peer.unconfirmed_connection = 41;
+        d.derp.confirm_responder(peer, first_copy);
+        assert_eq!(d.derp.selected(peer), 2);
+        assert_eq!(peer.relay_connection, 42);
+        d.peers.get_mut(&remote).unwrap().use_derp = false;
+        send(&mut d);
+        assert!(backup.try_recv().is_err());
+        let peer = d.peers.get_mut(&remote).unwrap();
+        peer.use_derp = true;
+        peer.activity = Activity::Departed;
+        send(&mut d);
+        assert!(backup.try_recv().is_err());
+    }
+
+    #[test]
+    fn derp_peer_gone_and_health_only_change_the_affected_private_path() {
+        let mut d = driver(vec![]);
+        let remote = install_remote(&mut d);
+
         let (tx, inbound) = mpsc::sync_channel(65);
         let (outbound, _rx) = mpsc::sync_channel(1);
         let stats = Arc::new(RegionStats::default());
@@ -1012,7 +1367,6 @@ pub(super) mod tests {
             region: Arc::new(DerpRegion {
                 id: 1,
                 nodes: vec![],
-                no_measure_no_home: false,
             }),
             preferred: true,
             stats: stats.clone(),
@@ -1065,8 +1419,7 @@ pub(super) mod tests {
         assert_eq!(notify(&mut d, 42), 2); // late repeat from the old region
         assert!(d.peers[&remote].info.online);
         assert_eq!(d.derp.destination(1), 1); // no global failover
-        // A single wake can cover more than one turn. The driver must not
-        // sleep until every region has had a chance to empty its queue.
+
         for _ in 0..65 {
             tx.try_send((42, DerpEvent::PeerGone { source: remote }))
                 .unwrap();
@@ -1110,12 +1463,11 @@ pub(super) mod tests {
         let mut d = driver(vec![relay.clone()]);
         let extra = REGIONS as i64 + 1;
         for id in 2..=extra {
-            d.runtime.netmap.lock().derp.insert(
+            d.runtime.netmap.lock().network.derp.insert(
                 id,
                 DerpRegion {
                     id,
                     nodes: vec![relay.clone()],
-                    no_measure_no_home: false,
                 },
             );
         }
@@ -1217,7 +1569,7 @@ pub(super) mod tests {
                 links[side]
                     .send(Packet {
                         dst: ends[1 - side].keys.node_public,
-                        data: payload(side, seq).to_vec(),
+                        data: Payload::Owned(payload(side, seq).to_vec()),
                         connection: 0,
                         created: Instant::now(),
                         generation: 0,
@@ -1295,7 +1647,7 @@ pub(super) mod tests {
                 assert!(
                     link.send(Packet {
                         dst,
-                        data: payload(index).to_vec(),
+                        data: Payload::Owned(payload(index).to_vec()),
                         connection: 0,
                         created: start,
                         generation: 0,
@@ -1357,7 +1709,7 @@ pub(super) mod tests {
             assert!(
                 link.send(Packet {
                     dst: public,
-                    data: data.into(),
+                    data: Payload::Owned(data.into()),
                     connection: 0,
                     created,
                     generation: 0,
@@ -1468,7 +1820,7 @@ pub(super) mod tests {
         driver.derp.links[0]
             .send(Packet {
                 dst: public,
-                data: b"reply".as_slice().into(),
+                data: Payload::Owned(b"reply".to_vec()),
                 ..queued()
             })
             .ok()

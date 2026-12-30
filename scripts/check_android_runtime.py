@@ -10,9 +10,12 @@ import platform
 import re
 import subprocess
 
+from check_derper import check_derp_suite, checked_tests
+
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = {'arm64-v8a': 'aarch64-linux-android', 'x86_64': 'x86_64-linux-android'}
+TARGETS = {'arm64-v8a': 'aarch64-linux-android', 'armeabi-v7a': 'armv7-linux-androideabi',
+           'x86_64': 'x86_64-linux-android'}
 FIRST_HANDOVER = 'network_change_before_first_persistent_profile_retires_unknown_files'
 TESTS = [
     'failed_sniffed_fake_ip_dials_release_slots_without_client_fin',
@@ -60,23 +63,31 @@ MESH_TESTS = [
     'mesh_tcp_ipv6_recovers_when_both_acknowledgements_are_lost', 'derp_stalled_ipv4_tls_leaves_time_to_authenticate_over_ipv6',
     'derp_stalled_tls_keeps_udp_responsive_and_shutdown_interrupts_the_worker',
 ]
-DERP_TESTS = {
-    'derp_official_bidirectional_batches', 'derp_official_idle_keepalive_queue_revocation_and_ordered_load',
-    'derp_official_reconnect_switches_region_nodes_and_resumes_delivery', 'derp_official_two_clients',
-    'derp_official_two_workers_sustain_simultaneous_traffic',
-    'private_mesh_derp_upgrade_checks_observed_endpoints_over_real_udp',
-    'private_mesh_derp_upgrade_replies_in_the_callers_reachable_region',
-    'private_mesh_derp_upgrade_retries_an_unreachable_peer_home',
-    'private_mesh_derp_first_datagram_after_live_initiator_disconnect',
-    'private_mesh_derp_first_datagram_after_live_publisher_disconnect',
-    'private_mesh_derp_first_datagram_after_same_region_publisher_reconnect',
-    'private_mesh_derp_first_datagram_after_same_region_reconnect',
-    'private_mesh_derp_first_datagram_while_publisher_primary_is_registering',
-    'private_mesh_derp_only_initiator_loses_home_region', 'private_mesh_derp_only_remote_loses_home_region',
-    'private_mesh_derp_peer_restart_rekeys_before_first_new_datagram',
-    'private_mesh_two_devices_derp_cross_region', 'private_mesh_two_devices_derp_dual_stack',
-    'private_mesh_two_devices_derp_failed_home_region',
-}
+MESH_RECOVERY_TESTS = [
+    'private_mesh_learned_candidate_survives_a_lost_first_check',
+    'private_mesh_verified_contact_advances_gossip_once',
+    'mesh_udp_drains_a_relay_burst_without_growing_each_association',
+    'mesh_udp_service_accepts_bursts_and_defers_replies_when_the_byte_budget_is_full',
+    'mesh_udp_oversized_replies_never_truncate_or_consume_the_next_datagram',
+    'mesh_udp_full_queue_defers_only_unaccepted_datagrams',
+    'mesh_udp_blocked_submission_rechecks_expiry_and_disconnect',
+    'derp_redundant_departures_preserve_only_a_live_alternate',
+    'derp_redundant_copies_are_bounded_and_revoked_together',
+    'derp_redundancy_only_covers_unfragmented_private_udp',
+    'derp_peer_only_destination_survives_deltas_but_not_revocation',
+]
+TUNNEL_TESTS = [
+    'cancellable_connect_checks_socket_errors_and_returns_a_blocking_stream',
+    'racing_refills_after_asynchronous_refusals_and_reports_the_socket_error',
+    'tsubasa_validates_host_addresses_mtu_and_mode_before_dialing',
+    'tsubasa_handshake_binds_version_time_session_and_both_ephemeral_keys',
+    'tsubasa_silent_endpoint_releases_setup_on_timeout_cancel_and_disconnect',
+    'tsubasa_declarations_reports_and_size_limits_follow_the_authenticated_session',
+    'tsubasa_full_ack_and_report_share_the_peer_limit_with_pending_declarations',
+    'tsubasa_probes_obey_wire_sizes_and_session_budget',
+    'tsubasa_closes_only_on_the_current_network_and_expires_silent_peers',
+    'tsubasa::packets::tests::fragments_require_complete_disjoint_ranges_with_matching_identity',
+]
 
 
 def android_env(ndk: Path, abi='arm64-v8a') -> dict:
@@ -87,11 +98,12 @@ def android_env(ndk: Path, abi='arm64-v8a') -> dict:
     if not Path(clang).is_file():
         raise SystemExit('No NDK clang in ' + str(tools))
     target = TARGETS[abi]
+    ndk_target = 'armv7a-linux-androideabi' if abi == 'armeabi-v7a' else target
     cc = target.replace('-', '_')
     cargo = 'CARGO_TARGET_' + cc.upper()
     return {**os.environ, 'CC_' + cc: clang, 'AR_' + cc: str(tools / ('llvm-ar' + suffix)),
-            'CFLAGS_' + cc: f'--target={target}24', cargo + '_LINKER': clang,
-            cargo + '_RUSTFLAGS': f'-Clink-arg=--target={target}24 -Clink-arg=-Wl,-z,max-page-size=16384',
+            'CFLAGS_' + cc: f'--target={ndk_target}24', cargo + '_LINKER': clang,
+            cargo + '_RUSTFLAGS': f'-Clink-arg=--target={ndk_target}24 -Clink-arg=-Wl,-z,max-page-size=16384',
             'CARGO_PROFILE_TEST_DEBUG': '0', 'CARGO_INCREMENTAL': '0', 'CARGO_BUILD_JOBS': '1'}
 
 
@@ -129,16 +141,6 @@ def device_directory(serial: str, abi='arm64-v8a'):
         subprocess.run([*shell, 'test', '!', '-e', tmp], check=True, timeout=30)
 
 
-def checked_tests(text):
-    # Tracing may write between libtest's test name and status. A complete
-    # aggregate with zero failures and skips is required in addition to names.
-    tests = re.findall(r'^test (\S+) \.\.\. ', text, re.M)
-    summary = re.findall(r'^test result: ok\. (\d+) passed; 0 failed; 0 ignored;.*', text, re.M)
-    if not tests or len(set(tests)) != len(tests) or summary != [str(len(tests))]:
-        raise RuntimeError('Incomplete Android test output')
-    return tests
-
-
 def mesh_interface(ipv4):
     if (not isinstance(ipv4, IPv4Address) or ipv4.is_loopback or ipv4.is_link_local or ipv4.is_unspecified
             or ipv4.is_multicast or ipv4.is_reserved):
@@ -173,9 +175,7 @@ def run_derp(adb, runner, derper, ipv4):
         text = result.stdout.decode('utf8', errors='replace').replace('\r', '')
         print(text, flush=True)
         result.check_returncode()
-        passed = {test.rsplit('::', 1)[-1] for test in checked_tests(text)}
-        if missing := DERP_TESTS - passed:
-            raise RuntimeError(f'Incomplete Android DERP suite, missing {sorted(missing)}')
+        check_derp_suite(text, 'Android')
 
 
 def stage_snapshot_link(adb, tmp):
@@ -219,7 +219,7 @@ def run(binary: Path, serial: str, *, abi='arm64-v8a', derper=None, ipv4=None, e
         print(initial)
         if first.returncode or [name.rsplit('::', 1)[-1] for name in checked_tests(initial)] != [FIRST_HANDOVER]:
             raise SystemExit('First handover regression did not pass in a fresh process')
-        selected = TESTS + (MESH_TESTS if derper else [])
+        selected = TESTS + (MESH_TESTS + MESH_RECOVERY_TESTS + TUNNEL_TESTS if derper else [])
         result = subprocess.run([*runner[:-1], *test_env, remote,
                                  '--test-threads=1', '--include-ignored', '--skip', 'age_keys_with_go_peer', *selected],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240)

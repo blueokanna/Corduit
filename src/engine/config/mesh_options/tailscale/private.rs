@@ -10,6 +10,7 @@ pub(in crate::engine) struct PrivateMesh {
     pub port: u16,
     pub stun: Vec<SocketAddr>,
     pub cloudflare_stun: bool,
+    pub redundant_udp: bool,
     pub turn: Option<TurnOptions>,
     pub grants: HashMap<(u8, u16), Vec<IpPrefix>>,
 }
@@ -210,8 +211,8 @@ fn relay_node(derp: &Value) -> Result<DerpNode> {
         if host.parse::<IpAddr>().is_ok() {
             return Err(reject("DERP address overrides require a DNS hostname"));
         }
-        // Explicit private endpoints form a closed list. Do not disclose the
-        // name to a resolver when only one family was configured.
+        // An explicit address list is exhaustive. Do not disclose a private
+        // hostname to DNS when only one address family was supplied.
         ipv4 = ipv4.or(DerpNode::DISABLED_IPV4);
         ipv6 = ipv6.or(DerpNode::DISABLED_IPV6);
     } else if host
@@ -247,13 +248,12 @@ fn regions(derp: &Value, map: &mut Netmap) -> Result<i64> {
             1,
             DerpRegion {
                 id: 1,
-                no_measure_no_home: false,
                 nodes: vec![relay_node(derp)?],
             },
         );
         return Ok(1);
     }
-    fields(derp, &["home", "regions"])?;
+    fields(derp, &["home", "regions", "redundant-udp"])?;
     let home = port(derp, "home", 0)? as i64;
     let regions = derp
         .get("regions")
@@ -271,19 +271,7 @@ fn regions(derp: &Value, map: &mut Netmap) -> Result<i64> {
             .iter()
             .map(relay_node)
             .collect::<Result<Vec<_>>>()?;
-        if id == 0
-            || map
-                .derp
-                .insert(
-                    id,
-                    DerpRegion {
-                        id,
-                        nodes,
-                        no_measure_no_home: false,
-                    },
-                )
-                .is_some()
-        {
+        if id == 0 || map.derp.insert(id, DerpRegion { id, nodes }).is_some() {
             return Err(reject("missing or duplicate DERP region id"));
         }
     }
@@ -336,6 +324,14 @@ impl PrivateMesh {
         let public = key::public_from_private(private);
         let mut map = Netmap::default();
         let region = v.get("derp").map_or(Ok(0), |d| regions(d, &mut map))?;
+        let redundant_udp = v
+            .get("derp")
+            .and_then(|d| d.get("redundant-udp"))
+            .map_or(Some(false), Value::as_bool)
+            .ok_or_else(|| reject("derp.redundant-udp must be boolean"))?;
+        if redundant_udp && map.derp.len() < 2 {
+            return Err(reject("derp.redundant-udp requires at least two regions"));
+        }
         map.self_node = Some(SelfNode {
             id: 1,
             key: Some(public),
@@ -463,6 +459,7 @@ impl PrivateMesh {
             port: port_number,
             stun,
             cloudflare_stun,
+            redundant_udp,
             turn,
             grants,
         })
@@ -473,6 +470,26 @@ impl PrivateMesh {
 mod tests {
     use super::*;
     use crate::protocol::tailscale::filter::Policy;
+
+    #[test]
+    fn private_mesh_udp_redundancy_requires_explicit_distinct_regions() {
+        let local = key::generate_private_key().unwrap();
+        let remote = key::public_from_private(&key::generate_private_key().unwrap());
+        let parse = |derp: &str| {
+            let roster = format!(
+                r#"{{"listen-port":51820,"addresses":["100.64.0.1"],"peers":[{{"name":"peer","key":"{}","addresses":["100.64.0.2"]}}],"derp":{derp}}}"#,
+                key::format_node_public(&remote)
+            );
+            PrivateMesh::parse(&nextjson::from_str(&roster).unwrap(), &local, 1280, &[])
+        };
+        let two = r#"{"home":1,"regions":[{"id":1,"nodes":[{"host":"one.example"}]},{"id":2,"nodes":[{"host":"two.example"}]}]}"#;
+        assert!(!parse(two).unwrap().redundant_udp);
+        let enabled = two.replace("\"home\"", "\"redundant-udp\":true,\"home\"");
+        assert!(parse(&enabled).unwrap().redundant_udp);
+        assert!(parse(&enabled.replace("true", "1")).is_err());
+        assert!(parse(&enabled.replace("\"id\":2", "\"id\":1")).is_err());
+        assert!(parse(r#"{"home":1,"redundant-udp":true,"regions":[{"id":1,"nodes":[{"host":"one.example"},{"host":"two.example"}]}]}"#).is_err());
+    }
 
     #[test]
     fn private_mesh_derp_fixed_addresses_preserve_the_tls_hostname() {

@@ -16,6 +16,7 @@ import compare_quic_datagrams
 import compare_quic_receive
 import compare_solidtcp
 import check_sing_box
+from benchmark_records import RECOVERY, historical_relay
 from summarize_relay import (BUILD_PROCESSES, RECOVERY_TIMES, TCP_MIB, TRIAL_PROCESSES, check_process_samples,
                              check_recovery, check_samples, check_shutdown_samples, parse, parse_five_tcp,
                              parse_four_tcp, parse_parallel_trace, parse_shadowsocks_idle, parse_tcp_pair,
@@ -23,7 +24,7 @@ from summarize_relay import (BUILD_PROCESSES, RECOVERY_TIMES, TCP_MIB, TRIAL_PRO
 
 
 def log_path(name, extension='txt', date='2026-12-25'):
-    return Path(__file__).resolve().parents[1] / 'benches' / 'relay' / f'windows-x64-{date}-{name}.{extension}'
+    return historical_relay() / f'windows-x64-{date}-{name}.{extension}'
 
 
 def log(name, extension='txt'):
@@ -62,6 +63,18 @@ LOAD_BUILDS = {
     'ack': 'd3a21563e14d0f575227be53507d7d59032f4c6d34099bc5d90ac98764846a44',
     'native': 'c9e7f155832050e1050dd5a267d8078d1c52c2291247cbea55e22a05fe8ff835',
 }
+
+
+def previous_relay_script(name):
+    # The non-redundant outage trials used the scripts at f08fd6d. Keep the
+    # recorded inputs immutable when the live test acquires stricter assertions.
+    archived = {
+        'check_derper.py': 'b9295882ebf5ea0f30650746b2e23fb6c995be0ff7a2d0e94d4cc88e1993c7ea',
+        'check_tunnel_peers.py': '6ab79935fa0da6e08a9880d1466ebde60c410386d30f216231dcd97755b51222',
+    }
+    if name in archived:
+        return archived[name]
+    return sha256(Path(__file__).with_name(name).read_bytes().replace(b'\r\n', b'\n')).hexdigest()
 
 
 class RelayLogs(unittest.TestCase):
@@ -763,8 +776,7 @@ class RelayLogs(unittest.TestCase):
         text = (DIRECT / 'windows-052-derp-idle.txt').read_text(encoding='ascii')
         header, *trials = text.strip().split('\n\n')
         for name in ('check_derp_idle.py', 'check_derper.py', 'check_mesh_upgrade.py'):
-            raw = Path(__file__).with_name(name).read_bytes().replace(b'\r\n', b'\n')
-            self.assertIn(f'{sha256(raw).hexdigest()}  scripts/{name}', header)
+            self.assertIn(f'{previous_relay_script(name)}  scripts/{name}', header)
         self.assertEqual(len(trials), 3)
         for index, trial in enumerate(trials, 1):
             stamp, dll, peer, data = trial.splitlines()
@@ -883,8 +895,7 @@ class RelayLogs(unittest.TestCase):
         streams, single = text.split('Separate --in-flight trials')
         self.assertIn(CANCEL_DLL.replace(' ', '  '), streams)
         for name in ('check_derp_stream.py', 'check_derper.py', 'check_mesh_upgrade.py'):
-            raw = Path(__file__).with_name(name).read_bytes().replace(b'\r\n', b'\n')
-            self.assertIn(f'{sha256(raw).hexdigest()}  scripts/{name}', streams)
+            self.assertIn(f'{previous_relay_script(name)}  scripts/{name}', streams)
         rows = [json.loads(s) for s in streams.splitlines() if s.startswith('{')]
         self.assertEqual(len(rows), 4)
         self.assertEqual([r.pop('regional_drops') for r in rows], [[0, 1, 5], [0, 0, 4]] * 2)
@@ -909,8 +920,7 @@ class RelayLogs(unittest.TestCase):
         header, *runs = active.split('trial=')
         self.assertIn(IPV6_DLL.replace(' ', '  '), header)
         for name in ('check_derper.py', 'check_mesh_upgrade.py'):
-            source = Path(__file__).with_name(name).read_bytes().replace(b'\r\n', b'\n')
-            self.assertIn(f'{sha256(source).hexdigest()}  scripts/{name}', header)
+            self.assertIn(f'{previous_relay_script(name)}  scripts/{name}', header)
         self.assertEqual(len(runs), 4)
 
         def records(section):
@@ -979,9 +989,8 @@ class RelayLogs(unittest.TestCase):
             self.assertIn(f'{digest}  {path}', header)
         for name in ('derper', 'derp_stream', 'derp_idle', 'mesh_upgrade', 'mesh_guide', 'profile_paths',
                      'ipv6_proxies', 'tunnel_peers'):
-            script = Path(__file__).with_name(f'check_{name}.py')
-            digest = sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
-            self.assertIn(f'{digest}  scripts/{script.name}', header)
+            script = f'check_{name}.py'
+            self.assertIn(f'{previous_relay_script(script)}  scripts/{script}', header)
         logs = {}
         for name, contents in zip(chunks[::2], chunks[1::2], strict=True):
             self.assertNotIn(name, logs)
@@ -1188,12 +1197,34 @@ class RelayLogs(unittest.TestCase):
 
     def test_native_public_speed_separates_system_dns_and_explicit_ipv4(self):
         text = (DIRECT / 'windows-052-speed-native.txt').read_text(encoding='utf-8')
-        self.assertNotRegex(text, r'"(ip|isp|city|organization|location)"\s*:')
         header, rpc, default, full = re.split(r'\n(?:rpc|default|all)\n', text)
+        self.assertIn(NATIVE_DLL.replace(' ', '  '), rpc)
+        self.check_public_speed(text, header, rpc, default, full, 'native', True,
+                                ['HKG', 'HKG'], ['LHR', 'HKG'], ['HKG', 'LHR'])
+
+    def test_recovery_public_speed_uses_the_tested_libraries(self):
+        for batch, same_exit, rpc_sites, default_sites in [
+            ('hot15', True, ['HKG', 'HKG'], ['LHR', 'HKG']),
+            ('hot24', False, ['LHR', 'HKG'], ['HKG', 'LHR']),
+        ]:
+            with self.subTest(batch=batch):
+                text = (RECOVERY / f'windows-{batch}-speed.txt').read_text(encoding='utf-8')
+                header, rpc, default, full = re.split(r'\n\[(?:rpc|default|all)\]\n', text)
+                network = (RECOVERY / f'windows-{batch}-network.txt').read_text(encoding='utf-8')
+                bridge = (RECOVERY / f'windows-{batch}-arcadia.txt').read_text(encoding='utf-8')
+                _, standard, extended, _ = re.split(r'\n\[(?:default|all|application)\]\n', bridge)
+                for section, source in [(rpc, network), (default, standard), (full, extended)]:
+                    digest, name = section.splitlines()[0].split()
+                    self.assertRegex(source, rf'(?m)^{digest} +{re.escape(name)}$')
+                self.check_public_speed(text, header, rpc, default, full, batch, same_exit,
+                                        rpc_sites, default_sites, ['LHR', 'LHR'])
+
+    def check_public_speed(self, text, header, rpc, default, full, batch, same_exit,
+                           rpc_sites, default_sites, full_sites):
+        self.assertNotRegex(text, r'"(ip|isp|city|organization|location)"\s*:')
         self.assertIn(SING_BOX.replace(' ', '  '), header)
         script = Path(__file__).with_name('check_speed.py')
         self.assertIn(sha256(script.read_bytes().replace(b'\r\n', b'\n')).hexdigest(), header)
-        self.assertIn(NATIVE_DLL.replace(' ', '  '), rpc)
         fixture = 'fixture_dns=https://223.5.5.5/dns-query family=IPv4\n'
 
         def records(section):
@@ -1212,25 +1243,30 @@ class RelayLogs(unittest.TestCase):
         self.assertIn('RuntimeError: one or more speed paths failed', system)
         for result in (failed, passed):
             self.assertEqual((result['direct_connects'], result['proxy_connects']), (0, 1))
-        self.assertIs(passed['same_exit'], True)
+        self.assertIs(passed['same_exit'], same_exit)
         self.assertEqual([r['path'] for r in passed['results']], ['direct', 'proxy'])
-        for row in passed['results']:
-            self.assertEqual((row['server_operator'], row['server_city'], row['colo']), ('Cloudflare', 'Hong Kong', 'HKG'))
+        cities = {'HKG': 'Hong Kong', 'LHR': 'London'}
+        for row, site in zip(passed['results'], rpc_sites, strict=True):
+            self.assertEqual((row['server_operator'], row['server_city'], row['colo']),
+                             ('Cloudflare', cities[site], site))
             self.assertEqual((row['download_bytes'], row['upload_bytes'], row['exit_family']), (8 << 20, 2 << 20, 4))
             self.assertTrue(row['exit_isp_present'] and row['exit_city_present'])
             for key in ('download_mbps', 'upload_mbps', 'latency_ms'):
                 self.assertTrue(isfinite(row[key]) and row[key] > 0)
-        for name, section, sites in [('default', default, ['LHR', 'HKG']), ('all', full, ['HKG', 'LHR'])]:
-            system, ali = section.split(f'arcadia-native-{name}-ali-1.log\n')
-            self.assertIn(f'arcadia-native-{name}-live-1.log', system)
+        for name, section, sites in [('default', default, default_sites), ('all', full, full_sites)]:
+            system, ali = section.split(f'arcadia-{batch}-{name}-ali-1.log\n')
             self.assertNotIn(fixture, system)
             self.assertTrue(ali.startswith(fixture))
-            self.assertIn('Some tests failed.', system)
-            check_failure(records(system))
+            if batch == 'native':
+                self.assertIn(f'arcadia-native-{name}-live-1.log', system)
+                self.assertIn('Some tests failed.', system)
+                check_failure(records(system))
+            else:
+                self.assertEqual(records(system), [])
             self.assertIn('+1: All tests passed!', ali)
             rows = records(ali)
             self.assertEqual([(r['path'], r['connects']) for r in rows], [('direct', 0), ('proxy', 1)])
-            self.assertEqual([r['site'].split(' · ')[-1] for r in rows], sites)
+            self.assertEqual([r['site'] for r in rows], [f'Cloudflare · {cities[site]} · {site}' for site in sites])
             for row in rows:
                 self.assertEqual(set(row), {'path', 'site', 'connects', 'family', 'isp_present', 'city_present',
                                             'down_mbps', 'up_mbps', 'latency_us'})
@@ -1324,7 +1360,7 @@ class RelayLogs(unittest.TestCase):
             self.assertTrue(name.endswith('::private_mesh_three_devices_discover_each_other_over_udp'))
         self.assertTrue(repeats.strip().endswith('ADB reverse mappings restored'))
 
-    def check_android_probes(self, probes, apk, network):
+    def check_android_probes(self, probes, apk, network, require_routes=False):
         for row in probes:
             self.assertEqual((row['model'], row['sdk'], row['rounds']), ('sdk_gphone64_x86_64', '35', 2))
             self.assertEqual(row['apk_sha256'], apk)
@@ -1342,11 +1378,71 @@ class RelayLogs(unittest.TestCase):
             expected = ['192.0.2.7 captured', '2001:db8::7 captured', 'ff02::fb excluded',
                         *(f'{ip} excluded sent={interface}' for ip in targets)]
             self.assertEqual(re.findall(r'^ROUTE (.*) OK$', row['output'], re.M), expected * 2)
+            if require_routes or 'expected_interface' in row or 'ipv4_default_interfaces' in row:
+                self.assertEqual(row['expected_interface'], interface)
+                self.assertEqual(set(row['ipv4_default_interfaces']), {'before', 'after'})
+                for names in row['ipv4_default_interfaces'].values():
+                    self.assertEqual(names, sorted(set(names)))
+                    self.assertIn(interface, names)
+                    self.assertTrue(set(names) <= {'wlan0', 'eth0'})
 
     def test_android_apk_dual_stack_fake_ip_and_discovery_across_handover(self):
         text = (DIRECT / 'android-052-arcadia.txt').read_text(encoding='ascii')
-        apk, = re.findall(r'^([0-9a-f]{64})  app-debug.apk$', text, re.M)
         self.assertIn('bytes=389028815', text)
+        self.check_android_handover(text)
+
+    def test_android_debug_apk_matches_the_package_and_both_vpn_sessions(self):
+        packaging = (RECOVERY / 'android-hot19-packaging.txt').read_text(encoding='ascii')
+        package, = [json.loads(line) for line in packaging.splitlines() if line.startswith('{')]
+        libs = re.findall(r'^[a-f0-9]{64}  lib/[^/]+/librust_lib_arcadiaplus\.so$', packaging, re.M)
+        self.assertEqual(len(libs), 3)
+        self.check_android_build('hot15', package['previous'], package['previous_bytes'], libs)
+        self.check_android_build('hot19', package['apk_sha256'], package['apk_bytes'], libs)
+
+    def test_android_handover_routes_match_the_vpn_and_probe_digests(self):
+        text = (RECOVERY / 'android-hot19-routes.txt').read_text(encoding='ascii')
+        runs = re.findall(r'^\[([\w-]+)\]\n([^\[]+)', text, re.M)
+        # The first strict run preceded the external route snapshots.
+        self.assertEqual([name.split('-')[0] for name, _ in runs], ['hot15', 'hot19', 'hot19'])
+        for (name, body), mode in zip(runs, ('arcadia', 'arcadia', 'strict'), strict=True):
+            batch = name.split('-')[0]
+            source = (RECOVERY / f'android-{batch}-{mode}.txt').read_text(encoding='ascii')
+            suffix = 'vpn' if mode == 'arcadia' else 'strict'
+            for filename in ('app-debug.apk', f'{name}-{suffix}.log', 'wifi-discovery.json', 'cellular-discovery.json'):
+                entry, = re.findall(rf'^[a-f0-9]{{64}}  {re.escape(filename)}$', body, re.M)
+                self.assertIn(entry, source)
+            if mode == 'arcadia':
+                self.assertIn('Cellular network connected before APK installation', body)
+                self.assertIn('Removed probe and verified empty reverse mappings and counter chains', body)
+                if batch == 'hot19':
+                    self.assertIn('Phone service and SIM ready', body)
+                    self.assertIn('Verified both physical networks before installing VPN', body)
+            vpn, = re.findall(r'preserved (?:the Fake-IP lease on |strict )VPN network (\d+)', source)
+            self.assertEqual(re.findall(r'^VPN network (\d+)$', body, re.M), [vpn, vpn])
+            self.assertEqual(re.findall(r'^[0-9a-f]{64}  (\w+)-underlay\.json$', body, re.M), ['wlan0', 'eth0'])
+            defaults = re.findall(r'^(\w+) default network (\d+)\ndefault via 10\.0\.2\.2 dev (\w+) table \3 ',
+                                  body, re.M)
+            self.assertEqual([(kind, dev) for kind, _, dev in defaults], [('WIFI', 'wlan0'), ('MOBILE', 'eth0')])
+            self.assertEqual(len({vpn, *(net for _, net, _ in defaults)}), 3)
+            self.assertNotIn('linkdown', body)
+
+    def check_android_build(self, batch, apk, size, libs):
+        normal = (RECOVERY / f'android-{batch}-arcadia.txt').read_text(encoding='ascii')
+        strict = (RECOVERY / f'android-{batch}-strict.txt').read_text(encoding='utf8')
+        self.assertIn(f'{apk}  app-debug.apk\nbytes={size}\n', normal)
+        for entry in libs:
+            self.assertIn(entry, normal)
+        self.check_android_handover(normal, require_routes=True)
+        self.check_android_strict(strict, normal)
+        for mode, text in [('corduit', normal), ('strict', strict)]:
+            filename = f'2026-12-30-android-api35-{mode}-0.5.2-{batch}.json'
+            self.assertRegex(text.strip().splitlines()[-1], rf'^[a-f0-9]{{64}}  {re.escape(filename)}$')
+        for phase in ('wifi', 'cellular'):
+            for text in (normal, strict):
+                self.assertRegex(text, rf'(?m)^[a-f0-9]{{64}}  {phase}-discovery\.json$')
+
+    def check_android_handover(self, text, require_routes=False):
+        apk, = re.findall(r'^([0-9a-f]{64})  app-debug\.apk$', text, re.M)
         self.assertIn('Verified using v2 scheme (APK Signature Scheme v2): true', text)
         for abi in ('arm64-v8a', 'x86_64', 'armeabi-v7a'):
             self.assertRegex(text, rf'(?m)^[a-f0-9]{{64}}  lib/{abi}/librust_lib_arcadiaplus.so$')
@@ -1356,7 +1452,7 @@ class RelayLogs(unittest.TestCase):
         self.assertEqual({path.split('/')[1] for path in libs}, {'arm64-v8a', 'x86_64'})
         network, = re.findall(r'preserved the Fake-IP lease on VPN network (\d+) and released the VPN on stop\.', text)
         *probes, fixture = [json.loads(line) for line in text.splitlines() if line.startswith('{')]
-        self.check_android_probes(probes, apk, network)
+        self.check_android_probes(probes, apk, network, require_routes)
         before, _, after, _ = probes
         self.assertIsNone(before['previous_fake_ip'])
         lease = before['fake_ip']
@@ -1378,9 +1474,12 @@ class RelayLogs(unittest.TestCase):
     def test_android_strict_dns_captures_unicast_but_keeps_discovery_on_the_lan(self):
         text = (DIRECT / 'android-052-strict.txt').read_text(encoding='utf-8')
         normal = (DIRECT / 'android-052-arcadia.txt').read_text(encoding='ascii')
+        self.assertIn("Cannot find ('Import from URL'", text)
+        self.check_android_strict(text, normal)
+
+    def check_android_strict(self, text, normal):
         apk, = re.findall(r'^([0-9a-f]{64})  app-debug\.apk$', normal, re.M)
         self.assertIn(apk + '  app-debug.apk', text)
-        self.assertIn("Cannot find ('Import from URL'", text)
         self.assertIn('UI saved requireEncryptedDns=true', text)
         settings, = re.findall(r'^VPN (\{.*\})$', text, re.M)
         self.assertEqual(json.loads(settings), {'protectDns': 'true', 'allowLan': 'false', 'interceptDns': 'true'})
@@ -1536,10 +1635,9 @@ class RelayLogs(unittest.TestCase):
             exits = check_shutdown_samples(lines, read('-shutdown.csv'))
             for phase, count in zip(('download', 'duplex'), wins, strict=True):
                 self.assertEqual(sum(winning_rounds(rows['candidate'], rows['reference'], phase + '_MiB_s')), count)
-            records = [dict(field.split('=') for field in line.split()) for line in lines[4:]]
             for i, name in enumerate(('candidate', 'reference')):
                 self.assertEqual(len(exits[name]), 8)
-                self.assertEqual(median(int(r['loaded_private']) for r in records if r['name'] == name), memory[i])
+                self.assertEqual(median(r['loaded_private'] for r in rows[name]), memory[i])
                 elapsed = sum(r['download_ns'] for r in rows[name])
                 self.assertAlmostEqual(2048e9 / elapsed, rates[i], places=2)
 

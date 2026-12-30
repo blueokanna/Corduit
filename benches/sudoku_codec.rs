@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 mod allocations {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
-    include!("relay/allocation_counter.rs");
+    include!("relay/Code/allocation_counter.rs");
 
     pub(super) fn counts() -> (usize, usize) {
         TOTAL.get()

@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BENCH = ROOT / 'benches/relay'
+BENCH = ROOT / 'benches/relay/Code'
 
 
 class Workload(NamedTuple):

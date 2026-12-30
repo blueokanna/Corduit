@@ -15,10 +15,18 @@ const WAIT: Duration = Duration::from_secs(8);
 fn speed_path_direct_and_connect_use_one_verified_tls_session_each() {
     use crate::engine::{Corduit, config::Config, speed::Path};
     let peer = Peer::new();
-    for proxy in [false, true] {
+    for (proxy, concurrent_dns) in [(false, false), (true, false), (true, true)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let config=Config::import_yaml(&format!("proxies:\n  - {{name: tunnel, type: http, server: 127.0.0.1, port: {}}}\nrules: ['MATCH,tunnel']",address.port())).unwrap();
+        let dns = if concurrent_dns {
+            "\nhosts: {speed.cloudflare.com: 192.0.2.44}\ndns: {use-hosts: true, concurrent-encrypted-dns: true, nameserver: ['https://192.0.2.53/dns-query', 'https://192.0.2.54/dns-query']}"
+        } else {
+            ""
+        };
+        let config = Config::import_yaml(&format!(
+            "proxies:\n  - {{name: tunnel, type: http, server: 127.0.0.1, port: {}}}\nrules: ['MATCH,tunnel']{dns}",
+            address.port()
+        )).unwrap();
         let engine = Corduit::new(config.config).unwrap();
         let dial = DialContext::new(Some(Arc::new(Local(address))), false);
         let path = if proxy {
@@ -55,7 +63,11 @@ fn speed_path_direct_and_connect_use_one_verified_tls_session_each() {
                 let mut lines = std::io::BufReader::new(&socket).lines();
                 assert_eq!(
                     lines.next().unwrap().unwrap(),
-                    "CONNECT speed.cloudflare.com:443 HTTP/1.1"
+                    if concurrent_dns {
+                        "CONNECT 192.0.2.44:443 HTTP/1.1"
+                    } else {
+                        "CONNECT speed.cloudflare.com:443 HTTP/1.1"
+                    }
                 );
                 while !lines.next().unwrap().unwrap().is_empty() {}
                 socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();

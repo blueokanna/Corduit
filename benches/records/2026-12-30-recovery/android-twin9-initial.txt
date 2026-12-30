@@ -1,0 +1,22 @@
+Two disposable Android API 35 x86_64 emulators. LocalSend 1.19.1 for Android x64.
+Wi-Fi counters match UDP multicast packets to 224.0.0.167:53317 and TCP bytes to the peer listener on port 53317.
+The first counter set belongs to the sender and the second to the receiver.
+137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a  LocalSend-1.19.1-android-x64.apk
+a6b41c742782e6c1315e8432ed6e63c298b1d70102ffa23f4b5630bf84c2d06c  probe.apk
+73ce0ca6ea4770cb72c7bf5fe1c370b7ea2f71bbf016438df217f9f5d7ea5a5f  localsend-pair.py
+65a76c3101b757101e54fe5f675b2864f17fc18a93e831463635a3bb054ba9a9  lan-run.py
+b6b1b655133ce55c8f84906e5dc8e580d3dda53f307e5bae0a26daeddfab96e5  verify_android_localsend.py
+aa7c2384f323af88310f9323ac8f17a8b644ec4cd20dcdff41813841d9646372  UiTree.java
+21e26e72906e6c6403d57e6695430ec6b27b5999d95f87e0d3ba633b308b7748  results.jsonl
+2f380332cc86e057dc20e7b52280f0a68ad78d84c33a997bb3187b61e8013011  Lan5640-flutter.txt
+7f470e673ee883d12d763bc3b90946a4d4f6d37cffe3072c11ea3db8470ede56  Lan5640-routes.txt
+1e8b59f9162d71a6e9bfd3b1c9c7da6c38da8dbd786d3bd2d7743b7a0443d5c2  Lan5640.png
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Lan5642-flutter.txt
+ad2dfb6a602a206cf6f1a70c8305919c83590ab3e8f0925406880f1408e15b25  Lan5642-routes.txt
+d5ad21249a6310860e0e55cf05d006553a18edfdea5f46cdd818c5575d872b10  Lan5642.png
+
+{"event": "boot", "port": 5640, "ip": "10.0.2.17", "api": 35, "abi": "x86_64", "localsend": "137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a"}
+{"event": "boot", "port": 5642, "ip": "10.0.2.16", "api": 35, "abi": "x86_64", "localsend": "137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a"}
+{"event": "error", "stage": "exercise.enable", "error": "RuntimeError"}
+
+This attempt did not complete both transfers and cleanup.

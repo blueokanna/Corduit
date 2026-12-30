@@ -1,0 +1,9 @@
+Ubuntu 24.04 guest, system disk in snapshot mode and a new 12 GiB scratch disk.
+The serial log was empty. The guest never reached the build or test steps.
+bec1fbf1235eb2ba8915a22dffcab78d9858ed8ad91ad952d2e756843996149d  guest-052-hot20.tar.gz
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  guest-serial-hot20.log
+b8d8ea72ec72ce9fb67f8cbb5b436df96a60da1652c2c3d3e50f2cf7d767263a  linux-hot20-qemu.log
+b267e18f51cde95afe338042b7b6529f1526def61be41550b1d04215c7e374ed  runner.log
+banner exchange: Connection to UNKNOWN port -1: Connection refused
+guest stopped, disk timestamp unchanged
+RuntimeError: Pinned guest SSH not ready

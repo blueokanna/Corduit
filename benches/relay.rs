@@ -429,6 +429,7 @@ fn parallel_download(
     finished
 }
 
+#[path = "relay/Code"]
 mod relay {
     pub(super) mod dns;
     pub(super) mod mixed;

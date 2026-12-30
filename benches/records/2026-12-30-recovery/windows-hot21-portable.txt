@@ -1,0 +1,220 @@
+Windows x64. The Swift executables ran on Windows without NetworkExtension.
+Rust checks compile without deployment. Android uses NDK 28.2.13676358 with API 21.
+RUSTFLAGS="-D warnings". arm-aes adds -Ctarget-feature=+aes. m0 uses Rust 1.95.0.
+6db774819b60db75ae6eaec5b668e00c091fd51a16fe17f48e8ce7dbb595c3a9  hot21-portable.json
+
+[swift]
+swiftc --version
+43d3f97f9d8cf82f29993f758deddb15523fadd35809b5970b72ed0500bac346  hot21-portable-swift.log
+Swift version 6.4.3 (swift-6.4.3-RELEASE)
+Target: x86_64-unknown-windows-msvc
+Build config: +assertions
+exit=0
+
+[packet_input]
+swiftc -swift-version 6 -parse-as-library platform/apple/PacketInput.swift tests/apple_packet_input.swift -o hot21-packet_input.exe
+a931dffd10689728b07f62e65d04bc5f2ee05a7d95c0ac95f65f6a020007f613  hot21-portable-packet_input.log
+ba817920b8edd18e73b32818ce7fd011d87b6234ec0a36a837a9444096cf0e9a  hot21-packet_input.exe
+exit=0
+
+[packet_input-run]
+hot21-packet_input.exe
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  hot21-portable-packet_input-run.log
+exit=0
+
+[app_scope]
+swiftc -swift-version 6 -parse-as-library platform/apple/CorduitAppScope.swift tests/apple_app_scope.swift -o hot21-app_scope.exe
+832b5d69dc712f8e09acb70b4b217c9f9407c879a8a89ea6e5fde6d612e10e0a  hot21-portable-app_scope.log
+01691004e86f984a3f1891c5f1925838cf025afb23a5d722973907f10d6b7318  hot21-app_scope.exe
+exit=0
+
+[app_scope-run]
+hot21-app_scope.exe
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  hot21-portable-app_scope-run.log
+exit=0
+
+[stable]
+rustc --version
+4df38f0787bb5f9394510b32099dc8eb20b95c34ba517335aca0a1e9afd65eaf  hot21-portable-stable.log
+rustc 1.100.1 (20ddd0171 2026-11-25)
+exit=0
+
+[soft]
+cargo check --locked --message-format short --target aarch64-unknown-none-softfloat --no-default-features
+aaed8fc9b6770bddcb972a98c926a5095a8c09754a6b3d3e473078e18f5b2d5e  hot21-portable-soft.log
+Finished `dev` profile [unoptimized] target(s) in 1.46s
+exit=0
+
+[arm]
+cargo check --locked --message-format short --target aarch64-unknown-none --no-default-features
+aeb85a661fdb44800e02197431ae35aa42605f719be8a4c4f88ba790c539dbdd  hot21-portable-arm.log
+Finished `dev` profile [unoptimized] target(s) in 0.86s
+exit=0
+
+[arm-aes]
+cargo check --locked --message-format short --target aarch64-unknown-none --no-default-features
+b41161fb38eddf8111cc81d0a7c448ecef7b8522736edcf71e19d94ccdbb462b  hot21-portable-arm-aes.log
+Finished `dev` profile [unoptimized] target(s) in 0.83s
+exit=0
+
+[x64]
+cargo check --locked --message-format short --target x86_64-unknown-none --no-default-features
+24a6dfbc3e60fc4b6e5ca6ef524d6e3d57b751884384ff480489c1a397726d90  hot21-portable-x64.log
+Finished `dev` profile [unoptimized] target(s) in 3.87s
+exit=0
+
+[reality]
+cargo check --locked --message-format short --target x86_64-unknown-none --no-default-features --features reality-core
+0540449b5813c4c3397d1e4b5c931c46858a603b8b5c50a53c336c5a26c79199  hot21-portable-reality.log
+Finished `dev` profile [unoptimized] target(s) in 0.95s
+exit=0
+
+[tunnels]
+cargo check --locked --message-format short --target x86_64-unknown-none --no-default-features --features sudoku-core,naive-core,cstp-core,gpst-core,snell-core,shadowtls-core,mieru-core,wireguard-core,sstp-core
+670e7dc67e7dcd3fdf917190440cabaab64b7e8ef03fdf23626d995da6ced83b  hot21-portable-tunnels.log
+Finished `dev` profile [unoptimized] target(s) in 2.18s
+exit=0
+
+[m0]
+cargo check --locked --message-format short --target thumbv6m-none-eabi --no-default-features --features solidtcp-core,wireguard-core,ikev2-core,sstp-core,tailscale-core,easytier-core,tls13-core,reality-core
+1fcbaac2237e83f642124f235a0cd8bb14c8cb9e09bdeb67808be5497c5da8af  hot21-portable-m0.log
+Finished `dev` profile [unoptimized] target(s) in 21.80s
+exit=0
+
+[i686-linux-android]
+cargo check --locked --message-format short --workspace --all-targets --all-features --target i686-linux-android
+8ec23845335bb0ab038660c33c9772b8df595290f30a65c361a975f7308d01ad  hot21-portable-i686-linux-android.log
+Finished `dev` profile [unoptimized] target(s) in 1m 27s
+exit=0
+
+[aarch64-linux-android]
+cargo check --locked --message-format short --workspace --all-targets --all-features --target aarch64-linux-android
+d5bb11b4ccc5954edf49ebbfc199e80b72ebece28aceca9e4f0976c3cd8756a6  hot21-portable-aarch64-linux-android.log
+Finished `dev` profile [unoptimized] target(s) in 1m 22s
+exit=0
+
+[armv7-linux-androideabi]
+cargo check --locked --message-format short --workspace --all-targets --all-features --target armv7-linux-androideabi
+1abd4584e3c3edc87463cddd9883d848f880efb6124a98619dee183f77292e78  hot21-portable-armv7-linux-androideabi.log
+Finished `dev` profile [unoptimized] target(s) in 1m 27s
+exit=0
+
+[x86_64-linux-android]
+cargo check --locked --message-format short --workspace --all-targets --all-features --target x86_64-linux-android
+1be4f90565403856916a53e78a6f7321943ef782ef263c20845e69d28dcbf355  hot21-portable-x86_64-linux-android.log
+Finished `dev` profile [unoptimized] target(s) in 1m 34s
+exit=0
+
+[sstp-core]
+cargo check --locked --message-format short --no-default-features --features sstp-core --lib
+3fa9462d68fb50cd8c9b070d0b6a4a3e77732b2570deb340593121dbe0066daa  hot21-portable-sstp-core.log
+Finished `dev` profile [unoptimized] target(s) in 5.14s
+exit=0
+
+[cstp-core]
+cargo check --locked --message-format short --no-default-features --features cstp-core --lib
+3d11c0c4d4b9408cc8ed2207a85c2fa091603f5ba6f0967aaf9dcbb9c8cfe1c1  hot21-portable-cstp-core.log
+Finished `dev` profile [unoptimized] target(s) in 0.82s
+exit=0
+
+[gpst-core]
+cargo check --locked --message-format short --no-default-features --features gpst-core --lib
+b41161fb38eddf8111cc81d0a7c448ecef7b8522736edcf71e19d94ccdbb462b  hot21-portable-gpst-core.log
+Finished `dev` profile [unoptimized] target(s) in 0.83s
+exit=0
+
+[sudoku-core]
+cargo check --locked --message-format short --no-default-features --features sudoku-core --lib
+e391664351bacc7018aa229ab41e99fb45dc831de7bf9ca2017fea05100e4cc7  hot21-portable-sudoku-core.log
+Finished `dev` profile [unoptimized] target(s) in 1.88s
+exit=0
+
+[naive-core]
+cargo check --locked --message-format short --no-default-features --features naive-core --lib
+398921db6307ca6519b5395a95c8ac25b8eedee34c58f9d3c54df8c7d36bf0bc  hot21-portable-naive-core.log
+Finished `dev` profile [unoptimized] target(s) in 0.77s
+exit=0
+
+[snell-core]
+cargo check --locked --message-format short --no-default-features --features snell-core --lib
+99565a7e906dba3c4006a12f2f797547833c4866f3bca4f0059a3eff6bb1b01c  hot21-portable-snell-core.log
+Finished `dev` profile [unoptimized] target(s) in 0.91s
+exit=0
+
+[shadowtls-core]
+cargo check --locked --message-format short --no-default-features --features shadowtls-core --lib
+b10e639859949259263cfbe4853d34fbd69a2dd32f04d3db27a5e318daa6210d  hot21-portable-shadowtls-core.log
+Finished `dev` profile [unoptimized] target(s) in 0.84s
+exit=0
+
+[mieru-core]
+cargo check --locked --message-format short --no-default-features --features mieru-core --lib
+8955d779c955b6eea8a7e9b2b0f8c0609bc3bcc1d8010d5fd7d8feb6ac7eace3  hot21-portable-mieru-core.log
+Finished `dev` profile [unoptimized] target(s) in 0.97s
+exit=0
+
+[ip-tunnel]
+cargo check --locked --message-format short --no-default-features --features ip-tunnel --lib
+84fb84bfafd5a994318d9d699c131ee1de87e0db57db6cf578331e298d411fa3  hot21-portable-ip-tunnel.log
+Finished `dev` profile [unoptimized] target(s) in 22.09s
+exit=0
+
+[wireguard]
+cargo check --locked --message-format short --no-default-features --features wireguard --lib
+d47a1ed4a2eca5dd8e05277939b5db2048ec013142c926e22a98a05a354fa556  hot21-portable-wireguard.log
+Finished `dev` profile [unoptimized] target(s) in 14.36s
+exit=0
+
+[ikev2]
+cargo check --locked --message-format short --no-default-features --features ikev2 --lib
+49b6eff300da09b107329fa28c32960f84df845b9d979b0f8bc4353dbf4c131b  hot21-portable-ikev2.log
+Finished `dev` profile [unoptimized] target(s) in 14.64s
+exit=0
+
+[sstp]
+cargo check --locked --message-format short --no-default-features --features sstp --lib
+f1b827f47937fd9658241ce14589ff2707f090bcd4b7f8d5a3f52a9b0ea75483  hot21-portable-sstp.log
+Finished `dev` profile [unoptimized] target(s) in 15.65s
+exit=0
+
+[tailscale]
+cargo check --locked --message-format short --no-default-features --features tailscale --lib
+c521ad722475684c006ba196bdc8051a4009ffcba1fb4b7ee2149b57bd2a20c5  hot21-portable-tailscale.log
+Finished `dev` profile [unoptimized] target(s) in 12.95s
+exit=0
+
+[easytier]
+cargo check --locked --message-format short --no-default-features --features easytier --lib
+261661f085a8f7bc4499fe816862512af5df3d7fe63379eaaa35cba896319d47  hot21-portable-easytier.log
+Finished `dev` profile [unoptimized] target(s) in 12.37s
+exit=0
+
+[quic]
+cargo check --locked --message-format short --no-default-features --features quic --lib
+091be19818d373764145a01f8c13e0726e0467394e44b51876f4089a3e428319  hot21-portable-quic.log
+Finished `dev` profile [unoptimized] target(s) in 13.04s
+exit=0
+
+[tuic]
+cargo check --locked --message-format short --no-default-features --features tuic --lib
+5466fef90c13935eb1afb70765afe42601442e0c0cccf61460a99bd5d0634c92  hot21-portable-tuic.log
+Finished `dev` profile [unoptimized] target(s) in 16.05s
+exit=0
+
+[hysteria]
+cargo check --locked --message-format short --no-default-features --features hysteria --lib
+3a03243d80ca34233a9291fc2037499d6b3de1bd0b7a0e7504ad6c2cbb9124b5  hot21-portable-hysteria.log
+Finished `dev` profile [unoptimized] target(s) in 15.96s
+exit=0
+
+[hysteria2]
+cargo check --locked --message-format short --no-default-features --features hysteria2 --lib
+266582033a7c0a5c1114a82741a8bcd14b0d1935bf7e7a099a86c06862786492  hot21-portable-hysteria2.log
+Finished `dev` profile [unoptimized] target(s) in 15.59s
+exit=0
+
+[shadowtls]
+cargo check --locked --message-format short --no-default-features --features shadowtls --lib
+2b9de7f8d2d056cbc834fc1e2ed89268452dfb568db192f5e276d98ba11b9c6e  hot21-portable-shadowtls.log
+Finished `dev` profile [unoptimized] target(s) in 15.38s
+exit=0

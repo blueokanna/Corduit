@@ -24,6 +24,7 @@ from urllib.request import urlopen
 
 HOST = '127.0.0.1'
 ORIGIN = '192.0.2.91'
+ORIGIN6 = '2001:db8::91'
 TIMEOUT = 10
 RELEASES = {
     'tsubasa-tun': ('AFK-in-RL/tsubasa', 'v313.05', 'tsubasa-313.05-linux-amd64.tar.gz',
@@ -68,9 +69,9 @@ def prepare(assets):
         (assets / binary).chmod(0o755)
 
 
-def port(kind=socket.SOCK_STREAM):
-    with socket.socket(socket.AF_INET, kind) as sock:
-        sock.bind((HOST, 0))
+def port(kind=socket.SOCK_STREAM, *, host=HOST):
+    with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, kind) as sock:
+        sock.bind((host, 0))
         return sock.getsockname()[1]
 
 
@@ -136,10 +137,10 @@ def corduit_api(library):
 @contextmanager
 def corduit(library, upstream, ingress):
     call = corduit_api(library)
+    carrier = upstream if isinstance(upstream, dict) else dict(type='socks5', server=HOST, port=upstream, udp=True)
     profile = dict(general=dict(mode='rule', log_level='warn'),
                    inbounds=[dict(type='socks5', tag='test-in', listen=HOST, port=ingress)],
-                   outbounds=[dict(type='direct', tag='DIRECT'),
-                              dict(type='socks5', tag='carrier', server=HOST, port=upstream, udp=True)],
+                   outbounds=[dict(type='direct', tag='DIRECT'), dict(carrier, tag='carrier')],
                    rules=[dict(type='match', outbound='carrier')])
     call('start_proxy_from_yaml', dict(yaml_config=json.dumps(profile)))
     try:
@@ -182,16 +183,24 @@ def socks_request(sock, command, endpoint):
 
 def relay(library, upstream, origin=ORIGIN, *, connections=1):
     ingress = port()
-    with corduit(library, upstream, ingress), ExitStack() as stack:
-        listener = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+    with corduit(library, upstream, ingress):
+        check_origin(ingress, origin, connections)
+
+
+def check_origin(ingress, origin, connections, expected_ip=None):
+    family = socket.AF_INET6 if ip_address(origin).version == 6 else socket.AF_INET
+    with ExitStack() as stack:
+        listener = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
         listener.bind((origin, 0))
         listener.listen()
         listener.settimeout(TIMEOUT)
         with ThreadPoolExecutor(max_workers=2) as executor:
             for _ in range(connections):
                 with socket.create_connection((HOST, ingress), timeout=TIMEOUT) as client:
-                    socks_request(client, 1, listener.getsockname())
+                    socks_request(client, 1, listener.getsockname()[:2])
                     with listener.accept()[0] as target:
+                        if expected_ip:
+                            require(target.getpeername()[0] == expected_ip, 'TCP bypassed the IP tunnel')
                         target.settimeout(TIMEOUT)
                         upload = secrets.token_bytes(32768)
                         download = secrets.token_bytes(32768)
@@ -209,14 +218,16 @@ def relay(library, upstream, origin=ORIGIN, *, connections=1):
         forward = socks_request(control, 3, ('0.0.0.0', 0))
         require(forward[0] == HOST and forward[1] != 0, 'invalid SOCKS5 UDP relay address')
         udp.connect(forward)
-        for size in (31, 511):
-            target_udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        for size in ((31, 511, 1220) if expected_ip else (31, 511)):
+            target_udp = stack.enter_context(socket.socket(family, socket.SOCK_DGRAM))
             target_udp.bind((origin, 0))
             target_udp.settimeout(TIMEOUT)
-            header = b'\x00\x00\x00' + address(target_udp.getsockname())
+            header = b'\x00\x00\x00' + address(target_udp.getsockname()[:2])
             payload = secrets.token_bytes(size)
             udp.send(header + payload)
             actual, peer = target_udp.recvfrom(2048)
+            if expected_ip:
+                require(peer[0] == expected_ip, 'UDP bypassed the IP tunnel')
             require(actual == payload, 'incorrect UDP upload')
             target_udp.sendto(payload[::-1], peer)
             require(udp.recv(2048) == header + payload[::-1], 'incorrect UDP source or download')
@@ -264,6 +275,28 @@ mode = "proxy"
           'carried four full-duplex Corduit TCP streams and two UDP destinations', flush=True)
 
 
+def check_native_tsubasa(assets, library, directory, outer, *, hybrid=False):
+    udp, password = port(socket.SOCK_DGRAM, host=outer), secrets.token_hex(32)
+    listen = f'[{outer}]:{udp}' if ':' in outer else f'{outer}:{udp}'
+    server = [assets / 'tsubasa-tun', '-mode', 'server', '-listen', listen,
+              '-tun-addr', '10.9.1.1/24,fd09:1::1/64', '-multi', '-firewall=false']
+    client = dict(type='tsubasa', server=outer, port=udp, ip='10.9.1.2', ipv6='fd09:1::2', password=password)
+    if hybrid:
+        client.update({'post-quantum': True, 'paths': 2})
+    ingress = port()
+    version = ip_address(outer).version
+    trial = f'native-tsubasa-{version}' + ('-hybrid' if hybrid else '')
+    with process(server, directory, trial, env=dict(os.environ, TSUBASA_PASSWORD=password)), \
+         corduit(library, client, ingress):
+        # Keep the same outbound alive across address families. Both origins
+        # must see the declared tunnel address, even on a local server.
+        for destination, source in [(ORIGIN, client['ip']), (ORIGIN6, client['ipv6'])]:
+            check_origin(ingress, destination, 4, source)
+            prefix = 'Native Tsubasa hybrid (2 paths)' if hybrid else 'Native Tsubasa'
+            print(f"{prefix} {RELEASES['tsubasa-tun'][1]} outer=IPv{version} "
+                  f'source={source} destination={destination} tcp_duplex=4 udp=3 largest_udp_payload=1220', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--assets', type=Path, required=True)
@@ -277,10 +310,14 @@ def main():
     if not args.library:
         parser.error('--library is required for the isolated peer trials')
     library = args.library.resolve(strict=True)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind((ORIGIN, 0))
+    for family, origin in [(socket.AF_INET, ORIGIN), (socket.AF_INET6, ORIGIN6)]:
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.bind((origin, 0))
     with tempfile.TemporaryDirectory(prefix='corduit-tunnel-peers-') as temporary:
         directory = Path(temporary)
+        for outer in (HOST, '::1'):
+            check_native_tsubasa(assets, library, directory, outer)
+            check_native_tsubasa(assets, library, directory, outer, hybrid=True)
         check_tsubasa(assets, library, directory)
         check_nowhere(assets / 'nowhere', library, directory)
 

@@ -1,9 +1,0 @@
-started=2026-12-29T23:06:22.3126502+08:00
-os=Microsoft Windows 11 10.0.26300
-cpu=11th Gen Intel(R) Core(TM) i7-11850H @ 2.50GHz logical_processors=16
-rustc 1.100.1 (20ddd0171 2026-11-25)
-driver_sha256=E899391AE0899803ABFA6FF74423CC977A700445178521543FA6E8385A7909FB
-baseline=6a6464f baseline_sha256=BA0D3B14141EE8B1CF63C3CD23D98B1F7246786C5F6C4537EF053FE48A8E94B0
-cargo bench --locked -j 1 --bench relay --no-run
-TCP and UDP process masks 255/65280, BuildWaitSeconds=15
-finished=2026-12-29T23:16:45.0574862+08:00

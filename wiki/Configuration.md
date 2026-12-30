@@ -210,9 +210,15 @@ LocalSend 默认通过 `224.0.0.167:53317/UDP` 发现设备，并在局域网地
 TCP DNS、DoT、DoH、DoQ 和 DoH3 支持两种互斥的选路方式。DoQ 和 DoH3 需要 `quic` 特性和支持 UDP 的出站。每条 QUIC 连接固定使用同一节点和 UDP 关联。
 
 - **显式策略组**。Clash 使用 `https://1.1.1.1/dns-query#出口`，原生配置使用 `https://1.1.1.1/dns-query#proxy=出口`。主上游最多 16 个端点，须使用 IP 字面量、指定同一已声明的组，并配置独立的 `proxy-server-nameserver`。按配置顺序重试。若选中的成员为 `DIRECT`，该查询失败。
-- **跟随出站模式**。设置 `dns.encrypted-dns-follow-outbound-mode: true` 后，主上游及分域上游跟随实例的直连、全局或规则模式。规则匹配解析器的原始域名、实际 IP、端口和[协议](Rules.md)。普通 UDP DNS 保持直连。域名端点优先使用静态映射，其次使用 `default-nameserver` 或直连主组的 UDP 地址。缺少引导地址或发生代理节点解析递归时，相关连接失败，内核不会自动改走系统解析或直连。多端点并发查询取首个通过协议校验的应答。
+- **跟随出站模式**。设置 `dns.encrypted-dns-follow-outbound-mode: true` 后，主上游及分域上游跟随实例的直连、全局或规则模式。规则匹配解析器的原始域名、实际 IP、端口和[协议](Rules.md)。普通 UDP DNS 保持直连。域名端点优先使用静态映射，其次使用 `default-nameserver` 或直连主组的 UDP 地址。缺少引导地址或发生代理节点解析递归时，相关连接失败。[并发应答选择](#并发加密-dns)
 
-离线校验会拒绝缺少静态映射和独立引导地址的自动选路域名端点。同组的其他代理上游 IP 和节点专用的 `proxy-server-nameserver` 都不能作为引导地址。并发查询优先采用 `NOERROR` 或 `NXDOMAIN`，先到的 `SERVFAIL`、`REFUSED` 不会中断其他查询。清理内存缓存会同时更换拨号使用的引导解析器，独立监听器保留自己的缓存。
+离线校验会拒绝缺少静态映射和独立引导地址的自动选路域名端点。同组的其他代理上游 IP 和节点专用的 `proxy-server-nameserver` 都不能作为引导地址。清理内存缓存会同时更换拨号使用的引导解析器，独立监听器保留自己的缓存。
+
+### 并发加密 DNS
+
+`dns.concurrent-encrypted-dns` 默认为 `false`。启用后，最多 16 个主上游在同一预算内查询。地址解析按 A 和 AAAA 分别选择，首个含有请求记录的有效应答结束该类型的查询。其余应答按 NODATA、NXDOMAIN、服务端错误的顺序保留。上游须由同一信任策略管理，因为每个参与查询的端点都会收到域名。启用后可在 `nameserver` 列表配置多个 DoH 或 DoT 端点，无需开启 DNS 监听器。
+
+测速直连使用直连 DNS 策略，配置 `direct-nameserver` 时优先使用该组。测速走代理时，并发模式按通用 DNS 策略解析测速域名，将选出的地址交给指定代理，仍以 `speed.cloudflare.com` 为 TLS 和 HTTP 身份。关闭并发模式时，代理继续接收域名并自行解析。普通代理流量沿用其自身的域名处理策略。
 
 两种方式均禁止同组明文与加密上游混用、额外的 `fallback` 和本地 DNSSEC 验证。每个解析器同时最多执行 32 次代理交换，`query_budget_ms` 包含上游引导、拨号和重试。详见[代理缓存与端点限制](Profile-Workflows.zh-CN.md#导入与启用)。
 

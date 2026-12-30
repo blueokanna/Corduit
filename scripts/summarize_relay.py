@@ -90,6 +90,10 @@ def check_samples(row, protocol, index):
     if not p50 <= p95 <= p99:
         raise ValueError(f'inconsistent percentiles at line {index}')
     if protocol == 'tcp':
+        # Keep the private commit samples used by paired comparisons even
+        # when the compact report only shows idle commit and loaded RSS.
+        for field in ('loaded_private', 'closed_private'):
+            values[field] = int(row[field])
         for phase, size in TCP_MIB.items():
             field = phase + '_ns'
             if field not in row:

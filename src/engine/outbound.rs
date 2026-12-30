@@ -87,6 +87,8 @@ mod tailscale;
 mod tcp;
 mod transport;
 mod trojan;
+#[cfg(feature = "ip-tunnel")]
+mod tsubasa;
 #[cfg(feature = "tuic")]
 mod tuic;
 mod udp_sessions;
@@ -874,8 +876,10 @@ fn build_leaf(
         }
         #[cfg(feature = "ip-tunnel")]
         OutboundType::OpenVpn => Some(Arc::new(OpenVpnOutbound::new(config.clone())?)),
+        #[cfg(feature = "ip-tunnel")]
+        OutboundType::Tsubasa => Some(Arc::new(tsubasa::Outbound::new(config)?)),
         #[cfg(not(feature = "ip-tunnel"))]
-        OutboundType::OpenVpn => {
+        OutboundType::OpenVpn | OutboundType::Tsubasa => {
             return Err(crate::engine::config::disabled_protocol_error(
                 &config.tag,
                 "ip-tunnel",

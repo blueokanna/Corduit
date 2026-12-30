@@ -19,6 +19,7 @@ struct Device {
     rx: Credentials,
     user: [u8; 33],
     pending: Option<(TransactionId, SocketAddr, Instant)>,
+    retries: u8,
     seen: Option<Instant>,
     next: Instant,
     cursor: usize,
@@ -168,6 +169,7 @@ impl Discovery {
                     rx: Credentials::new(&secret, &peer.key, &local),
                     user: mesh::username(&local, &peer.key),
                     pending: None,
+                    retries: 0,
                     seen: None,
                     next: now,
                     cursor: 0,
@@ -384,19 +386,40 @@ impl Discovery {
                 peer.direct = peer.info.endpoints.first().copied();
             }
             let entries = &peer.info.endpoints;
-            let addr = device
-                .hint
-                .take()
-                .or(valid_until.and(peer.direct))
-                .or_else(|| entries.get(device.cursor % entries.len().max(1)).copied())
-                .or(peer.direct);
+            let addr = if let Some(hint) = device.hint.take() {
+                // A learned endpoint may be the only path through a pair of
+                // filtering NATs. The first check can precede the other pinhole.
+                // A new hint (including the other family) always takes priority.
+                device.retries = if valid_until.is_none() { 2 } else { 0 };
+                Some(hint)
+            } else if device.retries > 0
+                && let Some((_, addr, at)) = device.pending
+                && now.saturating_duration_since(at) < Duration::from_secs(3)
+            {
+                device.retries -= 1;
+                Some(addr)
+            } else {
+                device.retries = 0;
+                valid_until
+                    .and(peer.direct)
+                    .or_else(|| entries.get(device.cursor % entries.len().max(1)).copied())
+                    .or(peer.direct)
+            };
             // Never postpone expiry until the next eight-second interval.
             device.next = match valid_until {
                 Some(until) => until.min(now + Duration::from_secs(8)),
                 None => now + Duration::from_millis(Upgrade::PROBE_INTERVAL_MS),
             };
             self.next_probe = self.next_probe.min(device.next);
-            let Some(addr) = addr else { continue };
+            let Some(addr) = addr else {
+                if let Some((id, _, at)) = device.pending
+                    && now.saturating_duration_since(at) >= Duration::from_secs(3)
+                {
+                    device.pending = None;
+                    self.checks.remove(&id);
+                }
+                continue;
+            };
             device.cursor = device.cursor.wrapping_add(1);
             let tx = TransactionId(crate::engine::random::bytes());
             let tie = u64::from_be_bytes(local[..8].try_into().unwrap());
@@ -740,6 +763,8 @@ impl Discovery {
         }
         self.checks.remove(&tx);
         d.pending = None;
+        d.retries = 0;
+        d.hint = None;
         d.upgrade_region = 0;
         let changed = d.seen.replace(now).is_none()
             || driver
@@ -764,6 +789,9 @@ impl Discovery {
             peer.activity.expire(now);
         }
         if changed && candidate(src) {
+            // Startup can consume the first round before any peer passes ICE.
+            // Coalesce changes without postponing a round already scheduled.
+            self.next_gossip = self.next_gossip.min(now + Duration::from_millis(250));
             self.flood(
                 local,
                 Signal {

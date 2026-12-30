@@ -380,6 +380,12 @@ pub(crate) fn connect_addr_with_cancel(
     }
     let (sock, addr) = tcp_socket(*addr)?;
     sock.connect_timeout(&addr.into(), timeout)?;
+    // Winsock can report writability before a duplicate inherits the connected
+    // state. As in race::Attempt::finish, confirm the peer on the original
+    // socket. Otherwise the duplicate can send data but fail SD_SEND with
+    // WSAENOTCONN, leaving a peer that reads through FIN waiting indefinitely.
+    #[cfg(windows)]
+    sock.peer_addr()?;
     finish_tcp(sock, addr)
 }
 
@@ -983,6 +989,93 @@ pub fn udp_bind_for(
     Ok(udp)
 }
 
+/// Read a connected datagram into a buffer with one extra byte. An oversized
+/// datagram returns `None` on both Winsock and Unix. A zero-length datagram
+/// returns an empty slice. Peeking leaves either kind pending for `recv`.
+#[cfg(feature = "ip-tunnel")]
+pub(crate) fn recv_bounded_udp<'a>(
+    socket: &UdpSocket,
+    buf: &'a mut [u8],
+    peek: bool,
+) -> io::Result<Option<&'a mut [u8]>> {
+    let result = if peek {
+        socket.peek(buf)
+    } else {
+        socket.recv(buf)
+    };
+    match result {
+        Ok(n) if n < buf.len() => Ok(Some(&mut buf[..n])),
+        Ok(_) => Ok(None),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(windows::Win32::Networking::WinSock::WSAEMSGSIZE.0) => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Set DF on IPv4 tunnels that perform their own datagram segmentation.
+#[cfg(feature = "ip-tunnel")]
+#[allow(unsafe_code)]
+pub(crate) fn udp_dont_fragment_v4(socket: &UdpSocket) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{
+            IP_DONTFRAGMENT, IPPROTO_IP, SOCKET, setsockopt,
+        };
+        // SAFETY: Winsock copies the four-byte BOOL synchronously. The
+        // borrowed socket remains valid for the duration of the call.
+        let result = unsafe {
+            setsockopt(
+                SOCKET(socket.as_raw_socket() as usize),
+                IPPROTO_IP.0,
+                IP_DONTFRAGMENT,
+                Some(&1u32.to_ne_bytes()),
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (option, value) = (libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_DO);
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+        let (option, value) = (libc::IP_DONTFRAG, 1 as libc::c_int);
+        // SAFETY: both options accept a native int. The socket and scalar
+        // are borrowed until setsockopt returns and no pointer is retained.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                option,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    let _ = socket;
+    Ok(())
+}
+
 /// Send `data` to `target` over a *fresh* connected UDP socket and wait for
 /// a reply within `timeout`.
 ///
@@ -1422,15 +1515,14 @@ mod tests {
             connect_addr_with_cancel(&live, DIAL_TEST_TIMEOUT, Some(&token)).unwrap();
         let mut peer = accept_dial(&listener);
         assert_round_trip(&mut connected.stream, &mut peer);
-        // A bound socket without listen() rejects the SYN. A writable socket
-        // must still be checked for the asynchronous connect error.
-        let refused =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        refused
-            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
-            .unwrap();
-        let destination = refused.local_addr().unwrap().as_socket().unwrap();
-        assert!(connect_addr_with_cancel(&destination, DIAL_TEST_TIMEOUT, Some(&token)).is_err());
+
+        // Darwin drops SYNs that match a bound-only TCP socket in TCPS_CLOSED.
+        // An established client reserves the port without matching a new tuple.
+        let destination = connected.stream.local_addr().unwrap();
+        let error =
+            connect_addr_with_cancel(&destination, DIAL_TEST_TIMEOUT, Some(&token)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert_round_trip(&mut connected.stream, &mut peer);
     }
 
     /// Racing dials every candidate; dialling in order stops at the first one
@@ -1509,6 +1601,39 @@ mod tests {
             .unwrap();
             assert_eq!(connected.address, live);
             drop(listener.accept().unwrap());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn freshly_duplicated_dial_delivers_fin_before_accept_and_keeps_the_read_half() {
+        use std::net::Shutdown;
+
+        let listener = dial_listener();
+        let live = listener.local_addr().unwrap();
+        let token = CancellationToken::new();
+        for cancel in [None, Some(&token)] {
+            for _ in 0..32 {
+                let dial = connect_addr_with_cancel(&live, DIAL_TEST_TIMEOUT, cancel).unwrap();
+                let mut copy = dial.stream.try_clone().unwrap();
+                drop(dial);
+                copy.set_nonblocking(true).unwrap();
+                copy.write_all(b"query").unwrap();
+                // Check the raw Winsock result before any peer lookup on the copy.
+                copy.shutdown(Shutdown::Write).unwrap();
+
+                let mut peer = accept_dial(&listener);
+                let mut request = Vec::new();
+                peer.read_to_end(&mut request).unwrap();
+                assert_eq!(request, b"query");
+                peer.write_all(b"ok").unwrap();
+                peer.shutdown(Shutdown::Write).unwrap();
+                copy.set_nonblocking(false).unwrap();
+                copy.set_read_timeout(Some(DIAL_TEST_TIMEOUT)).unwrap();
+                let mut reply = Vec::new();
+                copy.read_to_end(&mut reply).unwrap();
+                assert_eq!(reply, b"ok");
+            }
         }
     }
 
@@ -1606,23 +1731,27 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn racing_refills_after_asynchronous_refusals_and_reports_the_socket_error() {
-        let refused =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        refused
-            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
-            .unwrap();
-        let address = refused.local_addr().unwrap().as_socket().unwrap();
-        let mut candidates = vec![address; MAX_CONCURRENT_DIALS];
+        // Keep all four non-listening client ports reserved throughout the race.
+        let listener = dial_listener();
+        let live = listener.local_addr().unwrap();
+        let mut guards = Vec::with_capacity(MAX_CONCURRENT_DIALS);
+        let mut candidates = Vec::with_capacity(MAX_CONCURRENT_DIALS + 1);
+        for _ in 0..MAX_CONCURRENT_DIALS {
+            let client = connect(&live, DIAL_TEST_TIMEOUT).unwrap();
+            candidates.push(client.local_addr().unwrap());
+            guards.push((client, accept_dial(&listener)));
+        }
         let token = CancellationToken::new();
         let failure = connect_first(&candidates, DIAL_TEST_TIMEOUT, Some(&token)).unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::ConnectionRefused);
 
-        let listener = dial_listener();
-        let live = listener.local_addr().unwrap();
         candidates.push(live);
         let mut winner = connect_first(&candidates, DIAL_TEST_TIMEOUT, Some(&token)).unwrap();
         assert_eq!(winner.address, live);
         assert_round_trip(&mut winner.stream, &mut accept_dial(&listener));
+        for (mut client, mut peer) in guards {
+            assert_round_trip(&mut client, &mut peer);
+        }
         assert_eq!(token.pending_hooks(), 0);
     }
 

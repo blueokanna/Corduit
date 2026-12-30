@@ -1,0 +1,12 @@
+Two API 35 x86_64 emulators after the last transfer and VPN shutdown. Both devices were checked again before deleting the AVDs.
+Only the original randomly named test files in Download were read.
+UI Block plaintext DNS (strict) false [18,355][462,476]
+UI saved requireEncryptedDns=true
+1c47ad9ecdc27e60c5def37f9e285d695c145aefaf191c75fff40b001126b60d  twin7-test.log
+c383022c6328f86cb5eb6428b066d37bcc49a18d2d73b87febb56f7eeaca19b9  android-twin7-control.txt
+fcb3d7ba7a10fec300d8727d80e7ede6d696df2016e4e0c37a30e2f62e5b7afa  twin8-test.log
+ace512c078fcedf226c5fd7b7be154fd6c95cdd8028551515d518838efcaa7e1  android-twin8-normal.txt
+c8ac25e21ed2ddcec136413862b5ef995deb153bf0759f211c0b97348892672d  twin10-test.log
+f6bf218f876fc729c6245a3987503ced77ec71e7e839a92e7c839f912f156713  android-twin10-strict.txt
+{"port": 5640, "sha256": {"Corduit6066ebdf39f4144a993e89ff.bin": "60ab91b369bd2e0600cb550464b97f71393b13aa0ab07c5d8c7d7b5bcfdad3ea", "Corduita4e7551c09b0ebbaa746b238.bin": "0563b166a4bbadca451c9f46800b94f625d9e4a67bf0fd3ff077d53bf64a9663", "Corduitbb859e62c5ac15c6842c820e.bin": "889c6c551f06363921b97ca74f6bdee8f69c69447b2d6a7b8c853d30a8815956", "Corduit81615808a4a41132af1190f6.bin": "fa5c8efe3c76cd11947c374544d5a02a3bfae730b0cc546e5b78298025d103a4", "Corduitf085b5eac7f92c962e32683f.bin": "0d66d04117d197fd1cfa24a7f93366dbae188f2225d10d69150c56a22145f24c", "Corduit54bcdc51ead789d22337e8f5.bin": "32c33b9bdbebb545616c2272d40b12cf34ce640ebc4372797ccd1f58236eac60"}, "vpn_active": false, "reverse": false, "test_counters": false}
+{"port": 5642, "sha256": {"Corduit6066ebdf39f4144a993e89ff.bin": "60ab91b369bd2e0600cb550464b97f71393b13aa0ab07c5d8c7d7b5bcfdad3ea", "Corduita4e7551c09b0ebbaa746b238.bin": "0563b166a4bbadca451c9f46800b94f625d9e4a67bf0fd3ff077d53bf64a9663", "Corduitbb859e62c5ac15c6842c820e.bin": "889c6c551f06363921b97ca74f6bdee8f69c69447b2d6a7b8c853d30a8815956", "Corduit81615808a4a41132af1190f6.bin": "fa5c8efe3c76cd11947c374544d5a02a3bfae730b0cc546e5b78298025d103a4", "Corduitf085b5eac7f92c962e32683f.bin": "0d66d04117d197fd1cfa24a7f93366dbae188f2225d10d69150c56a22145f24c", "Corduit54bcdc51ead789d22337e8f5.bin": "32c33b9bdbebb545616c2272d40b12cf34ce640ebc4372797ccd1f58236eac60"}, "vpn_active": false, "reverse": false, "test_counters": false}

@@ -146,21 +146,49 @@ pub fn argon2id(
         return Err(Argon2Error::Salt);
     }
 
+    let h0 = initial_hash(password, salt, secret, associated_data, &params);
+    let mut memory = vec![[0; BLOCK_WORDS]; params.blocks()];
+    derive_blocks(&h0, params, &mut memory, || Ok(()))
+}
+
+/// For long-running tunnel setup. Check cancellation between lane segments
+/// and release the entire scratch matrix on every exit, including timeout.
+#[cfg(feature = "ip-tunnel")]
+pub(crate) fn argon2id_cancellable(
+    password: &[u8],
+    salt: &[u8],
+    params: Argon2idParams,
+    mut active: impl FnMut() -> bool,
+) -> Option<Vec<u8>> {
+    use zeroize::Zeroizing;
+    params.validate().ok()?;
+    if salt.len() < 8 || !active() {
+        return None;
+    }
+    let mut memory = Zeroizing::new(Vec::new());
+    memory.try_reserve_exact(params.blocks()).ok()?;
+    memory.resize(params.blocks(), [0; BLOCK_WORDS]);
+    let h0 = Zeroizing::new(initial_hash(password, salt, &[], &[], &params));
+    derive_blocks(&h0, params, &mut memory, || {
+        active().then_some(()).ok_or(())
+    })
+    .ok()
+}
+
+fn derive_blocks<E>(
+    h0: &[u8; 64],
+    params: Argon2idParams,
+    memory: &mut [Block],
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
     let lanes = params.lanes as usize;
-    let segment_length = params.blocks() / (lanes * SYNC_POINTS);
+    let segment_length = memory.len() / (lanes * SYNC_POINTS);
     let lane_length = segment_length * SYNC_POINTS;
 
-    let h0 = initial_hash(password, salt, secret, associated_data, &params);
-
-    // B[lane * lane_length + column]
-    let mut memory: Vec<Block> = vec![[0u64; BLOCK_WORDS]; lanes * lane_length];
-
-    // The first two blocks of every lane come straight from H0, which is what
-    // makes the graph's roots unpredictable even though the shape is fixed.
     for lane in 0..lanes {
         for column in 0..2 {
             let mut seeded = Vec::with_capacity(h0.len() + 8);
-            seeded.extend_from_slice(&h0);
+            seeded.extend_from_slice(h0);
             seeded.extend_from_slice(&(column as u32).to_le_bytes());
             seeded.extend_from_slice(&(lane as u32).to_le_bytes());
             memory[lane * lane_length + column] = block_from_hash(&seeded);
@@ -170,8 +198,9 @@ pub fn argon2id(
     for pass in 0..params.iterations as usize {
         for slice in 0..SYNC_POINTS {
             for lane in 0..lanes {
+                check()?;
                 fill_segment(
-                    &mut memory,
+                    memory,
                     lane,
                     lane_length,
                     segment_length,
@@ -392,8 +421,7 @@ fn fill_segment(
 ) {
     // The first two blocks of the first slice already hold H0 output.
     let start_index = if pass == 0 && slice == 0 { 2 } else { 0 };
-    // Argon2id's defining choice: the first half of the first pass uses
-    // data-independent indices, everything after uses the previous block.
+    // Argon2id uses data-independent indices in the first half of pass zero.
     let data_independent = pass == 0 && slice < 2;
 
     let mut address_block = [0u64; BLOCK_WORDS];
@@ -407,18 +435,14 @@ fn fill_segment(
         input_block[4] = total_passes as u64;
         input_block[5] = TYPE_ID as u64;
         if pass == 0 && slice == 0 {
-            // This segment starts at index 2, so the in-loop rule
-            // (`index % 128 == 0`) would never fire and the first 126 indices
-            // would read a zeroed address block. The reference implementation
-            // primes it here for exactly that reason.
+            // This segment starts at index 2, so the in-loop test skips its
+            // first address block. Prime it before the first lookup.
             next_addresses(&mut address_block, &mut input_block, &zero_block);
         }
     }
 
     for index in start_index..segment_length {
         let current = lane * lane_length + slice * segment_length + index;
-        // The previous block wraps to the end of the lane at the start of a
-        // slice, which is what chains the slices into one lane.
         let previous = if index == 0 && slice == 0 {
             lane * lane_length + lane_length - 1
         } else {
@@ -436,8 +460,6 @@ fn fill_segment(
 
         let mut reference_lane = ((pseudo_rand >> 32) as usize) % lanes;
         if pass == 0 && slice == 0 {
-            // Nothing outside this lane exists yet, so the first slice can only
-            // reference itself regardless of what the pseudo-random lane says.
             reference_lane = lane;
         }
 
@@ -458,8 +480,6 @@ fn fill_segment(
         memory[current] = if pass == 0 {
             new_block
         } else {
-            // Later passes XOR with the previous pass's value, which is what
-            // makes the cost irreducible to a single pass.
             let mut out = new_block;
             for (dst, old) in out.iter_mut().zip(memory[current].iter()) {
                 *dst ^= *old;
@@ -508,8 +528,6 @@ fn reference_index(
         (lane_length - segment_length - usize::from(index == 0)) as u32
     };
 
-    // `x = J1^2 / 2^32` then a proportional mapping, all in 64-bit so the
-    // square cannot overflow, before subtracting to bias towards recent blocks.
     let relative = ((j1 as u64) * (j1 as u64)) >> 32;
     let relative = reference_area_size as u64 - 1 - ((reference_area_size as u64 * relative) >> 32);
 
@@ -529,6 +547,33 @@ fn reference_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "ip-tunnel")]
+    #[test]
+    fn cancellable_derivation_stops_between_segments_and_matches_the_portable_api() {
+        let params = Argon2idParams {
+            memory_kib: 67,
+            iterations: 2,
+            lanes: 2,
+            tag_len: 32,
+        };
+        let salt = b"0123456789abcdef";
+        let reference = argon2id(b"psk", salt, &[], &[], params).unwrap();
+        assert_eq!(
+            argon2id_cancellable(b"psk", salt, params, || true).unwrap(),
+            reference
+        );
+        let mut calls = 0;
+        assert!(
+            argon2id_cancellable(b"psk", salt, params, || {
+                calls += 1;
+                calls < 4
+            })
+            .is_none()
+        );
+        assert_eq!(calls, 4);
+        assert!(argon2id_cancellable(b"psk", salt, params, || false).is_none());
+    }
 
     /// RFC 9106 §5.3: Argon2id, t=3, m=32, p=4, T=32, with the specification's
     /// fixed password / salt / secret / associated data.

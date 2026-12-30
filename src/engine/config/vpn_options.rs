@@ -10,6 +10,8 @@ pub(in crate::engine) mod openvpn;
 pub(in crate::engine) mod ssl_vpn;
 #[cfg(feature = "sstp")]
 pub(in crate::engine) mod sstp;
+#[cfg(feature = "ip-tunnel")]
+pub(in crate::engine) mod tsubasa;
 #[cfg(feature = "wireguard")]
 pub(in crate::engine) mod wireguard;
 
@@ -26,6 +28,8 @@ pub(in crate::engine) fn validate(config: &OutboundConfig) -> Result<()> {
         OutboundType::Ikev2 => ikev2::Options::parse(config).map(drop),
         #[cfg(feature = "ip-tunnel")]
         OutboundType::OpenVpn => openvpn::Options::parse(config).map(drop),
+        #[cfg(feature = "ip-tunnel")]
+        OutboundType::Tsubasa => tsubasa::Options::parse(config).map(drop),
         #[cfg(feature = "sstp")]
         OutboundType::Sstp => sstp::Options::parse(config).map(drop),
         #[cfg(feature = "wireguard")]

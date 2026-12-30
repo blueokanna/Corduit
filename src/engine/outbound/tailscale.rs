@@ -32,7 +32,10 @@ use crate::protocol::tailscale::derp::{DerpClient, DerpEvent};
 use crate::protocol::tailscale::disco;
 use crate::protocol::tailscale::filter::Policy;
 use crate::protocol::tailscale::key;
-use crate::protocol::tailscale::map::{Netmap, Peer};
+use crate::protocol::tailscale::map::{ControlMap, Peer};
+
+#[cfg(test)]
+use crate::protocol::tailscale::map::Netmap;
 use crate::protocol::wireguard::{
     HandshakeFlight, HandshakeInitiation, HandshakeState, WireGuardTunnel, WireguardSession,
 };
@@ -250,7 +253,7 @@ impl ControlOutbound {
                     ip
                 } else if let Some(ip) = {
                     let map = roster.lock();
-                    map.resolve_name(host)
+                    map.network.resolve_name(host)
                 } {
                     ip
                 } else if matches!(self.source, MapSource::Private(_)) {
@@ -264,7 +267,7 @@ impl ControlOutbound {
                     let netmap = roster.lock();
                     addresses
                         .into_iter()
-                        .find_map(|addr| netmap.peer_for_ip(addr.ip()).map(|_| addr.ip()))
+                        .find_map(|addr| netmap.network.peer_for_ip(addr.ip()).map(|_| addr.ip()))
                         .ok_or_else(|| {
                             Error::network(format!(
                                 "Tailscale target '{host}' is not in the tailnet"
@@ -280,7 +283,7 @@ impl ControlOutbound {
         if port == 0 || !IpAddress::from(ip).is_unicast() || ip.is_loopback() {
             return Err(Error::network("Tailscale target is not a unicast address"));
         }
-        if roster.lock().peer_for_ip(ip).is_none() {
+        if roster.lock().network.peer_for_ip(ip).is_none() {
             return Err(Error::network("Tailscale target has no tailnet route"));
         }
         Ok(SocketAddr::new(ip, port))
@@ -364,7 +367,7 @@ impl ControlOutbound {
                 if let Some(policy) = runtime.policy.as_ref() {
                     *policy.lock() = Policy::private(&mesh.map, &mesh.grants);
                 }
-                *runtime.netmap.lock() = mesh.map.clone();
+                runtime.netmap.lock().network = mesh.map.clone();
                 None
             }
             MapSource::Managed(endpoint) => {
@@ -407,7 +410,7 @@ impl ControlOutbound {
                 return Err(Error::network("Tailscale connection cancelled"));
             }
             let mut guard = runtime.netmap.lock();
-            if let Some(node) = &guard.self_node {
+            if let Some(node) = &guard.network.self_node {
                 break node.clone();
             }
             let left = match remaining(deadline) {
@@ -482,6 +485,7 @@ impl ControlOutbound {
         let mut driver = DataDriver::new(driver_runtime.clone(), v4, v6, udp, udp_v6, driver_keys);
         driver.requests = requests;
         if let MapSource::Private(mesh) = &self.source {
+            driver.derp.redundant_udp = mesh.redundant_udp;
             if let Some(options) = &mesh.turn {
                 driver.turn = Some(Box::new(discovery::Turn::new(
                     options.server,
@@ -555,7 +559,7 @@ fn local_interface_ips(endpoint: &ControlEndpoint) -> Vec<IpAddr> {
 }
 
 struct Runtime {
-    netmap: Mutex<Netmap>,
+    netmap: Mutex<ControlMap>,
     policy: Option<Mutex<Policy>>,
     serving: Option<Arc<AtomicBool>>,
     cancel_control: Option<CancellationToken>,
@@ -570,7 +574,7 @@ struct Runtime {
 impl Runtime {
     fn new(network: u64, serving: Option<Arc<AtomicBool>>) -> Self {
         Self {
-            netmap: Mutex::new(Netmap::default()),
+            netmap: Mutex::new(ControlMap::default()),
             policy: serving.as_ref().map(|_| Mutex::default()),
             cancel_control: serving.as_ref().map(|_| CancellationToken::new()),
             serving,
@@ -727,7 +731,9 @@ fn run_control_session(
                     };
                     let mut policy = runtime.policy.as_ref().map(Mutex::lock);
                     if let Some(policy) = policy.as_mut()
-                        && policy.apply(&value, &netmap, config.node_public).is_none()
+                        && policy
+                            .apply(&value, &netmap.network, config.node_public)
+                            .is_none()
                     {
                         break 'stream Err(ControlFailure::Retry(
                             "invalid mesh authorization map".into(),
@@ -764,7 +770,7 @@ fn control_thread(config: ControlThreadConfig, runtime: Arc<Runtime>) {
             }
             Err(ControlFailure::Retry(message)) => {
                 if runtime.policy.is_some() {
-                    // The mesh supervisor reconnects with an empty ACL and peer set.
+                    // Reconnect with an empty ACL and peer set.
                     runtime.fail(message);
                     return;
                 }
@@ -867,6 +873,7 @@ struct PeerState {
     relay_override: i64,
     // Local DERP connection that carried the last confirmed private handshake.
     relay_connection: u64,
+    relay_region: i64,
     next_handshake: Instant,
     activity: relay::Activity,
     pending: VecDeque<(Instant, Vec<u8>)>,
@@ -875,6 +882,8 @@ struct PeerState {
     // A responder cannot use a new keypair for sending until it receives
     // authenticated transport from the initiator (including an empty packet).
     unconfirmed: Option<Arc<WireguardSession>>,
+    // A redundant UDP copy can beat the initiator's keepalive to us.
+    unconfirmed_connection: u64,
     latest_initiation: Option<[u8; 12]>,
     handshake_region: Option<i64>,
     handshake_target: Option<SocketAddr>,
@@ -1045,8 +1054,8 @@ impl DataDriver {
         let netmap = self.runtime.netmap.lock();
         self.derp.sync(&netmap, self.discovery.is_some());
         self.route_index.clear();
-        let mut live = HashMap::with_capacity(netmap.peers.len());
-        for peer in netmap.peers.values() {
+        let mut live = HashMap::with_capacity(netmap.network.peers.len());
+        for peer in netmap.network.peers.values() {
             for prefix in &peer.allowed_ips {
                 self.route_index
                     .entry(route_key(prefix.addr, prefix.bits))
@@ -1106,12 +1115,14 @@ impl DataDriver {
                             use_derp: direct.is_none(),
                             relay_override: 0,
                             relay_connection: 0,
+                            relay_region: 0,
                             next_handshake: Instant::now(),
                             activity: relay::Activity::Idle,
                             pending: VecDeque::new(),
                             pending_bytes: 0,
                             previous: None,
                             unconfirmed: None,
+                            unconfirmed_connection: 0,
                             latest_initiation: None,
                             handshake_region: None,
                             handshake_target: direct,
@@ -1201,6 +1212,7 @@ impl DataDriver {
 
     fn send_ip_packet(&mut self, key: &[u8; 32], packet: Vec<u8>) {
         let now = Instant::now();
+        let duplicate = self.derp.protects_udp(&packet);
         let mut action: Option<(bool, Option<SocketAddr>, Vec<u8>)> = None;
         let mut need_handshake = false;
         {
@@ -1211,19 +1223,21 @@ impl DataDriver {
                 self.session_indices
                     .remove(&expired.transport_keys.send_index);
             }
-            // Keep the previous keys for authenticated delayed packets. New
-            // data waits in the bounded handshake queue after a departure.
+            // Keep old keys available to authenticate delayed packets. A
+            // departed peer must complete a new handshake before we send.
             peer.activity.expire(now);
+            let changed_path = self.derp.needs_handshake(peer);
             if let Some(session) = &peer.tunnel.session
                 && !matches!(peer.activity, relay::Activity::Departed)
-                && !self.derp.needs_handshake(peer)
+                && (!changed_path || (duplicate && self.derp.has_udp_path(peer)))
             {
                 let mut encrypted = packet;
                 if session.encrypt_packet_in_place(&mut encrypted).is_ok() {
                     action = Some((peer.use_derp, peer.direct, encrypted));
                 }
-                if session.needs_rekey()
+                if (changed_path || session.needs_rekey())
                     && peer.tunnel.handshake_state.is_none()
+                    && peer.unconfirmed.is_none()
                     && now >= peer.next_handshake
                 {
                     need_handshake = true;
@@ -1243,7 +1257,11 @@ impl DataDriver {
             }
         }
         if let Some((via_derp, target, encrypted)) = action {
-            self.send_message(key, via_derp, target, encrypted);
+            if via_derp && duplicate {
+                self.enqueue_redundant_udp(key, encrypted, None);
+            } else {
+                self.send_message(key, via_derp, target, encrypted);
+            }
         }
         if need_handshake {
             self.start_handshake(key, now);
@@ -1263,15 +1281,14 @@ impl DataDriver {
             if peer.tunnel.handshake_state.is_none() {
                 peer.next_handshake = now + HANDSHAKE_RETRY;
             } else {
-                // DERP does not send NotHere in response to ordinary WG
-                // packets. Try the next configured private region on timeout.
+                // DERP does not send NotHere for ordinary WireGuard packets.
+                // Advance on timeout unless another event already moved us.
                 if peer
                     .handshake_region
                     .is_some_and(|id| id == self.derp.selected(peer))
                 {
                     self.derp.advance_peer(peer);
                 }
-                // Retry: alternate between direct and DERP when both exist.
                 if peer.use_derp && has_direct {
                     peer.use_derp = false;
                 } else if (!peer.use_derp && has_home_derp) || !has_direct {
@@ -1376,9 +1393,6 @@ impl DataDriver {
         } else {
             self.send_udp(addr, &message)
         };
-        // A restarted direct or TURN peer may still answer ICE while no
-        // longer holding the transport keys. Apply the same reply deadline
-        // as DERP, excluding empty keepalives and discovery traffic.
         if sent
             && (self.discovery.is_some() || self.turn.is_some())
             && message.len() > 32
@@ -1404,9 +1418,8 @@ impl DataDriver {
             let Some(peer) = self.peers.get_mut(key) else {
                 return;
             };
-            // A queued handshake reply can outlive the TLS connection it
-            // arrived on. Keep the backlog for the next handshake in that case.
             if self.derp.needs_handshake(peer) {
+                // Queued handshake responses may outlive their TLS connection.
                 return;
             }
             let Some(session) = peer.tunnel.session.clone() else {
@@ -1425,8 +1438,13 @@ impl DataDriver {
             {
                 continue;
             }
+            let duplicate = via_derp && self.derp.protects_udp(&packet);
             if session.encrypt_packet_in_place(&mut packet).is_ok() {
-                self.send_message(key, via_derp, target, packet);
+                if duplicate {
+                    self.enqueue_redundant_udp(key, packet, None);
+                } else {
+                    self.send_message(key, via_derp, target, packet);
+                }
             }
         }
     }
@@ -1623,8 +1641,8 @@ impl DataDriver {
         {
             return;
         }
-        // Resolve crossed initiations consistently on a private roster. A
-        // managed peer can be a different implementation with its own timers.
+        // A private roster resolves simultaneous initiations by key order.
+        // Managed peers can use a different handshake implementation.
         if (self.discovery.is_some() || self.turn.is_some())
             && peer.tunnel.handshake_state.is_some()
             && self.keys.node_public > remote
@@ -1641,6 +1659,7 @@ impl DataDriver {
             return;
         };
         peer.latest_initiation = Some(ts);
+        peer.unconfirmed_connection = relay.map_or(0, |from| from.connection);
         self.session_indices.insert(keys.send_index, remote);
         let next = Arc::new(WireguardSession::new(keys));
         if let Some(replaced) = peer.unconfirmed.replace(next) {
@@ -1652,8 +1671,8 @@ impl DataDriver {
         }
         peer.handshake_region = None;
         peer.next_handshake = Instant::now() + HANDSHAKE_RETRY;
-        // A caller on a private alternate may be unable to receive on its
-        // advertised home. Reply there without moving the active session.
+        // A caller may only be reachable through this alternate. Reply on it
+        // without moving the active session until the peer confirms the keys.
         if let Some(from) = relay.filter(|_| self.discovery.is_some()) {
             self.enqueue_in_region(from.region, &remote, response.to_bytes(), None);
         } else {
@@ -1693,6 +1712,7 @@ impl DataDriver {
             if result {
                 peer.previous = previous;
                 peer.unconfirmed = None;
+                peer.unconfirmed_connection = 0;
                 peer.activity = relay::Activity::Idle;
                 self.derp.confirmed(peer, relay);
                 if via_derp {
@@ -1757,7 +1777,7 @@ impl DataDriver {
                 })
         });
         if let Some((retry, via_derp, target)) = retry {
-            // A cookie retry creates a new local receiver index.
+            // A cookie retry changes the local receiver index.
             self.index_handshake(&key);
             self.send_message(&key, via_derp, target, retry);
         }
@@ -1803,12 +1823,11 @@ impl DataDriver {
             }
             peer.previous = std::mem::replace(&mut peer.tunnel.session, peer.unconfirmed.take());
             peer.activity = relay::Activity::Idle;
-            self.derp.confirmed(peer, relay);
+            self.derp.confirm_responder(peer, relay);
         }
-        // A late packet from the preceding keypair can still carry useful
-        // data. It cannot move the current session back to an old path.
         let now = Instant::now();
         peer.activity.expire(now);
+        // Delayed packets from the previous keypair cannot move the route.
         if (current || confirmed) && !matches!(peer.activity, relay::Activity::Departed) {
             if self.discovery.is_some() || self.turn.is_some() {
                 peer.activity.received(!plain.is_empty(), now);
@@ -1850,11 +1869,8 @@ impl DataDriver {
 
     fn service_timers(&mut self) {
         let now = Instant::now();
-        // Only copy keys for due timers. Most peers have no work in a poll.
         self.timer_work.clear();
         for (&key, peer) in &mut self.peers {
-            // Release idle keypairs and their receiver indices together. Reuse
-            // the poll timestamp for every peer, including receive-only peers.
             const LIFETIME: Duration =
                 Duration::from_secs(crate::protocol::wireguard::REJECT_AFTER_TIME);
             for (slot, lifetime) in [
@@ -1869,6 +1885,9 @@ impl DataDriver {
                         .remove(&expired.transport_keys.send_index);
                 }
             }
+            if peer.unconfirmed.is_none() {
+                peer.unconfirmed_connection = 0;
+            }
             peer.activity.expire(now);
             let had_pending = !peer.pending.is_empty();
             while peer
@@ -1880,10 +1899,9 @@ impl DataDriver {
                     peer.pending_bytes -= expired.len();
                 }
             }
-            // A service reply cannot be queued. Give its handshake one full
-            // response window even if the previous session already expired.
-            // A drained setup queue cancels its outstanding flight immediately.
             let due = now >= peer.next_handshake;
+            // Service responses cannot be queued. Give their handshake one
+            // full response window, but cancel a drained backlog immediately.
             if peer.pending.is_empty()
                 && (due || had_pending)
                 && let Some(state) = peer.tunnel.handshake_state.take()
@@ -2758,7 +2776,7 @@ mod static_tests {
             Mode::Control(control) => control.link.lock().clone().expect("Tailscale control link"),
             Mode::Static(_) => unreachable!(),
         };
-        let netmap = link.runtime.netmap.lock().clone();
+        let netmap = link.runtime.netmap.lock().network.clone();
         let self_node = netmap.self_node.as_ref().expect("self node in netmap");
         assert!(
             self_node
@@ -2839,6 +2857,7 @@ mod static_tests {
                 .runtime
                 .netmap
                 .lock()
+                .network
                 .peers
                 .values()
                 .any(|peer| peer.key == node_pub_b);
@@ -2846,6 +2865,7 @@ mod static_tests {
                 .runtime
                 .netmap
                 .lock()
+                .network
                 .peers
                 .values()
                 .any(|peer| peer.key == node_pub_a);
@@ -2865,6 +2885,7 @@ mod static_tests {
                 .runtime
                 .netmap
                 .lock()
+                .network
                 .self_node
                 .as_ref()
                 .expect("Headscale self entry")
@@ -2891,6 +2912,7 @@ mod static_tests {
             .runtime
             .netmap
             .lock()
+            .network
             .home_region()
             .cloned()
             .expect("Headscale embedded DERP region in netmap");

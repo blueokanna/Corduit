@@ -438,6 +438,134 @@ fn idle_driver_rechecks_generation_and_polls_pending_packets() {
 }
 
 #[test]
+fn mesh_udp_blocked_submission_rechecks_expiry_and_disconnect() {
+    for stop in [false, true] {
+        let link = IpLink::new(
+            "10.0.0.2".parse().unwrap(),
+            1280,
+            crate::common::socket::transport::begin_dial(),
+        );
+        let remote = "10.0.0.1:443".parse().unwrap();
+        let target = TargetAddr::Ip(remote);
+        let sink = UdpReplySink::new(|_, _| {});
+        let key = (Arc::as_ptr(&sink) as usize, target.clone());
+        for _ in 0..8 {
+            link.submit(&target, &[1], &sink, || Ok(remote)).unwrap();
+        }
+        let (ready, locked) = std::sync::mpsc::sync_channel(0);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut stack = link.stack.lock();
+                ready.send(()).unwrap();
+                link.submit_queued(&mut stack, &key, &[2])
+            });
+            locked.recv().unwrap();
+            if stop {
+                link.stop();
+                assert!(
+                    worker
+                        .join()
+                        .unwrap()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("disconnected")
+                );
+            } else {
+                let mut stack = link.stack.lock();
+                stack.udp.get_mut(&key).unwrap().active -= UDP_IDLE;
+                link.changed.notify_all();
+                drop(stack);
+                assert!(!worker.join().unwrap().unwrap());
+                assert!(link.stack.lock().idle());
+            }
+        });
+    }
+}
+
+#[test]
+fn mesh_udp_full_queue_defers_only_unaccepted_datagrams() {
+    let link = IpLink::new(
+        "10.0.0.2".parse().unwrap(),
+        1280,
+        crate::common::socket::transport::begin_dial(),
+    );
+    let remote = "10.0.0.1:443".parse().unwrap();
+    let target = TargetAddr::Ip(remote);
+    let sink = UdpReplySink::new(|_, _| {});
+    for n in 0..8 {
+        link.submit(&target, &[n], &sink, || Ok(remote)).unwrap();
+    }
+    assert!(!link.try_submit_existing(&target, &[8], &sink).unwrap());
+    assert!(
+        link.submit(&target, &[9; 1280], &sink, || panic!())
+            .is_err()
+    );
+    let packets = thread::scope(|scope| {
+        let worker = scope.spawn(|| link.submit(&target, &[8], &sink, || panic!()));
+        let (packets, _, changed) = link.stack.lock().poll([]);
+        assert!(changed);
+        link.changed.notify_all();
+        worker.join().unwrap().unwrap();
+        packets
+    });
+    let sent: Vec<_> = packets
+        .into_iter()
+        .chain(link.stack.lock().poll([]).0)
+        .map(|p| p[28])
+        .collect();
+    assert_eq!(sent, (0..=8).collect::<Vec<_>>());
+    for _ in 0..4 {
+        link.submit(&target, &[8; 1252], &sink, || panic!())
+            .unwrap();
+    }
+    assert!(
+        !link
+            .try_submit_existing(&target, &[9; 1252], &sink)
+            .unwrap()
+    );
+    assert!(
+        link.submit(&target, &[9; 1252], &sink, || panic!())
+            .is_err()
+    );
+    assert_eq!(link.stack.lock().poll([]).0.len(), 4);
+}
+
+#[test]
+fn mesh_udp_drains_a_relay_burst_without_growing_each_association() {
+    for (local, remote) in [("10.0.0.2", "10.0.0.1"), ("fd01::2", "fd01::1")] {
+        let local: IpAddr = local.parse().unwrap();
+        let link = IpLink::new(local, 1280, crate::common::socket::transport::begin_dial());
+        let mut server = Stack::new(remote.parse().unwrap(), 1280);
+        let (socket, port) = server.open_udp(server.local).unwrap();
+        let remote = SocketAddr::new(server.local, port);
+        let (tx, rx) = mpsc::channel();
+        let sink = UdpReplySink::new(move |_, bytes| tx.send(bytes.to_vec()).unwrap());
+        link.submit(&TargetAddr::Ip(remote), b"open", &sink, || Ok(remote))
+            .unwrap();
+        let mut stack = link.stack.lock();
+        let target = SocketAddr::new(local, *stack.ports.iter().next().unwrap());
+        let mut batch = Vec::new();
+        for n in 0..32 {
+            let data = vec![n; if n < 16 { 256 } else { 1232 }];
+            server.send_udp(socket, target, &data).unwrap();
+            batch.extend(server.poll([]).0);
+        }
+        assert_eq!(batch.len(), 32);
+        let (_, deliveries, changed) = stack.poll(batch);
+        drop(stack);
+        assert!(changed);
+        assert_eq!(deliveries.len(), 32);
+        for (n, delivery) in deliveries.into_iter().enumerate() {
+            delivery.deliver();
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                vec![n as u8; if n < 16 { 256 } else { 1232 }]
+            );
+        }
+    }
+}
+
+#[test]
 fn one_poll_delivers_a_full_udp_batch_in_order_at_each_mtu() {
     for mtu in [576, 1420, 16384, 20000, 32768, 65472] {
         let mut client = Stack::new("10.0.0.2".parse().unwrap(), mtu);

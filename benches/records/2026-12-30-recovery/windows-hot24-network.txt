@@ -1,0 +1,180 @@
+Windows x64 with Corduit 0.5.2, Tailscale derper 1.104.4 and sing-box 1.14.11.
+Selected results and SHA-256 digests of the full logs. Ignored tests do not count as passes.
+
+[focus]
+0415a06aadd4ff59c1b63d7e35df4b13f34a5398da57d0a4996db6aaf31be75b  hot24-focus.log
+test engine::config::mesh_options::tailscale::private::tests::private_mesh_udp_redundancy_requires_explicit_distinct_regions ... ok
+test engine::config::vpn_options::tsubasa::tests::tsubasa_validates_host_addresses_mtu_and_mode_before_dialing ... ok
+test engine::outbound::ip_stack::inbound::tests::mesh_udp_oversized_replies_never_truncate_or_consume_the_next_datagram ... ok
+test engine::outbound::ip_stack::inbound::tests::mesh_udp_ready_reply_is_emitted_in_the_same_poll ... ok
+test engine::outbound::ip_stack::inbound::tests::mesh_udp_reclaims_idle_slots_without_evicting_live_associations ... ok
+test engine::outbound::ip_stack::inbound::tests::mesh_udp_service_accepts_bursts_and_defers_replies_when_the_byte_budget_is_full ... ok
+test engine::outbound::ip_stack::wireguard_tests::mesh_udp_blocked_submission_rechecks_expiry_and_disconnect ... ok
+test engine::outbound::ip_stack::wireguard_tests::mesh_udp_drains_a_relay_burst_without_growing_each_association ... ok
+test engine::outbound::ip_stack::wireguard_tests::mesh_udp_full_queue_defers_only_unaccepted_datagrams ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_learned_candidate_survives_a_lost_first_check ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_verified_contact_advances_gossip_once ... ok
+test engine::outbound::tailscale::relay::tests::derp_redundancy_only_covers_unfragmented_private_udp ... ok
+test engine::outbound::tailscale::relay::tests::derp_redundant_copies_are_bounded_and_revoked_together ... ok
+test engine::outbound::tailscale::relay::tests::derp_redundant_departures_preserve_only_a_live_alternate ... ok
+test engine::outbound::tailscale::tests::mesh_tests::mesh_udp_checks_identity_and_grants_preserves_multiple_replies_and_revokes_live_flows ... ok
+test engine::outbound::tsubasa::packets::tests::tsubasa_closes_only_on_the_current_network_and_expires_silent_peers ... ok
+test engine::outbound::tsubasa::packets::tests::tsubasa_declarations_reports_and_size_limits_follow_the_authenticated_session ... ok
+test engine::outbound::tsubasa::packets::tests::tsubasa_full_ack_and_report_share_the_peer_limit_with_pending_declarations ... ok
+test engine::outbound::tsubasa::packets::tests::tsubasa_probes_obey_wire_sizes_and_session_budget ... ok
+test engine::outbound::tsubasa::tests::tsubasa_silent_endpoint_releases_setup_on_timeout_cancel_and_disconnect ... ok
+test common::socket::tests::racing_refills_after_asynchronous_refusals_and_reports_the_socket_error ... ok
+test protocol::tsubasa::tests::tsubasa_handshake_binds_version_time_session_and_both_ephemeral_keys ... ok
+test result: ok. 150 passed; 0 failed; 39 ignored; 0 measured; 2459 filtered out; finished in 6.30s
+
+[relay]
+2affd1fccc736b96482111a559b0375dd31c3c9e29e67b1a40b7db545959acfa  hot24-relay-1.log
+56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65 derper-1.104.4.exe
+0ca1196ac24ed32a4fc37c1c641595499d2cb64445d012fbc896e3b8aecb2513 corduit-052-hot24.dll
+3c6bfb58091050a7285888321773a7f27a99439881fd01716daa7c2a5ef6c92f suite-052-hot24.exe
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_checks_observed_endpoints_over_real_udp ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_replies_in_the_callers_reachable_region ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_retries_an_unreachable_peer_home ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_bidirectional_batches ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_idle_keepalive_queue_revocation_and_ordered_load ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_reconnect_switches_region_nodes_and_resumes_delivery ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_two_workers_sustain_simultaneous_traffic ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_initiator_disconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_publisher_disconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_publisher_reconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_reconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_while_publisher_primary_is_registering ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_initiator_loses_home_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_remote_loses_home_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_peer_restart_rekeys_before_first_new_datagram ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_cross_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_dual_stack ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_failed_home_region ... ok
+test protocol::tailscale::derp::tests::derp_official_two_clients ... ok
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 2629 filtered out; finished in 84.37s
+0ca1196ac24ed32a4fc37c1c641595499d2cb64445d012fbc896e3b8aecb2513 corduit-052-hot24.dll
+{"scenario": "reply", "elapsed_ms": 558, "mapped": 2, "blocked_v4": 0, "regions": [[2], [1, 2]], "direct_family": 4, "udp_echoes": 2}
+{"scenario": "request", "elapsed_ms": 6641, "mapped": 2, "blocked_v4": 0, "regions": [[2], [1, 2]], "direct_family": 4, "udp_echoes": 2}
+{"connected": {"1": 1, "2": 1}, "selected": 1, "udp_echoes": 2, "drops": 0}
+{"connected": {"2": 1}, "selected": 2, "udp_echoes": 2, "drops": 0}
+{"connected": {"1": 2}, "selected": 1, "udp_echoes": 2, "drops": 0}
+
+[idle]
+0346abb1124636cfb4895cdf6d9e067faecf469baecbaa86eaed19d4e8744b7e  hot24-idle-1.log
+0ca1196ac24ed32a4fc37c1c641595499d2cb64445d012fbc896e3b8aecb2513 corduit-052-hot24.dll
+56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65 derper-1.104.4.exe
+{"client_regions": [[1, 2], [1], [1, 2]], "publisher_regions": [1, 2], "selected": [2, 2], "pings": [3, 3, 3], "idle_ms": 100797, "udp_echoes": [2, 2], "exchange_ms": [65, 40]}
+
+[stream]
+a7a6922018c2f456a13205b228461a819f067b7e646df435a8a32c7286b0d5e2  hot24-stream-1.log
+0ca1196ac24ed32a4fc37c1c641595499d2cb64445d012fbc896e3b8aecb2513 corduit-052-hot24.dll
+56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65 derper-1.104.4.exe
+{"families": [4, 6], "selected": [1, 2, 1], "tcp_connections": 2, "bytes_each_way_per_cut": 262175, "client_tail_bytes": 97, "finish_ms": [3205, 1192], "regional_drops": [0, 0, 4], "both_fins": true}
+
+[abi]
+ec45fa71a4af18ec101e4adcb42b05eb16ab98ff6032e0af947a617ebee177a6  hot24-abi.log
+0ca1196ac24ed32a4fc37c1c641595499d2cb64445d012fbc896e3b8aecb2513 corduit.dll
+c3cdeecd5bd270970a6d032110c585c6e898f5e33b885fd2c06645d64f001893 corduit.dll.lib
+c0e381590fba6387fed032542e0b2472feeaed9549e32679467d0357f73a9740 ffi_contract.c
+dc4d1ae681e2eff221923eb12cf28aad9c3fc7d2b9424a20a44c7fa6aa2e3a0e corduit.h
+09f61cc72bc247a6171772cd72652eec56ca5af11398811bb01f6a56981f3e70 corduit_vpn.h
+99ca3cf78b4433717e1436579bd023f1102b6b4182753bff0587cc200f9bee10 c11.exe exit=0
+a4e56d0765f97e15c85643e3f4a54e5c592e5887fc19b458eeaf887e5d854533 cpp17.exe exit=0
+
+[joint]
+e2794221a5f3889387196c54a021f5f427ea94417513cf95c0f8769037245238  peers-052-hot24-1.log
+test engine::config::mesh_options::tailscale::private::tests::private_mesh_derp_fixed_addresses_preserve_the_tls_hostname ... ok
+test engine::config::mesh_options::tailscale::private::tests::private_mesh_service_grants_bind_keys_addresses_and_transport ... ok
+test engine::config::mesh_options::tailscale::private::tests::private_mesh_udp_redundancy_requires_explicit_distinct_regions ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_checks_observed_endpoints_over_real_udp ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_replies_in_the_callers_reachable_region ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_retries_an_unreachable_peer_home ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_direct_data_needs_a_transport_reply_even_with_fresh_ice ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_go_peer_checks_ice_and_encrypted_lookup ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_ice_cannot_renew_an_unanswered_relay_session ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_ice_rechecks_a_changed_port_before_switching ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_learned_candidate_survives_a_lost_first_check ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_simultaneous_handshakes_confirm_the_same_session ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_upgrade_limits_candidates_to_the_sender_and_one_per_family ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_verified_contact_advances_gossip_once ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_bidirectional_batches ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_idle_keepalive_queue_revocation_and_ordered_load ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_reconnect_switches_region_nodes_and_resumes_delivery ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_two_workers_sustain_simultaneous_traffic ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_initiator_disconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_publisher_disconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_publisher_reconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_reconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_while_publisher_primary_is_registering ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_initiator_loses_home_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_remote_loses_home_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_peer_restart_rekeys_before_first_new_datagram ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_cross_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_dual_stack ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_failed_home_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_direct_dual_stack ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_turn_dual_stack ... ok
+test protocol::tailscale::derp::tests::derp_official_two_clients ... ok
+test rpc::paths::tests::host_network_settings_and_private_mesh_are_in_process_only ... ok
+test result: ok. 157 passed; 0 failed; 0 ignored; 0 measured; 2491 filtered out; finished in 110.78s
+
+[sing]
+d57159a4199322586a9a923c96f151fe51847ba9348604db6e4e47a623871d97  hot24-sing.log
+test engine::outbound::quic_interop::tcp::sing_box_hysteria_v1_tcp_and_udp ... ok
+test engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_falls_back_from_silent_ipv4_to_ipv6 ... ok
+test engine::outbound::quic_interop::tcp::sing_box_hysteria_v2_tcp_and_udp ... ok
+test engine::outbound::quic_interop::tcp::sing_box_tuic_v5_tcp_and_udp ... ok
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 2623 filtered out; finished in 64.17s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.17s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 9.58s
+
+[tcp-race]
+d8f27a1db9783017654f03025a65be08189b593ea52e95e4e4dc51a859bcdac3  hot24-tcp_race.log
+0ca1196ac24ed32a4fc37c1c641595499d2cb64445d012fbc896e3b8aecb2513 corduit-052-hot24.dll
+221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6 sing-box.exe
+{"transfers": 24, "bytes_each_direction": 32771, "elapsed_ms": 349, "control": [1, 1], "before": {"syn_sent": [0, 0], "threads": 8, "private_bytes": 19550208}, "after": {"syn_sent": [0, 0], "threads": 14, "private_bytes": 20336640}}
+
+[tls-retry]
+5ef80e28a42c269a4c8bab295f74079f3a5cda1173a3eeda44623ff5fda1c0ae  hot24-tls_retry.log
+0ca1196ac24ed32a4fc37c1c641595499d2cb64445d012fbc896e3b8aecb2513 corduit-052-hot24.dll
+OpenSSL 3.5.9 29 Sep 2026
+{"vision": false, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": false, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": false, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+{"vision": true, "hello_retry": true, "tls": "TLSv1.3", "group": "x25519", "bytes_each_direction": 4099}
+
+[guide]
+8cd62f27b7a5b99bf18042ba4528d7906ced37ae7e70722221e0bdcc0a1f15d6  hot24-mesh_guide.log
+{"guide": "Paths-and-Mesh.md", "udp_family": 4, "tcp_targets": ["office.mesh", "100.64.7.1", "fd01:7::1"], "bytes_each_way": 32771, "server_fin": true}
+{"guide": "Paths-and-Mesh.md", "udp_family": 6, "tcp_targets": ["office.mesh", "100.64.7.1", "fd01:7::1"], "bytes_each_way": 32771, "server_fin": true}
+{"guide": "Paths-and-Mesh.zh-CN.md", "udp_family": 4, "tcp_targets": ["office.mesh", "100.64.7.1", "fd01:7::1"], "bytes_each_way": 32771, "server_fin": true}
+{"guide": "Paths-and-Mesh.zh-CN.md", "udp_family": 6, "tcp_targets": ["office.mesh", "100.64.7.1", "fd01:7::1"], "bytes_each_way": 32771, "server_fin": true}
+
+[profile]
+8492f330ffb528569b345195d8769135bd97c79c67385f430c902e290a0bc119  hot24-profile_paths.log
+{"formats": ["json", "yaml", "toml", "csv", "ndjson", "json5", "hjson"], "applications": ["airlane", "openai", "claude", "github", "telegram", "discord", "steam", "youtube", "netflix", "spotify"], "domains": 44, "processes": 24}
+{"process_rule": "PROCESS-NAME", "fallback": "REJECT", "socks": 1, "connect": 1, "get": 1, "udp": 2, "denied_socks": 2, "denied_connect": 403, "other_process_rule": "DIRECT", "keep_alive": [200, 502, 502, 200]}
+{"udp_control_matches": false, "udp_sender_matches": true, "malformed_first": true, "echo": 128}
+{"chain": ["primary", "middle", "exit"], "after_stop": ["backup", "middle", "exit"], "transfers": 3, "bytes_each_direction": 32771, "checked_hops": 9}
+
+[ipv6]
+23948d7940c1f717594d374f93741b88983d9f0e7600b13a872f21881ef32e8d  hot24-ipv6_proxies.log
+{"proxy": "http", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 0, "udp_first": false, "pinned": false}
+{"proxy": "http", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 0, "udp_first": false, "pinned": true}
+{"proxy": "socks5", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "socks5", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": true}
+{"proxy": "ss", "server": "::1", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "[::1]", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "only.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": true, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": false, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": false, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": true, "dns": [1, 28], "tcp": 2, "udp": 2, "udp_first": false, "pinned": false}
+{"proxy": "ss", "server": "dual.test", "concurrent": false, "dns": [], "tcp": 2, "udp": 2, "udp_first": true, "pinned": true}

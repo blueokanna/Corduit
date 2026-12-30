@@ -59,7 +59,15 @@ Snell v4 and v5 TCP clients can send application data before the first response.
 
 ## Tsubasa and Nowhere
 
-Corduit connects to these tunnels through the official client's loopback SOCKS5 listener. Use a `type: socks5` outbound with `server: 127.0.0.1`, the client's listener `port`, and `udp: true`. Start the client before selecting its outbound. The official client owns authentication, transport negotiation and reconnects.
+The `ip-tunnel` feature includes a native Tsubasa v2 outbound. Set `type: tsubasa`, `server`, `port`, `password` and at least one inner host address (`ip` for IPv4, `ipv6` for IPv6). Assign each client a unique address on the tunnel network. Use plain addresses without prefix lengths. The inner `mtu` defaults to 1280 bytes and accepts 576–1500 for IPv4 or 1280–1500 with IPv6. In a `relay` chain Tsubasa must be the first hop. The next hop must use a unicast IP in a configured family.
+
+The native client carries IP packets over UDP with full Tsubasa headers, X25519 and AES-256-GCM. `post-quantum: true` requires ML-KEM-768 in the authenticated handshake and activates the post-quantum traffic keys before sending IP data. The first connection derives the key with Argon2id. Derivations share a process-wide limit of one 64 MiB workspace at a time. Assign each client a high-entropy password and keep clocks within 120 seconds.
+
+`paths` defaults to one and accepts 1–16. Additional flows use separate UDP source ports to the selected server. The client admits a flow after authenticated feedback, schedules across flows with comparable RTT, and removes a silent flow from selection after six seconds. All flows share the IP session, with independent replay tracking. Use yamabiko for the Tsubasa stream layer, forward error correction for IP traffic, or alternative wire carriers.
+
+The native client caps the outer UDP payload at 1,200 bytes and honors smaller peer limits. It fragments inner packets when needed, avoids the loss range announced by the peer and answers up to 32 authenticated size probes per second per session. Reassembly holds at most 16 partial packets for up to three seconds. A peer that stays silent for 90 seconds expires. The next dial starts a new session.
+
+For yamabiko or Nowhere, configure `type: socks5`, `server: 127.0.0.1`, the client's listener `port` and `udp: true`. Start the official client before selecting its outbound. It handles authentication, protocol negotiation and reconnects.
 
 - Tsubasa 313.05 uses yamabiko in `mode = "proxy"` with `socks-listen` on loopback. Enable `-streams` on `tsubasa-tun` for the TCP stream path. [yamabiko setup](https://github.com/AFK-in-RL/yamabiko/tree/v313.05) · [Tsubasa 313.05](https://github.com/AFK-in-RL/tsubasa/tree/v313.05)
 - Nowhere 3.7.1 uses Vector with a loopback `in` endpoint. Choose TLS or QUIC to match Portal and verify the server certificate through the system roots or a verified certificate pin. [Nowhere configuration](https://github.com/NodePassProject/Nowhere/blob/v3.7.1/docs/configuration.md)
@@ -268,6 +276,6 @@ For datagrams, set `udp-over-tcp: true` on a plain HTTP CONNECT, SOCKS4a, SOCKS5
 | Position | Supported transports |
 | --- | --- |
 | Any hop | SOCKS5, SOCKS4a, plain HTTP CONNECT, GOST Relay without TLS, Sudoku over raw TCP, legacy HTTP, WS or plaintext `stream-one`, Mieru, Snell v3–v6, ShadowsocksR and plugin-free Shadowsocks 2017 or 2022 |
-| Entry only | HTTPS proxies, NaiveProxy, Sudoku with outer TLS or separate HTTP requests, AnyTLS, ShadowTLS with `ss-opts`, GOST Relay over TLS, SSH, VMess, VLESS, Trojan, ShadowQUIC, TUIC, Hysteria v1/v2, WireGuard, OpenVPN, AnyConnect, GlobalProtect, SSTP, IKEv2 and CONNECT-IP |
+| Entry only | HTTPS proxies, NaiveProxy, Sudoku with outer TLS or separate HTTP requests, AnyTLS, ShadowTLS with `ss-opts`, GOST Relay over TLS, SSH, VMess, VLESS, Trojan, ShadowQUIC, TUIC, Hysteria v1/v2, WireGuard, OpenVPN, AnyConnect, GlobalProtect, SSTP, IKEv2, Tsubasa and CONNECT-IP |
 
-SSH requires an ASCII host at hop two. IP tunnels require a compatible unicast address and nonzero port. OpenVPN accepts IPv4 or IPv6 and checks the negotiated address family before opening the inner TCP connection. SSTP accepts IPv4 and IPv6 endpoints allowed by `ipv6-address`. Corduit rejects a hostname at either tunnel's second hop before opening the VPN, so the second hop never reaches the local DNS resolver.
+SSH requires an ASCII host at hop two. IP tunnels require a compatible unicast address and nonzero port. OpenVPN checks the negotiated address family before opening the inner TCP connection. SSTP accepts IPv4 and IPv6 endpoints allowed by `ipv6-address`. With Tsubasa, the address family must match a configured inner address and the peer address must differ from the client's. Corduit rejects a hostname at the second hop of these tunnels before opening the VPN or querying local DNS.

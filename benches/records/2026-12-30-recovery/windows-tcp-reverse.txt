@@ -1,0 +1,183 @@
+Windows x64. Paired loopback tests against 6a6464f. Both binaries use the same driver.
+started=2026-12-30T07:50:58.1279222+08:00
+os=Microsoft Windows 11 专业工作站版 10.0.26300
+cpu=11th Gen Intel(R) Core(TM) i7-11850H @ 2.50GHz logical_processors=16
+rustc 1.100.1 (20ddd0171 2026-11-25)
+driver_sha256=354C2A5EA35952A662576391CA74D32A825E81A73EC1DC58B4A140C5EA238C61
+baseline=6a6464f baseline_sha256=BA0D3B14141EE8B1CF63C3CD23D98B1F7246786C5F6C4537EF053FE48A8E94B0
+cargo bench --locked -j 1 --bench relay --no-run
+TCP process masks 255/65280, BuildWaitSeconds=120
+
+51f534516ac976a354db8aab8fb90452c9071a81791b05ee9454b641a8edc986  tcp-reused.txt
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=reused candidate_mode=reused
+reference SHA-256: BA0D3B14141EE8B1CF63C3CD23D98B1F7246786C5F6C4537EF053FE48A8E94B0
+candidate SHA-256: 354C2A5EA35952A662576391CA74D32A825E81A73EC1DC58B4A140C5EA238C61
+driver SHA-256: 354C2A5EA35952A662576391CA74D32A825E81A73EC1DC58B4A140C5EA238C61
+round=1 name=reference warm_private=2060288 idle_private=2854912 delta_private=794624 loaded_private=3629056 closed_private=3153920 rtt_p50_us=46.0 rtt_p95_us=73.9 rtt_p99_us=141.8 loaded_rss=27783168 cpu_ms=641 cpu_ms_per_GiB=512.8 upload_ns=107509900 download_ns=98839900 duplex_ns=220605800 connections=128 warm_rss=26386432 idle_rss=27009024 delta_bytes=622592 closed_rss=27504640 upload_MiB_s=2381.2 download_MiB_s=2590.0 duplex_MiB_s=2320.9 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=28518000 parallel_MiB_s=8976.8
+round=1 name=candidate warm_private=2015232 idle_private=2830336 delta_private=815104 loaded_private=3641344 closed_private=3080192 rtt_p50_us=39.3 rtt_p95_us=51.6 rtt_p99_us=105.5 loaded_rss=12304384 cpu_ms=672 cpu_ms_per_GiB=537.6 upload_ns=192907100 download_ns=116025200 duplex_ns=205099500 connections=128 warm_rss=10866688 idle_rss=11517952 delta_bytes=651264 closed_rss=12050432 upload_MiB_s=1327.1 download_MiB_s=2206.4 duplex_MiB_s=2496.3 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=27679000 parallel_MiB_s=9248.9
+round=2 name=candidate warm_private=2015232 idle_private=2801664 delta_private=786432 loaded_private=3616768 closed_private=3047424 rtt_p50_us=39.3 rtt_p95_us=40.2 rtt_p99_us=82.4 loaded_rss=12259328 cpu_ms=578 cpu_ms_per_GiB=462.4 upload_ns=92388400 download_ns=83785300 duplex_ns=201795500 connections=128 warm_rss=10858496 idle_rss=11481088 delta_bytes=622592 closed_rss=12021760 upload_MiB_s=2770.9 download_MiB_s=3055.4 duplex_MiB_s=2537.2 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=27421800 parallel_MiB_s=9335.6
+round=2 name=reference warm_private=2015232 idle_private=2797568 delta_private=782336 loaded_private=3555328 closed_private=3035136 rtt_p50_us=42.2 rtt_p95_us=66.0 rtt_p99_us=97.6 loaded_rss=12148736 cpu_ms=672 cpu_ms_per_GiB=537.6 upload_ns=115337300 download_ns=114009900 duplex_ns=276630900 connections=128 warm_rss=10764288 idle_rss=11382784 delta_bytes=618496 closed_rss=11911168 upload_MiB_s=2219.6 download_MiB_s=2245.4 duplex_MiB_s=1850.8 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=36569000 parallel_MiB_s=7000.5
+round=3 name=reference warm_private=2019328 idle_private=2813952 delta_private=794624 loaded_private=3612672 closed_private=2998272 rtt_p50_us=45.0 rtt_p95_us=50.3 rtt_p99_us=68.6 loaded_rss=12181504 cpu_ms=609 cpu_ms_per_GiB=487.2 upload_ns=111200700 download_ns=93997900 duplex_ns=249504300 connections=128 warm_rss=10756096 idle_rss=11382784 delta_bytes=626688 closed_rss=11890688 upload_MiB_s=2302.1 download_MiB_s=2723.5 duplex_MiB_s=2052.1 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=34628700 parallel_MiB_s=7392.7
+round=3 name=candidate warm_private=2015232 idle_private=2809856 delta_private=794624 loaded_private=3624960 closed_private=3055616 rtt_p50_us=44.4 rtt_p95_us=63.7 rtt_p99_us=100.4 loaded_rss=12271616 cpu_ms=656 cpu_ms_per_GiB=524.8 upload_ns=120917500 download_ns=123810900 duplex_ns=257327700 connections=128 warm_rss=10862592 idle_rss=11493376 delta_bytes=630784 closed_rss=12062720 upload_MiB_s=2117.1 download_MiB_s=2067.7 duplex_MiB_s=1989.7 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=44078200 parallel_MiB_s=5807.9
+round=4 name=candidate warm_private=2027520 idle_private=2830336 delta_private=802816 loaded_private=3604480 closed_private=3039232 rtt_p50_us=43.5 rtt_p95_us=70.1 rtt_p99_us=137.7 loaded_rss=12259328 cpu_ms=562 cpu_ms_per_GiB=449.6 upload_ns=93699700 download_ns=119663000 duplex_ns=266817900 connections=128 warm_rss=10866688 idle_rss=11505664 delta_bytes=638976 closed_rss=12013568 upload_MiB_s=2732.1 download_MiB_s=2139.3 duplex_MiB_s=1918.9 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=28213500 parallel_MiB_s=9073.7
+round=4 name=reference warm_private=2023424 idle_private=2797568 delta_private=774144 loaded_private=3575808 closed_private=2985984 rtt_p50_us=41.5 rtt_p95_us=51.1 rtt_p99_us=114.2 loaded_rss=12161024 cpu_ms=641 cpu_ms_per_GiB=512.8 upload_ns=193242600 download_ns=118771300 duplex_ns=292909900 connections=128 warm_rss=10764288 idle_rss=11378688 delta_bytes=614400 closed_rss=11882496 upload_MiB_s=1324.8 download_MiB_s=2155.4 duplex_MiB_s=1748.0 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=28414800 parallel_MiB_s=9009.4
+round=5 name=reference warm_private=2007040 idle_private=2805760 delta_private=798720 loaded_private=3608576 closed_private=2985984 rtt_p50_us=43.3 rtt_p95_us=52.1 rtt_p99_us=70.6 loaded_rss=12206080 cpu_ms=656 cpu_ms_per_GiB=524.8 upload_ns=165941100 download_ns=112075700 duplex_ns=237391800 connections=128 warm_rss=10756096 idle_rss=11386880 delta_bytes=630784 closed_rss=11886592 upload_MiB_s=1542.7 download_MiB_s=2284.2 duplex_MiB_s=2156.8 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=47502700 parallel_MiB_s=5389.2
+round=5 name=candidate warm_private=2023424 idle_private=2822144 delta_private=798720 loaded_private=3633152 closed_private=3096576 rtt_p50_us=41.8 rtt_p95_us=63.3 rtt_p99_us=119.0 loaded_rss=12316672 cpu_ms=578 cpu_ms_per_GiB=462.4 upload_ns=93957400 download_ns=104085000 duplex_ns=204652200 connections=128 warm_rss=10866688 idle_rss=11497472 delta_bytes=630784 closed_rss=12070912 upload_MiB_s=2724.6 download_MiB_s=2459.5 duplex_MiB_s=2501.8 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=29065400 parallel_MiB_s=8807.7
+round=6 name=candidate warm_private=2007040 idle_private=2797568 delta_private=790528 loaded_private=3612672 closed_private=3006464 rtt_p50_us=39.5 rtt_p95_us=58.5 rtt_p99_us=97.6 loaded_rss=12263424 cpu_ms=469 cpu_ms_per_GiB=375.2 upload_ns=83189100 download_ns=83395400 duplex_ns=211101300 connections=128 warm_rss=10858496 idle_rss=11485184 delta_bytes=626688 closed_rss=12034048 upload_MiB_s=3077.3 download_MiB_s=3069.7 duplex_MiB_s=2425.4 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=27947200 parallel_MiB_s=9160.1
+round=6 name=reference warm_private=2027520 idle_private=2846720 delta_private=819200 loaded_private=3641344 closed_private=3125248 rtt_p50_us=45.5 rtt_p95_us=62.4 rtt_p99_us=90.8 loaded_rss=12226560 cpu_ms=563 cpu_ms_per_GiB=450.4 upload_ns=129733000 download_ns=98310600 duplex_ns=254649600 connections=128 warm_rss=10768384 idle_rss=11419648 delta_bytes=651264 closed_rss=11976704 upload_MiB_s=1973.3 download_MiB_s=2604.0 duplex_MiB_s=2010.6 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=28483200 parallel_MiB_s=8987.8
+round=7 name=reference warm_private=2027520 idle_private=2818048 delta_private=790528 loaded_private=3600384 closed_private=3096576 rtt_p50_us=44.8 rtt_p95_us=62.5 rtt_p99_us=87.0 loaded_rss=12173312 cpu_ms=593 cpu_ms_per_GiB=474.4 upload_ns=127602800 download_ns=259419600 duplex_ns=251059400 connections=128 warm_rss=10768384 idle_rss=11390976 delta_bytes=622592 closed_rss=11956224 upload_MiB_s=2006.2 download_MiB_s=986.8 duplex_MiB_s=2039.4 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=34612700 parallel_MiB_s=7396.1
+round=7 name=candidate warm_private=2039808 idle_private=2838528 delta_private=798720 loaded_private=3612672 closed_private=3080192 rtt_p50_us=46.3 rtt_p95_us=57.9 rtt_p99_us=150.6 loaded_rss=12288000 cpu_ms=656 cpu_ms_per_GiB=524.8 upload_ns=183741500 download_ns=102181000 duplex_ns=266083200 connections=128 warm_rss=10883072 idle_rss=11513856 delta_bytes=630784 closed_rss=12054528 upload_MiB_s=1393.3 download_MiB_s=2505.4 duplex_MiB_s=1924.2 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=29320000 parallel_MiB_s=8731.2
+round=8 name=candidate warm_private=2035712 idle_private=2846720 delta_private=811008 loaded_private=3670016 closed_private=3076096 rtt_p50_us=43.4 rtt_p95_us=62.6 rtt_p99_us=108.6 loaded_rss=12300288 cpu_ms=766 cpu_ms_per_GiB=612.8 upload_ns=126772800 download_ns=136958000 duplex_ns=212157900 connections=128 warm_rss=10870784 idle_rss=11517952 delta_bytes=647168 closed_rss=12054528 upload_MiB_s=2019.4 download_MiB_s=1869.2 duplex_MiB_s=2413.3 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=48390700 parallel_MiB_s=5290.3
+round=8 name=reference warm_private=2015232 idle_private=2797568 delta_private=782336 loaded_private=3600384 closed_private=3112960 rtt_p50_us=41.3 rtt_p95_us=47.4 rtt_p99_us=63.5 loaded_rss=12185600 cpu_ms=750 cpu_ms_per_GiB=600.0 upload_ns=99880700 download_ns=122821500 duplex_ns=316981900 connections=128 warm_rss=10760192 idle_rss=11382784 delta_bytes=622592 closed_rss=11972608 upload_MiB_s=2563.1 download_MiB_s=2084.3 duplex_MiB_s=1615.2 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=28646800 parallel_MiB_s=8936.4
+
+73c4f02842a5ce96afd4860f364a3ef74c6e1fb3f7a463b89087f31fed106246  tcp-reused-starts.csv
+2026-12-30T07:50:59.0752040+08:00,1,reference,0,
+2026-12-30T07:51:10.7603584+08:00,1,candidate,0,
+2026-12-30T07:51:21.7985868+08:00,2,candidate,0,
+2026-12-30T07:51:32.5694943+08:00,2,reference,0,
+2026-12-30T07:51:41.7797856+08:00,3,reference,0,
+2026-12-30T07:51:51.0244831+08:00,3,candidate,0,
+2026-12-30T07:52:01.3122874+08:00,4,candidate,0,
+2026-12-30T07:52:12.6055002+08:00,4,reference,0,
+2026-12-30T07:52:22.4221196+08:00,5,reference,0,
+2026-12-30T07:52:31.6452002+08:00,5,candidate,0,
+2026-12-30T07:52:42.5478073+08:00,6,candidate,0,
+2026-12-30T07:52:53.5003983+08:00,6,reference,0,
+2026-12-30T07:53:02.8720710+08:00,7,reference,0,
+2026-12-30T07:53:12.4778578+08:00,7,candidate,0,
+2026-12-30T07:53:23.3381828+08:00,8,candidate,0,
+2026-12-30T07:53:34.6046197+08:00,8,reference,0,
+
+a7a11dee2fbd316b5254887f01cfb8bba85d68f5865d0f7f3f08e89a00bb6079  tcp-reused-processes.csv
+2026-12-30T07:51:10.7528528+08:00,1,reference,0,
+2026-12-30T07:51:21.7935887+08:00,1,candidate,0,
+2026-12-30T07:51:32.5604898+08:00,2,candidate,0,
+2026-12-30T07:51:41.7747855+08:00,2,reference,0,
+2026-12-30T07:51:51.0147940+08:00,3,reference,0,
+2026-12-30T07:52:01.3066549+08:00,3,candidate,0,
+2026-12-30T07:52:12.5984993+08:00,4,candidate,0,
+2026-12-30T07:52:22.4154230+08:00,4,reference,0,
+2026-12-30T07:52:31.6397546+08:00,5,reference,0,
+2026-12-30T07:52:42.5437259+08:00,5,candidate,0,
+2026-12-30T07:52:53.4947940+08:00,6,candidate,0,
+2026-12-30T07:53:02.8660682+08:00,6,reference,0,
+2026-12-30T07:53:12.4728597+08:00,7,reference,0,
+2026-12-30T07:53:23.3331863+08:00,7,candidate,0,
+2026-12-30T07:53:34.5986085+08:00,8,candidate,0,
+2026-12-30T07:53:44.4571198+08:00,8,reference,0,
+
+9e793bf047b034acf8954db328d49748ef0e7cf7fabb64bbc46b0aaf929514d1  tcp-reused-shutdown.csv
+round=1 name=reference elapsed_ns=5276800 exit=0
+round=1 name=candidate elapsed_ns=3364600 exit=0
+round=2 name=candidate elapsed_ns=3521200 exit=0
+round=2 name=reference elapsed_ns=4012600 exit=0
+round=3 name=reference elapsed_ns=3545000 exit=0
+round=3 name=candidate elapsed_ns=3548200 exit=0
+round=4 name=candidate elapsed_ns=3198300 exit=0
+round=4 name=reference elapsed_ns=3810000 exit=0
+round=5 name=reference elapsed_ns=3263100 exit=0
+round=5 name=candidate elapsed_ns=3096400 exit=0
+round=6 name=candidate elapsed_ns=3398400 exit=0
+round=6 name=reference elapsed_ns=4144400 exit=0
+round=7 name=reference elapsed_ns=3432300 exit=0
+round=7 name=candidate elapsed_ns=3573200 exit=0
+round=8 name=candidate elapsed_ns=3212800 exit=0
+round=8 name=reference elapsed_ns=3426800 exit=0
+
+84563d7e0d31a30fdbef76d8a85a210a42f69187c7042747180e89850cf25f7f  tcp-reused-summary.txt
+reference completed 8 clean exits. Median 3.678 ms, worst 5.277 ms from stdin close to process exit.
+candidate completed 8 clean exits. Median 3.381 ms, worst 3.573 ms from stdin close to process exit.
+
+Build or VM processes observed at launch or exit in 0/16 trials.
+
+| reference | upload | +6.37% | -4.10% | +18.66% |
+| reference | download | +17.05% | -1.16% | +23.88% |
+| reference | duplex | +15.05% | +10.53% | +18.58% |
+| reference | parallel | +2.01% | -5.65% | +11.70% |
+
+22a906ea1851906faf18068bfe3a406ba23311e611c4ca4f18833076221bb8cd  tcp-fresh.txt
+mode=proxy-pair proxy_mask=255 driver_mask=65280 reference_mode=fresh candidate_mode=fresh
+reference SHA-256: BA0D3B14141EE8B1CF63C3CD23D98B1F7246786C5F6C4537EF053FE48A8E94B0
+candidate SHA-256: 354C2A5EA35952A662576391CA74D32A825E81A73EC1DC58B4A140C5EA238C61
+driver SHA-256: 354C2A5EA35952A662576391CA74D32A825E81A73EC1DC58B4A140C5EA238C61
+round=1 name=reference warm_private=2068480 idle_private=2859008 delta_private=790528 loaded_private=3657728 closed_private=3133440 rtt_p50_us=42.8 rtt_p95_us=56.9 rtt_p99_us=130.6 loaded_rss=27815936 cpu_ms=469 cpu_ms_per_GiB=375.2 upload_ns=144833800 download_ns=102802300 duplex_ns=200773700 connections=128 warm_rss=26394624 idle_rss=27021312 delta_bytes=626688 closed_rss=27484160 upload_MiB_s=1767.5 download_MiB_s=2490.2 duplex_MiB_s=2550.1 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=27863700 parallel_MiB_s=9187.6
+round=1 name=candidate warm_private=2011136 idle_private=2813952 delta_private=802816 loaded_private=3657728 closed_private=3002368 rtt_p50_us=41.3 rtt_p95_us=42.9 rtt_p99_us=59.2 loaded_rss=12341248 cpu_ms=515 cpu_ms_per_GiB=412.0 upload_ns=81066600 download_ns=168013200 duplex_ns=200320600 connections=128 warm_rss=10858496 idle_rss=11493376 delta_bytes=634880 closed_rss=12017664 upload_MiB_s=3157.9 download_MiB_s=1523.7 duplex_MiB_s=2555.9 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=36551700 parallel_MiB_s=7003.8
+round=2 name=candidate warm_private=2023424 idle_private=2822144 delta_private=798720 loaded_private=3661824 closed_private=2961408 rtt_p50_us=40.5 rtt_p95_us=50.9 rtt_p99_us=88.0 loaded_rss=12353536 cpu_ms=578 cpu_ms_per_GiB=462.4 upload_ns=79704000 download_ns=84399200 duplex_ns=191036400 connections=128 warm_rss=10862592 idle_rss=11493376 delta_bytes=630784 closed_rss=11976704 upload_MiB_s=3211.9 download_MiB_s=3033.2 duplex_MiB_s=2680.1 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=28269100 parallel_MiB_s=9055.8
+round=2 name=reference warm_private=2031616 idle_private=2834432 delta_private=802816 loaded_private=3624960 closed_private=3051520 rtt_p50_us=40.3 rtt_p95_us=43.2 rtt_p99_us=77.2 loaded_rss=12242944 cpu_ms=640 cpu_ms_per_GiB=512.0 upload_ns=122515200 download_ns=106126000 duplex_ns=235639800 connections=128 warm_rss=10768384 idle_rss=11407360 delta_bytes=638976 closed_rss=11939840 upload_MiB_s=2089.5 download_MiB_s=2412.2 duplex_MiB_s=2172.8 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=31736600 parallel_MiB_s=8066.4
+round=3 name=reference warm_private=2019328 idle_private=2809856 delta_private=790528 loaded_private=3571712 closed_private=3010560 rtt_p50_us=44.1 rtt_p95_us=75.6 rtt_p99_us=106.3 loaded_rss=12185600 cpu_ms=750 cpu_ms_per_GiB=600.0 upload_ns=105371900 download_ns=153492000 duplex_ns=323982500 connections=128 warm_rss=10760192 idle_rss=11386880 delta_bytes=626688 closed_rss=11898880 upload_MiB_s=2429.5 download_MiB_s=1667.8 duplex_MiB_s=1580.3 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=28092400 parallel_MiB_s=9112.8
+round=3 name=candidate warm_private=2023424 idle_private=2846720 delta_private=823296 loaded_private=3674112 closed_private=3002368 rtt_p50_us=39.2 rtt_p95_us=40.7 rtt_p99_us=48.3 loaded_rss=12378112 cpu_ms=500 cpu_ms_per_GiB=400.0 upload_ns=91945500 download_ns=111336700 duplex_ns=199604300 connections=128 warm_rss=10874880 idle_rss=11530240 delta_bytes=655360 closed_rss=12025856 upload_MiB_s=2784.3 download_MiB_s=2299.3 duplex_MiB_s=2565.1 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=28145100 parallel_MiB_s=9095.7
+round=4 name=candidate warm_private=2019328 idle_private=2801664 delta_private=782336 loaded_private=3592192 closed_private=2994176 rtt_p50_us=43.7 rtt_p95_us=75.9 rtt_p99_us=182.4 loaded_rss=12320768 cpu_ms=578 cpu_ms_per_GiB=462.4 upload_ns=138632800 download_ns=87185400 duplex_ns=219852900 connections=128 warm_rss=10854400 idle_rss=11476992 delta_bytes=622592 closed_rss=11997184 upload_MiB_s=1846.6 download_MiB_s=2936.3 duplex_MiB_s=2328.8 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=34530700 parallel_MiB_s=7413.7
+round=4 name=reference warm_private=2023424 idle_private=2818048 delta_private=794624 loaded_private=3571712 closed_private=2990080 rtt_p50_us=42.3 rtt_p95_us=54.9 rtt_p99_us=115.7 loaded_rss=12189696 cpu_ms=750 cpu_ms_per_GiB=600.0 upload_ns=109408200 download_ns=168975900 duplex_ns=320591400 connections=128 warm_rss=10760192 idle_rss=11386880 delta_bytes=626688 closed_rss=11853824 upload_MiB_s=2339.9 download_MiB_s=1515.0 duplex_MiB_s=1597.0 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=35010100 parallel_MiB_s=7312.2
+round=5 name=reference warm_private=2007040 idle_private=2793472 delta_private=786432 loaded_private=3555328 closed_private=3080192 rtt_p50_us=40.1 rtt_p95_us=41.2 rtt_p99_us=55.6 loaded_rss=12177408 cpu_ms=656 cpu_ms_per_GiB=524.8 upload_ns=92118500 download_ns=94320800 duplex_ns=211404100 connections=128 warm_rss=10752000 idle_rss=11374592 delta_bytes=622592 closed_rss=11939840 upload_MiB_s=2779.0 download_MiB_s=2714.1 duplex_MiB_s=2421.9 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=27958200 parallel_MiB_s=9156.5
+round=5 name=candidate warm_private=2031616 idle_private=2846720 delta_private=815104 loaded_private=3653632 closed_private=3080192 rtt_p50_us=44.2 rtt_p95_us=65.7 rtt_p99_us=119.9 loaded_rss=12345344 cpu_ms=610 cpu_ms_per_GiB=488.0 upload_ns=147426000 download_ns=87302000 duplex_ns=202045300 connections=128 warm_rss=10874880 idle_rss=11526144 delta_bytes=651264 closed_rss=12050432 upload_MiB_s=1736.5 download_MiB_s=2932.3 duplex_MiB_s=2534.1 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=28832700 parallel_MiB_s=8878.8
+round=6 name=candidate warm_private=2031616 idle_private=2838528 delta_private=806912 loaded_private=3670016 closed_private=3117056 rtt_p50_us=45.5 rtt_p95_us=68.9 rtt_p99_us=96.2 loaded_rss=12386304 cpu_ms=718 cpu_ms_per_GiB=574.4 upload_ns=163462500 download_ns=184191500 duplex_ns=228451900 connections=128 warm_rss=10878976 idle_rss=11522048 delta_bytes=643072 closed_rss=12095488 upload_MiB_s=1566.1 download_MiB_s=1389.9 duplex_MiB_s=2241.2 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=47219000 parallel_MiB_s=5421.5
+round=6 name=reference warm_private=2031616 idle_private=2838528 delta_private=806912 loaded_private=3764224 closed_private=3121152 rtt_p50_us=43.7 rtt_p95_us=45.0 rtt_p99_us=60.3 loaded_rss=12378112 cpu_ms=781 cpu_ms_per_GiB=624.8 upload_ns=111148300 download_ns=122328800 duplex_ns=319347800 connections=128 warm_rss=10768384 idle_rss=11411456 delta_bytes=643072 closed_rss=11960320 upload_MiB_s=2303.2 download_MiB_s=2092.7 duplex_MiB_s=1603.3 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=27109500 parallel_MiB_s=9443.2
+round=7 name=reference warm_private=2023424 idle_private=2818048 delta_private=794624 loaded_private=3747840 closed_private=3022848 rtt_p50_us=44.4 rtt_p95_us=68.4 rtt_p99_us=131.8 loaded_rss=12365824 cpu_ms=687 cpu_ms_per_GiB=549.6 upload_ns=170668000 download_ns=200361400 duplex_ns=289319800 connections=128 warm_rss=10760192 idle_rss=11390976 delta_bytes=630784 closed_rss=11902976 upload_MiB_s=1500.0 download_MiB_s=1277.7 duplex_MiB_s=1769.7 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=27221500 parallel_MiB_s=9404.3
+round=7 name=candidate warm_private=2031616 idle_private=2818048 delta_private=786432 loaded_private=3608576 closed_private=3035136 rtt_p50_us=45.1 rtt_p95_us=67.7 rtt_p99_us=86.3 loaded_rss=12312576 cpu_ms=735 cpu_ms_per_GiB=588.0 upload_ns=129391300 download_ns=153877500 duplex_ns=368869100 connections=128 warm_rss=10878976 idle_rss=11497472 delta_bytes=618496 closed_rss=12046336 upload_MiB_s=1978.5 download_MiB_s=1663.7 duplex_MiB_s=1388.0 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=42280400 parallel_MiB_s=6054.8
+round=8 name=candidate warm_private=2019328 idle_private=2805760 delta_private=786432 loaded_private=3624960 closed_private=3026944 rtt_p50_us=40.6 rtt_p95_us=60.1 rtt_p99_us=102.9 loaded_rss=12320768 cpu_ms=625 cpu_ms_per_GiB=500.0 upload_ns=134787800 download_ns=196619600 duplex_ns=255160700 connections=128 warm_rss=10850304 idle_rss=11472896 delta_bytes=622592 closed_rss=12034048 upload_MiB_s=1899.3 download_MiB_s=1302.0 duplex_MiB_s=2006.6 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=32164800 parallel_MiB_s=7959.0
+round=8 name=reference warm_private=2023424 idle_private=2826240 delta_private=802816 loaded_private=3629056 closed_private=3129344 rtt_p50_us=43.9 rtt_p95_us=82.0 rtt_p99_us=174.1 loaded_rss=12247040 cpu_ms=688 cpu_ms_per_GiB=550.4 upload_ns=153685000 download_ns=181583800 duplex_ns=269899300 connections=128 warm_rss=10764288 idle_rss=11407360 delta_bytes=643072 closed_rss=11993088 upload_MiB_s=1665.7 download_MiB_s=1409.8 duplex_MiB_s=1897.0 parallel_downloads=8 parallel_first=1 parallel_bytes=268435456 parallel_ns=39630400 parallel_MiB_s=6459.7
+
+f48f85dbe31d09a0a7eac19c7a5021dc6bf0a9fe37649482aa0d61eb6ae87a17  tcp-fresh-starts.csv
+2026-12-30T07:53:45.5642150+08:00,1,reference,0,
+2026-12-30T07:53:57.5490565+08:00,1,candidate,0,
+2026-12-30T07:54:08.5572320+08:00,2,candidate,0,
+2026-12-30T07:54:19.4625294+08:00,2,reference,0,
+2026-12-30T07:54:28.6359205+08:00,3,reference,0,
+2026-12-30T07:54:38.4723485+08:00,3,candidate,0,
+2026-12-30T07:54:49.2940675+08:00,4,candidate,0,
+2026-12-30T07:55:00.2725936+08:00,4,reference,0,
+2026-12-30T07:55:09.7190672+08:00,5,reference,0,
+2026-12-30T07:55:19.3283598+08:00,5,candidate,0,
+2026-12-30T07:55:30.3107944+08:00,6,candidate,0,
+2026-12-30T07:55:41.7089366+08:00,6,reference,0,
+2026-12-30T07:55:50.9802938+08:00,7,reference,0,
+2026-12-30T07:56:00.6611569+08:00,7,candidate,0,
+2026-12-30T07:56:12.6350868+08:00,8,candidate,0,
+2026-12-30T07:56:24.7861726+08:00,8,reference,0,
+
+7373c60b161282396bcbfa6ebc07d870126987af017ef7e35d7c488ab794bc7f  tcp-fresh-processes.csv
+2026-12-30T07:53:57.5440478+08:00,1,reference,0,
+2026-12-30T07:54:08.5507135+08:00,1,candidate,0,
+2026-12-30T07:54:19.4564735+08:00,2,candidate,0,
+2026-12-30T07:54:28.6287130+08:00,2,reference,0,
+2026-12-30T07:54:38.4673990+08:00,3,reference,0,
+2026-12-30T07:54:49.2885937+08:00,3,candidate,0,
+2026-12-30T07:55:00.2655896+08:00,4,candidate,0,
+2026-12-30T07:55:09.7130487+08:00,4,reference,0,
+2026-12-30T07:55:19.3233603+08:00,5,reference,0,
+2026-12-30T07:55:30.3057690+08:00,5,candidate,0,
+2026-12-30T07:55:41.7039479+08:00,6,candidate,0,
+2026-12-30T07:55:50.9742848+08:00,6,reference,0,
+2026-12-30T07:56:00.6536320+08:00,7,reference,0,
+2026-12-30T07:56:12.6280814+08:00,7,candidate,0,
+2026-12-30T07:56:24.7424295+08:00,8,candidate,0,
+2026-12-30T07:56:34.2198273+08:00,8,reference,0,
+
+59d42fceb6ac9238ae489a7f4e1288c4f209b00dcffb6cac56d46e1197ee6339  tcp-fresh-shutdown.csv
+round=1 name=reference elapsed_ns=5025400 exit=0
+round=1 name=candidate elapsed_ns=3987800 exit=0
+round=2 name=candidate elapsed_ns=3337800 exit=0
+round=2 name=reference elapsed_ns=3331400 exit=0
+round=3 name=reference elapsed_ns=3327500 exit=0
+round=3 name=candidate elapsed_ns=3459500 exit=0
+round=4 name=candidate elapsed_ns=3670600 exit=0
+round=4 name=reference elapsed_ns=3662800 exit=0
+round=5 name=reference elapsed_ns=3145700 exit=0
+round=5 name=candidate elapsed_ns=3274100 exit=0
+round=6 name=candidate elapsed_ns=3223800 exit=0
+round=6 name=reference elapsed_ns=3635000 exit=0
+round=7 name=reference elapsed_ns=3961800 exit=0
+round=7 name=candidate elapsed_ns=3134600 exit=0
+round=8 name=candidate elapsed_ns=3065000 exit=0
+round=8 name=reference elapsed_ns=3283300 exit=0
+
+e892cdc2d172dd18b0aa7c6a89a4a93b01e5f8fa233edf78a79a5aa10f52c918  tcp-fresh-summary.txt
+reference completed 8 clean exits. Median 3.483 ms, worst 5.025 ms from stdin close to process exit.
+candidate completed 8 clean exits. Median 3.306 ms, worst 3.988 ms from stdin close to process exit.
+
+Build or VM processes observed at launch or exit in 0/16 trials.
+
+| reference | upload | +4.48% | -2.31% | +12.04% |
+| reference | download | +5.32% | -2.51% | +13.51% |
+| reference | duplex | +16.38% | +10.88% | +25.74% |
+| reference | parallel | -12.00% | -16.61% | -5.75% |

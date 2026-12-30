@@ -43,8 +43,8 @@
 //!
 //! Platform calls and hardware intrinsics are isolated in small modules:
 //! `roots` (reading the Windows certificate store requires calling the
-//! Win32 API directly), the socket pin in `socket` (binding a socket to an
-//! interface needs `setsockopt`), `readiness` (`poll` and `WSAPoll`),
+//! Win32 API directly), interface binding and the IPv4 DF flag in `socket`
+//! (`setsockopt`), `readiness` (`poll` and `WSAPoll`),
 //! `stream::tcp::splice` (Linux TCP transfers), the Windows socket
 //! notification and segment-size queries in `stream::tcp::pool`, and the two
 //! instruction back ends inside [`crypto`](crate::crypto) (the AES rounds

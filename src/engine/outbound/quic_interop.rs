@@ -99,7 +99,7 @@ fn launch(
         _ => unreachable!(),
     };
     let reference = std::fs::canonicalize(std::env::var_os(env).expect(env)).unwrap();
-    let mut command = Command::new(reference);
+    let mut command = Command::new(&reference);
     if kind == OutboundType::Masque {
         command
             .args([
@@ -123,6 +123,37 @@ fn launch(
     let start = Instant::now();
     if sing_box.is_some() {
         super::test_peer::wait_ready(&mut server.0, server.1.path());
+        if matches!(kind, OutboundType::Tuic | OutboundType::Hysteria2) {
+            // Run the same profile through the reference parser, Corduit's
+            // importer and the persisted profile loader before wire testing.
+            use crate::engine::config::Config;
+            let protocol = if kind == OutboundType::Tuic {
+                format!(
+                    r#""type":"tuic","uuid":"{UUID}","congestion_control":"new_reno","udp_relay_mode":"native","heartbeat":"10s""#
+                )
+            } else {
+                r#""type":"hysteria2","up_mbps":1"#.to_owned()
+            };
+            let source = format!(
+                r#"{{"outbounds":[{{{protocol},"tag":"edge","server":"{}","server_port":{},"password":"local-test","tls":{{"enabled":true,"server_name":"localhost","alpn":["h3"]}}}}]}}"#,
+                addr.ip(),
+                addr.port()
+            );
+            std::fs::write(server.1.path().join("client.json"), &source).unwrap();
+            assert!(
+                Command::new(&reference)
+                    .current_dir(server.1.path())
+                    .args(["check", "-c", "client.json"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let bytes = Config::import_json(&source).unwrap().to_binary().unwrap();
+            let mut profile = Config::import_binary(&bytes).unwrap().config;
+            let node = profile.outbounds.remove(0);
+            assert_eq!(node.outbound_type, kind);
+            return (server, node);
+        }
     } else {
         while UdpSocket::bind(addr).is_ok() {
             assert!(
@@ -188,8 +219,7 @@ fn reference_server_masque_http3_datagrams() {
     let mut previous = None;
     for size in [17, 1100, 1150, 0, 64] {
         if size == 1100 {
-            // One UDP payload cannot span multiple QUIC DATAGRAM frames.
-            // Rejection must leave the original UDP mapping usable.
+            // Oversized QUIC datagrams must leave the original mapping usable.
             for len in [1151, 2400] {
                 let error = proxy.udp_submit(&target, &vec![0; len], &sink).unwrap_err();
                 assert!(error.to_string().contains("exceeds packet size"), "{error}");
@@ -209,6 +239,7 @@ fn reference_server_masque_http3_datagrams() {
             );
         }
     }
+
     // quic-go v0.67.0 initiates its first key update after 100 packets.
     // Keep the same request and UDP mapping across that transition.
     for seq in 0u32..220 {
@@ -730,7 +761,7 @@ mod tcp {
             let mut proxy = super::super::TuicOutbound::new(cfg.clone()).unwrap();
             rejects_untrusted_certificate(&proxy);
             proxy.fixture_root = Some(CERT);
-            // tuic-server 0.8.5 opens an IPv6 socket for all UDP destinations.
+            // tuic-server 0.8.5 uses an IPv6 socket for every UDP destination.
             // Winsock rejects IPv4 send_to on that socket with WSAEFAULT.
             let udp_origin = if v4 && cfg!(windows) {
                 IPV6_ORIGIN

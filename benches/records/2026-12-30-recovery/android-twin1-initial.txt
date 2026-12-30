@@ -1,0 +1,22 @@
+Two Android API 35 x86_64 emulators. LocalSend 1.19.1, ArcadiaPlus, ordinary VPN.
+The host reported resource exhaustion (Windows System event 2004) while the alias check was pending.
+No peer selection or file transfer completed. No inference about LAN reachability.
+0efdbaae21194b1fea820ff39a1a54c1a81c2d1b49c0543c5ea1a0d3ff145611  results.jsonl
+{"event": "boot", "port": 5640, "ip": "10.0.2.16", "api": 35, "abi": "x86_64", "localsend": "137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a"}
+{"event": "boot", "port": 5642, "ip": "10.0.2.17", "api": 35, "abi": "x86_64", "localsend": "137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a"}
+{"event": "vpn", "mode": "normal", "apk": "b2df7d967fac7bd0b3e675425d5c9b3cbaa40b3b00e830980492f054c0cd5d9e", "flags": {"allowLan": "false", "interceptDns": "true", "protectDns": "false"}, "network": "102"}
+e0e30d336d8ebd95f7c5b45c76acd784d642f2a8f3161c1ee8b646bbc5eaa500  Lan5640.log
+Increasing RAM size to 2560MB
+Setting display: 0 configuration to: 1080x2400, dpi: 420x420
+Boot completed in 45416 ms
+allocExternalMemory: Could not allocated host memory with size 10368016, alignment 16
+Failed to allocate ColorBuffer with Vulkan backing.
+Failed to create ColorBufferVk:254
+f3c9b40f6f5d0e90128eb3e2b5045afc9cd73842316319a23673a619a174c12b  Lan5642.log
+Increasing RAM size to 2560MB
+Setting display: 0 configuration to: 1080x2400, dpi: 420x420
+Boot completed in 70610 ms
+39b7cc01ec55ab8b3213469ef619e9485b4a2d4f25fd6033e80126052041741e  runner.log
+TimeoutError: Android condition failed
+error: device 'emulator-5642' not found
+TimeoutError: Android condition failed

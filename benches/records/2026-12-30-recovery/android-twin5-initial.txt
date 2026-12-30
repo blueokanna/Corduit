@@ -1,0 +1,27 @@
+Two disposable Android API 35 x86_64 emulators. LocalSend 1.19.1 for Android x64.
+Wi-Fi counters match UDP multicast packets to 224.0.0.167:53317 and TCP bytes to the peer listener on port 53317.
+The first counter set belongs to the sender and the second to the receiver.
+137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a  LocalSend-1.19.1-android-x64.apk
+a6b41c742782e6c1315e8432ed6e63c298b1d70102ffa23f4b5630bf84c2d06c  probe.apk
+b6b900ac1c177ae0e60b28d081f96a6c9ab7b386d02e7cddf1536821f90aa0a5  localsend-pair.py
+65a76c3101b757101e54fe5f675b2864f17fc18a93e831463635a3bb054ba9a9  lan-run.py
+069ee2867646bb030cdfd2abab17325dd719362969552da5c7a46c457931907e  verify_android_localsend.py
+aa7c2384f323af88310f9323ac8f17a8b644ec4cd20dcdff41813841d9646372  UiTree.java
+cad8f343983bdfbb10dc2a6f799a09edcabf23aa60e4d63c0b6964ae03619dc6  results.jsonl
+68916d3aa694cf7513f6936164339b7f07fb63dacad68b47bd0a15a69d28a75d  Lan5640-ui.jsonl
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Lan5640-flutter.txt
+db41ddf4f30dcc498102262b9aec15e7ebd246da424faa3fbe358a056edd001f  Lan5640-routes.txt
+061e25ac4cae5afc30a5decd6c8363bd498281449e3f6a452eee35683ed43eb9  Lan5640.png
+9f507950e13fcc16ba985cac4892ab932c5d6ceb0afd6222386b4d22c1c64f8e  Lan5642-ui.jsonl
+13a564e0153fe14d329ec5f5ba75a65a60f3f9410ad2a083926038e2d4e28a49  Lan5642-flutter.txt
+f7d67faf43c0060acf8d3c41051b732d4260ea8ddaa3f5bcab414539b2ce8bdf  Lan5642-routes.txt
+5f7a1c7bc60f5f4897ea48fc4adb8742face40be6f736e76e770aba5251dd8c3  Lan5642.png
+
+{"event": "boot", "port": 5640, "ip": "10.0.2.17", "api": 35, "abi": "x86_64", "localsend": "137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a"}
+{"event": "boot", "port": 5642, "ip": "10.0.2.16", "api": 35, "abi": "x86_64", "localsend": "137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a"}
+{"event": "aliases", "left": "Bright Grape", "right": "Wise Cherry", "ui_probe": "a6b41c742782e6c1315e8432ed6e63c298b1d70102ffa23f4b5630bf84c2d06c"}
+{"event": "error", "stage": "exercise.sendfile.choose_download.until", "error": "TimeoutError"}
+{"event": "counters", "port": 5640, "counts": {"udp_input": 6, "tcp_input": 54672, "tcp6_input": 63198, "udp_output": 6, "tcp_output": 4664, "tcp6_output": 5208}}
+{"event": "counters", "port": 5642, "counts": {"udp_input": 15, "tcp_input": 4664, "tcp6_input": 5208, "udp_output": 3, "tcp_output": 54672, "tcp6_output": 63198}}
+
+This attempt did not complete both transfers and cleanup.

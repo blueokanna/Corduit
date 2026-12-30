@@ -20,12 +20,32 @@ use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 static TCP_BUFFERS: RelayBuffers = RelayBuffers::new(32 * 1024);
-// Keep the plain TCP burst at most 512 KiB per direction. On Windows use
-// fewer calls per burst, with at most eight leased buffers across all workers.
+// Keep both busy and idle bulk storage within the same process-wide budget.
+// Windows reserves half for long single-stream reads and half for one-MSS
+// transfers. No lease is pinned to an idle connection.
 const BULK_SIZE: usize = if cfg!(windows) { 128 * 1024 } else { 64 * 1024 };
-const BULK_LIMIT: usize = 8;
 static BULK_BUFFERS: RelayBuffers = RelayBuffers::new(BULK_SIZE);
 const BURST: usize = 512 * 1024 / BULK_SIZE;
+
+#[cfg(windows)]
+static SEGMENT_BUFFERS: RelayBuffers = RelayBuffers::new(BULK_SIZE / 2);
+
+#[cfg(windows)]
+fn borrow_bulk<'a>(
+    limit: usize,
+    full: &'a RelayBuffers,
+    segment: &'a RelayBuffers,
+) -> Option<RelayBuffer<'a>> {
+    const HALF: usize = super::RELAY_CACHE_BYTES / 2;
+    let wide = || full.try_borrow(HALF / full.size);
+    let narrow = || segment.try_borrow(HALF / segment.size);
+    if limit <= segment.size {
+        narrow().or_else(wide)
+    } else {
+        wide().or_else(narrow)
+    }
+}
+
 const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(5);
 const MAX_POLL_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -176,9 +196,18 @@ impl Direction {
         }
         #[cfg(windows)]
         let limit = pool::read_limit(self.bulk, self.loopback_mss);
+        let burst = BURST;
+        #[cfg(windows)]
+        let burst = if S::PLAIN_TCP && limit <= SEGMENT_BUFFERS.size {
+            // One-MSS reads should get the same byte budget as wide reads.
+            // Even when the pool is busy, a turn remains bounded to eight calls.
+            2 * burst
+        } else {
+            burst
+        };
         let mut scratch: Option<RelayBuffer<'static>> = None;
         // Cap the burst so other tunnels and the reverse direction get a turn.
-        for _ in 0..BURST {
+        for _ in 0..burst {
             if token.is_cancelled() {
                 break;
             }
@@ -186,7 +215,11 @@ impl Direction {
                 let mut buf = scratch.take().unwrap_or_else(|| {
                     // Backpressured downloads cannot grow the bulk pool.
                     if self.bulk {
-                        if let Some(buf) = BULK_BUFFERS.try_borrow(BULK_LIMIT) {
+                        #[cfg(windows)]
+                        let buffer = borrow_bulk(limit, &BULK_BUFFERS, &SEGMENT_BUFFERS);
+                        #[cfg(not(windows))]
+                        let buffer = BULK_BUFFERS.try_borrow(super::RELAY_CACHE_BYTES / BULK_SIZE);
+                        if let Some(buf) = buffer {
                             return buf;
                         }
                         #[cfg(all(windows, feature = "relay-diagnostics"))]
@@ -484,6 +517,32 @@ mod tests {
     impl super::super::SyncStream for WrappedReader {
         fn shutdown(&self, _: Shutdown) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn bulk_leases_share_a_fixed_budget_and_scrub_both_sizes() {
+        let full = RelayBuffers::new(BULK_SIZE);
+        let segment = RelayBuffers::new(BULK_SIZE / 2);
+        for (limit, sizes) in [
+            (65495, [64, 64, 64, 64, 128, 128]),
+            (130990, [128, 128, 64, 64, 64, 64]),
+        ] {
+            let mut leases = Vec::new();
+            for size in sizes {
+                let mut buf = borrow_bulk(limit, &full, &segment).unwrap();
+                assert_eq!(buf.bytes.len(), size * 1024);
+                assert!(buf.bytes.iter().all(|&b| b == 0));
+                buf.bytes.fill(42);
+                buf.dirty = buf.bytes.len();
+                leases.push(buf);
+            }
+            assert!(borrow_bulk(limit, &full, &segment).is_none());
+            assert_eq!(
+                leases.iter().map(|b| b.bytes.len()).sum::<usize>(),
+                crate::common::stream::RELAY_CACHE_BYTES
+            );
         }
     }
 

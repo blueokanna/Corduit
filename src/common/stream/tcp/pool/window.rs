@@ -16,19 +16,20 @@ const QUIET: Duration = Duration::from_millis(32);
 const DIRECTIONS: usize = 24 * 1024 * 1024 / QUEUE_SIZE;
 static BUDGET: Budget = Budget::new(DIRECTIONS);
 
-// A single duplex flow can hold two permits. With more active queues, a
-// read of one large loopback segment reduces time spent in Winsock per turn.
-// Sample once per burst. A concurrent release only affects the next hint.
+// A single duplex flow can hold two permits. Align long loopback reads to
+// whole send segments, avoiding a tiny tail after the second segment. When
+// more queues are active, share the worker one large segment at a time.
 pub(in super::super) fn read_limit(bulk: bool, mss: Option<NonZeroU16>) -> usize {
     limit_with_budget(bulk, mss, &BUDGET)
 }
 
 fn limit_with_budget(bulk: bool, mss: Option<NonZeroU16>, budget: &Budget) -> usize {
-    if bulk
-        && let Some(segment) = mss
-        && budget.remaining() < DIRECTIONS - 2
-    {
-        return usize::from(segment.get());
+    if bulk && let Some(segment) = mss {
+        let size = usize::from(segment.get());
+        if budget.remaining() < DIRECTIONS - 2 {
+            return size;
+        }
+        return BULK_SIZE / size * size;
     }
     BULK_SIZE
 }
@@ -162,8 +163,8 @@ impl ReceiveWindows {
 }
 
 fn reserve(socket: &TcpStream, budget: &'static Budget, transferred: u64) -> Window {
-    // A saturated pool can decline a retry without touching Winsock. Any
-    // failure below drops this permit before returning to the polling loop.
+    // Decline without touching Winsock when saturated. Any subsequent failure
+    // drops the permit before the worker returns to its readiness loop.
     let Some(permit) = budget.acquire() else {
         return Window::Eligible(transferred.saturating_add(RETRY_BYTES));
     };
@@ -202,12 +203,13 @@ mod tests {
     }
 
     #[test]
-    fn a_single_duplex_flow_keeps_the_full_burst_and_a_third_queue_limits_bulk_reads() {
+    fn loopback_bulk_reads_align_to_send_segments_and_share_busy_workers() {
         static POOL: Budget = Budget::new(DIRECTIONS);
         let segment = large_segment(65495);
         let _up = POOL.acquire().unwrap();
         let _down = POOL.acquire().unwrap();
-        assert_eq!(limit_with_budget(true, segment, &POOL), BULK_SIZE);
+        assert_eq!(limit_with_budget(true, segment, &POOL), 130990);
+        assert_eq!(limit_with_budget(true, large_segment(65475), &POOL), 130950);
         let third = POOL.acquire().unwrap();
         assert_eq!(limit_with_budget(false, segment, &POOL), BULK_SIZE);
         assert_eq!(limit_with_budget(true, segment, &POOL), 65495);
@@ -220,7 +222,7 @@ mod tests {
             );
         }
         drop(third);
-        assert_eq!(limit_with_budget(true, segment, &POOL), BULK_SIZE);
+        assert_eq!(limit_with_budget(true, segment, &POOL), 130990);
     }
 
     #[test]

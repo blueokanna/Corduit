@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import check_android_runtime as android
+import check_derper
 
 
 class RuntimeChecks(unittest.TestCase):
@@ -18,6 +19,7 @@ class RuntimeChecks(unittest.TestCase):
         summary = 'test result: ok. 2 passed; 0 failed; 0 ignored; 2 filtered out\n'
         self.assertEqual(android.checked_tests(first + second + summary), ['runtime::handover', 'runtime::mobile'])
         for output in (first + summary, first * 2 + summary, first + second, first + second + summary * 2,
+                       first + second + summary + 'test result: FAILED. 1 failed\n',
                        first + second + summary.replace('0 ignored', '1 ignored')):
             with self.assertRaisesRegex(RuntimeError, 'Incomplete'):
                 android.checked_tests(output)
@@ -87,10 +89,15 @@ class RuntimeChecks(unittest.TestCase):
     @patch('subprocess.run')
     @patch('subprocess.check_output')
     def test_matching_totals_cannot_replace_required_region_scenarios(self, reverse, run):
-        fixture = (android.ROOT / 'benches/relay/2026-12-29-direct/windows-052-derper-native.txt').read_bytes()
+        from benchmark_records import historical_relay
+
+        fixture = (historical_relay() / '2026-12-29-direct/windows-052-derper-native.txt').read_bytes()
         self.assertEqual({name.rsplit('::', 1)[-1] for name in android.checked_tests(fixture.decode())},
-                         android.DERP_TESTS)
+                          check_derper.DERP_TESTS)
         missing = fixture.replace(b'private_mesh_two_devices_derp_cross_region', b'other_case')
+        check_derper.check_derp_suite(fixture.decode())
+        with self.assertRaisesRegex(RuntimeError, 'Incomplete host DERP'):
+            check_derper.check_derp_suite(missing.decode())
         reverse.side_effect = [b'', b'', self.listing] * 2
         for sample in (fixture, missing):
             result = subprocess.CompletedProcess('adb', 0, stdout=sample)
@@ -122,6 +129,14 @@ class RuntimeChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_fixture(ip)
         reverse.assert_not_called()
+
+    @patch('pathlib.Path.is_file', return_value=True)
+    def test_armv7_uses_rust_target_for_cargo_and_ndk_target_for_clang(self, _):
+        env = android.android_env(Path('ndk'), 'armeabi-v7a')
+        self.assertEqual(env['CFLAGS_armv7_linux_androideabi'], '--target=armv7a-linux-androideabi24')
+        flags = env['CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS']
+        self.assertIn('-Clink-arg=--target=armv7a-linux-androideabi24', flags)
+        self.assertIn('max-page-size=16384', flags)
 
 
 if __name__ == '__main__':

@@ -7,7 +7,9 @@ use crate::engine::outbound::udp_sessions::SessionSink;
 use crate::engine::random;
 use courierust::courierust_net::outbound::generation;
 use parking_lot::{Condvar, Mutex};
-use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
+use smoltcp::iface::{
+    Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet,
+};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::{Duration as NetDuration, Instant as Timestamp};
@@ -78,12 +80,11 @@ impl RxToken for Incoming {
 }
 impl TxToken for Outgoing<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        // The transport adds up to fifteen bytes of padding after IP framing.
+        // Allow up to fifteen bytes of WireGuard padding after IP framing.
         let mut bytes = Vec::with_capacity(len.next_multiple_of(16) + WIREGUARD_HEADROOM);
         bytes.resize(len, 0);
         let result = f(&mut bytes);
-        // Timer-only polls need no packet slots. Keep the single allocation
-        // for an active burst, including packets emitted in response to RX.
+        // Defer the burst allocation so timer-only polls need no packet slots.
         if self.0.capacity() == 0 {
             self.0.reserve_exact(MAX_BURST);
         }
@@ -122,6 +123,12 @@ struct Association {
     port: u16,
     sink: SessionSink,
     active: Instant,
+}
+
+enum Submission {
+    Sent,
+    Missing,
+    Full,
 }
 
 pub(super) struct Reply(Arc<UdpReplySink>, TargetAddr, Vec<u8>);
@@ -193,8 +200,8 @@ impl Stack {
     }
 
     pub(super) fn next_poll(&mut self) -> Duration {
-        // Periodically recheck network generation, key age and detached
-        // associations even when no transport or application event arrives.
+        // Recheck the network generation, key age and detached associations
+        // even when no transport or application event arrives.
         let sweep = Duration::from_secs(1);
         let stamp = Timestamp::from_millis(self.started.elapsed().as_millis() as i64);
         self.interface
@@ -266,13 +273,33 @@ impl Stack {
     }
 
     fn send_udp(&mut self, handle: SocketHandle, remote: SocketAddr, data: &[u8]) -> Result<()> {
+        if self.try_send_udp(handle, remote, data)? {
+            Ok(())
+        } else {
+            Err(Error::network("IP tunnel UDP queue full"))
+        }
+    }
+
+    fn try_send_udp(
+        &mut self,
+        handle: SocketHandle,
+        remote: SocketAddr,
+        data: &[u8],
+    ) -> Result<bool> {
         if data.len() > self.mtu - if remote.is_ipv4() { 28 } else { 48 } {
             return Err(Error::protocol("IP tunnel UDP datagram exceeds inner MTU"));
         }
-        self.sockets
+        match self
+            .sockets
             .get_mut::<udp::Socket>(handle)
             .send_slice(data, remote)
-            .map_err(|_| Error::network("IP tunnel UDP queue full or invalid endpoint"))
+        {
+            Ok(()) => Ok(true),
+            Err(udp::SendError::BufferFull) => Ok(false),
+            Err(udp::SendError::Unaddressable) => {
+                Err(Error::network("Invalid IP tunnel UDP endpoint"))
+            }
+        }
     }
 
     /// smoltcp validates IP and transport lengths, checksums, local address
@@ -301,8 +328,27 @@ impl Stack {
             input: input.into_iter(),
             output: Vec::new(),
         };
-        #[allow(unused_mut)]
-        let mut changed = self.interface.poll(stamp, &mut dev, &mut self.sockets)
+        let mut changed = false;
+        let mut replies = Vec::new();
+        // A single relay turn can exceed an association's receive queue.
+        // Drain it in place while retaining a single TCP egress boundary.
+        if !self.udp.is_empty() {
+            let batch = receive_batch(self.mtu).max(1);
+            'batches: while dev.input.size_hint().1.is_none_or(|n| n > batch) {
+                for _ in 0..batch {
+                    match self
+                        .interface
+                        .poll_ingress_single(stamp, &mut dev, &mut self.sockets)
+                    {
+                        PollIngressSingleResult::None => break 'batches,
+                        PollIngressSingleResult::PacketProcessed => (),
+                        PollIngressSingleResult::SocketStateChanged => changed = true,
+                    }
+                }
+                self.collect_replies(now, &mut replies);
+            }
+        }
+        changed |= self.interface.poll(stamp, &mut dev, &mut self.sockets)
             == PollResult::SocketStateChanged;
         #[cfg(test)]
         if let Some(handle) = self.echo {
@@ -331,7 +377,22 @@ impl Stack {
                 dev.output.extend(dev2.output);
             }
         }
-        let mut replies = vec![];
+        self.collect_replies(now, &mut replies);
+        self.sequences.update(&mut dev.output);
+        self.closing.retain(|&(flow, deadline)| {
+            let socket = self.sockets.get_mut::<tcp::Socket>(flow.handle);
+            if socket.state() == tcp::State::Closed || now >= deadline {
+                self.sequences.remove(flow);
+                self.sockets.remove(flow.handle);
+                self.ports.remove(&flow.local.port);
+                return false;
+            }
+            true
+        });
+        (dev.output, replies, changed)
+    }
+
+    fn collect_replies(&mut self, now: Instant, replies: &mut Vec<Reply>) {
         self.udp.retain(|(_, target), flow| {
             if !flow.sink.active() || now.duration_since(flow.active) >= UDP_IDLE {
                 self.sockets.remove(flow.handle);
@@ -350,18 +411,6 @@ impl Stack {
             }
             true
         });
-        self.sequences.update(&mut dev.output);
-        self.closing.retain(|&(flow, deadline)| {
-            let socket = self.sockets.get_mut::<tcp::Socket>(flow.handle);
-            if socket.state() == tcp::State::Closed || now >= deadline {
-                self.sequences.remove(flow);
-                self.sockets.remove(flow.handle);
-                self.ports.remove(&flow.local.port);
-                return false;
-            }
-            true
-        });
-        (dev.output, replies, changed)
     }
 }
 
@@ -449,7 +498,11 @@ impl IpLink {
     }
 
     pub(super) fn active(&self) -> bool {
-        !self.stopped.load(Ordering::Acquire) && self.network == generation()
+        !self.stopped.load(Ordering::Acquire) && self.on_current_network()
+    }
+
+    pub(super) fn on_current_network(&self) -> bool {
+        self.network == generation()
     }
 
     /// Bind a UDP echo service on the tunnel address for in-process tests.
@@ -492,7 +545,11 @@ impl IpLink {
     ) -> Result<bool> {
         let key = (Arc::as_ptr(sink) as usize, target.clone());
         let mut stack = self.stack.lock();
-        self.reuse_udp(&mut stack, &key, data, check)
+        match self.reuse_udp(&mut stack, &key, data, check)? {
+            Submission::Sent => Ok(true),
+            Submission::Missing => Ok(false),
+            Submission::Full => Err(Error::network("IP tunnel UDP queue full")),
+        }
     }
 
     /// The packet loop may only enqueue on a live mapping. A contended
@@ -507,7 +564,10 @@ impl IpLink {
             return Ok(false);
         };
         let key = (Arc::as_ptr(sink) as usize, target.clone());
-        self.reuse_udp(&mut stack, &key, data, |_| Ok(()))
+        Ok(matches!(
+            self.reuse_udp(&mut stack, &key, data, |_| Ok(()))?,
+            Submission::Sent
+        ))
     }
 
     fn reuse_udp(
@@ -516,25 +576,50 @@ impl IpLink {
         key: &(usize, TargetAddr),
         data: &[u8],
         check: impl FnOnce(SocketAddr) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> Result<Submission> {
         if !self.active() {
             return Err(Error::network("IP tunnel disconnected"));
         }
         let Some(flow) = stack.udp.get(key) else {
-            return Ok(false);
+            return Ok(Submission::Missing);
         };
         let (handle, remote, port) = (flow.handle, flow.remote, flow.port);
         if flow.active.elapsed() >= UDP_IDLE || !flow.sink.active() {
             stack.udp.remove(key);
             stack.sockets.remove(handle);
             stack.ports.remove(&port);
-            return Ok(false);
+            return Ok(Submission::Missing);
         }
         check(remote)?;
-        stack.send_udp(handle, remote, data)?;
+        if !stack.try_send_udp(handle, remote, data)? {
+            return Ok(Submission::Full);
+        }
         stack.udp.get_mut(key).unwrap().active = Instant::now();
         self.notify();
-        Ok(true)
+        Ok(Submission::Sent)
+    }
+
+    fn submit_queued(
+        &self,
+        stack: &mut parking_lot::MutexGuard<'_, Stack>,
+        key: &(usize, TargetAddr),
+        data: &[u8],
+    ) -> Result<bool> {
+        let mut deadline = None;
+        loop {
+            match self.reuse_udp(stack, key, data, |_| Ok(()))? {
+                Submission::Sent => return Ok(true),
+                Submission::Missing => return Ok(false),
+                Submission::Full => {
+                    // Only a worker waits. The stack has not accepted this
+                    // datagram yet. Revalidate the mapping after every wake.
+                    let end = *deadline
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+                    self.notify();
+                    self.changed.wait_for(stack, remaining(end)?);
+                }
+            }
+        }
     }
 
     pub(super) fn submit(
@@ -545,13 +630,13 @@ impl IpLink {
         resolve: impl FnOnce() -> Result<SocketAddr>,
     ) -> Result<()> {
         let key = (Arc::as_ptr(sink) as usize, target.clone());
-        if self.reuse_udp(&mut self.stack.lock(), &key, data, |_| Ok(()))? {
+        if self.submit_queued(&mut self.stack.lock(), &key, data)? {
             return Ok(());
         }
         let remote = resolve()?;
         let mut stack = self.stack.lock();
         // Another caller may have published a mapping during DNS resolution.
-        if self.reuse_udp(&mut stack, &key, data, |_| Ok(()))? {
+        if self.submit_queued(&mut stack, &key, data)? {
             return Ok(());
         }
         let local = stack.local_for(remote)?;

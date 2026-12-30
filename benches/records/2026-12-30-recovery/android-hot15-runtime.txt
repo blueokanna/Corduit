@@ -1,0 +1,137 @@
+Android API 35 x86_64 emulator, separate ADB server and fresh image per trial.
+Each section includes the SHA-256 of the full runtime log. The second digest on each successful upload identifies the executable.
+The earlier cross-region failure and ADB transport interruption are not counted as completed trials.
+
+[hot15]
+0439e8a9901f2d24c61845dfc3e92a60e839382eb31219c127d57c5cb3d68f84  hot15-runtime.log
+API 35 abi x86_64 network wlan0
+Snapshot fixture: shell UID 2000, only ln used su on the userdebug emulator
+73dcfa5b031fe3867cc2c2bffd10c1ca6e2539276c3813254c0f530c23df6539 corduit-7695a6975707d399
+test dns::persistence::network_change_before_first_persistent_profile_retires_unknown_files ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2211 filtered out; finished in 0.00s
+common::roots::tests::installed_mobile_root_store_has_parsed_anchors
+common::roots::tests::mobile_roots_load_hashed_pem_files_without_merging_stores
+common::socket::tests::cancellable_connect_checks_socket_errors_and_returns_a_blocking_stream
+common::socket::tests::racing_refills_after_asynchronous_refusals_and_reports_the_socket_error
+crypto::age::tests::age_identities_reject_noncanonical_inputs_and_failed_entropy
+crypto::age::tests::ed25519_rfc8032_first_key
+dns::engine_resolver::tests::network_change_rebuilds_volatile_dns_and_cancels_bootstrap_backoff
+dns::engine_resolver::verification::imported_dns_qx_alias_cannot_bypass_live_dns_rejections
+dns::engine_resolver::verification::imported_dns_qx_alias_keeps_aaaa_and_negative_answer_owners
+dns::engine_resolver::verification::imported_dns_qx_alias_rejects_upstream_loops_including_cached_dials
+dns::engine_resolver::verification::imported_dns_qx_alias_uses_target_policy_and_retains_the_question
+dns::engine_resolver::verification::live_listener_checks_client_quota_before_dynamic_selection
+dns::engine_resolver::verification::network_change_keeps_udp_and_established_tcp_on_the_same_listener
+dns::engine_resolver::verification::network_change_rebuilds_listener_and_snapshots_and_rejects_late_answers
+dns::engine_resolver::verification::network_change_refreshes_physical_dns_without_default_leaks
+dns::engine_resolver::verification::network_change_retires_idle_snapshot_roles_and_separates_overlapping_writers
+dns::engine_resolver::verification::no_ipv6_keeps_ipv6_transport_but_sends_only_a_queries
+dns::engine_resolver::verification::physical_dns_accepts_only_bounded_snapshots_and_explicit_groups
+dns::engine_resolver::verification::snapshot_store_rejects_shared_files_and_aliases
+dns::engine_resolver::verification::snapshots_survive_restart_but_never_cross_roles_or_policies
+dns::system::no_ipv6_platform_lookup_constrains_the_address_family
+dns::trusted::tests::no_ipv6_hosts_only_uses_only_a_on_the_physical_network
+engine::config::import::tests::sniffer_exclusions_round_trip_and_match_ipv4_mapped_sources
+engine::config::import::tests::sniffer_ports_and_overrides_survive_import
+engine::config::vpn_options::tsubasa::tests::tsubasa_validates_host_addresses_mtu_and_mode_before_dialing
+engine::inbound::mixed::tests::sniffer_connect_and_socks_tls_respect_both_denials_and_reload
+engine::inbound::protocol::tests::sniffer_quic_forwards_the_whole_flight_over_native_udp_and_uot
+engine::inbound::socks5::tests::sniffer_quic_queue_preserves_order_without_blocking_other_destinations
+engine::inbound::socks5::tests::sniffer_socks_routes_observations_and_changes_only_authorized_destinations
+engine::module_tasks::measure::peer::speed_path_direct_and_connect_use_one_verified_tls_session_each
+engine::outbound::ip_stack::inbound::tests::mesh_udp_oversized_replies_never_truncate_or_consume_the_next_datagram
+engine::outbound::ip_stack::inbound::tests::mesh_udp_service_accepts_bursts_and_defers_replies_when_the_byte_budget_is_full
+engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ipv4_recovers_when_both_acknowledgements_are_lost
+engine::outbound::ip_stack::tcp_recovery::tests::mesh_tcp_ipv6_recovers_when_both_acknowledgements_are_lost
+engine::outbound::ip_stack::wireguard_tests::mesh_udp_blocked_submission_rechecks_expiry_and_disconnect
+engine::outbound::ip_stack::wireguard_tests::mesh_udp_drains_a_relay_burst_without_growing_each_association
+engine::outbound::ip_stack::wireguard_tests::mesh_udp_full_queue_defers_only_unaccepted_datagrams
+engine::outbound::tailscale::discovery::tests::private_mesh_direct_data_needs_a_transport_reply_even_with_fresh_ice
+engine::outbound::tailscale::discovery::tests::private_mesh_ice_cannot_renew_an_unanswered_relay_session
+engine::outbound::tailscale::discovery::tests::private_mesh_ice_rechecks_a_changed_port_before_switching
+engine::outbound::tailscale::discovery::tests::private_mesh_learned_candidate_survives_a_lost_first_check
+engine::outbound::tailscale::discovery::tests::private_mesh_simultaneous_handshakes_confirm_the_same_session
+engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp
+engine::outbound::tailscale::discovery::tests::private_mesh_upgrade_limits_candidates_to_the_sender_and_one_per_family
+engine::outbound::tailscale::discovery::tests::private_mesh_verified_contact_advances_gossip_once
+engine::outbound::tailscale::relay::tests::derp_peer_only_destination_survives_deltas_but_not_revocation
+engine::outbound::tailscale::relay::tests::derp_redundancy_only_covers_unfragmented_private_udp
+engine::outbound::tailscale::relay::tests::derp_redundant_copies_are_bounded_and_revoked_together
+engine::outbound::tailscale::relay::tests::derp_redundant_departures_preserve_only_a_live_alternate
+engine::outbound::tailscale::relay::tests::derp_stalled_tls_keeps_udp_responsive_and_shutdown_interrupts_the_worker
+engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_direct_dual_stack
+engine::outbound::tsubasa::packets::tests::fragments_require_complete_disjoint_ranges_with_matching_identity
+engine::outbound::tsubasa::packets::tests::tsubasa_closes_only_on_the_current_network_and_expires_silent_peers
+engine::outbound::tsubasa::packets::tests::tsubasa_declarations_reports_and_size_limits_follow_the_authenticated_session
+engine::outbound::tsubasa::packets::tests::tsubasa_full_ack_and_report_share_the_peer_limit_with_pending_declarations
+engine::outbound::tsubasa::packets::tests::tsubasa_probes_obey_wire_sizes_and_session_budget
+engine::outbound::tsubasa::tests::tsubasa_silent_endpoint_releases_setup_on_timeout_cancel_and_disconnect
+engine::routing::datagram::flight::sniffer_quic_pending_limits_are_independent_of_retransmits
+engine::routing::datagram::tests::sniffer_address_exclusions_use_original_tun_endpoints_before_quic_buffering
+engine::routing::datagram::tests::sniffer_quic_destination_and_replies_are_flow_scoped_and_revocable
+engine::routing::datagram::tests::sniffer_quic_flights_do_not_mix_versions_ids_or_reloads
+engine::routing::datagram::tests::sniffer_quic_reuses_initial_context_after_server_changes_id
+engine::routing::datagram::tests::sniffer_quic_skipped_or_missing_names_preserve_the_flight_and_conflicts_discard_it
+engine::speed::tests::cancelled_speed_test_never_opens_a_connection
+engine::speed::tests::speed_path_cancellation_during_direct_dns_discards_the_late_answer
+engine::speed::tests::speed_path_cancellation_follows_the_proxy_dial_but_not_the_next_request
+engine::speed::tests::speed_path_never_uses_a_nested_direct_selection
+engine::speed::tests::speed_path_rejects_redirects_short_bodies_and_ambiguous_framing
+ffi::tests::age_key_generation_is_local_and_checked_on_both_transports
+flow::sniff::initial::tests::quic_initial_reordering_overlap_and_bounds
+flow::sniff::initial::tests::quic_initial_rfc_9001_and_9369
+netstack::solidtcp::dns::tests::imported_dns_qx_alias_in_fake_ip_mode_keeps_the_original_observation
+netstack::solidtcp::dns::tests::late_real_dns_answers_fail_without_invalidating_fake_ip_leases
+netstack::solidtcp::dns::tests::observed_names_expire_and_shared_addresses_are_not_guessed
+netstack::solidtcp::stack::tests::download_survives_packet_loss_zero_window_and_client_half_close
+netstack::solidtcp::stack::tests::failed_sniffed_fake_ip_dials_release_slots_without_client_fin
+netstack::solidtcp::stack::tests::failed_socks_handshake_resets_an_ordinary_ip_flow
+netstack::solidtcp::stack::tests::fake_ip_udp_lease_is_pinned_only_while_the_original_flow_is_live
+netstack::solidtcp::stack::tests::late_tun_drop_discards_only_the_matching_connection_and_its_retransmissions
+platform::protection::tests::outbound_requires_a_successful_callback_when_registered_or_active
+platform::protection::tests::process_exemption_applies_to_one_session_even_when_reported_before_the_fd
+platform::protection::tests::unregister_waits_for_an_in_flight_host_call
+protocol::tailscale::derp::tests::derp_stalled_ipv4_tls_leaves_time_to_authenticate_over_ipv6
+protocol::tsubasa::tests::tsubasa_handshake_binds_version_time_session_and_both_ephemeral_keys
+rpc::server::tests::json_rpc_rejects_process_local_descriptor_methods
+runtime::config_conversion_tests::active_tun_reload_preserves_the_processor_settings
+runtime::config_conversion_tests::json_ffi_settings_use_the_engine_vocabulary
+test result: ok. 87 passed; 0 failed; 0 ignored; 0 measured; 2125 filtered out; finished in 25.34s
+56b4bd9bb4b81888b2779992d6ceb642d136af612b3bb1113a06f27ba8eb8f65 derper-1.104.4.exe
+running 19 tests
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_checks_observed_endpoints_over_real_udp ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_replies_in_the_callers_reachable_region ... ok
+test engine::outbound::tailscale::discovery::tests::private_mesh_derp_upgrade_retries_an_unreachable_peer_home ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_bidirectional_batches ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_idle_keepalive_queue_revocation_and_ordered_load ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_reconnect_switches_region_nodes_and_resumes_delivery ... ok
+test engine::outbound::tailscale::relay::tests::derp_official_two_workers_sustain_simultaneous_traffic ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_initiator_disconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_live_publisher_disconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_publisher_reconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_after_same_region_reconnect ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_first_datagram_while_publisher_primary_is_registering ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_initiator_loses_home_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_only_remote_loses_home_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_derp_peer_restart_rekeys_before_first_new_datagram ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_cross_region ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_dual_stack ... ok
+test engine::outbound::tailscale::tests::mesh_tests::private_mesh_two_devices_derp_failed_home_region ... ok
+test protocol::tailscale::derp::tests::derp_official_two_clients ... ok
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 2193 filtered out; finished in 95.83s
+repeat 1 elapsed_ms 959 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2211 filtered out; finished in 0.92s
+repeat 2 elapsed_ms 1437 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2211 filtered out; finished in 1.40s
+repeat 3 elapsed_ms 954 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2211 filtered out; finished in 0.92s
+repeat 4 elapsed_ms 950 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2211 filtered out; finished in 0.91s
+repeat 5 elapsed_ms 950 running 1 test
+test engine::outbound::tailscale::discovery::tests::private_mesh_three_devices_discover_each_other_over_udp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2211 filtered out; finished in 0.91s
+ADB reverse mappings restored

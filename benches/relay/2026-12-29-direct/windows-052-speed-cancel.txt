@@ -1,6 +1,0 @@
-Corduit authenticated RPC to Cloudflare and a temporary HTTP proxy. Only server locations are public.
-46d6d43293c44766ccfe219b9274f0f356a1fe3e8e139f821e9e02a4c71a179e  scripts/check_speed.py
-d65009976d45f47734017dbe4a6dc1662a335fe5c0803e217a058f11a3ed1a15  cancel-speed-1.log
-852d184539c851a056e02cfb0737e58736a6bb2046e6268bcacc4467af314ff6 corduit-052-cancel.dll
-221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6 sing-box.exe
-{"results": [{"path": "direct", "server_operator": "Cloudflare", "server_city": "Hong Kong", "colo": "HKG", "download_bytes": 8388608, "upload_bytes": 2097152, "download_mbps": 57.489915750276225, "upload_mbps": 28.991099568811116, "latency_ms": 93.5711, "exit_family": 6, "exit_isp_present": true, "exit_city_present": true}, {"path": "proxy", "server_operator": "Cloudflare", "server_city": "Los Angeles", "colo": "LAX", "download_bytes": 8388608, "upload_bytes": 2097152, "download_mbps": 2.511920313576806, "upload_mbps": 11.662660987764687, "latency_ms": 846.6647, "exit_family": 6, "exit_isp_present": true, "exit_city_present": true}], "same_exit": false, "direct_connects": 0, "proxy_connects": 1}

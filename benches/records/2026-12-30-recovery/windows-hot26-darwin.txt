@@ -1,0 +1,37 @@
+Windows x64, Rust 1.100.1, clang, llvm-ar, Zig 0.15.2 macOS headers. No macOS binaries ran.
+RUSTFLAGS="-D warnings" for Darwin. RUSTDOCFLAGS="-D warnings" for host documentation.
+975db5a5f52716133adbbdeaa195daaf7ab5c276433aaa981a9cf30dc0810027  socket.rs
+
+[aarch64-apple-darwin]
+cargo check --locked -j 1 --lib --tests --all-features --target aarch64-apple-darwin --message-format short
+e918e4a2ecafdf16681410d3f709fd11371fe740646945f37a99c068943cdef2  hot26-aarch64-apple-darwin.log
+Finished `dev` profile [unoptimized] target(s) in 1m 02s
+
+[x86_64-apple-darwin]
+cargo check --locked -j 1 --lib --tests --all-features --target x86_64-apple-darwin --message-format short
+4214b3628e0fb47c17be5e453b1ce68a9348195abe81cdc4fabf44df46766279  hot26-x86_64-apple-darwin.log
+Finished `dev` profile [unoptimized] target(s) in 1m 01s
+
+[docs]
+81481d065c657fc21c9a5444f03817e5ed35eef850d1e5fe3f53e738374e860e  final-052-docs-hot26.log
+cargo doc --lib --no-deps --no-default-features --locked --message-format short
+cargo doc --lib --no-deps --no-default-features --features solidtcp-core,tailscale-core --locked --message-format short
+cargo test --doc --no-default-features --features solidtcp-core,tailscale-core --locked --message-format short
+test src/protocol/mod.rs - protocol (line 30) ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
+cargo doc --lib --no-deps --no-default-features --features solidtcp-core --locked --message-format short
+cargo doc --workspace --no-deps --all-features --locked --message-format short
+cargo test --doc --all-features --locked --message-format short
+test src/engine/mod.rs - engine (line 27) - compile ... ok
+test src/netstack/tun.rs - netstack::tun::SendReceiver (line 118) - compile fail ... ok
+test src/netstack/tun.rs - netstack::tun::SendReceiver (line 112) - compile fail ... ok
+test src/netstack/vpn.rs - netstack::vpn::TunPacketProcessor (line 38) ... ok
+test src/protocol/mod.rs - protocol (line 30) ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.45s
+cargo test --doc --locked --message-format short
+test src/engine/mod.rs - engine (line 27) - compile ... ok
+test src/netstack/tun.rs - netstack::tun::SendReceiver (line 112) - compile fail ... ok
+test src/netstack/tun.rs - netstack::tun::SendReceiver (line 118) - compile fail ... ok
+test src/protocol/mod.rs - protocol (line 30) ... ok
+test src/netstack/vpn.rs - netstack::vpn::TunPacketProcessor (line 38) ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.20s

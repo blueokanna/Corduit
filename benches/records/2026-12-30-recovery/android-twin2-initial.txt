@@ -1,0 +1,29 @@
+Two API 35 x86_64 emulators, LocalSend 1.19.1, ordinary VPN on one emulator.
+Both screenshots show the receive page. The UI hierarchy query timed out before alias selection.
+No file was sent. Image digests identify the original screenshots retained with the local logs.
+9f6c1a1862e2269969f18b2e42cd148c5dc9be54c309fe679485484528f5555f  results.jsonl
+{"event": "boot", "port": 5642, "ip": "10.0.2.16", "api": 35, "abi": "x86_64", "localsend": "137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a"}
+{"event": "boot", "port": 5640, "ip": "10.0.2.17", "api": 35, "abi": "x86_64", "localsend": "137205a00e0b4fe73886f6e1e4bbb5d5569786020f042568e0df0a541f69631a"}
+{"event": "vpn", "mode": "normal", "apk": "79cea5fcee11027fb1bb412198d7a43fdc6a61958706ab20f1e7492ea8d4beb4", "flags": {"allowLan": "false", "interceptDns": "true", "protectDns": "false"}, "network": "101"}
+{"event": "error", "stage": "until", "error": "TimeoutError"}
+
+d0387ce0b158c9c37751898c898bef74e893f5b85e5a3fa4326d6a2c35369041  Lan5640.log
+Setting display: 0 configuration to: 480x1040, dpi: 180x180
+Boot completed in 71320 ms
+56ddd6979335af0be79a11d91c71f51992152610fcbd3614e7443186481332a5  Lan5640.png
+
+6c843e495d1acf1873b5b6f4370d62e95af94a00f47ec9b9eb6f6515c7f7e0be  Lan5642.log
+Setting display: 0 configuration to: 480x1040, dpi: 180x180
+Boot completed in 70372 ms
+35047346983197b30345bfe607868150cc3b8eef748ba42631486faf4b7a26a1  Lan5642.png
+
+be6d4a54d433b9d3182e1c95e4fb30ff30f53bee107bd8c2be4ffaf56c0dac98  runner.log
+5642 UI unavailable
+5640 UI unavailable
+5642 UI unavailable
+5640 UI unavailable
+5642 UI unavailable
+5640 UI unavailable
+5640 UI unavailable
+5642 UI unavailable
+TimeoutError: Android condition failed

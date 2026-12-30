@@ -3,15 +3,118 @@
 use super::*;
 use crate::common::json_map::exact_u64;
 
+fn duration(map: &mut Map, field: &str, key: &str, unit_ms: u64, path: &str) -> Result<()> {
+    let Some(raw) = map.remove(field) else {
+        return Ok(());
+    };
+    let value = text(&raw, path)?;
+    let number = [("ms", 1), ("s", 1_000), ("m", 60_000), ("h", 3_600_000)]
+        .into_iter()
+        .find_map(|(suffix, factor)| value.strip_suffix(suffix).map(|n| (n, factor)))
+        .and_then(|(n, factor)| n.bytes().all(|b| b.is_ascii_digit()).then_some((n, factor)))
+        .and_then(|(n, factor)| n.parse::<u64>().ok()?.checked_mul(factor))
+        .filter(|ms| *ms > 0 && ms.is_multiple_of(unit_ms))
+        .ok_or_else(|| invalid(&format!("{path}.{field}"), "invalid or inexact duration"))?;
+    if map
+        .insert(key.into(), Value::from(number / unit_ms))
+        .is_some()
+    {
+        return Err(invalid(path, "conflicting duration fields"));
+    }
+    Ok(())
+}
+
+fn udp_over_tcp(map: &mut Map, path: &str) -> Result<()> {
+    let Some(value) = map.remove("udp_over_tcp") else {
+        return Ok(());
+    };
+    if map.contains_key("udp-over-tcp") || map.contains_key("udp-over-tcp-version") {
+        return Err(invalid(path, "conflicting UDP over TCP options"));
+    }
+    let enabled = match value {
+        Value::Bool(enabled) => enabled,
+        Value::Object(mut options) => {
+            let enabled = options
+                .remove("enabled")
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| invalid(path, "expected UDP over TCP enabled flag"))?;
+            if let Some(version) = options.remove("version") {
+                if !enabled || !matches!(exact_u64(&version), Some(1 | 2)) {
+                    return Err(invalid(path, "invalid UDP over TCP version"));
+                }
+                map.insert("udp-over-tcp-version".into(), version);
+            }
+            if let Some(key) = options.keys().next() {
+                return Err(unknown(path, key));
+            }
+            enabled
+        }
+        _ => return Err(invalid(path, "expected UDP over TCP settings")),
+    };
+    map.insert("udp-over-tcp".into(), Value::Bool(enabled));
+    Ok(())
+}
+
 pub(super) fn outbound(map: &mut Map, path: &str, kind: OutboundType) -> Result<()> {
     use OutboundType::*;
     if !matches!(
         kind,
-        Http | Socks5 | Shadowsocks | Vless | Vmess | Trojan | AnyTls
+        Http | Socks5 | Shadowsocks | Vless | Vmess | Trojan | AnyTls | Hysteria2 | Tuic
     ) {
         return Err(invalid(path, "unsupported sing-box outbound"));
     }
     rename(map, "server_port", "port", path)?;
+    if matches!(kind, Socks5 | Shadowsocks) {
+        udp_over_tcp(map, path)?;
+    }
+    if kind == AnyTls {
+        duration(
+            map,
+            "idle_session_check_interval",
+            "idle-session-check-interval",
+            1000,
+            path,
+        )?;
+        duration(
+            map,
+            "idle_session_timeout",
+            "idle-session-timeout",
+            1000,
+            path,
+        )?;
+        rename(map, "min_idle_session", "min-idle-session", path)?;
+    }
+    if kind == Tuic {
+        if map.contains_key("token") || map.contains_key("version") {
+            return Err(invalid(path, "sing-box TUIC requires UUID and password"));
+        }
+        rename(map, "udp_relay_mode", "udp-relay-mode", path)?;
+        rename(map, "zero_rtt_handshake", "zero-rtt-handshake", path)?;
+        duration(map, "heartbeat", "heartbeat-interval", 1, path)?;
+    }
+    if kind == Hysteria2 {
+        rename(map, "up_mbps", "up", path)?;
+        rename(map, "down_mbps", "down", path)?;
+        if let Some(obfs) = map.remove("obfs") {
+            let mut settings = object(obfs, path)?;
+            let password = settings
+                .remove("password")
+                .ok_or_else(|| invalid(path, "missing obfs password"))?;
+            if settings.remove("type").as_ref().and_then(Value::as_str) != Some("salamander")
+                || !settings.is_empty()
+                || map.insert("obfs-password".into(), password).is_some()
+            {
+                return Err(invalid(path, "unsupported or conflicting Hysteria2 obfs"));
+            }
+            map.insert("obfs".into(), Value::from("salamander"));
+        }
+    }
+    if matches!(kind, Vless | Vmess | Trojan)
+        && let Some(transport) = map.get_mut("transport").and_then(Value::as_object_mut)
+        && transport.get("type").and_then(Value::as_str) == Some("grpc")
+    {
+        rename(transport, "service_name", "grpc-service-name", path)?;
+    }
     if kind == Socks5
         && map
             .remove("version")
@@ -31,13 +134,16 @@ pub(super) fn outbound(map: &mut Map, path: &str, kind: OutboundType) -> Result<
         {
             return Err(invalid(path, "unsupported sing-box packet encoding"));
         }
-        // sing-box VLESS defaults to XUDP. An explicit empty string opts out.
+
+        // An empty string explicitly disables the sing-box VLESS XUDP default.
         if kind == Vless && !map.contains_key("packet-encoding") {
             map.insert("packet-encoding".into(), Value::from("xudp"));
         }
     }
+    let quic = matches!(kind, Hysteria2 | Tuic);
+    let tls_required = quic || matches!(kind, Trojan | AnyTls);
     if let Some(tls) = map.remove("tls") {
-        if !matches!(kind, Http | Vless | Vmess | Trojan | AnyTls) {
+        if !tls_required && !matches!(kind, Http | Vless | Vmess) {
             return Err(invalid(path, "unexpected TLS settings"));
         }
         let mut tls = object(tls, path)?;
@@ -45,7 +151,7 @@ pub(super) fn outbound(map: &mut Map, path: &str, kind: OutboundType) -> Result<
             .remove("enabled")
             .and_then(|v| v.as_bool())
             .ok_or_else(|| invalid(path, "expected explicit TLS enabled flag"))?;
-        if !enabled && (!tls.is_empty() || matches!(kind, Trojan | AnyTls)) {
+        if !enabled && (!tls.is_empty() || tls_required) {
             return Err(invalid(
                 path,
                 "disabled TLS with TLS settings or TLS-only protocol",
@@ -56,21 +162,43 @@ pub(super) fn outbound(map: &mut Map, path: &str, kind: OutboundType) -> Result<
                 "server_name" => "sni",
                 "insecure" => "skip-cert-verify",
                 "alpn" => "alpn",
+                "disable_sni" if kind == Tuic => "disable-sni",
                 _ => return Err(unknown(path, &name)),
             };
             if map.insert(key.into(), value).is_some() {
                 return Err(invalid(path, "duplicate TLS option"));
             }
         }
-        map.insert("tls".into(), Value::Bool(enabled));
-    } else if matches!(kind, Trojan | AnyTls) {
+        if !quic {
+            map.insert("tls".into(), Value::Bool(enabled));
+        }
+    } else if tls_required {
         return Err(invalid(path, "explicit TLS settings required"));
     } else if kind == Vless {
-        // Corduit's native VLESS default is TLS. The sing-box dialect requires
-        // an enabled TLS block, so preserve an omitted block as plain TCP.
+        // Native VLESS enables TLS by default. sing-box requires an enabled block.
         map.insert("tls".into(), Value::Bool(false));
     }
     Ok(())
+}
+
+fn port_range(value: &Value, path: &str) -> Result<String> {
+    let bad = || invalid(path, "invalid port range");
+    let (start, end) = text(value, path)?.split_once(':').ok_or_else(bad)?;
+    let bound = |s: &str, default| {
+        if s.is_empty() {
+            return Ok(default);
+        }
+        s.parse::<u16>()
+            .ok()
+            .filter(|n| *n != 0 && s.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(bad)
+    };
+    let low = bound(start, 1)?;
+    let high = bound(end, u16::MAX)?;
+    if low > high || (start.is_empty() && end.is_empty()) {
+        return Err(bad());
+    }
+    Ok(format!("{low}-{high}"))
 }
 
 fn combine(
@@ -134,6 +262,8 @@ fn condition(
         "default" => {
             let mut groups = Vec::new();
             let mut destination = Vec::new();
+            let mut ports = Vec::new();
+            let mut source_ports = Vec::new();
             for (field, value) in map {
                 let kind = match field.as_str() {
                     "domain" => Domain,
@@ -142,11 +272,12 @@ fn condition(
                     "domain_regex" => DomainRegex,
                     "ip_cidr" => IpCidr,
                     "source_ip_cidr" => SrcIpCidr,
-                    "port" => DstPort,
-                    "source_port" => SrcPort,
+                    "port" | "port_range" => DstPort,
+                    "source_port" | "source_port_range" => SrcPort,
                     "network" => Network,
                     "process_name" => ProcessName,
                     "process_path" => ProcessPath,
+                    "process_path_regex" => ProcessPathRegex,
                     "inbound" => InName,
                     _ => return Err(unknown(path, &field)),
                 };
@@ -160,6 +291,7 @@ fn condition(
                 let mut alternatives = Vec::new();
                 for value in values {
                     let payload = match kind {
+                        DstPort | SrcPort if field.ends_with("_range") => port_range(&value, path)?,
                         DstPort | SrcPort => exact_u64(&value)
                             .filter(|n| (1..=65535).contains(n))
                             .ok_or_else(|| invalid(path, "invalid port"))?
@@ -188,17 +320,19 @@ fn condition(
                         ..Default::default()
                     });
                 }
-                if matches!(
-                    kind,
-                    Domain | DomainSuffix | DomainKeyword | DomainRegex | IpCidr
-                ) {
-                    destination.extend(alternatives);
-                } else {
-                    groups.push(combine(Or, alternatives, target, path)?);
+                match kind {
+                    Domain | DomainSuffix | DomainKeyword | DomainRegex | IpCidr => {
+                        destination.extend(alternatives)
+                    }
+                    DstPort => ports.extend(alternatives),
+                    SrcPort => source_ports.extend(alternatives),
+                    _ => groups.push(combine(Or, alternatives, target, path)?),
                 }
             }
-            if !destination.is_empty() {
-                groups.push(combine(Or, destination, target, path)?);
+            for alternatives in [destination, ports, source_ports] {
+                if !alternatives.is_empty() {
+                    groups.push(combine(Or, alternatives, target, path)?);
+                }
             }
             combine(And, groups, target, path)?
         }
@@ -229,8 +363,7 @@ pub(super) fn normalize(root: &mut Map) -> Result<Option<Vec<RuleConfig>>> {
     {
         return Err(unknown("$", key));
     }
-    // Node lists omit listeners. Use the same loopback-only default as URI
-    // subscriptions, while preserving an explicitly empty list for validation.
+    // Only an omitted listener list gets the loopback subscription default.
     let mut inbounds = if root.contains_key("inbounds") {
         array(root, "inbounds")?
     } else {
@@ -263,8 +396,9 @@ pub(super) fn normalize(root: &mut Map) -> Result<Option<Vec<RuleConfig>>> {
         .remove("final")
         .or_else(|| out.first()?.get("tag").cloned())
         .ok_or_else(|| invalid("route.final", "missing outbound"))?;
-    // Resolve every imported reference before creating internal targets. A
-    // misspelled group member or final tag must never gain a direct route.
+
+    // Validate references before adding internal targets. A typo in a group
+    // or final tag must never turn into a direct route.
     let declared: HashSet<_> = out
         .iter()
         .filter_map(|row| row.get("tag")?.as_str())
@@ -306,8 +440,6 @@ pub(super) fn normalize(root: &mut Map) -> Result<Option<Vec<RuleConfig>>> {
         .iter()
         .any(|o| o.get("type").and_then(Value::as_str) == Some("direct"))
     {
-        // Required by the engine, after preserving sing-box's first-outbound
-        // default. Avoid introducing a name collision with a user defined tag.
         let tag = (0..=declared.len())
             .map(|n| format!("corduit-direct-{n}"))
             .find(|name| !declared.contains(name.as_str()))
@@ -331,6 +463,9 @@ pub(super) fn normalize(root: &mut Map) -> Result<Option<Vec<RuleConfig>>> {
     });
     Ok(Some(rows))
 }
+
+#[cfg(test)]
+mod compatibility;
 
 #[cfg(test)]
 mod tests {

@@ -82,7 +82,7 @@ impl Write for Peer {
         msg.flags.qr = true;
         msg.flags.ra = true;
         msg.flags.rcode = self.rcode;
-        if self.rcode == Rcode::NOERROR {
+        if self.rcode == Rcode::NOERROR && self.last != 0 {
             msg.answers.push(record);
         }
         let wire = msg.to_bytes().unwrap();
@@ -269,8 +269,13 @@ fn proxy_dns_race_zero_capacity_does_not_allocate_a_cache_or_reuse_an_answer() {
 }
 
 #[test]
-fn proxy_dns_race_skips_server_errors_preserves_negatives_and_recovers() {
-    for code in [Rcode::SERVFAIL, Rcode::REFUSED, Rcode::NXDOMAIN] {
+fn proxy_dns_race_waits_for_a_positive_reply_after_errors_and_negatives() {
+    for code in [
+        Rcode::SERVFAIL,
+        Rcode::REFUSED,
+        Rcode::NXDOMAIN,
+        Rcode::NOERROR,
+    ] {
         let dns = racing_resolver();
         let (entered, started) = mpsc::channel();
         let started = Mutex::new(started);
@@ -300,11 +305,8 @@ fn proxy_dns_race_skips_server_errors_preserves_negatives_and_recovers() {
         let failed = dns.answer_record(&request);
         assert_eq!(failed.id, 17);
         assert_eq!(failed.flags.rcode, code);
-        if code == Rcode::NXDOMAIN {
-            assert_eq!(dns.answer_record(&request).flags.rcode, code);
-        } else {
-            assert_eq!(dns.resolve_ips(HOST, false).unwrap(), v4(2));
-        }
+        assert!(failed.answers.is_empty());
+        assert_eq!(dns.resolve_ips(HOST, false).unwrap(), v4(2));
     }
 }
 

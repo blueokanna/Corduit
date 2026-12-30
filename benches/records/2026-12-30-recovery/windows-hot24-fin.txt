@@ -1,0 +1,15 @@
+Windows x64. Each run starts a new library test process with three test threads.
+The half-close test makes 32 ordinary and 32 cancellable connections per run.
+Each process also checks four simultaneous refusals, the fifth candidate and both group fallbacks.
+975db5a5f52716133adbbdeaa195daaf7ab5c276433aaa981a9cf30dc0810027  src/common/socket.rs
+d30cd2f0b27611e2eced4471b304848083769618369489a583f5b9f33d841d8d  src/engine/outbound/group/failover_tests.rs
+common::socket::tests::freshly_duplicated_dial_delivers_fin_before_accept_and_keeps_the_read_half
+common::socket::tests::racing_refills_after_asynchronous_refusals_and_reports_the_socket_error
+engine::outbound::group::failover_tests::exhausted_children_return_the_unread_stream_to_the_parent_once
+engine::outbound::group::failover_tests::fallback_to_explicit_direct_preserves_runtime_resolution_and_untracked_accounting
+
+[stable-all]
+3c6bfb58091050a7285888321773a7f27a99439881fd01716daa7c2a5ef6c92f  suite-052-hot24.exe
+ff9dfff4c5f3a0fd2dc8e4811ea35b867ede647bd08889d13d986ebecfb4fe50  hot24-fin-stable-all.log
+elapsed_ms=[4187, 4122, 4136, 4063, 4063, 4055, 4081, 4071]
+runs=8 passed=32 failed=0 ignored=0

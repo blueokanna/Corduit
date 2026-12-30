@@ -1,0 +1,106 @@
+ArcadiaPlus on Windows x64, Rust 1.97.0, local Corduit 0.5.2 and Courierust 1.1.4.
+Route records report the inbound and outbound observed before the origin replied.
+The native validation case checks the Tsubasa entry and its second hop offline.
+edf87594fdef0cff1c75c2c920290df7cec1250e026aba5e3e0b8e5b6e94cb33  corduit_profile_policy.wasm
+4daf1ec9872f0489075bca4839d6151470c09c50d43934236930bb250e88068e  test/ordered_routes_test.dart
+6afaecbe3810cd24d127b1c630fb442831e0a6b9ab4b5b04462ad9333f1d4127  test/profile_resources_test.dart
+0283d4df4a7bce8947e8bcfe6d776f0fcf6c166979e400ac3ae899548b9dabbf  test/configured_proxy_engine_test.dart
+9a1dd5b3f3000cdf69d47b723be749da175e27c9af3752262df5727cff4a0056  lib/src/services/config_converter.dart
+2ac64739d3baadb3a6274a245ab41bd3e47a4d64e3ca3c61f81e8e1860987019  lib/src/services/subscription_transports.dart
+a480efe3fe9f0643586db82779898eefae0e9b122a4fc287a850be6653920971  test/sniffer_age_test.dart
+
+[default]
+62b47f32c9593345c80328bb696d7b52d7fed141c6f4bdab9769abf5c9b631c1  rust_lib_arcadiaplus.dll
+f12e4cb446f0d4d5d509d1277bf136d5804720f7339d410740d8c999ecb898b9  hot24-arcadia-default-build.log
+Finished `dev` profile [unoptimized] target(s) in 1m 19s
+ec4faebcd715cd071a5422f9df39a831eec613a93cf7c43fe41e90ada92fd85b  hot24-arcadia-default-test.log
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 5 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 5.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.33s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.54s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.95s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+suites=14 passed=65 failed=0 ignored=5
+505a5d12d53b1f352d42059c881d2c5f8ba46420ffff70435efa5d6461ae9067  hot24-arcadia-default-clippy.log
+Finished `dev` profile [unoptimized] target(s) in 28.12s
+{"request":"ss","routes":["front/ss-local","ss-in/DIRECT"]}
+{"request":"snell","routes":["front/snell-local","snell-in/DIRECT"]}
+{"request":"local","routes":["front/DIRECT"]}
+Tsubasa starts a relay only with a distinct peer in a configured family
+native validation of SRS and versioned relay profiles
+d0b5f785b2f8b3f7df4115b99a527e096f481016577069cb2c07d919fa1d3f35  hot24-flutter-default.log
+00:13 +57: All tests passed!
+e7c70dba71d9cd757e8f99629ca1da1a5f2d9279b3e2be9d507a9d2120a6f189  hot24-resources-default.log
+00:00 +1: All tests passed!
+
+[all]
+e0d93940318a685dbed3f14721ac3d3269a75a837397747e321c3caf94f46195  rust_lib_arcadiaplus.dll
+a658ec6db22094c7ebac92dcd6db1f055b481b41a122905c71064712f3c459e2  hot24-arcadia-all-build.log
+Finished `dev` profile [unoptimized] target(s) in 1m 10s
+2c6f03f31b17b2f1bbb15ac2b416058149468ab24ab818d813a0ead042476732  hot24-arcadia-all-test.log
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 5 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 5.13s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.33s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.55s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.83s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+suites=15 passed=65 failed=0 ignored=5
+14d708aff3879299857454922c7be13523a563e6c65843c64ac3ee6816e6d10e  hot24-arcadia-all-clippy.log
+Finished `dev` profile [unoptimized] target(s) in 26.32s
+{"request":"ss","routes":["front/ss-local","ss-in/DIRECT"]}
+{"request":"snell","routes":["front/snell-local","snell-in/DIRECT"]}
+{"request":"local","routes":["front/DIRECT"]}
+Tsubasa starts a relay only with a distinct peer in a configured family
+native validation of SRS and versioned relay profiles
+4a66f6c58e55352e54d4b986d73a9e0f699bbeb6fd3ab127230cbb33784cd60f  hot24-flutter-all.log
+00:13 +57: All tests passed!
+e7c70dba71d9cd757e8f99629ca1da1a5f2d9279b3e2be9d507a9d2120a6f189  hot24-resources-all.log
+00:00 +1: All tests passed!
+
+[application]
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-052-hot24-format.log
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+exit=0
+3a4ec714edcb97cbe3a2895908d8855d042e6f694ff9865d031cdc856a634ebd  final-052-hot24-deps.log
+corduit 0.5.2: ../../Corduit/Cargo.toml
+fastun 0.2.0: one checksummed crates.io package
+recurse-x 0.2.7: one checksummed crates.io package
+courierust 1.1.4: one checksummed crates.io package
+nextjson 0.1.6: one checksummed crates.io package
+nextjson-derive 0.1.6: one checksummed crates.io package
+tokio 1.55.1: one checksummed crates.io package
+Corduit tunnel backend, shared NextJson, RecurseX, Courierust, Android JNI and Tokio verified
+f56e5b64423bb91a96f5c2e2465ee068ecf03804667bae33dd1f172f1a03ac28  final-052-hot24-dart.log
+Formatted 266 files (0 changed) in 2.05 seconds.
+f021c5d95dd692f391cd6ffef95b51c61b1c4d485f24e8dfca887c5c8688b800  final-052-hot24-analyze.log
+No issues found! (ran in 72.8s)
+The parallel reporter repeated one layout name. Separate single-worker run of the full layout matrix.
+141486190654145190d1830a74b6018f3fe93bc02ad470e59bd798aa9a5e2b99  hot24-layout.log
+00:01 +8: All tests passed!
+adaptive settings and protocol directory complete alphabetical groups for 0.5.1 at 320.0 / 2.0
+adaptive settings and protocol directory complete alphabetical groups for 0.5.1 at 360.0 / 1.5
+adaptive settings and protocol directory complete alphabetical groups for 0.5.1 at 412.0 / 1.0
+adaptive settings and protocol directory complete alphabetical groups for 0.5.1 at 960.0 / 1.0
+adaptive settings and protocol directory complete alphabetical groups for 0.5.2 at 320.0 / 2.0
+adaptive settings and protocol directory complete alphabetical groups for 0.5.2 at 360.0 / 1.5
+adaptive settings and protocol directory complete alphabetical groups for 0.5.2 at 412.0 / 1.0
+adaptive settings and protocol directory complete alphabetical groups for 0.5.2 at 960.0 / 1.0
+2de2ca9d6cf6e879f78093fc09312bf38e5dff71bce10ce650c3d63ea019053c  final-052-hot24-flutter.log
+01:11 +768 ~14: All tests passed!

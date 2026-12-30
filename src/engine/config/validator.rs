@@ -563,6 +563,7 @@ impl ConfigValidator {
             | OutboundType::Sstp
             | OutboundType::AnyConnect
             | OutboundType::GlobalProtect
+            | OutboundType::Tsubasa
             | OutboundType::OpenVpn => super::vpn_options::validate(config),
             #[cfg(any(feature = "tailscale", feature = "easytier"))]
             OutboundType::Tailscale | OutboundType::Easytier => {
@@ -584,6 +585,7 @@ impl ConfigValidator {
             | OutboundType::Sstp
             | OutboundType::AnyConnect
             | OutboundType::GlobalProtect
+            | OutboundType::Tsubasa
             | OutboundType::OpenVpn => Err(disabled_protocol_error(
                 &config.tag,
                 config
@@ -908,6 +910,9 @@ mod tests {
         .unwrap();
         ConfigValidator::validate_protocol(&node).unwrap();
         node.outbound_type = OutboundType::ConnectIp;
+        let error = ConfigValidator::validate_protocol(&node).unwrap_err();
+        assert!(error.to_string().contains("--features ip-tunnel"));
+        node.outbound_type = OutboundType::Tsubasa;
         let error = ConfigValidator::validate_protocol(&node).unwrap_err();
         assert!(error.to_string().contains("--features ip-tunnel"));
     }

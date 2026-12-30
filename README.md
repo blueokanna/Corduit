@@ -53,7 +53,9 @@ Keep the returned instance for the lifetime of the service. Use `reload_profile`
 
 `Config::import_file` reads JSON, YAML, TOML and RustBinary (`.rbin`). Each profile can contain up to 16 MiB. Keep the complete `ImportedConfig` to retain provider declarations.
 
-The importer checks native profiles and supported Clash fields, including group references, rule targets and protocol options. It runs the same protocol parsers as the engine without creating outbounds or connection pools. Local VPN profiles may require access to certificate and key files. [Subscription restrictions](wiki/Profile-Workflows.md#import-and-activation) apply before those files can be read.
+The importer checks native profiles and supported Clash and Mihomo fields, including group references, rule targets and protocol options. It runs the same protocol parsers as the engine without creating outbounds or connection pools. Local VPN profiles may require access to certificate and key files. [Subscription restrictions](wiki/Profile-Workflows.md#import-and-activation) apply before those files can be read.
+
+For a [URI subscription](src/engine/config/import/links.rs), supply one share link per line or encode the list once with Base64 or Base64URL. Supported schemes include `ss://`, `trojan://`, `socks5://`, `vmess://` and `vless://`. The importer accepts up to 10,000 links. It never follows a URL found inside the decoded list.
 
 ```yaml
 mixed-port: 17890
@@ -73,7 +75,7 @@ Subscription refreshes reuse unchanged nodes and their probe results. Changing a
 
 Nodes and groups can carry Material Symbols metadata, including family, fill, weight, grade and optical size. Rust hosts can read these settings through `OutboundConfig::icon_metadata()` and render them in their own interface. [Icon configuration](wiki/Configuration.md#图标元数据)
 
-A `relay` group chains two to eight distinct static TCP hops. Only the first hop is dialed locally. Snell, ShadowsocksR, Mieru and GOST Relay without TLS can run at any position. GOST Relay over TLS, OpenVPN, AnyConnect, GlobalProtect and SSTP must come first. These IP tunnels require a unicast IP literal for the second hop. IPv6 requires a matching tunnel configuration and successful negotiation. See [hop restrictions](wiki/Transports.md#failover-and-ordered-chains) for the full list.
+A `relay` group chains two to eight distinct static TCP hops. Only the first hop is dialed locally. Snell, ShadowsocksR, Mieru and GOST Relay without TLS can run at any position. GOST Relay over TLS, OpenVPN, AnyConnect, GlobalProtect, SSTP and Tsubasa must come first. These IP tunnels require a unicast IP literal for the second hop. IPv6 requires a matching tunnel configuration and successful negotiation. See [hop restrictions](wiki/Transports.md#failover-and-ordered-chains) for the full list.
 
 A SOCKS5 or plugin-free Shadowsocks exit with `udp-over-tcp: true` can carry UDP through the entire chain. Select v1 when the exit requires it. Each chain keeps its own associations and the earlier hops need only TCP. [Relay UDP configuration](wiki/Transports.md#failover-and-ordered-chains)
 
@@ -84,9 +86,12 @@ For UDP, automatic groups check destination and reply address support before sel
 - Import JSON, YAML, TOML, CSV, NDJSON, JSON5 and HJSON rule documents with `ProfileEdits::from_file`. Bind a site or an application preset such as `airlane` to an existing outbound. Use `policy-tree` to share branches and `explain_route` to inspect a decision before applying traffic.
 - Define an entry, optional intermediate hops and a fixed exit with `chains`. Alternative entries preserve the rest of the path. A failed authentication stops the attempt.
 - Use a local `tailscale` outbound with `mesh` to connect trusted WireGuard devices without registration. Exchange public keys and bootstrap endpoints out of band. Direct UDP is the default. Cloudflare STUN, DERP regions and forced TURN are opt-in. A reachable path is still necessary.
+- For UDP failover, configure two independent DERP regions and set `mesh.derp.redundant-udp: true` on both devices. All configured regions stay connected. Each unfragmented UDP datagram travels over up to two healthy links with the same WireGuard counter. The receiver accepts at most one copy. Relay traffic can double. [Outage tests and limits](wiki/Paths-and-Mesh.md#duplex-tcp-retransmission-during-regional-failover)
+- Import the supported sing-box listeners, outbounds and `route` rules directly. The importer checks TLS, UDP framing and transport options before activation. Overlapping ports and ranges form a union within each direction. Source and destination constraints must both match.
+- `type: tsubasa` carries IPv4 and IPv6 through a Tsubasa v2 session. Set `post-quantum: true` to require X25519 with ML-KEM-768. Set `paths` to open up to 16 UDP flows in the same session. Use yamabiko for native Tsubasa streams. [Transport configuration](wiki/Transports.md#tsubasa-and-nowhere)
 - A Windows host can explicitly select a running loopback HTTP or mixed listener through `enable_system_proxy`. The Rust API and authenticated RPC expose `measure_speed` for direct and named proxy measurements. Each run sends traffic to Cloudflare. The host application displays the reported exit and test site.
 
-[Configuration and security boundaries](wiki/Paths-and-Mesh.md) · [Test coverage and limitations](wiki/Paths-and-Mesh.zh-CN.md) · [Measurements](wiki/Performance.md)
+[Configuration and security boundaries](wiki/Paths-and-Mesh.md) · [Test coverage and limitations](wiki/Verification.md) · [Measurements](wiki/Performance.md)
 
 ### Desktop capture and DNS
 
@@ -115,13 +120,19 @@ tun:
 rules: ["MATCH,DIRECT"]
 ```
 
-`native` returns real addresses. `hijack` follows `dns.enhanced-mode`. With Fake-IP, `auto` captures TCP and UDP port 53. Queries that need real records use the configured resolver, with client ECS removed. `disabled` routes DNS like other traffic. Explicit interception selectors replace the defaults. [Platform requirements](wiki/Home.en.md#packet-capture)
+`native` returns real addresses. `hijack` follows `dns.enhanced-mode`. By default, `auto` intercepts UDP port 53 and includes TCP port 53 when Fake-IP is enabled. Queries that need real records use the configured resolver, with client ECS removed. `disabled` routes DNS like other traffic. Explicit interception selectors replace the defaults. [Platform requirements](wiki/Home.en.md#packet-capture)
 
 Desktop hosts can use TUN capture with the system proxy switched off. Keep a loopback SOCKS5 or mixed listener for SolidTCP. [TUN and proxied DoH configuration](wiki/Configuration.md#仅使用-tun)
+
+LocalSend uses UDP multicast to `224.0.0.167:53317` for discovery and a unicast TCP connection to the peer for file transfers. Keep multicast on the LAN interface. If the VPN captures the peer's address, route that traffic through `DIRECT` before the catch-all rule. [Linux TUN tests](wiki/Verification.md#lan-discovery-and-file-transfer) and [two Android emulators](wiki/Verification.md#android-localsend) verified file transfers in both directions. The Android runs covered ordinary VPN settings and strict DNS.
 
 Use `nameserver-policy` for client queries and `proxy-server-nameserver-policy` for node hostnames. Both accept domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. A comma-separated key shares one upstream group across selectors. Use `direct-nameserver` for direct dials. [Split DNS configuration](wiki/Configuration.md#节点和直连分流)
 
 TCP DNS, DoT and DoH can follow outbound rules or use an explicit proxy group. DoQ and DoH3 also require the `quic` feature and a UDP-capable outbound. Surge modules opt in with `encrypted-dns-follow-outbound-mode = true`. Configure `proxy-server-nameserver` separately for proxy hostnames. A failed proxy exchange never triggers a direct retry. [Endpoint syntax and cache limits](wiki/Profile-Workflows.md#import-and-activation)
+
+Set `dns.concurrent-encrypted-dns: true` and list your encrypted upstreams in `dns.nameserver`. On a cache miss, Corduit queries them concurrently and uses the first positive answer for each record type. Empty answers and name errors can complete the query only when no positive answer arrives within its budget. The speed test uses the configured resolver for both paths. A proxied measurement sends the selected IP through the named outbound and verifies TLS for `speed.cloudflare.com`. [DNS selection and bootstrap](wiki/Configuration.md#并发加密-dns)
+
+Set `dns.dnssec: true` to validate signed answers locally. `dnssec-trust-anchors` accepts custom DS records. Local validation requires a resolver configuration without an explicit proxy group, outbound-mode routing or concurrent encrypted queries. [DNSSEC configuration](wiki/Configuration.md#dnssec-与-masque)
 
 When TUN uses Fake-IP, `fake-ip-filter` accepts domain patterns, `rule-set:<domain-provider>` and `geosite:<category>`. Each query uses current rule data. Matches receive real answers by default. In `whitelist` mode, only matching names qualify for synthetic addresses. [Fake-IP filter configuration](wiki/Configuration.md#fake-ip-过滤)
 
@@ -183,6 +194,6 @@ On Ubuntu 24.04, CI uses OpenSSH and OpenVPN 2.6 to verify TCP forwarding and du
 
 Keep listeners on loopback unless remote access is intentional. Protect controller tokens, CA keys, subscription URLs and provider caches. [TLS inspection](wiki/Profile-Workflows.md#authorized-tls-inspection) requires authorized clients, a dedicated signing CA and independent origin verification. CONNECT and explicitly linked TUN flows can use HTTP/1.1 or buffered HTTP/2. HTTP/3, protocol upgrades and bidirectional streaming RPCs are outside the inspection path.
 
-The [December 27 Windows loopback trials](wiki/Verification.md#socks5-loopback-measurements) measured lower median private commit than Concord, mihomo and sing-box with both 128 idle SOCKS5 DIRECT tunnels and 400 idle Shadowsocks tunnels. That build trailed all three in median DIRECT eight-stream throughput and RTT P99. The [December 29 measurements](wiki/Performance.md) report independent and reused TCP connections separately, with executable hashes, CPU affinity, DNS load and real TUN results.
+Windows limits the shared bulk buffer pool for plain TCP to 512 KiB. After the half-close fix, [16 paired loopback trials per mode](wiki/Performance.md#修复-windows-tcp-半关闭后的复测) against `6a6464f` showed 11.73% higher aggregate full-duplex throughput on reused connections and 14.29% on separate connections. Reused downloads gained 1.45% overall, with eight wins in 16 pairs. Median RTT P99 rose from 89.65 to 99.70 µs in that group. Separate connections lost 4.36% on single-stream downloads and 8.48% on eight-stream downloads. [Idle memory and peer comparisons](wiki/Verification.md#socks5-loopback-measurements) · [TUN and DNS load tests](wiki/Performance.md)
 
 Report reproducible defects through [GitHub Issues](https://github.com/blueokanna/Corduit/issues). Include the revision, enabled features, target, address family and a redacted profile. Remove tokens, passwords, subscription URLs and private keys. See [LICENSE](LICENSE) for distribution terms.

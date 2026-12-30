@@ -1,0 +1,20 @@
+Windows x64, Rust 1.97.0. Separate processes using the same library test binaries as windows-hot23-fin.txt.
+975db5a5f52716133adbbdeaa195daaf7ab5c276433aaa981a9cf30dc0810027  src/common/socket.rs
+
+[default]
+13a27d51b401cc95ed7c14e6633ef67fc9ae448a8ea2906a762b10679f8a66e0  corduit-6a0f27cb6a359ada.exe
+test_threads=3
+e2648fd52ddf064a2a4fca9e7044b564035e48bff6f64a56cc391eaae861a2b3  hot28-pin-default-threads-3.log
+test result: ok. 2350 passed; 0 failed; 130 ignored; 0 measured; 0 filtered out; finished in 90.82s
+test_threads=4
+80f29ed14994ef2eb62c0c4d93558abe8cf3e3904b087caa7bace133931e5081  hot28-pin-default-threads-4.log
+test result: ok. 2350 passed; 0 failed; 130 ignored; 0 measured; 0 filtered out; finished in 72.97s
+
+[all]
+6297d756e711a1d4f973d5167e52ef44d3e02d9bbb83937df0a7e6edd62a1e68  corduit-4bc174e4367970a5.exe
+test_threads=3
+5cfdf0ca675fd7f3434087f92c661b3561f2926f82fb5eae5b9352f30ec07b36  hot28-pin-all-threads-3.log
+test result: ok. 2496 passed; 0 failed; 152 ignored; 0 measured; 0 filtered out; finished in 76.36s
+test_threads=4
+d8521c51a0f5dbea2fad092fb3da9f73bbb4b05d0ddd147f70d888ee58e9fd43  hot28-pin-all-threads-4.log
+test result: ok. 2496 passed; 0 failed; 152 ignored; 0 measured; 0 filtered out; finished in 69.96s

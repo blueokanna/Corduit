@@ -1,10 +1,12 @@
 //! Tunnel-only listeners. The IP driver owns the sockets, including the
 //! nonblocking loopback connections, so no flow worker survives the driver.
 use super::*;
+use crate::common::socket::recv_bounded_udp;
 use socket2::{Domain, Socket, Type};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpStream, UdpSocket};
 
 const MAX_SESSIONS: usize = 128;
+const SERVICE_DATAGRAMS: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_IDLE: Duration = Duration::from_secs(300);
 
@@ -235,8 +237,8 @@ impl Inbound {
             } else {
                 let buffer = || {
                     udp::PacketBuffer::new(
-                        vec![udp::PacketMetadata::EMPTY; 16],
-                        vec![0; (mtu * 16).min(UDP_QUEUE_BYTES)],
+                        vec![udp::PacketMetadata::EMPTY; SERVICE_DATAGRAMS],
+                        vec![0; (mtu * SERVICE_DATAGRAMS).min(UDP_QUEUE_BYTES)],
                     )
                 };
                 let mut socket = udp::Socket::new(buffer(), buffer());
@@ -266,6 +268,18 @@ impl Inbound {
     }
 
     pub(crate) fn poll(&mut self, packets: impl IntoIterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut packets = packets.into_iter().peekable();
+        let batch = SERVICE_DATAGRAMS
+            .min(UDP_QUEUE_BYTES / self.stack.mtu)
+            .max(1);
+        let mut output = self.poll_batch(packets.by_ref().take(batch));
+        while packets.peek().is_some() {
+            output.extend(self.poll_batch(packets.by_ref().take(batch)));
+        }
+        output
+    }
+
+    fn poll_batch(&mut self, packets: impl Iterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
         let (mut output, _, _) = self.stack.poll(packets);
         let mut flush = false;
         let now = Instant::now();
@@ -358,27 +372,41 @@ impl Inbound {
 
     fn receive_replies(&mut self, local: IpAddr, now: Instant) -> bool {
         let mut flush = false;
-        // A truncated UDP reply must never look like an in-MTU datagram.
-        // Keep one full-size read buffer only while UDP mappings are live.
-        self.scratch.resize(65536, 0);
         let max_payload = self.stack.mtu - if local.is_ipv4() { 28 } else { 48 };
+        self.scratch.resize(max_payload + 1, 0);
         self.datagrams.retain(|&(_, remote), flow| {
             let socket = self.stack.sockets.get_mut::<udp::Socket>(flow.handle);
+            // A partially drained ring may need a padding slot on wrap. Keep
+            // the datagram in the kernel until smoltcp accepts it. Starting
+            // from an empty ring, a whole MTU of free space is sufficient.
+            let partial = socket.send_queue() != 0;
             for _ in 0..UDP_QUEUE_PACKETS {
-                if !socket.can_send() {
+                if !socket.can_send()
+                    || socket.payload_send_capacity() - socket.send_queue() < max_payload
+                {
                     break;
                 }
-                match flow.socket.recv(&mut self.scratch) {
-                    Ok(n) if n <= max_payload => {
-                        if socket.send_slice(&self.scratch[..n], remote).is_err() {
+                match recv_bounded_udp(&flow.socket, &mut self.scratch, partial) {
+                    Ok(Some(data)) => {
+                        if socket.send_slice(data, remote).is_err() {
                             break;
                         }
                         flow.active = now;
                         flush = true;
                     }
-                    Ok(_) => (),
+                    Ok(None) => (),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => return false,
+                }
+                if partial {
+                    loop {
+                        match recv_bounded_udp(&flow.socket, &mut self.scratch, false) {
+                            Ok(_) => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => return false,
+                        }
+                    }
                 }
             }
             true
@@ -514,6 +542,127 @@ mod tests {
     }
 
     #[test]
+    fn mesh_udp_service_accepts_bursts_and_defers_replies_when_the_byte_budget_is_full() {
+        let service = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        service
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let rule = Service {
+            protocol: 17,
+            port: 5300,
+            target: service.local_addr().unwrap(),
+        };
+        for (local, remote, mtu) in [
+            ("100.64.0.1", "100.64.0.2", 1280),
+            ("fd01::1", "fd01::2", 40000),
+        ] {
+            let local: IpAddr = local.parse().unwrap();
+            let mut inbound = Inbound::new(local, mtu, &[rule]);
+            let mut peer = Stack::new(remote.parse().unwrap(), mtu);
+            let clients = [
+                peer.open_udp(peer.local).unwrap(),
+                peer.open_udp(peer.local).unwrap(),
+            ];
+            let mut batch = Vec::new();
+            for n in 0..32u8 {
+                peer.send_udp(
+                    clients[usize::from(n % 2)].0,
+                    SocketAddr::new(local, rule.port),
+                    &[n],
+                )
+                .unwrap();
+                batch.extend(peer.poll([]).0);
+            }
+            assert!(inbound.poll(batch).is_empty());
+            let mut requests = [None; 32];
+            for _ in 0..32 {
+                let mut buf = [0; 2];
+                let (len, src) = service.recv_from(&mut buf).unwrap();
+                assert_eq!(len, 1);
+                assert!(requests[usize::from(buf[0])].replace(src).is_none());
+            }
+            let header = if local.is_ipv4() { 28 } else { 48 };
+            let handle = inbound.listeners[0].1;
+            let full = vec![42; mtu - header];
+            let target = SocketAddr::new(peer.local, clients[0].1);
+            for _ in 0..SERVICE_DATAGRAMS.min(UDP_QUEUE_BYTES / mtu) {
+                inbound.stack.send_udp(handle, target, &full).unwrap();
+            }
+            for n in [0u8, 1] {
+                service
+                    .send_to(&[n], requests[usize::from(n)].unwrap())
+                    .unwrap();
+            }
+            assert!(!inbound.receive_replies(local, Instant::now()));
+            let mut received = [false; 2];
+            let end = Instant::now() + Duration::from_secs(2);
+            while !received.iter().all(|seen| *seen) {
+                assert!(Instant::now() < end);
+                for packet in inbound.poll([]) {
+                    if packet.len() == mtu {
+                        continue;
+                    }
+                    assert_eq!(packet.len(), header + 1);
+                    let i = usize::from(packet[header]);
+                    assert_eq!(&packet[header - 6..header - 4], &clients[i].1.to_be_bytes());
+                    assert!(!std::mem::replace(&mut received[i], true));
+                }
+                std::thread::yield_now();
+            }
+            assert!(inbound.poll([]).is_empty());
+        }
+    }
+
+    #[test]
+    fn mesh_udp_oversized_replies_never_truncate_or_consume_the_next_datagram() {
+        let service = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let rule = Service {
+            protocol: 17,
+            port: 5300,
+            target: service.local_addr().unwrap(),
+        };
+        for (local, peer, header) in [
+            ("100.64.0.1", "100.64.0.2:5000", 28),
+            ("fd01::1", "[fd01::2]:5000", 48),
+        ] {
+            let local = local.parse().unwrap();
+            let peer = peer.parse().unwrap();
+            let mut inbound = Inbound::new(local, 1280, &[rule]);
+            let handle = inbound.listeners[0].1;
+            let flow = Datagram::new(rule.target, handle, Instant::now()).unwrap();
+            let target = flow.socket.local_addr().unwrap();
+            inbound.datagrams.insert((rule.port, peer), flow);
+            let max = 1280 - header;
+            for partial in [false, true] {
+                if partial {
+                    inbound.stack.send_udp(handle, peer, b"prefix").unwrap();
+                }
+                for n in [max + 1, 2 * max, 0, max, 1] {
+                    service.send_to(&vec![n as u8; n], target).unwrap();
+                }
+                let mut packets = Vec::new();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while packets.len() < 3 + usize::from(partial) {
+                    assert!(Instant::now() < deadline);
+                    inbound.receive_replies(local, Instant::now());
+                    packets.extend(inbound.stack.poll([]).0);
+                    std::thread::yield_now();
+                }
+                let mut payloads = packets.iter().map(|packet| &packet[header..]);
+                if partial {
+                    assert_eq!(payloads.next().unwrap(), b"prefix");
+                }
+                assert!(payloads.next().unwrap().is_empty());
+                assert_eq!(payloads.next().unwrap(), vec![max as u8; max]);
+                assert_eq!(payloads.next().unwrap(), [1]);
+                assert!(payloads.next().is_none());
+                assert_eq!(inbound.scratch.len(), max + 1);
+                assert_eq!(inbound.datagrams.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn mesh_udp_reclaims_idle_slots_without_evicting_live_associations() {
         let service = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let rule = Service {
@@ -535,7 +684,7 @@ mod tests {
             (rule.port, SocketAddr::new(remote, port))
         };
         let idle = request(&mut inbound);
-        assert_eq!(inbound.scratch.len(), 65536);
+        assert_eq!(inbound.scratch.len(), 1280 - 28 + 1);
         let live = request(&mut inbound);
         for _ in 2..MAX_SESSIONS {
             request(&mut inbound);

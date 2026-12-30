@@ -79,13 +79,13 @@ fn configure(
             1,
             DerpRegion {
                 id: 1,
-                no_measure_no_home: false,
                 nodes: vec![node],
             },
         );
     }
     let options = PrivateMesh {
         cloudflare_stun: false,
+        redundant_udp: false,
         map,
         port: driver.udp.local_addr().unwrap().port(),
         stun: stun.into_iter().collect(),
@@ -96,7 +96,7 @@ fn configure(
         &options,
         &driver.keys.node_private,
     )));
-    *driver.runtime.netmap.lock() = options.map;
+    driver.runtime.netmap.lock().network = options.map;
     driver.sync_netmap();
 }
 
@@ -161,6 +161,78 @@ fn private_mesh_upgrade_limits_candidates_to_the_sender_and_one_per_family() {
     );
     assert_eq!(upgrade_targets(node, &contacts[4..], &mapped, false), None);
     assert_eq!(upgrade_targets(node, &contacts[..2], &mapped, true), None);
+}
+
+#[test]
+fn private_mesh_learned_candidate_survives_a_lost_first_check() {
+    let ip = IpAddr::from([127, 0, 0, 1]);
+    let mut local = device_on(ip);
+    let other = device_on(ip);
+    let node = other.keys.node_public;
+    let endpoint = other.udp.local_addr().unwrap();
+    configure(&mut local, &[(node, None)], None);
+    let mut discovery = local.discovery.take().unwrap();
+    discovery.devices.get_mut(&node).unwrap().hint = Some(endpoint);
+    let local_key = local.keys.node_public;
+    let start = Instant::now();
+    let mut last = None;
+    for attempt in 0..=3 {
+        discovery.probe(
+            &mut local,
+            local_key,
+            start + Duration::from_millis(attempt * Upgrade::PROBE_INTERVAL_MS),
+        );
+        let (id, addr, _) = discovery.devices[&node].pending.unwrap();
+        assert_eq!(addr, endpoint);
+        assert_eq!(discovery.checks.len(), 1);
+        assert_eq!(last == Some(id), attempt == 3);
+        last = Some(id);
+    }
+    let id = last.unwrap();
+    let reply = ice::Check {
+        transaction: id,
+        role: ice::Role::Controlled(1),
+        nominated: false,
+        priority: 1,
+    }
+    .reply(
+        local.udp.local_addr().unwrap(),
+        &discovery.devices[&node].tx.ice,
+    );
+    assert!(local.peers[&node].direct.is_none());
+    discovery.receive(&mut local, &reply, Some(endpoint), None);
+    assert_eq!(local.peers[&node].direct, Some(endpoint));
+    assert!(discovery.checks.is_empty());
+}
+
+#[test]
+fn private_mesh_verified_contact_advances_gossip_once() {
+    let ip = IpAddr::from([127, 0, 0, 1]);
+    let mut local = device_on(ip);
+    let other = device_on(ip);
+    let node = other.keys.node_public;
+    let addr = "192.0.2.1:1234".parse().unwrap();
+    configure(&mut local, &[(node, None)], None);
+    let mut discovery = local.discovery.take().unwrap();
+    let local_key = local.keys.node_public;
+    discovery.gossip(&mut local, local_key, Instant::now());
+    let periodic = discovery.next_gossip;
+    for first in [true, false] {
+        let id = random_id();
+        discovery.checks.insert(id, 0);
+        let d = discovery.devices.get_mut(&node).unwrap();
+        d.pending = Some((id, addr, Instant::now()));
+        let reply = ice::Check {
+            transaction: id,
+            role: ice::Role::Controlled(1),
+            nominated: false,
+            priority: 1,
+        }
+        .reply(local.udp.local_addr().unwrap(), &d.tx.ice);
+        discovery.receive(&mut local, &reply, Some(addr), None);
+        assert_eq!(discovery.next_gossip < periodic, first);
+        discovery.next_gossip = periodic;
+    }
 }
 
 #[test]
@@ -444,13 +516,13 @@ fn private_mesh_three_devices_discover_each_other_over_udp() {
             if kind != Kind::Find {
                 discovery.next_search = end;
             }
-            if kind != Kind::Gossip {
-                discovery.next_gossip = end;
-            }
         }
         while !checked(&devices[0], c, c_addr) || !checked(&devices[2], a, a_addr) {
             assert!(Instant::now() < end, "failed discovery via {kind:?}");
             for d in &mut devices {
+                if kind != Kind::Gossip {
+                    d.discovery.as_mut().unwrap().next_gossip = end;
+                }
                 if kind != Kind::Flood {
                     d.discovery.as_mut().unwrap().floods.clear();
                 }
@@ -512,7 +584,8 @@ fn check_derp_upgrade(stale_home: Option<usize>) {
             .unwrap();
         assert!(endpoint.ip().is_loopback());
         {
-            let mut map = d.runtime.netmap.lock();
+            let mut snapshot = d.runtime.netmap.lock();
+            let map = &mut snapshot.network;
             let mut second = map.derp[&1].clone();
             second.id = 2;
             second.nodes[0].ipv4 = Some(endpoint.ip());

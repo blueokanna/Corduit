@@ -28,6 +28,42 @@ from check_mesh_upgrade import bind, exchange, start_pair
 from check_tunnel_peers import HOST, TIMEOUT, address, corduit_api, port, process, receive, require, socks_request
 
 
+DERP_TESTS = {
+    'derp_official_bidirectional_batches', 'derp_official_idle_keepalive_queue_revocation_and_ordered_load',
+    'derp_official_reconnect_switches_region_nodes_and_resumes_delivery', 'derp_official_two_clients',
+    'derp_official_two_workers_sustain_simultaneous_traffic',
+    'private_mesh_derp_upgrade_checks_observed_endpoints_over_real_udp',
+    'private_mesh_derp_upgrade_replies_in_the_callers_reachable_region',
+    'private_mesh_derp_upgrade_retries_an_unreachable_peer_home',
+    'private_mesh_derp_first_datagram_after_live_initiator_disconnect',
+    'private_mesh_derp_first_datagram_after_live_publisher_disconnect',
+    'private_mesh_derp_first_datagram_after_same_region_publisher_reconnect',
+    'private_mesh_derp_first_datagram_after_same_region_reconnect',
+    'private_mesh_derp_first_datagram_while_publisher_primary_is_registering',
+    'private_mesh_derp_only_initiator_loses_home_region', 'private_mesh_derp_only_remote_loses_home_region',
+    'private_mesh_derp_peer_restart_rekeys_before_first_new_datagram',
+    'private_mesh_two_devices_derp_cross_region', 'private_mesh_two_devices_derp_dual_stack',
+    'private_mesh_two_devices_derp_failed_home_region',
+}
+
+
+def checked_tests(text):
+    # Tracing may write between libtest's test name and status. Require a
+    # complete aggregate with zero failures and skips in addition to names.
+    tests = re.findall(r'^test (\S+) \.\.\. ', text, re.M)
+    summaries = re.findall(r'^test result: (.*)$', text, re.M)
+    expected = f'ok. {len(tests)} passed; 0 failed; 0 ignored;'
+    if not tests or len(set(tests)) != len(tests) or len(summaries) != 1 or not summaries[0].startswith(expected):
+        raise RuntimeError('Incomplete Rust test output')
+    return tests
+
+
+def check_derp_suite(text, platform='host'):
+    passed = {name.rsplit('::', 1)[-1] for name in checked_tests(text)}
+    if missing := DERP_TESTS - passed:
+        raise RuntimeError(f'Incomplete {platform} DERP suite, missing {sorted(missing)}')
+
+
 class Region:
     def __init__(self, stack, binary, number):
         self.binary = binary
@@ -102,11 +138,11 @@ def interrupt_transfer(ingress, listener, service, region, host):
         finished = None
         while True:
             now = time.monotonic()
+            require(now - start < 25, f'live TCP transfer stalled at {received}')
             if min(received) == size and finished is None:
                 finished = now
             if finished is not None and (len(echoed) == len(packets) or now - start >= 6):
                 break
-            require(now - start < 25, f'live TCP transfer stalled at {received}')
             readers = [s for s, n in zip(sockets, received) if n < size]
             writers = [s for s, n in zip(sockets, sent) if n < size]
             readable, writable, _ = select.select([*readers, service, udp], writers, [], 0.25)
@@ -135,20 +171,28 @@ def interrupt_transfer(ingress, listener, service, region, host):
                 sent[i] += count
         require(sent == received, 'incomplete transfer')
         for sock in sockets:
-            sock.settimeout(TIMEOUT)
             sock.shutdown(socket.SHUT_WR)
         for sock in sockets:
+            remaining = start + 25 - time.monotonic()
+            require(remaining > 0, 'TCP shutdown exceeded the outage deadline')
+            sock.settimeout(min(TIMEOUT, remaining))
             require(sock.recv(1) == b'', 'unexpected data after stream end')
+        # Check both ends after the last expected echo, including the interval
+        # spent waiting for TCP shutdown. A late copy must not escape the test.
+        require(not select.select([service, udp], [], [], 0.25)[0], 'unexpected late UDP request or reply')
         def counts(observed):
             return [sum(p in observed for p in group) for group in (packets[:8], packets[8:])]
         print(json.dumps(dict(stopped=region.number, host=host, tcp_bytes_each=size,
                               tcp_finish_ms=round((finished-start)*1000), udp_sent=[8, 8],
                               udp_delivered=counts(delivered), udp_echoed=counts(echoed))), flush=True)
+        require(len(echoed) == len(packets), 'lost an in-flight UDP request or reply with redundant DERP')
 
 
 def failover(call, first, second, in_flight):
     keys = [call('generate_mesh_key') for _ in range(2)]
     network = (dict(home=1, regions=[first.config(), second.config()]), 1, [])
+    if in_flight:
+        network[0]['redundant-udp'] = True
     with ExitStack() as stack:
         listener = None
         if in_flight:
@@ -205,10 +249,7 @@ def run(args):
                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
             print(result.stdout, flush=True)
             result.check_returncode()
-            passed = re.findall(r'^test .*::(\w+) \.\.\. ok$', result.stdout, re.MULTILINE)
-            require({'derp_official_two_clients', 'derp_official_two_workers_sustain_simultaneous_traffic',
-                     'private_mesh_two_devices_derp_cross_region', 'private_mesh_derp_upgrade_retries_an_unreachable_peer_home'}
-                    <= set(passed), 'incomplete DERP suite')
+            check_derp_suite(result.stdout)
         if args.library:
             if args.ipv4:
                 cmd = [sys.executable, '-B', Path(__file__).with_name('check_mesh_upgrade.py'),

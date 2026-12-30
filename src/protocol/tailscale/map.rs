@@ -92,8 +92,6 @@ impl DerpNode {
 pub struct DerpRegion {
     pub id: i64,
     pub nodes: Vec<DerpNode>,
-    /// Peers may advertise this region, but we may not choose it as home.
-    pub no_measure_no_home: bool,
 }
 
 impl DerpRegion {
@@ -137,7 +135,33 @@ impl Peer {
 pub struct Netmap {
     pub self_node: Option<SelfNode>,
     pub peers: BTreeMap<i64, Peer>,
+    /// Regions eligible for local selection. See [`ControlMap`] for peer-only relays.
     pub derp: BTreeMap<i64, DerpRegion>,
+}
+
+/// Control-plane snapshot including regions reserved for dialing remote peers.
+/// Keeping the two sets disjoint makes a peer-only relay ineligible for home
+/// selection even when the advertised home changes in a later map delta.
+#[derive(Clone, Debug, Default)]
+pub struct ControlMap {
+    pub network: Netmap,
+    pub peer_only: BTreeMap<i64, DerpRegion>,
+}
+
+impl ControlMap {
+    /// Apply a complete map or a delta, preserving both sets on peer-only updates.
+    pub fn apply(&mut self, response: &Value) -> Result<(), ProtocolError> {
+        self.network
+            .apply_inner(response, Some(&mut self.peer_only))
+    }
+
+    /// Look up a relay advertised by a peer, including `NoMeasureNoHome` regions.
+    pub fn region(&self, id: i64) -> Option<&DerpRegion> {
+        self.network
+            .derp
+            .get(&id)
+            .or_else(|| self.peer_only.get(&id))
+    }
 }
 
 impl Netmap {
@@ -193,26 +217,42 @@ impl Netmap {
             .map(|p| p.addr)
     }
 
-    /// Apply one MapResponse JSON object.
+    /// Apply one MapResponse JSON object. Use [`ControlMap::apply`] to retain
+    /// peer-only regions in addition to the local home candidates.
     pub fn apply(&mut self, response: &Value) -> Result<(), ProtocolError> {
+        self.apply_inner(response, None)
+    }
+
+    fn apply_inner(
+        &mut self,
+        response: &Value,
+        peer_only: Option<&mut BTreeMap<i64, DerpRegion>>,
+    ) -> Result<(), ProtocolError> {
         if response.get("KeepAlive").and_then(Value::as_bool) == Some(true) {
             return Ok(());
         }
         if let Some(node) = response.get("Node").filter(|v| v.is_object()) {
             self.self_node = Some(parse_self_node(node)?);
-            // Peers may arrive as a delta without a node; only the initial
-            // response is required to carry Node.
         }
         if let Some(derp) = response.get("DERPMap").filter(|v| v.is_object())
             && let Some(regions) = derp.get("Regions").and_then(Value::as_object)
         {
             let mut parsed = BTreeMap::new();
-            for region in regions.values() {
-                if let Some(region) = parse_derp_region(region) {
-                    parsed.insert(region.id, region);
+            let mut remote = BTreeMap::new();
+            for value in regions.values() {
+                if let Some((region, restricted)) = parse_derp_region(value) {
+                    if restricted {
+                        parsed.remove(&region.id);
+                        remote.insert(region.id, region);
+                    } else if !remote.contains_key(&region.id) {
+                        parsed.insert(region.id, region);
+                    }
                 }
             }
             self.derp = parsed;
+            if let Some(regions) = peer_only {
+                *regions = remote;
+            }
         }
         if let Some(peers) = response.get("Peers").and_then(Value::as_array) {
             let mut replacement = BTreeMap::new();
@@ -286,7 +326,7 @@ impl Netmap {
     /// Region id for self if known, else the first region with a usable node.
     pub fn home_region(&self) -> Option<&DerpRegion> {
         let preferred = self.self_node.as_ref().map(|n| n.home_derp).unwrap_or(0);
-        let eligible = |r: &&DerpRegion| !r.no_measure_no_home && r.can_relay();
+        let eligible = |r: &&DerpRegion| r.can_relay();
         self.derp
             .get(&preferred)
             .filter(eligible)
@@ -403,7 +443,7 @@ fn parse_peer(value: &Value) -> Result<Peer, ProtocolError> {
     })
 }
 
-fn parse_derp_region(value: &Value) -> Option<DerpRegion> {
+fn parse_derp_region(value: &Value) -> Option<(DerpRegion, bool)> {
     let id = region_id(value.get("RegionID")?)?;
     let no_measure_no_home = match value.get("NoMeasureNoHome") {
         None => false,
@@ -480,11 +520,7 @@ fn parse_derp_region(value: &Value) -> Option<DerpRegion> {
             });
         }
     }
-    Some(DerpRegion {
-        id,
-        nodes,
-        no_measure_no_home,
-    })
+    Some((DerpRegion { id, nodes }, no_measure_no_home))
 }
 
 /// Split a stream of size-prefixed MapResponse frames and decode them.
@@ -644,7 +680,7 @@ mod tests {
 
     #[test]
     fn derp_map_respects_peer_only_regions_disabled_families_and_exact_ports() {
-        let mut map = Netmap::default();
+        let mut map = ControlMap::default();
         map.apply(&json(r#"{
           "Node":{"HomeDERP":1},
           "DERPMap":{"Regions":{
@@ -659,17 +695,21 @@ mod tests {
             "4":{"RegionID":4.5},"0":{"RegionID":0},"5":{"RegionID":9007199254740992}
           }}
         }"#)).unwrap();
-        assert_eq!(map.derp.len(), 3);
-        let remote = &map.derp[&1].nodes[0];
+        assert_eq!((map.network.derp.len(), map.peer_only.len()), (2, 1));
+        let remote = &map.region(1).unwrap().nodes[0];
         assert_eq!(remote.ipv4, DerpNode::DISABLED_IPV4);
         assert_eq!(remote.ipv6, None);
-        let home = map.home_region().unwrap();
+        let home = map.network.home_region().unwrap();
         assert_eq!((home.id, home.nodes.len()), (3, 1));
         let local = &home.nodes[0];
         assert_eq!(local.ipv6, DerpNode::DISABLED_IPV6);
         assert_eq!((local.derp_port, local.stun_port), (443, -1));
-        map.derp.remove(&3);
-        assert!(map.home_region().is_none() && map.derp[&1].can_relay());
+        map.apply(&json(r#"{"Node":{"HomeDERP":1}}"#)).unwrap();
+        assert_eq!(map.network.home_region().unwrap().id, 3);
+        map.network.derp.remove(&3);
+        assert!(map.network.home_region().is_none() && map.region(1).unwrap().can_relay());
+        map.apply(&json(r#"{"DERPMap":{"Regions":{}}}"#)).unwrap();
+        assert!(map.region(1).is_none() && map.network.derp.is_empty());
     }
 
     #[test]

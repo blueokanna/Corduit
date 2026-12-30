@@ -1,0 +1,10 @@
+Follow-up on the original files after ADB reconnected. Neither emulator had a VPN.
+5f80bcb41ad95908e725821a0539cbde04753b52b44aa5d8996cb762fb1f5c61  android-twin6-initial.txt
+c384792614c72114c4f0619077a6abcc6d17fbeed1d0042151df5784239877e3  runner.log
+b6b1b655133ce55c8f84906e5dc8e580d3dda53f307e5bae0a26daeddfab96e5  verify_android_localsend.py
+RuntimeError: Receiver readback differs from the original file
+adb.exe: device offline
+These checks do not complete the interrupted run or reconstruct its missing Wi-Fi counters.
+
+{"receiver": 5640, "sender": 5642, "name": "Corduitfb3ef3ed89638a9792d81f33.bin", "bytes": 1048579, "sha256": "31793468a9bfadc21e996be5a464a4d8808fd7cfdcb04b27b92f7f473518e071", "read_block": 16384, "block_count": 65}
+{"receiver": 5642, "sender": 5640, "name": "Corduit17d80cf52256cd0b407c65ae.bin", "bytes": 1048579, "sha256": "22c627490d8ccb59bad9fa02fb8234aeb98a1315c8f31dd345931c8405a76e1b", "read_block": 16384, "block_count": 65}

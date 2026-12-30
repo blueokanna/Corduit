@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+from benchmark_records import historical_relay
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = Path(__file__).with_name('relay_read_counts.rs')
@@ -43,7 +44,7 @@ def prepare(project, name):
     if name != 'current':
         if name not in BUILDS:
             raise ValueError('unknown relay build')
-        patch = ROOT / 'benches' / 'relay' / f'2026-12-28-{name}-flow-control.patch'
+        patch = historical_relay() / f'2026-12-28-{name}-flow-control.patch'
         # The archived patches use LF. A Windows checkout may have converted
         # those source files to CRLF. Normalize only their disposable copies.
         touched = set(re.findall(r'^--- a/(.+)$', patch.read_text(encoding='utf-8'), re.M))

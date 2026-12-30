@@ -124,6 +124,8 @@ pub(crate) mod snell;
 pub mod snell_v6;
 #[cfg(any(feature = "std", feature = "sudoku-core"))]
 pub mod sudoku;
+#[cfg(feature = "ip-tunnel")]
+pub(crate) mod tsubasa;
 pub mod uot;
 
 #[cfg(all(feature = "std", feature = "quic"))]

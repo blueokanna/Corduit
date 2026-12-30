@@ -77,6 +77,7 @@ tls = []
 
 ip-tunnel = [
     "std",
+    "dep:ml-kem",
     "dep:roxmltree",
     "smoltcp/alloc",
     "smoltcp/socket-tcp",
@@ -159,6 +160,7 @@ curve25519-dalek = { version = "5.1.1", default-features = false, features = [
     "zeroize",
 ], optional = true }
 zeroize = { version = "1.9", optional = true }
+ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"], optional = true }
 
 # --- networking / system (std only) -----------------------------------------
 bytes = { version = "1", default-features = false, optional = true }
