@@ -9,21 +9,13 @@ use native::{OwnedAddress, Route};
 pub(super) use native::{alias, luid};
 pub(crate) use network::{Network, interface_index};
 
+use crate::common::socket::DISCOVERY;
 use ipnet::{IpNet, Ipv4Net};
 use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-
-// LocalSend, mDNS, LLMNR and SSDP share the physical /4 route. Preserve
-// existing, more specific routes chosen by other software for each group.
-const DISCOVERY: [Ipv4Addr; 4] = [
-    Ipv4Addr::new(224, 0, 0, 167),
-    Ipv4Addr::new(224, 0, 0, 251),
-    Ipv4Addr::new(224, 0, 0, 252),
-    Ipv4Addr::new(239, 255, 255, 250),
-];
 
 pub(crate) fn sanitize_interface_name(name: &str) -> Result<&str, String> {
     if name.is_empty() || name.len() > 128 {
@@ -49,7 +41,6 @@ pub struct WindowsRouteManager {
     egress: Option<crate::common::socket::EgressGuard>,
     added_routes: Mutex<Vec<Route>>,
     ipv6_address: Option<OwnedAddress>,
-    discovery_metric: Option<adapter::InterfaceChange>,
 }
 
 fn ipv4_prefix(destination: &str, mask: &str) -> Result<IpNet, String> {
@@ -102,7 +93,6 @@ impl WindowsRouteManager {
             egress: None,
             added_routes: Mutex::default(),
             ipv6_address: None,
-            discovery_metric: None,
         }
     }
 
@@ -155,7 +145,6 @@ impl WindowsRouteManager {
         if self.is_active()
             || !self.added_routes.get_mut().is_empty()
             || self.ipv6_address.is_some()
-            || self.discovery_metric.is_some()
         {
             return Err("Restore the current routes before enabling TUN routing".into());
         }
@@ -165,7 +154,12 @@ impl WindowsRouteManager {
             .map(|(index, gateway)| native::luid(index).map(|id| (id, gateway)))
             .transpose()?;
         let v6 = network.v6.map(native::luid).transpose()?;
-        if v4.is_some_and(|(id, _)| id == tun) || v6 == Some(tun) {
+        if v4.is_some_and(|(id, _)| id == tun)
+            || v6 == Some(tun)
+            || network
+                .multicast
+                .is_some_and(|route| route.interface == tun)
+        {
             return Err("TUN cannot be its own outbound interface".into());
         }
         if v4.is_none() && !excluded_ips.is_empty() {
@@ -174,6 +168,10 @@ impl WindowsRouteManager {
         self.egress = Some(crate::common::socket::EgressGuard::claim(
             network.v4.map(|v| v.0),
             network.v6,
+            network
+                .multicast
+                .map(|route| native::index(route.interface))
+                .transpose()?,
         )?);
         self.physical = v4;
         self.tun = Some(tun);
@@ -254,36 +252,6 @@ impl WindowsRouteManager {
         for destination in DISCOVERY {
             self.preserve_group(tun, index, destination, route)?;
         }
-        // Windows can treat a joined group as a local address (index zero).
-        // Check Winsock again after installing all host routes and refreshing
-        // their cache entries. Ordinary unicast capture uses longer prefixes.
-        let Some(group) = DISCOVERY.into_iter().find(|&group| {
-            native::multicast_uses_adapter(group, tun).unwrap_or(false)
-                && matches!(native::best_ipv4_interface(group), Ok(None))
-        }) else {
-            return Ok(());
-        };
-        adapter::prefer_multicast_interface(tun, route.interface, &mut self.discovery_metric)?;
-        if self.discovery_metric.is_none() {
-            return Ok(());
-        }
-        for destination in DISCOVERY {
-            if native::multicast_uses_adapter(destination, tun).unwrap_or(false) {
-                refresh_group(index, destination)?;
-            }
-        }
-        if !native::multicast_uses_adapter(group, route.interface).unwrap_or(false) {
-            self.restore_discovery_metric()?;
-            tracing::warn!(%group, "Windows multicast still bypasses the physical route");
-        }
-        Ok(())
-    }
-
-    fn restore_discovery_metric(&mut self) -> Result<(), String> {
-        if let Some(change) = &self.discovery_metric {
-            change.restore(self.tun.ok_or("Missing TUN adapter for metric rollback")?)?;
-            self.discovery_metric = None;
-        }
         Ok(())
     }
 
@@ -336,7 +304,6 @@ impl WindowsRouteManager {
             address.remove()?;
             self.ipv6_address = None;
         }
-        self.restore_discovery_metric()?;
         self.egress = None;
         self.tun = None;
         self.physical = None;

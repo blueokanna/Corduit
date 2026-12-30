@@ -138,30 +138,56 @@ mod egress {
     use super::{OUTBOUND_INTERFACES, Ordering};
     use parking_lot::Mutex;
 
-    // Serialize writers only. Socket creation always reads one atomic pair.
+    // Only discovery sockets need a separate interface. Unicast sockets
+    // continue to read the IPv4/IPv6 pair without acquiring this lock.
     static OWNER: Mutex<Owner> = Mutex::new(Owner::Free);
+
+    // LocalSend, mDNS, LLMNR and SSDP. Keep other multicast policies intact.
+    pub(crate) const DISCOVERY: [std::net::Ipv4Addr; 4] = [
+        std::net::Ipv4Addr::new(224, 0, 0, 167),
+        std::net::Ipv4Addr::new(224, 0, 0, 251),
+        std::net::Ipv4Addr::new(224, 0, 0, 252),
+        std::net::Ipv4Addr::new(239, 255, 255, 250),
+    ];
 
     #[derive(Default)]
     enum Owner {
         #[default]
         Free,
-        Managed(u64),
+        Managed {
+            previous: u64,
+            discovery: Option<u32>,
+        },
         Overridden,
+    }
+
+    pub(super) fn discovery_index() -> Option<u32> {
+        match *OWNER.lock() {
+            Owner::Managed { discovery, .. } => discovery,
+            _ => super::outbound_interface_index(false),
+        }
     }
 
     pub(crate) struct EgressGuard(());
 
     impl EgressGuard {
-        pub(crate) fn claim(v4: Option<u32>, v6: Option<u32>) -> Result<Self, String> {
+        pub(crate) fn claim(
+            v4: Option<u32>,
+            v6: Option<u32>,
+            discovery: Option<u32>,
+        ) -> Result<Self, String> {
             let pair = u64::from(v4.unwrap_or(0)) | (u64::from(v6.unwrap_or(0)) << 32);
             let mut owner = OWNER.lock();
             if !matches!(*owner, Owner::Free) {
                 return Err("Another Windows TUN owns the outbound interfaces".into());
             }
-            let old = OUTBOUND_INTERFACES.swap(pair, Ordering::AcqRel);
-            *owner = Owner::Managed(old);
+            let previous = OUTBOUND_INTERFACES.swap(pair, Ordering::AcqRel);
+            *owner = Owner::Managed {
+                previous,
+                discovery,
+            };
             drop(owner);
-            if old != pair {
+            if previous != pair || discovery.unwrap_or(0) != previous as u32 {
                 network_changed();
             }
             Ok(Self(()))
@@ -171,7 +197,13 @@ mod egress {
     impl Drop for EgressGuard {
         fn drop(&mut self) {
             let changed = match std::mem::take(&mut *OWNER.lock()) {
-                Owner::Managed(old) => OUTBOUND_INTERFACES.swap(old, Ordering::AcqRel) != old,
+                Owner::Managed {
+                    previous,
+                    discovery,
+                } => {
+                    OUTBOUND_INTERFACES.swap(previous, Ordering::AcqRel) != previous
+                        || discovery.unwrap_or(0) != previous as u32
+                }
                 _ => false,
             };
             if changed {
@@ -183,19 +215,21 @@ mod egress {
     pub(super) fn set(index: u32) {
         let pair = u64::from(index) | (u64::from(index) << 32);
         let mut owner = OWNER.lock();
-        if matches!(*owner, Owner::Managed(_)) {
+        let mut changed = false;
+        if let Owner::Managed { discovery, .. } = *owner {
+            changed = discovery.unwrap_or(0) != index;
             *owner = Owner::Overridden;
         }
         let old = OUTBOUND_INTERFACES.swap(pair, Ordering::AcqRel);
         drop(owner);
-        if old != pair {
+        if old != pair || changed {
             network_changed();
         }
     }
 }
 
 #[cfg(windows)]
-pub(crate) use egress::EgressGuard;
+pub(crate) use egress::{DISCOVERY, EgressGuard};
 
 /// Pin both address families to the same interface, or clear both pins.
 #[cfg(windows)]
@@ -218,26 +252,41 @@ pub(crate) fn outbound_interface_index(ipv6: bool) -> Option<u32> {
     (index != 0).then_some(index)
 }
 
-/// Apply `IP_UNICAST_IF` / `IPV6_UNICAST_IF` to a freshly created socket.
-///
-/// The option only affects unicast route selection for the address family it
-/// is set on, IPv4 carries the index in network byte order; IPv6 uses host byte order (per the
-/// WinSock documentation). A loopback destination never needs the pin and is
-/// left alone, so loopback traffic keeps taking the loopback route.
-///
-/// # Safety
-///
-/// The crate denies `unsafe` in this module tree; this is the single audited
-/// exception, because `setsockopt` has no safe wrapper and there is no other
-/// way to pin a socket to an interface on Windows. The unsafe surface is one
-/// call: a scalar option written from a stack value that outlives the call,
-/// against a socket this function owns, with the result checked.
+#[cfg(windows)]
+fn pin_discovery(socket: &socket2::Socket, index: u32) -> io::Result<()> {
+    // Winsock interprets nonzero 0.x.x.x values in network order as interface
+    // indices. A larger number would instead be treated as an IPv4 address.
+    if !(1..=0x00ff_ffff).contains(&index) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid multicast interface index",
+        ));
+    }
+    socket.set_multicast_if_v4(&std::net::Ipv4Addr::from(index))
+}
+
+/// Winsock ignores IP_UNICAST_IF for multicast, including groups joined by
+/// the DNS client. Use the original multicast interface for LAN discovery.
+fn apply_udp_interface(socket: &socket2::Socket, destination: IpAddr) -> io::Result<()> {
+    #[cfg(windows)]
+    if let IpAddr::V4(group) = destination
+        && group.is_multicast()
+        && DISCOVERY.contains(&group)
+    {
+        return egress::discovery_index().map_or(Ok(()), |index| pin_discovery(socket, index));
+    }
+    apply_outbound_interface(socket, destination)
+}
+
+/// Apply IP_UNICAST_IF or IPV6_UNICAST_IF. IPv4 uses network byte order
+/// and IPv6 uses host byte order. Leave loopback traffic on the loopback route.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn apply_outbound_interface_raw(
-    raw: std::os::windows::io::RawSocket,
+fn apply_outbound_interface(
+    socket: &socket2::Socket,
     destination: std::net::IpAddr,
 ) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
     const UNICAST_IF: libc::c_int = 31;
     const IPPROTO_IP: libc::c_int = 0;
     const IPPROTO_IPV6: libc::c_int = 41;
@@ -251,9 +300,10 @@ fn apply_outbound_interface_raw(
     };
     let value = if ipv6 { index } else { index.to_be() };
     let level = if ipv6 { IPPROTO_IPV6 } else { IPPROTO_IP };
+    // SAFETY: the socket and the four-byte scalar live through setsockopt.
     let result = unsafe {
         libc::setsockopt(
-            raw as libc::SOCKET,
+            socket.as_raw_socket() as libc::SOCKET,
             level,
             UNICAST_IF,
             &value as *const u32 as *const libc::c_char,
@@ -264,16 +314,6 @@ fn apply_outbound_interface_raw(
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
-}
-
-/// See [`apply_outbound_interface_raw`]; the `socket2` spelling.
-#[cfg(windows)]
-fn apply_outbound_interface(
-    sock: &socket2::Socket,
-    destination: std::net::IpAddr,
-) -> io::Result<()> {
-    use std::os::windows::io::AsRawSocket;
-    apply_outbound_interface_raw(sock.as_raw_socket(), destination)
 }
 
 #[cfg(any(
@@ -304,26 +344,19 @@ fn apply_outbound_interface(
     Ok(())
 }
 
-/// Pin a `std` UDP socket to the engine's physical interface (Windows).
+/// Pin a `std` UDP socket to the engine's physical interface.
 ///
 /// Sockets that the engine builds through [`udp_bind_for`] are pinned there;
 /// this is for the ones a transport builds itself — the QUIC client's socket
 /// is the caller — whose datagrams would otherwise follow the TUN capture
 /// route and re-enter the engine's own netstack.
-#[cfg(windows)]
-pub fn pin_outbound_udp_socket(udp: &std::net::UdpSocket, destination: std::net::IpAddr) {
-    use std::os::windows::io::AsRawSocket;
-    if let Err(error) = apply_outbound_interface_raw(udp.as_raw_socket(), destination) {
-        tracing::warn!("Cannot pin outbound UDP socket: {error}");
-    }
-}
-
 #[cfg(any(
+    windows,
     target_os = "macos",
     all(target_os = "linux", not(target_env = "ohos"))
 ))]
 pub fn pin_outbound_udp_socket(udp: &UdpSocket, destination: IpAddr) {
-    if let Err(error) = apply_outbound_interface(&socket2::SockRef::from(udp), destination) {
+    if let Err(error) = apply_udp_interface(&socket2::SockRef::from(udp), destination) {
         tracing::warn!("Cannot pin outbound UDP socket: {error}");
     }
 }
@@ -934,7 +967,8 @@ pub fn udp_bind(bind: SocketAddr, read_timeout: Duration) -> io::Result<UdpSocke
 }
 
 /// As [`udp_bind`], pinning the socket to the engine's physical interface
-/// when `destination` is a known, non-loopback unicast address.
+/// when `destination` is a known, non-loopback unicast address. On Windows,
+/// discovery groups use the original IPv4 multicast interface.
 ///
 /// This is the UDP half of the TUN bypass: without the pin, a datagram sent
 /// by the engine's own outbound takes the capture route, re-enters the TUN
@@ -971,7 +1005,7 @@ pub fn udp_bind_for(
         if addr.is_ipv6() && addr.to_canonical().is_ipv4() && bind.is_ipv6() {
             sock.set_only_v6(false)?;
         }
-        apply_outbound_interface(&sock, addr)?;
+        apply_udp_interface(&sock, addr)?;
     }
 
     if bind.ip().is_multicast() {

@@ -1,8 +1,9 @@
 //! Elevated, disposable Wintun fixture. The filtered child is a separate copy
 //! of the test executable. All temporary routes are journaled by the fixture.
 use super::{AF_INET, AF_INET6, Dns, read};
+use crate::common::socket::udp_bind_for;
 use crate::netstack::windows_route::{
-    DISCOVERY, Network, OwnedAddress, WindowsRouteManager, luid, native,
+    DISCOVERY, Network, OwnedAddress, Route, WindowsRouteManager, luid, native,
 };
 use crate::netstack::{TunConfig, TunDevice, solidtcp, wfp::AppRouteGuard, wintun_embed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
@@ -57,12 +58,10 @@ fn client(mode: &str) {
     }
 }
 
-// The isolated guest has a single physical NIC. Join on its address and let
-// Winsock select the sender's egress without IP_MULTICAST_IF. A route table
-// lookup alone does not exercise the multicast destination cache.
-fn discovery_exchange(group: Ipv4Addr, physical: u64) {
+// Check the connected sender's own source before joining on that address.
+// A second, unconnected socket can have a different multicast interface.
+fn discovery_exchange(group: Ipv4Addr, physical: u64, sender: UdpSocket) {
     let listener = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-    let sender = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let timeout = Duration::from_secs(3);
     listener.set_read_timeout(Some(timeout)).unwrap();
     sender.set_read_timeout(Some(timeout)).unwrap();
@@ -71,7 +70,10 @@ fn discovery_exchange(group: Ipv4Addr, physical: u64) {
     let IpAddr::V4(source) = sender.local_addr().unwrap().ip() else {
         unreachable!()
     };
-    assert!(native::multicast_uses_adapter(group, physical).unwrap());
+    assert!(
+        native::source_on_adapter(source.into(), physical).unwrap(),
+        "{group} used {source} outside the original adapter"
+    );
     listener.join_multicast_v4(&group, &source).unwrap();
     sender.set_multicast_loop_v4(true).unwrap();
     sender.set_multicast_ttl_v4(1).unwrap();
@@ -90,6 +92,66 @@ fn discovery_exchange(group: Ipv4Addr, physical: u64) {
     let (n, from) = reply.recv_from(&mut data).unwrap();
     assert_eq!(&data[..n], &probe);
     assert_eq!(from.port(), port);
+}
+
+fn discovery_socket(group: Ipv4Addr) -> UdpSocket {
+    udp_bind_for(
+        (Ipv4Addr::UNSPECIFIED, 0).into(),
+        Duration::from_secs(3),
+        Some(group.into()),
+    )
+    .unwrap()
+}
+
+fn multicast_index(socket: &UdpSocket) -> u32 {
+    socket2::SockRef::from(socket)
+        .multicast_if_v4()
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn discovery_pins_are_scoped_to_the_group_and_owner() {
+    use crate::common::socket::{
+        EgressGuard, pin_outbound_udp_socket, set_outbound_interface_index,
+    };
+
+    // The outbound interfaces are process-wide. Keep parallel tests isolated.
+    let args = [
+        "--exact",
+        "netstack::windows_route::adapter::integration::discovery_pins_are_scoped_to_the_group_and_owner",
+    ];
+    if !std::env::args_os().skip(1).eq(args) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let loopback = luid(1).unwrap();
+    let guard = EgressGuard::claim(None, None, Some(1)).unwrap();
+    assert!(EgressGuard::claim(None, None, None).is_err());
+    for group in DISCOVERY {
+        let sender = discovery_socket(group);
+        assert_eq!(multicast_index(&sender), 1);
+        discovery_exchange(group, loopback, sender);
+    }
+    for other in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 1, 2, 3)] {
+        assert_eq!(multicast_index(&discovery_socket(other)), 0);
+    }
+    drop(guard);
+    assert_eq!(multicast_index(&discovery_socket(DISCOVERY[0])), 0);
+    let guard = EgressGuard::claim(None, None, None).unwrap();
+    set_outbound_interface_index(Some(1));
+    drop(guard);
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    pin_outbound_udp_socket(&socket, DISCOVERY[1].into());
+    assert_eq!(multicast_index(&socket), 1);
+    set_outbound_interface_index(None);
 }
 
 #[test]
@@ -135,7 +197,14 @@ fn wintun_egress_and_restoration() {
     assert_eq!(dns.read().unwrap(), [resolver]);
     let mut receiver = tun.take_receiver().unwrap();
     let mut routes = WindowsRouteManager::for_adapter(&name, V4, id);
-    if let Some(route) = network.multicast {
+    // Exercise the real egress guard without replacing the runner's default routes.
+    routes
+        .enable_with_network(&[], &network, false, &[])
+        .unwrap();
+    let route = network
+        .multicast
+        .expect("fixture requires an IPv4 multicast route");
+    let owned_discovery = {
         let physical = read(route.interface, AF_INET).unwrap().unwrap();
         println!(
             "physical index={} metric={} Wintun index={}",
@@ -151,23 +220,38 @@ fn wintun_egress_and_restoration() {
             );
         }
         routes.preserve_discovery(id, Some(route)).unwrap();
-        println!(
-            "discovery metric={} owned routes={:?}",
-            read(id, AF_INET).unwrap().unwrap().Metric,
-            routes.added_routes.get_mut()
-        );
+        let owned = routes.added_routes.get_mut().clone();
+        println!("owned routes={owned:?}");
+        assert_eq!(snapshot(), [(1380, 0, Some(1)); 2]);
         assert_eq!(dns.read().unwrap(), [resolver]);
         for group in DISCOVERY {
-            assert!(
-                !native::multicast_uses_adapter(group, id).unwrap(),
-                "{group} selected Wintun with route interface {:?} and TUN index {}",
-                native::best_ipv4_interface(group).unwrap(),
-                native::index(id).unwrap()
+            let table = native::best_ipv4_interface(group).unwrap();
+            let default_tun = native::multicast_uses_adapter(group, id).unwrap();
+            if default_tun {
+                // Winsock may treat joined groups as local even with a physical /32.
+                assert_eq!(table, None, "{group} still routed through Wintun");
+                let host = Route {
+                    prefix: IpAddr::V4(group).into(),
+                    ..route
+                };
+                assert!(host.exists().unwrap(), "missing physical route for {group}");
+            } else {
+                discovery_exchange(
+                    group,
+                    route.interface,
+                    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap(),
+                );
+            }
+            let sender = discovery_socket(group);
+            let interface = multicast_index(&sender);
+            assert_eq!(interface, physical.InterfaceIndex);
+            discovery_exchange(group, route.interface, sender);
+            println!(
+                "discovery={group} multicast=received unicast=received default_tun={default_tun} route={table:?} interface={interface}"
             );
-            discovery_exchange(group, route.interface);
-            println!("discovery={group} multicast=received unicast=received");
         }
-    }
+        owned
+    };
     OwnedAddress::install(id, V6.into(), 126, &mut routes.ipv6_address).unwrap();
     routes.add_route("192.0.2.117", "255.255.255.255").unwrap();
     routes
@@ -221,6 +305,10 @@ fn wintun_egress_and_restoration() {
     run("restored");
     routes.disable_global_mode().unwrap();
     routes.disable_global_mode().unwrap();
+    for host in owned_discovery {
+        assert!(!host.exists().unwrap(), "leaked {host:?}");
+    }
+    assert_eq!(multicast_index(&discovery_socket(DISCOVERY[0])), 0);
     assert_eq!(snapshot(), [(1380, 0, Some(1)); 2]);
     assert_eq!(dns.read().unwrap(), [resolver]);
     // Successful re-creation proves the original entries were removed.

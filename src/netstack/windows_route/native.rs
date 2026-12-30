@@ -54,6 +54,10 @@ pub(super) fn multicast_uses_adapter(
         .connect((destination, 53317))
         .map_err(|error| error.to_string())?;
     let source = socket.local_addr().map_err(|error| error.to_string())?.ip();
+    source_on_adapter(source, interface)
+}
+
+pub(super) fn source_on_adapter(source: IpAddr, interface: u64) -> Result<bool, String> {
     let mut row = unicast(interface, source);
     match unsafe { ip::GetUnicastIpAddressEntry(&mut row) } {
         ERROR_SUCCESS => Ok(true),
@@ -140,15 +144,27 @@ impl Route {
             .map_err(|e| format!("Cannot install {self:?}: {e}"))
     }
 
-    pub fn remove(self) -> Result<(), String> {
+    fn lookup(self) -> Result<Option<ip::MIB_IPFORWARD_ROW2>, String> {
         let mut row = self.row()?;
         let result = unsafe { ip::GetIpForwardEntry2(&mut row) };
         if result == ERROR_NOT_FOUND {
-            return Ok(());
+            return Ok(None);
         }
         result
             .ok()
-            .map_err(|e| format!("Cannot inspect {self:?}: {e}"))?;
+            .map(|()| Some(row))
+            .map_err(|e| format!("Cannot inspect {self:?}: {e}"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn exists(self) -> Result<bool, String> {
+        Ok(self.lookup()?.is_some())
+    }
+
+    pub fn remove(self) -> Result<(), String> {
+        let Some(row) = self.lookup()? else {
+            return Ok(());
+        };
         if row.Metric != 1 || row.Protocol != MIB_IPPROTO_NETMGMT {
             tracing::warn!(?self, "Leaving externally modified Windows route intact");
             return Ok(());
