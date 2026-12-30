@@ -456,8 +456,7 @@ fn qx_legacy_name_requires_both_listener_and_https_binding_after_reload() {
     .unwrap();
     assert!(read_head(&mut clear).starts_with(b"HTTP/1.1 400"));
     drop(clear);
-    // Reload preserves installed bindings. Neither an unrelated list nor
-    // removing the list entirely may authorize the surviving binding.
+
     for scope in [", allowed-hosts: [other.test]", ""] {
         corduit::api::reload_config_from_yaml(profile(scope)).unwrap();
         assert!(bind("https", name).is_err());
@@ -822,8 +821,7 @@ http-response-jq ^http://127[.]0[.]0[.]1:{port}/new '.data = [{{item:1, nested:{
     assert!(bind("http", "127.0.0.1", 80).is_err());
     assert!(bind("ftp", "127.0.0.1", port).is_err());
     bind("http", "127.0.0.1", port).unwrap();
-    // Neither an unauthorized second host nor a bad replacement can change
-    // the live policy for the first host, even when the replacement compiles.
+
     let replacement = text
         .replace("revised", "wrong")
         .replace("blocked.test", &format!("blocked.test:{port}"));

@@ -27,7 +27,7 @@ fn tcp_round_trip(id: u64, upstream: &TcpListener, client: SocketAddr, target: S
             Some(1200),
         )
         .unwrap();
-        // SAFETY: The packet remains readable until submit returns.
+
         let result = unsafe { corduit_packet_flow_submit(id, packet.as_ptr(), packet.len()) };
         assert_eq!(result, 1);
     };
@@ -36,7 +36,7 @@ fn tcp_round_trip(id: u64, upstream: &TcpListener, client: SocketAddr, target: S
     let mut receive = || {
         loop {
             assert!(Instant::now() < deadline, "no reply from {target}");
-            // SAFETY: The full output buffer is exclusively borrowed for this call.
+
             let n = unsafe { corduit_packet_flow_read(id, buffer.as_mut_ptr(), buffer.len(), 250) };
             assert!(n >= 0);
             if n == 0 {
@@ -109,7 +109,6 @@ rules:
 "#
     );
     corduit_init();
-    // SAFETY: All borrowed buffers live through the calls and have the stated sizes.
     unsafe {
         assert_eq!(
             corduit_packet_flow_start_proxy(profile.as_ptr(), profile.len()),
@@ -161,7 +160,7 @@ rules:
             assert_eq!(reply[0] >> 4, packet[0] >> 4);
             assert!(reply[..n as usize].ends_with(&[192, 0, 2, 99]));
         }
-        // IPv4 needs the DNS observation above. IPv6 matches only the port rule.
+
         for (client, target) in [
             ("198.18.0.1:40123", "192.0.2.99:443"),
             ("[fd00::1]:40124", "[2001:db8:2::9]:4443"),
