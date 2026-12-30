@@ -398,20 +398,19 @@ impl<S: SyncStream> SyncStream for WebSocket<S> {
     }
 
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        if matches!(how, Shutdown::Write | Shutdown::Both)
+        // A relay can finish an upload before the first response byte. A
+        // WebSocket Close ends both directions, so it cannot signal a TCP FIN.
+        if how == Shutdown::Write {
+            return Ok(());
+        }
+        if how == Shutdown::Both
             && !self.close_sent.swap(true, Ordering::AcqRel)
             && let Ok(mut session) = self.session.lock()
         {
             let _ = session.close(1000, "");
             let _ = session.flush();
         }
-        if matches!(how, Shutdown::Read) {
-            return self.with_stream(|stream| shutdown_lenient(stream, Shutdown::Read));
-        }
-        if matches!(how, Shutdown::Both) {
-            return self.with_stream(|stream| shutdown_lenient(stream, Shutdown::Both));
-        }
-        Ok(())
+        self.with_stream(|stream| shutdown_lenient(stream, how))
     }
 
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
@@ -808,6 +807,34 @@ mod tests {
         );
         client.close().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn upload_eof_keeps_the_websocket_open_for_the_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        for stream in [&socket, &peer] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+        }
+        let mut client = WebSocket::session(socket, Role::Client, MAX_MESSAGE, &[]);
+        let mut server = WebSocket::accepted(peer, MAX_MESSAGE);
+        client.write_all(b"request").unwrap();
+        client.finish_write().unwrap();
+        assert_eq!(
+            server.read_message().unwrap(),
+            Message::Binary(b"request".to_vec())
+        );
+        assert!(!client.close_sent.load(Ordering::Acquire));
+        server.send_binary(b"response").unwrap();
+        assert_eq!(
+            client.read_message().unwrap(),
+            Message::Binary(b"response".to_vec())
+        );
+        client.shutdown(Shutdown::Both).unwrap();
+        assert_eq!(server.read_message().unwrap(), Message::Close);
     }
 
     #[test]
