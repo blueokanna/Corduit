@@ -302,6 +302,17 @@ cargo test --locked --workspace --all-features
 
 `python -B scripts/ci_local.py --list` lists the local CI checks. `python -B scripts/check_sing_box.py` verifies the pinned peer and runs the independent transport cases. [CI runner](../scripts/ci_local.py) · [sing-box runner](../scripts/check_sing_box.py)
 
+### crates.io release checks
+
+From a clean working tree, build the packaged source and then run Cargo's publish dry run.
+
+```sh
+cargo package --locked --jobs 1
+cargo publish --dry-run --locked --jobs 1
+```
+
+Windows CI also builds the packaged source with one Cargo job. This limits concurrent compiler memory use when Windows reports `os error 1455` or rustc fails to load `core` or `std` metadata. Associated type errors such as `E0223` can follow those failures. With cached dependencies, add `--offline` to `cargo package` to verify the archive while the crates.io index is unreachable.
+
 ### Coverage-guided fuzzing
 
 ```sh

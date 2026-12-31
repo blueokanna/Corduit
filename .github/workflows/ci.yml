@@ -77,6 +77,10 @@ jobs:
         id: native_all_features
         run: cargo test --locked --workspace --all-features
 
+      - name: Verify the crates.io package on Windows
+        if: runner.os == 'Windows'
+        run: cargo package --locked --jobs 1
+
       - name: Check the Windows engine for Wintun DLL imports and loader strings
         if: runner.os == 'Windows'
         shell: bash
