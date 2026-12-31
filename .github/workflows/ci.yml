@@ -600,18 +600,25 @@ jobs:
             tests/apple_app_scope.swift -o "$RUNNER_TEMP/app-scope"
           "$RUNNER_TEMP/app-scope"
 
-      - name: Type-check the macOS app host and both Network Extension providers
-        shell: bash
+      - name: Type-check the iOS Packet Tunnel Provider
         run: |
-          xcrun --sdk macosx swiftc -typecheck -swift-version 6 -target arm64-apple-macosx12.0 \
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos swiftc -typecheck -swift-version 6 -application-extension \
+            -sdk "$sdk" -target arm64-apple-ios15.0 \
+            -import-objc-header include/corduit_vpn.h platform/apple/*.swift
+
+      - name: Type-check the macOS Packet Tunnel and Transparent Proxy providers
+        run: |
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          xcrun --sdk macosx swiftc -typecheck -swift-version 6 -application-extension \
+            -sdk "$sdk" -target arm64-apple-macosx12.0 \
+            -import-objc-header include/corduit_vpn.h platform/apple/*.swift
+
+      - name: Type-check the macOS transparent proxy host
+        run: |
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          xcrun --sdk macosx swiftc -typecheck -swift-version 6 -sdk "$sdk" -target arm64-apple-macosx12.0 \
             platform/apple/host/TransparentManager.swift
-          for target in arm64-apple-ios15.0 arm64-apple-macosx12.0; do
-            sdk=iphoneos
-            if [[ "$target" == *macosx* ]]; then sdk=macosx; fi
-            xcrun --sdk "$sdk" swiftc -typecheck -swift-version 6 -application-extension \
-              -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target" \
-              -import-objc-header include/corduit_vpn.h platform/apple/*.swift
-          done
 
   harmonyos:
     name: HarmonyOS (aarch64-unknown-linux-ohos)

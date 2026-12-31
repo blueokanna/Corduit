@@ -17,9 +17,9 @@ use corduit::{
 use courierust::courierust_net::outbound;
 #[cfg(target_os = "linux")]
 use std::io::{Read, Write};
+use std::net::{IpAddr, UdpSocket};
 #[cfg(target_os = "linux")]
-use std::net::TcpStream;
-use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
