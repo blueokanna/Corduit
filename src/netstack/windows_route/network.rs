@@ -33,6 +33,7 @@ pub(crate) fn interface_index(name: &str) -> Result<u32, String> {
 struct Adapter {
     indices: [u32; 2],
     metrics: [u32; 2],
+    virtual_tunnel: bool,
     dns: Vec<SocketAddr>,
 }
 
@@ -243,6 +244,10 @@ fn adapters(tun: &str) -> Result<Vec<Adapter>, String> {
                 result.push(Adapter {
                     indices: [header.IfIndex, adapter.Ipv6IfIndex],
                     metrics: [adapter.Ipv4Metric, adapter.Ipv6Metric],
+                    virtual_tunnel: matches!(
+                        adapter.IfType,
+                        ip::IF_TYPE_PROP_VIRTUAL | ip::IF_TYPE_TUNNEL
+                    ),
                     dns,
                 });
             }
@@ -292,8 +297,9 @@ fn ipv4(addr: &SOCKADDR_INET) -> Option<Ipv4Addr> {
 }
 
 fn multicast_route(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Option<Route> {
-    // Retain the winner among the system's on-link multicast routes. An exact
-    // route from an older Corduit session can still be present in this snapshot.
+    // A second Wintun adapter often has a lower metric than Ethernet or Wi-Fi.
+    // Prefer a LAN interface for discovery, retaining virtual-only hosts as a
+    // fallback. Host routes are managed separately and are never candidates.
     let (_, row) = rows
         .iter()
         .filter_map(|row| {
@@ -307,10 +313,13 @@ fn multicast_route(adapters: &[Adapter], rows: &[ip::MIB_IPFORWARD_ROW2]) -> Opt
                 .iter()
                 .find(|a| a.indices[0] != 0 && a.indices[0] == row.InterfaceIndex)?;
             let dst = ipv4(&row.DestinationPrefix.Prefix)?;
-            Ipv4Net::new(dst, 4)
-                .ok()?
-                .contains(&MULTICAST)
-                .then_some((u64::from(row.Metric) + u64::from(adapter.metrics[0]), row))
+            Ipv4Net::new(dst, 4).ok()?.contains(&MULTICAST).then_some((
+                (
+                    adapter.virtual_tunnel,
+                    u64::from(row.Metric) + u64::from(adapter.metrics[0]),
+                ),
+                row,
+            ))
         })
         .min_by_key(|(cost, _)| *cost)?;
     Some(Route {
@@ -435,11 +444,13 @@ mod tests {
             Adapter {
                 indices: [7, 9],
                 metrics: [1, 30],
+                virtual_tunnel: false,
                 dns: vec![v4, v4],
             },
             Adapter {
                 indices: [8, 10],
                 metrics: [30, 1],
+                virtual_tunnel: false,
                 dns: vec![
                     v6,
                     "[fe80::1%9]:53".parse().unwrap(),
@@ -474,15 +485,17 @@ mod tests {
 
     #[test]
     fn localsend_follows_the_original_multicast_egress() {
-        let adapters = [
+        let mut adapters = [
             Adapter {
                 indices: [7, 0],
                 metrics: [30, 0],
+                virtual_tunnel: false,
                 dns: Vec::new(),
             },
             Adapter {
                 indices: [8, 0],
                 metrics: [10, 0],
+                virtual_tunnel: false,
                 dns: Vec::new(),
             },
         ];
@@ -513,6 +526,10 @@ mod tests {
                 via: Ipv4Addr::UNSPECIFIED.into(),
             })
         );
+        adapters[1].virtual_tunnel = true;
+        assert_eq!(multicast_route(&adapters, &rows).unwrap().interface, 7);
+        assert_eq!(multicast_route(&adapters, &rows[2..]).unwrap().interface, 8);
+        adapters[1].virtual_tunnel = false;
         rows[2].DestinationPrefix.PrefixLength = 32;
         assert_eq!(multicast_route(&adapters, &rows).unwrap().interface, 7);
     }

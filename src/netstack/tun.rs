@@ -25,38 +25,140 @@ const TUN_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const TUN_RX_QUEUE_CAPACITY: usize = 128;
 const TUN_RX_SLAB_BYTES: usize = 16 * 1024;
 
-/// Keep one FIFO and its existing memory limit. Only inspect the wire headers
-/// under pressure, when the last four slots are reserved for UDP/53. Never
-/// block a reader holding a driver packet, including during shutdown.
-#[cfg(any(windows, test, all(unix, not(target_env = "ohos"))))]
-fn reserve_ingress(
-    depth: &packet_queue::QueueDepth,
-    packet: &[u8],
-) -> std::result::Result<(), IngressDrop> {
-    const CAPACITY: u16 = TUN_RX_QUEUE_CAPACITY as u16;
-    if depth.reserve(CAPACITY - 4) {
-        return Ok(());
-    }
-    if !super::solidtcp::packet::parse_packet(packet).is_ok_and(|p| p.is_dns()) {
-        return Err(IngressDrop::Other);
-    }
-    depth
-        .reserve(CAPACITY)
-        .then_some(())
-        .ok_or(IngressDrop::Dns)
+#[cfg(any(windows, unix, test))]
+const DNS_RESERVED_SLOTS: u16 = 4;
+
+#[cfg(any(windows, unix, test))]
+fn is_dns_packet(packet: &[u8]) -> bool {
+    super::solidtcp::packet::parse_packet(packet).is_ok_and(|p| p.is_dns())
 }
 
-#[cfg(any(windows, test, all(unix, not(target_env = "ohos"))))]
+#[cfg(any(windows, unix, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum IngressDrop {
     Dns,
     Other,
+    #[cfg(unix)]
+    Closed,
+}
+
+#[cfg(any(windows, unix, test))]
+#[derive(Default)]
+struct IngressBudget {
+    depth: packet_queue::QueueDepth,
+    bytes: packet_queue::ByteBudget,
+}
+
+#[cfg(any(windows, unix, test))]
+impl IngressBudget {
+    /// Admit before copying. Parse DNS only when either resource is scarce.
+    fn reserve(&self, packet: &[u8]) -> std::result::Result<(), IngressDrop> {
+        const LIMIT: usize = packet_queue::MAX_QUEUED_BYTES;
+        const RESERVED: usize = DNS_RESERVED_SLOTS as usize * packet_queue::MAX_PACKET_BYTES;
+        const SLOTS: u16 = TUN_RX_QUEUE_CAPACITY as u16;
+        let length = packet.len();
+        if self.claim(length, LIMIT - RESERVED, SLOTS - DNS_RESERVED_SLOTS) {
+            return Ok(());
+        }
+        if !is_dns_packet(packet) {
+            return Err(IngressDrop::Other);
+        }
+        self.claim(length, LIMIT, SLOTS)
+            .then_some(())
+            .ok_or(IngressDrop::Dns)
+    }
+
+    fn claim(&self, length: usize, limit: usize, slots: u16) -> bool {
+        if !self.bytes.reserve(length, limit) {
+            return false;
+        }
+        if self.depth.reserve(slots) {
+            return true;
+        }
+        self.bytes.release(length);
+        false
+    }
+
+    fn release(&self, length: usize) {
+        self.bytes.release(length);
+        self.depth.release();
+    }
+}
+
+#[cfg(any(unix, test))]
+struct HostIngress<T> {
+    budget: Arc<IngressBudget>,
+    length: fn(&T) -> usize,
+    running: Arc<AtomicBool>,
+    shutdown: Option<CancellationToken>,
+}
+
+#[cfg(any(unix, test))]
+impl HostIngress<BytesMut> {
+    fn new(budget: &Arc<IngressBudget>, device: &TunDevice) -> Self {
+        Self {
+            budget: Arc::clone(budget),
+            length: BytesMut::len,
+            running: Arc::clone(&device.running),
+            shutdown: device.shutdown.clone(),
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+impl<T> Drop for HostIngress<T> {
+    fn drop(&mut self) {
+        // A saturated queue can reject all packets before try_send observes
+        // disconnection. Signal only this generation, including on idle links.
+        self.running.store(false, Ordering::Release);
+        if let Some(stop) = &self.shutdown {
+            stop.cancel();
+        }
+    }
 }
 
 #[derive(Default)]
 struct PacketSlab(BytesMut);
 
 impl PacketSlab {
+    /// The host supplies the exact record length. Initialize each byte once,
+    /// and keep jumbo records from pinning a slab shared with small packets.
+    #[cfg(any(windows, test, target_os = "ios", target_os = "macos"))]
+    fn copy_packet(&mut self, packet: &[u8]) -> BytesMut {
+        if packet.len() > TUN_RX_SLAB_BYTES / 2 {
+            return BytesMut::from(packet);
+        }
+        self.0.clear();
+        if !self.0.try_reclaim(packet.len()) {
+            self.0 = BytesMut::with_capacity(TUN_RX_SLAB_BYTES);
+        }
+        self.0.extend_from_slice(packet);
+        self.take(packet.len())
+    }
+
+    #[cfg(any(windows, test, target_os = "ios", target_os = "macos"))]
+    fn forward_copy(
+        &mut self,
+        sender: &mpsc::SyncSender<BytesMut>,
+        budget: &IngressBudget,
+        packet: &[u8],
+    ) -> std::result::Result<bool, ()> {
+        if budget.reserve(packet).is_err() {
+            return Ok(false);
+        }
+        match sender.try_send(self.copy_packet(packet)) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                budget.release(packet.len());
+                match error {
+                    mpsc::TrySendError::Full(_) => Ok(false),
+                    mpsc::TrySendError::Disconnected(_) => Err(()),
+                }
+            }
+        }
+    }
+
+    #[cfg(any(not(windows), test))]
     fn buffer(&mut self, required: usize) -> &mut [u8] {
         if self.0.len() < required {
             let size = required.max(TUN_RX_SLAB_BYTES);
@@ -74,19 +176,55 @@ impl PacketSlab {
         self.0.split_to(length)
     }
 
+    #[cfg(any(unix, test))]
     fn try_send(
         &mut self,
         sender: &mpsc::SyncSender<BytesMut>,
         len: usize,
     ) -> std::result::Result<bool, ()> {
-        match sender.try_send(self.take(len)) {
+        // A maximum-size fallback read may contain a very short IP packet.
+        // Reuse the large scratch buffer instead of pinning it in the FIFO.
+        let keep_buffer = self.0.capacity() > TUN_RX_SLAB_BYTES && len <= TUN_RX_SLAB_BYTES / 2;
+        let packet = if keep_buffer {
+            BytesMut::from(&self.0[..len])
+        } else {
+            self.take(len)
+        };
+        match sender.try_send(packet) {
             Ok(()) => Ok(true),
             Err(mpsc::TrySendError::Full(mut packet)) => {
-                packet.unsplit(std::mem::take(&mut self.0));
-                self.0 = packet;
+                if !keep_buffer {
+                    packet.unsplit(std::mem::take(&mut self.0));
+                    self.0 = packet;
+                }
                 Ok(false)
             }
             Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn forward_read(
+        &mut self,
+        sender: &mpsc::SyncSender<BytesMut>,
+        len: usize,
+        budget: &IngressBudget,
+    ) -> std::result::Result<(), IngressDrop> {
+        budget.reserve(&self.0[..len])?;
+        match self.try_send(sender, len) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                budget.release(len);
+                Err(if is_dns_packet(&self.0[..len]) {
+                    IngressDrop::Dns
+                } else {
+                    IngressDrop::Other
+                })
+            }
+            Err(()) => {
+                budget.release(len);
+                Err(IngressDrop::Closed)
+            }
         }
     }
 }
@@ -121,46 +259,37 @@ impl PacketSlab {
 /// ```
 pub struct SendReceiver<T> {
     inner: mpsc::Receiver<T>,
-    #[cfg(all(unix, not(target_env = "ohos")))]
-    ingress: Option<Arc<packet_queue::QueueDepth>>,
+    #[cfg(any(unix, test))]
+    host_ingress: Option<HostIngress<T>>,
     #[cfg(windows)]
-    stats: Option<Arc<wintun_io::IoStats>>,
+    ingress: Option<wintun_io::Ingress<T>>,
 }
 
 unsafe impl<T: Send> Sync for SendReceiver<T> {}
-
-#[cfg(windows)]
-impl<T> Drop for SendReceiver<T> {
-    fn drop(&mut self) {
-        if let Some(stats) = &self.stats {
-            stats.ingress_closed.store(true, Ordering::Release);
-        }
-    }
-}
 
 impl<T> SendReceiver<T> {
     fn new(rx: mpsc::Receiver<T>) -> Self {
         Self {
             inner: rx,
-            #[cfg(all(unix, not(target_env = "ohos")))]
-            ingress: None,
             #[cfg(windows)]
-            stats: None,
+            ingress: None,
+            #[cfg(any(unix, test))]
+            host_ingress: None,
         }
     }
 
     fn received<E>(&self, value: std::result::Result<T, E>) -> std::result::Result<T, E> {
-        #[cfg(all(unix, not(target_env = "ohos")))]
-        if value.is_ok()
-            && let Some(depth) = &self.ingress
+        #[cfg(any(unix, test))]
+        if let Ok(packet) = &value
+            && let Some(host) = &self.host_ingress
         {
-            depth.release();
+            host.budget.release((host.length)(packet));
         }
         #[cfg(windows)]
-        if value.is_ok()
-            && let Some(stats) = &self.stats
+        if let Ok(packet) = &value
+            && let Some(ingress) = &self.ingress
         {
-            stats.ingress.release();
+            ingress.release(packet);
         }
         value
     }
@@ -324,17 +453,13 @@ fn utun_name(name: &str) -> Result<Option<&str>> {
 /// TUN device wrapper
 pub struct TunDevice {
     config: TunConfig,
-    #[cfg(all(unix, not(target_env = "ohos")))]
+    #[cfg(unix)]
     fastun_drops: Arc<[std::sync::atomic::AtomicU64; 2]>,
     tx: Option<PacketSender>,
     rx: Option<SendReceiver<BytesMut>>,
     running: Arc<AtomicBool>,
     shutdown: Option<CancellationToken>,
-    #[cfg(any(
-        target_os = "android",
-        target_os = "macos",
-        all(target_os = "linux", not(target_env = "ohos"))
-    ))]
+    #[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
     pub(crate) native: Option<fastun::Tun>,
     #[cfg(windows)]
     windows_session: Option<Arc<crate::wintun::Session>>,
@@ -381,7 +506,7 @@ impl TunDevice {
             ));
         }
         #[cfg(any(
-            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "linux",
             target_os = "android",
             target_os = "macos",
             target_os = "freebsd",
@@ -401,17 +526,13 @@ impl TunDevice {
         }
         Ok(Self {
             config,
-            #[cfg(all(unix, not(target_env = "ohos")))]
+            #[cfg(unix)]
             fastun_drops: Arc::default(),
             tx: None,
             rx: None,
             running: Arc::new(AtomicBool::new(false)),
             shutdown: None,
-            #[cfg(any(
-                target_os = "android",
-                target_os = "macos",
-                all(target_os = "linux", not(target_env = "ohos"))
-            ))]
+            #[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
             native: None,
             #[cfg(windows)]
             windows_session: None,
@@ -463,7 +584,7 @@ impl TunDevice {
         Self::prepare_open(false)
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub(crate) fn start_rooted(&mut self, ipv6: ipnet::Ipv6Net) -> Result<()> {
         self.release_workers();
         self.running = Arc::new(AtomicBool::new(true));
@@ -541,7 +662,7 @@ impl TunDevice {
 
     #[cfg(windows)]
     fn start_windows(&mut self) -> Result<()> {
-        const RING_CAPACITY: u32 = 4 * 1024 * 1024;
+        let ring_capacity = wintun_io::ring_capacity(self.config.mtu);
         let adapter =
             crate::wintun::Adapter::open_or_create(&self.config.name).map_err(|error| {
                 NetStackError::TunError(format!(
@@ -550,7 +671,7 @@ impl TunDevice {
                 ))
             })?;
         let id = adapter.luid();
-        let session = Arc::new(adapter.start_session(RING_CAPACITY).map_err(|error| {
+        let session = Arc::new(adapter.start_session(ring_capacity).map_err(|error| {
             NetStackError::TunError(format!("Cannot register Wintun rings: {error}"))
         })?);
         self.windows_session = Some(Arc::clone(&session));
@@ -563,7 +684,7 @@ impl TunDevice {
 
         info!(
             "Wintun session started with ring capacity: {} bytes",
-            RING_CAPACITY
+            ring_capacity
         );
 
         let (tx_to_tun, rx_from_stack) = packet_queue::channel(packet_queue::MAX_QUEUED_PACKETS);
@@ -573,7 +694,7 @@ impl TunDevice {
 
         self.tx = Some(tx_to_tun.clone());
         let mut receiver = SendReceiver::new(rx_from_tun);
-        receiver.stats = Some(Arc::clone(&stats));
+        receiver.ingress = Some(wintun_io::Ingress::new(Arc::clone(&stats), &session));
         self.rx = Some(receiver);
         self.shutdown = Some(shutdown.clone());
         let running = self.running.clone();
@@ -600,28 +721,9 @@ impl TunDevice {
 
                     match read_stats.receive(&session_read) {
                         Ok(packet) => {
-                            read_stats.driver_received.fetch_add(1, Ordering::Relaxed);
-                            let bytes = packet.bytes();
-                            if reserve_ingress(&read_stats.ingress, bytes).is_err() {
-                                read_stats
-                                    .ingress_queue_full
-                                    .fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            slab.buffer(bytes.len()).copy_from_slice(bytes);
-                            match slab.try_send(&tx_to_stack, bytes.len()) {
-                                Ok(true) => (),
-                                Ok(false) => {
-                                    read_stats.ingress.release();
-                                    read_stats
-                                        .ingress_queue_full
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(()) => {
-                                    read_stats.ingress.release();
-                                    debug!("Stack receiver dropped");
-                                    break;
-                                }
+                            if !read_stats.forward(&tx_to_stack, &mut slab, packet.bytes()) {
+                                debug!("Stack receiver dropped");
+                                break;
                             }
                         }
                         Err(error) if wintun_io::session_ended(&error) => break,
@@ -729,7 +831,7 @@ impl TunDevice {
     }
 
     #[cfg(any(
-        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "linux",
         target_os = "android",
         target_os = "macos",
         target_os = "freebsd",
@@ -797,11 +899,7 @@ impl TunDevice {
             .filter(|&mtu| mtu >= 576)
             .ok_or_else(|| NetStackError::InvalidConfig("Invalid TUN MTU".into()))?;
         let offload = device.offload();
-        #[cfg(any(
-            target_os = "android",
-            target_os = "macos",
-            all(target_os = "linux", not(target_env = "ohos"))
-        ))]
+        #[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
         {
             self.native = Some(device);
         }
@@ -811,7 +909,7 @@ impl TunDevice {
     }
 
     #[cfg(any(
-        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "linux",
         target_os = "macos",
         target_os = "ios",
         target_os = "android",
@@ -848,12 +946,12 @@ impl TunDevice {
         tun_reader.set_timeout(Some(read_timeout));
         tun_writer.set_timeout(Some(TUN_POLL_TIMEOUT));
 
-        let ingress = Arc::new(packet_queue::QueueDepth::default());
+        let ingress = Arc::new(IngressBudget::default());
         let mut receiver = SendReceiver::new(rx_from_tun);
-        receiver.ingress = Some(ingress.clone());
+        self.shutdown = Some(shutdown.clone());
+        receiver.host_ingress = Some(HostIngress::new(&ingress, self));
         self.tx = Some(tx_to_tun);
         self.rx = Some(receiver);
-        self.shutdown = Some(shutdown.clone());
 
         let read_size = usize::from(self.config.mtu).max(2048);
         let drops = self.fastun_drops.clone();
@@ -881,27 +979,13 @@ impl TunDevice {
                     match result {
                         Ok(0) => break,
                         Ok(n) => {
-                            if let Err(reason) = reserve_ingress(&ingress, &slab.0[..n]) {
+                            if let Err(reason) = slab.forward_read(&tx_to_stack, n, &ingress) {
+                                if reason == IngressDrop::Closed {
+                                    break;
+                                }
                                 drops[0].fetch_add(1, Ordering::Relaxed);
                                 if reason == IngressDrop::Dns {
                                     drops[1].fetch_add(1, Ordering::Relaxed);
-                                }
-                                continue;
-                            }
-                            match slab.try_send(&tx_to_stack, n) {
-                                Ok(true) => (),
-                                Ok(false) => {
-                                    ingress.release();
-                                    drops[0].fetch_add(1, Ordering::Relaxed);
-                                    if super::solidtcp::packet::parse_packet(&slab.0[..n])
-                                        .is_ok_and(|p| p.is_dns())
-                                    {
-                                        drops[1].fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                                Err(()) => {
-                                    ingress.release();
-                                    break;
                                 }
                             }
                         }
@@ -938,8 +1022,6 @@ impl TunDevice {
             .spawn(move || {
                 let mut batch = Vec::with_capacity(BATCH_SIZE);
                 while !shutdown.is_cancelled() {
-                    // A timed-out batch may already have written a prefix. Drain
-                    // its retained suffix before taking more packets from the queue.
                     let drain = if tun_writer.pending().writes == 0 {
                         Ok(())
                     } else {
@@ -1004,6 +1086,17 @@ impl TunDevice {
         Ok(())
     }
 
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    pub(crate) fn start_utun(&mut self, fd: std::os::fd::OwnedFd) -> Result<()> {
+        self.release_workers();
+        self.running = Arc::new(AtomicBool::new(true));
+        if let Err(error) = self.start_from_fd(fd) {
+            self.release_workers();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     fn start_from_fd(&mut self, fd: std::os::fd::OwnedFd) -> Result<()> {
         let host = VpnDescriptor::new(fd)?;
@@ -1032,7 +1125,6 @@ impl TunDevice {
         use std::os::fd::AsRawFd;
 
         let device = Arc::new(VpnDescriptor::new(fd)?);
-        // The host configures the MTU. An extra byte distinguishes oversized frames.
         let read_size = usize::from(self.config.mtu) + 1;
 
         let (tx_to_tun, rx_from_stack) = packet_queue::channel(packet_queue::MAX_QUEUED_PACKETS);
@@ -1040,8 +1132,11 @@ impl TunDevice {
         let shutdown = CancellationToken::new();
 
         self.tx = Some(tx_to_tun);
-        self.rx = Some(SendReceiver::new(rx_from_tun));
+        let ingress = Arc::new(IngressBudget::default());
+        let mut receiver = SendReceiver::new(rx_from_tun);
         self.shutdown = Some(shutdown.clone());
+        receiver.host_ingress = Some(HostIngress::new(&ingress, self));
+        self.rx = Some(receiver);
 
         let running = self.running.clone();
         let read_shutdown = shutdown.clone();
@@ -1103,7 +1198,9 @@ impl TunDevice {
                         if n as usize == read_size {
                             continue;
                         }
-                        if slab.try_send(&tx_to_stack, n as usize).is_err() {
+                        if slab.forward_read(&tx_to_stack, n as usize, &ingress)
+                            == Err(IngressDrop::Closed)
+                        {
                             debug!("Stack receiver dropped");
                             break;
                         }
@@ -1178,11 +1275,7 @@ impl TunDevice {
         }
         self.tx = None;
         self.rx = None;
-        #[cfg(any(
-            target_os = "android",
-            target_os = "macos",
-            all(target_os = "linux", not(target_env = "ohos"))
-        ))]
+        #[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
         {
             self.native = None;
         }
@@ -1213,8 +1306,6 @@ impl TunDevice {
                 match rx.recv_timeout(TUN_POLL_TIMEOUT) {
                     Ok(packet) => return Ok(packet),
                     Err(RecvTimeoutError::Timeout) => {
-                        // Disjoint field access: `self.rx` is mutably borrowed
-                        // above, but the running flag is a separate field.
                         if !self.running.load(Ordering::Relaxed) {
                             return Err(NetStackError::NotRunning);
                         }
@@ -1362,29 +1453,45 @@ mod tests {
     #[test]
     fn ingress_reserves_dns_capacity_only_under_pressure_and_stays_bounded() {
         use crate::netstack::solidtcp::packet::{build_ipv4_udp, build_ipv6_udp};
-        let depth = packet_queue::QueueDepth::default();
+        let budget = IngressBudget::default();
         let ordinary = build_ipv4_udp(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, 53, 3000, &[0; 12]);
         let dns4 = build_ipv4_udp(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, 3000, 53, &[0; 12]);
         let addr = std::net::Ipv6Addr::LOCALHOST;
         let dns6 = build_ipv6_udp(addr, addr, 3000, 53, &[0; 12]);
         for _ in 0..124 {
-            reserve_ingress(&depth, &ordinary).unwrap();
+            budget.reserve(&ordinary).unwrap();
         }
-        assert_eq!(reserve_ingress(&depth, &ordinary), Err(IngressDrop::Other));
-        assert_eq!(
-            reserve_ingress(&depth, &dns4[..28]),
-            Err(IngressDrop::Other)
-        );
+        assert_eq!(budget.reserve(&ordinary), Err(IngressDrop::Other));
+        assert_eq!(budget.reserve(&dns4[..28]), Err(IngressDrop::Other));
         for packet in [&dns4, &dns6, &dns4, &dns6] {
-            reserve_ingress(&depth, packet).unwrap();
+            budget.reserve(packet).unwrap();
         }
-        assert_eq!(reserve_ingress(&depth, &dns4), Err(IngressDrop::Dns));
-        assert_eq!(depth.sample(), (128, 128));
+        assert_eq!(budget.reserve(&dns4), Err(IngressDrop::Dns));
+        assert_eq!(budget.depth.sample(), (128, 128));
         for _ in 0..5 {
-            depth.release();
+            budget.release(ordinary.len());
         }
-        reserve_ingress(&depth, &ordinary).unwrap();
-        assert_eq!(depth.sample().0, 124);
+        budget.reserve(&ordinary).unwrap();
+        assert_eq!(budget.depth.sample().0, 124);
+    }
+
+    #[test]
+    fn small_packets_do_not_hold_a_large_device_read_buffer() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut slab = PacketSlab::default();
+        let scratch = slab.buffer(packet_queue::MAX_PACKET_BYTES);
+        let address = scratch.as_ptr();
+        scratch[..3].copy_from_slice(b"one");
+        assert_eq!(slab.try_send(&tx, 3), Ok(true));
+        slab.buffer(2048)[..3].copy_from_slice(b"two");
+        assert_eq!(slab.try_send(&tx, 3), Ok(false));
+        assert_eq!(
+            slab.buffer(packet_queue::MAX_PACKET_BYTES).as_ptr(),
+            address
+        );
+        let packet = rx.try_recv().unwrap();
+        assert_eq!(&packet[..], b"one");
+        assert_eq!(packet.capacity(), 3);
     }
 
     #[test]

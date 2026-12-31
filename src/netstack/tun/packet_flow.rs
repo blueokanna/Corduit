@@ -1,5 +1,7 @@
 //! Raw IP handoff for NEPacketTunnelFlow. The host owns the interface and routes.
-use super::{PacketSlab, SendReceiver, TUN_RX_QUEUE_CAPACITY, TunDevice};
+use super::{
+    HostIngress, IngressBudget, PacketSlab, SendReceiver, TUN_RX_QUEUE_CAPACITY, TunDevice,
+};
 use crate::netstack::packet_queue::{self, PacketReceiver, QueuedPacket};
 use bytes::BytesMut;
 use parking_lot::Mutex;
@@ -14,6 +16,7 @@ pub(crate) struct PacketFlow {
     pub(crate) id: u64,
     mtu: usize,
     running: Arc<AtomicBool>,
+    ingress: Arc<IngressBudget>,
     input: Mutex<Option<(mpsc::SyncSender<BytesMut>, PacketSlab)>>,
     output: Mutex<Option<PacketReceiver>>,
 }
@@ -25,12 +28,16 @@ impl TunDevice {
         let (tx, output) = packet_queue::channel(packet_queue::MAX_QUEUED_PACKETS);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.running = Arc::new(AtomicBool::new(true));
-        self.rx = Some(SendReceiver::new(rx));
+        let ingress = Arc::new(IngressBudget::default());
+        let mut receiver = SendReceiver::new(rx);
+        receiver.host_ingress = Some(HostIngress::new(&ingress, self));
+        self.rx = Some(receiver);
         self.tx = Some(tx);
         self.flow = Some(Arc::new(PacketFlow {
             id,
             mtu: usize::from(self.config.mtu),
             running: Arc::clone(&self.running),
+            ingress,
             input: Mutex::new(Some((input, PacketSlab::default()))),
             output: Mutex::new(Some(output)),
         }));
@@ -76,8 +83,7 @@ impl PacketFlow {
             return Err(());
         }
         let (sender, slab) = input.as_mut().ok_or(())?;
-        slab.buffer(len).copy_from_slice(packet);
-        slab.try_send(sender, len)
+        slab.forward_copy(sender, &self.ingress, packet)
     }
 
     pub(crate) fn receive(&self, timeout: Duration) -> Result<Option<QueuedPacket>, ()> {
@@ -212,11 +218,23 @@ mod tests {
         invalid[0] = 0x4f;
         assert!(flow.submit(&invalid).is_err());
         assert!(flow.submit(&[0x60; 40]).is_err());
-        for _ in 0..TUN_RX_QUEUE_CAPACITY {
+        let dns = build_ipv4_udp(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            10001,
+            53,
+            &[0; 12],
+        );
+        for _ in 0..TUN_RX_QUEUE_CAPACITY - usize::from(super::super::DNS_RESERVED_SLOTS) {
             assert_eq!(flow.submit(&packet), Ok(true));
         }
         assert_eq!(flow.submit(&packet), Ok(false));
+        for _ in 0..super::super::DNS_RESERVED_SLOTS {
+            assert_eq!(flow.submit(&dns), Ok(true));
+        }
+        assert_eq!(flow.submit(&dns), Ok(false));
         assert_eq!(&rx.try_recv().unwrap()[..], packet.as_slice());
+        assert_eq!(flow.submit(&dns), Ok(true));
         device
             .get_sender()
             .unwrap()
@@ -232,5 +250,55 @@ mod tests {
         let new_id = device.start_packet_flow();
         assert_ne!(id, new_id);
         assert!(device.packet_flow(id).is_none());
+    }
+
+    #[test]
+    fn dropping_a_saturated_reader_stops_only_its_own_flow() {
+        let mut device = TunDevice::with_config(TunConfig::default()).unwrap();
+        let id = device.start_packet_flow();
+        let flow = device.packet_flow(id).unwrap();
+        let packet = build_ipv4_udp(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, 5000, 53, &[0; 12]);
+        for _ in 0..TUN_RX_QUEUE_CAPACITY {
+            assert_eq!(flow.submit(&packet), Ok(true));
+        }
+        drop(device.take_receiver().unwrap());
+        assert_eq!(flow.submit(&packet), Err(()));
+        assert!(!device.is_running());
+        let next = device.start_packet_flow();
+        drop(flow);
+        assert!(device.is_running());
+        assert_eq!(device.packet_flow(next).unwrap().submit(&packet), Ok(true));
+    }
+
+    #[test]
+    fn jumbo_flow_releases_byte_credits_on_every_receive_and_failed_send() {
+        let mut device = TunDevice::with_config(TunConfig {
+            mtu: u16::MAX,
+            ..TunConfig::default()
+        })
+        .unwrap();
+        let id = device.start_packet_flow();
+        let flow = device.packet_flow(id).unwrap();
+        let mut rx = device.take_receiver().unwrap();
+        let mut packet = vec![0x45; packet_queue::MAX_PACKET_BYTES];
+        packet[2..4].copy_from_slice(&u16::MAX.to_be_bytes());
+        for _ in 0..12 {
+            assert_eq!(flow.submit(&packet), Ok(true));
+        }
+        assert_eq!(flow.submit(&packet), Ok(false));
+        assert_eq!(flow.ingress.bytes.used(), 12 * packet.len());
+        for _ in 0..4 {
+            assert_eq!(&rx.recv().unwrap()[..], packet.as_slice());
+            assert_eq!(
+                &rx.recv_timeout(Duration::ZERO).unwrap()[..],
+                packet.as_slice()
+            );
+            assert_eq!(&rx.try_recv().unwrap()[..], packet.as_slice());
+        }
+        assert_eq!(flow.ingress.bytes.used(), 0);
+        drop(rx);
+        assert_eq!(flow.submit(&packet), Err(()));
+        assert_eq!(flow.ingress.bytes.used(), 0);
+        assert_eq!(flow.ingress.depth.sample().0, 0);
     }
 }

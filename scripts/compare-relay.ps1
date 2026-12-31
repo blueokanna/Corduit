@@ -7,6 +7,7 @@ param(
     [ValidateSet('0.1.0+3', '0.1.1+3')][string]$ConcordVersion = '0.1.0+3',
     [switch]$ConcordOnly,
     [switch]$Socks5Udp,
+    [switch]$AllUdpPeers,
     [string]$UdpBaseline,
     [switch]$RouteRules,
     [switch]$TraceStages,
@@ -61,6 +62,9 @@ if (($RouteRules -or $Record) -and ($Socks5Udp -or $ConcordOnly)) {
 }
 if ($UdpBaseline -and (!$Socks5Udp -or $ConcordOnly)) {
     throw 'Use -UdpBaseline with -Socks5Udp to compare two Corduit builds and Concord.'
+}
+if ($AllUdpPeers -and (!$Socks5Udp -or $ConcordOnly -or $UdpBaseline -or $V2RayVersion)) {
+    throw 'Use -AllUdpPeers with -Socks5Udp for Corduit, Concord, mihomo and sing-box.'
 }
 if ($V2RayVersion -and ($UdpBaseline -or $ConcordOnly -or $Record)) {
     throw 'Use -V2RayVersion with the default TCP workload, -Socks5Udp, or -RouteRules.'
@@ -596,7 +600,7 @@ try {
         }
         return
     }
-    if ($ConcordOnly -or $Socks5Udp) {
+    if ($ConcordOnly -or ($Socks5Udp -and !$AllUdpPeers)) {
         if ($TraceStages) {
             "Corduit SHA-256: $((Get-FileHash -LiteralPath (Join-Path $root 'corduit.exe')).Hash)"
             "Concord v$ConcordVersion SHA-256: $concordDigest"
@@ -666,7 +670,7 @@ try {
         "mihomo v$MihomoVersion SHA-256: $($mihomo[1])"
         "sing-box v$SingBoxVersion SHA-256: $($singBox[1])"
         $engines += 'v2ray'
-    } elseif ($TcpBaseline -or $TcpRecovery -or $ProcessorMask -or $DriverProcessorMask) {
+    } elseif ($AllUdpPeers -or $TcpBaseline -or $TcpRecovery -or $ProcessorMask -or $DriverProcessorMask) {
         "Processor masks proxy=$ProcessorMask driver=$DriverProcessorMask"
         "Corduit driver SHA-256: $driverDigest"
         "Concord v$ConcordVersion SHA-256: $concordDigest"

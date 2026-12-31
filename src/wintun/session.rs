@@ -68,6 +68,17 @@ fn record_size(size: u32) -> u32 {
     (HEADER + size + ALIGNMENT - 1) & !(ALIGNMENT - 1)
 }
 
+/// Size a burst in ABI records, including the empty slot that distinguishes
+/// a full ring from an empty one. The driver requires a power of two.
+pub(crate) fn ring_capacity(mtu: u16, packets: u16) -> u32 {
+    let bytes = record_size(u32::from(mtu))
+        .saturating_mul(u32::from(packets))
+        .saturating_add(ALIGNMENT);
+    bytes
+        .clamp(WINTUN_MIN_RING_CAPACITY, WINTUN_MAX_RING_CAPACITY)
+        .next_power_of_two()
+}
+
 fn ring_size(capacity: u32) -> u32 {
     // A maximum-size record can begin at capacity - 4 and extend into slack.
     size_of::<TunRing>() as u32 + capacity + record_size(WINTUN_MAX_IP_PACKET_SIZE) - ALIGNMENT
@@ -86,38 +97,54 @@ impl Drop for Region {
     }
 }
 
-/// Each bit marks a payload handed to the caller and still outstanding. This
-/// costs one bit per aligned header position, with no allocation per packet.
+/// One outstanding record is implicit. For a small overlap, track only the
+/// offsets still owned by callers, even when the oldest reservation stalls.
+#[derive(Default)]
 struct Cursor {
     next: u32,
     published: u32,
+    offsets: [u32; 8],
+    count: usize,
     pending: Vec<u64>,
 }
 
 impl Cursor {
-    fn new(capacity: u32) -> Result<Self, u32> {
-        let words = (capacity / ALIGNMENT / 64) as usize;
-        let mut pending = Vec::new();
-        pending
-            .try_reserve_exact(words)
-            .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
-        pending.resize(words, 0);
-        Ok(Self {
-            next: 0,
-            published: 0,
-            pending,
-        })
-    }
-
     fn bit(offset: u32) -> (usize, u64) {
         let slot = offset / ALIGNMENT;
-        ((slot / 64) as usize, 1u64 << (slot % 64))
+        ((slot / u64::BITS) as usize, 1u64 << (slot % u64::BITS))
     }
 
-    fn reserve(&mut self, stride: u32, capacity: u32) {
-        let (word, bit) = Self::bit(self.next);
-        self.pending[word] |= bit;
-        self.next = (self.next + stride) & (capacity - 1);
+    fn reserve(&mut self, stride: u32, capacity: u32) -> Result<(), u32> {
+        let end = (self.next + stride) & (capacity - 1);
+        if self.next == self.published {
+            self.next = end;
+            return Ok(());
+        }
+        if self.count == self.offsets.len() {
+            let words = (capacity / ALIGNMENT / u64::BITS) as usize;
+            self.pending
+                .try_reserve_exact(words)
+                .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+            self.pending.resize(words, 0);
+            for &offset in &self.offsets {
+                let (word, bit) = Self::bit(offset);
+                self.pending[word] |= bit;
+            }
+            self.count = 0;
+        }
+        if self.pending.is_empty() {
+            if self.count == 0 {
+                self.offsets[0] = self.published;
+                self.count = 1;
+            }
+            self.offsets[self.count] = self.next;
+            self.count += 1;
+        } else {
+            let (word, bit) = Self::bit(self.next);
+            self.pending[word] |= bit;
+        }
+        self.next = end;
+        Ok(())
     }
 
     fn finish(&mut self, ring: &Ring, packet: *const u8) -> Result<bool, u32> {
@@ -127,32 +154,65 @@ impl Cursor {
         if offset >= ring.capacity as usize || offset % ALIGNMENT as usize != 0 {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let (packet_word, packet_bit) = Self::bit(offset as u32);
-        if self.pending[packet_word] & packet_bit == 0 {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-        self.pending[packet_word] &= !packet_bit;
-        if offset as u32 != self.published {
-            // Only completion of the record at the publication cursor can
-            // advance the driver-visible index.
-            return Ok(false);
-        }
-        let previous = self.published;
-        while self.published != self.next {
-            let (word, bit) = Self::bit(self.published);
-            if self.pending[word] & bit != 0 {
-                break;
+        if self.pending.is_empty() && self.count == 0 {
+            if self.published == self.next || offset as u32 != self.published {
+                return Err(ERROR_INVALID_PARAMETER);
             }
             let size = ring.header(self.published).load(Ordering::Relaxed);
-            let remaining = ring.distance(self.published, self.next);
-            if size > WINTUN_MAX_IP_PACKET_SIZE || record_size(size) > remaining {
-                self.published = previous;
-                self.pending[packet_word] |= packet_bit;
+            if size > WINTUN_MAX_IP_PACKET_SIZE
+                || record_size(size) != ring.distance(self.published, self.next)
+            {
                 return Err(ERROR_INVALID_DATA);
             }
-            self.published = (self.published + record_size(size)) & (ring.capacity - 1);
+            self.published = self.next;
+            return Ok(true);
         }
-        Ok(self.published != previous)
+        let offset = offset as u32;
+        let slot = self.locate(offset).ok_or(ERROR_INVALID_PARAMETER)?;
+        if offset != self.published {
+            // Only completion of the record at the publication cursor can
+            // advance the driver-visible index.
+            self.remove(slot);
+            return Ok(false);
+        }
+        // Validate the entire contiguous prefix before changing either the
+        // publication cursor or the completion state. A failed finish can retry.
+        let mut end = offset;
+        loop {
+            let size = ring.header(end).load(Ordering::Relaxed);
+            let remaining = ring.distance(end, self.next);
+            if size > WINTUN_MAX_IP_PACKET_SIZE || record_size(size) > remaining {
+                return Err(ERROR_INVALID_DATA);
+            }
+            end = (end + record_size(size)) & (ring.capacity - 1);
+            if end == self.next || self.locate(end).is_some() {
+                break;
+            }
+        }
+        self.remove(slot);
+        self.published = end;
+        if end == self.next && !self.pending.is_empty() {
+            self.pending = Vec::new();
+        }
+        Ok(true)
+    }
+
+    fn locate(&self, offset: u32) -> Option<usize> {
+        if self.pending.is_empty() {
+            return self.offsets[..self.count].iter().position(|&v| v == offset);
+        }
+        let (word, bit) = Self::bit(offset);
+        (self.pending[word] & bit != 0).then_some(offset as usize)
+    }
+
+    fn remove(&mut self, slot: usize) {
+        if self.pending.is_empty() {
+            self.count -= 1;
+            self.offsets[slot] = self.offsets[self.count];
+        } else {
+            let (word, bit) = Self::bit(slot as u32);
+            self.pending[word] &= !bit;
+        }
     }
 }
 
@@ -180,7 +240,7 @@ impl Ring {
             capacity,
             base,
             event: unsafe { OwnedHandle::from_raw_handle(event) },
-            cursor: Mutex::new(Cursor::new(capacity)?),
+            cursor: Mutex::new(Cursor::default()),
         })
     }
 
@@ -226,7 +286,7 @@ impl Ring {
 
     fn driver_index(&self, index: &AtomicU32) -> Result<u32, u32> {
         let value = index.load(Ordering::Acquire);
-        // The driver writes ULONG_MAX when unregistering. Check EOF before alignment.
+        // Unregistration writes ULONG_MAX. Check EOF before alignment.
         if value >= self.capacity {
             return Err(ERROR_HANDLE_EOF);
         }
@@ -251,7 +311,7 @@ impl Ring {
             return Err(ERROR_INVALID_DATA);
         }
         let packet = self.payload(cursor.next);
-        cursor.reserve(record_size(size), self.capacity);
+        cursor.reserve(record_size(size), self.capacity)?;
         Ok((packet, size))
     }
 
@@ -270,10 +330,10 @@ impl Ring {
         if stride > self.capacity - used - ALIGNMENT {
             return Err(ERROR_BUFFER_OVERFLOW);
         }
-        self.header(cursor.next).store(size, Ordering::Relaxed);
-        let packet = self.payload(cursor.next);
-        cursor.reserve(stride, self.capacity);
-        Ok(packet)
+        let offset = cursor.next;
+        cursor.reserve(stride, self.capacity)?;
+        self.header(offset).store(size, Ordering::Relaxed);
+        Ok(self.payload(offset))
     }
 
     fn finish(&self, packet: *const u8, sending: bool) -> Result<(), u32> {
@@ -393,6 +453,17 @@ impl WintunAdapter {
 }
 
 impl WintunSession {
+    #[cfg(test)]
+    pub(crate) fn unregistered() -> Self {
+        Self::new(WINTUN_MIN_RING_CAPACITY).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_signalled(&self) -> bool {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.stop.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+
     /// A receive reservation pins its ring storage until the packet is dropped.
     pub(crate) fn try_receive(&self) -> io::Result<Option<Packet<'_>>> {
         match self.incoming.receive() {
@@ -510,6 +581,143 @@ mod tests {
                 .windows(4)
                 .any(|v| v == TUN_IOCTL_REGISTER_RINGS.to_le_bytes())
         );
+    }
+
+    #[test]
+    fn default_burst_reduces_committed_ring_storage_by_six_mib() {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+
+        fn committed_bytes(capacity: u32) -> usize {
+            let session = WintunSession::new(capacity).unwrap();
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            let size = size_of::<MEMORY_BASIC_INFORMATION>();
+            let written =
+                unsafe { VirtualQuery(session._region.0.as_ptr().cast(), &mut info, size) };
+            assert_eq!(written, size);
+            assert_eq!(info.State, MEM_COMMIT);
+            assert!(info.RegionSize >= 2 * ring_size(capacity) as usize);
+            info.RegionSize
+        }
+
+        let baseline = committed_bytes(4 * 1024 * 1024);
+        let current = committed_bytes(ring_capacity(1400, 512));
+        println!("Wintun ring commit: {baseline} -> {current} bytes per session");
+        assert_eq!(baseline - current, 6 * 1024 * 1024);
+    }
+
+    #[test]
+    fn single_reservation_rejects_a_changed_header_without_losing_the_record() {
+        let session = WintunSession::new(CAP).unwrap();
+        let ring = &session.outgoing;
+        let packet = ring.allocate(16).unwrap();
+        ring.header(0).store(64, Ordering::Relaxed);
+        assert_eq!(ring.finish(packet, true), Err(ERROR_INVALID_DATA));
+        assert_eq!(ring.shared().tail.load(Ordering::Acquire), 0);
+        ring.header(0).store(16, Ordering::Relaxed);
+        ring.finish(packet, true).unwrap();
+        assert_eq!(ring.shared().tail.load(Ordering::Acquire), 20);
+    }
+
+    #[test]
+    fn single_reader_and_writer_wrap_without_allocating_completion_maps() {
+        let session = WintunSession::new(CAP).unwrap();
+        let payload = [0x45; 1400];
+        for _ in 0..512 {
+            push(&session.incoming, &payload);
+            let packet = session.try_receive().unwrap().unwrap();
+            assert_eq!(packet.bytes(), payload);
+            session.send_packet(packet.bytes()).unwrap();
+            drop(packet);
+            let tx = session.outgoing.shared();
+            tx.head
+                .store(tx.tail.load(Ordering::Acquire), Ordering::Release);
+        }
+        for ring in [&session.incoming, &session.outgoing] {
+            let cursor = ring.cursor.lock().unwrap();
+            assert_eq!(cursor.next, cursor.published);
+            assert_eq!(cursor.pending.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn overlapping_reservations_preserve_the_first_record_across_wrap() {
+        let session = WintunSession::new(CAP).unwrap();
+        let ring = &session.outgoing;
+        let start = CAP - ALIGNMENT;
+        {
+            let mut cursor = ring.cursor.lock().unwrap();
+            cursor.next = start;
+            cursor.published = start;
+        }
+        ring.shared().head.store(start, Ordering::Release);
+        ring.shared().tail.store(start, Ordering::Release);
+        let first = ring.allocate(7).unwrap();
+        assert_eq!(ring.cursor.lock().unwrap().pending.capacity(), 0);
+        let second = ring.allocate(8).unwrap();
+        let third = ring.allocate(9).unwrap();
+        ring.finish(second, true).unwrap();
+        assert_eq!(ring.finish(second, true), Err(ERROR_INVALID_PARAMETER));
+        assert_eq!(ring.shared().tail.load(Ordering::Acquire), start);
+        ring.finish(first, true).unwrap();
+        assert_eq!(ring.shared().tail.load(Ordering::Acquire), 20);
+        ring.finish(third, true).unwrap();
+        assert_eq!(ring.shared().tail.load(Ordering::Acquire), 36);
+        assert_eq!(ring.finish(first, true), Err(ERROR_INVALID_PARAMETER));
+        assert_eq!(ring.cursor.lock().unwrap().pending.capacity(), 0);
+    }
+
+    #[test]
+    fn completion_map_is_temporary_and_only_needed_above_eight_owners() {
+        let session = WintunSession::new(1024 * 1024).unwrap();
+        let ring = &session.outgoing;
+        let first = ring.allocate(12).unwrap();
+        // The first owner can hold back a long sequence of finished records.
+        for _ in 0..512 {
+            let packet = ring.allocate(1400).unwrap();
+            ring.finish(packet, true).unwrap();
+        }
+        let mut rest = Vec::new();
+        for _ in 0..7 {
+            rest.push(ring.allocate(12).unwrap());
+        }
+        assert_eq!(ring.cursor.lock().unwrap().pending.capacity(), 0);
+        let last = ring.allocate(12).unwrap();
+        assert_eq!(ring.cursor.lock().unwrap().pending.len() * 8, 32 * 1024);
+        ring.finish(last, true).unwrap();
+        assert_eq!(ring.finish(last, true), Err(ERROR_INVALID_PARAMETER));
+        for packet in rest.into_iter().rev() {
+            ring.finish(packet, true).unwrap();
+        }
+        assert_eq!(ring.shared().tail.load(Ordering::Acquire), 0);
+        ring.finish(first, true).unwrap();
+        assert_eq!(
+            ring.shared().tail.load(Ordering::Acquire),
+            9 * 16 + 512 * 1404
+        );
+        assert_eq!(ring.cursor.lock().unwrap().pending.capacity(), 0);
+    }
+
+    #[test]
+    fn malformed_completed_suffix_can_be_retried_without_losing_the_head() {
+        let session = WintunSession::new(CAP).unwrap();
+        let ring = &session.outgoing;
+        let head = ring.allocate(8).unwrap();
+        let tail = ring.allocate(8).unwrap();
+        ring.finish(tail, true).unwrap();
+        ring.header(12).store(16, Ordering::Relaxed);
+        assert_eq!(ring.finish(head, true), Err(ERROR_INVALID_DATA));
+        assert_eq!(ring.shared().tail.load(Ordering::Acquire), 0);
+        ring.header(12).store(8, Ordering::Relaxed);
+        ring.finish(head, true).unwrap();
+        assert_eq!(ring.shared().tail.load(Ordering::Acquire), 24);
+    }
+
+    #[test]
+    fn capacity_includes_alignment_header_and_guard_space() {
+        assert_eq!(ring_capacity(0, 0), WINTUN_MIN_RING_CAPACITY);
+        assert_eq!(ring_capacity(2040, 512), 1024 * 1024);
+        assert_eq!(ring_capacity(2041, 512), 2 * 1024 * 1024);
+        assert_eq!(ring_capacity(u16::MAX, u16::MAX), WINTUN_MAX_RING_CAPACITY);
     }
 
     #[test]

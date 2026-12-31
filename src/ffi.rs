@@ -15,6 +15,8 @@
 //! engine synchronously on the calling thread, and no panic ever unwinds
 //! across the `extern "C"` boundary.
 
+#[cfg(target_os = "android")]
+mod android;
 #[cfg(any(target_os = "ios", target_os = "macos", target_env = "ohos"))]
 pub mod vpn;
 

@@ -1,0 +1,13 @@
+{
+  "extensionAbilities": [
+    {
+      "name": "CorduitVpnExtension",
+      "srcEntry": "./ets/vpn/CorduitVpnExtension.ets",
+      "type": "vpn",
+      "exported": false
+    }
+  ],
+  "requestPermissions": [
+    { "name": "ohos.permission.INTERNET" }
+  ]
+}

@@ -180,6 +180,8 @@ impl Tunnel {
     fn advance(&mut self, ready: [Events; 2], pump: &mut Pump) -> io::Result<bool> {
         match &mut self.io {
             TunnelIo::Plain(sockets) => {
+                #[cfg(windows)]
+                let before = self.duplex.directions.each_ref().map(|dir| dir.transferred);
                 let running = self.duplex.advance(
                     &mut sockets.each_ref(),
                     ready,
@@ -188,7 +190,7 @@ impl Tunnel {
                     pump,
                 )?;
                 #[cfg(windows)]
-                self.windows.update(sockets, &mut self.duplex);
+                self.windows.update(sockets, &mut self.duplex, before);
                 Ok(running)
             }
             TunnelIo::Framed(framed) => self.duplex.advance(
@@ -398,7 +400,6 @@ fn handoff(mut tunnel: Tunnel) -> io::Result<()> {
     };
     let slots = tunnel.slots();
     let mut workers = WORKERS.lock();
-    // Spread adjacent dials across cores before filling the bounded groups.
     let least = workers
         .iter()
         .enumerate()
@@ -445,7 +446,6 @@ fn watch_active(
     #[cfg(windows)]
     let now = Instant::now();
     active.retain_mut(|tunnel| {
-        // A cancellation wake may have been drained while this tunnel was still queued.
         if tunnel.token.is_cancelled() {
             return false;
         }
@@ -496,7 +496,6 @@ impl Worker {
         let mut collect = true;
         let mut backoff = PollBackoff::new();
         loop {
-            // A lost notification cannot strand a queued tunnel indefinitely.
             if collect || Instant::now() >= next_check {
                 let retire_idle =
                     active.is_empty() && (!collect || backoff.waiting_for_resources());
@@ -741,9 +740,10 @@ mod tests {
         let (mut cancelled, _cancelled_client, _cancelled_server) = connection(Fault::Missing, 1);
         let (live, _live_client, _live_server) = connection(Fault::Missing, 1);
         let (permit, released) = std::sync::mpsc::channel::<()>();
+
         cancelled._lifetime = Box::new(permit);
-        // Model a cancellation whose wake was already drained before collection.
         cancelled.token.cancel();
+
         let mut active = vec![cancelled, live];
         let mut poll = PollSet::default();
         watch_active(&mut active, &mut poll, Instant::now() + TIMEOUT);
@@ -760,8 +760,6 @@ mod tests {
     #[test]
     fn failing_rearm_drops_only_the_faulty_codec() {
         for fault in [Fault::Buffered, Fault::Socket, Fault::Missing] {
-            // A live socket stays associated with its original notification
-            // port. Give each independent worker its own wake socket as well.
             let wake = open_wake_socket().unwrap();
             let mut readers = notifications::Readers::new();
             let (bad, mut sender, mut receiver) = connection(fault, 1);
@@ -781,7 +779,7 @@ mod tests {
             sender.write_all(b"x").unwrap();
             let mut pump = Pump::default();
             if !readers.service(&mut poll, &mut active, Instant::now() + TIMEOUT, &mut pump) {
-                return; // Windows without ProcessSocketNotifications.
+                return;
             }
             assert_eq!(active.len(), 1, "fault {fault:?}");
             let mut data = [0];

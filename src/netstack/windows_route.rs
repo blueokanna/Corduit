@@ -39,6 +39,7 @@ pub struct WindowsRouteManager {
     physical: Option<(u64, Ipv4Addr)>,
     tun: Option<u64>,
     egress: Option<crate::common::socket::EgressGuard>,
+    process_guard: Option<super::wfp::AppRouteGuard>,
     added_routes: Mutex<Vec<Route>>,
     ipv6_address: Option<OwnedAddress>,
 }
@@ -112,6 +113,7 @@ impl WindowsRouteManager {
             physical: None,
             tun: None,
             egress: None,
+            process_guard: None,
             added_routes: Mutex::default(),
             ipv6_address: None,
         }
@@ -145,6 +147,27 @@ impl WindowsRouteManager {
         }
         super::wfp::AppRouteGuard::attach(self.current_luid()?, executables)
             .map_err(|error| format!("Cannot install WFP application filters: {error}"))
+    }
+
+    /// Require the active Wintun next hop for new non-loopback connections
+    /// from these processes. The signed Corduit ALE driver must be loaded.
+    /// An empty slice releases the session. Protection follows the route journal
+    /// through rollback and ends after successful teardown.
+    pub fn set_process_guard(&mut self, pids: &[u32]) -> Result<(), String> {
+        if pids.is_empty() {
+            self.process_guard = None;
+            return Ok(());
+        }
+        if !self.is_active() {
+            return Err("Enable TUN routing before protecting processes".into());
+        }
+        if self.process_guard.is_some() {
+            return Err("Process filters already installed on this adapter".into());
+        }
+        let guard = super::wfp::AppRouteGuard::attach_processes(self.current_luid()?, pids)
+            .map_err(|error| format!("Cannot install WFP process filters: {error}"))?;
+        self.process_guard = Some(guard);
+        Ok(())
     }
 
     /// Enable the available address families with IPv4 host exclusions.
@@ -327,6 +350,7 @@ impl WindowsRouteManager {
             address.remove()?;
             self.ipv6_address = None;
         }
+        self.process_guard = None;
         self.egress = None;
         self.tun = None;
         self.physical = None;

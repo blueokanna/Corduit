@@ -11,15 +11,12 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PWSTR;
 
-fn image(pid: u32) -> Option<String> {
+pub(crate) fn image(pid: u32) -> Option<String> {
     let mut path = vec![0u16; 512];
-    // SAFETY: OpenProcess returns a handle that the caller must close.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let process = unsafe { OwnedHandle::from_raw_handle(handle.0) };
     loop {
         let mut len = path.len() as u32;
-        // SAFETY: The live handle and buffer are borrowed for the call. The
-        // capacity is in wide characters and includes room for the terminator.
         let status = unsafe {
             QueryFullProcessImageNameW(
                 HANDLE(process.as_raw_handle()),
@@ -45,13 +42,9 @@ fn image(pid: u32) -> Option<String> {
 fn table(udp: bool, ipv6: bool) -> Option<Vec<u32>> {
     let family = if ipv6 { AF_INET6 } else { AF_INET };
     let mut words = Vec::<u32>::new();
-    // Retries cover socket churn between size and data calls. Keep the
-    // allocation bounded independently of the system-wide connection count.
     for _ in 0..4 {
         let mut size = (words.len() * 4) as u32;
         let buffer = (!words.is_empty()).then_some(words.as_mut_ptr().cast());
-        // SAFETY: The DWORD-aligned buffer is initialized, size is its byte
-        // length, and IP Helper only writes through it during this call.
         let status = unsafe {
             if udp {
                 GetExtendedUdpTable(
@@ -100,14 +93,20 @@ fn v6(addr: [u8; 16], port: u32, scope: u32) -> SocketAddr {
     SocketAddrV6::new(Ipv6Addr::from(addr), u16::from_be(port as u16), 0, scope).into()
 }
 
-fn pid(source: SocketAddr, peer: Option<SocketAddr>, udp: bool) -> Option<u32> {
+fn matches_source(candidate: SocketAddr, source: SocketAddr, udp: bool) -> bool {
+    candidate == source
+        || (udp
+            && candidate.ip().is_unspecified()
+            && candidate.port() == source.port()
+            && candidate.is_ipv4() == source.is_ipv4())
+}
+
+pub(crate) fn pid(source: SocketAddr, peer: Option<SocketAddr>, udp: bool) -> Option<u32> {
     let words = table(udp, source.is_ipv6())?;
     let (&count, data) = words.split_first()?;
     let mut owner = None;
     let mut consider = |local, remote, pid| {
-        // The UDP table contains no destination. Require the exact local
-        // binding and a single owner across all matching rows instead.
-        if local == source
+        if matches_source(local, source, udp)
             && (udp || peer.is_none_or(|addr| remote == Some(addr)))
             && (pid == 0 || owner.replace(pid).is_some_and(|previous| previous != pid))
         {
@@ -115,8 +114,7 @@ fn pid(source: SocketAddr, peer: Option<SocketAddr>, udp: bool) -> Option<u32> {
         }
         Some(())
     };
-    // All four SDK row types are repr(C) and consist exclusively of DWORDs
-    // and address bytes. Skip the DWORD count and check the array size first.
+
     macro_rules! rows {
         ($row:ty) => {{
             const {
@@ -126,7 +124,6 @@ fn pid(source: SocketAddr, peer: Option<SocketAddr>, udp: bool) -> Option<u32> {
             if len > std::mem::size_of_val(data) / size_of::<$row>() {
                 return None;
             }
-            // SAFETY: Layout, alignment, initialization and count checked above.
             unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<$row>(), len) }
         }};
     }
@@ -173,16 +170,15 @@ pub(in crate::engine) fn lookup(
     udp: bool,
     process: bool,
 ) -> Identity {
-    if !process {
-        return Identity::default();
-    }
-    let path = pid(source, peer, udp).and_then(image);
+    let owner = pid(source, peer, udp);
+    let path = owner.filter(|_| process).and_then(image);
     let name = path
         .as_deref()
         .and_then(|p| p.rsplit('\\').next())
         .map(Into::into);
     Identity {
         uid: None,
+        pid: owner,
         path,
         name,
     }
@@ -196,6 +192,30 @@ pub fn get_process_name_by_pid(pid: u32) -> Option<String> {
 mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream, UdpSocket};
+
+    #[test]
+    fn wildcard_owner_candidates_are_scoped_to_the_udp_port_and_family() {
+        for (local, source) in [
+            ("0.0.0.0:4123", "127.0.0.1:4123"),
+            ("[::]:4123", "[::1]:4123"),
+        ] {
+            let local = local.parse().unwrap();
+            let source = source.parse().unwrap();
+            assert!(matches_source(local, source, true));
+            assert!(!matches_source(local, source, false));
+            assert!(!matches_source(
+                local,
+                SocketAddr::new(source.ip(), 4124),
+                true
+            ));
+            let other_family = if source.is_ipv4() {
+                "[::1]:4123"
+            } else {
+                "127.0.0.1:4123"
+            };
+            assert!(!matches_source(local, other_family.parse().unwrap(), true));
+        }
+    }
 
     #[test]
     fn local_tcp_and_udp_owners_use_network_byte_order() {
@@ -213,6 +233,17 @@ mod tests {
             assert_eq!(owner.name.as_deref(), exe.file_name().unwrap().to_str());
             assert_eq!(owner.path.as_deref(), exe.to_str());
             assert_eq!(owner.uid, None);
+            assert_eq!(owner.pid, Some(std::process::id()));
+            let any = if peer.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            let sender = UdpSocket::bind(any).unwrap();
+            sender.send_to(b"pid", udp.local_addr().unwrap()).unwrap();
+            let mut data = [0; 3];
+            let (_, from) = udp.recv_from(&mut data).unwrap();
+            assert_eq!(pid(from, None, true), Some(std::process::id()));
         }
     }
 }

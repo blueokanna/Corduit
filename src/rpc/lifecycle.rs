@@ -1,7 +1,12 @@
 //! Coordinate the process engine, TUN capture and its optional control servers.
 use crate::engine::{Config, Corduit, proxy::ProxyManager};
 use crate::error::{CorduitError, Result};
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_env = "ohos"
+))]
 use crate::runtime::tun_proxy_addr;
 use crate::runtime::{
     self, CORDUIT_INSTANCE, ProfileProviders, enable_tun_mode_locked, with_instance,
@@ -91,10 +96,18 @@ pub fn reload_corduit(config_json: String) -> Result<()> {
     reload_profile(config, providers)
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_env = "ohos"
+))]
 pub(crate) fn start_packet_flow_proxy(text: &str) -> Result<()> {
     let mut profile = Config::import_text(text)?;
     profile.config.general.tun.enable = false;
+
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    profile.config.general.tun.validate_host(1400)?;
     tun_proxy_addr(&profile.config)?;
     let _lifecycle = crate::runtime::TUN_LIFECYCLE_LOCK.lock();
     if CORDUIT_INSTANCE.read().is_some() {
@@ -107,7 +120,13 @@ pub(crate) fn start_packet_flow_proxy(text: &str) -> Result<()> {
             proxy_providers: profile.proxy_providers,
         },
     )?;
-    start_corduit_locked()
+    if let Err(error) = start_corduit_locked() {
+        if CORDUIT_INSTANCE.read().is_some() {
+            stop_corduit_locked()?;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Validate a native or Clash-shaped JSON or YAML profile before startup.
@@ -184,7 +203,7 @@ fn start_corduit_locked() -> Result<()> {
             ExternalControllerConfig::from_general(general).map_err(CorduitError::Config)?,
         ))
     })?;
-    // Release the instance guard before TUN and the controller read the profile again.
+
     let startup = || -> Result<()> {
         let controller = PreparedController::new(EXTERNAL_CONTROLLER.lock(), controller)?;
         with_instance(|corduit| corduit.start().map_err(CorduitError::from))?;

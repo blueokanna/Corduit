@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 fn endpoint(field: &str) -> Option<SocketAddr> {
     let (host, port) = field.split_once(':')?;
     let port = u16::from_str_radix(port, 16).ok()?;
-    // /proc/net prints each 32-bit address word in native order.
+
     let mut bytes = [0u8; 16];
     if !matches!(host.len(), 8 | 32) || !host.is_ascii() {
         return None;
@@ -180,6 +180,7 @@ pub(in crate::engine) fn lookup(
         ..Default::default()
     };
     if process && let Some(pid) = owner.inode.and_then(process_for_inode) {
+        result.pid = Some(pid);
         result.path = path(pid);
         result.name = name(pid, result.path.as_deref());
     }

@@ -119,6 +119,7 @@ fn ipv4_ipv6_and_absent_metadata_have_distinct_inputs() {
         dst_ip: Some("2001:db8::1".parse().unwrap()),
         resolved: None,
         uid: None,
+        pid: None,
         dscp: None,
         rematch_name: None,
         dst_port: Some(53),

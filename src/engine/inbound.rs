@@ -13,6 +13,8 @@ mod auth;
 mod datagrams;
 mod forward;
 mod http;
+#[cfg(any(windows, target_os = "android", target_os = "linux"))]
+pub(crate) mod intercept;
 #[cfg(feature = "tls-mitm")]
 mod mitm;
 #[cfg(feature = "tls-mitm")]
@@ -85,8 +87,7 @@ pub(crate) fn bind_tcp_listener_with_transparent(
         Some(socket2::Protocol::TCP),
     )
     .map_err(|error| Error::network_io(format_args!("Failed to create {name} socket"), error))?;
-    // Winsock permits two live listeners with SO_REUSEADDR to claim the
-    // same endpoint. Keep its default binding rules across engine instances.
+
     #[cfg(not(windows))]
     socket
         .set_reuse_address(true)
@@ -457,7 +458,6 @@ impl InboundManager {
         let mut current = self.listeners.lock();
         let running = *current.ready.read();
         if running {
-            // The two profiles can share a port. Keep the old instances for rollback.
             current.stop()?;
             if let Err(error) = next.start(publish) {
                 current.start(|| Ok(())).map_err(|restore| Error::network(format!(

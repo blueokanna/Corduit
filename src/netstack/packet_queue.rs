@@ -62,8 +62,37 @@ impl QueueDepth {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ByteBudget(AtomicUsize);
+
+impl ByteBudget {
+    pub(super) fn reserve(&self, length: usize, limit: usize) -> bool {
+        let mut used = self.used();
+        loop {
+            let Some(total) = used.checked_add(length).filter(|&total| total <= limit) else {
+                return false;
+            };
+            match self
+                .0
+                .compare_exchange_weak(used, total, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(current) => used = current,
+            }
+        }
+    }
+
+    pub(super) fn release(&self, length: usize) {
+        self.0.fetch_sub(length, Ordering::AcqRel);
+    }
+
+    pub(super) fn used(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 struct Budget {
-    bytes: AtomicUsize,
+    bytes: ByteBudget,
     full: AtomicU64,
     oversized: AtomicU64,
     closed: AtomicBool,
@@ -74,7 +103,7 @@ struct Budget {
 impl Budget {
     fn new(capacity: u16) -> Self {
         Self {
-            bytes: 0.into(),
+            bytes: ByteBudget::default(),
             full: 0.into(),
             oversized: 0.into(),
             closed: false.into(),
@@ -88,34 +117,14 @@ impl Budget {
             self.oversized.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if self.try_reserve(length) {
+        if self.bytes.reserve(length, MAX_QUEUED_BYTES) {
             if self.waiting.reserve(self.capacity) {
                 return true;
             }
-            self.bytes.fetch_sub(length, Ordering::AcqRel);
+            self.bytes.release(length);
         }
         self.full.fetch_add(1, Ordering::Relaxed);
         false
-    }
-
-    fn try_reserve(&self, length: usize) -> bool {
-        // Use CAS to support the MSRV without the deprecated fetch_update API.
-        let mut used = self.bytes.load(Ordering::Acquire);
-        loop {
-            let Some(total) = used
-                .checked_add(length)
-                .filter(|&total| total <= MAX_QUEUED_BYTES)
-            else {
-                return false;
-            };
-            match self
-                .bytes
-                .compare_exchange_weak(used, total, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return true,
-                Err(current) => used = current,
-            }
-        }
     }
 }
 
@@ -139,7 +148,7 @@ impl Drop for QueuedPacket {
         }
         let length = self.bytes.len();
         drop(std::mem::take(&mut self.bytes));
-        self.budget.bytes.fetch_sub(length, Ordering::AcqRel);
+        self.budget.bytes.release(length);
     }
 }
 
@@ -197,7 +206,7 @@ impl PacketSender {
     /// Includes packets currently held by the writer, not only waiting packets.
     pub fn retained_bytes(&self) -> Option<usize> {
         match &self.0 {
-            Sender::Bounded(_, budget) => Some(budget.bytes.load(Ordering::Acquire)),
+            Sender::Bounded(_, budget) => Some(budget.bytes.used()),
             Sender::Legacy(_) => None,
         }
     }
@@ -243,7 +252,7 @@ fn enqueue(
         }
         Err(mpsc::TrySendError::Disconnected(mut packet)) => {
             let bytes = std::mem::take(&mut packet.bytes);
-            packet.budget.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+            packet.budget.bytes.release(bytes.len());
             Err(mpsc::SendError(bytes))
         }
     }
@@ -326,7 +335,7 @@ mod tests {
         assert!(budget.admit(bytes.len()));
         drop(receiver);
         assert_eq!(&*enqueue(&sender, &budget, bytes).unwrap_err().0, b"packet");
-        assert_eq!(budget.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(budget.bytes.used(), 0);
         assert_eq!(budget.waiting.sample(), (0, 1));
     }
 

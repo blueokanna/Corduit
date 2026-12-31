@@ -4,6 +4,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
 fn nft(rule: &str) {
     let output = Command::new("nft").arg(rule).output().unwrap();
     assert!(
@@ -16,8 +17,7 @@ fn nft(rule: &str) {
 fn bind(ip: IpAddr, port: u16, origin: bool) -> UdpSocket {
     let addr = SocketAddr::new(ip, port);
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP)).unwrap();
-    // The local test origin and Corduit's transient reply socket must be able
-    // to use the same source. The origin stays unconnected throughout.
+
     if origin {
         socket.set_reuse_address(true).unwrap();
     }
@@ -46,7 +46,6 @@ fn exercise(clients: [UdpSocket; 2], origins: [UdpSocket; 2], egress: IpAddr) {
                 let c = usize::from(buf[1]);
                 assert_eq!(buf[..n], [round, c as u8, t as u8]);
                 assert!(!std::mem::replace(&mut seen[c], true));
-                // A packet that bypassed TPROXY would retain its client port.
                 assert!(
                     !clients
                         .iter()
@@ -56,8 +55,6 @@ fn exercise(clients: [UdpSocket; 2], origins: [UdpSocket; 2], egress: IpAddr) {
             }
             assert_ne!(paths[t][0], paths[t][1]);
         }
-        // Delay all replies until all four requests have arrived. Reverse the
-        // target order and return two datagrams per request, including empty.
         for (t, origin) in origins.iter().enumerate().rev() {
             for (c, peer) in paths[t].iter().enumerate() {
                 let peer = peer.unwrap();
@@ -85,11 +82,12 @@ fn exercise(clients: [UdpSocket; 2], origins: [UdpSocket; 2], egress: IpAddr) {
 
 // Only the worker enters the peer namespace. Its sockets keep the namespace
 // alive after join, so the test can drive both ends without polling a child.
-fn peer(client: bool) -> [[UdpSocket; 2]; 2] {
+fn peer_sockets<T: Send + 'static>(
+    client: bool,
+    open: impl FnOnce([IpAddr; 2], [u16; 2]) -> T + Send + 'static,
+) -> T {
     let gateway = std::process::id();
     std::thread::spawn(move || {
-        // SAFETY: this new thread has no sockets and never enters the engine.
-        // CLONE_NEWNET creates a private network namespace for this thread.
         assert_eq!(
             unsafe { libc::unshare(libc::CLONE_NEWNET) },
             0,
@@ -115,15 +113,22 @@ fn peer(client: bool) -> [[UdpSocket; 2]; 2] {
                 "-6 route add 2001:db8:2::/64 via {v6}::1 dev peer0"
             ));
         }
-        // The origin has no route to the client. A raw forward cannot pass.
-        [format!("{v4}.2"), format!("{v6}::2")]
-            .map(|address| ports.map(|port| bind(address.parse().unwrap(), port, false)))
+        open(
+            [format!("{v4}.2"), format!("{v6}::2")].map(|a| a.parse().unwrap()),
+            ports,
+        )
     })
     .join()
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn routed() {
+    let peer = |client| {
+        peer_sockets(client, |addresses, ports| {
+            addresses.map(|addr| ports.map(|port| bind(addr, port, false)))
+        })
+    };
     let clients = peer(true);
     let origins = peer(false);
     for (link, v4, v6) in [
@@ -162,11 +167,7 @@ fn routed() {
     }
 }
 
-#[test]
-#[ignore = "requires a fresh network namespace, CAP_SYS_ADMIN, CAP_NET_ADMIN, veth, nft and nft_tproxy"]
-fn intercepted_udp_preserves_each_original_endpoint() {
-    require_empty_namespace();
-    ip("link set lo up");
+fn start() {
     api::start_proxy_from_yaml(
         r#"{
         "general":{"mode":"rule","ipv6":true},
@@ -182,6 +183,15 @@ fn intercepted_udp_preserves_each_original_endpoint() {
         .into(),
     )
     .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a fresh network namespace, CAP_SYS_ADMIN, CAP_NET_ADMIN, veth, nft and nft_tproxy"]
+fn intercepted_udp_preserves_each_original_endpoint() {
+    require_empty_namespace();
+    ip("link set lo up");
+    start();
     nft("create table inet corduit_test");
     nft(
         "add chain inet corduit_test pre { type filter hook prerouting priority -150; policy accept; }",
@@ -189,8 +199,6 @@ fn intercepted_udp_preserves_each_original_endpoint() {
     for (family, ip, port) in [("ip", "127.0.0.1", 19500), ("ip6", "::1", 19501)] {
         let ip = ip.parse::<IpAddr>().unwrap();
         let listener = SocketAddr::new(ip, port);
-        // Only the two fixture clients are intercepted. DIRECT's new socket
-        // must be able to reach the real origin without looping back into TPROXY.
         nft(&format!(
             "add rule inet corduit_test pre iifname lo {family} daddr {ip} udp sport 19300-19301 udp dport 19400-19401 tproxy {family} to {listener} accept"
         ));
@@ -202,9 +210,17 @@ fn intercepted_udp_preserves_each_original_endpoint() {
     }
     routed();
     nft("delete table inet corduit_test");
+    stop();
+}
+
+fn stop() {
     api::stop_proxy().unwrap();
     for addr in ["127.0.0.1:19500", "[::1]:19501"] {
         let _udp = UdpSocket::bind(addr).unwrap();
         let _tcp = TcpListener::bind(addr).unwrap();
     }
 }
+
+#[cfg(target_os = "android")]
+#[path = "android_tproxy.rs"]
+mod android;

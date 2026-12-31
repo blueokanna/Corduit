@@ -8,25 +8,13 @@
 
 use std::io;
 
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
-))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 mod native;
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
-))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 pub use native::SocketMarkLink;
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
-))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 mod routes;
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
-))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 pub use routes::SocketMarkRoutes;
 
 /// The credential checked at socket creation is the real UID. The attaching

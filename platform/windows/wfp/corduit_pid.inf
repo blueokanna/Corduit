@@ -1,0 +1,45 @@
+; Primitive WFP callout service, Windows 10 version 2004 or later.
+[Version]
+Signature="$Windows NT$"
+Class=WFPCALLOUTS
+ClassGuid={57465043-616C-6C6F-7574-5F636C617373}
+Provider=%Provider%
+DriverVer=01/01/2026,1.0.0.0
+CatalogFile=corduit_pid.cat
+PnpLockdown=1
+
+[SourceDisksNames]
+1=%Service%,,,
+
+[SourceDisksFiles]
+corduit_pid.sys=1
+
+[DestinationDirs]
+DriverFiles=13
+
+[DefaultInstall.NTamd64]
+CopyFiles=DriverFiles
+
+[DefaultInstall.NTarm64]
+CopyFiles=DriverFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService=CorduitPid,,Callout
+
+[DefaultInstall.NTarm64.Services]
+AddService=CorduitPid,,Callout
+
+[DriverFiles]
+corduit_pid.sys
+
+[Callout]
+DisplayName=%Service%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\corduit_pid.sys
+Dependencies=BFE
+
+[Strings]
+Provider="Corduit"
+Service="Corduit ALE process policy"

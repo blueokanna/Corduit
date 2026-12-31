@@ -21,14 +21,7 @@
 
 #[cfg(all(feature = "std", target_os = "android"))]
 pub mod android_vpn;
-#[cfg(all(
-    feature = "std",
-    any(
-        test,
-        target_os = "android",
-        all(target_os = "linux", not(target_env = "ohos"))
-    )
-))]
+#[cfg(all(feature = "std", any(test, target_os = "android", target_os = "linux")))]
 pub mod ebpf;
 #[cfg(feature = "std")]
 pub mod error;

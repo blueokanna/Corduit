@@ -192,14 +192,20 @@ def parse(lines, rounds, require_routes=False, udp_baseline=False, *, route_only
 
 
 def parse_four_tcp(lines, rounds, recovery=False):
+    return parse_four_peers(lines, rounds, 'tcp', recovery)
+
+
+def parse_four_peers(lines, rounds, protocol, recovery=False):
     """Read the four-engine output of compare-relay.ps1 in complete cycles."""
+    if protocol not in ('tcp', 'udp') or recovery and protocol != 'tcp':
+        raise ValueError('invalid four-way relay mode')
     if rounds <= 0 or rounds % 4:
-        raise ValueError('four-way TCP comparisons require a multiple of four rounds')
-    if recovery:
+        raise ValueError(f'four-way {protocol.upper()} comparisons require a multiple of four rounds')
+    if recovery or protocol == 'udp':
         check_executables(lines, {'corduit': 'Corduit driver', 'concord': r'Concord v\S+',
                                   'mihomo': r'mihomo v\S+', 'sing-box': r'sing-box v\S+'})
         check_masks(lines, 'driver')
-    return parse_balanced_tcp(lines, rounds, TCP_ENGINES, recovery=recovery)
+    return parse_balanced_transfers(lines, rounds, TCP_ENGINES, recovery=recovery, protocol=protocol)
 
 
 def check_relay_io(text, fresh, index):
@@ -363,7 +369,7 @@ def parse_five_tcp(lines, rounds, baseline=False, recovery=False):
     check_executables(lines, headers)
     if baseline:
         check_masks(lines, 'driver')
-    return parse_balanced_tcp(lines, rounds, tuple(headers), recovery=recovery)
+    return parse_balanced_transfers(lines, rounds, tuple(headers), recovery=recovery)
 
 
 def check_executables(lines, headers):
@@ -457,7 +463,7 @@ def startup_message(line):
     return line == '[INFO] started' or re.fullmatch(r'time="[^"]+" level=info msg="[^"]*"', line)
 
 
-def parse_balanced_tcp(lines, rounds, engines, recovery=False):
+def parse_balanced_transfers(lines, rounds, engines, recovery=False, protocol='tcp'):
     series = {name: [] for name in engines}
     width = len(engines)
     count = 0
@@ -465,7 +471,7 @@ def parse_balanced_tcp(lines, rounds, engines, recovery=False):
     for index, line in enumerate(lines, 1):
         # The archive includes the command and input file hashes. Some peers
         # also write startup messages to the same output stream as the runner.
-        if index == 1 and line in ('tcp_mode=fresh', 'tcp_mode=reused', 'tcp_mode=recovery'):
+        if index == 1 and protocol == 'tcp' and line in ('tcp_mode=fresh', 'tcp_mode=reused', 'tcp_mode=recovery'):
             if (line == 'tcp_mode=recovery') != recovery:
                 raise ValueError('TCP log mode differs from the requested validation')
             continue
@@ -491,9 +497,11 @@ def parse_balanced_tcp(lines, rounds, engines, recovery=False):
         if (not trial.startswith(f'round={round_index + 1} name={engine} ')
                 or len(row) != len(fields) or row.pop('name', None) != engine
                 or row.pop('round', None) != str(round_index + 1)):
-            raise ValueError(f'unexpected TCP engine or round at line {index}')
+            raise ValueError(f'unexpected {protocol.upper()} engine or round at line {index}')
         if recovery:
             values = check_recovery(row, failure, index)
+        elif protocol == 'udp':
+            values = check_samples(row, protocol, index)
         else:
             if not count:
                 first_tunnel = (row.get('parallel_first'), 'upload_ns' in row)
@@ -503,7 +511,7 @@ def parse_balanced_tcp(lines, rounds, engines, recovery=False):
         series[engine].append(values)
         count += 1
     if count != width * rounds:
-        raise ValueError(f'expected {rounds} complete TCP rounds for {width} engines')
+        raise ValueError(f'expected {rounds} complete {protocol.upper()} rounds for {width} engines')
     return series
 
 
@@ -553,7 +561,7 @@ def parse_tcp_pair(lines, rounds):
     trials = lines[4:]
     if any('parallel_first=1' not in line.split() for line in trials):
         raise ValueError('TCP pairs must use the eight tunnels reserved for parallel download')
-    series = parse_balanced_tcp(trials, rounds, ('reference', 'candidate'))
+    series = parse_balanced_transfers(trials, rounds, ('reference', 'candidate'))
     return {name: series[name] for name in ('candidate', 'reference')}
 
 
@@ -634,7 +642,7 @@ def winning_rounds(primary, peer, key):
         timer = key.removesuffix('_MiB_s') + '_ns'
         if timer in primary[0]:
             key = timer
-    better = operator.gt if key.endswith('_MiB_s') else operator.lt
+    better = operator.gt if key.endswith('_MiB_s') or key == 'requests_s' else operator.lt
     return [better(a[key], b[key]) for a, b in zip(primary, peer, strict=True)]
 
 
@@ -756,6 +764,8 @@ if __name__ == '__main__':
                       help='verify three-way UDP rounds against a previous build and Concord')
     mode.add_argument('--four-tcp', action='store_true',
                       help='verify balanced TCP rounds against Concord, mihomo and sing-box')
+    mode.add_argument('--four-udp', action='store_true',
+                      help='verify -Socks5Udp -AllUdpPeers samples for all four engines')
     mode.add_argument('--five-tcp', action='store_true',
                       help='verify balanced TCP rounds including V2Ray')
     mode.add_argument('--tcp-baseline', action='store_true',
@@ -822,6 +832,8 @@ if __name__ == '__main__':
             report_parallel_trace(parse_parallel_trace(lines, args.rounds))
         elif args.four_tcp:
             report_tcp(parse_four_tcp(lines, args.rounds))
+        elif args.four_udp:
+            report_tcp(parse_four_peers(lines, args.rounds, 'udp'), METRICS['udp'])
         elif args.shadowsocks_idle:
             series = parse_shadowsocks_idle(lines, args.rounds)
             report_tcp(series, SHADOWSOCKS_IDLE_METRICS)

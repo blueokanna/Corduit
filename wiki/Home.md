@@ -41,21 +41,22 @@ flowchart LR
 
 | 平台 | 宿主要求 |
 | --- | --- |
-| Windows | 内置 Rust Wintun 后端，支持原生 x64 与 ARM64。创建适配器和配置路由需要管理员权限。 |
-| Linux、macOS 与 BSD | 提供 TUN 访问权限及路由管理权限。 |
-| Android 与鸿蒙 | 取得 VPN 授权，提供描述符和上游套接字保护。 |
-| Apple 网络扩展 | 使用已签名的 Packet Tunnel 扩展，由系统管理隧道设置。iOS 和 iPadOS 按应用选流需 MDM。[集成方式](Apple-Packet-Tunnel.zh-CN.md) |
+| Windows | x64 和 ARM64 使用内置 Rust Wintun 后端。创建设备和配置路由需管理员权限，按 PID 应用 ALE 策略还需已签名的内核驱动。[Windows 集成](Platform-Access.zh-CN.md#windows) |
+| Linux 与 BSD | 提供 TUN 访问权限及路由管理权限。 |
+| Android、兼容 Android 的鸿蒙 3/4 | 前台 VPN 服务持有描述符并保护出站套接字。高权限宿主可使用原生 TUN 或 TPROXY。[Android 集成](Platform-Access.zh-CN.md#android-与鸿蒙-34) |
+| 鸿蒙 NEXT | 授权的 VPN 扩展持有连接，在交付描述符前保护进程。[扩展集成](Platform-Access.zh-CN.md#鸿蒙-next) |
+| macOS 与 iOS | 宿主需为网络扩展配置签名和对应权限。iOS 和 iPadOS 按应用选流需 MDM。macOS 还可使用 TCP 和 UDP 透明代理扩展。[Apple 集成](Platform-Access.zh-CN.md#macos-和-ios) |
 
 ## 验收结果
 
 | 测试环境 | 实测结果 |
 | --- | --- |
-| Windows x64 工作区 | Rust 1.97.0 与 1.100.1 均通过默认特性 2,457 项、全特性 2,603 项。 |
-| Windows IPv4 回环 | 独立单路下载 +8.10%，独立八路下载 −3.19%，复用连接 RTT P99 从 130.75 降至 123.10 µs。 |
-| Tsubasa v313.05 独立转发端 | 通过内层双栈 UDP、路径切换、双向前向纠错及 16 条全双工 TCP 连接。 |
-| Cloudflare 公网 HTTPS | 一次使用两个 DoH 上游的 IPv4 测试中，直连 22.32 Mbit/s，经 sing-box 代理 28.45 Mbit/s。 |
+| Windows x64 工作区 | 默认特性通过 2,507 项，全特性通过 2,654 项，仅 `std` 通过 2,165 项。三种配置分别运行。 |
+| Windows IPv4 回环 | 复用 TCP 时八路下载中位数为 6,103.60 MiB/s，代理 CPU 为 631.60 ms/GiB，负载私有提交量为 3.55 MiB。 |
+| Android 15 模拟器 | VPN 重启、TUN DNS 及 8 次双栈 TPROXY 停机清理通过，挂接 eBPF 时返回 `EPERM`。 |
+| Cloudflare 公网 HTTPS | 并发 DoH 组均接入 LHR，直连下载 28.49 Mbit/s，经 sing-box 下载 29.19 Mbit/s。 |
 
-[测试范围与复现](Verification.zh-CN.md) · [配对测量](Performance.md)
+[测试范围与复现](Verification.zh-CN.md) · [性能实测](Performance.md) · [原始记录](../benches/records/windows-platform-access.zip)
 
 ## 文档索引
 

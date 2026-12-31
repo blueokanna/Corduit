@@ -3,6 +3,8 @@
 pub(super) fn error_code(code: u32, operation: impl AsRef<str>) -> u32 {
     let operation = operation.as_ref();
     tracing::error!(error = %super::os_error(code), "{operation}");
+    #[cfg(test)]
+    eprintln!("{operation}: {}", super::os_error(code));
     code
 }
 

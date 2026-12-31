@@ -9,19 +9,16 @@ mod udp;
 
 use crate::common::listener::{Accepted, ConnectionListener};
 use crate::engine::config::InboundConfig;
-use crate::engine::connection_tracker::TrackedConnection;
 use crate::engine::error::{Error, Result};
 use crate::engine::inbound::{InboundListener, bind_tcp_listener_with_transparent};
-use crate::engine::outbound::{OutboundManager, TargetAddr};
-use crate::engine::routing::{InboundContext, Network, RouteRequest, Router};
+use crate::engine::outbound::OutboundManager;
+use crate::engine::routing::{InboundContext, Router};
 use parking_lot::Mutex;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::time::Duration;
 
 const MAX_CONNECTIONS: usize = 2048;
-const RELAY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How the kernel delivered a transparent TCP connection to this listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,66 +159,25 @@ impl InboundListener for TransparentInbound {
 }
 
 fn serve_connection(
-    Accepted { stream, peer, slot }: Accepted,
+    client: Accepted,
     router: &Arc<Router>,
     outbound_manager: &Arc<OutboundManager>,
     inbound_tag: &str,
     listen_port: u16,
     mode: TransparentMode,
 ) -> Result<()> {
-    let original = original_destination(&stream, mode)?;
-    let target = TargetAddr::new_ip(original);
-    let decision = router.route(&RouteRequest {
-        dst_ip: Some(original.ip()),
-        dst_port: Some(original.port()),
-        src_ip: Some(peer.ip()),
-        src_port: Some(peer.port()),
-        network: Network::Tcp,
-        inbound: InboundContext {
+    let original = original_destination(&client.stream, mode)?;
+    super::intercept::relay(
+        client,
+        original,
+        router,
+        outbound_manager,
+        InboundContext {
             name: Some(inbound_tag),
             inbound_type: Some(mode.inbound_type()),
             user: None,
             port: Some(listen_port),
         },
-        ..RouteRequest::default()
-    });
-    let outbound_tag = decision.outbound;
-    let outbound = outbound_manager
-        .get_proxy(&outbound_tag)
-        .ok_or_else(|| Error::config(format!("Outbound '{outbound_tag}' not found")))?;
-
-    tracing::info!("Transparent TCP {peer} -> {original} via {outbound_tag}");
-    if decision.reject_drop && outbound.is_reject() {
-        super::forward::silent_drop(&stream, &slot);
-        return Ok(());
-    }
-    let tracker = outbound_manager.connection_tracker();
-    let tracked = tracker.track(TrackedConnection::new_with_ip(
-        inbound_tag.to_string(),
-        outbound_tag,
-        original.ip().to_string(),
-        Some(original.ip().to_string()),
-        original.port(),
-        mode.inbound_type().to_string(),
-        "tcp".to_string(),
-        decision
-            .rule_type
-            .map(|kind| format!("{kind:?}"))
-            .unwrap_or_else(|| "Mode/default".into()),
-        decision
-            .rule_index
-            .map(|index| format!("#{}", index + 1))
-            .unwrap_or_default(),
-    ));
-
-    let _ = stream.set_read_timeout(Some(RELAY_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(RELAY_TIMEOUT));
-    crate::engine::outbound::relay_inbound(
-        outbound.as_ref(),
-        Accepted { stream, peer, slot },
-        &target,
-        tracker,
-        tracked,
         None,
     )
 }

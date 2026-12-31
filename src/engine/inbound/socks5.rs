@@ -1563,10 +1563,11 @@ mod tests {
             r#"proxies: [{{name: tcp-only, type: socks5, server: 127.0.0.1, port: 1080, udp: false}}]
 rules:
   - 'NETWORK,udp,tcp-only'
-  - 'AND,((IN-TYPE,TUN),(SRC-IP-CIDR,127.0.0.1/32),(SRC-PORT,{}/{}),(DSCP,46),(PROCESS-NAME,{name}),(PROCESS-PATH-WILDCARD,*{name}){uid}),DIRECT'
+  - 'AND,((IN-TYPE,TUN),(SRC-IP-CIDR,127.0.0.1/32),(SRC-PORT,{}/{}),(DSCP,46),(PROCESS-PID,{}),(PROCESS-NAME,{name}),(PROCESS-PATH-WILDCARD,*{name}){uid}),DIRECT'
   - 'MATCH,REJECT'"#,
             src.port(),
-            udp_src.port()
+            udp_src.port(),
+            std::process::id()
         );
         let config = Arc::new(parking_lot::RwLock::new(
             Config::import_yaml(&yaml).unwrap().config,
@@ -1647,6 +1648,111 @@ rules:
             inbound.join().unwrap().unwrap();
         }
         assert_eq!(router.rule_hits(), [0, 2, 0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_pid_separates_two_instances_of_one_executable_over_socks5() {
+        use crate::engine::config::Config;
+        use crate::engine::routing::{proxy_mode, tests::ModeGuard};
+        use std::process::Command;
+
+        const PROXY: &str = "CORDUIT_PID_TEST_PROXY";
+        const ORIGIN: &str = "CORDUIT_PID_TEST_ORIGIN";
+        if let Ok(proxy) = std::env::var(PROXY) {
+            let mut socket = TcpStream::connect(proxy).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            socket.write_all(&[5, 1, 0]).unwrap();
+            let mut greeting = [0; 2];
+            socket.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 0]);
+            let port: u16 = std::env::var(ORIGIN).unwrap().parse().unwrap();
+            let mut request = [5, 1, 0, 1, 127, 0, 0, 1, 0, 0];
+            request[8..].copy_from_slice(&port.to_be_bytes());
+            socket.write_all(&request).unwrap();
+            let mut response = [0; 10];
+            socket.read_exact(&mut response).unwrap();
+            if std::env::var_os("CORDUIT_PID_TEST_CONTROL").is_some() {
+                assert_eq!(response[1], SOCKS5_REPLY_DENIED);
+            } else {
+                assert_eq!(response[1], SOCKS5_REPLY_SUCCESS);
+                socket.write_all(b"ping").unwrap();
+                let mut reply = [0; 4];
+                socket.read_exact(&mut reply).unwrap();
+                assert_eq!(&reply, b"pong");
+            }
+            return;
+        }
+
+        let accept = |listener: &TcpListener| {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        return stream;
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("PID fixture accept failed: {e}"),
+                }
+            }
+        };
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "engine::inbound::socks5::tests::process_pid_separates_two_instances_of_one_executable_over_socks5"])
+            .env(PROXY, addr.to_string())
+            .env(ORIGIN, origin.local_addr().unwrap().port().to_string());
+        let mut selected = command.spawn().unwrap();
+        let mut control = command
+            .env("CORDUIT_PID_TEST_CONTROL", "1")
+            .spawn()
+            .unwrap();
+        let yaml = format!(
+            "rules: ['PROCESS-PID,{},DIRECT', 'MATCH,REJECT']",
+            selected.id()
+        );
+        let config = Arc::new(parking_lot::RwLock::new(
+            Config::import_yaml(&yaml).unwrap().config,
+        ));
+        let router = Arc::new(Router::new_with_providers(config.clone(), vec![]).unwrap());
+        let outbounds = Arc::new(OutboundManager::new_with_providers(config, vec![]).unwrap());
+        let origin = std::thread::spawn(move || {
+            let mut stream = accept(&origin);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"ping");
+            stream.write_all(b"pong").unwrap();
+        });
+        for _ in 0..2 {
+            let stream = accept(&proxy);
+            serve_connection(
+                Accepted::for_test(stream),
+                router.clone(),
+                outbounds.clone(),
+                Arc::new(ProxyAccess::default()),
+                "socks5",
+                addr.port(),
+            )
+            .unwrap();
+        }
+        assert!(selected.wait().unwrap().success());
+        assert!(control.wait().unwrap().success());
+        origin.join().unwrap();
+        assert_eq!(router.rule_hits(), [1, 1]);
     }
 
     fn auth_with(user: &str, pass: &str) -> InboundAuth {

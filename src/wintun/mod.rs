@@ -21,7 +21,7 @@ mod verification;
 mod version;
 
 pub(crate) use device::WintunAdapter as Adapter;
-pub(crate) use session::{Packet, WintunSession as Session};
+pub(crate) use session::{Packet, WintunSession as Session, ring_capacity};
 
 pub(crate) fn check_platform() -> std::io::Result<()> {
     driver::check_native_architecture().map_err(os_error)

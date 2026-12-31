@@ -218,6 +218,8 @@ pub struct RouteRequest<'a> {
     pub process_path: Option<&'a str>,
     /// OS owner supplied by a trusted local flow source. UID zero is valid.
     pub uid: Option<u32>,
+    /// PID observed by the local transport. Never derived from proxy credentials.
+    pub pid: Option<u32>,
     /// Six-bit differentiated services code point, without the ECN bits.
     pub dscp: Option<u8>,
     /// Previous routing stage supplied by the embedding host.
@@ -229,6 +231,7 @@ pub struct RouteRequest<'a> {
 impl<'a> RouteRequest<'a> {
     pub(super) fn with_owner(mut self, owner: &'a super::process::Identity) -> Self {
         self.uid = owner.uid;
+        self.pid = owner.pid;
         self.process_name = owner.name.as_deref();
         self.process_path = owner.path.as_deref();
         self
@@ -320,7 +323,7 @@ struct RuleTable {
     residual: Vec<usize>,
     uses_domain: bool,
     uses_extended: bool,
-    uses_uid: bool,
+    uses_numeric_owner: bool,
     uses_process: bool,
     tun_process_metadata: bool,
     providers: ProviderUsage,
@@ -348,7 +351,9 @@ impl From<Vec<CompiledRule>> for RuleTable {
             rejections: Default::default(),
             uses_domain: rules.iter().any(CompiledRule::uses_domain),
             uses_extended: rules.iter().any(CompiledRule::uses_extended),
-            uses_uid: rules.iter().any(|r| r.contains(RuleType::Uid)),
+            uses_numeric_owner: rules.iter().any(|r| {
+                r.contains(RuleType::Uid) || (cfg!(windows) && r.contains(RuleType::ProcessPid))
+            }),
             uses_process: rules.iter().any(CompiledRule::uses_process),
             tun_process_metadata: rules.iter().any(CompiledRule::uses_json_metadata),
             providers: ProviderUsage::default(),
@@ -579,7 +584,8 @@ impl CompiledRule {
                 | RuleType::ProcessPath
                 | RuleType::ProcessPathRegex
                 | RuleType::ProcessPathWildcard
-        ) || self.children().iter().any(Self::uses_process)
+        ) || (!cfg!(windows) && self.rule_type == RuleType::ProcessPid)
+            || self.children().iter().any(Self::uses_process)
     }
 
     fn uses_json_metadata(&self) -> bool {
@@ -701,6 +707,7 @@ struct MatchContext<'a> {
     network: Network,
     process_name: Option<&'a str>,
     process_path: Option<&'a str>,
+    pid: Option<u32>,
     uid: Option<u32>,
     dscp: Option<u8>,
     rematch_name: Option<&'a str>,
@@ -932,7 +939,7 @@ impl Router {
             Self::validate_provider_references(&table, &configured_names)?;
             rules.uses_domain |= table.uses_domain;
             rules.uses_extended |= table.uses_extended;
-            rules.uses_uid |= table.uses_uid;
+            rules.uses_numeric_owner |= table.uses_numeric_owner;
             rules.uses_process |= table.uses_process;
             rules.tun_process_metadata |= table.tun_process_metadata;
             rules
@@ -1295,6 +1302,7 @@ impl Router {
             process_name: None,
             process_path: None,
             uid: None,
+            pid: None,
             dscp: None,
             rematch_name: None,
             inbound: InboundContext::default(),
@@ -1358,7 +1366,17 @@ impl Router {
         {
             Some(Requirement::Process)
         } else {
-            rules.uses_uid.then_some(Requirement::Uid)
+            rules.uses_numeric_owner.then_some(Requirement::Numeric)
+        }
+    }
+
+    /// ALE has already identified the client. Numeric PID rules require no
+    /// per-connection process handle or executable path allocation.
+    #[cfg(windows)]
+    pub(crate) fn redirect_image(&self, pid: u32, client: SocketAddr) -> Option<String> {
+        match self.owner_requirement(true, client) {
+            Some(super::process::Requirement::Process) => super::process::image(pid),
+            _ => None,
         }
     }
 
@@ -1803,6 +1821,7 @@ impl Router {
             network: request.network,
             process_name: request.process_name,
             process_path: request.process_path,
+            pid: request.pid,
             uid: request.uid,
             dscp: request.dscp,
             rematch_name: request.rematch_name,
@@ -2099,6 +2118,7 @@ impl Router {
                 context.src_ip.is_some_and(|ip| rule.matches_ip(ip))
             }
             RuleType::Uid => context.uid.is_some_and(|uid| rule.matches_number(uid)),
+            RuleType::ProcessPid => context.pid.is_some_and(|pid| pid != 0 && rule.matches_number(pid)),
             RuleType::Dscp => context
                 .dscp
                 .is_some_and(|dscp| rule.matches_number(dscp.into())),
@@ -2207,6 +2227,7 @@ impl Router {
                 dst_ip: ip,
                 resolved: Some(Vec::new()),
                 uid: None,
+                pid: None,
                 dscp: None,
                 rematch_name: None,
                 dst_port: port,
@@ -4268,10 +4289,8 @@ rules:
 
     #[test]
     fn mainland_cn_domain_auto_direct_without_rules() {
-        // No rules configured: the auto-direct fallback still applies.
         let _mode = ModeGuard::pin(proxy_mode::RULE);
         let router = mainland_routing_test_router_no_rules();
-
         let outbound = router.match_outbound(Some("www.example.cn"), None, Some(443), None);
 
         assert_eq!(outbound, "bypass");
@@ -4415,8 +4434,6 @@ rules:
 
     #[test]
     fn direct_mode_routes_all_traffic_to_direct() {
-        // DIRECT must route everything (even domains matched by rules) to the
-        // direct outbound.
         let _mode = ModeGuard::pin(proxy_mode::DIRECT);
         let router = grouped_routing_test_router();
 
@@ -4431,8 +4448,6 @@ rules:
 
     #[test]
     fn config_mode_follows_general_mode() {
-        // Runtime mode 0 (CONFIG) falls back to `general.mode`; here it is
-        // Rule, so the rule table decides.
         let _mode = ModeGuard::pin(proxy_mode::CONFIG);
         let router = grouped_routing_test_router();
 
@@ -4678,6 +4693,80 @@ rules:
     }
 
     #[test]
+    fn local_pid_rules_match_ranges_without_aliasing_missing_owners_or_uids() {
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let router = rule_table_router(vec![
+            rule(RuleType::ProcessPid, "1024/2048-2050", "REJECT"),
+            rule(RuleType::Match, "", "DIRECT"),
+        ]);
+        for (pid, expected) in [
+            (None, "DIRECT"),
+            (Some(0), "DIRECT"),
+            (Some(1024), "REJECT"),
+            (Some(2048), "REJECT"),
+            (Some(2050), "REJECT"),
+            (Some(2051), "DIRECT"),
+        ] {
+            let request = RouteRequest {
+                pid,
+                uid: Some(1024),
+                ..Default::default()
+            };
+            assert_eq!(router.route(&request).outbound, expected);
+        }
+        for invalid in ["0", "203-1", "-1", "abc", "4294967296"] {
+            let config = format!("rules: ['PROCESS-PID,{invalid},REJECT']");
+            assert!(Config::import_yaml(&config).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_loopback_pid_matches_only_the_client_socket_without_an_image_query() {
+        let _mode = ModeGuard::pin(proxy_mode::RULE);
+        let pid = std::process::id();
+        let router = rule_table_router(vec![
+            rule(RuleType::ProcessPid, &pid.to_string(), "REJECT"),
+            rule(RuleType::Match, "", "DIRECT"),
+        ]);
+        let peer = "127.0.0.1:30000".parse().unwrap();
+        assert!(router.redirect_image(pid, peer).is_none());
+        let executable = std::env::current_exe().unwrap();
+        let name = executable.file_name().unwrap().to_str().unwrap();
+        let by_name = rule_table_router(vec![rule(RuleType::ProcessName, name, "REJECT")]);
+        assert_eq!(
+            by_name.redirect_image(pid, peer).as_deref(),
+            executable.to_str()
+        );
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let server = std::net::TcpListener::bind(address).unwrap();
+            let _client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            let (stream, peer) = server.accept().unwrap();
+            let owner = router.tcp_identity(None, peer, &stream);
+            assert_eq!(owner.pid, Some(pid));
+            assert!(owner.name.is_none() && owner.path.is_none());
+            assert_eq!(
+                router
+                    .route(&RouteRequest::default().with_owner(&owner))
+                    .outbound,
+                "REJECT"
+            );
+            let udp = std::net::UdpSocket::bind(address).unwrap();
+            let owner =
+                router
+                    .inbound_identity(None, Network::Udp, udp.local_addr().unwrap(), || Some(peer));
+            assert_eq!(owner.pid, Some(pid));
+            let remote = router.inbound_identity(
+                None,
+                Network::Tcp,
+                "192.0.2.1:443".parse().unwrap(),
+                || panic!("remote client lookup"),
+            );
+            assert!(remote.pid.is_none());
+        }
+    }
+
+    #[test]
     fn proxy_owner_skips_remote_peers_and_unused_lookups() {
         let mode = ModeGuard::pin(proxy_mode::RULE);
         let local = ([127, 0, 0, 1], 4000).into();
@@ -4704,10 +4793,11 @@ rules:
         let cache = ConnectionOwner::default();
         cache.get(Requirement::Process, || Identity {
             uid: Some(0),
+            pid: Some(4312),
             name: Some("client".into()),
             path: Some("/client".into()),
         });
-        cache.get(Requirement::Uid, || Identity {
+        cache.get(Requirement::Numeric, || Identity {
             uid: Some(0),
             ..Default::default()
         });

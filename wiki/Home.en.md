@@ -74,21 +74,22 @@ Verify routing exclusions, bootstrap DNS, and the physical gateway before starti
 
 | Platform | Host requirements |
 | --- | --- |
-| Windows | Native x64 or ARM64 process. The built-in Rust Wintun backend requires elevation to create adapters and configure routes. |
-| Linux, macOS, and BSD | TUN access and route permissions. |
-| Android and HarmonyOS | VPN authorization, descriptor, and upstream socket protection. |
-| Apple Network Extension | Signed Packet Tunnel extension and platform-managed tunnel settings. iOS and iPadOS per-app routing requires MDM. [Integration](Apple-Packet-Tunnel.md) |
+| Windows | The native x64 and ARM64 Rust Wintun backend requires elevation to create adapters and configure routes. ALE PID policies also need the signed callout service. [Windows integration](Platform-Access.md#windows) |
+| Linux and BSD | TUN access and route permissions. |
+| Android and compatible HarmonyOS 3/4 | The foreground VPN service retains the descriptor and protects outbound sockets. Privileged hosts can use native TUN or TPROXY. [Android integration](Platform-Access.md#android-and-harmonyos-34) |
+| HarmonyOS NEXT | The authorized VPN extension owns the connection and protects the process before handing off the descriptor. [Extension integration](Platform-Access.md#harmonyos-next) |
+| macOS and iOS | Sign the Network Extension and provision the appropriate entitlement. Per-app routing on iOS and iPadOS requires MDM. macOS also has a transparent provider for TCP and UDP. [Apple integration](Platform-Access.md#macos-and-ios) |
 
 ## Verification
 
 | Test environment | Recorded result |
 | --- | --- |
-| Windows x64 workspace | 2,457 default-feature and 2,603 all-feature tests passed with Rust 1.97.0 and 1.100.1. |
-| Windows IPv4 loopback | Fresh single-stream download +8.10%, fresh eight-stream download −3.19%, and reused-connection RTT P99 130.75 → 123.10 µs. |
-| Independent Tsubasa v313.05 relay | Dual-stack inner UDP, path failover, bidirectional FEC recovery, and 16 full-duplex TCP connections. |
-| Public Cloudflare HTTPS | 22.32 Mbit/s direct and 28.45 Mbit/s through sing-box in one IPv4 run with two DoH upstreams. |
+| Windows x64 workspace | 2,507 default, 2,654 all-feature and 2,165 std-only tests passed. Each configuration ran separately. |
+| Windows IPv4 loopback | Reused TCP reached 6,103.60 MiB/s across eight downloads at 631.60 ms/GiB of proxy CPU and 3.55 MiB of loaded private commit. |
+| Android 15 emulator | VPN restart, TUN DNS and eight dual-stack TPROXY teardown checks passed. The eBPF attach returned `EPERM`. |
+| Cloudflare HTTPS | Concurrent DoH selected LHR for both paths. Downloads reached 28.49 Mbit/s direct and 29.19 Mbit/s through sing-box. |
 
-[Test scope and reproduction](Verification.md) · [Paired measurements](Performance.en.md)
+[Test scope and reproduction](Verification.md) · [Performance](Performance.en.md) · [Raw records](../benches/records/windows-platform-access.zip)
 
 ## Reference
 

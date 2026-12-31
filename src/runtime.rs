@@ -14,6 +14,8 @@ use handles::get_corduit_instance;
 ))]
 pub use handles::*;
 pub(crate) use handles::{CORDUIT_INSTANCE, TUN_LIFECYCLE_LOCK};
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+mod apple_pf;
 mod traffic;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,16 +31,21 @@ mod apple_metrics;
 ))]
 pub(crate) mod unix_tun;
 #[cfg(target_os = "android")]
-pub use unix_tun::start_rooted_android_tun;
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
-))]
+pub use unix_tun::start_privileged_mobile_tun as start_rooted_android_tun;
+#[cfg(target_env = "ohos")]
+pub use unix_tun::start_privileged_mobile_tun as start_system_ohos_tun;
+#[cfg(any(target_os = "android", target_os = "linux"))]
 pub use unix_tun::{attach_tun_uid_policy, detach_tun_uid_policy};
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub use unix_tun::{set_apple_tun_uid_guard, start_apple_utun};
 #[cfg(windows)]
 mod system_proxy;
 #[cfg(windows)]
 mod windows_metrics;
+#[cfg(windows)]
+mod windows_redirect;
+#[cfg(windows)]
+pub use windows_redirect::set_windows_tcp_redirect;
 
 /// Temporarily select a running loopback HTTP or mixed listener for the
 /// current Windows user's default WinINet connection. This is host opt-in.
@@ -281,6 +288,8 @@ pub(crate) fn install_instance_locked(
     if let Some(running) = instance.as_ref() {
         #[cfg(windows)]
         system_proxy::restore()?;
+        #[cfg(windows)]
+        windows_redirect::stop();
         tracing::info!("Stopping the running engine before re-initialization");
         stop_replaced_controller();
         if let Err(error) = running.stop() {
@@ -669,7 +678,7 @@ fn client_dns_policy(
     target_os = "macos",
     target_os = "ios",
     target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
+    target_os = "linux"
 ))]
 fn validate_fake_ip_routes(config: &Config) -> Result<()> {
     use crate::engine::config::DnsMode;
@@ -938,6 +947,8 @@ pub fn stop_root_transparent_proxy() -> Result<()> {
 }
 
 pub(crate) fn stop_engine_locked() -> Result<()> {
+    #[cfg(windows)]
+    windows_redirect::stop();
     #[cfg(windows)]
     system_proxy::restore()?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
@@ -1971,6 +1982,23 @@ pub fn enable_tun_mode() -> Result<TunStatus> {
     let mode = "rule";
 
     enable_tun_mode_with_mode(mode.to_string())
+}
+
+#[cfg(windows)]
+/// Restrict new non-loopback connections from the selected PIDs to the active
+/// Wintun adapter. Call after enabling capture. Pass `&[]` to remove the policy.
+pub fn set_windows_tun_process_guard(pids: &[u32]) -> Result<()> {
+    let _lifecycle = handles::TUN_LIFECYCLE_LOCK.lock();
+    let Some(mut routes) = handles::get_windows_route_manager_mut() else {
+        return if pids.is_empty() {
+            Ok(())
+        } else {
+            Err(CorduitError::Routing("Windows TUN is inactive".into()))
+        };
+    };
+    routes
+        .set_process_guard(pids)
+        .map_err(CorduitError::Routing)
 }
 
 #[cfg(windows)]

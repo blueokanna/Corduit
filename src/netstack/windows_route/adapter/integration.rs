@@ -6,6 +6,7 @@ use crate::netstack::windows_route::{
     DISCOVERY, DiscoveryPath, Network, OwnedAddress, Route, WindowsRouteManager, luid, native,
 };
 use crate::netstack::{TunConfig, TunDevice, solidtcp, wfp::AppRouteGuard};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -29,6 +30,10 @@ fn adapter_addresses_leave_tailnet_prefixes_alone() {
 }
 
 fn client(mode: &str) {
+    // Bind the policy to this instance before its first outbound connect.
+    let mut token = [0];
+    std::io::stdin().read_exact(&mut token).unwrap();
+    let mut pending = Vec::new();
     let timeout = Duration::from_secs(2);
     for (i, target) in DESTINATIONS
         .map(|s| s.parse::<SocketAddr>().unwrap())
@@ -53,8 +58,15 @@ fn client(mode: &str) {
         } else {
             let source = [IpAddr::V4(V4), IpAddr::V6(V6)][i];
             let udp = UdpSocket::bind((source, 0)).unwrap();
-            assert_eq!(udp.send_to(mode.as_bytes(), target).unwrap(), mode.len());
+            udp.connect(target).unwrap();
+            assert_eq!(udp.send(mode.as_bytes()).unwrap(), mode.len());
+            pending.push(udp);
         }
+    }
+    // A successful Winsock send can still have queued packets at close.
+    // Keep the fixture sockets open until the parent observes both families.
+    if !pending.is_empty() {
+        std::io::stdin().read_exact(&mut token).unwrap();
     }
 }
 
@@ -229,19 +241,29 @@ fn wintun_egress_and_restoration() {
             let unpinned = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
             let default = discovery_exchange(group, route.interface, unpinned);
             if let Err(source) = default {
-                // Winsock may treat joined groups as local even with a physical /32.
                 let path = DiscoveryPath::from_source(source.into(), id).unwrap();
-                assert!(matches!(
-                    path,
-                    DiscoveryPath::Tunnel | DiscoveryPath::Loopback
-                ));
-                assert_eq!(table, None, "unexpected route for {group} via {path:?}");
                 let host = Route {
                     prefix: IpAddr::V4(group).into(),
                     ..route
                 };
-                assert!(host.exists().unwrap(), "missing physical route for {group}");
-                println!("local group={group} default={path:?} physical_host_route=verified");
+                if path == DiscoveryPath::Other {
+                    // Equal-metric VPNs can alternate between consecutive probes.
+                    // Check route ownership and actual pinned delivery below.
+                    assert_ne!(
+                        table,
+                        Some(native::index(id).unwrap()),
+                        "default path entered TUN for {group}"
+                    );
+                    assert!(
+                        !owned.contains(&host),
+                        "replaced another application's route for {group}"
+                    );
+                } else {
+                    // Winsock may treat joined groups as local even with a physical /32.
+                    assert_eq!(table, None, "unexpected route for {group} via {path:?}");
+                    assert!(host.exists().unwrap(), "missing physical route for {group}");
+                    println!("local group={group} default={path:?} physical_host_route=verified");
+                }
             }
             let sender = discovery_socket(group);
             let interface = multicast_index(&sender);
@@ -269,44 +291,70 @@ fn wintun_egress_and_restoration() {
     assert!(other.add_route("192.0.2.117", "255.255.255.255").is_err());
     other.disable_global_mode().unwrap();
 
-    let mut run = |mode: &str| {
-        let output = Command::new(&path)
+    let mut run = |mode: &str, pid_interface: Option<u64>| {
+        use std::process::Stdio;
+        let mut child = Command::new(&path)
             .env(CHILD, mode)
             .args(["--ignored", "--exact", TEST, "--color=never"])
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
             .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
-        );
-        if mode == "deny" {
-            return;
-        }
-        let end = Instant::now() + Duration::from_secs(5);
-        let mut seen = [false; 2];
+        let _process_policy = pid_interface.map(|interface| {
+            let guard =
+                AppRouteGuard::attach_processes(interface, &[child.id(), child.id()]).unwrap();
+            assert_eq!(guard.filter_ids().len(), 2);
+            guard
+        });
+        child.stdin.as_mut().unwrap().write_all(b"1").unwrap();
+        let end = Instant::now() + Duration::from_secs(12);
+        let mut seen = [mode == "deny"; 2];
+        let mut packets = 0;
         while seen != [true; 2] {
             let packet = receiver
                 .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .unwrap();
-            if packet.ends_with(mode.as_bytes())
-                && let Ok(parsed) = solidtcp::parse_packet(&packet)
-            {
+                .unwrap_or_else(|error| panic!("{mode} Wintun receive: {error:?}, packets={packets}, IPv4/IPv6 seen={seen:?}, stats={:?}", tun.windows_io_sample()));
+            packets += 1;
+            if packet.ends_with(mode.as_bytes()) {
+                let parsed = solidtcp::parse_packet(&packet).unwrap_or_else(|error| {
+                    panic!(
+                        "{mode} invalid Wintun packet ({error:?}), length={}",
+                        packet.len()
+                    )
+                });
                 for (i, target) in DESTINATIONS.iter().enumerate() {
                     if parsed.dst_socket() == Some(target.parse().unwrap()) {
+                        let src = parsed.src_socket().unwrap();
+                        let pid =
+                            crate::engine::process::socket_pid(src, parsed.dst_socket(), true);
+                        assert_eq!(pid, Some(child.id()), "{mode} wrong UDP owner for {target}");
+                        println!("{mode} Wintun destination={target} pid={}", child.id());
                         seen[i] = true;
                     }
                 }
             }
         }
+        if mode != "deny" {
+            child.stdin.take().unwrap().write_all(b"1").unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
     };
-    run("baseline");
+    run("baseline", None);
     let guard = AppRouteGuard::attach(id, std::slice::from_ref(&path)).unwrap();
-    run("allowed");
+    run("allowed", None);
     drop(guard);
     let guard = AppRouteGuard::attach(luid(1).unwrap(), std::slice::from_ref(&path)).unwrap();
-    run("deny");
+    run("deny", None);
     drop(guard);
-    run("restored");
+    if std::env::var_os("CORDUIT_TEST_PID_GUARD").is_some() {
+        run("pid-allowed", Some(id));
+        run("deny", Some(luid(1).unwrap()));
+    }
+    run("restored", None);
     routes.disable_global_mode().unwrap();
     routes.disable_global_mode().unwrap();
     for host in owned_discovery {

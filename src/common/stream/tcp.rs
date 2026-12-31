@@ -20,9 +20,6 @@ use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 static TCP_BUFFERS: RelayBuffers = RelayBuffers::new(32 * 1024);
-// Keep both busy and idle bulk storage within the same process-wide budget.
-// Windows reserves half for long single-stream reads and half for one-MSS
-// transfers. No lease is pinned to an idle connection.
 const BULK_SIZE: usize = if cfg!(windows) { 128 * 1024 } else { 64 * 1024 };
 static BULK_BUFFERS: RelayBuffers = RelayBuffers::new(BULK_SIZE);
 const BURST: usize = 512 * 1024 / BULK_SIZE;
@@ -125,9 +122,6 @@ trait Endpoint: Read + Write {
     const PLAIN_TCP: bool = false;
 
     fn read_chunk(&mut self, buf: &mut RelayBuffer<'_>, size: usize) -> io::Result<usize> {
-        // A wrapper may have touched the full slice before a short read, an
-        // error or a panic. Mark it before entering external code so Drop also
-        // clears those bytes during unwinding. TCP only fills the returned prefix.
         let bytes = &mut buf.bytes[..size];
         if !Self::PLAIN_TCP {
             buf.dirty = buf.dirty.max(size);
@@ -199,21 +193,17 @@ impl Direction {
         let burst = BURST;
         #[cfg(windows)]
         let burst = if S::PLAIN_TCP && limit <= SEGMENT_BUFFERS.size {
-            // One-MSS reads should get the same byte budget as wide reads.
-            // Even when the pool is busy, a turn remains bounded to eight iterations.
             2 * burst
         } else {
             burst
         };
         let mut scratch: Option<RelayBuffer<'static>> = None;
-        // Cap the burst so other tunnels and the reverse direction get a turn.
         for _ in 0..burst {
             if token.is_cancelled() {
                 break;
             }
             if self.pending.is_none() {
                 let mut buf = scratch.take().unwrap_or_else(|| {
-                    // Backpressured downloads cannot grow the bulk pool.
                     if self.bulk {
                         #[cfg(windows)]
                         let buffer = borrow_bulk(limit, &BULK_BUFFERS, &SEGMENT_BUFFERS);
@@ -232,8 +222,6 @@ impl Direction {
                 let size = buf.bytes.len();
                 #[cfg(windows)]
                 let size = if !S::PLAIN_TCP && self.short_frame {
-                    // The whole slice exposed to a codec must be scrubbed on
-                    // return. A full read immediately restores the usual size.
                     size.min(super::SHORT_READ)
                 } else {
                     size.min(limit)
@@ -257,7 +245,7 @@ impl Direction {
                     self.short_frame = super::yield_after_read(end);
                 }
                 self.prefix.observe(&buf.bytes[..end]);
-                // The common case needs neither a write deadline nor a retained buffer.
+
                 let result = dst.write_chunk(&buf.bytes[..end]);
                 #[cfg(all(windows, feature = "relay-diagnostics"))]
                 if let Some(stats) = &mut _pump.probe.stats {
@@ -476,7 +464,6 @@ impl Duplex {
                     stats.ready(pump.probe.observed);
                 }
                 let result = direction.pump(src, dst, token, pump);
-                // Publish successful writes even if the last syscall in the burst failed.
                 let written = direction.transferred - before;
                 if written != 0 {
                     self.idle = Instant::now() + self.idle_timeout;

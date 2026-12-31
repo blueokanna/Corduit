@@ -77,6 +77,21 @@ jobs:
         id: native_all_features
         run: cargo test --locked --workspace --all-features
 
+      - name: Check the Windows engine for Wintun DLL imports and loader strings
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo rustc --locked --all-features --lib --crate-type cdylib
+          python - <<'PY'
+          from pathlib import Path
+
+          image = Path('target/debug/corduit.dll').read_bytes().lower()
+          for name in ('wintun.dll', 'WintunCreateAdapter', 'WintunStartSession'):
+              for encoding in ('ascii', 'utf-16le'):
+                  if name.lower().encode(encoding) in image:
+                      raise SystemExit(f'Windows engine references {name} ({encoding})')
+          PY
+
       - name: Link and run the C ABI contract
         if: runner.os == 'Linux'
         run: |
@@ -585,9 +600,11 @@ jobs:
             tests/apple_app_scope.swift -o "$RUNNER_TEMP/app-scope"
           "$RUNNER_TEMP/app-scope"
 
-      - name: Type-check Packet Tunnel Provider against both Apple SDKs
+      - name: Type-check the macOS app host and both Network Extension providers
         shell: bash
         run: |
+          xcrun --sdk macosx swiftc -typecheck -swift-version 6 -target arm64-apple-macosx12.0 \
+            platform/apple/host/TransparentManager.swift
           for target in arm64-apple-ios15.0 arm64-apple-macosx12.0; do
             sdk=iphoneos
             if [[ "$target" == *macosx* ]]; then sdk=macosx; fi

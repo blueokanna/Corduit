@@ -20,7 +20,7 @@ from benchmark_records import (MESH_GUIDE_SCRIPT, MESH_GUIDES, RECOVERY_PATH, SP
                                historical_relay, historical_root)
 from summarize_relay import (BUILD_PROCESSES, RECOVERY_TIMES, TCP_MIB, TRIAL_PROCESSES, check_process_samples,
                              check_recovery, check_samples, check_shutdown_samples, parse, parse_five_tcp,
-                             parse_four_tcp, parse_parallel_trace, parse_shadowsocks_idle, parse_tcp_pair,
+                             parse_four_peers, parse_four_tcp, parse_parallel_trace, parse_shadowsocks_idle, parse_tcp_pair,
                              report_launch_order, report_process_sensitivity, report_round_sensitivity, winning_rounds)
 
 
@@ -2077,6 +2077,23 @@ class RelayLogs(unittest.TestCase):
                         [lines[0].replace(lines[0].split()[-1], lines[3].split()[-1]), *lines[1:]]):
             with self.assertRaises(ValueError):
                 parse_shadowsocks_idle(invalid, 5)
+
+    def test_four_udp_requires_rotated_trials_and_two_verified_replies_per_request(self):
+        headers = ['Processor masks proxy=0 driver=0']
+        for i, engine in enumerate(('Corduit driver', 'Concord v1', 'mihomo v1', 'sing-box v1')):
+            headers.append(f'{engine} SHA-256: {str(i) * 64}')
+        sample = ('warm_private=200 loaded_private=210 closed_private=140 clients=8 destinations=2 '
+                  'payload=256 batches=512 requests=4096 replies=8192 requests_s=1000.0 batch_p50_us=10 '
+                  'batch_p95_us=20 batch_p99_us=30 cpu_ms=31 warm_rss=310 loaded_rss=320 closed_rss=300')
+        names = ('corduit', 'concord', 'mihomo', 'sing-box')
+        rows = [f'round={i+1} name={names[(i+j) % 4]} {sample}' for i in range(4) for j in (0, 1, 3, 2)]
+        series = parse_four_peers(headers + rows, 4, 'udp')
+        self.assertEqual([len(series[name]) for name in names], [4] * 4)
+        self.assertEqual(winning_rounds([{'requests_s': 3}], [{'requests_s': 2}], 'requests_s'), [True])
+        for invalid in (headers + rows[:-1], headers + rows[::-1], headers[1:] + rows,
+                        headers + rows[:-1] + [rows[-1].replace('8192', '8191')]):
+            with self.assertRaises(ValueError):
+                parse_four_peers(invalid, 4, 'udp')
 
     def test_tcp_baseline_requires_balanced_rounds_and_unique_binaries(self):
         path = log_path('four-relay-workers-tcp', date='2026-12-27')

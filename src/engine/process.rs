@@ -13,19 +13,24 @@ pub use owner::get_process_name_by_pid;
 pub(super) use owner::lookup;
 #[cfg(target_os = "windows")]
 pub use windows::get_process_name_by_pid;
+#[cfg(windows)]
+pub(crate) use windows::image;
 #[cfg(target_os = "windows")]
 pub(super) use windows::lookup;
+#[cfg(all(windows, test))]
+pub(crate) use windows::pid as socket_pid;
 
 #[derive(Clone, Default)]
 pub(super) struct Identity {
     pub uid: Option<u32>,
+    pub pid: Option<u32>,
     pub name: Option<String>,
     pub path: Option<String>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Requirement {
-    Uid,
+    Numeric,
     Process,
 }
 
@@ -56,19 +61,19 @@ impl Requirement {
     }
 }
 
-/// Cache only for one accepted TCP socket or pinned UDP sender. UID-only rules must
-/// not expose a cached image path from an earlier version of the profile.
+/// Cache only for one accepted TCP socket or pinned UDP sender. Numeric owner
+/// rules must not expose an image path cached before a profile refresh.
 /// Most profiles need neither, so keep the empty slots small.
 #[derive(Clone, Default)]
 pub(super) struct ConnectionOwner {
-    uid: OnceLock<Box<Identity>>,
+    numeric: OnceLock<Box<Identity>>,
     process: OnceLock<Box<Identity>>,
 }
 
 impl ConnectionOwner {
     pub(super) fn get(&self, need: Requirement, lookup: impl FnOnce() -> Identity) -> &Identity {
         match need {
-            Requirement::Uid => &self.uid,
+            Requirement::Numeric => &self.numeric,
             Requirement::Process => &self.process,
         }
         .get_or_init(|| Box::new(lookup()))

@@ -339,7 +339,8 @@ fn open(name: &[u16]) -> Result<WintunAdapter, u32> {
 }
 
 fn create(name: &[u16], tunnel: &[u16]) -> Result<WintunAdapter, u32> {
-    let _guard = sys::NamedMutex::acquire(DEVICE_MUTEX)?;
+    let _guard = sys::NamedMutex::acquire(DEVICE_MUTEX)
+        .map_err(|code| logger::error_code(code, "Acquire Wintun device mutex"))?;
     if DevInfoSet::present()?.find(name)?.is_some() {
         return Err(ERROR_ALREADY_EXISTS);
     }
@@ -352,7 +353,8 @@ fn create(name: &[u16], tunnel: &[u16]) -> Result<WintunAdapter, u32> {
     driver::install()?;
     let mut description = sys::trim_nul(tunnel).to_vec();
     description.extend(" Tunnel\0".encode_utf16());
-    let (owner, id) = creation::create(name, &description, &guid, &instance, DEVICE_NAME)?;
+    let (owner, id) = creation::create(name, &description, &guid, &instance, DEVICE_NAME)
+        .map_err(|code| logger::error_code(code, "Create Wintun software device"))?;
     let set = DevInfoSet::new(unsafe {
         SetupDiCreateDeviceInfoList(&GUID_DEVCLASS_NET, ptr::null_mut())
     })?;

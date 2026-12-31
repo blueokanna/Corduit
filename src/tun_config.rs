@@ -12,7 +12,7 @@ use ipnet::IpNet;
     target_os = "macos",
     target_os = "ios",
     target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
+    target_os = "linux"
 ))]
 pub(crate) fn system_bypass() -> &'static [IpNet] {
     static PREFIXES: std::sync::LazyLock<[IpNet; 11]> = std::sync::LazyLock::new(|| {
@@ -261,7 +261,6 @@ impl DnsInterception {
             let ip = if host.eq_ignore_ascii_case("any") {
                 None
             } else {
-                // A TUN IP packet cannot identify an IPv6 scope ID.
                 if host.contains('%') {
                     return Err(invalid());
                 }

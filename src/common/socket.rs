@@ -23,9 +23,14 @@ use std::time::{Duration, Instant};
 
 use super::CancellationToken;
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod connect_ex;
 mod dial;
 #[cfg(any(unix, windows))]
 mod race;
+#[cfg(windows)]
+pub(crate) mod redirect;
 #[cfg(test)]
 mod test_port;
 pub mod transport;
@@ -411,16 +416,20 @@ pub(crate) fn connect_addr_with_cancel(
         return Err(io::ErrorKind::ConnectionAborted.into());
     }
     let timeout = dial_timeout(timeout)?;
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     if cancel.is_some() {
         return race::connect(std::slice::from_ref(addr), timeout, cancel);
     }
     let (sock, addr) = tcp_socket(*addr)?;
-    sock.connect_timeout(&addr.into(), timeout)?;
-
     #[cfg(windows)]
-    sock.peer_addr()?;
-    finish_tcp(sock, addr)
+    {
+        connect_ex::connect(sock, addr, timeout, cancel)
+    }
+    #[cfg(not(windows))]
+    {
+        sock.connect_timeout(&addr.into(), timeout)?;
+        finish_tcp(sock, addr)
+    }
 }
 
 fn tcp_socket(addr: SocketAddr) -> io::Result<(socket2::Socket, SocketAddr)> {
@@ -440,6 +449,8 @@ fn tcp_socket(addr: SocketAddr) -> io::Result<(socket2::Socket, SocketAddr)> {
         socket2::Domain::IPV6
     };
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    #[cfg(windows)]
+    redirect::apply(&sock)?;
     protect_socket2(&sock)?;
     apply_outbound_interface(&sock, addr.ip())?;
     Ok((sock, addr))
@@ -592,6 +603,10 @@ pub(crate) fn connect_first(
         return Err(io::ErrorKind::ConnectionAborted.into());
     }
     let timeout = dial_timeout(timeout)?;
+    #[cfg(windows)]
+    if let [address] = addrs {
+        return connect_addr_with_cancel(address, timeout, cancel);
+    }
     #[cfg(any(unix, windows))]
     {
         if addrs.len() <= 2 {
@@ -1418,6 +1433,26 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
     }
+    #[test]
+    fn single_address_dial_reports_refusal_before_handoff() {
+        // A bound, non-listening stream reserves the port for this test.
+        let unused =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        unused
+            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let addr = unused.local_addr().unwrap().as_socket().unwrap();
+        let error = connect(&addr, DIAL_TEST_TIMEOUT).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        #[cfg(any(unix, windows))]
+        {
+            let token = CancellationToken::new();
+            let error =
+                connect_addr_with_cancel(&addr, DIAL_TEST_TIMEOUT, Some(&token)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        }
+    }
+
     #[test]
     fn connect_enables_tcp_keepalive() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

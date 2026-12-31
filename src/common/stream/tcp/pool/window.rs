@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 
 const THRESHOLD: u64 = 128 * 1024;
 const QUEUE_SIZE: usize = 1536 * 1024;
+const SHARED_QUEUE_SIZE: usize = 2 * 1024 * 1024;
 const RETRY_BYTES: u64 = 2 * 1024 * 1024;
 const QUIET: Duration = Duration::from_millis(32);
-const DIRECTIONS: usize = 24 * 1024 * 1024 / QUEUE_SIZE;
+const DIRECTIONS: usize = 24 * 1024 * 1024 / SHARED_QUEUE_SIZE;
 static BUDGET: Budget = Budget::new(DIRECTIONS);
 
-// A single duplex flow can hold two permits. Align long loopback reads to
-// whole send segments, avoiding a tiny tail after the second segment. When
-// more queues are active, share the worker one large segment at a time.
+// Align long loopback reads to whole send segments. Share the worker one
+// large segment at a time when several receive queues are active.
 pub(in super::super) fn read_limit(bulk: bool, mss: Option<NonZeroU16>) -> usize {
     limit_with_budget(bulk, mss, &BUDGET)
 }
@@ -75,6 +75,7 @@ enum Window {
     Eligible(u64),
     Enlarged {
         original: Option<usize>,
+        quiet_at: Instant,
         _permit: Permit,
     },
     #[default]
@@ -82,9 +83,18 @@ enum Window {
 }
 
 impl Window {
+    fn deadline(&self, dir: &super::super::Direction) -> Option<Instant> {
+        match self {
+            Self::Enlarged {
+                original: Some(_),
+                quiet_at,
+                ..
+            } if dir.pending.is_none() => Some(*quiet_at),
+            _ => None,
+        }
+    }
+
     fn restore(&mut self, transferred: u64, set_size: impl FnOnce(usize) -> std::io::Result<()>) {
-        // A failed restoration consumes the timer, but the socket may still
-        // own the enlarged queue. Keep its permit until the socket closes.
         if let Self::Enlarged { original, .. } = self
             && let Some(size) = original.take()
             && set_size(size).is_ok()
@@ -111,14 +121,27 @@ impl ReceiveWindows {
         }
     }
 
-    pub(super) fn update(&mut self, sockets: &[TcpStream; 2], duplex: &mut Duplex) {
+    pub(super) fn update(
+        &mut self,
+        sockets: &[TcpStream; 2],
+        duplex: &mut Duplex,
+        before: [u64; 2],
+    ) {
         for (i, window) in self.queues.iter_mut().enumerate() {
             let direction = &mut duplex.directions[i];
+            if direction.transferred == before[i] {
+                continue;
+            }
+            let quiet = duplex.idle - duplex.idle_timeout + QUIET;
+            if let Window::Enlarged { quiet_at, .. } = window {
+                *quiet_at = quiet;
+                continue;
+            }
             if let Window::Eligible(threshold) = *window
                 && direction.transferred >= threshold
                 && !direction.eof
             {
-                *window = reserve(&sockets[i], &BUDGET, direction.transferred);
+                *window = reserve(&sockets[i], &BUDGET, direction.transferred, quiet);
                 if self.both_loopback && matches!(window, Window::Enlarged { .. }) {
                     direction.loopback_mss = send_segment(&sockets[1 - i]);
                 }
@@ -126,31 +149,20 @@ impl ReceiveWindows {
         }
     }
 
-    // A worker with no other events must still return its share of the budget.
-    // A blocked writer already has a deadline and must drain its suffix first.
+    // A long download must not pin an idle upload queue. Each active writer
+    // gets its own quiet period, and a blocked writer must drain first.
     pub(super) fn reclaim_at(&self, duplex: &Duplex) -> Option<Instant> {
         self.queues
             .iter()
             .zip(&duplex.directions)
-            .any(|(window, dir)| {
-                matches!(
-                    window,
-                    Window::Enlarged {
-                        original: Some(_),
-                        ..
-                    }
-                ) && dir.pending.is_none()
-            })
-            .then(|| duplex.idle - duplex.idle_timeout + QUIET)
+            .filter_map(|(window, dir)| window.deadline(dir))
+            .min()
     }
 
     pub(super) fn reclaim(&mut self, sockets: &[TcpStream; 2], duplex: &mut Duplex, now: Instant) {
-        if self.reclaim_at(duplex).is_none_or(|at| at > now) {
-            return;
-        }
         for (i, window) in self.queues.iter_mut().enumerate() {
             let direction = &mut duplex.directions[i];
-            if direction.pending.is_none() {
+            if window.deadline(direction).is_some_and(|at| at <= now) {
                 window.restore(direction.transferred, |size| {
                     SockRef::from(&sockets[i]).set_recv_buffer_size(size)
                 });
@@ -162,9 +174,12 @@ impl ReceiveWindows {
     }
 }
 
-fn reserve(socket: &TcpStream, budget: &'static Budget, transferred: u64) -> Window {
-    // Decline without touching Winsock when saturated. Any subsequent failure
-    // drops the permit before the worker returns to its readiness loop.
+fn reserve(
+    socket: &TcpStream,
+    budget: &'static Budget,
+    transferred: u64,
+    quiet_at: Instant,
+) -> Window {
     let Some(permit) = budget.acquire() else {
         return Window::Eligible(transferred.saturating_add(RETRY_BYTES));
     };
@@ -172,14 +187,20 @@ fn reserve(socket: &TcpStream, budget: &'static Budget, transferred: u64) -> Win
     let Ok(original) = socket.recv_buffer_size() else {
         return Window::Unchanged;
     };
-    if original == 0 || original >= QUEUE_SIZE {
+    let target = if budget.remaining() < DIRECTIONS - 2 {
+        SHARED_QUEUE_SIZE
+    } else {
+        QUEUE_SIZE
+    };
+    if original == 0 || original >= target {
         return Window::Unchanged;
     }
-    if socket.set_recv_buffer_size(QUEUE_SIZE).is_err() {
+    if socket.set_recv_buffer_size(target).is_err() {
         return Window::Unchanged;
     }
     Window::Enlarged {
         original: Some(original),
+        quiet_at,
         _permit: permit,
     }
 }
@@ -189,6 +210,10 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
     use std::time::Duration;
+
+    fn reserve_for_test(socket: &TcpStream, budget: &'static Budget, transferred: u64) -> Window {
+        reserve(socket, budget, transferred, Instant::now() + QUIET)
+    }
 
     fn pair() -> [TcpStream; 2] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -260,7 +285,7 @@ mod tests {
         for direction in &mut duplex.directions {
             direction.transferred = THRESHOLD + 2 * RETRY_BYTES;
         }
-        queues.update(&sockets, &mut duplex);
+        queues.update(&sockets, &mut duplex, [0; 2]);
         assert!(
             duplex
                 .directions
@@ -284,18 +309,21 @@ mod tests {
         let [a, b] = pair();
         let other = SockRef::from(&b);
         let initial = other.recv_buffer_size().unwrap();
-        let permit = reserve(&a, &ONE, THRESHOLD);
+        let permit = reserve_for_test(&a, &ONE, THRESHOLD);
         assert!(matches!(permit, Window::Enlarged { .. }));
         assert!(SockRef::from(&a).recv_buffer_size().unwrap() >= QUEUE_SIZE);
         assert!(
-            matches!(reserve(&b, &ONE, THRESHOLD), Window::Eligible(next) if next == THRESHOLD + RETRY_BYTES)
+            matches!(reserve_for_test(&b, &ONE, THRESHOLD), Window::Eligible(next) if next == THRESHOLD + RETRY_BYTES)
         );
         assert_eq!(other.recv_buffer_size().unwrap(), initial);
         drop(a);
         drop(permit);
         other.set_recv_buffer_size(2 * QUEUE_SIZE).unwrap();
         let large = other.recv_buffer_size().unwrap();
-        assert!(matches!(reserve(&b, &ONE, THRESHOLD), Window::Unchanged));
+        assert!(matches!(
+            reserve_for_test(&b, &ONE, THRESHOLD),
+            Window::Unchanged
+        ));
         assert_eq!(other.recv_buffer_size().unwrap(), large);
         assert!(ONE.acquire().is_some());
     }
@@ -308,6 +336,7 @@ mod tests {
             queues: [
                 Window::Enlarged {
                     original: Some(65536),
+                    quiet_at: duplex.idle,
                     _permit: ONE.acquire().unwrap(),
                 },
                 Window::Unchanged,
@@ -335,8 +364,8 @@ mod tests {
         let mut duplex = Duplex::new(Duration::from_secs(1), Default::default());
         let mut queues = ReceiveWindows {
             queues: [
-                reserve(&sockets[0], &ONE, THRESHOLD),
-                reserve(&sockets[1], &ONE, THRESHOLD),
+                reserve_for_test(&sockets[0], &ONE, THRESHOLD),
+                reserve_for_test(&sockets[1], &ONE, THRESHOLD),
             ],
             ..Default::default()
         };
@@ -357,9 +386,61 @@ mod tests {
         duplex.directions[0].pending = None;
         queues.reclaim(&sockets, &mut duplex, at);
         assert!(matches!(
-            reserve(&sockets[1], &ONE, THRESHOLD + RETRY_BYTES),
+            reserve_for_test(&sockets[1], &ONE, THRESHOLD + RETRY_BYTES),
             Window::Enlarged { .. }
         ));
+    }
+
+    #[test]
+    fn extra_loopback_queues_stay_within_the_process_budget() {
+        static POOL: Budget = Budget::new(DIRECTIONS);
+        let [first, second] = pair();
+        let [third, spare] = pair();
+        let sizes = [&first, &second, &third];
+        let queues = sizes.map(|socket| reserve_for_test(socket, &POOL, THRESHOLD));
+        assert_eq!(POOL.remaining(), DIRECTIONS - 3);
+        assert_eq!(
+            sizes.map(|s| SockRef::from(s).recv_buffer_size().unwrap()),
+            [QUEUE_SIZE, QUEUE_SIZE, SHARED_QUEUE_SIZE]
+        );
+        let rest: Vec<_> = (3..DIRECTIONS).map(|_| POOL.acquire().unwrap()).collect();
+        let initial = SockRef::from(&spare).recv_buffer_size().unwrap();
+        assert!(matches!(
+            reserve_for_test(&spare, &POOL, THRESHOLD),
+            Window::Eligible(_)
+        ));
+        assert_eq!(SockRef::from(&spare).recv_buffer_size().unwrap(), initial);
+        drop((first, second, third, queues, rest));
+        assert_eq!(POOL.remaining(), DIRECTIONS);
+    }
+
+    #[test]
+    fn a_continuous_download_releases_the_quiet_upload_queue() {
+        let sockets = pair();
+        let mut queues = ReceiveWindows::new([Ipv4Addr::LOCALHOST.into(); 2]);
+        let mut duplex = Duplex::new(Duration::from_secs(1), Default::default());
+        let sizes = || {
+            sockets
+                .each_ref()
+                .map(|s| SockRef::from(s).recv_buffer_size().unwrap())
+        };
+        let initial = sizes();
+        for direction in &mut duplex.directions {
+            direction.transferred = THRESHOLD;
+        }
+        queues.update(&sockets, &mut duplex, [0; 2]);
+        let first = queues.reclaim_at(&duplex).unwrap();
+        duplex.idle += QUIET / 2;
+        duplex.directions[1].transferred += 65536;
+        queues.update(&sockets, &mut duplex, [THRESHOLD; 2]);
+        assert_eq!(queues.reclaim_at(&duplex), Some(first));
+        queues.reclaim(&sockets, &mut duplex, first);
+        assert_eq!(sizes()[0], initial[0]);
+        assert!(sizes()[1] >= QUEUE_SIZE);
+        assert_eq!(queues.reclaim_at(&duplex), Some(first + QUIET / 2));
+        queues.reclaim(&sockets, &mut duplex, first + QUIET / 2);
+        assert_eq!(sizes(), initial);
+        assert_eq!(queues.reclaim_at(&duplex), None);
     }
 
     #[test]
@@ -374,12 +455,12 @@ mod tests {
         };
         let initial = sizes();
         duplex.directions[0].transferred = THRESHOLD - 1;
-        queues.update(&sockets, &mut duplex);
+        queues.update(&sockets, &mut duplex, [0; 2]);
         assert_eq!(sizes(), initial);
         duplex.directions[0].transferred = THRESHOLD;
         duplex.directions[1].transferred = THRESHOLD;
         duplex.directions[1].eof = true;
-        queues.update(&sockets, &mut duplex);
+        queues.update(&sockets, &mut duplex, [0; 2]);
         assert_eq!(duplex.directions[0].loopback_mss, send_segment(&sockets[1]));
         assert_eq!(duplex.directions[1].loopback_mss, None);
         assert!(sizes()[0] >= QUEUE_SIZE);
@@ -393,10 +474,10 @@ mod tests {
         assert_eq!(sizes(), initial);
         assert_eq!(queues.reclaim_at(&duplex), None);
         duplex.directions[0].transferred += THRESHOLD - 1;
-        queues.update(&sockets, &mut duplex);
+        queues.update(&sockets, &mut duplex, [0; 2]);
         assert_eq!(sizes(), initial);
         duplex.directions[0].transferred += 1;
-        queues.update(&sockets, &mut duplex);
+        queues.update(&sockets, &mut duplex, [0; 2]);
         assert!(sizes()[0] >= QUEUE_SIZE);
     }
 }

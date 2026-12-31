@@ -192,7 +192,7 @@ mach2 = "0.8.1"
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.192", default-features = false, optional = true }
 
-[target.'cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "ios", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
 fastun = { version = "0.2.0", default-features = false, features = [
     "std",
 ], optional = true }

@@ -3,10 +3,7 @@ use super::{
     CorduitError, Result, TunStatus, client_dns_policy, tun_proxy_addr, tun_proxy_credentials,
     with_instance,
 };
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
-))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 use crate::netstack::ebpf::{SocketMarkRoutes, UidSelection};
 use crate::netstack::{RouteManager, TunConfig, TunDevice, TunPacketProcessor};
 use parking_lot::Mutex;
@@ -19,15 +16,11 @@ pub(crate) struct Runtime {
     pub(crate) processor: Option<Arc<TunPacketProcessor>>,
     pub(crate) task: Option<JoinHandle<()>>,
     pub(crate) routes: Option<RouteManager>,
-    #[cfg(any(
-        target_os = "android",
-        all(target_os = "linux", not(target_env = "ohos"))
-    ))]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    packet_filter: Option<super::apple_pf::Anchor>,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     allow_uid_policy: bool,
-    #[cfg(any(
-        target_os = "android",
-        all(target_os = "linux", not(target_env = "ohos"))
-    ))]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     uid_policy: Option<SocketMarkRoutes>,
     previous_mode: Option<i32>,
     error: Option<String>,
@@ -47,10 +40,14 @@ impl Runtime {
     }
 
     fn restore_routes(&mut self) -> Result<()> {
-        #[cfg(any(
-            target_os = "android",
-            all(target_os = "linux", not(target_env = "ohos"))
-        ))]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        if let Some(anchor) = &mut self.packet_filter {
+            anchor
+                .remove()
+                .map_err(|e| CorduitError::Routing(e.to_string()))?;
+            self.packet_filter = None;
+        }
+        #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(policy) = &mut self.uid_policy {
             policy
                 .stop()
@@ -85,13 +82,10 @@ impl Runtime {
 }
 
 /// Attach an explicit cgroup v2 UID policy to the running native TUN created
-/// with `auto-route: false` on Linux or rooted Android. Call from the TUN's network namespace. Reserve
+/// with `auto-route: false` on Linux or privileged Android/HarmonyOS. Call from the TUN's network namespace. Reserve
 /// the mark bit, table and rule priority before use. Normal shutdown and
 /// packet worker failure remove the policy before releasing the adapter.
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
-))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 pub fn attach_tun_uid_policy(
     cgroup: &std::fs::File,
     table: u32,
@@ -121,10 +115,7 @@ pub fn attach_tun_uid_policy(
 
 /// Stop marking new sockets. The policy routes stay active for existing
 /// marked sockets until TUN shutdown. Repeated detaches are harmless.
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", not(target_env = "ohos"))
-))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 pub fn detach_tun_uid_policy() {
     let _guard = super::TUN_LIFECYCLE_LOCK.lock();
     if let Some(policy) = &mut RUNTIME.lock().uid_policy {
@@ -190,6 +181,8 @@ pub(super) fn start(mode: i32, mut config: TunConfig) -> Result<()> {
     if let Some(mtu) = settings.mtu {
         config.mtu = mtu;
     }
+    #[cfg(target_env = "ohos")]
+    settings.validate_host(config.mtu)?;
     if let Some(name) = settings.device {
         if config.name != default_config().name && config.name != name {
             return Err(CorduitError::Config(
@@ -225,12 +218,13 @@ pub(super) fn start(mode: i32, mut config: TunConfig) -> Result<()> {
     )
 }
 
-/// Open a dual-stack fastun device from a rooted Android process. After it
-/// starts, attach the cgroup policy with `attach_tun_uid_policy`.
+/// Create an exclusive kernel TUN on rooted Android or a privileged HarmonyOS
+/// system image. After startup, attach the policy with `attach_tun_uid_policy`.
 /// The same process API owns the proxy and packet workers. Call
 /// `disable_tun_mode` to remove policy routes before closing the device.
-#[cfg(target_os = "android")]
-pub fn start_rooted_android_tun(mode: &str, ipv6: ipnet::Ipv6Net) -> Result<TunStatus> {
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub fn start_privileged_mobile_tun(mode: &str, ipv6: ipnet::Ipv6Net) -> Result<TunStatus> {
+    #[cfg(target_os = "android")]
     // SAFETY: Both calls take no arguments and return the current credentials.
     if unsafe { libc::getuid() != 0 || libc::geteuid() != 0 } {
         return Err(network_error("Rooted Android TUN requires UID 0"));
@@ -244,34 +238,77 @@ pub fn start_rooted_android_tun(mode: &str, ipv6: ipnet::Ipv6Net) -> Result<TunS
         || ip.to_ipv4_mapped().is_some()
     {
         return Err(CorduitError::Config(
-            "Invalid IPv6 address for rooted Android TUN".into(),
+            "Invalid IPv6 address for the native TUN".into(),
         ));
     }
     let mode = super::parse_proxy_mode(mode)?;
     let _guard = super::TUN_LIFECYCLE_LOCK.lock();
-    if super::tun_attached()
-        || crate::netstack::get_android_vpn_fd() >= 0
-        || crate::netstack::has_protect_callback()
-    {
+    #[cfg(target_os = "android")]
+    let registered = crate::netstack::get_android_vpn_fd() >= 0;
+    #[cfg(target_env = "ohos")]
+    let registered =
+        crate::netstack::get_ohos_vpn_fd() >= 0 || crate::netstack::is_ohos_process_protected();
+    if super::tun_attached() || registered || crate::netstack::has_protect_callback() {
         return Err(network_error(
-            "Stop the current Android tunnel and clear VPN registration first",
+            "Stop the current tunnel and clear host VPN registration first",
         ));
     }
     let settings = with_instance(|engine| Ok(engine.config().general.tun.clone()))?;
     if settings.enable || settings.auto_route || settings.interface.is_some() {
         return Err(CorduitError::Config(
-            "Rooted Android TUN requires explicit activation, auto-route disabled and OS-managed egress".into(),
+            "Native mobile TUN requires explicit activation, auto-route disabled and OS-managed egress".into(),
         ));
     }
     let mut config = default_config();
-    if let Some(name) = settings.device {
-        config.name = name;
-    }
+    config.name = settings.device.unwrap_or_else(|| "corduit0".into());
     if let Some(mtu) = settings.mtu {
         config.mtu = mtu;
     }
     launch(mode, config, |device| device.start_rooted(ipv6))?;
     Ok(status())
+}
+
+/// Adopt a real, configured utun control socket lent by a privileged host.
+/// The host owns addresses, routes and the original descriptor. Packet Tunnel
+/// extensions use the public packet flow ABI instead of obtaining private FDs.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub fn start_apple_utun(mode: &str, fd: std::os::fd::BorrowedFd<'_>) -> Result<TunStatus> {
+    let mode = super::parse_proxy_mode(mode)?;
+    let _guard = super::TUN_LIFECYCLE_LOCK.lock();
+    if super::tun_attached() || crate::netstack::get_ios_vpn_fd() >= 0 {
+        return Err(network_error("Clear the previous Apple VPN session first"));
+    }
+    let owned = fd.try_clone_to_owned().map_err(network_error)?;
+    launch(mode, default_config(), |device| device.start_utun(owned))?;
+    Ok(status())
+}
+
+/// Enforce a per-user egress policy on an active native Apple utun. Requires
+/// an enabled PF ruleset with a host-provisioned `org.corduit/*` filter anchor.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub fn set_apple_tun_uid_guard(users: &[u32]) -> Result<()> {
+    let _guard = super::TUN_LIFECYCLE_LOCK.lock();
+    let mut state = RUNTIME.lock();
+    if users.is_empty() {
+        if let Some(anchor) = &mut state.packet_filter {
+            anchor
+                .remove()
+                .map_err(|e| CorduitError::Routing(e.to_string()))?;
+            state.packet_filter = None;
+        }
+        return Ok(());
+    }
+    if !state.healthy() || state.error.is_some() || state.packet_filter.is_some() {
+        return Err(CorduitError::Routing(
+            "Expected an active utun without a PF policy".into(),
+        ));
+    }
+    let name = &state.device.as_ref().expect("healthy device").config().name;
+    state.packet_filter = Some(
+        super::apple_pf::Anchor::install(name, users)
+            .map_err(|e| CorduitError::Routing(e.to_string()))?,
+    );
+    Ok(())
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -344,7 +381,7 @@ fn launch(
     })?;
     crate::netstack::solidtcp::stack::verify_socks_inbound(proxy, credentials.as_ref())
         .map_err(network_error)?;
-    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    #[cfg(target_os = "ios")]
     settings.validate_host(config.mtu)?;
     #[cfg(any(
         target_os = "macos",
@@ -360,6 +397,8 @@ fn launch(
     let mut device = TunDevice::with_config(config).map_err(network_error)?;
     stop(false)?;
     open(&mut device).map_err(network_error)?;
+    #[cfg(target_os = "ios")]
+    settings.validate_host(device.config().mtu)?;
     let tx = device
         .get_sender()
         .ok_or_else(|| network_error("Missing TUN sender"))?;
@@ -446,15 +485,11 @@ fn launch(
         processor: Some(processor),
         task: Some(task),
         routes,
-        #[cfg(any(
-            target_os = "android",
-            all(target_os = "linux", not(target_env = "ohos"))
-        ))]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        packet_filter: None,
+        #[cfg(any(target_os = "android", target_os = "linux"))]
         allow_uid_policy: !settings.auto_route,
-        #[cfg(any(
-            target_os = "android",
-            all(target_os = "linux", not(target_env = "ohos"))
-        ))]
+        #[cfg(any(target_os = "android", target_os = "linux"))]
         uid_policy: None,
         previous_mode: Some(crate::engine::get_runtime_proxy_mode()),
         error: None,

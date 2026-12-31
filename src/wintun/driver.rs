@@ -141,7 +141,7 @@ pub(super) fn check_native_architecture() -> Result<(), u32> {
 
 pub fn install() -> Result<(), u32> {
     check_native_architecture()?;
-    if has_compatible_driver()? {
+    if has_compatible_driver().map_err(|code| logger::error_code(code, "Wintun driver lookup"))? {
         return Ok(());
     }
     // Stage into the driver store before asking PnP for a new adapter. There
@@ -242,7 +242,10 @@ impl StagingDirectory {
         let error = sys::last_error();
         unsafe { LocalFree(descriptor) };
         if created == 0 {
-            return Err(error);
+            return Err(logger::error_code(
+                error,
+                "CreateDirectoryW for Wintun staging",
+            ));
         }
         let paths = ["wintun.cat", "wintun.sys", "wintun.inf"].map(|name| dir.join(name));
         Ok(Self { dir, paths })

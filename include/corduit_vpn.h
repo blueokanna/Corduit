@@ -32,9 +32,24 @@ int32_t corduit_packet_flow_submit(uint64_t id, const uint8_t *data, size_t len)
 int32_t corduit_packet_flow_read(uint64_t id, uint8_t *out, size_t capacity, uint32_t timeout_ms);
 /* Returns 0 on success. A stale session ID returns -1 and leaves the new flow intact. */
 int32_t corduit_packet_flow_stop(uint64_t id);
+/* Privileged hosts with a real utun. Supply a configured, borrowed control
+ * socket and mode 1..3. Install the UID policy only with an active PF anchor.
+ * Pass NULL and 0 to detach. Stop with disable_tun_mode before closing the fd. */
+int32_t corduit_apple_utun_start(int32_t fd, int32_t mode);
+int32_t corduit_apple_utun_uid_guard(const uint32_t *users, size_t count);
+#if defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* Private to a transparent proxy extension. Treat the returned credentials as
+ * secrets. See the wire format in src/ffi/vpn.rs. Returns length or -1. */
+int32_t corduit_transparent_endpoint(uint8_t *out, size_t capacity);
+#endif
 #endif
 
 #ifdef __OHOS__
+/* Dedicated extension process on API 22+. Call only after protectProcessNet
+ * succeeds. The profile is borrowed UTF-8. Keep the host fd open until stop
+ * returns zero. A zero session ID reports failed startup. */
+uint64_t corduit_ohos_extension_start(int32_t fd, const uint8_t *profile, size_t len);
+int32_t corduit_ohos_extension_stop(uint64_t id);
 /* Report true only after protectProcessNet succeeds. Otherwise install a
  * thread-safe synchronous protect callback before starting the VPN. The fd is
  * borrowed. The callback must never close it or re-enter the registration API.

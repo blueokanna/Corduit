@@ -20,7 +20,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
 /// All mutable session state is confined to `queue`. Asynchronous NE callbacks
 /// must match both the owning session object and its pending operation.
-private final class TunnelHost: @unchecked Sendable {
+final class TunnelHost: @unchecked Sendable {
     typealias Start = @Sendable (Error?) -> Void
     typealias Stop = @Sendable () -> Void
     enum Failure: Error { case busy, profileUnavailable, cancelled, settingsTimeout }
@@ -129,7 +129,7 @@ private final class TunnelHost: @unchecked Sendable {
         for stop in session.stops { stop() }
     }
 
-    private static func profile(_ reference: Data?, _ managedID: UUID?) throws -> Data {
+    static func profile(_ reference: Data?, _ managedID: UUID?) throws -> Data {
         var query: [String: Any]
         if let managedID {
             guard reference == nil else { throw Failure.profileUnavailable }

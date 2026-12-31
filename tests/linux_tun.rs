@@ -7,9 +7,9 @@
     )
 ))]
 
+use corduit::api;
 #[cfg(target_os = "linux")]
 use corduit::{
-    api,
     common::socket::udp_bind_for,
     netstack::{RouteManager, TunConfig, TunDevice, route::DesktopRouteOptions},
 };
@@ -17,9 +17,9 @@ use corduit::{
 use courierust::courierust_net::outbound;
 #[cfg(target_os = "linux")]
 use std::io::{Read, Write};
-use std::net::{IpAddr, UdpSocket};
 #[cfg(target_os = "linux")]
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
@@ -33,7 +33,6 @@ mod ebpf;
 #[path = "linux_tun/localsend.rs"]
 mod localsend;
 #[path = "linux_tun/tproxy.rs"]
-#[cfg(target_os = "linux")]
 mod tproxy;
 #[cfg(target_os = "linux")]
 mod tun_peer;

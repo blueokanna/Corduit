@@ -356,9 +356,11 @@ fn compile_matcher(rule: &RuleConfig, depth: usize, budget: &mut wasm::Budget) -
         RuleType::SrcPort | RuleType::DstPort | RuleType::InPort => {
             Matcher::Ports(compile_port_ranges(&rule.payload)?.into_boxed_slice())
         }
-        RuleType::Uid | RuleType::Dscp | RuleType::IpAsn | RuleType::SrcIpAsn => {
-            compile_numbers(rule_type, &rule.payload)?
-        }
+        RuleType::Uid
+        | RuleType::ProcessPid
+        | RuleType::Dscp
+        | RuleType::IpAsn
+        | RuleType::SrcIpAsn => compile_numbers(rule_type, &rule.payload)?,
         RuleType::And | RuleType::Or | RuleType::Not | RuleType::SubRule => {
             Matcher::Children(children.into_boxed_slice())
         }
@@ -396,7 +398,6 @@ fn compile_rule(
     let matcher = compile_matcher(rule, depth, budget)?;
     let rule_type = rule.rule_type;
     let pattern = if rule_type == RuleType::Wasm {
-        // Do not retain a second copy of the module or log its bytes.
         String::new()
     } else if matches!(
         rule_type,
@@ -451,7 +452,10 @@ fn compile_numbers(kind: RuleType, pattern: &str) -> Result<Matcher> {
         let (lo, hi) = (number(a)?, number(b)?);
         if lo > hi
             || (kind == RuleType::Dscp && hi > 63)
-            || (matches!(kind, RuleType::IpAsn | RuleType::SrcIpAsn) && lo == 0)
+            || (matches!(
+                kind,
+                RuleType::ProcessPid | RuleType::IpAsn | RuleType::SrcIpAsn
+            ) && lo == 0)
         {
             return Err(invalid());
         }
