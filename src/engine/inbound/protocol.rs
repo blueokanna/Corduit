@@ -100,27 +100,34 @@ fn pem(path: &str) -> Result<String> {
 }
 
 fn bind_pair(listen: &str, port: u16, name: &str) -> Result<(TcpListener, SocketAddr, UdpSocket)> {
-    if port != 0 {
-        let (tcp, addr) = bind_tcp_listener(listen, port, name)?;
-        return Ok((tcp, addr, UdpSocket::bind(addr)?));
-    }
-    let addr = parse_listen_addr(listen, 0)?;
-    bind_ephemeral_pair(
-        || UdpSocket::bind(addr),
-        |port| bind_tcp_listener(listen, port, name),
-    )
+    let addr = parse_listen_addr(listen, port)?;
+    bind_pair_with(addr, UdpSocket::bind, |port| {
+        bind_tcp_listener(listen, port, name)
+    })
 }
 
-fn bind_ephemeral_pair(
-    mut bind_udp: impl FnMut() -> std::io::Result<UdpSocket>,
+/// On Windows, consecutive UDP ports can all fall in a reserved TCP range.
+/// For port zero, let the other transport choose after a conflicting bind.
+fn bind_pair_with(
+    listen: SocketAddr,
+    mut bind_udp: impl FnMut(SocketAddr) -> std::io::Result<UdpSocket>,
     mut bind_tcp: impl FnMut(u16) -> Result<(TcpListener, SocketAddr)>,
 ) -> Result<(TcpListener, SocketAddr, UdpSocket)> {
     use std::io::ErrorKind;
-    let mut attempts_left = 16;
+
+    let mut udp_first = listen.port() == 0;
+    let mut attempts_left = if udp_first { 16 } else { 1 };
     loop {
-        let udp = bind_udp()?;
-        match bind_tcp(udp.local_addr()?.port()) {
-            Ok((tcp, addr)) => return Ok((tcp, addr, udp)),
+        let pair = if udp_first {
+            let udp = bind_udp(listen)?;
+            bind_tcp(udp.local_addr()?.port()).map(|(tcp, addr)| (tcp, addr, udp))
+        } else {
+            let (tcp, addr) = bind_tcp(listen.port())?;
+            bind_udp(addr)
+                .map(|udp| (tcp, addr, udp))
+                .map_err(Error::from)
+        };
+        match pair {
             Err(e)
                 if attempts_left > 1
                     && e.io_cause().is_some_and(|cause| {
@@ -129,8 +136,9 @@ fn bind_ephemeral_pair(
                     }) =>
             {
                 attempts_left -= 1;
+                udp_first = !udp_first;
             }
-            Err(e) => return Err(e),
+            result => return result,
         }
     }
 }

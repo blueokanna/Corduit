@@ -251,25 +251,55 @@ fn loopback_pair() -> (TcpListener, SocketAddr, UdpSocket) {
 
 #[test]
 fn ephemeral_pair_releases_udp_and_reselects_on_tcp_conflict() {
+    let listen = SocketAddr::from(([127, 0, 0, 1], 0));
     let (_busy, conflict, first_udp) = loopback_pair();
-    let (tcp_reservation, available, next_udp) = loopback_pair();
-    drop(tcp_reservation);
+    let (next_tcp, available, next_udp) = loopback_pair();
     let mut first_udp = Some(first_udp);
+    let mut next_tcp = Some(next_tcp);
     let mut next_udp = Some(next_udp);
-    let (tcp, addr, udp) = bind_ephemeral_pair(
-        || {
+    let (tcp, addr, udp) = bind_pair_with(
+        listen,
+        |addr| {
             if let Some(socket) = first_udp.take() {
+                assert_eq!(addr, listen);
                 return Ok(socket);
             }
-            let _released = UdpSocket::bind(conflict)?;
+            assert_eq!(addr, available);
             Ok(next_udp.take().expect("expected one retry"))
         },
-        |port| bind_tcp_listener("127.0.0.1", port, "test"),
+        |port| {
+            if port != 0 {
+                assert_eq!(port, conflict.port());
+                return bind_tcp_listener("127.0.0.1", port, "test");
+            }
+            let _released = UdpSocket::bind(conflict)?;
+            Ok((next_tcp.take().expect("TCP should choose once"), available))
+        },
     )
     .unwrap();
     assert_eq!(addr, available);
     assert_eq!(tcp.local_addr().unwrap(), addr);
     assert_eq!(udp.local_addr().unwrap(), addr);
+}
+
+#[test]
+fn ephemeral_pair_returns_unrelated_errors_immediately() {
+    let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut attempts = 0;
+    let error = bind_pair_with(listen, UdpSocket::bind, |port| {
+        assert_ne!(port, 0);
+        attempts += 1;
+        Err(Error::network_io(
+            "test TCP bind",
+            io::ErrorKind::AddrNotAvailable.into(),
+        ))
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.io_cause().unwrap().kind(),
+        io::ErrorKind::AddrNotAvailable
+    );
+    assert_eq!(attempts, 1);
 }
 
 #[cfg(windows)]
@@ -286,22 +316,48 @@ fn windows_port_conflicts_preserve_fixed_ports_and_bound_ephemeral_retries() {
     });
     let error = bind_pair("127.0.0.1", conflict, "test").unwrap_err();
     assert!(matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
-    let _released = TcpListener::bind(("127.0.0.1", conflict)).unwrap();
+    drop(TcpListener::bind(("127.0.0.1", conflict)).unwrap());
 
-    let mut attempts = 0;
-    let error = bind_ephemeral_pair(
-        || UdpSocket::bind("127.0.0.1:0"),
-        |_| {
-            attempts += 1;
-            Err(Error::network_io(
-                "test TCP bind",
-                io::Error::from_raw_os_error(10013),
-            ))
+    // Make each transport choose a port owned exclusively by the other one.
+    let (reserved, _tcp) = reserve_test_port(|port| {
+        let wildcard = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        wildcard.set_exclusive_address(true)?;
+        wildcard.bind(&SocketAddr::from(([0; 4], port)).into())?;
+        let _udp = UdpSocket::bind(("127.0.0.1", port))?;
+        Ok((port, wildcard))
+    });
+    let error = bind_pair("127.0.0.1", reserved, "test").unwrap_err();
+    assert_eq!(error.io_cause().unwrap().raw_os_error(), Some(10013));
+
+    let mut udp_first = 0;
+    let mut tcp_first = 0;
+    let error = bind_pair_with(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        |mut addr| {
+            if addr.port() == 0 {
+                udp_first += 1;
+                addr.set_port(reserved);
+            } else {
+                assert_eq!(addr.port(), conflict);
+            }
+            UdpSocket::bind(addr)
+        },
+        |port| {
+            let port = if port == 0 {
+                tcp_first += 1;
+                conflict
+            } else {
+                assert_eq!(port, reserved);
+                port
+            };
+            bind_tcp_listener("127.0.0.1", port, "test")
         },
     )
     .unwrap_err();
     assert_eq!(error.io_cause().unwrap().raw_os_error(), Some(10013));
-    assert_eq!(attempts, 16);
+    assert_eq!((udp_first, tcp_first), (8, 8));
+    let _released_tcp = TcpListener::bind(("127.0.0.1", conflict)).unwrap();
+    let _released_udp = UdpSocket::bind(("127.0.0.1", reserved)).unwrap();
 }
 
 struct Fixture {
@@ -380,6 +436,13 @@ impl Fixture {
             ]
             .into();
         }
+        // The TCP-only test needs to prove that UDP stays free on this port.
+        // A TCP port selected by the OS may already be reserved for UDP.
+        let reservation = (kind == InboundType::Shadowsocks && !udp).then(|| {
+            let (port, sockets) = reserve_tcp_udp();
+            inbound.port = port;
+            sockets
+        });
         let listener = ProtocolInbound::new(
             inbound,
             proxy.router(),
@@ -387,6 +450,7 @@ impl Fixture {
             Arc::new(RwLock::new(true)),
             &SaltHistories::default(),
         );
+        let _udp_guard = reservation.map(|(_, udp)| udp);
         listener.start().unwrap();
         let addr = listener.running.lock().as_ref().unwrap().listener.addr();
         dir.close().unwrap(); // Handshakes must use only the identity loaded at start.
