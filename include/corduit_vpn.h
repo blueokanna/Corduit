@@ -61,4 +61,9 @@ void corduit_ohos_set_protector(bool (*protect)(int32_t fd));
 #ifdef __cplusplus
 }
 #endif
+
+#if defined(__OBJC__) && defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#include "corduit_macos_proxy.h"
+#endif
+
 #endif

@@ -32,11 +32,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider, @unchecked Sen
             do {
                 let proxy = try LocalProxy()
                 let settings = NETransparentProxyNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-                settings.includedNetworkRules = [NENetworkRule(remoteNetwork: nil, remotePrefix: 0,
-                    localNetwork: nil, localPrefix: 0, protocol: .any, direction: .outbound)]
+                settings.includedNetworkRules = [corduit_transparent_outbound_rule()]
                 settings.excludedNetworkRules = [("127.0.0.0", 8), ("::1", 128)].map { host, width in
-                    NENetworkRule(destinationNetwork: NWHostEndpoint(hostname: host, port: "0"),
-                                  prefix: width, protocol: .any)
+                    corduit_transparent_excluded_network(host, width)
                 }
                 self.setTunnelNetworkSettings(settings) { error in
                     self.queue.async { self.complete(stamp, proxy, error) }
@@ -79,7 +77,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider, @unchecked Sen
         guard flow is NEAppProxyTCPFlow || flow is NEAppProxyUDPFlow else { return false }
         // Never return false for an admitted flow on resource or dial failure.
         // NETransparentProxyProvider would send it directly to its destination.
-        queue.async {
+        queue.async { [self] in
             guard let endpoint = self.endpoint, self.sessions.count < 256 else {
                 flow.closeReadWithError(Failure.capacity)
                 flow.closeWriteWithError(Failure.capacity)
@@ -215,8 +213,8 @@ private final class ProxySession: @unchecked Sendable {
     private func request() {
         let destination: Data
         if let tcp = flow as? NEAppProxyTCPFlow {
-            guard let remote = tcp.remoteEndpoint as? NWHostEndpoint,
-                  let address = Self.encode(remote, datagram: false) else { return stop(Failure.config) }
+            let remote = corduit_transparent_tcp_endpoint(tcp)
+            guard let address = Self.encode(remote, datagram: false) else { return stop(Failure.config) }
             destination = address
         } else {
             let host = Array("sp.udp-over-tcp.arpa".utf8)
@@ -225,14 +223,15 @@ private final class ProxySession: @unchecked Sendable {
         send(Data([5, 1, 0]) + destination) {
             self.exact(4) { header in
                 guard header.prefix(3) == Data([5, 0, 0]) else { return self.stop(Failure.protocolError) }
-                self.address(header[3], datagram: false) { _ in self.open() }
+                self.address(header[3], datagram: false) { _, _ in self.open() }
             }
         }
     }
 
-    private static func encode(_ endpoint: NWHostEndpoint, datagram: Bool) -> Data? {
-        guard let port = UInt16(endpoint.port), port > 0 else { return nil }
-        let host = endpoint.hostname
+    private static func encode(_ endpoint: Any, datagram: Bool) -> Data? {
+        var service: NSString?
+        guard let host = corduit_transparent_endpoint_host(endpoint, &service),
+              let service, let port = UInt16(service as String), port > 0 else { return nil }
         var result = Data()
         if let ip = IPv4Address(host) {
             result.append(datagram ? 0 : 1)
@@ -253,7 +252,7 @@ private final class ProxySession: @unchecked Sendable {
         return result
     }
 
-    private func address(_ type: UInt8, datagram: Bool, then next: @escaping @Sendable (NWHostEndpoint) -> Void) {
+    private func address(_ type: UInt8, datagram: Bool, then next: @escaping @Sendable (String, UInt16) -> Void) {
         let body: @Sendable (Int) -> Void = { size in
             self.exact(size + 2) { bytes in
                 let octets = bytes.prefix(size)
@@ -265,7 +264,7 @@ private final class ProxySession: @unchecked Sendable {
                 default: name = String(data: octets, encoding: .utf8)
                 }
                 guard let name, !name.isEmpty, !datagram || port != 0 else { return self.stop(Failure.protocolError) }
-                next(NWHostEndpoint(hostname: name, port: String(port)))
+                next(name, port)
             }
         }
         switch (datagram, type) {
@@ -277,7 +276,7 @@ private final class ProxySession: @unchecked Sendable {
     }
 
     private func open() {
-        flow.open(withLocalEndpoint: nil) { error in
+        corduit_transparent_open_flow(flow) { error in
             self.queue.async {
                 guard !self.closed else { return }
                 if let error { return self.stop(error) }
@@ -334,14 +333,13 @@ private final class ProxySession: @unchecked Sendable {
     }
 
     private func submit(_ udp: NEAppProxyUDPFlow) {
-        udp.readDatagrams { packets, peers, error in
+        corduit_transparent_read_datagrams(udp) { packets, peers, error in
             guard let packets, let peers, !packets.isEmpty, packets.count == peers.count else {
                 return self.queue.async { self.stop(error) }
             }
             var batch = Data()
             for (packet, peer) in zip(packets, peers) {
-                guard packet.count <= 65507, let endpoint = peer as? NWHostEndpoint,
-                      let address = Self.encode(endpoint, datagram: true),
+                guard packet.count <= 65507, let address = Self.encode(peer, datagram: true),
                       batch.count + address.count + 2 + packet.count <= 1024 * 1024 else {
                     return self.queue.async { self.stop(Failure.capacity) }
                 }
@@ -360,11 +358,11 @@ private final class ProxySession: @unchecked Sendable {
 
     private func receive(_ udp: NEAppProxyUDPFlow) {
         exact(1) { tag in
-            self.address(tag[0], datagram: true) { peer in
+            self.address(tag[0], datagram: true) { host, port in
                 self.exact(2) { length in
                     let size = Int(length[0]) << 8 | Int(length[1])
                     let deliver: @Sendable (Data) -> Void = { data in
-                        udp.writeDatagrams([data], sentBy: [peer]) { error in
+                        corduit_transparent_write_datagram(udp, data, host, String(port)) { error in
                             self.queue.async {
                                 guard !self.closed else { return }
                                 if let error { return self.stop(error) }
