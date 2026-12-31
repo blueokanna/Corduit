@@ -5,11 +5,12 @@
 //! handshake, routing, DIRECT outbound and the relay (one copy thread plus the
 //! connection's own thread) — over real sockets, no mocks.
 
+use crate::common::socket::reserve_test_port;
 use crate::engine::Corduit;
 use crate::engine::config::{
     Config, GeneralConfig, InboundConfig, InboundType, LogLevel, OutboundConfig, OutboundType,
 };
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
@@ -38,15 +39,19 @@ fn spawn_echo_server() -> SocketAddr {
     addr
 }
 
-/// Pick a likely-free loopback port.
-fn free_port() -> u16 {
-    // Bind port 0 to learn a free port, then drop the listener so the proxy
-    // can take it. A tiny race window is acceptable for a test.
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Profiles require a nonzero port. Let the engine itself reserve it so a
+/// concurrent listener cannot take it between a probe and startup.
+fn start_mixed(build: impl Fn(u16) -> Corduit) -> (Corduit, SocketAddr) {
+    reserve_test_port(|port| {
+        let engine = build(port);
+        engine.start().map_err(|error| {
+            let kind = error
+                .io_cause()
+                .map_or(io::ErrorKind::Other, io::Error::kind);
+            io::Error::new(kind, error)
+        })?;
+        Ok((engine, SocketAddr::from((Ipv4Addr::LOCALHOST, port))))
+    })
 }
 
 /// Build an isolated engine with one mixed inbound and a DIRECT outbound.
@@ -114,8 +119,8 @@ fn socks5_connect(proxy: SocketAddr, target: SocketAddr) -> TcpStream {
 
 #[test]
 fn failed_restart_keeps_existing_dial_handles_stopped() {
-    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = occupied.local_addr().unwrap().port();
+    let (port, occupied) =
+        reserve_test_port(|port| Ok((port, TcpListener::bind((Ipv4Addr::LOCALHOST, port))?)));
     let engine = engine_with_mixed_inbound(port);
     let dial = engine.dial_context();
     engine.stop().unwrap();
@@ -136,11 +141,7 @@ fn failed_restart_keeps_existing_dial_handles_stopped() {
 #[test]
 fn socks5_relays_to_echo_server() {
     let echo = spawn_echo_server();
-    let port = free_port();
-    let engine = engine_with_mixed_inbound(port);
-    engine.start().expect("engine starts");
-
-    let proxy: SocketAddr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+    let (engine, proxy) = start_mixed(engine_with_mixed_inbound);
     let mut stream = socks5_connect(proxy, echo);
 
     // Round-trip a few chunks through the bidirectional relay.
@@ -161,8 +162,6 @@ fn socks5_relays_to_echo_server() {
         assert_eq!(&buf[..], *payload, "echo must match payload");
     }
 
-    // Half-close the write side; the echo server sees EOF and closes, which
-    // lets the relay finish and the engine return the stream.
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut rest = Vec::new();
     let _ = stream.read_to_end(&mut rest);
@@ -173,11 +172,7 @@ fn socks5_relays_to_echo_server() {
 #[test]
 fn two_concurrent_socks5_connections() {
     let echo = spawn_echo_server();
-    let port = free_port();
-    let engine = engine_with_mixed_inbound(port);
-    engine.start().expect("engine starts");
-
-    let proxy: SocketAddr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+    let (engine, proxy) = start_mixed(engine_with_mixed_inbound);
     let mut handles = Vec::new();
     for i in 0..4 {
         handles.push(std::thread::spawn(move || {
@@ -204,24 +199,24 @@ fn socks5_udp_across_two_instances_pins_the_client_and_releases_both_controls() 
     use std::time::Instant;
 
     let wait = Duration::from_secs(5);
-    let upstream_port = free_port();
-    let mut exit = Config::import_yaml(&format!(
-        "mixed-port: {upstream_port}\nrules: ['MATCH,DIRECT']"
-    ))
-    .unwrap();
-    exit.config.dns.nameservers.clear();
-    exit.config
-        .dns
-        .hosts
-        .insert("echo.invalid".into(), "127.0.0.1".into());
-    let exit = Corduit::from_profile(exit).unwrap();
-    exit.start().unwrap();
-    let port = free_port();
-    let profile = Config::import_yaml(&format!(
-        "mixed-port: {port}\nproxies: [{{name: tunnel, type: socks5, server: 127.0.0.1, port: {upstream_port}}}]\nrules: ['MATCH,tunnel']"
-    )).unwrap();
-    let entry = Corduit::from_profile(profile).unwrap();
-    entry.start().unwrap();
+    let (exit, upstream) = start_mixed(|port| {
+        let mut profile =
+            Config::import_yaml(&format!("mixed-port: {port}\nrules: ['MATCH,DIRECT']")).unwrap();
+        profile.config.dns.nameservers.clear();
+        profile
+            .config
+            .dns
+            .hosts
+            .insert("echo.invalid".into(), "127.0.0.1".into());
+        Corduit::from_profile(profile).unwrap()
+    });
+    let (entry, proxy) = start_mixed(|port| {
+        let upstream_port = upstream.port();
+        let profile = Config::import_yaml(&format!(
+            "mixed-port: {port}\nproxies: [{{name: tunnel, type: socks5, server: 127.0.0.1, port: {upstream_port}}}]\nrules: ['MATCH,tunnel']"
+        )).unwrap();
+        Corduit::from_profile(profile).unwrap()
+    });
     let socket = || {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket.set_read_timeout(Some(wait)).unwrap();
@@ -229,7 +224,7 @@ fn socks5_udp_across_two_instances_pins_the_client_and_releases_both_controls() 
     };
     let client = socket();
     let origin = socket();
-    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut control = TcpStream::connect(proxy).unwrap();
     control.set_read_timeout(Some(wait)).unwrap();
     control.set_write_timeout(Some(wait)).unwrap();
     control.write_all(&[5, 1, 0]).unwrap();
@@ -294,8 +289,7 @@ fn stopped_engine_rejects_submissions_on_an_existing_udp_session() {
     use crate::engine::outbound::{TargetAddr, UdpReplySink};
     use std::net::UdpSocket;
 
-    let engine = engine_with_mixed_inbound(free_port());
-    engine.start().unwrap();
+    let (engine, _) = start_mixed(engine_with_mixed_inbound);
     let proxy = engine
         .proxy_manager()
         .outbound_manager()
@@ -338,20 +332,15 @@ fn direct_udp_exchange_roundtrip() {
         })
     };
 
-    // Use the public one-shot exchange helper directly.
     let reply =
         crate::common::socket::udp_exchange(&target, b"udp-ping", Duration::from_secs(5), None)
             .expect("udp exchange round-trips");
     assert_eq!(reply, b"udp-ping");
 }
 
-/// The engine must refuse an unknown inbound type rather than silently bind
-/// nothing, and stop must be idempotent.
 #[test]
 fn stop_is_idempotent() {
-    let port = free_port();
-    let engine = engine_with_mixed_inbound(port);
-    engine.start().expect("engine starts");
+    let (engine, _) = start_mixed(engine_with_mixed_inbound);
     engine.stop().expect("first stop");
     engine.stop().expect("second stop");
     assert!(!engine.is_running().unwrap());
@@ -380,8 +369,6 @@ fn spawn_http_origin(body: &'static str) -> SocketAddr {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             std::thread::spawn(move || {
-                // Read the request head only; `Connection: close` (sent by
-                // the proxy) means no body is expected.
                 let mut head = Vec::new();
                 let mut byte = [0u8; 1];
                 while stream.read_exact(&mut byte).is_ok() {
@@ -420,11 +407,7 @@ fn http_exchange(proxy: SocketAddr, request: &str) -> String {
 #[test]
 fn http_proxy_forwards_plain_requests() {
     let origin = spawn_http_origin("proxied-body");
-    let port = free_port();
-    let engine = engine_with_mixed_inbound(port);
-    engine.start().expect("engine starts");
-
-    let proxy = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+    let (engine, proxy) = start_mixed(engine_with_mixed_inbound);
     let response = http_exchange(
         proxy,
         &format!(
@@ -451,11 +434,7 @@ fn http_proxy_forwards_plain_requests() {
 #[test]
 fn http_proxy_tunnels_connect() {
     let echo = spawn_echo_server();
-    let port = free_port();
-    let engine = engine_with_mixed_inbound(port);
-    engine.start().expect("engine starts");
-
-    let proxy = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+    let (engine, proxy) = start_mixed(engine_with_mixed_inbound);
     let mut stream = TcpStream::connect(proxy).expect("connect to proxy");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))

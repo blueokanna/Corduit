@@ -206,7 +206,6 @@ impl InboundListener for ProtocolInbound {
                 return;
             }
             if server.serve(client).is_err() {
-                // Client data, including malformed authentication bytes, stays private.
                 tracing::debug!(protocol = label, "Inbound connection ended");
             }
         })?;
@@ -312,7 +311,7 @@ impl Server {
         }
         raw.set_read_timeout(Some(HANDSHAKE))?;
         raw.set_write_timeout(Some(HANDSHAKE))?;
-        // One budget covers transport setup and authentication.
+
         let timeout = stop.clone();
         let deadline = crate::common::timer::after(HANDSHAKE, move || timeout.cancel());
         let (mut stream, request): (crate::common::stream::BoxStream, _) = match &self.access {
