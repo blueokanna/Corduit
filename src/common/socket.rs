@@ -1433,24 +1433,26 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
     }
+
     #[test]
     fn single_address_dial_reports_refusal_before_handoff() {
-        // A bound, non-listening stream reserves the port for this test.
-        let unused =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        unused
-            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
-            .unwrap();
-        let addr = unused.local_addr().unwrap().as_socket().unwrap();
+        let listener = dial_listener();
+        let mut client = connect(&listener.local_addr().unwrap(), DIAL_TEST_TIMEOUT).unwrap();
+        let mut peer = accept_dial(&listener);
+
+        // Darwin can drop SYNs to a bound socket in CLOSED. This established
+        // client owns its port and matches only the original peer.
+        let addr = client.local_addr().unwrap();
         let error = connect(&addr, DIAL_TEST_TIMEOUT).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
         #[cfg(any(unix, windows))]
         {
             let token = CancellationToken::new();
             let error =
                 connect_addr_with_cancel(&addr, DIAL_TEST_TIMEOUT, Some(&token)).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
         }
+        assert_round_trip(&mut client, &mut peer);
     }
 
     #[test]
